@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from personal_tools import setup, turns
+from personal_tools import model_input, setup, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import Lab
 from terminal_lab import Terminal
@@ -17,15 +17,16 @@ def git(lab, repo, *args):
 
 def import_or_team(api, messages, names):
     wire = str(messages)
+    cont = model_input(messages).get("continuation") or {}
     assert "chat_import" in str(names) and "[local source]" in wire
     for marker in [api.home, api.private, "NEVER-SEND.txt", "TRACKED.md", "ignored-only", "my files", "replacement private"]:
         at = wire.find(marker)
         assert at == -1, "local source disclosed"
-    if '"source_index"' in wire and '"imported"' not in wire:
+    if cont.get("source_index") and cont.get("state") == "answered":
         assert "otherprivate" not in wire
         return "chat_import", dict(source=2)
-    if api.team and '"imported"' in wire:
-        assert "joined" not in wire
+    if api.team and cont.get("tool") == "chat_import" and cont.get("state") == "done":
+        assert "joined" not in str(cont)
         return "chat_staffing", dict(mode="hire", project="portal", harness="pi", count=2, leader="first")
     return proposed(api, messages, names)
 

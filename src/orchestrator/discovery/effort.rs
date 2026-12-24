@@ -145,9 +145,9 @@ pub(crate) fn family(id: &str) -> Option<(&'static str, Option<&'static str>)> {
 }
 
 pub(super) fn agy(rows: &mut [Value], version: Option<&str>, offered: &HashSet<String>) {
-    if version != Some("1.6.1") {
+    let Some(ver) = version.filter(|v| matches!(*v, "1.6.1" | "1.6.3")) else {
         return;
-    }
+    };
     let eligible = |row: &Value| {
         row["provider"] == "gemini"
             && row["selection"]
@@ -191,7 +191,7 @@ pub(super) fn agy(rows: &mut [Value], version: Option<&str>, offered: &HashSet<S
                 .position(|l| l == v)
         });
         row["effort"] = json!({"kind":"variant","levels":levels,"default":null,
-            "evidence":"agy.acp.gemini.1.6.1","base":base,"level":level,
+            "evidence":format!("agy.acp.gemini.{ver}"),"base":base,"level":level,
             "variants":variants,"default_selection":default_selection});
     }
 }

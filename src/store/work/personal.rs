@@ -3,6 +3,7 @@
 use super::*;
 use rusqlite::Transaction;
 mod budget;
+mod matters;
 pub(super) mod profile;
 mod requests;
 pub(super) use requests::plans::{inquiry, perform};
@@ -11,7 +12,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     if database::has_table(db, "personal_turns")? {
         profile::initialize(db)?;
         requests::initialize(db)?;
-        return budget::initialize(db);
+        budget::initialize(db)?;
+        return matters::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -33,7 +35,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     tx.commit()?;
     profile::initialize(db)?;
     requests::initialize(db)?;
-    budget::initialize(db)
+    budget::initialize(db)?;
+    matters::initialize(db)
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
@@ -323,9 +326,16 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn ready(db: &Connection, key: &str) -> Result<bool> {
+    ready_round(db, key, None)
+}
+
+fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Result<bool> {
     let turn = receipt(db, key)?;
-    if turn["status"] != "queued" {
+    if turn["status"] != "queued"
+        || expected_round.is_some_and(|r| turn["round"].as_u64().unwrap_or(0) != r)
+    {
         return conflict("personal_turn_inactive");
     }
     db.query_row(
@@ -342,8 +352,291 @@ fn ready(db: &Connection, key: &str) -> Result<bool> {
     .map_err(Into::into)
 }
 
+fn find_non_overlapping(
+    haystack: &str,
+    needle: &str,
+    claimed: &[(usize, usize)],
+    word_boundary: bool,
+) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let starts_alnum = needle
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let ends_alnum = needle
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut start = 0;
+    while start < haystack.len() {
+        let rel = haystack[start..].find(needle)?;
+        let abs_start = start + rel;
+        let abs_end = abs_start + needle.len();
+        let overlaps = claimed.iter().any(|&(s, e)| abs_start < e && abs_end > s);
+        let boundary_ok = !word_boundary
+            || ((!starts_alnum
+                || haystack[..abs_start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric()))
+                && (!ends_alnum
+                    || haystack[abs_end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())));
+        if !overlaps && boundary_ok {
+            return Some((abs_start, abs_end));
+        }
+        start = abs_start
+            + haystack[abs_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in observed {
+        let name = entry["name"].as_str().unwrap_or_default().trim();
+        if !name.is_empty() {
+            *name_counts.entry(people::fold(name)).or_default() += 1;
+        }
+    }
+    let answer_folded = people::fold(answer);
+    let mut offsets: Vec<Option<usize>> = vec![None; observed.len()];
+    let mut ambiguous_flags: Vec<bool> = vec![false; observed.len()];
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
+    // Pass 1: exact #id mentions (longest ID first so #8381 claims before #838).
+    let mut id_order: Vec<usize> = (0..observed.len()).collect();
+    id_order.sort_by(|&a, &b| {
+        let la = observed[a]["id"].as_str().map_or(0, str::len);
+        let lb = observed[b]["id"].as_str().map_or(0, str::len);
+        lb.cmp(&la).then(a.cmp(&b))
+    });
+    for idx in id_order {
+        let id = observed[idx]["id"].as_str().unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let id_tag = people::fold(&format!("#{id}"));
+        if let Some((s, e)) = find_non_overlapping(&answer_folded, &id_tag, &claimed, true) {
+            offsets[idx] = Some(s);
+            claimed.push((s, e));
+        }
+    }
+    // Pass 2: folded names, longest first so e.g. "Anna" / "小王子" claims before "Ann" / "小王".
+    let mut name_order: Vec<(usize, String)> = observed
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| offsets[*idx].is_none())
+        .filter_map(|(idx, entry)| {
+            let name = entry["name"].as_str().unwrap_or_default().trim();
+            (!name.is_empty()).then(|| (idx, people::fold(name)))
+        })
+        .collect();
+    name_order.sort_by(|(ia, na), (ib, nb)| nb.len().cmp(&na.len()).then(ia.cmp(ib)));
+    for (idx, folded) in name_order {
+        let homonym = name_counts.get(&folded).copied().unwrap_or(0) > 1;
+        if let Some((s, e)) = find_non_overlapping(&answer_folded, &folded, &claimed, true) {
+            offsets[idx] = Some(s);
+            claimed.push((s, e));
+            if homonym {
+                ambiguous_flags[idx] = true;
+            }
+        } else if homonym {
+            if let Some(pos) = answer_folded.find(&folded) {
+                offsets[idx] = Some(pos);
+                ambiguous_flags[idx] = true;
+            }
+        }
+    }
+    let mut ranked: Vec<(bool, usize, usize, Value)> = Vec::new();
+    for (idx, entry) in observed.iter().enumerate() {
+        let offset = offsets[idx];
+        let ambiguous = ambiguous_flags[idx];
+        let mentioned = offset.is_some();
+        let mut clean = json!({
+            "id": entry["id"],
+            "identity": entry["identity"],
+            "role": entry["role"],
+            "view": entry["view"],
+            "call_id": entry["call_id"],
+            "mentioned": mentioned,
+        });
+        if entry["project"].is_string() {
+            clean["project"] = entry["project"].clone();
+            clean["instance"] = entry["instance"].clone();
+        }
+        if ambiguous {
+            clean["ambiguous_order"] = json!(true);
+        }
+        ranked.push((!mentioned, offset.unwrap_or(usize::MAX), idx, clean));
+    }
+    ranked.sort_by_key(|(unmentioned, offset, idx, _)| (*unmentioned, *offset, *idx));
+    ranked
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (_, _, _, mut item))| {
+            item["ordinal"] = json!(ordinal + 1);
+            item
+        })
+        .collect()
+}
+
+fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value)> {
+    let mut stmt = db.prepare(
+        "SELECT request_id,status,body FROM personal_turns
+         WHERE identity=? AND seq<? AND status IN ('done','interrupted')
+         ORDER BY seq DESC LIMIT 24",
+    )?;
+    let mut rows = stmt.query(params![
+        turn["to"]["identity"].as_str(),
+        turn["seq"].as_i64()
+    ])?;
+    let mut call_stmt = db.prepare(
+        "SELECT id,tool,args,result FROM chat_calls WHERE turn=? AND session=? ORDER BY seq ASC LIMIT 24",
+    )?;
+    let session = field(turn, "session")?;
+    let mut history = Vec::new();
+    let mut bytes = 0usize;
+    let mut recent_people: Option<Value> = None;
+    while let Some(r) = rows.next()? {
+        if history.len() >= 12 {
+            break;
+        }
+        let prev_key: String = r.get(0)?;
+        let status: String = r.get(1)?;
+        let body = stored_json(r.get(2)?)?;
+        if body["model"]["fingerprint"] != turn["model"]["fingerprint"]
+            || body["session"] != turn["session"]
+        {
+            break;
+        }
+        let calls = call_stmt
+            .query_map(params![&prev_key, session], |c| {
+                Ok((
+                    c.get::<_, String>(0)?,
+                    c.get::<_, String>(1)?,
+                    stored_json(c.get(2)?)?,
+                    stored_json(c.get(3)?)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let reason = body["reason"].as_str();
+        let has_host_records = body["host_records"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty());
+        if status == "interrupted"
+            && calls.is_empty()
+            && !has_host_records
+            && !matches!(reason, Some("denied" | "cancelled" | "expired"))
+        {
+            continue;
+        }
+        let entry = if calls.is_empty()
+            && !has_host_records
+            && body["restricted"] != true
+            && status == "done"
+        {
+            json!({"user": body["prompt"], "reply": body["answer"]})
+        } else {
+            let mut disclosed =
+                has_host_records || (calls.is_empty() && body["restricted"] == true);
+            let mut evidence = Vec::new();
+            for (cid, tool, args, result) in &calls {
+                let state = result["state"].as_str().unwrap_or_default();
+                if matches!(state, "verified" | "answered" | "done") {
+                    disclosed = true;
+                }
+                let mut ev = json!({
+                    "call_id": cid,
+                    "tool": tool,
+                    "source": result["source"],
+                    "state": state,
+                });
+                if result["observed_ms"].is_number() {
+                    ev["observed_ms"] = result["observed_ms"].clone();
+                }
+                if result["reason"].is_string() {
+                    ev["reason"] = result["reason"].clone();
+                }
+                if result["request"].is_string() {
+                    ev["request"] = result["request"].clone();
+                }
+                if tool == "chat_lookup" && state == "verified" {
+                    ev["reusable"] = json!(requests::lookup_reusable(db, turn, result)?);
+                } else if matches!(state, "unavailable" | "denied") {
+                    if let Some(input) = requests::safe_args(tool, args) {
+                        ev["input"] = input;
+                    }
+                }
+                evidence.push(ev);
+            }
+            if recent_people.is_none() {
+                if let Some(people) = body["references"]["people"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                {
+                    let mut filtered = Vec::new();
+                    for p in people {
+                        let mut src = json!({"view": p["view"]});
+                        if p["project"].is_string() {
+                            src["project"] = p["project"].clone();
+                            src["instance"] = p["instance"].clone();
+                        }
+                        if !requests::scope_denied(db, turn, &src)? {
+                            filtered.push(p.clone());
+                        }
+                    }
+                    if !filtered.is_empty() {
+                        recent_people = Some(json!({
+                            "turn": prev_key,
+                            "people": filtered,
+                        }));
+                    }
+                }
+            }
+            let mut item = json!({
+                "turn": prev_key,
+                "user": body["prompt"],
+                "evidence": evidence,
+            });
+            if status == "interrupted" {
+                item["outcome"] = json!({"status": status, "reason": body["reason"]});
+            }
+            if disclosed {
+                item["reply"] = Value::Null;
+                item["reply_withheld"] = json!("verifiable_references_only");
+            } else if status == "done" {
+                item["reply"] = body["answer"].clone();
+            }
+            item
+        };
+        bytes += entry.to_string().len();
+        if bytes > 24576 {
+            break;
+        }
+        history.push(entry);
+    }
+    history.reverse();
+    let refs = match recent_people {
+        Some(v) => v,
+        None => json!({}),
+    };
+    Ok((history, refs))
+}
+
+#[cfg(test)]
 fn launch(db: &Connection, key: &str) -> Result<Value> {
-    if !ready(db, key)? {
+    launch_round(db, key, None)
+}
+
+fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Result<Value> {
+    if !ready_round(db, key, expected_round)? {
         return conflict("personal_turn_waiting");
     }
     let mut turn = receipt(db, key)?;
@@ -353,36 +646,49 @@ fn launch(db: &Connection, key: &str) -> Result<Value> {
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
-    // Keep a bounded sequence of successful exchanges from this immutable
-    // thread. Explicit local notes and unsubmitted drafts cannot enter it.
-    let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' ORDER BY seq DESC LIMIT 12")?;
-    let mut rows = stmt.query(params![
-        turn["to"]["identity"].as_str(),
-        turn["seq"].as_i64()
-    ])?;
-    let mut history = Vec::new();
-    let mut bytes = 0;
-    while let Some(r) = rows.next()? {
-        let body = stored_json(r.get(0)?)?;
-        if body["model"]["fingerprint"] != turn["model"]["fingerprint"]
-            || body["session"] != turn["session"]
-        {
-            break;
+    turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
+    turn["status"] = json!("generating");
+    if turn["model"]["origin"] == "secretary" {
+        let (history, recent_references) = secretary_history(db, &turn)?;
+        turn["history"] = json!(history);
+        turn["recent_references"] = recent_references;
+        turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
+    } else {
+        // Keep a bounded sequence of successful exchanges from this immutable
+        // thread. Explicit local notes and unsubmitted drafts cannot enter it.
+        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' ORDER BY seq DESC LIMIT 12")?;
+        let mut rows = stmt.query(params![
+            turn["to"]["identity"].as_str(),
+            turn["seq"].as_i64()
+        ])?;
+        let mut history = Vec::new();
+        let mut bytes = 0;
+        while let Some(r) = rows.next()? {
+            let body = stored_json(r.get(0)?)?;
+            if body["model"]["fingerprint"] != turn["model"]["fingerprint"]
+                || body["session"] != turn["session"]
+            {
+                break;
+            }
+            // An answer derived from a tool may contain facts that are no longer
+            // authorized. Re-query the reference, never replay a private projection.
+            if body["restricted"] == true {
+                continue;
+            }
+            let pair = json!({"user":body["prompt"],"reply":body["answer"]});
+            bytes += pair.to_string().len();
+            if bytes > 24576 {
+                break;
+            }
+            history.push(pair);
         }
-        // An answer derived from a tool may contain facts that are no longer
-        // authorized. Re-query the reference, never replay a private projection.
-        if body["restricted"] == true {
-            continue;
-        }
-        let pair = json!({"user":body["prompt"],"reply":body["answer"]});
-        bytes += pair.to_string().len();
-        if bytes > 24576 {
-            break;
-        }
-        history.push(pair);
+        history.reverse();
+        turn["history"] = json!(history);
+        turn["recent_references"] = json!({});
     }
-    history.reverse();
-    turn["history"] = json!(history);
+    let (turn_evidence, checked_scopes) = requests::turn_evidence(db, &turn)?;
+    turn["turn_evidence"] = json!(turn_evidence);
+    turn["checked_scopes"] = json!(checked_scopes);
     turn["earlier_answers"] = json!(requests::earlier_answers(db, &turn)?);
     turn["has_project_reference"] = json!(requests::references(db, &turn)?);
     Ok(turn)
@@ -393,6 +699,16 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let turn = receipt(db, key)?;
     if !matches!(turn["status"].as_str(), Some("queued" | "generating")) {
         return Ok(turn);
+    }
+    // Ignore stale or duplicate callbacks from an earlier launch attempt or round.
+    if let Some(attempt) = req.get("attempt").and_then(Value::as_u64) {
+        if turn["starts"].as_u64() != Some(attempt) || turn["status"] != "generating" {
+            return Ok(turn);
+        }
+    } else if let Some(round) = req.get("round").and_then(Value::as_u64) {
+        if turn["round"].as_u64().unwrap_or(0) != round || turn["status"] != "queued" {
+            return Ok(turn);
+        }
     }
     requests::native::close(db, key)?;
     let mut reason = req["reason"].clone();
@@ -432,8 +748,27 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     } else {
         None
     };
-    db.execute("UPDATE personal_turns SET status=?,body=json_set(body,'$.answer',?,'$.reason',?),updated_ms=? WHERE request_id=?",
-        params![status,answer,reason.as_str(),now_ms(),key])?;
+    let references = if status == "done" && turn["model"]["origin"] == "secretary" {
+        turn["observed_people"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .and_then(|observed| {
+                answer.map(|text| json!({"people": align_displayed_people(observed, text)}))
+            })
+    } else {
+        None
+    };
+    if let Some(refs) = references {
+        db.execute(
+            "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?,'$.references',json(?)),'$.observed_people'),updated_ms=? WHERE request_id=?",
+            params![status, answer, reason.as_str(), refs.to_string(), now_ms(), key],
+        )?;
+    } else {
+        db.execute(
+            "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?),'$.observed_people'),updated_ms=? WHERE request_id=?",
+            params![status, answer, reason.as_str(), now_ms(), key],
+        )?;
+    }
     receipt(db, key)
 }
 
@@ -462,11 +797,17 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
         "personal.send" => begin(tx, req),
-        "personal.ready" => ready(tx, field(req, "request_id")?).map(Value::Bool),
+        "personal.ready" => ready_round(
+            tx,
+            field(req, "request_id")?,
+            req.get("round").and_then(Value::as_u64),
+        )
+        .map(Value::Bool),
         "personal.acquire" => {
             let key = field(req, "request_id")?;
-            if ready(tx, key)? {
-                launch(tx, key)
+            let expected = req.get("round").and_then(Value::as_u64);
+            if ready_round(tx, key, expected)? {
+                launch_round(tx, key, expected)
             } else {
                 Ok(Value::Null)
             }
@@ -474,7 +815,10 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.live" => {
             let turn = receipt(tx, field(req, "request_id")?)?;
             current(tx, &turn)?;
-            if turn["status"] != "generating" || turn["cancelling"] == true {
+            if turn["status"] != "generating"
+                || turn["cancelling"] == true
+                || req.get("attempt").is_some_and(|a| turn["starts"] != *a)
+            {
                 return conflict("personal_turn_inactive");
             }
             let contact = peer(tx, &turn)?;
@@ -580,12 +924,13 @@ mod tests {
     #[test]
     fn chat_budget_holds_the_original_read_without_granting_or_losing_it() {
         let mut s = store();
+        team(&mut s, "delta");
         set_turn_limit(&mut s, "one", json!(1));
         let waiting = tool_request(
             &s.db,
             "lookup-budget",
             "chat_lookup",
-            &json!({"view":"people"}),
+            &json!({"view":"progress","project":"delta"}),
         );
         let req = json!({"action":"personal.decide","id":waiting["request"],"revision":1,"decision":"session"});
         assert_eq!(
@@ -635,15 +980,35 @@ mod tests {
     #[test]
     fn personal_evidence_is_read_only_and_scoped_to_the_original_recipient_and_call() {
         let mut s = store();
+        team(&mut s, "delta");
         people::insert(&s.db, "8141", "ReceiptFixture8141").unwrap();
         let actor = json!(address::person(&s.db, "8141").unwrap().address);
-        let pending = tool_request(&s.db, "proof", "chat_lookup", &json!({"view":"people"}));
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "delta").unwrap().unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "delta",
+                "0",
+                &json!({"action":"create","version":v,"request_id":"e-task","outcome":"ReceiptFixtureTask","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let pending = tool_request(
+            &s.db,
+            "proof",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         let page = list(&s.db, &json!({})).unwrap();
         let turn = &page["items"][0];
         let query = json!({"action":"personal.evidence","request_id":"proof","to":turn["to"],"call_id":turn["calls"][0]["call_id"]});
         let before = s.secretary(&query).unwrap().value;
         assert_eq!(before["request"]["state"], "pending");
-        assert!(before["result"].is_null() && !before.to_string().contains("ReceiptFixture8141"));
+        assert!(before["result"].is_null() && !before.to_string().contains("ReceiptFixtureTask"));
         let decision = json!({"id":pending["request"],"revision":1,"decision":"once"});
         requests::decide(&s.db, &decision).unwrap();
         launch(&s.db, "proof").unwrap();
@@ -651,7 +1016,7 @@ mod tests {
         let proof = s.secretary(&query).unwrap().value;
         assert_eq!(proof["request"]["state"], "allowed_once");
         assert_eq!(proof["result"]["state"], "verified");
-        assert!(proof["result"].to_string().contains("ReceiptFixture8141"));
+        assert!(proof["result"].to_string().contains("ReceiptFixtureTask"));
         assert!(proof["request"].get("host_session").is_none());
         assert!(proof["request"].get("scope").is_none());
         let mut wrong = query.clone();
@@ -660,7 +1025,12 @@ mod tests {
         wrong = query.clone();
         wrong["call_id"] = json!("other");
         assert!(s.secretary(&wrong).is_err());
-        let other = tool_request(&s.db, "refusal", "chat_lookup", &json!({"view":"people"}));
+        let other = tool_request(
+            &s.db,
+            "refusal",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         requests::decide(
             &s.db,
             &json!({"id":other["request"],"revision":1,"decision":"deny"}),
@@ -672,7 +1042,7 @@ mod tests {
         wrong["call_id"] = receipt(&s.db, "refusal").unwrap()["calls"][0]["call_id"].clone();
         let denied = s.secretary(&wrong).unwrap().value;
         assert_eq!(denied["request"]["state"], "denied");
-        assert!(!denied.to_string().contains("ReceiptFixture8141"));
+        assert!(!denied.to_string().contains("ReceiptFixtureTask"));
         requests::revoke(
             &s.db,
             &json!({"action":"personal.revoke","session":turn["session"],"to":turn["to"]}),
@@ -1299,8 +1669,18 @@ mod tests {
         let turn = launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
+        // Direct secretary directory views skip native prompts automatically.
+        for direct in ["people", "models", "projects", "staff_config"] {
+            let direct_open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":mint_random_hex(16).unwrap(),"harness":"pi","host_session":"one",
+                "details":{"ttl_ms":70000,"origin":format!("dir-{direct}"),"call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":direct}}});
+            assert_eq!(
+                requests::native::handle(db, &direct_open).unwrap()["reuse"],
+                true
+            );
+        }
+        // Restricted coordination view still requires native permission and honors refusals.
         let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"one",
-            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Conflicts?","directory":"coordination"}}});
         requests::native::handle(db, &open).unwrap();
         requests::decide(db, &json!({"id":id,"revision":1,"decision":"deny"})).unwrap();
         open["id"] = json!(mint_random_hex(16).unwrap());
@@ -1312,22 +1692,21 @@ mod tests {
             &json!({"action":"personal.native.sent","sent":true,"id":id,"host_session":"one"}),
         )
         .unwrap();
-        let args =
-            json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}});
+        let args = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"coordination"}});
         assert_eq!(requests::tool(db, &args).unwrap()["state"], "denied");
         assert_eq!(list(db, &json!({})).unwrap()["pending"], json!([]));
-        open["details"]["prompt"]["directory"] = json!("models");
-        assert_eq!(
-            requests::native::handle(db, &open).unwrap()["id"],
-            open["id"]
-        );
         finish(db, &json!({"request_id":key,"answer":"Stopped."})).unwrap();
         requests::revoke(
             db,
             &json!({"action":"personal.revoke","session":turn["session"],"to":turn["to"]}),
         )
         .unwrap();
-        let lookup = tool_request(db, "after-revoke", "chat_lookup", &json!({"view":"people"}));
+        let lookup = tool_request(
+            db,
+            "after-revoke",
+            "chat_lookup",
+            &json!({"view":"coordination"}),
+        );
         assert_eq!(lookup["state"], "waiting");
     }
 
@@ -1341,10 +1720,9 @@ mod tests {
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
         let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
-            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Conflicts?","directory":"coordination"}}});
         requests::native::handle(db, &open).unwrap();
-        let read =
-            json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}});
+        let read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"coordination"}});
         open["id"] = json!(mint_random_hex(16).unwrap());
         open["details"]["origin"] = json!("second");
         open["details"]["call"] = json!("other");
@@ -1377,16 +1755,16 @@ mod tests {
         launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
-        let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
-            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+        let open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Conflicts?","directory":"coordination"}}});
         requests::native::handle(db, &open).unwrap();
-        let mut read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"},
+        let mut read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"coordination"},
             "native_grant":{"id":id,"session":"owner"}});
         assert!(requests::tool(db, &read).is_err());
         requests::decide(db, &json!({"id":id,"revision":1,"decision":"once"})).unwrap();
         read["args"]["view"] = json!("models");
         assert!(requests::tool(db, &read).is_err());
-        read["args"]["view"] = json!("people");
+        read["args"]["view"] = json!("coordination");
         read["native_grant"]["session"] = json!("elsewhere");
         assert!(requests::tool(db, &read).is_err());
         read["native_grant"]["session"] = json!("owner");
@@ -1401,26 +1779,6 @@ mod tests {
         read.as_object_mut().unwrap().remove("native_grant");
         let pending = requests::tool(db, &read).unwrap();
         assert_eq!(pending["state"], "waiting");
-        finish(
-            db,
-            &json!({"request_id":key,"reason":"service_interrupted"}),
-        )
-        .unwrap();
-        requests::decide(
-            db,
-            &json!({"id":pending["request"],"revision":pending["revision"],"decision":"session"}),
-        )
-        .unwrap();
-        launch(db, key).unwrap();
-        open["id"] = json!(mint_random_hex(16).unwrap());
-        open["details"]["origin"] = json!("second");
-        open["host_session"] = json!("new-host");
-        assert_eq!(requests::native::handle(db, &open).unwrap()["reuse"], true);
-        assert_eq!(requests::tool(db, &read).unwrap()["state"], "verified");
-        assert!(list(db, &json!({})).unwrap()["pending"]
-            .as_array()
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -1721,32 +2079,49 @@ mod tests {
         .unwrap();
         let msg = message(db, "again");
         begin(db, &msg).unwrap();
-        assert_eq!(launch(db, "again").unwrap()["history"], json!([]));
+        let next = launch(db, "again").unwrap();
+        assert_eq!(next["history"].as_array().unwrap().len(), 1);
+        assert_eq!(next["history"][0]["user"], "first");
+        assert!(next["history"][0]["reply"].is_null());
+        assert!(!next.to_string().contains("derived from choice"));
+        assert!(!next.to_string().contains("later"));
     }
 
     #[test]
     fn session_read_does_not_widen_and_revoke_prevents_queued_resumption() {
-        let store = store();
+        let mut store = store();
+        team(&mut store, "delta");
         let db = &store.db;
-        let r = tool_request(db, "one", "chat_lookup", &json!({"view":"models"}));
+        let r = tool_request(
+            db,
+            "one",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         assert_eq!(r["state"], "waiting");
-        assert!(r.get("items").is_none());
+        assert!(r.get("lines").is_none());
         let allow =
             json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"session"});
         let resumed = requests::decide(db, &allow).unwrap();
         assert_eq!(resumed["resume"]["continuation"]["state"], "verified");
         launch(db, "one").unwrap();
-        finish(
-            db,
-            &json!({"request_id":"one","answer":"available profiles"}),
-        )
-        .unwrap();
+        finish(db, &json!({"request_id":"one","answer":"progress checked"})).unwrap();
         assert_eq!(
-            tool_request(db, "two", "chat_lookup", &json!({"view":"models"}))["state"],
+            tool_request(
+                db,
+                "two",
+                "chat_lookup",
+                &json!({"view":"progress","project":"delta"})
+            )["state"],
             "verified"
         );
         finish(db, &json!({"request_id":"two","answer":"updated"})).unwrap();
-        let r = tool_request(db, "three", "chat_lookup", &json!({"view":"people"}));
+        let r = tool_request(
+            db,
+            "three",
+            "chat_lookup",
+            &json!({"view":"attention","project":"delta"}),
+        );
         assert_eq!(r["state"], "waiting");
         let once =
             json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"once"});
@@ -1755,7 +2130,12 @@ mod tests {
         requests::revoke(db, &json!({"session":session})).unwrap();
         assert!(launch(db, "three").is_err());
         assert!(requests::decide(db, &once).unwrap().get("resume").is_none());
-        let again = tool_request(db, "four", "chat_lookup", &json!({"view":"models"}));
+        let again = tool_request(
+            db,
+            "four",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         assert_eq!(again["state"], "waiting");
         db.execute(
             "UPDATE chat_requests SET expires_ms=0 WHERE id=?",
@@ -1986,5 +2366,2535 @@ mod tests {
             .as_array()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn secretary_history_separates_prompts_display_order_and_restricted_replies() {
+        let mut s = store();
+        team(&mut s, "delta");
+        let db = &s.db;
+        db.execute(
+            "UPDATE person_profiles SET display_name='AlphaOne' WHERE agent='8381'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE person_profiles SET display_name='BetaTwo' WHERE agent='8382'",
+            [],
+        )
+        .unwrap();
+        let id_8381 = address::person(db, "8381").unwrap().address.identity;
+        let id_8382 = address::person(db, "8382").unwrap().address.identity;
+        // Turn 1: ordinary chat
+        let mut m = message(db, "t1");
+        m["text"] = json!("CHIT-PROMPT");
+        begin(db, &m).unwrap();
+        launch(db, "t1").unwrap();
+        finish(db, &json!({"request_id":"t1","answer":"CHIT-REPLY"})).unwrap();
+        // Turn 2: direct verified roster lookup with reversed answer display order (zero prompts!)
+        let mut m = message(db, "t2");
+        m["text"] = json!("ROSTER-PROMPT");
+        begin(db, &m).unwrap();
+        launch(db, "t2").unwrap();
+        let roster = requests::tool(
+            db,
+            &json!({"request_id":"t2","actor":secretary_id(db).unwrap(),"tool":"chat_lookup","args":{"view":"people"}}),
+        )
+        .unwrap();
+        assert_eq!(roster["state"], "verified");
+        finish(
+            db,
+            &json!({"request_id":"t2","answer":"先列 BetaTwo，再列 AlphaOne"}),
+        )
+        .unwrap();
+        // Turn 3: unavailable lookup + failed staffing proposal (no restricted facts disclosed)
+        let mut m = message(db, "t3");
+        m["text"] = json!("FAIL-PROMPT");
+        begin(db, &m).unwrap();
+        launch(db, "t3").unwrap();
+        let unavail = requests::tool(
+            db,
+            &json!({"request_id":"t3","actor":secretary_id(db).unwrap(),"tool":"chat_lookup","args":{"view":"team_count","project":"missing"}}),
+        )
+        .unwrap();
+        assert_eq!(unavail["state"], "unavailable");
+        let failed = requests::tool(
+            db,
+            &json!({"request_id":"t3","actor":secretary_id(db).unwrap(),"platform":{"installed":["pi"],"sources":[]},"tool":"chat_staffing","args":{"mode":"hire","project":"delta","count":1,"harness":"pi"}}),
+        )
+        .unwrap();
+        assert_eq!(failed["reason"], "no_compatible_profile");
+        finish(
+            db,
+            &json!({"request_id":"t3","answer":"FAIL-REPLY-NO-PROFILE"}),
+        )
+        .unwrap();
+        // Turn 4: denied restricted read (progress still requires permission!)
+        let mut m = message(db, "t4");
+        m["text"] = json!("DENY-PROMPT");
+        begin(db, &m).unwrap();
+        launch(db, "t4").unwrap();
+        let deny_req = requests::tool(
+            db,
+            &json!({"request_id":"t4","actor":secretary_id(db).unwrap(),"tool":"chat_lookup","args":{"view":"progress","project":"delta"}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":"t4","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":deny_req["request"],"revision":1,"decision":"deny"}),
+        )
+        .unwrap();
+        // Turn 5: inspect assembled history and references
+        let mut m = message(db, "t5");
+        m["text"] = json!("FOLLOW-UP");
+        begin(db, &m).unwrap();
+        let launched = launch(db, "t5").unwrap();
+        let hist = launched["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 4);
+        assert_eq!(hist[0], json!({"user":"CHIT-PROMPT","reply":"CHIT-REPLY"}));
+        assert_eq!(hist[1]["user"], "ROSTER-PROMPT");
+        assert!(hist[1]["reply"].is_null());
+        assert_eq!(hist[1]["reply_withheld"], "verifiable_references_only");
+        assert_eq!(hist[2]["user"], "FAIL-PROMPT");
+        assert_eq!(hist[2]["reply"], "FAIL-REPLY-NO-PROFILE");
+        assert_eq!(hist[2]["evidence"][1]["reason"], "no_compatible_profile");
+        assert_eq!(hist[3]["user"], "DENY-PROMPT");
+        assert_eq!(hist[3]["outcome"]["reason"], "denied");
+        let refs = launched["recent_references"]["people"].as_array().unwrap();
+        assert_eq!(refs[0]["ordinal"], 1);
+        assert_eq!(refs[0]["id"], "8382");
+        assert_eq!(refs[0]["identity"], id_8382);
+        assert_eq!(refs[1]["ordinal"], 2);
+        assert_eq!(refs[1]["id"], "8381");
+        assert_eq!(refs[1]["identity"], id_8381);
+        assert!(!json!(refs).to_string().contains("BetaTwo"));
+        assert!(!json!(refs).to_string().contains("AlphaOne"));
+        // Non-secretary agent still keeps strict isolation (restricted turns skipped).
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"team-prof","profile_id":"team","name":"team","version":models::version(db).unwrap(),"harness":"pi","model":"fixture/chat"}),
+        )
+        .unwrap();
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"default","request_id":"def","version":0,"binding":{"profile_id":"team","revision":1}}),
+        )
+        .unwrap();
+        let member = json!(address::person(db, "8382").unwrap().address);
+        let fp = list(db, &json!({"to":member})).unwrap()["model"]["fingerprint"].clone();
+        begin(
+            db,
+            &json!({"action":"personal.send","to":member,"request_id":"m1","text":"member q","fingerprint":fp}),
+        )
+        .unwrap();
+        launch(db, "m1").unwrap();
+        let mr = requests::tool(
+            db,
+            &json!({"request_id":"m1","actor":"8382","tool":"chat_question","args":{"question":"Pick?","choices":["A","B"]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":"m1","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":mr["request"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch(db, "m1").unwrap();
+        finish(db, &json!({"request_id":"m1","answer":"PRIVATE-MEMBER"})).unwrap();
+        begin(
+            db,
+            &json!({"action":"personal.send","to":member,"request_id":"m2","text":"next","fingerprint":fp}),
+        )
+        .unwrap();
+        let m2 = launch(db, "m2").unwrap();
+        assert_eq!(m2["history"], json!([]));
+        assert_eq!(m2["recent_references"], json!({}));
+    }
+
+    #[test]
+    fn same_turn_evidence_revalidates_permissions_freshness_and_duplicate_callbacks() {
+        let mut s = store();
+        team(&mut s, "delta");
+        set_turn_limit(&mut s, "b1", json!(4));
+        let db = &s.db;
+        let key = "multi";
+        begin(db, &message(db, key)).unwrap();
+        let first = launch_round(db, key, Some(0)).unwrap();
+        assert_eq!(first["starts"], 1);
+        // Stale launch with wrong round cannot steal or double-deduct budget.
+        assert!(launch_round(db, key, Some(0)).is_err());
+        // Direct people lookup returns verified immediately with zero permission prompts.
+        let p1 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":1,"tool":"chat_lookup","args":{"view":"people"}}),
+        )
+        .unwrap();
+        assert_eq!(p1["state"], "verified");
+        // Tool call with stale attempt is rejected.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":99,"tool":"chat_lookup","args":{"view":"models"}}),
+            )
+            .unwrap_err()
+            .code(),
+            "personal_turn_inactive"
+        );
+        // Duplicate identical direct lookup in the same turn reuses verified data without re-querying.
+        let dup = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":1,"tool":"chat_lookup","args":{"view":"people"}}),
+        )
+        .unwrap();
+        assert_eq!(dup["state"], "verified");
+        assert_eq!(dup["reused"], true);
+        assert_eq!(dup["no_new_information"], true);
+        // Call 2: session-permitted read on progress (still restricted!)
+        let p_prog = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":1,"tool":"chat_lookup","args":{"view":"progress","project":"delta"}}),
+        )
+        .unwrap();
+        assert_eq!(p_prog["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":key,"attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":p_prog["request"],"revision":1,"decision":"session"}),
+        )
+        .unwrap();
+        // Round is now 1; stale launcher for round 0 must not acquire.
+        assert_eq!(
+            ready_round(db, key, Some(0)).unwrap_err().code(),
+            "personal_turn_inactive"
+        );
+        let second = launch_round(db, key, Some(1)).unwrap();
+        assert_eq!(second["starts"], 2);
+        // Stale finish callback from attempt 1 must be ignored while attempt 2 is generating.
+        let ignored = finish(
+            db,
+            &json!({"request_id":key,"attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(ignored["status"], "generating");
+        assert_eq!(ignored["starts"], 2);
+        // Call 3: one-time read on attention
+        let p2 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":2,"tool":"chat_lookup","args":{"view":"attention","project":"delta"}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"attempt":2,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":p2["request"],"revision":2,"decision":"once"}),
+        )
+        .unwrap();
+        let third = launch_round(db, key, Some(2)).unwrap();
+        assert_eq!(third["starts"], 3);
+        // Earlier direct people & session-permitted progress lookups are preserved in turn_evidence!
+        let ev = third["turn_evidence"].as_array().unwrap();
+        assert!(ev
+            .iter()
+            .any(|e| e["source"]["view"] == "people" && e["reusable"] == true));
+        assert!(ev
+            .iter()
+            .any(|e| e["source"]["view"] == "progress" && e["reusable"] == true));
+        // Call 4: question; after answering, one-time attention must NOT be replayed.
+        let p3 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":3,"tool":"chat_question","args":{"question":"Continue?","choices":["Yes","No"]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"attempt":3,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":p3["request"],"revision":3,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        // Mutate people directory so previously cached people lookup becomes stale!
+        people::insert(db, "8399", "Newcomer").unwrap();
+        let fourth = launch_round(db, key, Some(3)).unwrap();
+        assert_eq!(fourth["starts"], 4);
+        let ev4 = fourth["turn_evidence"].as_array().unwrap();
+        assert!(ev4
+            .iter()
+            .any(|e| e["source"]["view"] == "people" && e["reason"] == "data_changed"));
+        assert!(ev4.iter().any(|e| {
+            e["source"]["view"] == "attention"
+                && e["reason"] == "one_time_read_not_replayed"
+                && e.get("result").is_none()
+        }));
+        // Budget was charged exactly once per actual launch (4 starts total).
+        assert_eq!(list(db, &json!({})).unwrap()["budget"]["started"], 4);
+    }
+
+    #[test]
+    fn turn_evidence_keeps_distinct_pages_and_invalidates_candidates_on_cross_project_load() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action":"enable","version":Board::load(&tx,&p).unwrap().version,"request_id":"b-en"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Create 26 people so people lookup spans 2 pages (limit 24).
+        for i in 0..26 {
+            let id = format!("85{:02}", i);
+            people::insert(&s.db, &id, &format!("Paged{i:02}")).unwrap();
+        }
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let key = "paged-and-candidates";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        // Page 1 and Page 2 of people run directly with zero prompts!
+        let p1 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}}),
+        )
+        .unwrap();
+        assert_eq!(p1["state"], "verified");
+        let cursor = p1["cursor"].clone();
+        assert!(cursor.is_object());
+        let page2 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people","cursor":cursor}}),
+        )
+        .unwrap();
+        assert_eq!(page2["state"], "verified");
+        assert!(page2["reused"].is_null());
+        // Candidates for beta also runs directly with zero prompts!
+        let c1 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"beta"}}),
+        )
+        .unwrap();
+        assert_eq!(c1["state"], "verified");
+        // Pause with a question to verify both pages survive in turn_evidence.
+        let q0 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"First?","choices":["A","B"]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":q0["request"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        let resumed = launch(db, key).unwrap();
+        // Both page 1 and page 2 of people must remain independently reusable in turn_evidence!
+        let people_ev: Vec<&Value> = resumed["turn_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["source"]["view"] == "people" && e["reusable"] == true)
+            .collect();
+        assert_eq!(people_ev.len(), 2, "{people_ev:?}");
+        // Now make candidate 8381 busy on alpha WITHOUT touching beta's board version!
+        let beta_before = Board::load(db, &Store::query_project(db, "beta").unwrap().unwrap())
+            .unwrap()
+            .version;
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"create","version":v,"request_id":"a-work","outcome":"Busy task","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let beta_after = Board::load(db, &Store::query_project(db, "beta").unwrap().unwrap())
+            .unwrap()
+            .version;
+        assert_eq!(beta_before, beta_after);
+        // Repeating candidates for beta MUST NOT return stale cached result!
+        let recheck = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"beta"}}),
+        )
+        .unwrap();
+        assert_eq!(recheck["state"], "verified");
+        assert!(recheck["reused"].is_null());
+        // Ask a clarification so beta's original candidates call enters turn_evidence, then verify freshness.
+        let q = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"Pick?","choices":["A","B"]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":q["request"],"revision":2,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        // Queue another task in alpha so even the second candidates call becomes stale.
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"create","version":v,"request_id":"a-work-2","outcome":"Busy task 2","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let final_turn = launch(&s.db, key).unwrap();
+        let cand_ev: Vec<&Value> = final_turn["turn_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["source"]["view"] == "candidates")
+            .collect();
+        assert!(!cand_ev.is_empty());
+        assert!(cand_ev
+            .iter()
+            .all(|e| e["reusable"] == false && e["reason"] == "data_changed"));
+    }
+
+    #[test]
+    fn team_lookup_freshness_invalidates_after_person_rename() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let actor = secretary_id(&s.db).unwrap();
+        let key = "team-rename-freshness";
+        begin(&s.db, &message(&s.db, key)).unwrap();
+        launch(&s.db, key).unwrap();
+
+        // Direct secretary team views return verified immediately with zero permission prompts.
+        for view in ["team_names", "team_leader", "team_load"] {
+            let first = requests::tool(
+                &s.db,
+                &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":view,"project":"alpha"}}),
+            )
+            .unwrap();
+            assert_eq!(first["state"], "verified", "{view}: {first}");
+        }
+        // Before rename, repeating team_names reuses the verified result.
+        let cached = requests::tool(
+            &s.db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"team_names","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(cached["reused"], true);
+
+        // Rename leader 8381 via the real person rename path (board.version stays unchanged).
+        let before_board = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap()
+        .version;
+        let preview = people::execute(
+            &mut s.db,
+            json!({
+                "action": "preview_rename",
+                "id": "8381",
+                "display_name": "RenamedLead8381",
+            }),
+            None,
+        )
+        .unwrap()
+        .value;
+        let mut apply = preview["apply"].clone();
+        apply["request_id"] = json!("rename-8381-1");
+        people::execute(&mut s.db, apply, None).unwrap();
+        let after_board = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap()
+        .version;
+        assert_eq!(before_board, after_board);
+
+        // Repeating team_names, team_leader, and team_load must all fetch the updated name instead of stale cache.
+        for view in ["team_names", "team_leader", "team_load"] {
+            let fresh_res = requests::tool(
+                &s.db,
+                &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":view,"project":"alpha"}}),
+            )
+            .unwrap();
+            assert_eq!(fresh_res["state"], "verified", "{view}: {fresh_res}");
+            assert!(fresh_res["reused"].is_null(), "{view}: {fresh_res}");
+            assert!(
+                fresh_res["people"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["display_name"] == "RenamedLead8381"),
+                "{view}: {fresh_res}"
+            );
+        }
+
+        // Rename member 8382 before resuming from a question: prior team lookups in turn_evidence must become non-reusable.
+        let q = requests::tool(
+            &s.db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"Continue?","choices":["Yes","No"]}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":q["request"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        let preview = people::execute(
+            &mut s.db,
+            json!({
+                "action": "preview_rename",
+                "id": "8382",
+                "display_name": "RenamedMember8382",
+            }),
+            None,
+        )
+        .unwrap()
+        .value;
+        let mut apply = preview["apply"].clone();
+        apply["request_id"] = json!("rename-8382-1");
+        people::execute(&mut s.db, apply, None).unwrap();
+        let resumed = launch(&s.db, key).unwrap();
+        let team_ev: Vec<&Value> = resumed["turn_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e["source"]["view"].as_str(),
+                    Some("team_names" | "team_leader" | "team_load")
+                )
+            })
+            .collect();
+        for view in ["team_names", "team_leader", "team_load"] {
+            assert!(
+                team_ev.iter().any(|e| e["source"]["view"] == view),
+                "missing {view} in {team_ev:?}"
+            );
+        }
+        assert!(team_ev
+            .iter()
+            .all(|e| e["reusable"] == false && e["reason"] == "data_changed"));
+    }
+
+    #[test]
+    fn secretary_directory_permission_matrix_and_staff_config_details() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: "8383".into(),
+            name: "IdleThree".into(),
+            token_hash: sha256_hex("8383"),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action":"enable","version":Board::load(&tx,&p).unwrap().version,"request_id":"b1"}),
+                None,
+            )
+            .unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action":"join","agent":"8381","harness":"pi","model":"fixture/explicit","version":v,"request_id":"b2"}),
+                None,
+            )
+            .unwrap();
+            let mut b = Board::load(&tx, &p).unwrap();
+            b.pending_runtimes.insert(
+                "8381".into(),
+                Seat::native("dsh", Some("fixture/next".into())),
+            );
+            b.version += 1;
+            b.save(&tx, "beta").unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"org-p","profile_id":"org","name":"OrgDefault","version":models::version(db).unwrap(),"harness":"pi","model":"fixture/org"}),
+        )
+        .unwrap();
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"own-p","profile_id":"own","name":"OwnChat","version":models::version(db).unwrap(),"harness":"codex","model":null}),
+        )
+        .unwrap();
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"default","request_id":"b-org","version":0,"binding":{"profile_id":"org","revision":1}}),
+        )
+        .unwrap();
+        let addr_8382 = address::person(db, "8382").unwrap().address;
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"person","to":addr_8382,"request_id":"b-own","version":0,"binding":{"profile_id":"own","revision":1}}),
+        )
+        .unwrap();
+        let id_8381 = address::person(db, "8381").unwrap().address.identity;
+        let id_8382 = addr_8382.identity.clone();
+        let actor = secretary_id(db).unwrap();
+        let key = "dir-matrix";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        for args in [
+            json!({"view":"people"}),
+            json!({"view":"projects"}),
+            json!({"view":"models"}),
+            json!({"view":"staff_config"}),
+            json!({"view":"team_count","project":"alpha"}),
+            json!({"view":"team_names","project":"alpha"}),
+            json!({"view":"team_leader","project":"alpha"}),
+            json!({"view":"team_members","project":"alpha"}),
+            json!({"view":"team_load","project":"alpha"}),
+            json!({"view":"candidates","project":"alpha"}),
+        ] {
+            let res = requests::tool(
+                db,
+                &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":args}),
+            )
+            .unwrap();
+            assert_eq!(
+                res["state"], "verified",
+                "direct view {args} should not prompt: {res}"
+            );
+        }
+        let ppl = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people","people":[id_8382, id_8381, "deadbeef"]}}),
+        )
+        .unwrap();
+        assert_eq!(ppl["org_summary"]["total_people"], 4);
+        assert_eq!(ppl["org_summary"]["project_staff"], 2);
+        assert_eq!(ppl["org_summary"]["secretary_count"], 1);
+        assert_eq!(ppl["org_summary"]["idle_count"], 1);
+        assert_eq!(ppl["items"][0]["id"], "8382");
+        assert_eq!(ppl["items"][1]["id"], "8381");
+        assert_eq!(ppl["unresolved"][0]["query"], "deadbeef");
+        assert_eq!(
+            ppl["unresolved"][0]["reason"],
+            "identity_replaced_or_not_found"
+        );
+        let cfg = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"staff_config","people":[id_8381, id_8382]}}),
+        )
+        .unwrap();
+        let rows = cfg["items"].as_array().unwrap();
+        let beta_row = rows
+            .iter()
+            .find(|r| r["person_id"] == "8381" && r["project"] == "beta")
+            .unwrap();
+        assert_eq!(beta_row["configured"]["harness"], "pi");
+        assert_eq!(beta_row["configured"]["model"], "fixture/explicit");
+        assert_eq!(beta_row["observed"]["status"], "never_run");
+        assert_eq!(beta_row["pending"]["harness"], "dsh");
+        assert_eq!(beta_row["pending"]["model"], "fixture/next");
+        let alpha_row = rows
+            .iter()
+            .find(|r| r["person_id"] == "8381" && r["project"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha_row["observed"]["status"], "host_default");
+        let chat_8381 = rows
+            .iter()
+            .find(|r| r["person_id"] == "8381" && r["scope_kind"] == "personal_chat")
+            .unwrap();
+        assert_eq!(chat_8381["configured"]["origin"], "organization_default");
+        assert_eq!(chat_8381["configured"]["inherited_from"], "organization");
+        let chat_8382 = rows
+            .iter()
+            .find(|r| r["person_id"] == "8382" && r["scope_kind"] == "personal_chat")
+            .unwrap();
+        assert_eq!(chat_8382["configured"]["origin"], "person");
+        assert_eq!(chat_8382["observed"]["status"], "host_default");
+        let members = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"team_members","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(members["total"], 1);
+        assert_eq!(members["people"][0]["agent_id"], "8382");
+        let cands = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(cands["people"].as_array().unwrap().len(), 1);
+        assert_eq!(cands["people"][0]["id"], "8383");
+        let on_team: Vec<&str> = cands["already_on_team"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert!(on_team.contains(&"8381") && on_team.contains(&"8382"));
+        assert!(cands["ineligible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["reason"] == "reserved_secretary"));
+        finish(db, &json!({"request_id":key,"answer":"done"})).unwrap();
+        for (i, args) in [
+            json!({"view":"progress","project":"alpha"}),
+            json!({"view":"attention","project":"alpha"}),
+            json!({"view":"decisions","project":"alpha"}),
+            json!({"view":"reports","project":"alpha"}),
+            json!({"view":"meetings","project":"alpha"}),
+            json!({"view":"deliveries","project":"alpha"}),
+            json!({"view":"briefing","project":"alpha"}),
+            json!({"view":"groups","project":"alpha"}),
+            json!({"view":"coordination"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let k = format!("gated-{i}");
+            let r = tool_request(db, &k, "chat_lookup", &args);
+            assert_eq!(
+                r["state"], "waiting",
+                "gated view {args} must require permission"
+            );
+        }
+        let to = json!(addr_8382);
+        let fp = list(db, &json!({"to":to})).unwrap()["model"]["fingerprint"].clone();
+        begin(
+            db,
+            &json!({"action":"personal.send","to":to,"request_id":"nonsec","text":"check","fingerprint":fp}),
+        )
+        .unwrap();
+        launch(db, "nonsec").unwrap();
+        for forbidden in [
+            json!({"view":"people"}),
+            json!({"view":"models"}),
+            json!({"view":"projects"}),
+            json!({"view":"staff_config"}),
+            json!({"view":"candidates","project":"alpha"}),
+            json!({"view":"coordination"}),
+        ] {
+            assert_eq!(
+                requests::tool(
+                    db,
+                    &json!({"request_id":"nonsec","actor":"8382","tool":"chat_lookup","args":forbidden}),
+                )
+                .unwrap_err()
+                .code(),
+                "outside_appointment"
+            );
+        }
+        let member_team = requests::tool(
+            db,
+            &json!({"request_id":"nonsec","actor":"8382","tool":"chat_lookup","args":{"view":"team_names","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(member_team["state"], "waiting");
+
+        // Regression for PR #216 P1 & P2: non-empty group_memberships must hash cleanly
+        // without tuple-key JSON panic, and people(role="person") must return idle unappointed staff.
+        let alpha_uid = knowledge::uid(db, "alpha").unwrap();
+        let list_g = groups::query(
+            db,
+            &json!({"action":"groups.list","project":"alpha","instance":alpha_uid}),
+        )
+        .unwrap();
+        let roster_8381 = list_g["roster"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["agent_id"] == "8381")
+            .unwrap()
+            .clone();
+        let g_plan = json!({"kind":"create","name":"Core","members":[{"agent_id":roster_8381["agent_id"],"identity":roster_8381["identity"],"appointment":roster_8381["appointment"]}]});
+        {
+            let tx = s.db.transaction().unwrap();
+            let pre = groups::handle(
+                &tx,
+                &json!({"action":"groups.preview","project":"alpha","instance":alpha_uid,"version":list_g["version"],"plan":g_plan}),
+            )
+            .unwrap();
+            groups::handle(
+                &tx,
+                &json!({"action":"groups.apply","project":"alpha","instance":alpha_uid,"version":list_g["version"],"plan":g_plan,"review_id":pre.value["review_id"],"request_id":"g-core-1"}),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let gkey = "dir-matrix-group";
+        begin(db, &message(db, gkey)).unwrap();
+        launch(db, gkey).unwrap();
+        let with_group = requests::tool(
+            db,
+            &json!({"request_id":gkey,"actor":actor,"tool":"chat_lookup","args":{"view":"staff_config","person":"8381"}}),
+        )
+        .unwrap();
+        assert_eq!(with_group["state"], "verified");
+        assert!(with_group["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["groups"] == json!(["Core"])));
+        let unappointed = requests::tool(
+            db,
+            &json!({"request_id":gkey,"actor":actor,"tool":"chat_lookup","args":{"view":"people","role":"person"}}),
+        )
+        .unwrap();
+        assert_eq!(unappointed["state"], "verified");
+        assert!(unappointed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "8383"));
+    }
+
+    #[test]
+    fn align_displayed_people_disambiguates_overlapping_names_and_homonyms() {
+        let observed = vec![
+            json!({"id":"8381","identity":"id-ann","name":"Ann","role":"member","view":"people","call_id":"c1"}),
+            json!({"id":"8382","identity":"id-anna","name":"Anna","role":"leader","view":"people","call_id":"c1"}),
+        ];
+        let both = align_displayed_people(&observed, "1. Anna leads; 2. Ann assists.");
+        assert_eq!(both[0]["id"], "8382");
+        assert_eq!(both[0]["ordinal"], 1);
+        assert_eq!(both[0]["mentioned"], true);
+        assert_eq!(both[1]["id"], "8381");
+        assert_eq!(both[1]["ordinal"], 2);
+        assert_eq!(both[1]["mentioned"], true);
+
+        let only_anna = align_displayed_people(&observed, "Anna is the only one active.");
+        assert_eq!(only_anna[0]["id"], "8382");
+        assert_eq!(only_anna[0]["mentioned"], true);
+        assert_eq!(only_anna[1]["id"], "8381");
+        assert_eq!(only_anna[1]["mentioned"], false);
+
+        let cjk = vec![
+            json!({"id":"8383","identity":"id-w1","name":"小王","role":"member","view":"people","call_id":"c2"}),
+            json!({"id":"8384","identity":"id-w2","name":"小王子","role":"leader","view":"people","call_id":"c2"}),
+        ];
+        let cjk_order = align_displayed_people(&cjk, "依次是小王子、小王");
+        assert_eq!(cjk_order[0]["id"], "8384");
+        assert_eq!(cjk_order[1]["id"], "8383");
+
+        let homonyms = vec![
+            json!({"id":"8385","identity":"id-h1","name":"Alex","role":"member","view":"people","call_id":"c3"}),
+            json!({"id":"8386","identity":"id-h2","name":"Alex","role":"member","view":"people","call_id":"c3"}),
+        ];
+        let dup = align_displayed_people(&homonyms, "Alex 和 Alex 都在");
+        assert!(dup.iter().all(|r| r["ambiguous_order"] == true));
+    }
+
+    #[test]
+    fn secretary_models_discovery_matching_and_uncertainty() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let key = "m59-discovery";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+
+        let src_a = json!({"kind":"pi","source_id":"src-a","revision":1});
+        let src_b = json!({"kind":"pi","source_id":"src-b","revision":1});
+        let platform_one = json!({
+            "installed": ["pi"],
+            "sources": [
+                {"alias": "pi-primary", "harness": "pi", "available": true, "source_ref": src_a}
+            ]
+        });
+
+        // 1. Empty catalog: pass 1 asks for async discovery without recording a call yet.
+        let plan = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash"},
+                "platform": platform_one,
+            }),
+        )
+        .unwrap();
+        assert!(plan["model_discovery"]["targets"].is_array());
+        assert_eq!(plan["model_discovery"]["targets"][0]["alias"], "pi-primary");
+
+        // Pass 2 with complete discovery containing 3 Pi models including fixture/glm-5.3-flash.
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":false,"effort":{"kind":"parameter","levels":["low","medium"]}},
+            {"provider":"fixture","id":"glm-5.3","display_name":"glm-5.3","selection":"fixture/glm-5.3","current":false,"effort":{"kind":"parameter","levels":["low","high"]}},
+            {"provider":"fixture","id":"glm-5.4","display_name":"glm-5.4","selection":"fixture/glm-5.4","current":true,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let mut p_discovered = platform_one.clone();
+        p_discovered["discovery"] = json!([{
+            "alias": "pi-primary",
+            "harness": "pi",
+            "source_ref": src_a,
+            "response": {
+                "harness": "pi",
+                "host_version": "1.10.0",
+                "scope": "complete",
+                "truncated": false,
+                "reason": null,
+                "observed_ms": now_ms(),
+                "verified_ms": null,
+                "models": pi_models,
+            }
+        }]);
+        for q in [
+            "GLM5.3 Flash",
+            "GLM-5.3-Flash",
+            "glm-5.3-flash",
+            "fixture/glm-5.3-flash",
+        ] {
+            let res = requests::tool(
+                db,
+                &json!({
+                    "request_id": key,
+                    "actor": actor,
+                    "tool": "chat_lookup",
+                    "args": {"view": "models", "harness": "pi", "query": q},
+                    "platform": p_discovered,
+                }),
+            )
+            .unwrap();
+            assert_eq!(res["state"], "verified", "{q}: {res}");
+            assert_eq!(res["empty_catalog"], true);
+            assert!(res["verified_ms"].is_null());
+            assert_eq!(
+                res["match_result"]["match_state"], "unique_match",
+                "{q}: {res}"
+            );
+            assert_eq!(
+                res["match_result"]["unique"]["selection"],
+                "fixture/glm-5.3-flash"
+            );
+            assert!(res["match_result"]["unique"]["candidate_ref"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("cand-")));
+            assert!(res["appointments_in_use"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()));
+        }
+
+        // Counter-examples: glm-5.3 matches ONLY glm-5.3; glm-5.4 matches ONLY glm-5.4; missing effort rejected.
+        let m53 = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "glm-5.3"},
+                "platform": p_discovered,
+            }),
+        )
+        .unwrap();
+        assert_eq!(m53["match_result"]["match_state"], "unique_match");
+        assert_eq!(
+            m53["match_result"]["unique"]["selection"],
+            "fixture/glm-5.3"
+        );
+
+        let bad_effort = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "effort": "high"},
+                "platform": p_discovered,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bad_effort["match_result"]["match_state"],
+            "effort_unsupported"
+        );
+        assert!(bad_effort["match_result"]["unique"].is_null());
+
+        // 2. Truncated or timed-out discovery MUST NEVER claim unique_match or no_match!
+        let mut p_trunc = platform_one.clone();
+        p_trunc["discovery"] = json!([{
+            "alias": "pi-primary",
+            "harness": "pi",
+            "source_ref": src_a,
+            "response": {
+                "harness": "pi",
+                "scope": "partial",
+                "truncated": true,
+                "reason": "discovery_truncated",
+                "observed_ms": now_ms(),
+                "verified_ms": null,
+                "models": pi_models,
+            }
+        }]);
+        let trunc_res = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "refresh": true},
+                "platform": p_trunc,
+            }),
+        )
+        .unwrap();
+        assert_eq!(trunc_res["incomplete"], true);
+        assert_eq!(
+            trunc_res["match_result"]["match_state"],
+            "uncertain_incomplete_discovery"
+        );
+        assert!(trunc_res["match_result"]["unique"].is_null());
+
+        // 3. Multi-source ambiguity when two available Pi sources both offer the same model.
+        let p_two = json!({
+            "installed": ["pi"],
+            "sources": [
+                {"alias": "pi-a", "harness": "pi", "available": true, "source_ref": src_a},
+                {"alias": "pi-b", "harness": "pi", "available": true, "source_ref": src_b},
+            ],
+            "discovery": [
+                {"alias": "pi-a", "harness": "pi", "source_ref": src_a, "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}},
+                {"alias": "pi-b", "harness": "pi", "source_ref": src_b, "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}},
+            ]
+        });
+        let ambig = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "refresh": true},
+                "platform": p_two,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ambig["match_result"]["match_state"],
+            "ambiguous_multiple_sources"
+        );
+        assert!(ambig["match_result"]["unique"].is_null());
+
+        // Explicit missing account never silently falls back to another source!
+        let missing_acc_plan = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "account": "no-such-acct", "query": "GLM5.3 Flash"},
+                "platform": platform_one,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_acc_plan["model_discovery"]["targets"][0]["unavailable"],
+            "model_source_unavailable"
+        );
+
+        // 4. Stale/disappeared source on pass 2 is rejected as model_source_unavailable.
+        let p_gone = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": [{
+                "alias": "pi-primary",
+                "harness": "pi",
+                "source_ref": src_a,
+                "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}
+            }]
+        });
+        let gone_res = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "refresh": true},
+                "platform": p_gone,
+            }),
+        )
+        .unwrap();
+        assert_eq!(gone_res["incomplete"], true);
+        assert_eq!(
+            gone_res["match_result"]["match_state"],
+            "uncertain_incomplete_discovery"
+        );
+
+        // 5. Scene unsupported (agy_snapshot_requires_gemini).
+        let p_scene = json!({
+            "installed": ["agy"],
+            "sources": [],
+            "discovery": [{
+                "alias": "host login",
+                "harness": "agy",
+                "source_ref": Value::Null,
+                "response": {"harness":"agy","scope":"unsupported","truncated":false,"reason":"agy_snapshot_requires_gemini","observed_ms":now_ms(),"verified_ms":null,"models":[]}
+            }]
+        });
+        let scene_res = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "agy", "scene": "snapshot", "query": "gemini-3.1-pro"},
+                "platform": p_scene,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            scene_res["match_result"]["match_state"],
+            "scene_unsupported"
+        );
+
+        // 6. Ordinary team member cannot use models discovery.
+        let model_v = models::version(db).unwrap();
+        models::write_model(db,&json!({"action":"create","version":model_v,"profile_id":"chat","name":"Chat","harness":"pi","model":"fixture/bench","request_id":"m59-chat"})).unwrap();
+        profile::bind(db,&json!({"action":"personal.bind","scope":"default","version":0,"binding":{"profile_id":"chat","revision":1},"request_id":"m59-org"})).unwrap();
+        let to = json!(address::person(db, "8382").unwrap().address);
+        let fp = list(db, &json!({"to": to})).unwrap()["model"]["fingerprint"].clone();
+        let member_req = json!({"action":"personal.send","to":to,"text":"models","request_id":"nonsec-models","fingerprint":fp});
+        begin(db, &member_req).unwrap();
+        launch(db, "nonsec-models").unwrap();
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({"request_id":"nonsec-models","actor":"8382","tool":"chat_lookup","args":{"view":"models","discover":true}})
+            )
+            .unwrap_err()
+            .code(),
+            "outside_appointment"
+        );
+    }
+
+    #[test]
+    fn models_view_marks_incomplete_when_sources_exceed_target_limit_and_budgets_large_responses() {
+        let s = store();
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // 1. 10 available Pi sources (> MAX_TARGETS=8): pass 1 reports omitted_targets=2,
+        // pass 2 marks incomplete=true and refuses to claim unique_match.
+        let sources: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "alias": format!("pi-src-{i}"),
+                    "harness": "pi",
+                    "available": true,
+                    "source_ref": {"kind": "private", "source_id": format!("src-{i}"), "revision": 1},
+                })
+            })
+            .collect();
+        let platform_many = json!({"installed": ["pi"], "sources": sources});
+        let req = message(db, "m60-trunc-targets");
+        begin(db, &req).unwrap();
+        launch(db, "m60-trunc-targets").unwrap();
+
+        let plan = requests::tool(
+            db,
+            &json!({
+                "request_id": "m60-trunc-targets",
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash"},
+                "platform": platform_many,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            plan["model_discovery"]["targets"].as_array().unwrap().len(),
+            8
+        );
+        assert_eq!(plan["model_discovery"]["omitted_targets"], 2);
+
+        let entries: Vec<Value> = (0..8)
+            .map(|i| {
+                let models = if i == 0 {
+                    json!([{"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":true,"effort":{"kind":"parameter","levels":["low","medium","high"]}}])
+                } else {
+                    json!([])
+                };
+                json!({
+                    "alias": format!("pi-src-{i}"),
+                    "harness": "pi",
+                    "source_ref": {"kind": "private", "source_id": format!("src-{i}"), "revision": 1},
+                    "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":models}
+                })
+            })
+            .collect();
+        let pass2 = requests::tool(
+            db,
+            &json!({
+                "request_id": "m60-trunc-targets",
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash"},
+                "platform": {
+                    "installed": ["pi"],
+                    "sources": platform_many["sources"],
+                    "discovery": {"entries": entries, "omitted_targets": 2},
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(pass2["incomplete"], true);
+        assert_eq!(pass2["omitted_targets"], 2);
+        assert_eq!(
+            pass2["match_result"]["match_state"],
+            "uncertain_incomplete_discovery"
+        );
+        assert!(pass2["match_result"]["unique"].is_null());
+
+        // 2. Large saved catalog (30 profiles) + 8 sources x 24 models stays under 24 KiB.
+        for i in 0..30 {
+            let v = models::version(db).unwrap();
+            models::write_model(
+                db,
+                &json!({
+                    "action": "create",
+                    "version": v,
+                    "profile_id": format!("large-prof-{i:02}"),
+                    "name": format!("Large Profile Display Name Number {i:02}"),
+                    "harness": "pi",
+                    "model": format!("fixture/large-model-variant-{i:02}"),
+                    "request_id": format!("m60-large-{i}"),
+                }),
+            )
+            .unwrap();
+        }
+        let big_models: Vec<Value> = (0..24)
+            .map(|j| {
+                json!({
+                    "provider": "fixture-provider",
+                    "id": format!("long-discovered-model-identifier-{j:02}"),
+                    "display_name": format!("Long Discovered Model Display Name {j:02}"),
+                    "selection": format!("fixture-provider/long-discovered-model-identifier-{j:02}"),
+                    "current": j == 0,
+                    "effort": {"kind":"parameter","levels":["low","medium","high"]},
+                })
+            })
+            .collect();
+        let big_entries: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({
+                    "alias": format!("pi-src-{i}"),
+                    "harness": "pi",
+                    "source_ref": {"kind": "private", "source_id": format!("src-{i}"), "revision": 1},
+                    "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":big_models}
+                })
+            })
+            .collect();
+        let big_res = requests::tool(
+            db,
+            &json!({
+                "request_id": "m60-trunc-targets",
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "discover": true, "refresh": true},
+                "platform": {
+                    "installed": ["pi"],
+                    "sources": platform_many["sources"],
+                    "discovery": {"entries": big_entries, "omitted_targets": 0},
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(big_res["state"], "verified");
+        assert!(big_res.to_string().len() <= 24576);
+        assert_eq!(big_res["total"], 30);
+        assert!(big_res["saved_profiles_omitted"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn open_matters_track_failures_prefer_over_old_plan_and_survive_model_switch() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            for mut r in [
+                json!({"action":"enable"}),
+                json!({"action":"join","agent":"8381","harness":"codex"}),
+                json!({"action":"leader","agent":"8381"}),
+            ] {
+                let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+                r["version"] = json!(Board::load(&tx, &p).unwrap().version);
+                r["request_id"] = json!(mint_random_hex(8).unwrap());
+                Store::work_tx(&tx, "beta", "0", &r, None).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // 1. Small talk creates zero open matters.
+        let small = message(db, "m60-smalltalk");
+        begin(db, &small).unwrap();
+        launch(db, "m60-smalltalk").unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m60-smalltalk","attempt":1,"answer":"你好！"}),
+        )
+        .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM chat_open_matters", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // 2. Create & approve an older staffing plan on alpha with an available saved profile.
+        let v = models::version(db).unwrap();
+        models::write_model(
+            db,
+            &json!({
+                "action":"create","version":v,"profile_id":"pi-ok","name":"Pi Ok",
+                "harness":"pi","model":"fixture/glm-5.3","request_id":"m60-prof-ok"
+            }),
+        )
+        .unwrap();
+        let platform = json!({"installed":["pi"],"sources":[]});
+        let p1_req = message(db, "m60-plan-alpha");
+        begin(db, &p1_req).unwrap();
+        launch(db, "m60-plan-alpha").unwrap();
+        let waiting = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-plan-alpha","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"fixture/glm-5.3"},
+                "platform":platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(waiting["state"], "waiting");
+        let plan_req_id = waiting["request"].as_str().unwrap().to_owned();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m60-plan-alpha","attempt":1,"answer":"请确认"}),
+        )
+        .unwrap();
+        // Approve & complete via a mock done state on the open matter by cancelling or marking done.
+        let auth = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":plan_req_id,"revision":1,"decision":"approve"}),
+        )
+        .unwrap();
+        assert_eq!(auth["state"], "executing");
+        // Mark request done via perform path? Simpler: check open matter recorded as waiting_decision, then cancel -> cancelled, OR simulate a completed older plan!
+        db.execute(
+            "UPDATE chat_requests SET state='done', receipt=?1 WHERE id=?2",
+            params![
+                json!({"state":"done","id":plan_req_id,"revision":1,"result":{"kind":"staffing","added":1}}).to_string(),
+                plan_req_id
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_open_matters SET state='done', updated_ms=updated_ms-5000 WHERE request_id=?",
+            [&plan_req_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE personal_turns SET status='done', body=json_remove(body,'$.waiting') WHERE request_id='m60-plan-alpha'",
+            [],
+        )
+        .unwrap();
+
+        let fail_platform = json!({"installed":["pi"],"sources":[],"discovery":[]});
+        // 3. First failed proposal (standalone projectless, no compatible profile) records open matter.
+        let mut f1 = message(db, "m60-fail-standalone");
+        f1["text"] = json!("先单招一个用 Pi GLM5.3 Flash 的人");
+        begin(db, &f1).unwrap();
+        launch(db, "m60-fail-standalone").unwrap();
+        let fail1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":fail_platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(fail1["state"], "unavailable");
+        assert_eq!(fail1["reason"], "no_compatible_profile");
+        let matter1_id = fail1["matter_id"].as_str().unwrap().to_owned();
+
+        // 4. Second failed proposal on project beta coexists alongside standalone matter.
+        let fail2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"beta","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":fail_platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(fail2["state"], "unavailable");
+        let matter2_id = fail2["matter_id"].as_str().unwrap().to_owned();
+        assert_ne!(matter1_id, matter2_id);
+
+        // 5. chat_follow(action="status") without request prefers the newer unapproved open matter
+        // over the older approved plan!
+        let status = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(status["state"], "verified");
+        assert_eq!(status["kind"], "open_matter");
+        assert_eq!(status["matter"]["matter_id"], matter2_id);
+        assert_eq!(status["matter"]["last_reason"], "no_compatible_profile");
+
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m60-fail-standalone","attempt":1,"answer":"缺少匹配实例"}),
+        )
+        .unwrap();
+
+        // 6. Switch secretary's model (creates brand new session) and verify open_matters survives,
+        // reports multiple_open_same_kind, flags stale_project_instance after beta is recreated,
+        // and cross-session chat_follow(action="status", request=old_plan) still works.
+        db.execute(
+            "UPDATE project_instances SET uid='beta-recreated-uid' WHERE project='beta'",
+            [],
+        )
+        .unwrap();
+        s.secretary(&json!({"action":"profile","role":"secretary","profile":{"harness":"pi","model":"fixture/other-model"},"version":1}))
+            .unwrap();
+        let db = &s.db;
+        let after_switch = message(db, "m60-after-switch");
+        begin(db, &after_switch).unwrap();
+        let launched = launch(db, "m60-after-switch").unwrap();
+        let om = &launched["open_matters"];
+        assert_eq!(om["open"].as_array().unwrap().len(), 2);
+        assert_eq!(om["multiple_open_same_kind"], json!(["staffing"]));
+        let beta_matter = om["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["matter_id"] == matter2_id)
+            .unwrap();
+        assert_eq!(beta_matter["stale_project_instance"], true);
+
+        // Cross-session status of older completed plan still succeeds.
+        let old_status = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","request":plan_req_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(old_status["state"], "verified");
+        assert_eq!(old_status["status"], "done");
+        assert_eq!(old_status["result"]["added"], 1);
+
+        // Dismiss standalone open matter with optimistic revision check.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"dismiss","matter_id":matter1_id,"revision":99}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "stale_matter_revision"
+        );
+        let dismissed = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","matter_id":matter1_id,"revision":1}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed["status"], "cancelled");
+
+        // PR #218 P2: dismissed/cancelled matters are returned by status=cancelled & explicit matter_id status.
+        let cancelled_list = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"matters","status":"cancelled"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(cancelled_list["closed"].as_array().unwrap().len(), 1);
+        assert_eq!(cancelled_list["closed"][0]["matter_id"], matter1_id);
+        let dismissed_status = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","matter_id":matter1_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed_status["state"], "verified");
+        assert_eq!(dismissed_status["closed"][0]["matter_id"], matter1_id);
+
+        let listed = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"matters","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(listed["open"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["open"][0]["matter_id"], matter2_id);
+    }
+
+    #[test]
+    fn history_lookup_recalls_older_turns_without_leaking_restricted_replies_or_other_contacts() {
+        let mut s = store();
+        team(&mut s, "gamma");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // Turn 1: restricted turn (made a lookup call) with a sensitive reply string.
+        let mut t1 = message(db, "hist-t1");
+        t1["text"] = json!("帮我查一下早期关键词 ALPHA-EARLY 的情况");
+        begin(db, &t1).unwrap();
+        launch(db, "hist-t1").unwrap();
+        let l1 = requests::tool(
+            db,
+            &json!({"request_id":"hist-t1","actor":actor,"tool":"chat_lookup","args":{"view":"projects"}}),
+        )
+        .unwrap();
+        assert_eq!(l1["state"], "verified");
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"hist-t1","attempt":1,"answer":"SECRET-RESTRICTED-REPLY-XYZ"}),
+        )
+        .unwrap();
+
+        // Add 14 more plain turns so turn 1 falls outside the 12-turn rolling window.
+        for i in 2..=15 {
+            let key = format!("hist-t{i}");
+            let mut req = message(db, &key);
+            req["text"] = json!(format!("普通闲聊第 {i} 轮"));
+            begin(db, &req).unwrap();
+            launch(db, &key).unwrap();
+            finish(
+                db,
+                &json!({"action":"personal.finish","request_id":key,"attempt":1,"answer":format!("回复 {i}")}),
+            )
+            .unwrap();
+        }
+
+        // Add a turn for another contact (8382, already created by team()) so we can prove strict thread isolation.
+        let v = models::version(db).unwrap();
+        models::write_model(
+            db,
+            &json!({"action":"create","version":v,"profile_id":"chat","name":"Chat","harness":"pi","model":"fixture/bench","request_id":"hist-chat"}),
+        )
+        .unwrap();
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"default","version":0,"binding":{"profile_id":"chat","revision":1},"request_id":"hist-bind"}),
+        )
+        .unwrap();
+        let to_member = json!(address::person(db, "8382").unwrap().address);
+        let mfp = list(db, &json!({"to": to_member})).unwrap()["model"]["fingerprint"].clone();
+        let mreq = json!({"action":"personal.send","to":to_member,"text":"OTHER-CONTACT-PRIVATE-MSG","request_id":"member-t1","fingerprint":mfp});
+        begin(db, &mreq).unwrap();
+        launch(db, "member-t1").unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"member-t1","attempt":1,"answer":"MEMBER-PRIVATE-REPLY"}),
+        )
+        .unwrap();
+
+        // Turn 16: rolling history has only 12 entries (missing hist-t1),
+        // while chat_lookup(view="history") retrieves hist-t1 directly with zero prompt.
+        let mut t16 = message(db, "hist-t16");
+        t16["text"] = json!("回顾一下最早那轮");
+        begin(db, &t16).unwrap();
+        let launched = launch(db, "hist-t16").unwrap();
+        assert_eq!(launched["history"].as_array().unwrap().len(), 12);
+        assert!(!launched["history"].to_string().contains("ALPHA-EARLY"));
+
+        let by_turn = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","turn":"hist-t1"}}),
+        )
+        .unwrap();
+        assert_eq!(by_turn["state"], "verified");
+        assert_eq!(by_turn["total"], 1);
+        assert_eq!(by_turn["items"][0]["turn"], "hist-t1");
+        assert!(by_turn["items"][0]["reply"].is_null());
+        assert_eq!(
+            by_turn["items"][0]["reply_withheld"],
+            "verifiable_references_only"
+        );
+        assert!(!by_turn.to_string().contains("SECRET-RESTRICTED-REPLY-XYZ"));
+
+        // Searching by restricted reply text returns 0 matches (no search oracle leak!).
+        let oracle = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","query":"SECRET-RESTRICTED-REPLY-XYZ"}}),
+        )
+        .unwrap();
+        assert_eq!(oracle["total"], 0);
+
+        // Searching by sanitized user prompt finds hist-t1, and never finds member-t1.
+        let by_query = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","query":"ALPHA-EARLY"}}),
+        )
+        .unwrap();
+        assert_eq!(by_query["total"], 1);
+        assert_eq!(by_query["items"][0]["turn"], "hist-t1");
+
+        let cross_contact = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","query":"OTHER-CONTACT-PRIVATE-MSG"}}),
+        )
+        .unwrap();
+        assert_eq!(cross_contact["total"], 0);
+
+        // Non-secretary cannot access history view.
+        let mreq2 = json!({"action":"personal.send","to":to_member,"text":"check","request_id":"member-t2","fingerprint":mfp});
+        begin(db, &mreq2).unwrap();
+        launch(db, "member-t2").unwrap();
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({"request_id":"member-t2","actor":"8382","tool":"chat_lookup","args":{"view":"history"}})
+            )
+            .unwrap_err()
+            .code(),
+            "outside_appointment"
+        );
+    }
+
+    #[test]
+    fn empty_catalog_staffing_supports_colloquial_discovery_explicit_choice_list_and_idempotent_profile_apply(
+    ) {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        assert_eq!(models::version(db).unwrap(), 0);
+        let src_ref = Value::Null;
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":false,"effort":{"kind":"parameter","levels":["low","medium","high"]}},
+            {"provider":"fixture","id":"glm-5.3","display_name":"glm-5.3","selection":"fixture/glm-5.3","current":true,"effort":{"kind":"parameter","levels":["low","medium","high"]}},
+            {"provider":"fixture","id":"glm-5.4","display_name":"glm-5.4","selection":"fixture/glm-5.4","current":false,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let platform_base = json!({
+            "installed": ["pi"],
+            "sources": [],
+        });
+        let platform_disc = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": {"entries": [{
+                "alias":"host login","harness":"pi","source_ref":src_ref,
+                "response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}
+            }], "omitted_targets": 0}
+        });
+
+        // 1. Empty catalog + colloquial "GLM5.3 Flash": pass 1 requests discovery, pass 2 proposes consolidated plan with 0 DB writes.
+        let mut req1 = message(db, "m61-t1");
+        req1["text"] = json!("给 alpha 新招一个用 Pi、GLM5.3 Flash 的人");
+        begin(db, &req1).unwrap();
+        launch(db, "m61-t1").unwrap();
+        let pass1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"GLM5.3 Flash"},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        assert!(pass1["model_discovery"]["targets"].is_array());
+        let pass2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"GLM5.3 Flash"},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(pass2["state"], "waiting");
+        // Preview MUST NOT write any profile or agent!
+        assert_eq!(models::version(db).unwrap(), 0);
+        let draft1_id = pass2["request"].as_str().unwrap().to_owned();
+        let draft1 =
+            requests::inspect(db, &json!({"action":"personal.request","id":draft1_id})).unwrap();
+        assert_eq!(
+            draft1["effect"]["create_profiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            draft1["effect"]["create_profiles"][0]["model"],
+            "fixture/glm-5.3-flash"
+        );
+        assert_eq!(
+            draft1["effect"]["create_profiles"][0]["account"],
+            "host login"
+        );
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t1","attempt":1,"answer":"请核对"})).unwrap();
+
+        // 2. Human edits draft1 with "先新建，我选吧" -> choose_model=true ALWAYS returns versioned choice list annotating Flash.
+        let edited = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":draft1_id,"revision":1,"decision":"edit","text":"先新建，我选吧"}),
+        )
+        .unwrap();
+        assert_eq!(edited["state"], "superseded");
+        launch_round(db, "m61-t1", Some(1)).unwrap();
+        let choose = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"GLM5.3 Flash","choose_model":true},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(choose["state"], "waiting");
+        let q_id = choose["request"].as_str().unwrap().to_owned();
+        let q = requests::inspect(db, &json!({"action":"personal.request","id":q_id})).unwrap();
+        assert_eq!(q["kind"], "question");
+        let list_version = q["list_version"].as_str().unwrap().to_owned();
+        assert!(list_version.starts_with("ml-"));
+        let opts = q["choice_options"].as_array().unwrap();
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0]["selection"], "fixture/glm-5.3-flash");
+        assert_eq!(opts[0]["mentioned"], true);
+        assert!(q["choices"][0].as_str().unwrap().contains("上次提及"));
+        let second_ref = opts[1]["candidate_ref"].as_str().unwrap().to_owned();
+        let second_sel = opts[1]["selection"].as_str().unwrap().to_owned();
+        assert_ne!(second_sel, "fixture/glm-5.3-flash");
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t1","attempt":2,"answer":"请选模型"})).unwrap();
+
+        // 3. Human picks option #2 -> records selected_option & list_version, ZERO DB writes!
+        let ans = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q_id,"revision":2,"decision":"answer","choices":[2]}),
+        )
+        .unwrap();
+        assert_eq!(ans["state"], "answered");
+        assert_eq!(models::version(db).unwrap(), 0);
+        let resumed = launch_round(db, "m61-t1", Some(2)).unwrap();
+        assert_eq!(
+            resumed["continuation"]["selected_option"]["candidate_ref"],
+            second_ref
+        );
+        assert_eq!(resumed["continuation"]["list_version"], list_version);
+
+        // Stale choice_list_version triggers a refreshed choice list instead of silently applying.
+        let stale = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":second_ref,"choice_list_version":"ml-stale000000"},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(stale["state"], "waiting");
+        let stale_q = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":stale["request"]}),
+        )
+        .unwrap();
+        assert_eq!(stale_q["kind"], "question");
+        assert!(stale_q["question"].as_str().unwrap().contains("refreshed"));
+        // Cancel stale question cleanly so we can submit the valid versioned choice.
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t1","attempt":3,"answer":"已刷新"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":stale["request"],"revision":3,"decision":"cancel"}),
+        )
+        .unwrap();
+
+        // 4. Fresh turn submitting valid candidate_ref + choice_list_version produces consolidated review,
+        // and approving executes multi-pass profile creation + agent issuance + team join idempotently!
+        let mut req2 = message(db, "m61-t2");
+        req2["text"] = json!("就第二个");
+        begin(db, &req2).unwrap();
+        launch(db, "m61-t2").unwrap();
+        let draft2_wait = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t2","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":second_ref,"choice_list_version":list_version},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(draft2_wait["state"], "waiting");
+        assert_eq!(models::version(db).unwrap(), 0);
+        let draft2_id = draft2_wait["request"].as_str().unwrap().to_owned();
+        let draft2 =
+            requests::inspect(db, &json!({"action":"personal.request","id":draft2_id})).unwrap();
+        assert_eq!(draft2["effect"]["create_profiles"][0]["model"], second_sel);
+        let new_agent_id = draft2["effect"]["people"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let new_profile_id = draft2["effect"]["create_profiles"][0]["profile_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t2","attempt":1,"answer":"请确认"})).unwrap();
+
+        // Approve draft2 -> Pass 1 saves profile & asks to issue agent; Pass 2 issues agent; Pass 3 joins team!
+        let auth = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":draft2_id,"revision":1,"decision":"approve"}),
+        )
+        .unwrap();
+        assert_eq!(auth["state"], "executing");
+        // Pass 1 (without platform["discovery"] — executing re-entry must not require external discovery!).
+        let p1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p1["issue"]["id"], new_agent_id);
+        // Profile is now saved ONCE!
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+        assert_eq!(
+            models::list(&s.db, 1).unwrap()["profiles"][0]["profile_id"],
+            new_profile_id
+        );
+        // Simulate crash & retry of Pass 1 (still before issue): MUST NOT duplicate profile or fail on catalog version!
+        let p1_retry = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p1_retry["issue"]["id"], new_agent_id);
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+
+        // Pass 2: issue agent!
+        let p2 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"phase":"issue","issue_id":new_agent_id,
+                    "token_hash":sha256_hex("tok"),"credentials_path":"/unused/cred.json",
+                    "platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p2["id"], new_agent_id);
+
+        // Pass 3: confirm & join team!
+        let p3 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[new_agent_id],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p3["state"], "done");
+        assert_eq!(p3["result"]["created"], 1);
+        assert_eq!(p3["result"]["joined"], 1);
+        assert_eq!(
+            p3["result"]["profiles_created"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            p3["result"]["profiles_created"][0]["profile_id"],
+            new_profile_id
+        );
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+        assert_eq!(
+            models::list(&s.db, 1).unwrap()["profiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Replay after done returns exact same receipt without re-executing!
+        let replay = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[new_agent_id],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(replay["state"], "done");
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+    }
+
+    #[test]
+    fn candidate_ref_reusing_saved_profile_approves_without_discovery_and_independent_drafts_do_not_supersede(
+    ) {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        // Pre-save a profile matching fixture/glm-5.3-flash.
+        models::write_model(
+            db,
+            &json!({
+                "action":"create","version":0,"profile_id":"saved-flash","name":"Saved Flash",
+                "harness":"pi","model":"fixture/glm-5.3-flash","request_id":"m61-saved-flash"
+            }),
+        )
+        .unwrap();
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":true,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let platform_base = json!({"installed":["pi"],"sources":[]});
+        let platform_disc = json!({
+            "installed":["pi"],"sources":[],
+            "discovery":{"entries":[{
+                "alias":"host login","harness":"pi","source_ref":Value::Null,
+                "response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}
+            }],"omitted_targets":0}
+        });
+
+        // 1. User runs choose_model=true even though saved-flash exists -> picks option 1 -> plan reuses saved-flash (no create_profiles).
+        let req1 = message(db, "m61-saved-t1");
+        begin(db, &req1).unwrap();
+        launch(db, "m61-saved-t1").unwrap();
+        let q_wait = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-saved-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","choose_model":true},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        let q = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":q_wait["request"]}),
+        )
+        .unwrap();
+        let cref = q["choice_options"][0]["candidate_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let lv = q["list_version"].as_str().unwrap().to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-saved-t1","attempt":1,"answer":"请选"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q["id"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch_round(db, "m61-saved-t1", Some(1)).unwrap();
+        let plan_wait = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-saved-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":cref,"choice_list_version":lv},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        let plan_id = plan_wait["request"].as_str().unwrap().to_owned();
+        let plan =
+            requests::inspect(db, &json!({"action":"personal.request","id":plan_id})).unwrap();
+        assert!(plan["effect"].get("create_profiles").is_none());
+        assert_eq!(
+            plan["effect"]["people"][0]["runtime"]["binding"]["profile_id"],
+            "saved-flash"
+        );
+        let new_id = plan["effect"]["people"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-saved-t1","attempt":2,"answer":"请确认"})).unwrap();
+
+        // Approve & execute WITHOUT platform["discovery"] -> MUST succeed cleanly (no plan_conditions_changed)!
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":plan_id,"revision":2,"decision":"approve"}),
+        )
+        .unwrap();
+        let p1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":plan_id,"platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p1["issue"]["id"], new_id);
+        let p2 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":plan_id,"phase":"issue","issue_id":new_id,
+                    "token_hash":sha256_hex("tok2"),"credentials_path":"/unused/cred2.json",
+                    "platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p2["id"], new_id);
+        let p3 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":plan_id,"platform":platform_base,"confirmed":[new_id],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p3["state"], "done");
+        assert_eq!(p3["result"]["created"], 1);
+        assert_eq!(p3["result"]["joined"], 1);
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+
+        // 2. Two independent standalone hiring drafts in separate turns MUST NOT supersede each other.
+        let db = &s.db;
+        let r_a = message(db, "m61-indep-a");
+        begin(db, &r_a).unwrap();
+        launch(db, "m61-indep-a").unwrap();
+        let w_a = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-indep-a","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        let id_a = w_a["request"].as_str().unwrap().to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-indep-a","attempt":1,"answer":"方案A"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":id_a,"revision":1,"decision":"defer"}),
+        )
+        .unwrap();
+
+        let r_b = message(db, "m61-indep-b");
+        begin(db, &r_b).unwrap();
+        launch(db, "m61-indep-b").unwrap();
+        let w_b = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-indep-b","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        let id_b = w_b["request"].as_str().unwrap().to_owned();
+        assert_ne!(id_a, id_b);
+        let req_a_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":id_a})).unwrap();
+        assert_eq!(req_a_after["state"], "deferred");
+        let req_b_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":id_b})).unwrap();
+        assert!(req_b_after.get("replaces").is_none());
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m61-indep-b","attempt":1,"answer":"方案B"}),
+        )
+        .unwrap();
+
+        // 3. PR #220 P2 regression: a profile named "GLM5.3 Flash" whose actual model is
+        // "fixture/glm-5.4" MUST NOT match a model query for "GLM5.3 Flash".
+        let ver = models::version(db).unwrap();
+        models::write_model(
+            db,
+            &json!({
+                "action":"create","version":ver,"profile_id":"misleading-name","name":"GLM5.3 Flash",
+                "harness":"pi","model":"fixture/glm-5.4","request_id":"m63-misleading"
+            }),
+        )
+        .unwrap();
+        let req_c = message(db, "m63-misleading-check");
+        begin(db, &req_c).unwrap();
+        launch(db, "m63-misleading-check").unwrap();
+        let lookup_res = requests::tool(
+            db,
+            &json!({
+                "request_id":"m63-misleading-check","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"models","harness":"pi","query":"GLM5.3 Flash","discover":false},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        let matched_ids: Vec<&str> = lookup_res["match_result"]["saved_matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["profile"].as_str())
+            .collect();
+        assert_eq!(matched_ids, vec!["saved-flash"]);
+    }
+
+    #[test]
+    fn open_matters_never_exposes_local_paths_from_choices_or_completed_steps() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+
+        let req1 = message(db, "m63-path-1");
+        begin(db, &req1).unwrap();
+        let turn1 = launch(db, "m63-path-1").unwrap();
+        matters::record_proposal_outcome(
+            db,
+            &turn1,
+            "chat_import",
+            &json!({"project": "alpha"}),
+            matters::ProposalOutcome::Clarifying {
+                request_id: "CR-LOCAL-CHOICE".into(),
+                question: json!({
+                    "question": "请选择本机来源",
+                    "local_choices": true,
+                    "choices": ["/home/alice/secret-repo-a", "/home/alice/secret-repo-b"]
+                }),
+                project: None,
+            },
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m63-path-1","attempt":1,"answer":"请选择来源"}),
+        )
+        .unwrap();
+
+        let req2 = message(db, "m63-path-2");
+        begin(db, &req2).unwrap();
+        let turn2 = launch(db, "m63-path-2").unwrap();
+        matters::record_proposal_outcome(
+            db,
+            &turn2,
+            "chat_delivery",
+            &json!({"project": "alpha"}),
+            matters::ProposalOutcome::Planned {
+                request_id: "CR-DELIVERY-DONE".into(),
+                review_id: "RV-DELIVERY-1".into(),
+                effect: json!({"kind": "delivery", "target": {"project": "alpha"}}),
+                project: None,
+                replaces: None,
+            },
+        )
+        .unwrap();
+        matters::sync_decision(
+            db,
+            &json!({"id": "CR-DELIVERY-DONE", "revision": 1}),
+            "done",
+            &json!({
+                "completed": [{"kind": "delivery", "destination": "/home/alice/private-output.tar"}],
+                "result": {"delivery": "DLV-1", "status": "SUCCEEDED", "method": "archive"}
+            }),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m63-path-2","attempt":1,"answer":"交付完成"}),
+        )
+        .unwrap();
+
+        let req3 = message(db, "m63-path-3");
+        begin(db, &req3).unwrap();
+        let turn3 = launch(db, "m63-path-3").unwrap();
+        let wire = turn3["open_matters"].to_string();
+        assert!(!wire.contains("/home/alice"), "local path leaked: {wire}");
+        assert!(!wire.contains("secret-repo"), "local repo leaked: {wire}");
+        assert!(
+            !wire.contains("private-output.tar"),
+            "delivery path leaked: {wire}"
+        );
+        assert_eq!(
+            turn3["open_matters"]["open"][0]["option_order"],
+            json!([
+                {"ordinal": 1, "local_choice": true},
+                {"ordinal": 2, "local_choice": true}
+            ])
+        );
+        assert_eq!(
+            turn3["open_matters"]["recent_done"][0]["receipt_ref"]["completed_steps"],
+            1
+        );
+        assert!(turn3["open_matters"]["recent_done"][0]["receipt_ref"]
+            .get("completed")
+            .is_none());
+    }
+
+    #[test]
+    fn independent_choose_model_requests_do_not_supersede_prior_deferred_draft_and_models_pagination_ignores_discovery_timestamps(
+    ) {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":false,"effort":{"kind":"parameter","levels":["low","high"]}},
+            {"provider":"fixture","id":"glm-5.3","display_name":"glm-5.3","selection":"fixture/glm-5.3","current":true,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let disc_at = |ts: i64| {
+            json!({
+                "installed": ["pi"],
+                "sources": [],
+                "discovery": {"entries": [{
+                    "alias":"host login","harness":"pi","source_ref":Value::Null,
+                    "response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":ts,"verified_ms":null,"models":pi_models}
+                }], "omitted_targets": 0}
+            })
+        };
+
+        // 1. Two independent choose_model requests in the same session + project with identical options:
+        //    completing the second choice MUST NOT supersede the first deferred draft.
+        let r1 = message(db, "p2-choose-1");
+        begin(db, &r1).unwrap();
+        launch(db, "p2-choose-1").unwrap();
+        let q1_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","choose_model":true},
+                "platform":disc_at(1000)
+            }),
+        )
+        .unwrap();
+        let q1 = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":q1_w["request"]}),
+        )
+        .unwrap();
+        let lv1 = q1["list_version"].as_str().unwrap().to_owned();
+        let ref1 = q1["choice_options"][0]["candidate_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-1","attempt":1,"answer":"选1"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q1["id"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch_round(db, "p2-choose-1", Some(1)).unwrap();
+        let d1_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":ref1,"choice_list_version":lv1},
+                "platform":disc_at(1001)
+            }),
+        )
+        .unwrap();
+        let d1_id = d1_w["request"].as_str().unwrap().to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-1","attempt":2,"answer":"草案1"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":d1_id,"revision":2,"decision":"defer"}),
+        )
+        .unwrap();
+
+        let r2 = message(db, "p2-choose-2");
+        begin(db, &r2).unwrap();
+        launch(db, "p2-choose-2").unwrap();
+        let q2_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-2","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","choose_model":true},
+                "platform":disc_at(1002)
+            }),
+        )
+        .unwrap();
+        let q2 = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":q2_w["request"]}),
+        )
+        .unwrap();
+        let lv2 = q2["list_version"].as_str().unwrap().to_owned();
+        assert_ne!(
+            lv1, lv2,
+            "independent choice lists must not share a version token"
+        );
+        let ref2 = q2["choice_options"][0]["candidate_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-2","attempt":1,"answer":"选2"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q2["id"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch_round(db, "p2-choose-2", Some(1)).unwrap();
+        let d2_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-2","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":ref2,"choice_list_version":lv2},
+                "platform":disc_at(1003)
+            }),
+        )
+        .unwrap();
+        let d2_id = d2_w["request"].as_str().unwrap().to_owned();
+        assert_ne!(d1_id, d2_id);
+        let d1_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":d1_id})).unwrap();
+        assert_eq!(
+            d1_after["state"], "deferred",
+            "independent second hiring request must not supersede deferred draft 1"
+        );
+        let d2_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":d2_id})).unwrap();
+        assert!(d2_after.get("replaces").is_none());
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-2","attempt":2,"answer":"草案2"})).unwrap();
+
+        // 2. Multi-page view='models' with discover=true MUST keep pagination cursor valid
+        //    even when discovery returns a fresher observed_ms on page 2.
+        for i in 0..14 {
+            let v = models::version(db).unwrap();
+            models::write_model(
+                db,
+                &json!({
+                    "action":"create","version":v,
+                    "profile_id":format!("pi-page-{i:02}"),
+                    "name":format!("Pi Page {i:02}"),
+                    "harness":"pi","model":format!("fixture/m-{i:02}"),
+                    "request_id":format!("p2-page-prof-{i:02}")
+                }),
+            )
+            .unwrap();
+        }
+        let r3 = message(db, "p2-models-page");
+        begin(db, &r3).unwrap();
+        launch(db, "p2-models-page").unwrap();
+        let page1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-models-page","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"models","harness":"pi","discover":true},
+                "platform":disc_at(2000)
+            }),
+        )
+        .unwrap();
+        assert_eq!(page1["state"], "verified");
+        let cursor = page1["cursor"].clone();
+        assert!(
+            cursor.is_object(),
+            "expected cursor for 14 saved profiles: {page1}"
+        );
+        let page2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-models-page","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"models","harness":"pi","discover":true,"cursor":cursor},
+                "platform":disc_at(9999)
+            }),
+        )
+        .unwrap();
+        assert_eq!(page2["state"], "verified");
+        assert_eq!(page1["items"].as_array().unwrap().len(), 12);
+        assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"p2-models-page","attempt":1,"answer":"分页完成"}),
+        )
+        .unwrap();
+
+        // 3. Expired or revoked plan matters can be dismissed cleanly while active drafts cannot.
+        let r4 = message(db, "p2-expire-dismiss");
+        begin(db, &r4).unwrap();
+        launch(db, "p2-expire-dismiss").unwrap();
+        let w4 = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-expire-dismiss","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"fixture/m-00"},
+                "platform":json!({"installed":["pi"],"sources":[]})
+            }),
+        )
+        .unwrap();
+        let req4_id = w4["request"].as_str().unwrap().to_owned();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"p2-expire-dismiss","attempt":1,"answer":"请核对"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":req4_id,"revision":1,"decision":"defer"}),
+        )
+        .unwrap();
+        let matter4_id: String = db
+            .query_row(
+                "SELECT id FROM chat_open_matters WHERE request_id=?",
+                [&req4_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let r5 = message(db, "p2-expire-check");
+        begin(db, &r5).unwrap();
+        launch(db, "p2-expire-check").unwrap();
+        // Still active -> dismiss MUST fail with use_withdraw_for_active_request.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id":"p2-expire-check","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"dismiss","matter_id":matter4_id}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "use_withdraw_for_active_request"
+        );
+        // Expire the pending request -> syncs matter to open and allows dismissal.
+        db.execute(
+            "UPDATE chat_requests SET expires_ms=1 WHERE id=?",
+            [&req4_id],
+        )
+        .unwrap();
+        requests::expire(db).unwrap();
+        let after_exp: (String, i64) = db
+            .query_row(
+                "SELECT state, revision FROM chat_open_matters WHERE id=?",
+                [&matter4_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after_exp.0, "open");
+        let dismissed = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-expire-check","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","matter_id":matter4_id,"revision":after_exp.1}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed["status"], "cancelled");
+
+        // Even if a waiting_decision matter's request became revoked without expire(), dismiss succeeds.
+        db.execute(
+            "UPDATE chat_requests SET state='revoked' WHERE id=?",
+            [&d1_id],
+        )
+        .unwrap();
+        let d1_matter_id: String = db
+            .query_row(
+                "SELECT id FROM chat_open_matters WHERE request_id=?",
+                [&d1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dismissed_revoked = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-expire-check","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","matter_id":d1_matter_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed_revoked["status"], "cancelled");
     }
 }

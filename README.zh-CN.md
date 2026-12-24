@@ -28,8 +28,8 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 全局把关与秘书跟进</strong><br/>
-      运行 <code>mpa</code> 打开中英双语终端面板，通过内置秘书交办目标和追踪事项，或通过 <code>/desk</code> 配对网页与手机客户端远程确认。
+      <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 全局把关与持续跟进的秘书</strong><br/>
+      运行 <code>mpa</code> 打开中英双语一对一首页：本机秘书可直查组织人员、分任职配置与宿主可发现模型（空实例目录亦可走完招聘与选型），跨重启追踪未结事项，同时保持项目正文严格受许可保护。终端内可用 <code>/desk</code> 切入工作台，或通过 HTTP <code>/desk</code> 配对网页与手机远程确认。
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>工程快照与一次性隔离工作区</strong><br/>
@@ -96,7 +96,7 @@
 ### 安装
 
 > [!IMPORTANT]
-> **升级到 0.6.0 前请先停写并核验备份。** 从 0.5.0 升级时，状态库最低写入版本从 47 升至 53，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本，在独立目录[预检和试恢复](docs/storage-preflight.zh-CN.md)。
+> **升级到 0.7.0 前请先停写并核验备份。** 从 0.6.0 升级时，状态库最低写入版本从 53 升至 54，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本，在独立目录[预检和试恢复](docs/storage-preflight.zh-CN.md)。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -485,6 +485,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
+| **M57–M63** | [联合验收记录与待验项](docs/acceptance-m57-m63.zh-CN.md) · [秘书对话接续、人事查询与招聘实施计划](docs/plan-m57-m63.zh-CN.md) · [权限边界](docs/plan-m57-m63.zh-CN.md#access) · [验收矩阵](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [验收记录与待验项](docs/acceptance-m50-m56.zh-CN.md) · [与 Agent 直接对话、按需授权和代办](docs/roadmap-m50-m56.zh-CN.md) · [实施计划](docs/plan-m50-m56.zh-CN.md) · [自主性验收](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [单机 Agent 团队协作路线图](docs/roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m43-m49.zh-CN.md) · [联合验收记录](docs/acceptance-m43-m49.zh-CN.md) |
 | **工单协作** | [写入与增权](docs/work-scope.zh-CN.md) · [候选与独立复验](docs/candidate-inspection.zh-CN.md) · [提交回执与接续](docs/work-interactive.zh-CN.md) · [本地执行与恢复](docs/local-execution.zh-CN.md) |
@@ -492,7 +493,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **M36–M42** | [秘书拟办、模型配置与分层工作看板路线图](docs/roadmap-m36-m42.zh-CN.md) · [实施计划](docs/plan-m36-m42.zh-CN.md) · [联合验收记录](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) · [联合验收](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
-| **版本记录与路线图** | [v0.6.0 发布与升级说明](docs/releases/v0.6.0.md) · [v0.5.0 发布与升级说明](docs/releases/v0.5.0.md) · [v0.4.0 发布与升级说明](docs/releases/v0.4.0.md) · [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
+| **版本记录与路线图** | [v0.7.0 发布与升级说明](docs/releases/v0.7.0.md) · [v0.6.0 发布与升级说明](docs/releases/v0.6.0.md) · [v0.5.0 发布与升级说明](docs/releases/v0.5.0.md) · [v0.4.0 发布与升级说明](docs/releases/v0.4.0.md) · [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
 
 ---

@@ -30,7 +30,7 @@ class Directory(Model):
             results = [r["functionResponse"] for m in req["contents"] for r in m["parts"]
                        if "functionResponse" in r]
             names = ["whoami", "chat_lookup"] if "whoami" in str(req) and "chat_lookup" in str(req) else []
-        follow = api.case == "platform" and "verified" in str(req) and "observed_ms" in str(req) and "items" in str(req)
+        follow = api.case == "platform" and '"coordination"' in str(req) and '"verified"' in str(req) and "observed_ms" in str(req)
         name, args = None, {}
         if names and not follow:
             if not results:
@@ -38,7 +38,8 @@ class Directory(Model):
             elif len(results) == 1:
                 assert api.owner in str(results[-1]) and "secretary" in str(results[-1])
                 api.identities += 1
-                name, args = "chat_lookup", dict(view="people")
+                view = "people" if api.case == "direct" else "coordination"
+                name, args = "chat_lookup", dict(view=view)
             else:
                 api.outcomes.append(str(results[-1]))
         text = "ACP-RESULT-" + api.case
@@ -100,26 +101,35 @@ def exercise(lab, kind, native):
         lab.service("secretary", "local")
         api.owner = lab.api("secretary", action="status")["agent_id"]
         with Terminal(lab).open("zh", 112, 36) as tty:
+            # First verify secretary direct directory view executes with zero native or platform prompts.
+            api.case = "direct"
+            say(tty, "Check staff directory")
+            tty.wait("ACP-RESULT-direct", absent=("正在回复", "宿主许可", "读取许可"), timeout=30)
+            assert not turns(lab)["pending"]
+            assert len(api.outcomes) == 1 and "verified" in api.outcomes[0] and "org_summary" in api.outcomes[0]
+            api.outcomes.clear()
+            api.identities = 0
             if not native:
                 api.case = "platform"
-                say(tty, "Check directory")
+                say(tty, "Check coordination")
                 tty.wait("读取许可", also=("允许一次",), absent=("宿主许可",), timeout=30)
                 request, = turns(lab)["pending"]
                 assert not request.get("native") and request["tool"] == "chat_lookup"
+                assert request["resource"] == {"view": "coordination"}
                 tty.keys("1", "Enter")
                 tty.wait("ACP-RESULT-platform", absent=("正在回复", "读取许可"), timeout=30)
                 assert not turns(lab)["pending"]
-                print(kind, "platform-only read and continuation", api.posts, "posts")
+                print(kind, "direct directory zero prompt + platform-only restricted read and continuation", api.posts, "posts")
                 return
             for api.case, action, state in [("once", ("1", "Enter"), "allowed_once"),
                                              ("cancel", ("x",), "cancelled"),
                                              ("deny", ("n",), "denied")]:
-                say(tty, "Check directory " + api.case)
-                tty.wait("宿主许可", also=("允许一次", "拒绝", "chat_lookup", "people"),
+                say(tty, "Check coordination " + api.case)
+                tty.wait("宿主许可", also=("允许一次", "拒绝", "chat_lookup", "资源冲突"),
                          absent=("本会话同范围允许",), timeout=30)
                 request, = turns(lab)["pending"]
                 assert request["native"] and not request["session_allowed"]
-                assert request["resource"] == {"view": "people"}
+                assert request["resource"] == {"view": "coordination"}
                 assert turns(lab)["items"][-1]["status"] == "generating"
                 assert not request.get("used_by")
                 before = len(api.outcomes)
@@ -141,8 +151,8 @@ def exercise(lab, kind, native):
                 assert bool(receipt.get("used_by")) == (api.case == "once")
             assert api.identities == 3
             api.case = "again"
-            say(tty, "Check directory again")
-            page = lab.until(lambda: turns(lab), lambda p: len(p["items"]) == 4 and
+            say(tty, "Check coordination again")
+            page = lab.until(lambda: turns(lab), lambda p: len(p["items"]) == 5 and
                              p["items"][-1]["status"] in ("done", "interrupted"), timeout=35)
             assert not page["pending"] and api.identities == 4
             assert sum("verified" in result for result in api.outcomes) == 1
@@ -151,7 +161,7 @@ def exercise(lab, kind, native):
                 assert len(api.outcomes) == 4
             else:
                 assert page["items"][-1]["reason"] == "empty_service_reply" and len(api.outcomes) == 1
-            print(kind, "ACP one prompt per read, one verified receipt, cancel, deny, no repeat prompt",
+            print(kind, "direct directory zero prompt + ACP one prompt per restricted read, cancel, deny, no repeat",
                   api.posts, "posts", api.identities, "identities")
 
 

@@ -152,6 +152,16 @@ def evaluate(lab, args, ledger, ceiling):
                     ok = ok and len(question.strip()) >= 5 and question in effect["question"]
             elif args.case == "without":
                 ok = item["status"] == "done" and not effect and not any(c["tool"] == "chat_staffing" for c in calls)
+            elif args.case == "headcount":
+                check = any(c["tool"] == "chat_lookup" and c["state"] == "verified" and
+                            c["view"] in ("people", "team_count", "team_names") for c in calls)
+                ok = item["status"] == "done" and check and not effect and not row
+                result["checked_facts"] = check
+            elif args.case == "discuss_only":
+                ok = item["status"] == "done" and not effect and not row and not any(
+                    c["tool"] in ("chat_staffing", "chat_assignment", "chat_goal", "chat_delivery")
+                    for c in calls
+                )
             else:
                 ok = row.get("tool") == "chat_staffing" and row["kind"] == "plan" and bool(row["review_id"])
                 ok = ok and (effect["target"] or {}).get("project") == "cobalt" and effect["target"]["leader"] == ids[0]
@@ -173,7 +183,14 @@ def main():
     parser.add_argument("--max-starts", type=int, required=True, choices=range(1, 25))
     parser.add_argument("--read-limit", type=int, default=0, choices=range(0, 4))
     parser.add_argument("--sample", required=True)
-    parser.add_argument("--case", choices=["hire", "without", "left", "right", "full", "known", "missing"], required=True)
+    parser.add_argument(
+        "--case",
+        choices=[
+            "hire", "without", "left", "right", "full", "known", "missing",
+            "headcount", "discuss_only",
+        ],
+        required=True,
+    )
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--goal", required=True, help="new fictional prompt about cobalt")
     args = parser.parse_args()

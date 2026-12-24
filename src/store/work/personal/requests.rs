@@ -9,6 +9,10 @@ pub(in crate::store::work) mod plans;
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 const ALLOW_MS: i64 = 15 * 60 * 1000;
 
+pub(super) fn project_ref(db: &Connection, name: &str, uid: &str) -> Result<()> {
+    lookup::project_ref(db, name, uid)
+}
+
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "chat_requests")? {
         return plans::initialize(db);
@@ -102,9 +106,27 @@ pub(super) fn revoke(db: &Connection, req: &Value) -> Result<Value> {
 
 pub(super) fn expire(db: &Connection) -> Result<()> {
     let now = now_ms();
+    let expired: Vec<(String, i64)> = {
+        let mut stmt = db.prepare(
+            "SELECT id, revision FROM chat_requests
+             WHERE state IN ('pending','deferred','executing') AND expires_ms<=?",
+        )?;
+        let rows = stmt
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND expires_ms<=?1)",[now])?;
     db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND expires_ms<=?",[now])?;
+    for (id, revision) in expired {
+        matters::sync_decision(
+            db,
+            &json!({"id": id, "revision": revision}),
+            "expired",
+            &Value::Null,
+        )?;
+    }
     Ok(())
 }
 
@@ -237,11 +259,39 @@ impl Call<'_> {
             return invalid("tool_result_too_large");
         }
         self.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state'='waiting'",
+            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state'='waiting'",
             params![self.id,self.session(),self.key(),self.tool,self.scope(resource),self.args.to_string(),result.to_string(),now])?;
         let event = json!({"tool":self.tool,"call_id":self.id,"observed_ms":now,"source":resource,"state":result["state"],"request":result["request"],"input_version":result["input_version"]});
         self.db.execute("UPDATE personal_turns SET body=json_insert(json_set(body,'$.restricted',json('true'),'$.calls',coalesce(body->'calls',json('[]'))->'$'),'$.calls[#]',json(?)) WHERE request_id=?",
             params![event.to_string(),self.key()])?;
+        if self.secretary() && self.tool == "chat_lookup" && result["state"] == "verified" {
+            let people = lookup::observed_people(self.db, resource, &result, &self.id)?;
+            if !people.is_empty() {
+                let mut existing: Vec<Value> = self
+                    .db
+                    .query_row(
+                        "SELECT body->'observed_people' FROM personal_turns WHERE request_id=?",
+                        [self.key()],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                for entry in people {
+                    existing.retain(|old| {
+                        !(old["id"] == entry["id"] && old["identity"] == entry["identity"])
+                    });
+                    existing.push(entry);
+                }
+                if existing.len() > 64 {
+                    let drop = existing.len() - 64;
+                    existing.drain(0..drop);
+                }
+                self.db.execute(
+                    "UPDATE personal_turns SET body=json_set(body,'$.observed_people',json(?)) WHERE request_id=?",
+                    params![json!(existing).to_string(), self.key()],
+                )?;
+            }
+        }
         Ok(result)
     }
 
@@ -352,7 +402,7 @@ impl Call<'_> {
     fn run(&self, platform: &Value) -> Result<Value> {
         match self.tool {
             "chat_question" => self.question(),
-            "chat_lookup" => self.lookup(None),
+            "chat_lookup" => self.lookup(None, platform),
             "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
             | "chat_coordination" | "chat_delivery" | "chat_staffing" => {
                 plans::propose(self, platform)
@@ -370,6 +420,7 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
         || turn["to"]["id"] != req["actor"]
         || turn["cancelling"] == true
         || turn["waiting"].is_string()
+        || req.get("attempt").is_some_and(|a| turn["starts"] != *a)
     {
         return conflict("personal_turn_inactive");
     }
@@ -394,7 +445,7 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
         id: mint_random_hex(16)?,
     };
     if tool == "chat_lookup" && req["native_grant"].is_object() {
-        return native::read_once(&call, &req["native_grant"]);
+        return native::read_once(&call, &req["native_grant"], &req["platform"]);
     }
     call.run(&req["platform"])
 }
@@ -567,6 +618,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         )?;
         db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','cancelled','$.business',json(?)) WHERE request_id=?",
             params![now_ms(),result.to_string(),field(&request,"turn")?])?;
+        matters::sync_decision(db, &request, "cancel", &result)?;
         return Ok(result);
     }
     if request["decision"].is_object() {
@@ -640,6 +692,20 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if request["input"].is_object() {
                         reply["prior_input"] = request["input"].clone()
                     }
+                    if let Some(opts) = request["choice_options"].as_array() {
+                        if let Some(idx) = req["choices"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_u64)
+                        {
+                            if let Some(opt) = opts.get(idx.saturating_sub(1) as usize) {
+                                reply["selected_option"] = opt.clone();
+                            }
+                        }
+                        if request["list_version"].is_string() {
+                            reply["list_version"] = request["list_version"].clone();
+                        }
+                    }
                     if let Some(options) = request["objects"].as_array() {
                         let index = req["choices"][0]
                             .as_u64()
@@ -660,7 +726,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if call.scope(&request["resource"]) != request["scope"] {
                         return conflict("permission_scope_changed");
                     }
-                    call.lookup(Some(&request["resource"]))?
+                    call.lookup(Some(&request["resource"]), &Value::Null)?
                 }
                 _ => return invalid("invalid_chat_decision"),
             }
@@ -683,6 +749,14 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         "UPDATE chat_requests SET state=?,decision=?,receipt=?,expires_ms=? WHERE id=?",
         params![state, req.to_string(), result.to_string(), expires, id],
     )?;
+    match (action, state) {
+        ("answer", _) if resume => matters::sync_decision(db, &request, "answer", &reply)?,
+        ("edit", _) if resume => matters::sync_decision(db, &request, "edit", &reply)?,
+        (_, "denied") => matters::sync_decision(db, &request, "deny", &result)?,
+        (_, "cancelled") => matters::sync_decision(db, &request, "cancel", &result)?,
+        (_, "expired") => matters::sync_decision(db, &request, "expired", &result)?,
+        _ => {}
+    }
     let mut body = receipt(db, key)?;
     if resume {
         body["continuation"] = reply;
@@ -740,6 +814,343 @@ pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
     let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_calls WHERE session=? AND result->>'state' IN ('verified','done') AND json_type(result,'$.source.project')='text')",
         [field(turn,"session")?],|r|r.get(0))?;
     Ok(exists)
+}
+
+pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
+    let obj = args.as_object()?;
+    let allowed: &[&str] = match tool {
+        "chat_lookup" => &[
+            "view", "project", "person", "people", "role", "harness", "discover", "refresh",
+            "query", "model", "account", "effort", "scene", "turn",
+        ],
+        "chat_staffing" => &[
+            "mode",
+            "project",
+            "count",
+            "names",
+            "people",
+            "exclude",
+            "position",
+            "positions",
+            "harness",
+            "profile",
+            "model",
+            "effort",
+            "account",
+            "choose_model",
+            "candidate_ref",
+            "choice_list_version",
+            "group",
+            "leader",
+        ],
+        "chat_assignment" => &[
+            "action",
+            "person",
+            "project",
+            "projects",
+            "days",
+            "until",
+            "level",
+            "role",
+            "people",
+            "exclude",
+            "profile",
+            "new_profile",
+            "harness",
+            "model",
+            "effort",
+        ],
+        "chat_goal" => &[
+            "action",
+            "project",
+            "goal",
+            "dispatch",
+            "max_calls",
+            "minutes",
+        ],
+        "chat_meeting" => &["action", "project", "goal", "meeting", "choice"],
+        "chat_coordination" => &["action", "person", "project", "profile"],
+        "chat_delivery" => &[
+            "action", "project", "method", "goal", "delivery", "base", "branch",
+        ],
+        "chat_inquiry" => &["project", "immediate"],
+        "chat_follow" => &[
+            "action",
+            "request",
+            "matter_id",
+            "project",
+            "status",
+            "revision",
+        ],
+        _ => return None,
+    };
+    let mut out = serde_json::Map::new();
+    for &key in allowed {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn resource_for_check(call: &Call<'_>, source: &Value) -> Result<Value> {
+    let mut resource = source.clone();
+    if let Some(project) = resource["project"].as_str() {
+        if !call.secretary() {
+            resource["membership"] = json!(call.membership(project)?);
+        }
+    }
+    Ok(resource)
+}
+
+pub(super) fn scope_denied(db: &Connection, turn: &Value, source: &Value) -> Result<bool> {
+    let call = Call {
+        db,
+        turn,
+        args: &Value::Null,
+        tool: "chat_lookup",
+        id: String::new(),
+    };
+    let Ok(resource) = resource_for_check(&call, source) else {
+        return Ok(true);
+    };
+    Ok(matches!(call.allowed(&resource), Ok(Some(false))))
+}
+
+pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> Result<bool> {
+    let call = Call {
+        db,
+        turn,
+        args: &Value::Null,
+        tool: "chat_lookup",
+        id: String::new(),
+    };
+    let Ok(resource) = resource_for_check(&call, &result["source"]) else {
+        return Ok(false);
+    };
+    if call.can_read(&resource).is_err() {
+        return Ok(false);
+    }
+    match call.allowed(&resource) {
+        Ok(Some(true)) => lookup::fresh(db, &resource, result),
+        Ok(None)
+            if call.secretary()
+                && result["source"]["view"]
+                    .as_str()
+                    .is_some_and(lookup::secretary_direct_view) =>
+        {
+            lookup::fresh(db, &resource, result)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Reconstruct this turn's completed calls in order. Revalidate permission,
+/// audience and data version on every launch; never replay one-time reads or
+/// expired/revoked payloads across fresh host processes.
+pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Vec<Value>)> {
+    let key = field(turn, "request_id")?;
+    let session = field(turn, "session")?;
+    let latest_call: Option<String> = match turn["decision_id"].as_str() {
+        Some(id) => db
+            .query_row(
+                "SELECT call_id FROM chat_requests WHERE id=? AND turn=? AND session=?",
+                params![id, key, session],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let mut stmt = db.prepare(
+        "SELECT id,tool,args,result FROM chat_calls WHERE turn=? AND session=? ORDER BY seq ASC LIMIT 24",
+    )?;
+    let rows = stmt
+        .query_map(params![key, session], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                stored_json(r.get(2)?)?,
+                stored_json(r.get(3)?)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut req_state = db.prepare(
+        "SELECT state FROM chat_requests WHERE turn=? AND session=? AND call_id=? ORDER BY seq DESC LIMIT 1",
+    )?;
+    let mut evidence: Vec<Value> = Vec::new();
+    let mut evidence_keys: Vec<(Value, String)> = Vec::new();
+    let mut checked = Vec::new();
+    for (id, tool, args, result) in rows {
+        let state = result["state"].as_str().unwrap_or_default();
+        if state == "waiting" {
+            continue;
+        }
+        let source = &result["source"];
+        if latest_call.as_deref() == Some(id.as_str()) {
+            checked.push(json!({
+                "call_id": id,
+                "tool": tool,
+                "source": source,
+                "state": state,
+                "in_continuation": true,
+            }));
+            continue;
+        }
+        if tool == "chat_question" {
+            checked.push(json!({
+                "call_id": id,
+                "tool": tool,
+                "state": state,
+                "in_earlier_answers": true,
+            }));
+            continue;
+        }
+        if tool == "chat_lookup" && state == "verified" {
+            let call = Call {
+                db,
+                turn,
+                args: &args,
+                tool: &tool,
+                id: id.clone(),
+            };
+            let check = resource_for_check(&call, source).and_then(|res| {
+                call.can_read(&res)?;
+                Ok((res.clone(), call.allowed(&res)?))
+            });
+            let (reusable, reason) = match check {
+                Err(_) => (false, Some("scope_changed")),
+                Ok((_, Some(false))) => (false, Some("user_denied_scope")),
+                Ok((res, Some(true))) => {
+                    if lookup::fresh(db, &res, &result)? {
+                        (true, None)
+                    } else {
+                        (false, Some("data_changed"))
+                    }
+                }
+                Ok((res, None))
+                    if call.secretary()
+                        && source["view"]
+                            .as_str()
+                            .is_some_and(lookup::secretary_direct_view) =>
+                {
+                    if lookup::fresh(db, &res, &result)? {
+                        (true, None)
+                    } else {
+                        (false, Some("data_changed"))
+                    }
+                }
+                Ok((_, None)) => {
+                    let prior: Option<String> = req_state
+                        .query_row(params![key, session, &id], |r| r.get(0))
+                        .optional()?;
+                    let why = if matches!(prior.as_deref(), Some("allowed_once")) {
+                        "one_time_read_not_replayed"
+                    } else {
+                        "permission_expired"
+                    };
+                    (false, Some(why))
+                }
+            };
+            checked.push(json!({
+                "call_id": id,
+                "tool": tool,
+                "source": source,
+                "state": if reusable { "verified" } else { "not_reusable" },
+                "reusable": reusable,
+                "reason": reason,
+            }));
+            if reusable {
+                // Keep only the latest reusable verified payload per exact (source, args) so
+                // distinct paginated or filtered queries remain independently reusable.
+                let args_key = args.to_string();
+                for (prev, (prev_source, prev_args)) in evidence.iter_mut().zip(&evidence_keys) {
+                    if prev["tool"] == "chat_lookup"
+                        && prev["reusable"] == true
+                        && prev_source == source
+                        && *prev_args == args_key
+                    {
+                        if let Some(obj) = prev.as_object_mut() {
+                            obj.remove("result");
+                            obj.insert("reusable".into(), json!(false));
+                            obj.insert("reason".into(), json!("superseded_by_later_call"));
+                        }
+                    }
+                }
+                evidence.push(json!({
+                    "call_id": id,
+                    "tool": tool,
+                    "source": source,
+                    "state": "verified",
+                    "reusable": true,
+                    "result": result,
+                }));
+                evidence_keys.push((source.clone(), args_key));
+            } else {
+                evidence.push(json!({
+                    "call_id": id,
+                    "tool": tool,
+                    "source": source,
+                    "state": "not_reusable",
+                    "reusable": false,
+                    "reason": reason,
+                }));
+                evidence_keys.push((source.clone(), args.to_string()));
+            }
+        } else if matches!(state, "unavailable" | "denied") {
+            let mut item = json!({
+                "call_id": id,
+                "tool": tool,
+                "source": source,
+                "state": state,
+                "reason": result["reason"],
+                "reusable": false,
+            });
+            if let Some(input) = safe_args(&tool, &args) {
+                item["input"] = input;
+            }
+            checked.push(json!({
+                "call_id": id,
+                "tool": tool,
+                "source": source,
+                "state": state,
+                "reusable": false,
+                "reason": result["reason"],
+            }));
+            evidence.push(item);
+            evidence_keys.push((source.clone(), args.to_string()));
+        } else if state == "done" {
+            let item = json!({
+                "call_id": id,
+                "tool": tool,
+                "source": source,
+                "state": "done",
+                "request": result["request"],
+                "reusable": true,
+            });
+            checked.push(item.clone());
+            evidence.push(item);
+            evidence_keys.push((source.clone(), args.to_string()));
+        }
+    }
+    // Keep turn_evidence within a 16 KiB budget, trimming oldest payloads to references first.
+    const BUDGET: usize = 16384;
+    let mut total: usize = evidence.iter().map(|v| v.to_string().len()).sum();
+    if total > BUDGET {
+        for item in &mut evidence {
+            if total <= BUDGET {
+                break;
+            }
+            if item.get("result").is_some() {
+                let before = item.to_string().len();
+                item.as_object_mut().unwrap().remove("result");
+                item["reusable"] = json!(false);
+                item["reason"] = json!("budget_trimmed");
+                let after = item.to_string().len();
+                total = total.saturating_sub(before.saturating_sub(after));
+            }
+        }
+    }
+    Ok((evidence, checked))
 }
 
 /// A decision can wait behind an active project run. Validate it again at

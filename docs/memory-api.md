@@ -402,9 +402,9 @@ Enabling the provider allows normal query and capture requests.
 
 ### Skill counters
 
-`retrieval_count` includes historical search hits. Starting with this version,
-`usage_count` counts only explicit use reports across versions of a skill.
-Reading a skill or returning it in search results does not record a use.
+`retrieval_count` includes historical search hits. `usage_count` counts only
+explicit use reports across versions of a skill. Reading a skill or returning
+it in search results does not record a use.
 A reporting client supplies a unique `request_id` (1–128 bytes) per use per skill.
 The API records the current skill version and deduplicates retries.
 

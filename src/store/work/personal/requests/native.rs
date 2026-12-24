@@ -55,7 +55,10 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
     if let Some(view) = prompt["directory"].as_str() {
         let resource = json!({"view":view});
         if kind != "permission"
-            || !matches!(view, "people" | "models" | "projects" | "coordination")
+            || !matches!(
+                view,
+                "people" | "models" | "projects" | "coordination" | "staff_config"
+            )
             || turn["waiting"].is_string()
         {
             return conflict("native_scope_changed");
@@ -70,6 +73,9 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         call.can_read(&resource)?;
         if let Some(allowed) = call.allowed(&resource)? {
             return Ok(json!({"reuse":allowed}));
+        }
+        if call.secretary() && lookup::secretary_direct_view(view) {
+            return Ok(json!({"reuse":true}));
         }
         // Keep ACP replay protection scoped to the wire call. The human's
         // refusal belongs to the exact platform read for this chat session.
@@ -111,7 +117,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
     Ok(json!({"id":id}))
 }
 
-pub(super) fn read_once(call: &Call<'_>, grant: &Value) -> Result<Value> {
+pub(super) fn read_once(call: &Call<'_>, grant: &Value, platform: &Value) -> Result<Value> {
     let r = get(call.db, field(grant, "id")?)?;
     if r["native"] != true
         || r["tool"] != "chat_lookup"
@@ -134,7 +140,7 @@ pub(super) fn read_once(call: &Call<'_>, grant: &Value) -> Result<Value> {
     }
     if call.db.execute("UPDATE chat_requests SET body=json_set(body,'$.used_by',?) WHERE id=? AND body->>'used_by' IS NULL",
         params![call.id,field(&r,"id")?])?!=1{return conflict("native_permission_used");}
-    call.lookup(Some(call.args))
+    call.lookup(Some(call.args), platform)
 }
 
 pub(super) fn decide(db: &Connection, request: &Value, req: &Value) -> Result<Value> {

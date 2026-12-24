@@ -1240,7 +1240,10 @@ impl AgyHost {
         // Never derive an ID from a suffix. Only the tested Gemini login
         // and an exact, currently offered native value can select a level.
         let known = self.gemini_authenticated.load(Ordering::SeqCst)
-            && self.probe.agent_version().as_deref() == Some("1.6.1");
+            && matches!(
+                self.probe.agent_version().as_deref(),
+                Some("1.6.1" | "1.6.3")
+            );
         let level_of = |id: &str| {
             let listed = session_resp["models"]["availableModels"]
                 .as_array()
