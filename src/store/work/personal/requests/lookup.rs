@@ -2,6 +2,25 @@
 //! into a prompt just because a conversation began.
 use super::*;
 
+/// Shared read-only organization, directory, appointment-config and
+/// eligibility views that the local secretary can query directly without
+/// prompting the human. Project content views remain permission-gated.
+pub(super) fn secretary_direct_view(view: &str) -> bool {
+    matches!(
+        view,
+        "people"
+            | "projects"
+            | "models"
+            | "staff_config"
+            | "team_count"
+            | "team_names"
+            | "team_leader"
+            | "team_members"
+            | "team_load"
+            | "candidates"
+    )
+}
+
 pub(super) fn project_ref(db: &Connection, name: &str, uid: &str) -> Result<()> {
     let current = db
         .query_row(
@@ -86,18 +105,23 @@ impl Call<'_> {
         Ok(())
     }
 
-    pub(super) fn lookup(&self, granted: Option<&Value>) -> Result<Value> {
-        models::check_fields(self.args, &["view", "project", "cursor"])?;
+    pub(super) fn lookup(&self, granted: Option<&Value>, platform: &Value) -> Result<Value> {
+        models::check_fields(
+            self.args,
+            &["view", "project", "cursor", "person", "people", "role"],
+        )?;
         let topic = field(self.args, "view")?;
         let global = matches!(topic, "people" | "models" | "projects" | "coordination");
+        let staff_config = topic == "staff_config";
         if matches!(
             topic,
-            "candidates" | "briefing" | "meetings" | "coordination" | "deliveries"
+            "candidates" | "briefing" | "meetings" | "coordination" | "deliveries" | "staff_config"
         ) && !self.secretary()
         {
             return invalid("outside_appointment");
         }
         if !global
+            && !staff_config
             && !matches!(
                 topic,
                 "team_names"
@@ -118,6 +142,42 @@ impl Call<'_> {
         {
             return invalid("invalid_chat_view");
         }
+        let has_filters = ["person", "people", "role"]
+            .iter()
+            .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
+        if has_filters && !matches!(topic, "people" | "staff_config") {
+            return invalid("invalid_chat_view_filter");
+        }
+        if let Some(p) = self.args.get("person").filter(|v| !v.is_null()) {
+            if p.as_str().is_none_or(|s| {
+                s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+            }) {
+                return invalid("invalid_person_filter");
+            }
+        }
+        if let Some(list) = self.args.get("people").filter(|v| !v.is_null()) {
+            let Some(arr) = list.as_array() else {
+                return invalid("invalid_person_filter");
+            };
+            if arr.is_empty()
+                || arr.len() > 24
+                || arr.iter().any(|v| {
+                    v.as_str().is_none_or(|s| {
+                        s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+                    })
+                })
+            {
+                return invalid("invalid_person_filter");
+            }
+        }
+        if let Some(role) = self.args.get("role").filter(|v| !v.is_null()) {
+            if !matches!(
+                role.as_str(),
+                Some("leader" | "member" | "secretary" | "manager" | "person")
+            ) {
+                return invalid("invalid_role_filter");
+            }
+        }
         if self.args.get("project").is_some_and(|v| {
             v.as_str()
                 .is_none_or(|s| s.len() > 256 || s.chars().any(people::unsafe_char))
@@ -126,8 +186,8 @@ impl Call<'_> {
         }
         let resource = if let Some(scope) = granted {
             scope.clone()
-        } else if global {
-            if self.args.get("project").is_some() {
+        } else if global || (staff_config && self.args.get("project").is_none()) {
+            if global && self.args.get("project").is_some() {
                 return invalid("invalid_project_reference");
             }
             json!({"view":topic})
@@ -179,6 +239,11 @@ impl Call<'_> {
                         json!({"state":"denied","reason":"user_denied_scope"}),
                     )
                 }
+                None if self.secretary() && secretary_direct_view(topic) => {
+                    if let Some(reused) = self.reuse_in_turn(&resource)? {
+                        return self.record(&resource, reused);
+                    }
+                }
                 None => {
                     return self.ask(
                         "permission",
@@ -189,10 +254,12 @@ impl Call<'_> {
                 }
             }
         }
-        let mut result = if global {
-            self.directory(topic)?
+        let mut result = if staff_config {
+            self.staff_config(&resource, platform)?
+        } else if global {
+            self.directory(topic, platform)?
         } else {
-            self.project(&resource, topic)?
+            self.project(&resource, topic, platform)?
         };
         result["state"] = json!("verified");
         self.record(&resource, result)
@@ -297,7 +364,7 @@ impl Call<'_> {
         Ok(Some(reused))
     }
 
-    fn directory(&self, topic: &str) -> Result<Value> {
+    fn directory(&self, topic: &str, platform: &Value) -> Result<Value> {
         match topic {
             "coordination" => {
                 let snap = director::coordination::owner::snapshot(self.db)?;
@@ -327,34 +394,283 @@ impl Call<'_> {
                     .flatten()
                     .filter(|p| p["disabled"] != true)
                     .map(|p| {
-                        json!({"profile":p["profile_id"],"revision":p["revision"],"name":p["name"],"harness":p["harness"],"model":p["model"],"effort":p["effort"]})
+                        json!({
+                            "profile": p["profile_id"],
+                            "revision": p["revision"],
+                            "name": p["name"],
+                            "harness": p["harness"],
+                            "model": p["model"],
+                            "effort": p["effort"],
+                            "account": account_alias(platform, &p["source_ref"]),
+                        })
                     })
                     .collect();
-                let mut result = json!({"version":ver,"items":items,"total":items.len()});
+                let sources: Vec<Value> = platform["sources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| {
+                        json!({
+                            "alias": s["alias"],
+                            "harness": s["harness"],
+                            "available": s["available"],
+                            "source_id": s["source_ref"]["source_id"],
+                            "revision": s["source_ref"]["revision"],
+                            "kind": s["source_ref"]["kind"],
+                        })
+                    })
+                    .collect();
+                let empty_catalog = items.is_empty();
+                let mut result = json!({
+                    "version": ver,
+                    "installed_harnesses": platform["installed"],
+                    "sources": sources,
+                    "empty_catalog": empty_catalog,
+                    "items": items,
+                    "total": items.len(),
+                });
                 paginate(&mut result, "items", &self.args["cursor"])?;
                 Ok(result)
             }
             "people" => {
                 let snap = availability::snapshot(self.db, &json!({}), None)?;
-                let items: Vec<Value> = snap["people"]
+                let groups = availability::group_memberships(self.db)?;
+                let ver = people_directory_version(
+                    self.db,
+                    snap["observation"].as_str().unwrap_or_default(),
+                    &groups,
+                )?;
+                let all_people = snap["people"]
                     .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|p| {
-                        json!({"id":p["id"],"name":p["display_name"],"role":p["role"],"available":p["availability"],
-                             "eligible":p["eligible"],"reason":p["reason"],"active":p["active"],"queued":p["queued"]})
-                    })
-                    .collect();
-                let mut result =
-                    json!({"version":snap["observation"],"items":items,"total":items.len()});
-                paginate(&mut result, "items", &self.args["cursor"])?;
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let secretary = secretary_id(self.db)?;
+                let mut project_staff = 0usize;
+                let mut secretary_count = 0usize;
+                let mut manager_count = 0usize;
+                let mut idle_count = 0usize;
+                for p in all_people {
+                    let id = p["id"].as_str().unwrap_or_default();
+                    let appts = p["appointments"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    if id == secretary {
+                        secretary_count += 1;
+                    }
+                    if appts
+                        .iter()
+                        .any(|a| a["mode"] == "service" && a["role"] == "manager")
+                    {
+                        manager_count += 1;
+                    }
+                    if appts
+                        .iter()
+                        .any(|a| matches!(a["mode"].as_str(), Some("on_demand" | "resident")))
+                    {
+                        project_staff += 1;
+                    } else if id != secretary && appts.is_empty() {
+                        idle_count += 1;
+                    }
+                }
+                let org_summary = json!({
+                    "total_people": all_people.len(),
+                    "project_staff": project_staff,
+                    "secretary_count": secretary_count,
+                    "manager_count": manager_count,
+                    "idle_count": idle_count,
+                });
+                let (selected, unresolved) = select_people_rows(all_people, self.args)?;
+                let role_filter = self.args["role"].as_str();
+                let mut items = Vec::new();
+                for p in selected {
+                    if let Some(rf) = role_filter {
+                        let matches_role = p["role"] == rf
+                            || p["appointments"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|a| a["role"] == rf);
+                        if !matches_role {
+                            continue;
+                        }
+                    }
+                    let id = p["id"].as_str().unwrap_or_default();
+                    let identity = p["identity"].as_str().unwrap_or_default();
+                    let appts: Vec<Value> = p["appointments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|a| format_appointment_brief(id, a, &groups))
+                        .collect();
+                    let chat_config = chat_config_brief(self.db, id, identity, platform)?;
+                    items.push(json!({
+                        "id": id,
+                        "identity": identity,
+                        "name": p["display_name"],
+                        "role": p["role"],
+                        "lifecycle": p["lifecycle"],
+                        "available": p["availability"],
+                        "eligible": p["eligible"],
+                        "reason": p["reason"],
+                        "active": p["active"],
+                        "queued": p["queued"],
+                        "appointments": appts,
+                        "chat_config": chat_config,
+                    }));
+                }
+                let mut result = json!({
+                    "version": ver,
+                    "org_summary": org_summary,
+                    "items": items,
+                    "total": items.len(),
+                });
+                if !unresolved.is_empty() {
+                    result["unresolved"] = json!(unresolved);
+                }
+                page_size(&mut result, "items", &self.args["cursor"], 12)?;
                 Ok(result)
             }
             _ => invalid("invalid_chat_view"),
         }
     }
 
-    fn project(&self, resource: &Value, topic: &str) -> Result<Value> {
+    fn staff_config(&self, resource: &Value, platform: &Value) -> Result<Value> {
+        let snap = availability::snapshot(self.db, &json!({}), None)?;
+        let groups = availability::group_memberships(self.db)?;
+        let ver = people_directory_version(
+            self.db,
+            snap["observation"].as_str().unwrap_or_default(),
+            &groups,
+        )?;
+        let all_people = snap["people"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let (selected, unresolved) = select_people_rows(all_people, self.args)?;
+        let project_uid = resource["instance"].as_str();
+        let role_filter = self.args["role"].as_str();
+        let mut rows = Vec::new();
+        for p in selected {
+            let id = p["id"].as_str().unwrap_or_default();
+            let identity = p["identity"].as_str().unwrap_or_default();
+            let name = p["display_name"].as_str().unwrap_or_default();
+            let appts = p["appointments"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut person_matched = false;
+            for a in appts {
+                if let Some(uid) = project_uid {
+                    if a["instance"].as_str() != Some(uid) {
+                        continue;
+                    }
+                }
+                if let Some(rf) = role_filter {
+                    if a["role"].as_str() != Some(rf) {
+                        continue;
+                    }
+                }
+                person_matched = true;
+                let rt = &a["runtime"];
+                let mode = a["mode"].as_str().unwrap_or_default();
+                let scope_kind = if mode == "service" {
+                    "service_role"
+                } else {
+                    "project_seat"
+                };
+                let mut row = json!({
+                    "person_id": id,
+                    "identity": identity,
+                    "name": name,
+                    "scope_kind": scope_kind,
+                    "mode": mode,
+                    "role": a["role"],
+                    "project": a["project"],
+                    "instance": a["instance"],
+                    "configured": {
+                        "harness": rt["harness"],
+                        "model": rt["model"],
+                        "effort": rt["effort"],
+                        "profile_revision": rt["profile_revision"],
+                        "catalog_revision": rt["catalog_revision"],
+                        "model_state": rt["model_state"],
+                    },
+                    "pending": a["pending_runtime"].as_object().map(|pr| json!({
+                        "harness": pr.get("harness"),
+                        "model": pr.get("model"),
+                        "effort": pr.get("effort"),
+                        "model_state": pr.get("model_state"),
+                    })),
+                    "observed": describe_observation(rt),
+                });
+                if let Some(uid) = a["instance"].as_str() {
+                    row["groups"] = json!(groups
+                        .get(&(id.to_owned(), uid.to_owned()))
+                        .cloned()
+                        .unwrap_or_default());
+                }
+                rows.push(row);
+            }
+            let include_chat = match (project_uid, role_filter) {
+                (Some(_), _) => person_matched,
+                (None, Some("person")) => appts.is_empty(),
+                (None, Some(rf)) => person_matched || p["role"] == rf,
+                (None, None) => true,
+            };
+            if include_chat {
+                let chat = chat_config_brief(self.db, id, identity, platform)?;
+                rows.push(json!({
+                    "person_id": id,
+                    "identity": identity,
+                    "name": name,
+                    "scope_kind": "personal_chat",
+                    "mode": "chat",
+                    "role": p["role"],
+                    "project": Value::Null,
+                    "instance": Value::Null,
+                    "configured": {
+                        "state": chat["state"],
+                        "origin": chat["origin"],
+                        "inherited_from": chat["inherited_from"],
+                        "harness": chat["harness"],
+                        "model": chat["model"],
+                        "effort": chat["effort"],
+                        "account": chat["account"],
+                        "profile_id": chat["profile_id"],
+                        "revision": chat["revision"],
+                        "model_state": chat["model_state"],
+                    },
+                    "pending": Value::Null,
+                    "observed": {
+                        "status": if chat["state"] == "unconfigured" {
+                            "unconfigured"
+                        } else if chat["state"] == "unavailable" {
+                            "unavailable"
+                        } else if chat["model_state"] == "host_default" {
+                            "host_default"
+                        } else {
+                            "never_run"
+                        },
+                        "issue": chat["issue"],
+                    },
+                }));
+            }
+        }
+        let mut result = json!({
+            "version": ver,
+            "project": resource["project"],
+            "items": rows,
+            "total": rows.len(),
+        });
+        if !unresolved.is_empty() {
+            result["unresolved"] = json!(unresolved);
+        }
+        page_size(&mut result, "items", &self.args["cursor"], 12)?;
+        Ok(result)
+    }
+
+    fn project(&self, resource: &Value, topic: &str, _platform: &Value) -> Result<Value> {
         if topic == "decisions" && self.secretary() {
             let mut page =
                 secretary::answers::decision_page(self.db, resource, &self.args["cursor"])?;
@@ -433,22 +749,57 @@ impl Call<'_> {
                 &json!({"project":project,"expected_instance":resource["instance"]}),
                 None,
             )?;
-            let mut candidates = availability["people"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|p| {
-                    p["eligible"] == true
-                        && matches!(p["availability"].as_str(), Some("idle" | "shareable"))
-                })
-                .map(|p| {
-                    json!({"id":p["id"],"name":p["display_name"],
-                    "availability":p["availability"],"active":p["active"],"queued":p["queued"]})
-                })
-                .collect::<Vec<_>>();
+            let mut candidates = Vec::new();
+            let mut already_on_team = Vec::new();
+            let mut ineligible = Vec::new();
+            for p in availability["people"].as_array().into_iter().flatten() {
+                let eligible = p["eligible"] == true;
+                let avail = p["availability"].as_str().unwrap_or_default();
+                let reason = p["reason"].as_str().unwrap_or_default();
+                if eligible && matches!(avail, "idle" | "shareable") {
+                    candidates.push(json!({
+                        "id": p["id"],
+                        "identity": p["identity"],
+                        "name": p["display_name"],
+                        "availability": avail,
+                        "reason": if avail == "shareable" { "cross_project_shareable" } else { reason },
+                        "active": p["active"],
+                        "queued": p["queued"],
+                    }));
+                } else if reason == "already_on_team" {
+                    already_on_team.push(json!({
+                        "id": p["id"],
+                        "identity": p["identity"],
+                        "name": p["display_name"],
+                        "role": p["role"],
+                        "availability": avail,
+                        "reason": "already_on_team",
+                    }));
+                } else {
+                    ineligible.push(json!({
+                        "id": p["id"],
+                        "identity": p["identity"],
+                        "name": p["display_name"],
+                        "role": p["role"],
+                        "availability": avail,
+                        "reason": reason,
+                        "active": p["active"],
+                        "queued": p["queued"],
+                    }));
+                }
+            }
             candidates.sort_by_key(|p| p["availability"] != "idle");
-            let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"observation":availability["observation"],"topic":topic,
-                "people":candidates,"total":candidates.len()});
+            let mut result = json!({
+                "project": project,
+                "project_status": p.status,
+                "version": board.version,
+                "observation": availability["observation"],
+                "topic": topic,
+                "people": candidates,
+                "total": candidates.len(),
+                "already_on_team": already_on_team.iter().take(48).cloned().collect::<Vec<_>>(),
+                "ineligible": ineligible.iter().take(48).cloned().collect::<Vec<_>>(),
+            });
             paginate(&mut result, "people", &self.args["cursor"])?;
             return Ok(result);
         }
@@ -460,12 +811,71 @@ impl Call<'_> {
         if topic.starts_with("team_") {
             result["people_version"] = json!(team_people_fingerprint(self.db, &board)?);
         } else if matches!(topic, "progress" | "attention") {
-            result["meetings_version"] =
-                json!(meetings_fingerprint(self.db, field(resource, "instance")?)?);
+            result["activity_version"] = json!(project_activity_fingerprint(
+                self.db,
+                project,
+                field(resource, "instance")?
+            )?);
         }
         for k in ["total", "leaders", "people", "lines"] {
             if let Some(v) = view.get(k) {
                 result[k] = v.clone()
+            }
+        }
+        if topic == "team_members" {
+            let names = secretary::answers::read(
+                self.db,
+                &json!({"action":"work.answer","project":project,"instance":resource["instance"],"topic":"team_names"}),
+            )?;
+            let members: Vec<Value> = names["people"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["role"] != "leader")
+                .cloned()
+                .collect();
+            result["people"] = Value::Array(members);
+        }
+        if self.secretary()
+            && matches!(
+                topic,
+                "team_names" | "team_leader" | "team_members" | "team_load"
+            )
+            && result["people"].is_array()
+        {
+            let snap = availability::snapshot(self.db, &json!({}), None)?;
+            let groups = availability::group_memberships(self.db)?;
+            result["directory_version"] = json!(people_directory_version(
+                self.db,
+                snap["observation"].as_str().unwrap_or_default(),
+                &groups,
+            )?);
+            let uid = field(resource, "instance")?;
+            let by_id: BTreeMap<&str, &Value> = snap["people"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| Some((row["id"].as_str()?, row)))
+                .collect();
+            for row in result["people"].as_array_mut().into_iter().flatten() {
+                let Some(id) = row["agent_id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                if let Some(full) = by_id.get(id.as_str()) {
+                    row["identity"] = full["identity"].clone();
+                    if let Some(appt) = full["appointments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|a| a["instance"].as_str() == Some(uid))
+                    {
+                        row["runtime"] = format_appointment_brief(&id, appt, &groups);
+                    }
+                }
+                row["groups"] = json!(groups
+                    .get(&(id, uid.to_owned()))
+                    .cloned()
+                    .unwrap_or_default());
             }
         }
         if matches!(topic, "attention" | "progress") && self.secretary() {
@@ -566,10 +976,10 @@ fn team_people_fingerprint(db: &Connection, board: &Board) -> Result<String> {
     Ok(sha256_hex(&json!(rows).to_string()))
 }
 
-fn meetings_fingerprint(db: &Connection, uid: &str) -> Result<String> {
-    let mut stmt = db
+fn project_activity_fingerprint(db: &Connection, project: &str, uid: &str) -> Result<String> {
+    let mut m = db
         .prepare_cached("SELECT id,phase,body FROM requirement_meetings WHERE uid=? ORDER BY id")?;
-    let rows = stmt
+    let meetings = m
         .query_map([uid], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -578,7 +988,204 @@ fn meetings_fingerprint(db: &Connection, uid: &str) -> Result<String> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(sha256_hex(&json!(rows).to_string()))
+    let mut w = db.prepare_cached(
+        "SELECT w.id,w.ended_ms,w.result,e.session FROM work_runs w
+         LEFT JOIN run_environments e ON e.run=w.id
+         WHERE w.project=? ORDER BY w.rowid",
+    )?;
+    let runs = w
+        .query_map([project], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(sha256_hex(&json!([meetings, runs]).to_string()))
+}
+
+fn account_alias(platform: &Value, source_ref: &Value) -> Value {
+    if source_ref.is_null() {
+        return json!("host login");
+    }
+    platform["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["source_ref"] == *source_ref && s["available"] == true)
+        .and_then(|s| s["alias"].as_str())
+        .map(|s| json!(s))
+        .unwrap_or(Value::Null)
+}
+
+fn describe_observation(rt: &Value) -> Value {
+    let raw = rt["model_state"].as_str().unwrap_or("unconfigured");
+    let status = match raw {
+        "unverified" => "never_run",
+        other => other,
+    };
+    json!({
+        "status": status,
+        "verified": status == "observed",
+        "actual_model": rt["actual"],
+        "sent_effort": rt["sent_effort"],
+        "reported_effort": rt["reported_effort"],
+        "effort_status": rt["effort_status"],
+        "issue": rt["model_issue"],
+    })
+}
+
+fn format_appointment_brief(
+    id: &str,
+    appt: &Value,
+    groups: &BTreeMap<(String, String), Vec<String>>,
+) -> Value {
+    let rt = &appt["runtime"];
+    let mut out = json!({
+        "project": appt["project"],
+        "instance": appt["instance"],
+        "mode": appt["mode"],
+        "role": appt["role"],
+        "status": appt["status"],
+        "harness": rt["harness"],
+        "model": rt["model"],
+        "effort": rt["effort"],
+        "model_state": rt["model_state"],
+        "observed": describe_observation(rt),
+        "pending_change": appt["pending_change"] == true,
+    });
+    if appt["pending_runtime"].is_object() {
+        out["pending_runtime"] = json!({
+            "harness": appt["pending_runtime"]["harness"],
+            "model": appt["pending_runtime"]["model"],
+            "effort": appt["pending_runtime"]["effort"],
+            "model_state": appt["pending_runtime"]["model_state"],
+        });
+    }
+    if let Some(uid) = appt["instance"].as_str() {
+        out["groups"] = json!(groups
+            .get(&(id.to_owned(), uid.to_owned()))
+            .cloned()
+            .unwrap_or_default());
+    }
+    out
+}
+
+fn chat_config_brief(db: &Connection, id: &str, identity: &str, platform: &Value) -> Result<Value> {
+    let addr = address::Address {
+        id: id.to_owned(),
+        identity: identity.to_owned(),
+        role: if id == secretary_id(db)? {
+            "secretary".into()
+        } else {
+            "person".into()
+        },
+        project: None,
+        instance: None,
+        term: None,
+    };
+    let mut desc = profile::describe(db, &addr)?;
+    let alias = account_alias(platform, &desc["source_ref"]);
+    if let Some(obj) = desc.as_object_mut() {
+        obj.remove("source_ref");
+        obj.insert("account".into(), alias);
+    }
+    Ok(desc)
+}
+
+fn select_people_rows<'a>(all: &'a [Value], args: &Value) -> Result<(Vec<&'a Value>, Vec<Value>)> {
+    let mut selectors: Vec<&str> = Vec::new();
+    if let Some(p) = args["person"].as_str() {
+        selectors.push(p);
+    }
+    if let Some(arr) = args["people"].as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                selectors.push(s);
+            }
+        }
+    }
+    if selectors.is_empty() {
+        return Ok((all.iter().collect(), Vec::new()));
+    }
+    let mut selected = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut unresolved = Vec::new();
+    for raw in selectors {
+        let trimmed = raw.trim();
+        let bare_id = trimmed.trim_start_matches('#');
+        let folded = people::fold(trimmed);
+        let exact_identity: Vec<&Value> = all
+            .iter()
+            .filter(|r| r["identity"].as_str() == Some(trimmed))
+            .collect();
+        let matches = if !exact_identity.is_empty() {
+            exact_identity
+        } else {
+            let exact_id: Vec<&Value> = all
+                .iter()
+                .filter(|r| r["id"].as_str() == Some(bare_id))
+                .collect();
+            if !exact_id.is_empty() {
+                exact_id
+            } else {
+                all.iter()
+                    .filter(|r| {
+                        r["display_name"]
+                            .as_str()
+                            .is_some_and(|n| people::fold(n) == folded)
+                    })
+                    .collect()
+            }
+        };
+        match matches.as_slice() {
+            [one] => {
+                if let Some(id) = one["id"].as_str() {
+                    if seen_ids.insert(id.to_owned()) {
+                        selected.push(*one);
+                    }
+                }
+            }
+            [] => {
+                unresolved.push(json!({
+                    "query": trimmed,
+                    "reason": "identity_replaced_or_not_found",
+                }));
+            }
+            many => {
+                unresolved.push(json!({
+                    "query": trimmed,
+                    "reason": "ambiguous_person",
+                    "matches": many.iter().map(|m| json!({
+                        "id": m["id"],
+                        "identity": m["identity"],
+                        "name": m["display_name"],
+                        "role": m["role"],
+                    })).collect::<Vec<_>>(),
+                }));
+            }
+        }
+    }
+    Ok((selected, unresolved))
+}
+
+fn people_directory_version(
+    db: &Connection,
+    snap_obs: &str,
+    groups: &BTreeMap<(String, String), Vec<String>>,
+) -> Result<String> {
+    let profile_seq: i64 = if database::has_table(db, "chat_profiles")? {
+        db.query_row("SELECT coalesce(max(seq),0) FROM chat_profiles", [], |r| {
+            r.get(0)
+        })?
+    } else {
+        0
+    };
+    Ok(sha256_hex(
+        &json!([snap_obs, profile_seq, groups]).to_string(),
+    ))
 }
 
 pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result<bool> {
@@ -586,9 +1193,23 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
         return Ok(false);
     };
     match view {
-        "people" => {
+        "people" | "staff_config" => {
+            if let Some(name) = resource["project"].as_str() {
+                let Some(uid) = resource["instance"].as_str() else {
+                    return Ok(false);
+                };
+                if project_ref(db, name, uid).is_err() {
+                    return Ok(false);
+                }
+            }
             let snap = availability::snapshot(db, &json!({}), None)?;
-            Ok(result["version"] == snap["observation"])
+            let groups = availability::group_memberships(db)?;
+            let ver = people_directory_version(
+                db,
+                snap["observation"].as_str().unwrap_or_default(),
+                &groups,
+            )?;
+            Ok(result["version"] == ver)
         }
         "models" => Ok(result["version"] == json!(models::version(db)?)),
         "projects" => Ok(result["version"] == json!(projects_directory(db)?.0)),
@@ -629,10 +1250,27 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
                 return Ok(result["observation"] == snap["observation"]);
             }
             if view.starts_with("team_") {
-                return Ok(result["people_version"] == team_people_fingerprint(db, &board)?);
+                if result["people_version"] != team_people_fingerprint(db, &board)? {
+                    return Ok(false);
+                }
+                if result["directory_version"].is_string() {
+                    let snap = availability::snapshot(db, &json!({}), None)?;
+                    let groups = availability::group_memberships(db)?;
+                    let ver = people_directory_version(
+                        db,
+                        snap["observation"].as_str().unwrap_or_default(),
+                        &groups,
+                    )?;
+                    if result["directory_version"] != ver {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
             if matches!(view, "progress" | "attention") {
-                return Ok(result["meetings_version"] == meetings_fingerprint(db, uid)?);
+                return Ok(
+                    result["activity_version"] == project_activity_fingerprint(db, name, uid)?
+                );
             }
             Ok(true)
         }
@@ -650,11 +1288,17 @@ pub(super) fn observed_people(
     };
     if !matches!(
         view,
-        "people" | "team_names" | "team_load" | "team_leader" | "candidates"
+        "people"
+            | "staff_config"
+            | "team_names"
+            | "team_members"
+            | "team_load"
+            | "team_leader"
+            | "candidates"
     ) {
         return Ok(vec![]);
     }
-    let list = if view == "people" {
+    let list = if matches!(view, "people" | "staff_config") {
         result["items"].as_array()
     } else {
         result["people"].as_array()
@@ -662,7 +1306,11 @@ pub(super) fn observed_people(
     let mut stmt = db.prepare_cached("SELECT identity FROM person_profiles WHERE agent=?")?;
     let mut out = Vec::new();
     for row in list.into_iter().flatten() {
-        let Some(id) = row["id"].as_str().or_else(|| row["agent_id"].as_str()) else {
+        let Some(id) = row["id"]
+            .as_str()
+            .or_else(|| row["agent_id"].as_str())
+            .or_else(|| row["person_id"].as_str())
+        else {
             continue;
         };
         let Some(identity): Option<String> = stmt.query_row([id], |r| r.get(0)).optional()? else {
@@ -712,7 +1360,20 @@ fn page_size(result: &mut Value, key: &str, cursor: &Value, limit: usize) -> Res
             "invalid_cursor",
         )? as usize
     };
-    let end = (offset + limit).min(values.len());
+    let max_end = (offset + limit).min(values.len());
+    // Keep serialized payloads compact so multi-page results fit inside the
+    // 16 KiB turn_evidence budget and well below the 24 KiB chat_calls limit.
+    let byte_cap = if limit <= 12 { 6_144 } else { 14_336 };
+    let mut end = offset;
+    let mut bytes = 0usize;
+    for item in &values[offset..max_end] {
+        let sz = item.to_string().len() + 2;
+        if end > offset && bytes + sz > byte_cap {
+            break;
+        }
+        bytes += sz;
+        end += 1;
+    }
     let more = end < values.len();
     result[key] = json!(&values[offset..end]);
     if more {

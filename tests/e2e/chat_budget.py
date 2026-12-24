@@ -11,9 +11,13 @@ from terminal_lab import Terminal
 def model(api, messages, _names):
     assert "NOT-SENT" not in str(messages)
     if api.posts == 0:
-        return "chat_lookup", {"view": "people"}
-    assert "verified" in str(messages) and "observed_ms" in str(messages)
-    return "DIRECTORY-RECEIPT"
+        return "chat_lookup", {"view": "progress", "project": "alpha"}
+    if api.posts == 1:
+        assert "verified" in str(messages) and "observed_ms" in str(messages)
+        return "PROGRESS-RECEIPT"
+    if "verified" in str(messages) and "org_summary" in str(messages):
+        return "DIRECTORY-DIRECT"
+    return "chat_lookup", {"view": "people"}
 
 
 def limit(tty):
@@ -28,10 +32,11 @@ def limit(tty):
 def exercise(lab):
     with ExitStack() as stack:
         api = setup(lab, stack, model)
+        lab.new_project("alpha")
         with Terminal(lab).open("zh", 124, 38) as tty:
             limit(tty)
-            say(tty, "请核对目录")
-            tty.wait("读取许可", also=("允许一次",), timeout=30)
+            say(tty, "请核对项目进度")
+            tty.wait("读取许可", also=("允许一次", "alpha"), timeout=30)
             waiting, = turns(lab)["pending"]
             tty.keys("1", "Enter")
             tty.wait("对话轮次已用完", also=("/budget",))
@@ -44,7 +49,7 @@ def exercise(lab):
             tty.keys("C-o")
             tty.wait("读取许可", also=("允许一次",))
             tty.keys("1", "Enter")
-            tty.wait("DIRECTORY-RECEIPT", also=("剩余轮次 0",), absent=("正在回复",), timeout=30)
+            tty.wait("PROGRESS-RECEIPT", also=("剩余轮次 0",), absent=("正在回复",), timeout=30)
             item, = turns(lab)["items"]
             assert api.posts == 2 and item["starts"] == 2
         api.process.terminate()
@@ -66,7 +71,13 @@ def exercise(lab):
             tty.keys("Y")
             tty.wait("对话上限已保存", also=("NOT-SENT",), absent=("剩余轮次 0",))
             assert turns(lab)["budget"]["turns"] is None and api.posts == 2
-        print("V1/V8 original read held at limit, one funded continuation, restart and intact draft", api.posts)
+            # Direct secretary directory lookup executes with zero permission popups and 1 host start.
+            tty.keys(*(["BSpace"] * len("NOT-SENT")))
+            say(tty, "请核对人员目录")
+            tty.wait("DIRECTORY-DIRECT", absent=("正在回复", "读取许可"), timeout=30)
+            assert not turns(lab)["pending"]
+            assert turns(lab)["items"][-1]["starts"] == 1
+        print("V1/V8 restricted read held at limit, one funded continuation, direct directory zero prompt", api.posts)
 
 
 if __name__ == "__main__":

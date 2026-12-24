@@ -1,5 +1,5 @@
 """Drive reviewed actions through the real console. Model choices are scripted."""
-from personal_tools import say, turns
+from personal_tools import model_input, say, turns
 
 
 def proposed(api, messages, names):
@@ -8,9 +8,10 @@ def proposed(api, messages, names):
     if tool:
         api.last_error = str(tool[-1]["content"])[:500]
         return "TOOL-RESULT " + api.last_error
-    if "done" in str(messages) and '"result"' in str(messages):
+    cont = model_input(messages).get("continuation") or {}
+    if cont.get("state") == "done" and cont.get("result") is not None:
         return "REPORTED-" + str(api.number)
-    if "answered" in str(messages) and hasattr(api, "clarified"):
+    if cont.get("state") == "answered" and hasattr(api, "clarified"):
         return api.tool, api.clarified
     return api.tool, api.params
 

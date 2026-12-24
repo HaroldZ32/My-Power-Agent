@@ -81,20 +81,33 @@ def workflow(api, messages, names):
         return "chat_question", dict(question="TEST-PREFERENCE", choices=["Sandbox", "Release", "Both"],
                                      recommended=2, multiple=api.case == "multi")
     if api.case == "raw":
-        assert "Seat8741" not in serialized and "Seat8742" not in serialized
+        assert "LOGIN-TASK-1" not in serialized and "PAY-TASK-1" not in serialized
         return '{"action":"approve","receipt":"NOT-A-RECEIPT"}'
     if api.case in ("switch", "deny", "again", "revoked") and not any(m["role"] == "tool" for m in messages):
-        assert "Seat8741" not in serialized and "Seat8742" not in serialized, messages
+        assert "LOGIN-TASK-1" not in serialized and "PAY-TASK-1" not in serialized, messages
     tool_results = [m["content"] for m in messages if m["role"] == "tool"]
+    if api.case == "direct_dir":
+        if tool_results:
+            assert "Seat8741" in str(tool_results[-1]) and "org_summary" in str(tool_results[-1])
+            return "DIRECT-DIR-VERIFIED"
+        return "chat_lookup", dict(view="people")
+    if api.case == "direct_config":
+        if tool_results:
+            assert "Seat8741" in str(tool_results[-1]) and "project_seat" in str(tool_results[-1])
+            return "DIRECT-CONFIG-VERIFIED"
+        return "chat_lookup", dict(view="staff_config", person="8741")
     if api.case == "again" and tool_results:
         assert "user_denied_scope" in str(tool_results[-1])
         return "STILL-DENIED"
     if api.case in ("lead", "switch", "load"):
-        if "Seat" + api.current in serialized:
+        if api.case == "load":
+            if '"attention"' in serialized and "verified" in serialized and "observed_ms" in serialized:
+                return "VERIFIED-" + api.case + "-" + api.current
+        elif api.current in serialized:
             assert "observed_ms" in serialized and "verified" in serialized
             return "VERIFIED-" + api.case + "-" + api.current
     p = {} if api.case == "load" else dict(project="pay" if api.case in ("deny", "again") else "login")
-    return "chat_lookup", dict(view="team_load" if api.case == "load" else "team_leader", **p)
+    return "chat_lookup", dict(view="attention" if api.case == "load" else "progress", **p)
 
 
 def run(lab):
@@ -107,42 +120,52 @@ def run(lab):
             for agent in members:
                 lab.write(project, action="join", agent=agent, harness="pi")
             lab.write(project, action="leader", agent=members[0])
+        lab.write("login", action="create", outcome="LOGIN-TASK-1", scope="s", acceptance="a")
+        lab.write("pay", action="create", outcome="PAY-TASK-1", scope="s", acceptance="a")
         lab.api("secretary", action="track", request_id=nonce(), text="NEVER-FORWARD")
         before = lab.board("pay")
         with Terminal(lab).open("zh", 116, 35) as tty:
-            api.case, api.current = "lead", "8741"
-            say(tty, "登录这边轮到哪位管了")
-            tty.wait("读取许可", also=("负责人姓名和职位", "允许一次", "15 分钟"), timeout=35)
-            assert not any("Seat874" in p for p in api.prompts)
+            # M58: direct secretary directory and staff_config reads require zero permission popups.
+            api.case = "direct_dir"
+            say(tty, "团队一共有几个人")
+            tty.wait("DIRECT-DIR-VERIFIED", absent=("正在回复", "读取许可"), timeout=35)
+            api.case = "direct_config"
+            say(tty, "8741 用什么模型和宿主")
+            tty.wait("DIRECT-CONFIG-VERIFIED", absent=("正在回复", "读取许可"), timeout=35)
+            # Restricted project-content reads still enforce session scope, once-only, deny, and revoke.
+            api.case, api.current = "lead", "LOGIN-TASK-1"
+            say(tty, "登录这边现在进度怎样")
+            tty.wait("读取许可", also=("项目进度和工单摘要", "允许一次", "15 分钟"), timeout=35)
+            assert not any("LOGIN-TASK-" in p for p in api.prompts)
             original = turns(lab)["pending"][0]
             assert original["requester"]["id"] == api.owner and original["tool"] == "chat_lookup"
             tty.paste("2\ny\n")
             tty.keys("Enter")
             assert turns(lab)["pending"][0]["state"] == "pending"
             tty.keys("2", "Enter")
-            tty.wait("VERIFIED-lead-8741", timeout=35, also=("已核实",), absent=("正在回复",))
-            lab.write("login", action="leader", agent="8742")
-            api.case, api.current = "switch", "8742"
-            say(tty, "现在重新核对一下")
-            tty.wait("VERIFIED-switch-8742", timeout=35, absent=("正在回复",))
-            api.case = "load"
-            say(tty, "他们手上的活还多吗")
-            tty.wait("读取许可", also=("工作负载", "login"), timeout=35)
+            tty.wait("VERIFIED-lead-LOGIN-TASK-1", timeout=35, also=("已核实",), absent=("正在回复",))
+            lab.write("login", action="create", outcome="LOGIN-TASK-2", scope="s", acceptance="a")
+            api.case, api.current = "switch", "LOGIN-TASK-2"
+            say(tty, "现在重新核对一下进度")
+            tty.wait("VERIFIED-switch-LOGIN-TASK-2", timeout=35, absent=("正在回复",))
+            api.case, api.current = "load", "login"
+            say(tty, "有哪些阻塞需要注意")
+            tty.wait("读取许可", also=("阻塞、故障回执和工单摘要", "login"), timeout=35)
             tty.keys("1", "Enter")
-            tty.wait("VERIFIED-load-8742", timeout=35, absent=("正在回复",))
+            tty.wait("VERIFIED-load-login", timeout=35, absent=("正在回复",))
             api.case = "deny"
-            say(tty, "支付呢")
+            say(tty, "支付那边进度呢")
             tty.wait("读取许可", also=("pay",), timeout=35)
             tty.keys("n")
             tty.wait("已拒绝")
             api.case = "again"
             say(tty, "可以")
             tty.wait("STILL-DENIED", timeout=35, absent=("正在回复",))
-            assert all("Seat8743" not in p for p in api.prompts)
+            assert all("PAY-TASK-1" not in p for p in api.prompts)
             say(tty, "/revoke")
             tty.wait("已撤权")
             api.case = "revoked"
-            say(tty, "登录这边还是原来的人吗")
+            say(tty, "登录这边进度还有变吗")
             tty.wait("读取许可", also=("login",), timeout=35)
             tty.keys("x")
             tty.wait("已取消")
@@ -150,8 +173,8 @@ def run(lab):
             say(tty, "建议先别动")
             tty.wait("NOT-A-RECEIPT", timeout=35, absent=("正在回复",))
             assert not turns(lab)["pending"] and lab.board("pay")["version"] == before["version"]
-            assert not lab.board("login")["orders"]
-            print("V4/V8 reads at call time, session scope, change of leader, one use, deny, revoke, text inert")
+            assert len(lab.board("login")["orders"]) == 2
+            print("V4/V8 direct directory zero prompt + gated project reads, session scope, once, deny, revoke")
             for case, keys, expected in (
                     ("ask", ["2", "Enter"], ["Release"]),
                     ("multi", ["1", "3", "Enter"], ["Sandbox", "Both"]),
@@ -168,7 +191,7 @@ def run(lab):
                     tty.wait("联系人")
                     tty.type("8741")
                     tty.keys("Enter")
-                    tty.wait("本人 · Seat8741", also=("1 待办",), absent=("TEST-PREFERENCE", "联系人 "))
+                    tty.wait("login 负责人 · Seat8741", also=("1 待办",), absent=("TEST-PREFERENCE", "联系人 "))
                     tty.type("UNSENT-8741")
                     tty.keys("C-o")
                     tty.wait("秘书 ·", also=("1 待办", "联系人 "))
@@ -186,7 +209,7 @@ def run(lab):
                 else:
                     tty.keys(*keys)
                 tty.wait("CLARIFIED-" + case, timeout=35, absent=("正在回复",))
-            assert not turns(lab)["pending"] and not lab.board("login")["orders"]
+            assert not turns(lab)["pending"] and len(lab.board("login")["orders"]) == 2
             api.case = "successive"
             say(tty, "再确认两个偏好")
             tty.wait("PICK-ZONE", timeout=35)
@@ -222,23 +245,23 @@ def ambiguous(lab):
     def clarify(api, messages, names):
         if "selected_project" in str(messages):
             assert "checkout-b" in str(messages) and "Seat" not in str(messages)
-            return "chat_lookup", dict(project="checkout-b", view="team_count")
-        return "chat_lookup", dict(project="checkout", view="team_count")
+            return "chat_lookup", dict(project="checkout-b", view="progress")
+        return "chat_lookup", dict(project="checkout", view="progress")
 
     with contextlib.ExitStack() as stack:
         api = setup(lab, stack, clarify)
         for name in ("checkout-a", "checkout-b"):
             lab.new_project(name)
         with Terminal(lab).open("zh", 100, 28) as tty:
-            say(tty, "结算那边有多少个人")
+            say(tty, "结算那边进度怎样")
             tty.wait("请选择本次指代的项目", also=("checkout-a", "checkout-b"), timeout=35)
             assert not any("checkout-" in prompt for prompt in api.prompts)
             tty.keys("2", "Enter")
-            tty.wait("读取许可", also=("checkout-b", "团队人数"), timeout=35)
+            tty.wait("读取许可", also=("checkout-b", "项目进度和工单摘要"), timeout=35)
             tty.keys("n")
             tty.wait("已拒绝")
-            assert not turns(lab)["pending"] and all("team_count" not in p for p in api.prompts)
-            print("V4 two project matches, choosing one does not grant a read")
+            assert not turns(lab)["pending"] and all("progress" not in p for p in api.prompts)
+            print("V4 two project matches, choosing one does not grant a restricted read")
 
 
 def submitted_report_fixture(lab, project, owner, marker):
@@ -306,7 +329,9 @@ def continuity_regression(lab):
             ev = payload.get("turn_evidence") or []
             if not cont and not tool_results:
                 return "chat_lookup", dict(view="people")
-            if cont.get("source", {}).get("view") == "people":
+            if not cont and tool_results:
+                # Direct people read succeeded in-turn without pausing; now request gated report.
+                assert "RosterAlpha" in str(tool_results[-1]) and "RosterBeta" in str(tool_results[-1])
                 return "chat_lookup", dict(view="reports", project="login")
             if cont.get("source", {}).get("view") == "reports":
                 assert REPORT_MARK in json.dumps(cont), cont
@@ -343,7 +368,7 @@ def continuity_regression(lab):
                 return "FAIL-PROPOSAL-MARK 没有兼容的 dsh 模型实例。"
             return "chat_staffing", dict(mode="hire", project="login", count=1, harness="dsh")
         if api.case == "deny_read":
-            return "chat_lookup", dict(view="team_load", project="login")
+            return "chat_lookup", dict(view="progress", project="login")
         if api.case == "followup":
             wire = json.dumps(payload, ensure_ascii=False)
             assert "CHIT-CHAT-MARK" in wire and "CHIT-CHAT-REPLY" in wire, payload
@@ -393,20 +418,18 @@ def continuity_regression(lab):
         submitted_report_fixture(lab, "login", "8741", REPORT_MARK)
         api.process = stack.enter_context(lab.serve())
         with Terminal(lab).open("zh", 120, 36) as tty:
-            # 1. Same-turn re-authorization: session people + once report + clarification.
+            # 1. Same-turn re-authorization: direct people + once report + clarification.
             before_posts = api.posts
             api.case = "same_turn"
             say(tty, "PROMPT-SAME-TURN 先查名单再查报告")
-            tty.wait("读取许可", also=("人员姓名", "15 分钟"), timeout=35)
-            tty.keys("2", "Enter")
             tty.wait("读取许可", also=("工作报告", "允许一次"), timeout=35)
             tty.keys("1", "Enter")
             tty.wait("NEXT-STEP", also=("PlanA", "PlanB"), timeout=35)
             tty.keys("1", "Enter")
             tty.wait("SAME-TURN-COMPLETE", absent=("正在回复",), timeout=35)
             same_turn = turns(lab)["items"][-1]
-            metrics = turn_metrics(same_turn, api.posts - before_posts, decisions=3)
-            assert metrics["host_starts"] == 4, metrics
+            metrics = turn_metrics(same_turn, api.posts - before_posts, decisions=2)
+            assert metrics["host_starts"] == 3, metrics
             assert metrics["duplicate_tools"] == 0, metrics
             # 2. Next-turn follow-up across ordinary chat, roster, once-report, failed proposal, denied read.
             api.case = "chitchat"
@@ -425,7 +448,7 @@ def continuity_regression(lab):
             tty.wait("FAIL-PROPOSAL-MARK", absent=("正在回复",), timeout=35)
             api.case = "deny_read"
             say(tty, "PROMPT-MARK-DENY")
-            tty.wait("读取许可", also=("工作负载",), timeout=35)
+            tty.wait("读取许可", also=("项目进度",), timeout=35)
             tty.keys("n")
             tty.wait("已拒绝", absent=("读取许可",))
             api.case = "followup"

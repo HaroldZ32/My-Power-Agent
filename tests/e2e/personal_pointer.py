@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unicodedata
 
-from personal_tools import setup, turns
+from personal_tools import model_input, setup, turns
 from roadmap_lab import Lab
 from terminal_lab import Terminal
 
@@ -35,9 +35,9 @@ def responder(api, messages, names):
             return "PICKED-MOCHA"
         return "chat_question", dict(question="TEA-COFFEE", choices=["Tea", "Mocha"])
     if api.case == "permission":
-        if "observed_ms" in str(messages):
-            return "COUNT-RECEIVED"
-        return "chat_lookup", dict(view="team_count", project="lilac")
+        if (model_input(messages).get("continuation") or {}).get("observed_ms"):
+            return "PROGRESS-RECEIVED"
+        return "chat_lookup", dict(view="progress", project="lilac")
     assert "甲乙丙" in str(messages)
     return "HISTORY-ORIGINAL"
 
@@ -95,12 +95,12 @@ def exercise(lab):
             mouse(tty, locate(tty, "lilac"), button=65, events="M")
             click(tty, "允许一次")
             click(tty, "确定", last=True)
-            tty.wait("COUNT-RECEIVED", timeout=35, absent=("正在回复",))
+            tty.wait("PROGRESS-RECEIVED", timeout=35, absent=("正在回复",))
             assert not turns(lab)["pending"]
             tty.run("resize-window", "-x", "111", "-y", "32")
             tty.wait("秘书对话")
             click(tty, "历史")
-            tty.wait("HISTORY-ORIGINAL", also=("PICKED-MOCHA", "COUNT-RECEIVED"))
+            tty.wait("HISTORY-ORIGINAL", also=("PICKED-MOCHA", "PROGRESS-RECEIVED"))
             click(tty, "工作看板")
             tty.wait("全部工程")
             click(tty, "人员")
@@ -108,7 +108,7 @@ def exercise(lab):
             click(tty, "配置")
             tty.wait("配置项")
             click(tty, "秘书对话")
-            tty.wait("COUNT-RECEIVED")
+            tty.wait("PROGRESS-RECEIVED")
             click(tty, "F8 复制")
             tty.wait("F8 恢复鼠标")
             tty.keys("F8")

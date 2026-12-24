@@ -360,10 +360,14 @@ fn projects(
                 if let Some(error) = runtime["model_issue"].as_str() {
                     board.runtime_errors.insert(id.clone(), error.to_owned());
                 }
+                let pending_runtime = board
+                    .pending_runtimes
+                    .get(id)
+                    .map(|pending| evidence.describe(id, &uid, pending, snapshot));
                 load.appointments.push(
                     json!({"project":project,"instance":uid,"version":board.version,
                     "mode":"on_demand","status":status,"role":role,"runtime":runtime,
-                    "pending_change":board.pending_runtimes.contains_key(id)}),
+                    "pending_change":pending_runtime.is_some(),"pending_runtime":pending_runtime}),
                 );
                 load.changes.push(format!(
                     "seat:{}:{}",
@@ -596,6 +600,28 @@ pub(in crate::store) fn snapshot(
         json!({"capabilities":["people.v1","people.availability.v1"],"observed_ms":now,
         "observation":observation,"target":target,"role":role,"requirement":requirement,"people":people,"candidates":candidates}),
     )
+}
+
+pub(in crate::store::work) fn group_memberships(
+    db: &Connection,
+) -> Result<BTreeMap<(String, String), Vec<String>>> {
+    let mut out: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    if !database::has_table(db, "work_group_members")? {
+        return Ok(out);
+    }
+    let mut stmt = db.prepare(
+        "SELECT m.agent,m.uid,g.name FROM work_group_members m
+         JOIN work_groups g ON g.uid=m.uid AND g.group_id=m.group_id
+         WHERE m.ended_ms IS NULL AND g.archived=0
+         ORDER BY m.agent,m.uid,g.name",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        out.entry((r.get(0)?, r.get(1)?))
+            .or_default()
+            .push(r.get(2)?);
+    }
+    Ok(out)
 }
 
 pub(super) fn recheck(

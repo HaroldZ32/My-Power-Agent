@@ -380,7 +380,7 @@ impl Call<'_> {
     fn run(&self, platform: &Value) -> Result<Value> {
         match self.tool {
             "chat_question" => self.question(),
-            "chat_lookup" => self.lookup(None),
+            "chat_lookup" => self.lookup(None, platform),
             "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
             | "chat_coordination" | "chat_delivery" | "chat_staffing" => {
                 plans::propose(self, platform)
@@ -423,7 +423,7 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
         id: mint_random_hex(16)?,
     };
     if tool == "chat_lookup" && req["native_grant"].is_object() {
-        return native::read_once(&call, &req["native_grant"]);
+        return native::read_once(&call, &req["native_grant"], &req["platform"]);
     }
     call.run(&req["platform"])
 }
@@ -689,7 +689,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if call.scope(&request["resource"]) != request["scope"] {
                         return conflict("permission_scope_changed");
                     }
-                    call.lookup(Some(&request["resource"]))?
+                    call.lookup(Some(&request["resource"]), &Value::Null)?
                 }
                 _ => return invalid("invalid_chat_decision"),
             }
@@ -774,7 +774,7 @@ pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
 pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
     let obj = args.as_object()?;
     let allowed: &[&str] = match tool {
-        "chat_lookup" => &["view", "project"],
+        "chat_lookup" => &["view", "project", "person", "people", "role"],
         "chat_staffing" => &[
             "mode",
             "project",
@@ -874,6 +874,14 @@ pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> 
     }
     match call.allowed(&resource) {
         Ok(Some(true)) => lookup::fresh(db, &resource, result),
+        Ok(None)
+            if call.secretary()
+                && result["source"]["view"]
+                    .as_str()
+                    .is_some_and(lookup::secretary_direct_view) =>
+        {
+            lookup::fresh(db, &resource, result)
+        }
         _ => Ok(false),
     }
 }
@@ -954,6 +962,18 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 Err(_) => (false, Some("scope_changed")),
                 Ok((_, Some(false))) => (false, Some("user_denied_scope")),
                 Ok((res, Some(true))) => {
+                    if lookup::fresh(db, &res, &result)? {
+                        (true, None)
+                    } else {
+                        (false, Some("data_changed"))
+                    }
+                }
+                Ok((res, None))
+                    if call.secretary()
+                        && source["view"]
+                            .as_str()
+                            .is_some_and(lookup::secretary_direct_view) =>
+                {
                     if lookup::fresh(db, &res, &result)? {
                         (true, None)
                     } else {

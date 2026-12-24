@@ -69,6 +69,7 @@ impl Prompt {
                     "models" => "可用模型配置 · model profiles",
                     "projects" => "项目列表 · project directory",
                     "coordination" => "资源冲突 · resource conflicts",
+                    "staff_config" => "任职与个人配置 · staff runtime config",
                     _ => return None,
                 };
                 let question=format!("chat_lookup · {what}\n为回答当前问题，只读本页，最多 24 项，不启动工单。继续对话可能计费。\nRead this page for the current answer (up to 24 entries). No work runs. Model fees may apply.");

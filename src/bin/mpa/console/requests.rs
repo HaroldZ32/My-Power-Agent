@@ -63,6 +63,10 @@ pub(super) fn topic(s: &str) -> &str {
             "人员姓名、职位与可调入情况",
         ),
         "models" => tr("Model profiles and effort levels", "可用模型实例和档位"),
+        "staff_config" => tr(
+            "Appointment and chat model settings",
+            "任职与个人对话模型配置",
+        ),
         _ => s,
     }
 }

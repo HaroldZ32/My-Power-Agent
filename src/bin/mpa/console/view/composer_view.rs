@@ -77,8 +77,16 @@ impl App {
         } else if self.personal_home() && draft.action() == Action::Write {
             let m = &self.personal.model;
             Some(if m.is_object() {
+                let scope = if self.personal.secretary() {
+                    tr(
+                        " · Directory on demand · project content gated",
+                        " · 人事配置直查 · 工程正文需许可",
+                    )
+                } else {
+                    ""
+                };
                 format!(
-                    "{}{} · {} · {}",
+                    "{}{} · {} · {}{scope}",
                     self.personal.budget["remaining"]
                         .as_u64()
                         .map(|n| format!("{} {n} · ", tr("Turns left", "剩余轮次")))

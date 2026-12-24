@@ -6,50 +6,74 @@ import tempfile
 
 from hiring_chat import files
 from personal_pointer import click
-from personal_tools import setup, say, turns
+from personal_tools import model_input, setup, say, turns
 from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 
 def model(api, messages, names):
-    if "observed_ms" in str(messages) and "verified" in str(messages):
-        assert "Seat8746" in str(messages)
+    tools_wire = "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
+    cont_wire = json.dumps(model_input(messages).get("continuation") or {}, ensure_ascii=False)
+    if api.case == "direct":
+        if "observed_ms" in tools_wire and "verified" in tools_wire:
+            assert "Seat8746" in tools_wire
+            return "DIRECTORY-DIRECT"
+        return "chat_lookup", dict(view="people")
+    if "observed_ms" in cont_wire and "verified" in cont_wire:
+        assert "RECEIPT-TASK-8746" in cont_wire
         return "EVIDENCE-CHECKED"
-    return "chat_lookup", dict(view="people")
+    return "chat_lookup", dict(view="progress", project="alpha")
 
 
 def exercise(lab):
     with ExitStack() as stack:
         api = setup(lab, stack, model)
         lab.spawn("8746")
+        lab.new_project("alpha")
+        lab.write("alpha", action="join", agent="8746", harness="pi")
+        lab.write("alpha", action="leader", agent="8746")
+        lab.write("alpha", action="create", outcome="RECEIPT-TASK-8746", scope="s", acceptance="a")
         with Terminal(lab).open("zh", 130, 47) as tty:
+            # Direct secretary directory lookup needs zero permission popups and still stores an inspectable receipt.
+            api.case = "direct"
             say(tty, "请核实人员名单")
-            tty.wait("读取许可", also=("允许一次",), timeout=35)
+            tty.wait("DIRECTORY-DIRECT", absent=("正在回复", "读取许可"), timeout=35)
+            click(tty, "回执")
+            tty.wait("回执记录", also=("人员姓名、职位与可调入情况", "请核实人员名单"))
+            click(tty, "chat_lookup", last=True)
+            tty.wait("只读回执", also=("Seat8746", "已保存结果", "输入版本"))
+            click(tty, "Esc", last=True)
+            tty.wait("DIRECTORY-DIRECT", absent=("只读回执",))
+            direct_posts = api.posts
+            # Restricted project-content lookup still prompts, records allow-once/deny receipts, and enforces revoke.
+            api.case = "progress"
+            say(tty, "请核实项目进度")
+            tty.wait("读取许可", also=("允许一次", "alpha"), timeout=35)
             tty.keys("1", "Enter")
             tty.wait("EVIDENCE-CHECKED", absent=("正在回复", "读取许可"), timeout=35)
             say(tty, "/revoke")
             tty.wait("已撤权")
             before = turns(lab)
             click(tty, "回执")
-            tty.wait("回执记录", also=("人员姓名、职位与可调入情况", "请核实人员名单"))
-            click(tty, "chat_lookup", last=True)
-            tty.wait("只读回执", also=("Seat8746", "已保存结果", "当时决定", "允许一次", "输入版本"))
+            tty.wait("回执记录", also=("项目进度和工单摘要", "请核实项目进度"))
+            click(tty, "请核实项目进度", last=True)
+            tty.wait("只读回执", also=("RECEIPT-TASK-8746", "已保存结果", "当时决定", "允许一次", "输入版本"))
             click(tty, "Esc", last=True)
             tty.wait("EVIDENCE-CHECKED", absent=("只读回执",))
-            assert turns(lab) == before and api.posts == 2
-            say(tty, "请再次核实")
+            assert turns(lab) == before and api.posts == direct_posts + 2
+            say(tty, "请再次核实进度")
             tty.wait("读取许可", timeout=35)
             tty.keys("n")
             tty.wait("已拒绝", absent=("读取许可",))
             say(tty, "/receipts")
-            tty.wait("回执记录", also=("请再次核实", "chat_lookup"))
+            tty.wait("回执记录", also=("请再次核实进度", "chat_lookup"))
             tty.keys("Enter")
-            tty.wait("只读回执", also=("已拒绝", "当时决定"), absent=("Seat8746",))
-            assert not turns(lab)["pending"] and api.posts == 3
+            tty.wait("只读回执", also=("已拒绝", "当时决定"), absent=("RECEIPT-TASK-8746",))
+            assert not turns(lab)["pending"] and api.posts == direct_posts + 3
             tty.keys("Escape")
             tty.wait("EVIDENCE-CHECKED", absent=("只读回执",))
         # New facts and disabled chat must not trigger or replace the saved read.
-        lab.spawn("8747")
+        lab.write("alpha", action="create", outcome="RECEIPT-TASK-8747", scope="s", acceptance="a")
         api.process.terminate()
         api.process.wait(10)
         lab.env["MPA_PERSONAL_CHAT"] = "off"
@@ -59,7 +83,7 @@ def exercise(lab):
             tty.wait("Read-only receipts")
             tty.keys("Enter")
             tty.wait("Receipts ", also=("chat_lookup",))
-            tty.type("请核实人员名单")
+            tty.type("请核实项目进度")
             tty.keys("Enter")
             tty.wait("Read-only receipt")
             seen = ""
@@ -67,9 +91,9 @@ def exercise(lab):
                 seen += tty.run("capture-pane", "-p")
                 tty.keys("Down")
             seen += tty.run("capture-pane", "-p")
-            assert "Seat8746" in seen and "Seat8747" not in seen, seen[-2000:]
-            assert api.posts == 3
-        print("V4/V8 read authorized receipt after revoke and restart, denied receipt withheld data, no new posts", api.posts)
+            assert "RECEIPT-TASK-8746" in seen and "RECEIPT-TASK-8747" not in seen, seen[-2000:]
+            assert api.posts == direct_posts + 3
+        print("V4/V8 direct directory receipt, restricted read after revoke/restart, denied receipt withheld data", api.posts)
 
 
 def text_only(lab):
