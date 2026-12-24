@@ -660,6 +660,7 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
 
 fn clarify_model_choices(
     session: &str,
+    turn_id: &str,
     options: &[DiscoveredOption],
     mentioned_model: Option<&str>,
     requested_effort: Option<&str>,
@@ -728,9 +729,10 @@ fn clarify_model_choices(
     if choices.is_empty() {
         return Ok(Preview::Unavailable("no_compatible_profile"));
     }
+    let nonce = mint_random_hex(6)?;
     let list_version = format!(
         "ml-{}",
-        &sha256_hex(&json!([session, canonical]).to_string())[..12]
+        &sha256_hex(&json!([session, turn_id, nonce, canonical]).to_string())[..12]
     );
     let question = if refreshed {
         "Model list changed; please choose from the refreshed options · 原选项列表已变化，请从最新可选模型中选择"
@@ -1056,8 +1058,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     {
         let identity = field(&call.turn["to"], "identity")?;
         let stale_list = if let Some(want_lv) = input.choice_list_version.as_deref() {
-            matters::active_list_version(db, identity, "chat_staffing", proj_uid)?
-                .is_some_and(|live| live != want_lv)
+            matters::is_list_version_stale(db, identity, "chat_staffing", proj_uid, want_lv)?
         } else {
             false
         };
@@ -1090,6 +1091,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             return clarify_model_choices(
                 call.session(),
+                call.key(),
                 &scan.options,
                 input.model.as_deref(),
                 input.effort.as_deref(),
@@ -1102,6 +1104,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             return clarify_model_choices(
                 call.session(),
+                call.key(),
                 &scan.options,
                 input.model.as_deref(),
                 input.effort.as_deref(),
@@ -1124,6 +1127,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             if !scan.options.is_empty() {
                 return clarify_model_choices(
                     call.session(),
+                    call.key(),
                     &scan.options,
                     input.model.as_deref(),
                     input.effort.as_deref(),
@@ -1244,6 +1248,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             matched.into_iter().map(|(_, o)| o.clone()).collect();
                         return clarify_model_choices(
                             call.session(),
+                            call.key(),
                             &opts,
                             Some(q),
                             input.effort.as_deref(),

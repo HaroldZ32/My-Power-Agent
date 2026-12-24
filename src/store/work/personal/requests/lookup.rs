@@ -1515,6 +1515,16 @@ fn paginate(result: &mut Value, key: &str, cursor: &Value) -> Result<()> {
 
 fn page_size(result: &mut Value, key: &str, cursor: &Value, limit: usize) -> Result<()> {
     let revision = sha256_hex(&result.to_string());
+    page_size_with_revision(result, key, cursor, limit, revision)
+}
+
+fn page_size_with_revision(
+    result: &mut Value,
+    key: &str,
+    cursor: &Value,
+    limit: usize,
+    revision: String,
+) -> Result<()> {
     let Some(values) = result[key].as_array() else {
         return Ok(());
     };
