@@ -484,18 +484,23 @@ impl Call<'_> {
                 let role_filter = self.args["role"].as_str();
                 let mut items = Vec::new();
                 for p in selected {
+                    let id = p["id"].as_str().unwrap_or_default();
                     if let Some(rf) = role_filter {
-                        let matches_role = p["role"] == rf
-                            || p["appointments"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|a| a["role"] == rf);
+                        let matches_role = if rf == "person" {
+                            id != secretary
+                                && p["appointments"].as_array().is_none_or(Vec::is_empty)
+                        } else {
+                            p["role"] == rf
+                                || p["appointments"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|a| a["role"] == rf)
+                        };
                         if !matches_role {
                             continue;
                         }
                     }
-                    let id = p["id"].as_str().unwrap_or_default();
                     let identity = p["identity"].as_str().unwrap_or_default();
                     let appts: Vec<Value> = p["appointments"]
                         .as_array()
@@ -1183,8 +1188,12 @@ fn people_directory_version(
     } else {
         0
     };
+    let group_entries: Vec<(&str, &str, &[String])> = groups
+        .iter()
+        .map(|((agent, uid), names)| (agent.as_str(), uid.as_str(), names.as_slice()))
+        .collect();
     Ok(sha256_hex(
-        &json!([snap_obs, profile_seq, groups]).to_string(),
+        &json!([snap_obs, profile_seq, group_entries]).to_string(),
     ))
 }
 

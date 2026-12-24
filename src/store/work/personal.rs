@@ -3152,6 +3152,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(member_team["state"], "waiting");
+
+        // Regression for PR #216 P1 & P2: non-empty group_memberships must hash cleanly
+        // without tuple-key JSON panic, and people(role="person") must return idle unappointed staff.
+        let alpha_uid = knowledge::uid(db, "alpha").unwrap();
+        let list_g = groups::query(
+            db,
+            &json!({"action":"groups.list","project":"alpha","instance":alpha_uid}),
+        )
+        .unwrap();
+        let roster_8381 = list_g["roster"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["agent_id"] == "8381")
+            .unwrap()
+            .clone();
+        let g_plan = json!({"kind":"create","name":"Core","members":[{"agent_id":roster_8381["agent_id"],"identity":roster_8381["identity"],"appointment":roster_8381["appointment"]}]});
+        {
+            let tx = s.db.transaction().unwrap();
+            let pre = groups::handle(
+                &tx,
+                &json!({"action":"groups.preview","project":"alpha","instance":alpha_uid,"version":list_g["version"],"plan":g_plan}),
+            )
+            .unwrap();
+            groups::handle(
+                &tx,
+                &json!({"action":"groups.apply","project":"alpha","instance":alpha_uid,"version":list_g["version"],"plan":g_plan,"review_id":pre.value["review_id"],"request_id":"g-core-1"}),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let gkey = "dir-matrix-group";
+        begin(db, &message(db, gkey)).unwrap();
+        launch(db, gkey).unwrap();
+        let with_group = requests::tool(
+            db,
+            &json!({"request_id":gkey,"actor":actor,"tool":"chat_lookup","args":{"view":"staff_config","person":"8381"}}),
+        )
+        .unwrap();
+        assert_eq!(with_group["state"], "verified");
+        assert!(with_group["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["groups"] == json!(["Core"])));
+        let unappointed = requests::tool(
+            db,
+            &json!({"request_id":gkey,"actor":actor,"tool":"chat_lookup","args":{"view":"people","role":"person"}}),
+        )
+        .unwrap();
+        assert_eq!(unappointed["state"], "verified");
+        assert!(unappointed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "8383"));
     }
 
     #[test]
