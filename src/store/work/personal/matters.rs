@@ -606,7 +606,7 @@ pub(super) fn dismiss(
     else {
         return Err(Error::NotFound("unknown_open_matter".into()));
     };
-    if matter["state"] != "open" {
+    if !matches!(matter["state"].as_str(), Some("open" | "waiting_decision")) {
         return conflict("open_matter_not_dismissible");
     }
     if let Some(req_id) = matter["request_id"].as_str() {
