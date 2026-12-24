@@ -139,10 +139,10 @@ impl ControlPlaneHandle {
         let mut confirmed = BTreeSet::new();
         let mut inspection = Value::Null;
         let mut imported = Value::Null;
-        // Two passes per new contact (issue, verify) plus one transaction
-        // to join the complete team. No network calls under the lock.
+        // Two passes per new contact (issue, verify), plus profile creation and
+        // one transaction to join the complete team. No network calls under the lock.
         let mut dispatched = false;
-        for _ in 0..=16 {
+        for _ in 0..=24 {
             let guard = self.lifecycle_lock.lock().await;
             let mut request = json!({"action":"personal.perform","id":id,"platform":self.plan_platform().await,
                 "confirmed":confirmed,"resume":enabled("MPA_CHAT_RESUME") && enabled("MPA_PERSONAL_CHAT") && !is_host_mode_off_env()});

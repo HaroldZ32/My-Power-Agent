@@ -674,6 +674,20 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if request["input"].is_object() {
                         reply["prior_input"] = request["input"].clone()
                     }
+                    if let Some(opts) = request["choice_options"].as_array() {
+                        if let Some(idx) = req["choices"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_u64)
+                        {
+                            if let Some(opt) = opts.get(idx.saturating_sub(1) as usize) {
+                                reply["selected_option"] = opt.clone();
+                            }
+                        }
+                        if request["list_version"].is_string() {
+                            reply["list_version"] = request["list_version"].clone();
+                        }
+                    }
                     if let Some(options) = request["objects"].as_array() {
                         let index = req["choices"][0]
                             .as_u64()

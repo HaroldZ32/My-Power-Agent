@@ -445,24 +445,19 @@ impl Call<'_> {
             "SELECT seq,request_id,status,body,created_ms FROM personal_turns
              WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')
                AND (?3 IS NULL OR request_id=?3)
-             ORDER BY seq DESC LIMIT 200",
+             ORDER BY seq DESC",
         )?;
         let mut call_stmt = self.db.prepare(
             "SELECT id,tool,args,result FROM chat_calls WHERE turn=? ORDER BY seq ASC LIMIT 24",
         )?;
-        let rows = stmt
-            .query_map(params![identity, current_seq, target_turn], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    stored_json(r.get(3)?)?,
-                    r.get::<_, i64>(4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = stmt.query(params![identity, current_seq, target_turn])?;
         let mut items = Vec::new();
-        for (seq, req_id, status, body, created_ms) in rows {
+        while let Some(r) = rows.next()? {
+            let seq: i64 = r.get(0)?;
+            let req_id: String = r.get(1)?;
+            let status: String = r.get(2)?;
+            let body = stored_json(r.get(3)?)?;
+            let created_ms: i64 = r.get(4)?;
             let prompt = body["prompt"].as_str().unwrap_or_default();
             if let Some(q) = &query {
                 if !people::fold(prompt).contains(q) {

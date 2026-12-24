@@ -3769,6 +3769,7 @@ mod tests {
         )
         .unwrap();
 
+        let fail_platform = json!({"installed":["pi"],"sources":[],"discovery":[]});
         // 3. First failed proposal (standalone projectless, no compatible profile) records open matter.
         let mut f1 = message(db, "m60-fail-standalone");
         f1["text"] = json!("先单招一个用 Pi GLM5.3 Flash 的人");
@@ -3779,7 +3780,7 @@ mod tests {
             &json!({
                 "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_staffing",
                 "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
-                "platform":platform
+                "platform":fail_platform
             }),
         )
         .unwrap();
@@ -3793,7 +3794,7 @@ mod tests {
             &json!({
                 "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_staffing",
                 "args":{"mode":"hire","project":"beta","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
-                "platform":platform
+                "platform":fail_platform
             }),
         )
         .unwrap();
@@ -3882,6 +3883,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dismissed["status"], "cancelled");
+
+        // PR #218 P2: dismissed/cancelled matters are returned by status=cancelled & explicit matter_id status.
+        let cancelled_list = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"matters","status":"cancelled"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(cancelled_list["closed"].as_array().unwrap().len(), 1);
+        assert_eq!(cancelled_list["closed"][0]["matter_id"], matter1_id);
+        let dismissed_status = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","matter_id":matter1_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed_status["state"], "verified");
+        assert_eq!(dismissed_status["closed"][0]["matter_id"], matter1_id);
 
         let listed = requests::tool(
             db,
@@ -4017,5 +4040,288 @@ mod tests {
             .code(),
             "outside_appointment"
         );
+    }
+
+    #[test]
+    fn empty_catalog_staffing_supports_colloquial_discovery_explicit_choice_list_and_idempotent_profile_apply(
+    ) {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        assert_eq!(models::version(db).unwrap(), 0);
+        let src_ref = Value::Null;
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":false,"effort":{"kind":"parameter","levels":["low","medium","high"]}},
+            {"provider":"fixture","id":"glm-5.3","display_name":"glm-5.3","selection":"fixture/glm-5.3","current":true,"effort":{"kind":"parameter","levels":["low","medium","high"]}},
+            {"provider":"fixture","id":"glm-5.4","display_name":"glm-5.4","selection":"fixture/glm-5.4","current":false,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let platform_base = json!({
+            "installed": ["pi"],
+            "sources": [],
+        });
+        let platform_disc = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": {"entries": [{
+                "alias":"host login","harness":"pi","source_ref":src_ref,
+                "response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}
+            }], "omitted_targets": 0}
+        });
+
+        // 1. Empty catalog + colloquial "GLM5.3 Flash": pass 1 requests discovery, pass 2 proposes consolidated plan with 0 DB writes.
+        let mut req1 = message(db, "m61-t1");
+        req1["text"] = json!("给 alpha 新招一个用 Pi、GLM5.3 Flash 的人");
+        begin(db, &req1).unwrap();
+        launch(db, "m61-t1").unwrap();
+        let pass1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"GLM5.3 Flash"},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        assert!(pass1["model_discovery"]["targets"].is_array());
+        let pass2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"GLM5.3 Flash"},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(pass2["state"], "waiting");
+        // Preview MUST NOT write any profile or agent!
+        assert_eq!(models::version(db).unwrap(), 0);
+        let draft1_id = pass2["request"].as_str().unwrap().to_owned();
+        let draft1 =
+            requests::inspect(db, &json!({"action":"personal.request","id":draft1_id})).unwrap();
+        assert_eq!(
+            draft1["effect"]["create_profiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            draft1["effect"]["create_profiles"][0]["model"],
+            "fixture/glm-5.3-flash"
+        );
+        assert_eq!(
+            draft1["effect"]["create_profiles"][0]["account"],
+            "host login"
+        );
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t1","attempt":1,"answer":"请核对"})).unwrap();
+
+        // 2. Human edits draft1 with "先新建，我选吧" -> choose_model=true ALWAYS returns versioned choice list annotating Flash.
+        let edited = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":draft1_id,"revision":1,"decision":"edit","text":"先新建，我选吧"}),
+        )
+        .unwrap();
+        assert_eq!(edited["state"], "superseded");
+        launch_round(db, "m61-t1", Some(1)).unwrap();
+        let choose = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"GLM5.3 Flash","choose_model":true},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(choose["state"], "waiting");
+        let q_id = choose["request"].as_str().unwrap().to_owned();
+        let q = requests::inspect(db, &json!({"action":"personal.request","id":q_id})).unwrap();
+        assert_eq!(q["kind"], "question");
+        let list_version = q["list_version"].as_str().unwrap().to_owned();
+        assert!(list_version.starts_with("ml-"));
+        let opts = q["choice_options"].as_array().unwrap();
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[0]["selection"], "fixture/glm-5.3-flash");
+        assert_eq!(opts[0]["mentioned"], true);
+        assert!(q["choices"][0].as_str().unwrap().contains("上次提及"));
+        let second_ref = opts[1]["candidate_ref"].as_str().unwrap().to_owned();
+        let second_sel = opts[1]["selection"].as_str().unwrap().to_owned();
+        assert_ne!(second_sel, "fixture/glm-5.3-flash");
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t1","attempt":2,"answer":"请选模型"})).unwrap();
+
+        // 3. Human picks option #2 -> records selected_option & list_version, ZERO DB writes!
+        let ans = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q_id,"revision":2,"decision":"answer","choices":[2]}),
+        )
+        .unwrap();
+        assert_eq!(ans["state"], "answered");
+        assert_eq!(models::version(db).unwrap(), 0);
+        let resumed = launch_round(db, "m61-t1", Some(2)).unwrap();
+        assert_eq!(
+            resumed["continuation"]["selected_option"]["candidate_ref"],
+            second_ref
+        );
+        assert_eq!(resumed["continuation"]["list_version"], list_version);
+
+        // Stale choice_list_version triggers a refreshed choice list instead of silently applying.
+        let stale = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":second_ref,"choice_list_version":"ml-stale000000"},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(stale["state"], "waiting");
+        let stale_q = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":stale["request"]}),
+        )
+        .unwrap();
+        assert_eq!(stale_q["kind"], "question");
+        assert!(stale_q["question"].as_str().unwrap().contains("refreshed"));
+        // Cancel stale question cleanly so we can submit the valid versioned choice.
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t1","attempt":3,"answer":"已刷新"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":stale["request"],"revision":3,"decision":"cancel"}),
+        )
+        .unwrap();
+
+        // 4. Fresh turn submitting valid candidate_ref + choice_list_version produces consolidated review,
+        // and approving executes multi-pass profile creation + agent issuance + team join idempotently!
+        let mut req2 = message(db, "m61-t2");
+        req2["text"] = json!("就第二个");
+        begin(db, &req2).unwrap();
+        launch(db, "m61-t2").unwrap();
+        let draft2_wait = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-t2","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":second_ref,"choice_list_version":list_version},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        assert_eq!(draft2_wait["state"], "waiting");
+        assert_eq!(models::version(db).unwrap(), 0);
+        let draft2_id = draft2_wait["request"].as_str().unwrap().to_owned();
+        let draft2 =
+            requests::inspect(db, &json!({"action":"personal.request","id":draft2_id})).unwrap();
+        assert_eq!(draft2["effect"]["create_profiles"][0]["model"], second_sel);
+        let new_agent_id = draft2["effect"]["people"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let new_profile_id = draft2["effect"]["create_profiles"][0]["profile_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-t2","attempt":1,"answer":"请确认"})).unwrap();
+
+        // Approve draft2 -> Pass 1 saves profile & asks to issue agent; Pass 2 issues agent; Pass 3 joins team!
+        let auth = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":draft2_id,"revision":1,"decision":"approve"}),
+        )
+        .unwrap();
+        assert_eq!(auth["state"], "executing");
+        // Pass 1 (without platform["discovery"] — executing re-entry must not require external discovery!).
+        let p1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p1["issue"]["id"], new_agent_id);
+        // Profile is now saved ONCE!
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+        assert_eq!(
+            models::list(&s.db, 1).unwrap()["profiles"][0]["profile_id"],
+            new_profile_id
+        );
+        // Simulate crash & retry of Pass 1 (still before issue): MUST NOT duplicate profile or fail on catalog version!
+        let p1_retry = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p1_retry["issue"]["id"], new_agent_id);
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+
+        // Pass 2: issue agent!
+        let p2 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"phase":"issue","issue_id":new_agent_id,
+                    "token_hash":sha256_hex("tok"),"credentials_path":"/unused/cred.json",
+                    "platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p2["id"], new_agent_id);
+
+        // Pass 3: confirm & join team!
+        let p3 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[new_agent_id],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p3["state"], "done");
+        assert_eq!(p3["result"]["created"], 1);
+        assert_eq!(p3["result"]["joined"], 1);
+        assert_eq!(
+            p3["result"]["profiles_created"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            p3["result"]["profiles_created"][0]["profile_id"],
+            new_profile_id
+        );
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+        assert_eq!(
+            models::list(&s.db, 1).unwrap()["profiles"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Replay after done returns exact same receipt without re-executing!
+        let replay = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":draft2_id,"platform":platform_base,"confirmed":[new_agent_id],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(replay["state"], "done");
+        assert_eq!(models::version(&s.db).unwrap(), 1);
     }
 }

@@ -67,6 +67,7 @@ fn summary(db: &Connection, id: &str) -> Result<Vec<Value>> {
 enum Preview {
     Plan(Value),
     Inspect(Value),
+    Discover(Value),
     Clarify(Value),
     Unavailable(&'static str),
 }
@@ -111,13 +112,31 @@ fn review_id(call: &Call<'_>, effect: &Value) -> String {
 }
 
 fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
+    let mut effective_prior = prior.clone();
+    let project_instance = effect["target"]["instance"].as_str();
+    let mut supersede_old_draft: Option<(String, String)> = None;
+    if effective_prior.is_null() && call.secretary() {
+        let identity = field(&call.turn["to"], "identity")?;
+        if let Some(old_id) =
+            matters::pending_draft_request_id(call.db, identity, call.tool, project_instance)?
+        {
+            if let Ok(old_req) = get(call.db, &old_id) {
+                if old_req["turn"] != call.key() {
+                    if let Some(old_turn) = old_req["turn"].as_str() {
+                        supersede_old_draft = Some((old_id, old_turn.to_owned()));
+                    }
+                    effective_prior = old_req;
+                }
+            }
+        }
+    }
     let digest = review_id(call, &effect);
     let mut details =
         json!({"effect":effect,"review_id":digest,"input":call.args,"original":call.turn["text"]});
-    if prior.is_object() {
-        details["replaces"] = prior["id"].clone();
-        details["previous_effect"] = prior["effect"].clone();
-        details["completed"] = json!(summary(call.db, field(prior, "id")?)?);
+    if effective_prior.is_object() {
+        details["replaces"] = effective_prior["id"].clone();
+        details["previous_effect"] = effective_prior["effect"].clone();
+        details["completed"] = json!(summary(call.db, field(&effective_prior, "id")?)?);
     }
     let project = match (
         effect["target"]["project"].as_str(),
@@ -126,12 +145,24 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
         _ => None,
     };
-    let replaces = prior["id"].as_str().map(str::to_owned);
+    let replaces = effective_prior["id"].as_str().map(str::to_owned);
     let waiting = call.ask(
         "plan",
         &json!({"kind":effect["kind"],"review_id":digest}),
         details,
     )?;
+    if let Some((old_id, old_turn)) = supersede_old_draft {
+        call.db.execute(
+            "UPDATE chat_requests SET state='superseded' WHERE id=? AND state IN ('pending','deferred')",
+            [&old_id],
+        )?;
+        call.db.execute(
+            "UPDATE personal_turns SET status='interrupted', updated_ms=?1,
+                body=json_set(json_remove(body,'$.waiting'),'$.reason','superseded')
+             WHERE request_id=?2 AND status='waiting' AND body->>'waiting'=?3",
+            params![now_ms(), old_turn, old_id],
+        )?;
+    }
     if let Some(req_id) = waiting["request"].as_str() {
         matters::record_proposal_outcome(
             call.db,
@@ -153,11 +184,24 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
 pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
-        _ => Value::Null,
+        _ => {
+            // If an earlier plan in this same turn was superseded via edit and then
+            // ran a clarifying choice question before proposing the replacement,
+            // preserve the replaced draft link so the UI marks the old draft invalid.
+            call.db
+                .query_row(
+                    &format!("{REQUEST} WHERE turn=?1 AND kind='plan' AND state='superseded' ORDER BY seq DESC LIMIT 1"),
+                    [call.key()],
+                    read,
+                )
+                .optional()?
+                .unwrap_or(Value::Null)
+        }
     };
     match preview(call, env, &prior)? {
         Preview::Plan(effect) => present(call, effect, &prior),
         Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
+        Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {
             question["input"] = call.args.clone();
             let waiting = call.ask(
@@ -274,6 +318,7 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
             let out = matters::list_for_follow(call.db, identity, Some(mid), project, Some("all"))?;
             if out["open"].as_array().is_none_or(Vec::is_empty)
                 && out["recent_done"].as_array().is_none_or(Vec::is_empty)
+                && out["closed"].as_array().is_none_or(Vec::is_empty)
             {
                 return call.record(
                     &json!({"kind":"open_matters"}),

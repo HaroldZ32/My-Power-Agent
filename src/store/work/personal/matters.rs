@@ -211,6 +211,7 @@ fn find_active_for_update(
     kind: &str,
     instance: Option<&str>,
     replaces: Option<&str>,
+    list_version: Option<&str>,
 ) -> Result<Option<Value>> {
     // 1. Prefer matter explicitly tied to a replaced plan request.
     if let Some(old_req) = replaces {
@@ -242,20 +243,41 @@ fn find_active_for_update(
             return Ok(Some(found));
         }
     }
-    // 3. Otherwise match an active open matter with the same kind and project instance (or both projectless),
-    // never overwriting an actively executing plan.
-    db.query_row(
-        &format!(
-            "{SELECT_MATTER} WHERE identity=?1 AND kind=?2 AND instance IS ?3
-             AND (state='open' OR (state='waiting_decision' AND NOT EXISTS(
-                 SELECT 1 FROM chat_requests r WHERE r.id=chat_open_matters.request_id AND r.state='executing')))
-             ORDER BY updated_ms DESC, seq DESC LIMIT 1"
-        ),
-        params![identity, kind, instance],
-        row_to_json,
-    )
-    .optional()
-    .map_err(Into::into)
+    // 3. Match a matter explicitly continued via its versioned option list token.
+    if let Some(lv) = list_version {
+        if let Some(found) = db
+            .query_row(
+                &format!(
+                    "{SELECT_MATTER} WHERE identity=?1 AND kind=?2 AND instance IS ?3
+                     AND state IN ('open','waiting_decision') AND body->>'list_version'=?4
+                     ORDER BY updated_ms DESC, seq DESC LIMIT 1"
+                ),
+                params![identity, kind, instance, lv],
+                row_to_json,
+            )
+            .optional()?
+        {
+            return Ok(Some(found));
+        }
+    }
+    // 4. Only merge within the exact same turn + kind + project instance (never merge
+    // unrelated requests from separate turns into an existing open matter).
+    if let Some(turn_id) = turn["request_id"].as_str() {
+        return db
+            .query_row(
+                &format!(
+                    "{SELECT_MATTER} WHERE identity=?1 AND kind=?2 AND instance IS ?3
+                     AND source_turn=?4 AND state IN ('open','waiting_decision')
+                     AND NOT EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=chat_open_matters.request_id AND r.state='executing')
+                     ORDER BY updated_ms DESC, seq DESC LIMIT 1"
+                ),
+                params![identity, kind, instance, turn_id],
+                row_to_json,
+            )
+            .optional()
+            .map_err(Into::into);
+    }
+    Ok(None)
 }
 
 pub(super) fn record_proposal_outcome(
@@ -288,7 +310,9 @@ pub(super) fn record_proposal_outcome(
         ProposalOutcome::Planned { replaces, .. } => replaces.as_deref(),
         _ => None,
     };
-    let existing = find_active_for_update(db, identity, turn, kind, proj_uid, replaces)?;
+    let list_version = args["choice_list_version"].as_str();
+    let existing =
+        find_active_for_update(db, identity, turn, kind, proj_uid, replaces, list_version)?;
     let sec_link = linked_secretary_matter(db, proj_uid);
     let sec_matter_id = sec_link.as_ref().map(|(id, _)| id.as_str());
     let sec_matter_rev = sec_link.as_ref().map(|(_, rev)| *rev);
@@ -776,18 +800,28 @@ pub(super) fn list_for_follow(
     status_filter: Option<&str>,
 ) -> Result<Value> {
     if !database::has_table(db, "chat_open_matters")? {
-        return Ok(json!({"state":"verified","open":[],"recent_done":[]}));
+        return Ok(json!({"state":"verified","open":[],"recent_done":[],"closed":[]}));
     }
+    let state_sql = match status_filter {
+        Some("open") => "AND state IN ('open','waiting_decision')",
+        Some("waiting_decision") => "AND state='waiting_decision'",
+        Some("done") => "AND state='done'",
+        Some("declined") => "AND state='declined'",
+        Some("cancelled") => "AND state='cancelled'",
+        _ => "",
+    };
     let mut stmt = db.prepare(&format!(
-        "{SELECT_MATTER} WHERE identity=?1 AND (?2 IS NULL OR id=?2) ORDER BY updated_ms DESC, seq DESC LIMIT 20"
+        "{SELECT_MATTER} WHERE identity=?1 AND (?2 IS NULL OR id=?2) {state_sql} ORDER BY updated_ms DESC, seq DESC"
     ))?;
-    let rows = stmt
-        .query_map(params![identity, matter_id], row_to_json)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = stmt.query(params![identity, matter_id])?;
     let proj_fold = project.map(people::fold);
     let mut open = Vec::new();
     let mut recent_done = Vec::new();
-    for m in rows {
+    let mut closed = Vec::new();
+    let mut matched = 0usize;
+    let mut truncated = false;
+    while let Some(r) = rows.next()? {
+        let m = row_to_json(r)?;
         if let Some(want) = &proj_fold {
             if m["project"]
                 .as_str()
@@ -796,28 +830,31 @@ pub(super) fn list_for_follow(
                 continue;
             }
         }
-        let st = m["state"].as_str().unwrap_or_default();
-        if let Some(want_st) = status_filter {
-            match want_st {
-                "open" if !matches!(st, "open" | "waiting_decision") => continue,
-                "done" if st != "done" => continue,
-                "all" => {}
-                other if st != other => continue,
-                _ => {}
-            }
+        if matched >= 20 {
+            truncated = true;
+            break;
         }
+        matched += 1;
+        let st = m["state"].as_str().unwrap_or_default();
         let formatted = format_for_model(db, &m);
         if matches!(st, "open" | "waiting_decision") {
             open.push(formatted);
         } else if st == "done" {
             recent_done.push(formatted);
+        } else {
+            closed.push(formatted);
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "state": "verified",
         "open": open,
         "recent_done": recent_done,
-    }))
+        "closed": closed,
+    });
+    if truncated {
+        out["truncated"] = json!(true);
+    }
+    Ok(out)
 }
 
 pub(super) fn latest_unapproved_open(
@@ -838,4 +875,51 @@ pub(super) fn latest_unapproved_open(
         )
         .optional()?;
     Ok(found.map(|m| format_for_model(db, &m)))
+}
+
+pub(super) fn active_list_version(
+    db: &Connection,
+    identity: &str,
+    tool: &str,
+    instance: Option<&str>,
+) -> Result<Option<String>> {
+    if !database::has_table(db, "chat_open_matters")? {
+        return Ok(None);
+    }
+    let kind = kind_from_tool(tool);
+    let found = db
+        .query_row(
+            &format!(
+                "{SELECT_MATTER} WHERE identity=?1 AND kind=?2 AND instance IS ?3 AND state IN ('open','waiting_decision') ORDER BY updated_ms DESC, seq DESC LIMIT 1"
+            ),
+            params![identity, kind, instance],
+            row_to_json,
+        )
+        .optional()?;
+    Ok(found.and_then(|m| m["list_version"].as_str().map(str::to_owned)))
+}
+
+pub(super) fn pending_draft_request_id(
+    db: &Connection,
+    identity: &str,
+    tool: &str,
+    instance: Option<&str>,
+) -> Result<Option<String>> {
+    if !database::has_table(db, "chat_open_matters")? {
+        return Ok(None);
+    }
+    let kind = kind_from_tool(tool);
+    let found: Option<String> = db
+        .query_row(
+            "SELECT m.request_id FROM chat_open_matters m
+             JOIN chat_requests r ON r.id=m.request_id
+             WHERE m.identity=?1 AND m.kind=?2 AND m.instance IS ?3
+               AND m.state='waiting_decision' AND r.kind='plan'
+               AND r.state IN ('pending','deferred')
+             ORDER BY m.updated_ms DESC, m.seq DESC LIMIT 1",
+            params![identity, kind, instance],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found)
 }

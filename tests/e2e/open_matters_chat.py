@@ -26,7 +26,7 @@ def exercise(lab):
                 state["first_turn"] = inp["personal_turn"]
                 return "HIRE-FAILED-RECORDED"
             return "chat_staffing", dict(
-                mode="hire", project="alpha", count=1, harness="pi", model="fixture/glm-5.3-flash"
+                mode="hire", project="alpha", count=1, harness="pi", model="fixture/glm-5.9-missing"
             )
         if api.case == "smalltalk":
             om = inp["open_matters"]

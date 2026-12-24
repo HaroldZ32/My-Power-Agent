@@ -1,5 +1,9 @@
 //! Staffing uses the same versioned profiles, availability report, people
 //! catalogue and transactional team writer as the manual workflow.
+use super::super::lookup::models_view::{
+    build_discovery_plan_for, candidate_ref, check_effort, is_installed, match_tier,
+    normalize_reason, source_incomplete, source_still_available, EffortCheck,
+};
 use super::*;
 
 #[derive(Deserialize, Default)]
@@ -15,6 +19,10 @@ struct Input {
     profile: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    account: Option<String>,
+    choose_model: bool,
+    candidate_ref: Option<String>,
+    choice_list_version: Option<String>,
     leader: Option<String>,
     position: Option<String>,
     positions: Vec<String>,
@@ -52,7 +60,15 @@ impl Input {
                 .chain(&self.positions)
                 .chain(self.group.iter())
                 .chain(self.leader.iter())
+                .chain(self.account.iter())
+                .chain(self.candidate_ref.iter())
+                .chain(self.choice_list_version.iter())
                 .any(|s| !valid_name(s))
+            || self.choose_model && self.candidate_ref.is_some()
+            || self
+                .candidate_ref
+                .as_deref()
+                .is_some_and(|r| !r.starts_with("cand-"))
             || self.group.as_ref().is_some_and(|s| s.chars().count() > 64)
             || self
                 .harness
@@ -143,27 +159,48 @@ impl Profiles<'_> {
                 }
             }
         }
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(u8, Value)> = Vec::new();
         for b in bindings {
             let Some(seat) = self.resolve(b)? else {
                 continue;
             };
             if x.harness.as_ref().is_some_and(|s| seat.harness != *s)
-                || x.model
-                    .as_ref()
-                    .is_some_and(|s| seat.model.as_ref() != Some(s))
                 || x.effort
                     .as_ref()
                     .is_some_and(|s| seat.effort.as_ref() != Some(s))
+                || x.account.as_deref().is_some_and(|want| {
+                    alias(self.env, &json!(seat))
+                        .is_none_or(|a| people::fold(a) != people::fold(want))
+                })
                 || evidence.error(&seat, self.snapshot).is_some()
             {
                 continue;
             }
-            candidates.push(json!(seat));
+            let tier = if let Some(want_model) = x.model.as_deref() {
+                let Some(sel) = seat.model.as_deref() else {
+                    continue;
+                };
+                let prov = sel.split_once('/').map(|(p, _)| p);
+                let bare = sel.split_once('/').map(|(_, id)| id);
+                let pname = b["name"].as_str();
+                let Some(t) = match_tier(want_model, prov, bare, pname, sel) else {
+                    continue;
+                };
+                t
+            } else {
+                0
+            };
+            candidates.push((tier, json!(seat)));
         }
         if candidates.is_empty() {
             return Ok(Err(Preview::Unavailable("no_compatible_profile")));
         }
+        let best_tier = candidates.iter().map(|(t, _)| *t).min().unwrap_or(0);
+        let mut candidates: Vec<Value> = candidates
+            .into_iter()
+            .filter(|(t, _)| *t == best_tier)
+            .map(|(_, v)| v)
+            .collect();
         let preferred = |p: &Value| {
             if x.profile.is_some() {
                 return (0, "explicit");
@@ -497,6 +534,424 @@ fn proposed(
     Ok(planned)
 }
 
+#[derive(Clone)]
+struct DiscoveredOption {
+    candidate_ref: String,
+    harness: String,
+    account: String,
+    source_ref: Value,
+    provider: Option<String>,
+    id: Option<String>,
+    display_name: Option<String>,
+    selection: String,
+    current: bool,
+}
+
+struct DiscoveryScan {
+    options: Vec<DiscoveredOption>,
+    any_incomplete: bool,
+    first_reason: Option<&'static str>,
+    effort_rejected: usize,
+}
+
+fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<DiscoveryScan> {
+    let mut options = Vec::new();
+    let mut any_incomplete = false;
+    let mut first_reason: Option<&'static str> = None;
+    let mut effort_rejected = 0usize;
+    let mut note_reason = |r: &'static str| {
+        if first_reason.is_none() {
+            first_reason = Some(r);
+        }
+    };
+    let discovery_data = env.get("discovery").filter(|v| !v.is_null());
+    let (entries_slice, omitted_targets) = match discovery_data {
+        Some(Value::Array(arr)) => (arr.as_slice(), 0u64),
+        Some(Value::Object(obj)) => (
+            obj.get("entries")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            obj.get("omitted_targets")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
+        _ => (&[][..], 0u64),
+    };
+    if omitted_targets > 0 {
+        any_incomplete = true;
+        note_reason("discovery_truncated");
+    }
+    for entry in entries_slice {
+        if let Some(err) = entry["error"].as_str() {
+            if err == "stale_project_instance" {
+                return conflict("stale_project_instance");
+            }
+            let r = normalize_reason(Some(err)).unwrap_or("discovery_failed");
+            if r != "scene_unsupported" {
+                any_incomplete = true;
+            }
+            note_reason(r);
+            continue;
+        }
+        let h = entry["harness"].as_str().unwrap_or_default();
+        let account = entry["alias"].as_str().unwrap_or("host login");
+        let source_ref = &entry["source_ref"];
+        if input.harness.as_deref().is_some_and(|want| want != h) {
+            continue;
+        }
+        if input
+            .account
+            .as_deref()
+            .is_some_and(|want| people::fold(account) != people::fold(want))
+        {
+            continue;
+        }
+        if !is_installed(env, h) {
+            any_incomplete = true;
+            note_reason("host_not_installed");
+            continue;
+        }
+        if !source_still_available(env, h, source_ref) {
+            any_incomplete = true;
+            note_reason("model_source_unavailable");
+            continue;
+        }
+        let resp = &entry["response"];
+        let scope = resp["scope"].as_str().unwrap_or("unavailable");
+        let truncated = resp["truncated"] == true;
+        let reason = normalize_reason(resp["reason"].as_str());
+        if let Some(r) = reason {
+            note_reason(r);
+        }
+        if source_incomplete(scope, truncated, reason) && reason != Some("scene_unsupported") {
+            any_incomplete = true;
+        }
+        for m in resp["models"].as_array().into_iter().flatten() {
+            let selection = m["selection"].as_str().unwrap_or_default();
+            if selection.is_empty() {
+                continue;
+            }
+            let effort_cap = m["effort"].clone();
+            if check_effort(h, input.effort.as_deref(), &effort_cap) == EffortCheck::Unsupported {
+                effort_rejected += 1;
+                continue;
+            }
+            let cref = candidate_ref(session, h, source_ref, selection, input.effort.as_deref());
+            options.push(DiscoveredOption {
+                candidate_ref: cref,
+                harness: h.to_owned(),
+                account: account.to_owned(),
+                source_ref: source_ref.clone(),
+                provider: m["provider"].as_str().map(str::to_owned),
+                id: m["id"].as_str().map(str::to_owned),
+                display_name: m["display_name"].as_str().map(str::to_owned),
+                selection: selection.to_owned(),
+                current: m["current"] == true,
+            });
+        }
+    }
+    Ok(DiscoveryScan {
+        options,
+        any_incomplete,
+        first_reason,
+        effort_rejected,
+    })
+}
+
+fn clarify_model_choices(
+    session: &str,
+    options: &[DiscoveredOption],
+    mentioned_model: Option<&str>,
+    requested_effort: Option<&str>,
+    refreshed: bool,
+) -> Result<Preview> {
+    if options.is_empty() {
+        return Ok(Preview::Unavailable("no_compatible_profile"));
+    }
+    let mut ranked: Vec<(bool, bool, usize, &DiscoveredOption)> = options
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let mentioned = mentioned_model.is_some_and(|q| {
+                match_tier(
+                    q,
+                    o.provider.as_deref(),
+                    o.id.as_deref(),
+                    o.display_name.as_deref(),
+                    &o.selection,
+                )
+                .is_some()
+            });
+            (!mentioned, !o.current, i, o)
+        })
+        .collect();
+    ranked.sort_by_key(|(not_mentioned, not_current, i, _)| (*not_mentioned, *not_current, *i));
+    let mut choices = Vec::new();
+    let mut choice_options = Vec::new();
+    let mut canonical = Vec::new();
+    let mut seen_labels = BTreeSet::new();
+    for (not_mentioned, _, _, o) in ranked {
+        if choices.len() >= 8 {
+            break;
+        }
+        let mentioned = !not_mentioned;
+        let mut label = format!("{} · {} · {}", o.selection, o.harness, o.account);
+        if let Some(eff) = requested_effort {
+            label.push_str(&format!(" · {eff}"));
+        }
+        if mentioned {
+            label.push_str("（上次提及）");
+        }
+        if !seen_labels.insert(people::fold(&label)) {
+            continue;
+        }
+        let ordinal = choices.len() + 1;
+        canonical.push(json!([
+            ordinal,
+            o.candidate_ref,
+            o.harness,
+            o.account,
+            o.selection
+        ]));
+        choice_options.push(json!({
+            "ordinal": ordinal,
+            "candidate_ref": o.candidate_ref,
+            "harness": o.harness,
+            "account": o.account,
+            "selection": o.selection,
+            "display_name": o.display_name,
+            "effort": requested_effort,
+            "mentioned": mentioned,
+        }));
+        choices.push(label);
+    }
+    if choices.is_empty() {
+        return Ok(Preview::Unavailable("no_compatible_profile"));
+    }
+    let list_version = format!(
+        "ml-{}",
+        &sha256_hex(&json!([session, canonical]).to_string())[..12]
+    );
+    let question = if refreshed {
+        "Model list changed; please choose from the refreshed options · 原选项列表已变化，请从最新可选模型中选择"
+    } else {
+        "Choose a model before reviewing the full staffing plan · 请选择模型（确定后再核对完整招聘方案）"
+    };
+    Ok(Preview::Clarify(json!({
+        "question": question,
+        "choices": choices,
+        "choice_options": choice_options,
+        "list_version": list_version,
+        "multiple": false,
+        "allow_text": true,
+    })))
+}
+
+fn find_matching_saved_profile(
+    directory: &Value,
+    env: &Value,
+    opt: &DiscoveredOption,
+    effort: Option<&str>,
+) -> Option<Value> {
+    entries(&directory["profiles"]).iter().find_map(|p| {
+        if p["disabled"] == true {
+            return None;
+        }
+        if p["harness"].as_str() == Some(opt.harness.as_str())
+            && p["model"].as_str() == Some(opt.selection.as_str())
+            && p["source_ref"] == opt.source_ref
+            && p["effort"].as_str() == effort
+            && alias(env, p).is_some()
+        {
+            Some(json!({
+                "binding": binding(p),
+                "harness": p["harness"],
+                "model": p["model"],
+                "effort": p["effort"],
+                "account": alias(env, p),
+                "origin": "explicit",
+                "source": p["source_ref"],
+            }))
+        } else {
+            None
+        }
+    })
+}
+
+fn plan_new_profile(
+    call: &Call<'_>,
+    db: &Connection,
+    installed: &[&str],
+    snapshot: bool,
+    opt: &DiscoveredOption,
+    effort: Option<&str>,
+    create_profiles: &mut Vec<Value>,
+) -> Result<std::result::Result<Value, Preview>> {
+    // Reuse a profile already planned earlier in this same preview batch.
+    if let Some(existing) = create_profiles.iter().find(|p| {
+        p["harness"].as_str() == Some(opt.harness.as_str())
+            && p["model"].as_str() == Some(opt.selection.as_str())
+            && p["spec"]["source_ref"] == opt.source_ref
+            && p["effort"].as_str() == effort
+    }) {
+        let slug = existing["profile_id"].as_str().unwrap_or_default();
+        return Ok(Ok(json!({
+            "binding": {"profile_id": slug, "revision": 1},
+            "harness": existing["harness"],
+            "model": existing["model"],
+            "effort": existing["effort"],
+            "account": existing["account"],
+            "origin": "new_profile",
+            "source": existing["spec"]["source_ref"],
+        })));
+    }
+    let catalog_ver = models::version(db)?;
+    let key = sha256_hex(
+        &json!([
+            call.key(),
+            opt.harness,
+            opt.selection,
+            opt.source_ref,
+            effort
+        ])
+        .to_string(),
+    );
+    let slug = format!("chat-{}", &key[..16]);
+    let raw_name = format!("{} · {}", opt.harness, opt.selection);
+    let profile_name: String = raw_name
+        .chars()
+        .filter(|c| !people::unsafe_char(*c))
+        .take(64)
+        .collect();
+    let mut spec = json!({
+        "action": "create",
+        "version": catalog_ver + create_profiles.len() as i64,
+        "profile_id": slug,
+        "name": profile_name,
+        "request_id": format!("{slug}-save"),
+        "harness": opt.harness,
+        "model": opt.selection,
+    });
+    if !opt.source_ref.is_null() {
+        spec["source_ref"] = opt.source_ref.clone();
+    }
+    if let Some(eff) = effort {
+        spec["effort"] = json!(eff);
+    }
+    // Validate creation AND seat compatibility strictly inside a rolled-back savepoint.
+    let mut candidate_list = create_profiles.clone();
+    let entry = json!({
+        "profile_id": slug,
+        "name": profile_name,
+        "harness": opt.harness,
+        "model": opt.selection,
+        "effort": effort,
+        "account": opt.account,
+        "spec": spec,
+    });
+    candidate_list.push(entry.clone());
+    let valid: Result<Option<&'static str>> = dry_run(db, || {
+        for item in &candidate_list {
+            models::write_model(db, &item["spec"])?;
+        }
+        let seat = models::Binding::from_request(&json!({"profile_id": slug, "revision": 1}))?
+            .resolve(db)?;
+        let mut evidence = availability::Evidence::load(db, Some(installed))?;
+        if let Some(err) = evidence.error(&seat, snapshot) {
+            return Ok(Some(if err == "agy_snapshot_requires_gemini" {
+                "scene_unsupported"
+            } else {
+                "model_incompatible"
+            }));
+        }
+        Ok(None)
+    });
+    match valid? {
+        Some(reason) => Ok(Err(Preview::Unavailable(reason))),
+        None => {
+            create_profiles.push(entry);
+            Ok(Ok(json!({
+                "binding": {"profile_id": slug, "revision": 1},
+                "harness": opt.harness,
+                "model": opt.selection,
+                "effort": effort,
+                "account": opt.account,
+                "origin": "new_profile",
+                "source": opt.source_ref,
+            })))
+        }
+    }
+}
+
+fn revalidate_executing_profiles(
+    db: &Connection,
+    env: &Value,
+    installed: &[&str],
+    snapshot: bool,
+    prior: &Value,
+) -> Result<std::result::Result<Vec<Value>, Preview>> {
+    let prior_id = field(prior, "id")?;
+    let planned = entries(&prior["effect"]["create_profiles"]);
+    let mut verified = Vec::new();
+    let mut pending_specs = Vec::new();
+    let current_ver = models::version(db)?;
+    for entry in planned {
+        let profile_id = field(entry, "profile_id")?;
+        let harness = field(entry, "harness")?;
+        let spec = &entry["spec"];
+        if !is_installed(env, harness) {
+            return Ok(Err(Preview::Unavailable("host_not_installed")));
+        }
+        if !source_still_available(env, harness, &spec["source_ref"]) {
+            return Ok(Err(Preview::Unavailable("model_source_unavailable")));
+        }
+        let step_key = format!("profile:{profile_id}");
+        if step(db, prior_id, &step_key)?.is_some() {
+            // Already committed in an earlier execution pass: verify the saved
+            // revision 1 still exists and matches the reviewed specification.
+            let seat =
+                models::Binding::from_request(&json!({"profile_id": profile_id, "revision": 1}))?
+                    .resolve(db)?;
+            let mut evidence = availability::Evidence::load(db, Some(installed))?;
+            if seat.harness != harness
+                || seat.model.as_deref() != entry["model"].as_str()
+                || seat.effort.as_deref() != entry["effort"].as_str()
+                || json!(seat.source_ref) != spec["source_ref"]
+                || evidence.error(&seat, snapshot).is_some()
+            {
+                return conflict("created_profile_changed");
+            }
+            verified.push(entry.clone());
+        } else {
+            let mut updated = entry.clone();
+            updated["spec"]["version"] = json!(current_ver + pending_specs.len() as i64);
+            pending_specs.push(updated["spec"].clone());
+            verified.push(updated);
+        }
+    }
+    if !pending_specs.is_empty() {
+        let check: Result<Option<&'static str>> = dry_run(db, || {
+            for spec in &pending_specs {
+                models::write_model(db, spec)?;
+                let pid = field(spec, "profile_id")?;
+                let seat =
+                    models::Binding::from_request(&json!({"profile_id": pid, "revision": 1}))?
+                        .resolve(db)?;
+                let mut evidence = availability::Evidence::load(db, Some(installed))?;
+                if evidence.error(&seat, snapshot).is_some() {
+                    return Ok(Some("model_incompatible"));
+                }
+            }
+            Ok(None)
+        });
+        if let Some(reason) = check? {
+            return Ok(Err(Preview::Unavailable(reason)));
+        }
+    }
+    Ok(Ok(verified))
+}
+
 pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Preview> {
     let db = call.db;
     let input: Input = serde_json::from_value(call.args.clone())
@@ -548,8 +1003,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         Ok(v) => v,
         Err(choice) => return Ok(choice),
     };
-    let mut people=existing.iter().map(|r|json!({"create":false,"id":r["id"],"name":r["display_name"],"identity":r["identity"],
-        "availability":r["availability"],"observation":r["review"],"appointments":entries(&r["appointments"]).len(),"queued":r["queued"]})).collect::<Vec<_>>();
+    let mut people = existing
+        .iter()
+        .map(|r| {
+            json!({"create":false,"id":r["id"],"name":r["display_name"],"identity":r["identity"],
+        "availability":r["availability"],"observation":r["review"],"appointments":entries(&r["appointments"]).len(),"queued":r["queued"]})
+        })
+        .collect::<Vec<_>>();
     people.extend(proposed(db, &input, prior, &available, n - existing.len())?);
     if target.is_object() && target["leader"].is_null() {
         let leader = if input.leader.as_deref() == Some("first_hire") {
@@ -563,15 +1023,226 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         target["leader"] = leader["id"].clone();
         target["appoint"] = json!({"name":leader["name"],"id":leader["id"]})
     }
+
+    let scene = if target["snapshot"] == true {
+        "snapshot"
+    } else {
+        "work"
+    };
+    let proj_name = target["project"].as_str();
+    let proj_uid = target["instance"].as_str();
+
+    // Executing re-entry for a plan that creates profiles: re-verify without external discovery.
+    let executing_with_new_profiles =
+        prior["state"] == "executing" && !entries(&prior["effect"]["create_profiles"]).is_empty();
+    let mut create_profiles: Vec<Value> = if executing_with_new_profiles {
+        match revalidate_executing_profiles(db, env, &profiles.installed, profiles.snapshot, prior)?
+        {
+            Ok(list) => list,
+            Err(stop) => return Ok(stop),
+        }
+    } else {
+        Vec::new()
+    };
+
+    // Handle explicit user model selection (`choose_model=true` or `candidate_ref=...`) once for the batch.
+    let mut discovered_runtime: Option<Value> = None;
+    if !executing_with_new_profiles && (input.choose_model || input.candidate_ref.is_some()) {
+        let identity = field(&call.turn["to"], "identity")?;
+        let stale_list = if let Some(want_lv) = input.choice_list_version.as_deref() {
+            matters::active_list_version(db, identity, "chat_staffing", proj_uid)?
+                .is_some_and(|live| live != want_lv)
+        } else {
+            false
+        };
+        if env.get("discovery").is_none() {
+            let plan = build_discovery_plan_for(
+                env,
+                input.harness.as_deref(),
+                input.account.as_deref(),
+                if target["leader"].is_string() {
+                    "member"
+                } else {
+                    "leader"
+                },
+                scene,
+                proj_name,
+                proj_uid,
+                stale_list,
+            );
+            return Ok(Preview::Discover(plan));
+        }
+        let scan = scan_discovery(call.session(), env, &input)?;
+        if input.choose_model {
+            if scan.options.is_empty() {
+                if scan.effort_rejected > 0 {
+                    return Ok(Preview::Unavailable("effort_unsupported"));
+                }
+                return Ok(Preview::Unavailable(
+                    scan.first_reason.unwrap_or("no_compatible_profile"),
+                ));
+            }
+            return clarify_model_choices(
+                call.session(),
+                &scan.options,
+                input.model.as_deref(),
+                input.effort.as_deref(),
+                false,
+            );
+        }
+        if stale_list {
+            if scan.options.is_empty() {
+                return Ok(Preview::Unavailable("stale_model_choice"));
+            }
+            return clarify_model_choices(
+                call.session(),
+                &scan.options,
+                input.model.as_deref(),
+                input.effort.as_deref(),
+                true,
+            );
+        }
+        let want_ref = input.candidate_ref.as_deref().unwrap_or_default();
+        let chosen = scan.options.iter().find(|o| {
+            o.candidate_ref == want_ref
+                || (input.effort.is_none()
+                    && candidate_ref(
+                        call.session(),
+                        &o.harness,
+                        &o.source_ref,
+                        &o.selection,
+                        None,
+                    ) == want_ref)
+        });
+        let Some(opt) = chosen else {
+            if !scan.options.is_empty() {
+                return clarify_model_choices(
+                    call.session(),
+                    &scan.options,
+                    input.model.as_deref(),
+                    input.effort.as_deref(),
+                    true,
+                );
+            }
+            return Ok(Preview::Unavailable(
+                scan.first_reason.unwrap_or("stale_model_choice"),
+            ));
+        };
+        let rt = if let Some(saved) =
+            find_matching_saved_profile(&profiles.directory, env, opt, input.effort.as_deref())
+        {
+            saved
+        } else {
+            match plan_new_profile(
+                call,
+                db,
+                &profiles.installed,
+                profiles.snapshot,
+                opt,
+                input.effort.as_deref(),
+                &mut create_profiles,
+            )? {
+                Ok(v) => v,
+                Err(stop) => return Ok(stop),
+            }
+        };
+        discovered_runtime = Some(rt);
+    }
+
     for (index, person) in people.iter_mut().enumerate() {
         let role = if target["leader"] == person["id"] {
             "leader"
         } else {
             "member"
         };
-        let runtime = match profiles.find(role, person)? {
-            Ok(config) => config,
-            Err(choice) => return Ok(choice),
+        let runtime = if executing_with_new_profiles {
+            entries(&prior["effect"]["people"])
+                .iter()
+                .find(|old| old["id"] == person["id"])
+                .map(|old| old["runtime"].clone())
+                .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?
+        } else if let Some(rt) = &discovered_runtime {
+            rt.clone()
+        } else {
+            match profiles.find(role, person)? {
+                Ok(config) => config,
+                Err(Preview::Unavailable("no_compatible_profile"))
+                    if input.profile.is_none() && input.model.is_some() =>
+                {
+                    if env.get("discovery").is_none() {
+                        let plan = build_discovery_plan_for(
+                            env,
+                            input.harness.as_deref(),
+                            input.account.as_deref(),
+                            role,
+                            scene,
+                            proj_name,
+                            proj_uid,
+                            false,
+                        );
+                        return Ok(Preview::Discover(plan));
+                    }
+                    let scan = scan_discovery(call.session(), env, &input)?;
+                    if scan.any_incomplete {
+                        return Ok(Preview::Unavailable(
+                            scan.first_reason.unwrap_or("discovery_failed"),
+                        ));
+                    }
+                    let q = input.model.as_deref().unwrap_or_default();
+                    let mut matched: Vec<(u8, &DiscoveredOption)> = scan
+                        .options
+                        .iter()
+                        .filter_map(|o| {
+                            match_tier(
+                                q,
+                                o.provider.as_deref(),
+                                o.id.as_deref(),
+                                o.display_name.as_deref(),
+                                &o.selection,
+                            )
+                            .map(|t| (t, o))
+                        })
+                        .collect();
+                    let best_t = matched.iter().map(|(t, _)| *t).min();
+                    matched.retain(|(t, _)| Some(*t) == best_t);
+                    if matched.is_empty() {
+                        if scan.effort_rejected > 0 {
+                            return Ok(Preview::Unavailable("effort_unsupported"));
+                        }
+                        if scan.first_reason == Some("scene_unsupported") {
+                            return Ok(Preview::Unavailable("scene_unsupported"));
+                        }
+                        return Ok(Preview::Unavailable("no_compatible_profile"));
+                    }
+                    if matched.len() > 1 {
+                        let opts: Vec<DiscoveredOption> =
+                            matched.into_iter().map(|(_, o)| o.clone()).collect();
+                        return clarify_model_choices(
+                            call.session(),
+                            &opts,
+                            Some(q),
+                            input.effort.as_deref(),
+                            false,
+                        );
+                    }
+                    let opt = matched[0].1;
+                    let rt = match plan_new_profile(
+                        call,
+                        db,
+                        &profiles.installed,
+                        profiles.snapshot,
+                        opt,
+                        input.effort.as_deref(),
+                        &mut create_profiles,
+                    )? {
+                        Ok(v) => v,
+                        Err(stop) => return Ok(stop),
+                    };
+                    discovered_runtime = Some(rt.clone());
+                    rt
+                }
+                Err(choice) => return Ok(choice),
+            }
         };
         person["role"] = json!(if target.is_null() { "person" } else { role });
         person["position"] = json!(input
@@ -580,7 +1251,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             .or(input.position.as_ref())
             .map_or(role, String::as_str));
         if person["create"] == true {
-            let mut chat = if target.is_null() {
+            let mut chat = if executing_with_new_profiles {
+                entries(&prior["effect"]["people"])
+                    .iter()
+                    .find(|old| old["id"] == person["id"])
+                    .map(|old| old["chat"].clone())
+                    .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?
+            } else if target.is_null() {
                 let mut c = runtime.clone();
                 c["origin"] = json!("person");
                 c
@@ -607,10 +1284,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         }
         person["runtime"] = runtime;
     }
-    Ok(Preview::Plan(
-        json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
-        "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null}),
-    ))
+    let mut effect = json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
+        "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null});
+    if !create_profiles.is_empty() {
+        effect["create_profiles"] = json!(create_profiles);
+    }
+    Ok(Preview::Plan(effect))
 }
 
 fn issue(db: &Connection, r: &Value, req: &Value, p: &Value) -> Result<ControlOutcome> {
@@ -713,6 +1392,42 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     let id = field(r, "id")?;
     let e = &r["effect"];
     let target = &e["target"];
+    let mut created_profiles = vec![];
+    for entry in entries(&e["create_profiles"]) {
+        let profile_id = field(entry, "profile_id")?;
+        let step_key = format!("profile:{profile_id}");
+        if step(tx, id, &step_key)?.is_none() {
+            if req["phase"] == "issue" {
+                return conflict("unexpected_issuance");
+            }
+            models::write_model(tx, &entry["spec"])?;
+            register(
+                tx,
+                id,
+                &step_key,
+                &json!({
+                    "kind": "profile",
+                    "profile_id": profile_id,
+                    "revision": 1,
+                    "name": entry["name"],
+                    "harness": entry["harness"],
+                    "model": entry["model"],
+                    "effort": entry["effort"],
+                    "account": entry["account"],
+                }),
+            )?;
+            publish(tx, r, json!({"state": "executing"}))?;
+        }
+        created_profiles.push(json!({
+            "profile_id": profile_id,
+            "revision": 1,
+            "name": entry["name"],
+            "harness": entry["harness"],
+            "model": entry["model"],
+            "effort": entry["effort"],
+            "account": entry["account"],
+        }));
+    }
     let mut add = vec![];
     let mut people = vec![];
     for p in entries(&e["people"]) {
@@ -744,6 +1459,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         return conflict("unexpected_issuance");
     }
     let mut result = json!({"kind":"staffing","people":people,"created":e["create"],"transferred":e["transfer"],"joined":0});
+    if !created_profiles.is_empty() {
+        result["profiles_created"] = json!(created_profiles);
+    }
     let mut outcome = ControlOutcome::plain(Value::Null);
     if target.is_object() {
         let mut input = json!({"action":"staffing","step":"preview","project":target["project"],
