@@ -96,7 +96,7 @@
 ### 安装
 
 > [!IMPORTANT]
-> **升级到 0.6.0 前请先停写并核验备份。** 从 0.5.0 升级时，状态库最低写入版本从 47 升至 53，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本，在独立目录[预检和试恢复](docs/storage-preflight.zh-CN.md)。
+> **升级到 0.7.0 前请先停写并核验备份。** 从 0.6.0 升级时，状态库最低写入版本从 53 升至 54，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本，在独立目录[预检和试恢复](docs/storage-preflight.zh-CN.md)。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -493,7 +493,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **M36–M42** | [秘书拟办、模型配置与分层工作看板路线图](docs/roadmap-m36-m42.zh-CN.md) · [实施计划](docs/plan-m36-m42.zh-CN.md) · [联合验收记录](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) · [联合验收](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
-| **版本记录与路线图** | [v0.6.0 发布与升级说明](docs/releases/v0.6.0.md) · [v0.5.0 发布与升级说明](docs/releases/v0.5.0.md) · [v0.4.0 发布与升级说明](docs/releases/v0.4.0.md) · [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
+| **版本记录与路线图** | [v0.7.0 发布与升级说明](docs/releases/v0.7.0.md) · [v0.6.0 发布与升级说明](docs/releases/v0.6.0.md) · [v0.5.0 发布与升级说明](docs/releases/v0.5.0.md) · [v0.4.0 发布与升级说明](docs/releases/v0.4.0.md) · [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
 
 ---

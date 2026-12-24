@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Pause writes and verify a backup before upgrading to 0.6.0.** From 0.5.0 the minimum mailbox writer rises from 47 to 53. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
+> **Pause writes and verify a backup before upgrading to 0.7.0.** From 0.6.0 the minimum mailbox writer rises from 53 to 54. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -419,7 +419,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **M36–M42** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan](docs/plan-m36-m42.zh-CN.md) · [Acceptance report](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
-| **Releases & Verification** | [v0.6.0 release notes](docs/releases/v0.6.0.md#english) · [v0.5.0 release notes](docs/releases/v0.5.0.md#english) · [v0.4.0 release notes](docs/releases/v0.4.0.md#english) · [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Releases & Verification** | [v0.7.0 release notes](docs/releases/v0.7.0.md#english) · [v0.6.0 release notes](docs/releases/v0.6.0.md#english) · [v0.5.0 release notes](docs/releases/v0.5.0.md#english) · [v0.4.0 release notes](docs/releases/v0.4.0.md#english) · [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 
 ---
