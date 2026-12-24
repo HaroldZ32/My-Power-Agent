@@ -4623,4 +4623,178 @@ mod tests {
             .get("completed")
             .is_none());
     }
+
+    #[test]
+    fn independent_choose_model_requests_do_not_supersede_prior_deferred_draft_and_models_pagination_ignores_discovery_timestamps(
+    ) {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":false,"effort":{"kind":"parameter","levels":["low","high"]}},
+            {"provider":"fixture","id":"glm-5.3","display_name":"glm-5.3","selection":"fixture/glm-5.3","current":true,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let disc_at = |ts: i64| {
+            json!({
+                "installed": ["pi"],
+                "sources": [],
+                "discovery": {"entries": [{
+                    "alias":"host login","harness":"pi","source_ref":Value::Null,
+                    "response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":ts,"verified_ms":null,"models":pi_models}
+                }], "omitted_targets": 0}
+            })
+        };
+
+        // 1. Two independent choose_model requests in the same session + project with identical options:
+        //    completing the second choice MUST NOT supersede the first deferred draft.
+        let r1 = message(db, "p2-choose-1");
+        begin(db, &r1).unwrap();
+        launch(db, "p2-choose-1").unwrap();
+        let q1_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","choose_model":true},
+                "platform":disc_at(1000)
+            }),
+        )
+        .unwrap();
+        let q1 = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":q1_w["request"]}),
+        )
+        .unwrap();
+        let lv1 = q1["list_version"].as_str().unwrap().to_owned();
+        let ref1 = q1["choice_options"][0]["candidate_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-1","attempt":1,"answer":"选1"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q1["id"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch_round(db, "p2-choose-1", Some(1)).unwrap();
+        let d1_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":ref1,"choice_list_version":lv1},
+                "platform":disc_at(1001)
+            }),
+        )
+        .unwrap();
+        let d1_id = d1_w["request"].as_str().unwrap().to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-1","attempt":2,"answer":"草案1"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":d1_id,"revision":2,"decision":"defer"}),
+        )
+        .unwrap();
+
+        let r2 = message(db, "p2-choose-2");
+        begin(db, &r2).unwrap();
+        launch(db, "p2-choose-2").unwrap();
+        let q2_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-2","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","choose_model":true},
+                "platform":disc_at(1002)
+            }),
+        )
+        .unwrap();
+        let q2 = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":q2_w["request"]}),
+        )
+        .unwrap();
+        let lv2 = q2["list_version"].as_str().unwrap().to_owned();
+        assert_ne!(
+            lv1, lv2,
+            "independent choice lists must not share a version token"
+        );
+        let ref2 = q2["choice_options"][0]["candidate_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-2","attempt":1,"answer":"选2"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q2["id"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch_round(db, "p2-choose-2", Some(1)).unwrap();
+        let d2_w = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-choose-2","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":ref2,"choice_list_version":lv2},
+                "platform":disc_at(1003)
+            }),
+        )
+        .unwrap();
+        let d2_id = d2_w["request"].as_str().unwrap().to_owned();
+        assert_ne!(d1_id, d2_id);
+        let d1_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":d1_id})).unwrap();
+        assert_eq!(
+            d1_after["state"], "deferred",
+            "independent second hiring request must not supersede deferred draft 1"
+        );
+        let d2_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":d2_id})).unwrap();
+        assert!(d2_after.get("replaces").is_none());
+        finish(db, &json!({"action":"personal.finish","request_id":"p2-choose-2","attempt":2,"answer":"草案2"})).unwrap();
+
+        // 2. Multi-page view='models' with discover=true MUST keep pagination cursor valid
+        //    even when discovery returns a fresher observed_ms on page 2.
+        for i in 0..14 {
+            let v = models::version(db).unwrap();
+            models::write_model(
+                db,
+                &json!({
+                    "action":"create","version":v,
+                    "profile_id":format!("pi-page-{i:02}"),
+                    "name":format!("Pi Page {i:02}"),
+                    "harness":"pi","model":format!("fixture/m-{i:02}"),
+                    "request_id":format!("p2-page-prof-{i:02}")
+                }),
+            )
+            .unwrap();
+        }
+        let r3 = message(db, "p2-models-page");
+        begin(db, &r3).unwrap();
+        launch(db, "p2-models-page").unwrap();
+        let page1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-models-page","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"models","harness":"pi","discover":true},
+                "platform":disc_at(2000)
+            }),
+        )
+        .unwrap();
+        assert_eq!(page1["state"], "verified");
+        let cursor = page1["cursor"].clone();
+        assert!(
+            cursor.is_object(),
+            "expected cursor for 14 saved profiles: {page1}"
+        );
+        let page2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-models-page","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"models","harness":"pi","discover":true,"cursor":cursor},
+                "platform":disc_at(9999)
+            }),
+        )
+        .unwrap();
+        assert_eq!(page2["state"], "verified");
+        assert_eq!(page1["items"].as_array().unwrap().len(), 12);
+        assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+    }
 }

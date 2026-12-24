@@ -888,26 +888,41 @@ pub(super) fn latest_unapproved_open(
     Ok(found.map(|m| format_for_model(db, &m)))
 }
 
-pub(super) fn active_list_version(
+pub(super) fn is_list_version_stale(
     db: &Connection,
     identity: &str,
     tool: &str,
     instance: Option<&str>,
-) -> Result<Option<String>> {
+    want_lv: &str,
+) -> Result<bool> {
     if !database::has_table(db, "chat_open_matters")? {
-        return Ok(None);
+        return Ok(false);
     }
     let kind = kind_from_tool(tool);
-    let found = db
-        .query_row(
-            &format!(
-                "{SELECT_MATTER} WHERE identity=?1 AND kind=?2 AND instance IS ?3 AND state IN ('open','waiting_decision') ORDER BY updated_ms DESC, seq DESC LIMIT 1"
-            ),
-            params![identity, kind, instance],
-            row_to_json,
-        )
-        .optional()?;
-    Ok(found.and_then(|m| m["list_version"].as_str().map(str::to_owned)))
+    let exact_match: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM chat_open_matters
+            WHERE identity=?1 AND kind=?2 AND instance IS ?3
+              AND state IN ('open','waiting_decision')
+              AND body->>'list_version'=?4
+        )",
+        params![identity, kind, instance, want_lv],
+        |r| r.get(0),
+    )?;
+    if exact_match {
+        return Ok(false);
+    }
+    let has_other_live: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM chat_open_matters
+            WHERE identity=?1 AND kind=?2 AND instance IS ?3
+              AND state IN ('open','waiting_decision')
+              AND body->>'list_version' IS NOT NULL
+        )",
+        params![identity, kind, instance],
+        |r| r.get(0),
+    )?;
+    Ok(has_other_live)
 }
 
 pub(super) fn pending_draft_request_id(

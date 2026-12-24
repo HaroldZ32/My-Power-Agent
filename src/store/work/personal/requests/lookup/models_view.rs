@@ -818,7 +818,27 @@ impl Call<'_> {
             result["project"] = json!(proj);
             result["scene"] = json!(effective_scene);
         }
-        page_size(&mut result, "items", &self.args["cursor"], 12)?;
+        let stable_discovery: Vec<Value> = discoverable_models
+            .iter()
+            .map(|entry| {
+                let mut e = entry.clone();
+                if let Some(obj) = e.as_object_mut() {
+                    obj.remove("observed_ms");
+                    obj.remove("verified_ms");
+                }
+                e
+            })
+            .collect();
+        let mut stable_for_rev = result.clone();
+        stable_for_rev["discoverable_models"] = Value::Array(stable_discovery);
+        let page_revision = sha256_hex(&stable_for_rev.to_string());
+        page_size_with_revision(
+            &mut result,
+            "items",
+            &self.args["cursor"],
+            12,
+            page_revision,
+        )?;
         budget_models_response(&mut result);
         Ok(result)
     }
