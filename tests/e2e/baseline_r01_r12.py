@@ -202,12 +202,24 @@ def query_requests_and_matters(lab, secrets=()):
                 "FROM chat_open_matters ORDER BY seq"
             ).fetchall()
         ]
+        call_args_by_id = {}
+        for cid, raw_args in db.execute("SELECT id, args FROM chat_calls ORDER BY seq").fetchall():
+            parsed = json.loads(raw_args) if raw_args else {}
+            if isinstance(parsed, dict):
+                parsed.pop("source_ref", None)
+            call_args_by_id[cid] = parsed
     page = turns(lab)
     sanitized_args = []
     for item in page.get("items") or []:
         for call in item.get("calls") or []:
             sanitized_args.append(
-                dict(tool=call.get("tool"), state=call.get("state"), args=call.get("args"), source=call.get("source"))
+                dict(
+                    call_id=call.get("call_id"),
+                    tool=call.get("tool"),
+                    state=call.get("state"),
+                    args=call_args_by_id.get(call.get("call_id")),
+                    source=call.get("source"),
+                )
             )
     serialized = json.dumps({"args": sanitized_args, "matters": matters})
     for secret in secrets:
@@ -1659,18 +1671,8 @@ def main():
             control_reasons=ctrl["reasons"],
             counterexample_passed=cex["passed"],
             counterexample_reasons=cex["reasons"],
-            control_trace=dict(
-                tool_count=len(ctrl["trace"]["visible_tools"]),
-                permission_count=ctrl["trace"]["permission_count"],
-                selected_objects=ctrl["trace"]["selected_objects"],
-                business_versions=ctrl["trace"]["business_versions"],
-            ),
-            counterexample_trace=dict(
-                tool_count=len(cex["trace"]["visible_tools"]),
-                permission_count=cex["trace"]["permission_count"],
-                selected_objects=cex["trace"]["selected_objects"],
-                business_versions=cex["trace"]["business_versions"],
-            ),
+            control_trace=ctrl["trace"],
+            counterexample_trace=cex["trace"],
         )
         print(
             f"[{cid}] ({elapsed}s) control={ctrl['passed']} counterexample={cex['passed']} "

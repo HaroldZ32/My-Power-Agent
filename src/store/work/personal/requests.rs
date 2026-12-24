@@ -400,33 +400,16 @@ impl Call<'_> {
     }
 
     fn run(&self, platform: &Value) -> Result<Value> {
-        match self.tool {
-            "chat_question" => self.question(),
-            "chat_lookup" => self.lookup(None, platform),
-            "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
-            | "chat_coordination" | "chat_delivery" | "chat_staffing" => {
-                plans::propose(self, platform)
-            }
-            "chat_follow" => plans::follow(self),
-            _ => invalid("tool_not_available"),
+        use super::catalog::PersonalTool;
+        match PersonalTool::parse(self.tool) {
+            Some(PersonalTool::Question) => self.question(),
+            Some(PersonalTool::Lookup) => self.lookup(None, platform),
+            Some(PersonalTool::Plan(_)) => plans::propose(self, platform),
+            Some(PersonalTool::Follow) => plans::follow(self),
+            None => invalid("tool_not_available"),
         }
     }
 }
-
-#[cfg(test)]
-pub(super) const DISPATCHED_CHAT_TOOLS: &[&str] = &[
-    "chat_question",
-    "chat_lookup",
-    "chat_assignment",
-    "chat_import",
-    "chat_goal",
-    "chat_inquiry",
-    "chat_meeting",
-    "chat_coordination",
-    "chat_delivery",
-    "chat_staffing",
-    "chat_follow",
-];
 
 pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
     let turn = receipt(db, field(req, "request_id")?)?;

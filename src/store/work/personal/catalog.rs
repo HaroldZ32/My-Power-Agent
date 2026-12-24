@@ -281,6 +281,56 @@ pub fn personal_chat_tools(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanTool {
+    Assignment,
+    Import,
+    Goal,
+    Inquiry,
+    Meeting,
+    Coordination,
+    Delivery,
+    Staffing,
+}
+
+impl PlanTool {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "chat_assignment" => Self::Assignment,
+            "chat_import" => Self::Import,
+            "chat_goal" => Self::Goal,
+            "chat_inquiry" => Self::Inquiry,
+            "chat_meeting" => Self::Meeting,
+            "chat_coordination" => Self::Coordination,
+            "chat_delivery" => Self::Delivery,
+            "chat_staffing" => Self::Staffing,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PersonalTool {
+    Question,
+    Lookup,
+    Follow,
+    Plan(PlanTool),
+}
+
+impl PersonalTool {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        if let Some(plan) = PlanTool::parse(name) {
+            return Some(Self::Plan(plan));
+        }
+        Some(match name {
+            "chat_question" => Self::Question,
+            "chat_lookup" => Self::Lookup,
+            "chat_follow" => Self::Follow,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActorScope {
     User0,
     User0LocalReference,
@@ -1554,10 +1604,10 @@ pub const USER0_WORK_TX_ACTIONS: &[&str] = &[
 mod tests {
     use super::*;
     use crate::store::work::director::DIRECTOR_PROPOSAL_ACTIONS;
-    use crate::store::work::personal::requests::{
-        plans::PLAN_TOOLS, safe_args_fields, DISPATCHED_CHAT_TOOLS,
-    };
+    use crate::store::work::personal::requests::safe_args_fields;
+    use crate::store::Store;
     use std::collections::BTreeSet;
+    use std::path::Path;
 
     const FORBIDDEN_INTERNAL_TOOLS: &[&str] = &[
         "secretary_context",
@@ -1644,17 +1694,67 @@ mod tests {
             );
         }
         let advertised_set: BTreeSet<&str> = full_names.into_iter().collect();
-        let dispatched_set: BTreeSet<&str> = DISPATCHED_CHAT_TOOLS.iter().copied().collect();
-        assert_eq!(
-            advertised_set, dispatched_set,
-            "MCP advertised tools and Call::run DISPATCHED_CHAT_TOOLS drifted"
-        );
+        for &tool_name in &advertised_set {
+            assert!(
+                PersonalTool::parse(tool_name).is_some(),
+                "MCP advertised tool `{tool_name}` is not recognized by production PersonalTool::parse"
+            );
+        }
     }
 
     #[test]
-    fn advertised_plan_tools_and_safe_args_match_dispatch_and_schemas() {
+    fn advertised_plan_tools_and_safe_args_match_real_runtime_dispatch() {
         let full_sec = personal_chat_tools("personal_secretary", true, true);
-        let plan_set: BTreeSet<&str> = PLAN_TOOLS.iter().copied().collect();
+
+        // Invoke the real production `requests::tool` dispatcher in a fresh in-memory Store
+        // for every advertised tool name so any missing handler branch fails dynamically as
+        // well as via exhaustive enum matching.
+        let call_real_dispatcher = |tool_name: &str, args: Value| -> String {
+            let mut store = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+            store
+                .secretary(&json!({
+                    "action": "profile",
+                    "role": "secretary",
+                    "profile": {"harness": "pi", "model": "fixture/bench"},
+                    "version": 0
+                }))
+                .unwrap();
+            let turn_id = format!("turn-{tool_name}");
+            let page = crate::store::work::personal::list(&store.db, &json!({})).unwrap();
+            let actor = page["peer"]["address"]["id"].clone();
+            crate::store::work::personal::begin(
+                &store.db,
+                &json!({
+                    "action": "personal.send",
+                    "text": "contract dispatch check",
+                    "request_id": turn_id,
+                    "to": page["peer"]["address"],
+                    "fingerprint": page["model"]["fingerprint"]
+                }),
+            )
+            .unwrap();
+            crate::store::work::personal::launch(&store.db, &turn_id).unwrap();
+            let res = crate::store::work::personal::requests::tool(
+                &store.db,
+                &json!({
+                    "request_id": turn_id,
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": tool_name,
+                    "args": args,
+                    "platform": {}
+                }),
+            );
+            match res {
+                Ok(v) => v["state"].as_str().unwrap_or("ok").to_owned(),
+                Err(e) => e.code().to_owned(),
+            }
+        };
+
+        assert_eq!(
+            call_real_dispatcher("chat_unregistered_tool", json!({})),
+            "tool_not_available"
+        );
 
         for tool_def in &full_sec {
             let name = tool_def["name"].as_str().unwrap();
@@ -1673,10 +1773,19 @@ mod tests {
             }
             if !matches!(name, "chat_lookup" | "chat_question" | "chat_follow") {
                 assert!(
-                    plan_set.contains(name),
-                    "write tool {name} missing from plans::PLAN_TOOLS (preview/perform)"
+                    PlanTool::parse(name).is_some(),
+                    "write tool {name} missing from production PlanTool::parse (preview/perform)"
                 );
             }
+            // Invoke the real dispatcher with minimal empty args: domain validation may reject
+            // missing required args or produce a preview, but must NEVER return tool_not_available
+            // or unsupported_plan.
+            let outcome = call_real_dispatcher(name, json!({}));
+            assert!(
+                !matches!(outcome.as_str(), "tool_not_available" | "unsupported_plan"),
+                "real dispatcher rejected advertised tool `{name}` with `{outcome}`"
+            );
+
             // Every safe_args whitelisted field must exist in the tool's declared JSON schema.
             if let Some(safe_keys) = safe_args_fields(name) {
                 for &key in safe_keys {
@@ -1691,12 +1800,6 @@ mod tests {
                     "tool `{name}` lacks safe_args field whitelist"
                 );
             }
-        }
-        for &plan_tool in PLAN_TOOLS {
-            assert!(
-                DISPATCHED_CHAT_TOOLS.contains(&plan_tool),
-                "plan tool {plan_tool} missing from Call::run dispatch"
-            );
         }
     }
 

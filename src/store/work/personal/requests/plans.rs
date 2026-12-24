@@ -81,32 +81,23 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
     ))
 }
 
-#[cfg(test)]
-pub(in crate::store::work::personal) const PLAN_TOOLS: &[&str] = &[
-    "chat_assignment",
-    "chat_import",
-    "chat_goal",
-    "chat_inquiry",
-    "chat_meeting",
-    "chat_coordination",
-    "chat_delivery",
-    "chat_staffing",
-];
-
 fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
+    use crate::store::work::personal::catalog::PlanTool;
     if !call.secretary() {
         return invalid("secretary_required");
     }
-    match call.tool {
-        "chat_assignment" => assignment::preview(call, env),
-        "chat_import" => intake::preview(call, env),
-        "chat_goal" => goal::preview(call, env),
-        "chat_inquiry" => inquiry::preview(call, env),
-        "chat_meeting" => meeting::preview(call, env),
-        "chat_coordination" => coordination::preview(call, env, previous),
-        "chat_delivery" => handover::preview(call, env, previous),
-        "chat_staffing" => staffing::preview(call, env, previous),
-        _ => invalid("unsupported_plan"),
+    let Some(plan_tool) = PlanTool::parse(call.tool) else {
+        return invalid("unsupported_plan");
+    };
+    match plan_tool {
+        PlanTool::Assignment => assignment::preview(call, env),
+        PlanTool::Import => intake::preview(call, env),
+        PlanTool::Goal => goal::preview(call, env),
+        PlanTool::Inquiry => inquiry::preview(call, env),
+        PlanTool::Meeting => meeting::preview(call, env),
+        PlanTool::Coordination => coordination::preview(call, env, previous),
+        PlanTool::Delivery => handover::preview(call, env, previous),
+        PlanTool::Staffing => staffing::preview(call, env, previous),
     }
 }
 
@@ -697,16 +688,24 @@ pub(in crate::store::work) fn perform(
         )
         .map(ControlOutcome::plain);
     }
-    let mut result = match call.tool {
-        "chat_assignment" => assignment::apply(tx, &r, req)?,
-        "chat_import" => intake::apply(tx, &r, req)?,
-        "chat_goal" => goal::apply(tx, &r, req)?,
-        "chat_inquiry" => inquiry::apply(tx, &r, req, capacity)?,
-        "chat_meeting" => meeting::apply(tx, &r, req)?,
-        "chat_coordination" => coordination::apply(tx, &r, req)?,
-        "chat_delivery" => handover::apply(tx, &r, req)?,
-        "chat_staffing" => staffing::apply(tx, &r, req)?,
-        _ => return invalid("unsupported_plan"),
+    let Some(plan_tool) = crate::store::work::personal::catalog::PlanTool::parse(call.tool) else {
+        return invalid("unsupported_plan");
+    };
+    let mut result = match plan_tool {
+        crate::store::work::personal::catalog::PlanTool::Assignment => {
+            assignment::apply(tx, &r, req)?
+        }
+        crate::store::work::personal::catalog::PlanTool::Import => intake::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Goal => goal::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Inquiry => {
+            inquiry::apply(tx, &r, req, capacity)?
+        }
+        crate::store::work::personal::catalog::PlanTool::Meeting => meeting::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Coordination => {
+            coordination::apply(tx, &r, req)?
+        }
+        crate::store::work::personal::catalog::PlanTool::Delivery => handover::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Staffing => staffing::apply(tx, &r, req)?,
     };
     if issuing {
         return Ok(result);
