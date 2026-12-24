@@ -4796,5 +4796,105 @@ mod tests {
         assert_eq!(page2["state"], "verified");
         assert_eq!(page1["items"].as_array().unwrap().len(), 12);
         assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"p2-models-page","attempt":1,"answer":"分页完成"}),
+        )
+        .unwrap();
+
+        // 3. Expired or revoked plan matters can be dismissed cleanly while active drafts cannot.
+        let r4 = message(db, "p2-expire-dismiss");
+        begin(db, &r4).unwrap();
+        launch(db, "p2-expire-dismiss").unwrap();
+        let w4 = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-expire-dismiss","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"fixture/m-00"},
+                "platform":json!({"installed":["pi"],"sources":[]})
+            }),
+        )
+        .unwrap();
+        let req4_id = w4["request"].as_str().unwrap().to_owned();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"p2-expire-dismiss","attempt":1,"answer":"请核对"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":req4_id,"revision":1,"decision":"defer"}),
+        )
+        .unwrap();
+        let matter4_id: String = db
+            .query_row(
+                "SELECT id FROM chat_open_matters WHERE request_id=?",
+                [&req4_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let r5 = message(db, "p2-expire-check");
+        begin(db, &r5).unwrap();
+        launch(db, "p2-expire-check").unwrap();
+        // Still active -> dismiss MUST fail with use_withdraw_for_active_request.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id":"p2-expire-check","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"dismiss","matter_id":matter4_id}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "use_withdraw_for_active_request"
+        );
+        // Expire the pending request -> syncs matter to open and allows dismissal.
+        db.execute(
+            "UPDATE chat_requests SET expires_ms=1 WHERE id=?",
+            [&req4_id],
+        )
+        .unwrap();
+        requests::expire(db).unwrap();
+        let after_exp: (String, i64) = db
+            .query_row(
+                "SELECT state, revision FROM chat_open_matters WHERE id=?",
+                [&matter4_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(after_exp.0, "open");
+        let dismissed = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-expire-check","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","matter_id":matter4_id,"revision":after_exp.1}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed["status"], "cancelled");
+
+        // Even if a waiting_decision matter's request became revoked without expire(), dismiss succeeds.
+        db.execute(
+            "UPDATE chat_requests SET state='revoked' WHERE id=?",
+            [&d1_id],
+        )
+        .unwrap();
+        let d1_matter_id: String = db
+            .query_row(
+                "SELECT id FROM chat_open_matters WHERE request_id=?",
+                [&d1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dismissed_revoked = requests::tool(
+            db,
+            &json!({
+                "request_id":"p2-expire-check","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","matter_id":d1_matter_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed_revoked["status"], "cancelled");
     }
 }
