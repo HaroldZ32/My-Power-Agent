@@ -4324,4 +4324,177 @@ mod tests {
         assert_eq!(replay["state"], "done");
         assert_eq!(models::version(&s.db).unwrap(), 1);
     }
+
+    #[test]
+    fn candidate_ref_reusing_saved_profile_approves_without_discovery_and_independent_drafts_do_not_supersede(
+    ) {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        // Pre-save a profile matching fixture/glm-5.3-flash.
+        models::write_model(
+            db,
+            &json!({
+                "action":"create","version":0,"profile_id":"saved-flash","name":"Saved Flash",
+                "harness":"pi","model":"fixture/glm-5.3-flash","request_id":"m61-saved-flash"
+            }),
+        )
+        .unwrap();
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":true,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let platform_base = json!({"installed":["pi"],"sources":[]});
+        let platform_disc = json!({
+            "installed":["pi"],"sources":[],
+            "discovery":{"entries":[{
+                "alias":"host login","harness":"pi","source_ref":Value::Null,
+                "response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}
+            }],"omitted_targets":0}
+        });
+
+        // 1. User runs choose_model=true even though saved-flash exists -> picks option 1 -> plan reuses saved-flash (no create_profiles).
+        let req1 = message(db, "m61-saved-t1");
+        begin(db, &req1).unwrap();
+        launch(db, "m61-saved-t1").unwrap();
+        let q_wait = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-saved-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","choose_model":true},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        let q = requests::inspect(
+            db,
+            &json!({"action":"personal.request","id":q_wait["request"]}),
+        )
+        .unwrap();
+        let cref = q["choice_options"][0]["candidate_ref"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let lv = q["list_version"].as_str().unwrap().to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-saved-t1","attempt":1,"answer":"请选"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":q["id"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch_round(db, "m61-saved-t1", Some(1)).unwrap();
+        let plan_wait = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-saved-t1","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","candidate_ref":cref,"choice_list_version":lv},
+                "platform":platform_disc
+            }),
+        )
+        .unwrap();
+        let plan_id = plan_wait["request"].as_str().unwrap().to_owned();
+        let plan =
+            requests::inspect(db, &json!({"action":"personal.request","id":plan_id})).unwrap();
+        assert!(plan["effect"].get("create_profiles").is_none());
+        assert_eq!(
+            plan["effect"]["people"][0]["runtime"]["binding"]["profile_id"],
+            "saved-flash"
+        );
+        let new_id = plan["effect"]["people"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-saved-t1","attempt":2,"answer":"请确认"})).unwrap();
+
+        // Approve & execute WITHOUT platform["discovery"] -> MUST succeed cleanly (no plan_conditions_changed)!
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":plan_id,"revision":2,"decision":"approve"}),
+        )
+        .unwrap();
+        let p1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":plan_id,"platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p1["issue"]["id"], new_id);
+        let p2 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":plan_id,"phase":"issue","issue_id":new_id,
+                    "token_hash":sha256_hex("tok2"),"credentials_path":"/unused/cred2.json",
+                    "platform":platform_base,"confirmed":[],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p2["id"], new_id);
+        let p3 = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action":"personal.perform","id":plan_id,"platform":platform_base,"confirmed":[new_id],"resume":false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(p3["state"], "done");
+        assert_eq!(p3["result"]["created"], 1);
+        assert_eq!(p3["result"]["joined"], 1);
+        assert_eq!(models::version(&s.db).unwrap(), 1);
+
+        // 2. Two independent standalone hiring drafts in separate turns MUST NOT supersede each other.
+        let db = &s.db;
+        let r_a = message(db, "m61-indep-a");
+        begin(db, &r_a).unwrap();
+        launch(db, "m61-indep-a").unwrap();
+        let w_a = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-indep-a","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        let id_a = w_a["request"].as_str().unwrap().to_owned();
+        finish(db, &json!({"action":"personal.finish","request_id":"m61-indep-a","attempt":1,"answer":"方案A"})).unwrap();
+        requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":id_a,"revision":1,"decision":"defer"}),
+        )
+        .unwrap();
+
+        let r_b = message(db, "m61-indep-b");
+        begin(db, &r_b).unwrap();
+        launch(db, "m61-indep-b").unwrap();
+        let w_b = requests::tool(
+            db,
+            &json!({
+                "request_id":"m61-indep-b","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        let id_b = w_b["request"].as_str().unwrap().to_owned();
+        assert_ne!(id_a, id_b);
+        let req_a_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":id_a})).unwrap();
+        assert_eq!(req_a_after["state"], "deferred");
+        let req_b_after =
+            requests::inspect(db, &json!({"action":"personal.request","id":id_b})).unwrap();
+        assert!(req_b_after.get("replaces").is_none());
+    }
 }

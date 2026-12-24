@@ -904,6 +904,7 @@ pub(super) fn pending_draft_request_id(
     identity: &str,
     tool: &str,
     instance: Option<&str>,
+    list_version: &str,
 ) -> Result<Option<String>> {
     if !database::has_table(db, "chat_open_matters")? {
         return Ok(None);
@@ -914,10 +915,11 @@ pub(super) fn pending_draft_request_id(
             "SELECT m.request_id FROM chat_open_matters m
              JOIN chat_requests r ON r.id=m.request_id
              WHERE m.identity=?1 AND m.kind=?2 AND m.instance IS ?3
+               AND m.body->>'list_version'=?4
                AND m.state='waiting_decision' AND r.kind='plan'
                AND r.state IN ('pending','deferred')
              ORDER BY m.updated_ms DESC, m.seq DESC LIMIT 1",
-            params![identity, kind, instance],
+            params![identity, kind, instance, list_version],
             |r| r.get(0),
         )
         .optional()?;

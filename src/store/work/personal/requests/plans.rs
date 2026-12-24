@@ -116,16 +116,22 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
     let project_instance = effect["target"]["instance"].as_str();
     let mut supersede_old_draft: Option<(String, String)> = None;
     if effective_prior.is_null() && call.secretary() {
-        let identity = field(&call.turn["to"], "identity")?;
-        if let Some(old_id) =
-            matters::pending_draft_request_id(call.db, identity, call.tool, project_instance)?
-        {
-            if let Ok(old_req) = get(call.db, &old_id) {
-                if old_req["turn"] != call.key() {
-                    if let Some(old_turn) = old_req["turn"].as_str() {
-                        supersede_old_draft = Some((old_id, old_turn.to_owned()));
+        if let Some(lv) = call.args["choice_list_version"].as_str() {
+            let identity = field(&call.turn["to"], "identity")?;
+            if let Some(old_id) = matters::pending_draft_request_id(
+                call.db,
+                identity,
+                call.tool,
+                project_instance,
+                lv,
+            )? {
+                if let Ok(old_req) = get(call.db, &old_id) {
+                    if old_req["turn"] != call.key() {
+                        if let Some(old_turn) = old_req["turn"].as_str() {
+                            supersede_old_draft = Some((old_id, old_turn.to_owned()));
+                        }
+                        effective_prior = old_req;
                     }
-                    effective_prior = old_req;
                 }
             }
         }

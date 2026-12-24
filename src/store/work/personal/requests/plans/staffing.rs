@@ -1032,9 +1032,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     let proj_name = target["project"].as_str();
     let proj_uid = target["instance"].as_str();
 
-    // Executing re-entry for a plan that creates profiles: re-verify without external discovery.
+    // Executing re-entry for a plan that creates profiles, or selected a saved
+    // profile via candidate_ref: re-verify without external discovery.
     let executing_with_new_profiles =
         prior["state"] == "executing" && !entries(&prior["effect"]["create_profiles"]).is_empty();
+    let executing_with_candidate_saved = prior["state"] == "executing"
+        && entries(&prior["effect"]["create_profiles"]).is_empty()
+        && input.candidate_ref.is_some();
     let mut create_profiles: Vec<Value> = if executing_with_new_profiles {
         match revalidate_executing_profiles(db, env, &profiles.installed, profiles.snapshot, prior)?
         {
@@ -1047,7 +1051,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
 
     // Handle explicit user model selection (`choose_model=true` or `candidate_ref=...`) once for the batch.
     let mut discovered_runtime: Option<Value> = None;
-    if !executing_with_new_profiles && (input.choose_model || input.candidate_ref.is_some()) {
+    if !executing_with_new_profiles
+        && !executing_with_candidate_saved
+        && (input.choose_model || input.candidate_ref.is_some())
+    {
         let identity = field(&call.turn["to"], "identity")?;
         let stale_list = if let Some(want_lv) = input.choice_list_version.as_deref() {
             matters::active_list_version(db, identity, "chat_staffing", proj_uid)?
@@ -1161,6 +1168,25 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 .find(|old| old["id"] == person["id"])
                 .map(|old| old["runtime"].clone())
                 .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?
+        } else if executing_with_candidate_saved {
+            let old_rt = entries(&prior["effect"]["people"])
+                .iter()
+                .find(|old| old["id"] == person["id"])
+                .map(|old| &old["runtime"])
+                .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?;
+            let Some(seat) = profiles.resolve(&old_rt["binding"])? else {
+                return Ok(Preview::Unavailable("no_compatible_profile"));
+            };
+            let mut evidence = availability::Evidence::load(db, Some(&profiles.installed))?;
+            if seat.harness != old_rt["harness"].as_str().unwrap_or_default()
+                || seat.model.as_deref() != old_rt["model"].as_str()
+                || seat.effort.as_deref() != old_rt["effort"].as_str()
+                || alias(env, &json!(seat)) != old_rt["account"].as_str()
+                || evidence.error(&seat, profiles.snapshot).is_some()
+            {
+                return Ok(Preview::Unavailable("no_compatible_profile"));
+            }
+            old_rt.clone()
         } else if let Some(rt) = &discovered_runtime {
             rt.clone()
         } else {
