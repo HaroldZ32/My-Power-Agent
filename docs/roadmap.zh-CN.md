@@ -14,6 +14,8 @@
 
 **M50–M56**　[验收记录与待验项](acceptance-m50-m56.zh-CN.md) ·　[与 Agent 直接对话、按需授权和代办](roadmap-m50-m56.zh-CN.md) · [实施计划与验收矩阵](plan-m50-m56.zh-CN.md) · [首批交付](plan-m50-m56.zh-CN.md#start) · [验收红线](roadmap-m50-m56.zh-CN.md#gates)。
 
+**v0.7.0 规划 · M57–M63**　[秘书对话接续、人事查询与招聘实施计划](plan-m57-m63.zh-CN.md) · [首批演示](plan-m57-m63.zh-CN.md#start) · [权限边界](plan-m57-m63.zh-CN.md#access) · [验收矩阵](plan-m57-m63.zh-CN.md#verification)。
+
 **远期方向**　[通用项目、非代码成果与分布式执行节点](roadmap-long-term.zh-CN.md)。
 
 **设计讨论**　[秘书的持续服务与工程升级恢复](continuity.zh-CN.md)补充 M6–M8，说明如何在会话重建、宿主切换、模型更换和 MPA 升级后接续工作。
