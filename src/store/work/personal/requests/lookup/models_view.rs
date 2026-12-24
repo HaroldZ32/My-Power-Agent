@@ -648,10 +648,9 @@ impl Call<'_> {
                     }
                 }
                 let sel = p["model"].as_str().unwrap_or_default();
-                let name = p["name"].as_str();
                 let bare = sel.split_once('/').map(|(_, id)| id);
                 let prov = sel.split_once('/').map(|(pr, _)| pr);
-                if let Some(tier) = match_tier(q, prov, bare, name, sel) {
+                if let Some(tier) = match_tier(q, prov, bare, None, sel) {
                     let mut row = p.clone();
                     row["match_tier"] = json!(tier);
                     saved_matches.push((tier, row));
@@ -819,7 +818,27 @@ impl Call<'_> {
             result["project"] = json!(proj);
             result["scene"] = json!(effective_scene);
         }
-        page_size(&mut result, "items", &self.args["cursor"], 12)?;
+        let stable_discovery: Vec<Value> = discoverable_models
+            .iter()
+            .map(|entry| {
+                let mut e = entry.clone();
+                if let Some(obj) = e.as_object_mut() {
+                    obj.remove("observed_ms");
+                    obj.remove("verified_ms");
+                }
+                e
+            })
+            .collect();
+        let mut stable_for_rev = result.clone();
+        stable_for_rev["discoverable_models"] = Value::Array(stable_discovery);
+        let page_revision = sha256_hex(&stable_for_rev.to_string());
+        page_size_with_revision(
+            &mut result,
+            "items",
+            &self.args["cursor"],
+            12,
+            page_revision,
+        )?;
         budget_models_response(&mut result);
         Ok(result)
     }

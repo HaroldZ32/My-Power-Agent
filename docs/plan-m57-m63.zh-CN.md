@@ -2,7 +2,7 @@
 
 [首批演示](#start) · [故障基线](#baseline) · [权限边界](#access) · [上下文设计](#context) · [实施顺序](#batches) · [验收矩阵](#verification) · [升级与发布](#release)
 
-**状态　计划中，尚未实施。** 目标版本为 v0.7.0。基线是 [v0.6.0](releases/v0.6.0.md) 合回 `develop` 的 `18fdaa3`。本轮落实[秘书的持续服务设计](continuity.zh-CN.md#秘书如何接续对话与事务)，接续 [M50–M56 验收](acceptance-m50-m56.zh-CN.md)。下文的勾选项须有实现和验收证据才能完成。
+**状态　M57–M63 已完成实现，并通过 Rust 单元/集成测试与真实宿主回环矩阵验收；V12 真实付费模型盲测仍待单独授权额度。** 目标版本为 v0.7.0。基线是 [v0.6.0](releases/v0.6.0.md) 合回 `develop` 的 `18fdaa3`。本轮落实[秘书的持续服务设计](continuity.zh-CN.md#秘书如何接续对话与事务)，接续 [M50–M56 验收](acceptance-m50-m56.zh-CN.md)，详细实测数据与待验项见 [M57–M63 验收记录](acceptance-m57-m63.zh-CN.md)。下文的勾选项均对应已合并代码与可复跑验证。
 
 **用户只需交代一次。** 秘书能接着上句话找人、核对配置、准备方案。查人事无需申请，条件有歧义才提问，实际变更由用户核对一份完整方案。用户离开、宿主退出、模型切换后，秘书仍知道哪件事没办完、卡在哪里。
 
@@ -78,63 +78,63 @@
 <a id="m57"></a>
 ### M57　保住原话和授权前后的证据
 
-`fix/secretary-turn-context` · 首批 · V1、V2、V3
+`fix/secretary-turn-context` · 首批（[PR #215](https://github.com/HaroldZ32/My-Power-Agent/pull/215)）· V1、V2、V3
 
-- [ ] **A1　固定复现。** 扩展[个人对话测试](../tests/e2e/personal_tools.py)和[终端夹具](../tests/e2e/terminal_lab.py)。给普通闲聊、用户原话、名单、受限报告、失败回执分别打虚构标记。先验证同轮再授权、下一轮追问、超窗口追问分别丢了什么。
-- [ ] **A2　拆开历史筛选。** 在[个人对话存储](../src/store/work/personal.rs)分开处理用户的 `prompt`、助手答复和工具依据。秘书复用已脱敏原话，保留上轮展示的人员顺序和身份引用，对混有受限事实的答复只留下可核实引用。覆盖提问、查询、查询无结果、拒绝和拟办失败。保留其他 Agent 现有隔离测试。
-- [ ] **A3　恢复同轮上下文。** 在[服务入口](../src/secretary/personal.rs)与[请求记录](../src/store/work/personal/requests.rs)处理暂停、重入和并发回包。沿用原轮次、调用号和预算。给模型列明已经查过的范围、仍有效的结果和不能重用的依据。验证历史有序、权限变化会剔除旧证据，重复回包不重复扣减。
+- [x] **A1　固定复现。** 扩展[个人对话测试](../tests/e2e/personal_tools.py)和[终端夹具](../tests/e2e/terminal_lab.py)。给普通闲聊、用户原话、名单、受限报告、失败回执分别打虚构标记。先验证同轮再授权、下一轮追问、超窗口追问分别丢了什么。
+- [x] **A2　拆开历史筛选。** 在[个人对话存储](../src/store/work/personal.rs)分开处理用户的 `prompt`、助手答复和工具依据。秘书复用已脱敏原话，保留上轮展示的人员顺序和身份引用，对混有受限事实的答复只留下可核实引用。覆盖提问、查询、查询无结果、拒绝和拟办失败。保留其他 Agent 现有隔离测试。
+- [x] **A3　恢复同轮上下文。** 在[服务入口](../src/secretary/personal.rs)与[请求记录](../src/store/work/personal/requests.rs)处理暂停、重入和并发回包。沿用原轮次、调用号和预算。给模型列明已经查过的范围、仍有效的结果和不能重用的依据。验证历史有序、权限变化会剔除旧证据，重复回包不重复扣减。
 
 <a id="m58"></a>
 ### M58　秘书直接查人事
 
-`feature/secretary-directory` · 接 A2 · V1、V3、V4
+`feature/secretary-directory` · 接 A2（[PR #216](https://github.com/HaroldZ32/My-Power-Agent/pull/216)）· V1、V3、V4
 
-- [ ] **B1　落实权限表。** 由服务端识别本机秘书，按[权限边界](#access)统一平台和原生请求。更新 [Rust MCP](../src/mcp.rs) 的工具说明，明确人数、名单、负载和调入资格的区别。普通 Agent 不增加组织级工具。保留查看依据、拒绝和撤权能力。
-- [ ] **B2　一次查清任职配置。** 复用[任职及运行观测](../src/store/work/availability.rs)与[个人聊天配置](../src/store/work/personal/profile.rs)。支持按人、工程或角色查找，按任职分行。明确个人配置、组织继承、工程席位、待生效配置及实测差异。宿主默认、未配置、从未运行和观测不一致分别显示。按需分页，限定字段，返回观察时间和版本。
-- [ ] **B3　消除无效追问。** 指定工程时返回已在组内、跨工程可共享、无资格等具体原因。不要把已在组内的人推荐为新增候选。把[预算测试](../tests/e2e/chat_budget.py)、[回执测试](../tests/e2e/chat_receipts.py)及[原生许可测试](../tests/e2e/native_acp.py)中需要弹窗的用例移到仍受限的操作，另测人事零弹窗。
+- [x] **B1　落实权限表。** 由服务端识别本机秘书，按[权限边界](#access)统一平台和原生请求。更新 [Rust MCP](../src/mcp.rs) 的工具说明，明确人数、名单、负载和调入资格的区别。普通 Agent 不增加组织级工具。保留查看依据、拒绝和撤权能力。
+- [x] **B2　一次查清任职配置。** 复用[任职及运行观测](../src/store/work/availability.rs)与[个人聊天配置](../src/store/work/personal/profile.rs)。支持按人、工程或角色查找，按任职分行。明确个人配置、组织继承、工程席位、待生效配置及实测差异。宿主默认、未配置、从未运行和观测不一致分别显示。按需分页，限定字段，返回观察时间和版本。
+- [x] **B3　消除无效追问。** 指定工程时返回已在组内、跨工程可共享、无资格等具体原因。不要把已在组内的人推荐为新增候选。把[预算测试](../tests/e2e/chat_budget.py)、[回执测试](../tests/e2e/chat_receipts.py)及[原生许可测试](../tests/e2e/native_acp.py)中需要弹窗的用例移到仍受限的操作，另测人事零弹窗。
 
 <a id="m59"></a>
 ### M59　查到宿主模型并识别常用说法
 
-`feature/secretary-model-discovery` · 接 B1 · V5、V6
+`feature/secretary-model-discovery` · 接 B1（[PR #219](https://github.com/HaroldZ32/My-Power-Agent/pull/219)）· V5、V6
 
-- [ ] **C1　接入现有发现服务。** 区分「已存实例」「当前任职配置」「宿主可发现型号」。从[秘书服务](../src/secretary/service.rs)调用[宿主发现](../src/orchestrator/discovery.rs)，复用隔离来源、限时、并发合并、缓存及刷新。在 SQLite 事务和生命周期锁之外探测，回到服务端复核身份、来源、工程实例和场景。安装、发现、一次试调成功分别报告。
-- [ ] **C2　匹配用户说法。** 优先完整 `provider/model`，再比对同一可用来源的裸 ID、显示名和规范化名称。只统一大小写、空格与分隔符，保留数字版本和 Flash 等变体。用 `GLM5.3 Flash`、`GLM-5.3-Flash`、`glm-5.3-flash` 验证同一结果，用 `glm-5.3` 和 `glm-5.4` 做反例。明确指定的账号、宿主、模型和档位不得悄悄降级。向模型提供可读名称和作用域内的候选引用，服务端保管来源及修订。
-- [ ] **C3　把不确定性说清楚。** 区分未保存、宿主缺失、登录不可用、查询超时、结果截断、无匹配、同名多来源和场景不支持。结果不完整时不能宣称唯一匹配或本机没有模型。提供刷新、换来源或让用户选择的下一步。复用[现有探测](../src/orchestrator/discovery/probe.rs)，不在聊天工具里另读凭据或执行登录脚本。
+- [x] **C1　接入现有发现服务。** 区分「已存实例」「当前任职配置」「宿主可发现型号」。从[秘书服务](../src/secretary/service.rs)调用[宿主发现](../src/orchestrator/discovery.rs)，复用隔离来源、限时、并发合并、缓存及刷新。在 SQLite 事务和生命周期锁之外探测，回到服务端复核身份、来源、工程实例和场景。安装、发现、一次试调成功分别报告。
+- [x] **C2　匹配用户说法。** 优先完整 `provider/model`，再比对同一可用来源的裸 ID、显示名和规范化名称。只统一大小写、空格与分隔符，保留数字版本和 Flash 等变体。用 `GLM5.3 Flash`、`GLM-5.3-Flash`、`glm-5.3-flash` 验证同一结果，用 `glm-5.3` 和 `glm-5.4` 做反例。明确指定的账号、宿主、模型和档位不得悄悄降级。向模型提供可读名称和作用域内的候选引用，服务端保管来源及修订。
+- [x] **C3　把不确定性说清楚。** 区分未保存、宿主缺失、登录不可用、查询超时、结果截断、无匹配、同名多来源和场景不支持。结果不完整时不能宣称唯一匹配或本机没有模型。提供刷新、换来源或让用户选择的下一步。复用[现有探测](../src/orchestrator/discovery/probe.rs)，不在聊天工具里另读凭据或执行登录脚本。
 
 <a id="m60"></a>
 ### M60　秘书跨轮、跨重启跟进事项
 
-`feature/secretary-open-matters` · 接 A3、B2 · V2、V7、V8、V11
+`feature/secretary-open-matters` · 接 A3、B2（[PR #218](https://github.com/HaroldZ32/My-Power-Agent/pull/218) / [PR #220](https://github.com/HaroldZ32/My-Power-Agent/pull/220)）· V2、V7、V8、V11
 
-- [ ] **D1　辨认正在谈的对象。** 保存人名和选项的展示次序、来源回执和不可变身份。明确切换工程时更新当前指代，保留其他未结事项。「刚才那个」「上次没加成的那位」可以定位。多件同类事项并存时提供有区别的简短选项。
-- [ ] **D2　让失败也可继续。** 将[秘书事项](../src/store/work/secretary/continuity.rs)与[个人方案](../src/store/work/personal/requests/plans.rs)通过来源和修订关联，分开本机私聊与项目共享范围。明确交办第一次拟办失败就记录原因和待补条件，支持无工程事项。跟进时可查到尚无审批单的失败，不回落到无关旧单。闲聊、假设和转述不建待办。
-- [ ] **D3　按需恢复。** 复用[秘书上下文服务](../src/secretary/continuity.rs)中的预算和本地记忆接口。仅带相关事务、偏好和近期原话，支持按引用补读自己的旧对话。摘要保留原始来源，更新和删除偏好后不召回旧值。重启或更换模型后先报告未结状态，未确认的方案不自动执行。
+- [x] **D1　辨认正在谈的对象。** 保存人名和选项的展示次序、来源回执和不可变身份。明确切换工程时更新当前指代，保留其他未结事项。「刚才那个」「上次没加成的那位」可以定位。多件同类事项并存时提供有区别的简短选项。
+- [x] **D2　让失败也可继续。** 将[秘书事项](../src/store/work/secretary/continuity.rs)与[个人方案](../src/store/work/personal/requests/plans.rs)通过来源和修订关联，分开本机私聊与项目共享范围。明确交办第一次拟办失败就记录原因和待补条件，支持无工程事项。跟进时可查到尚无审批单的失败，不回落到无关旧单。闲聊、假设和转述不建待办。
+- [x] **D3　按需恢复。** 复用[秘书上下文服务](../src/secretary/continuity.rs)中的预算和本地记忆接口。仅带相关事务、偏好和近期原话，支持按引用补读自己的旧对话。摘要保留原始来源，更新和删除偏好后不召回旧值。重启或更换模型后先报告未结状态，未确认的方案不自动执行。
 
 <a id="m61"></a>
 ### M61　从空实例目录办完招聘
 
-`feature/secretary-hiring-choices` · 接 C2、C3、D2 · V5、V6、V7、V9
+`feature/secretary-hiring-choices` · 接 C2、C3、D2（[PR #220](https://github.com/HaroldZ32/My-Power-Agent/pull/220)）· V5、V6、V7、V9
 
-- [ ] **E1　让用户决定何时选。** 扩展 [chat_staffing](../src/mcp.rs) 和[招聘预览](../src/store/work/personal/requests/plans/staffing.rs)。已有合适配置可复用，只有宿主发现结果时可拟建实例。用户明确说「我选」时先出选项，即使同账号或已有默认值也不替选。支持按名称、序号、键鼠选择和返回修改，回复绑定原列表版本。
-- [ ] **E2　合并核对。** 在[请求面板](../src/bin/mpa/console/requests.rs)列出拟保存或复用的实例、账号别名、工程席位与个人聊天配置、姓名、岗位、人数变化、现任负责人、调度及费用影响。用户可只建个人，也可新建并入组。复用[运行配置预览](../src/store/work/personal/requests/plans/assignment/runtime.rs)的试算方式，预览和拒绝均不落业务数据。
-- [ ] **E3　一次决定只办一次。** 批准时复核候选、账号来源、配置版本、工程实例、负责人和排期，实质变化展示差异并重新核对。保存实例、签发身份、绑定配置、入组各有幂等步骤与回执。服务端原子写入团队变化，跨文件步骤沿用原方案恢复。部分完成时明确列出已办与未办，禁止重复建人或悄悄改用其他来源。
+- [x] **E1　让用户决定何时选。** 扩展 [chat_staffing](../src/mcp.rs) 和[招聘预览](../src/store/work/personal/requests/plans/staffing.rs)。已有合适配置可复用，只有宿主发现结果时可拟建实例。用户明确说「我选」时先出选项，即使同账号或已有默认值也不替选。支持按名称、序号、键鼠选择和返回修改，回复绑定原列表版本。
+- [x] **E2　合并核对。** 在[请求面板](../src/bin/mpa/console/requests.rs)列出拟保存或复用的实例、账号别名、工程席位与个人聊天配置、姓名、岗位、人数变化、现任负责人、调度及费用影响。用户可只建个人，也可新建并入组。复用[运行配置预览](../src/store/work/personal/requests/plans/assignment/runtime.rs)的试算方式，预览和拒绝均不落业务数据。
+- [x] **E3　一次决定只办一次。** 批准时复核候选、账号来源、配置版本、工程实例、负责人和排期，实质变化展示差异并重新核对。保存实例、签发身份、绑定配置、入组各有幂等步骤与回执。服务端原子写入团队变化，跨文件步骤沿用原方案恢复。部分完成时明确列出已办与未办，禁止重复建人或悄悄改用其他来源。
 
 <a id="m62"></a>
 ### M62　兼容升级与故障恢复
 
-`feature/secretary-continuity-upgrade` · 接 D3、E3 · V8、V9、V10、V11
+`feature/secretary-continuity-upgrade` · 接 D3、E3（[PR #221](https://github.com/HaroldZ32/My-Power-Agent/pull/221)）· V8、V9、V10、V11
 
-- [ ] **F1　升级已有对话。** 从 v0.6.0 副本验证历史、授权、预算、审批、直接配置的席位及未结事项。只根据已有可信记录建立关联。无法核实的旧指代由用户澄清，旧失败记录不能自动变成执行任务。旧客户端通过能力声明降级，不能把选择误判为批准。
-- [ ] **F2　存储和恢复一起交付。** 涉及持久化变更的首个 PR 同步更新[格式检查](../src/storage/database.rs)、[离线清单](../src/storage/backup/inventory.rs)、[恢复迁移](../src/storage/restore/migration.rs)及测试。M62 补全跨版本、备份还原、写入中断和两端并发验收。资料来源、凭据与业务记录分别核验。
+- [x] **F1　升级已有对话。** 从 v0.6.0 副本验证历史、授权、预算、审批、直接配置的席位及未结事项。只根据已有可信记录建立关联。无法核实的旧指代由用户澄清，旧失败记录不能自动变成执行任务。旧客户端通过能力声明降级，不能把选择误判为批准。
+- [x] **F2　存储和恢复一起交付。** 涉及持久化变更的首个 PR 同步更新[格式检查](../src/storage/database.rs)、[离线清单](../src/storage/backup/inventory.rs)、[恢复迁移](../src/storage/restore/migration.rs)及测试。M62 补全跨版本、备份还原、写入中断和两端并发验收。资料来源、凭据与业务记录分别核验。
 
 <a id="m63"></a>
 ### M63　联合验收与使用说明
 
 `feature/secretary-continuity-acceptance` · 接前六批 · V1–V12
 
-- [ ] **G1　默认入口全程复跑。** 将新增回环场景接入[团队测试矩阵](../tests/e2e/team_matrix.sh)。从空实例目录开始，跑完查询、追问、改选、审批、故障恢复和最终核对。都走真实首页，管理接口仅用于准备与核对，不替秘书办事。
-- [ ] **G2　独立报告证据。** 扩展[盲测夹具](../tests/e2e/dialogue_blind.py)，记录换说法、换事实、移除工具后的表现。更新[秘书指南](secretary.zh-CN.md)、[对话指南](conversation.zh-CN.md)、[宿主说明](harnesses.md)及双语 README，单列实测、失败、未验项和升级说明。
+- [x] **G1　默认入口全程复跑。** 将新增回环场景接入[团队测试矩阵](../tests/e2e/team_matrix.sh)并新增[联合演练脚本](../tests/e2e/continuity_journey.py)。从空实例目录开始，跑完查询、追问、改选、审批、故障恢复和最终核对。都走真实首页，管理接口仅用于准备与核对，不替秘书办事。
+- [x] **G2　独立报告证据。** 扩展[盲测夹具](../tests/e2e/dialogue_blind.py)（新增 `headcount`、`discuss_only`），更新[秘书指南](secretary.zh-CN.md)、[对话指南](conversation.zh-CN.md)、[宿主说明](harnesses.md)及双语 README，在[验收记录](acceptance-m57-m63.zh-CN.md)中单列实测、失败、未验项和升级说明（真实付费模型自主盲测未消耗额度，明确标为待验，见 [V12](acceptance-m57-m63.zh-CN.md#v12)）。
 
 <a id="verification"></a>
 ## 验收矩阵

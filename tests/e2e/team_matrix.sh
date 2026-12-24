@@ -63,6 +63,10 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture native_acp dsh
   run_fixture native_acp agy
   run_fixture dialogue_journey
+  run_fixture model_discovery_chat
+  run_fixture open_matters_chat
+  run_fixture empty_catalog_hiring
+  run_fixture continuity_journey
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then

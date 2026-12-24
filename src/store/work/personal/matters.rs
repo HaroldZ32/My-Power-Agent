@@ -387,13 +387,20 @@ pub(super) fn record_proposal_outcome(
         } => {
             body["last_reason"] = Value::Null;
             body["question"] = question["question"].clone();
+            let local_only = tool == "chat_import" || question["local_choices"] == true;
             if let Some(opts) = question["choice_options"].as_array() {
                 body["option_order"] = Value::Array(opts.clone());
             } else if let Some(choices) = question["choices"].as_array() {
                 let ordered: Vec<Value> = choices
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| json!({"ordinal": i + 1, "label": c}))
+                    .map(|(i, c)| {
+                        if local_only {
+                            json!({"ordinal": i + 1, "local_choice": true})
+                        } else {
+                            json!({"ordinal": i + 1, "label": c})
+                        }
+                    })
                     .collect();
                 body["option_order"] = json!(ordered);
             }
@@ -536,11 +543,13 @@ pub(super) fn sync_decision(
         }
         "done" => {
             body["missing"] = json!([]);
+            // Keep only the model-safe minimal result and step count; never project
+            // local operator step records (which may include local filesystem paths).
             body["receipt_ref"] = json!({
                 "request_id": req_id,
                 "revision": request["revision"],
                 "state": "done",
-                "completed": reply["completed"],
+                "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
                 "result": reply["result"],
             });
             "done"
@@ -550,7 +559,7 @@ pub(super) fn sync_decision(
                 "request_id": req_id,
                 "revision": request["revision"],
                 "state": "executing",
-                "completed": reply["completed"],
+                "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
                 "reason": reply["reason"],
             });
             body["missing"] = json!(["resume_or_reconcile_partial_plan"]);
@@ -597,7 +606,7 @@ pub(super) fn dismiss(
     else {
         return Err(Error::NotFound("unknown_open_matter".into()));
     };
-    if matter["state"] != "open" {
+    if !matches!(matter["state"].as_str(), Some("open" | "waiting_decision")) {
         return conflict("open_matter_not_dismissible");
     }
     if let Some(req_id) = matter["request_id"].as_str() {
@@ -693,8 +702,10 @@ fn format_for_model(db: &Connection, m: &Value) -> Value {
     if !m["effect_summary"].is_null() {
         item["effect_summary"] = m["effect_summary"].clone();
     }
-    if !m["receipt_ref"].is_null() {
-        item["receipt_ref"] = m["receipt_ref"].clone();
+    if let Some(rr) = m["receipt_ref"].as_object() {
+        let mut safe_rr = rr.clone();
+        safe_rr.remove("completed");
+        item["receipt_ref"] = Value::Object(safe_rr);
     }
     item
 }
@@ -877,26 +888,41 @@ pub(super) fn latest_unapproved_open(
     Ok(found.map(|m| format_for_model(db, &m)))
 }
 
-pub(super) fn active_list_version(
+pub(super) fn is_list_version_stale(
     db: &Connection,
     identity: &str,
     tool: &str,
     instance: Option<&str>,
-) -> Result<Option<String>> {
+    want_lv: &str,
+) -> Result<bool> {
     if !database::has_table(db, "chat_open_matters")? {
-        return Ok(None);
+        return Ok(false);
     }
     let kind = kind_from_tool(tool);
-    let found = db
-        .query_row(
-            &format!(
-                "{SELECT_MATTER} WHERE identity=?1 AND kind=?2 AND instance IS ?3 AND state IN ('open','waiting_decision') ORDER BY updated_ms DESC, seq DESC LIMIT 1"
-            ),
-            params![identity, kind, instance],
-            row_to_json,
-        )
-        .optional()?;
-    Ok(found.and_then(|m| m["list_version"].as_str().map(str::to_owned)))
+    let exact_match: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM chat_open_matters
+            WHERE identity=?1 AND kind=?2 AND instance IS ?3
+              AND state IN ('open','waiting_decision')
+              AND body->>'list_version'=?4
+        )",
+        params![identity, kind, instance, want_lv],
+        |r| r.get(0),
+    )?;
+    if exact_match {
+        return Ok(false);
+    }
+    let has_other_live: bool = db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM chat_open_matters
+            WHERE identity=?1 AND kind=?2 AND instance IS ?3
+              AND state IN ('open','waiting_decision')
+              AND body->>'list_version' IS NOT NULL
+        )",
+        params![identity, kind, instance],
+        |r| r.get(0),
+    )?;
+    Ok(has_other_live)
 }
 
 pub(super) fn pending_draft_request_id(

@@ -106,9 +106,27 @@ pub(super) fn revoke(db: &Connection, req: &Value) -> Result<Value> {
 
 pub(super) fn expire(db: &Connection) -> Result<()> {
     let now = now_ms();
+    let expired: Vec<(String, i64)> = {
+        let mut stmt = db.prepare(
+            "SELECT id, revision FROM chat_requests
+             WHERE state IN ('pending','deferred','executing') AND expires_ms<=?",
+        )?;
+        let rows = stmt
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND expires_ms<=?1)",[now])?;
     db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND expires_ms<=?",[now])?;
+    for (id, revision) in expired {
+        matters::sync_decision(
+            db,
+            &json!({"id": id, "revision": revision}),
+            "expired",
+            &Value::Null,
+        )?;
+    }
     Ok(())
 }
 

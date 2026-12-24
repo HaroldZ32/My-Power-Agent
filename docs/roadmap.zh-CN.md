@@ -12,9 +12,9 @@
 
 **M43–M49**　[单机 Agent 团队协作路线图](roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](plan-m43-m49.zh-CN.md) · [联合验收](acceptance-m43-m49.zh-CN.md)。
 
-**M50–M56**　[验收记录与待验项](acceptance-m50-m56.zh-CN.md) ·　[与 Agent 直接对话、按需授权和代办](roadmap-m50-m56.zh-CN.md) · [实施计划与验收矩阵](plan-m50-m56.zh-CN.md) · [首批交付](plan-m50-m56.zh-CN.md#start) · [验收红线](roadmap-m50-m56.zh-CN.md#gates)。
+**M50–M56**　[验收记录与待验项](acceptance-m50-m56.zh-CN.md) · [与 Agent 直接对话、按需授权和代办](roadmap-m50-m56.zh-CN.md) · [实施计划与验收矩阵](plan-m50-m56.zh-CN.md) · [首批交付](plan-m50-m56.zh-CN.md#start) · [验收红线](roadmap-m50-m56.zh-CN.md#gates)。
 
-**v0.7.0 规划 · M57–M63**　[秘书对话接续、人事查询与招聘实施计划](plan-m57-m63.zh-CN.md) · [首批演示](plan-m57-m63.zh-CN.md#start) · [权限边界](plan-m57-m63.zh-CN.md#access) · [验收矩阵](plan-m57-m63.zh-CN.md#verification)。
+**M57–M63**　[联合验收记录](acceptance-m57-m63.zh-CN.md) · [秘书对话接续、人事查询与招聘实施计划](plan-m57-m63.zh-CN.md) · [首批演示](plan-m57-m63.zh-CN.md#start) · [权限边界](plan-m57-m63.zh-CN.md#access) · [验收矩阵](plan-m57-m63.zh-CN.md#verification)。
 
 **远期方向**　[通用项目、非代码成果与分布式执行节点](roadmap-long-term.zh-CN.md)。
 
