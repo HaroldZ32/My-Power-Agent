@@ -117,6 +117,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (51, "chat_plan_steps"),
             (52, "chat_inquiries"),
             (53, "chat_budgets"),
+            (54, "chat_open_matters"),
             (48, "personal_turns"),
             (38, "work_group_receipts"),
         ] {
@@ -125,7 +126,10 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
                 let projected = expected.remove(name).unwrap();
                 // A 0.4.0 restore also reads migration_counts, but knows
                 // none of the tables introduced after writer 38.
-                let section = if since > 52 {
+                let section = if since > 53 {
+                    assert!(saved["source"]["migration_counts_v53"].get(name).is_none());
+                    "migration_counts_v54"
+                } else if since > 52 {
                     assert!(saved["source"]["migration_counts_v52"].get(name).is_none());
                     "migration_counts_v53"
                 } else if since > 51 {

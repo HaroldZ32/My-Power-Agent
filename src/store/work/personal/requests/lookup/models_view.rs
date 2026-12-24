@@ -18,7 +18,7 @@ const ALL_EFFORTS: &[&str] = &[
     "persistent",
 ];
 
-const MAX_TARGETS: usize = 8;
+pub(in crate::store::work::personal) const MAX_TARGETS: usize = 8;
 const MAX_MODELS_PER_SOURCE: usize = 24;
 
 /// Normalize a model name or provider segment by folding case/NFKC and removing
@@ -234,7 +234,7 @@ fn wants_discovery(args: &Value) -> bool {
         || args["account"].is_string()
 }
 
-fn is_installed(platform: &Value, harness: &str) -> bool {
+pub(in crate::store::work::personal) fn is_installed(platform: &Value, harness: &str) -> bool {
     platform["installed"]
         .as_array()
         .into_iter()
@@ -242,14 +242,18 @@ fn is_installed(platform: &Value, harness: &str) -> bool {
         .any(|v| v.as_str() == Some(harness))
 }
 
-fn platform_sources(platform: &Value) -> &[Value] {
+pub(in crate::store::work::personal) fn platform_sources(platform: &Value) -> &[Value] {
     platform["sources"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
 }
 
-fn source_still_available(platform: &Value, harness: &str, source_ref: &Value) -> bool {
+pub(in crate::store::work::personal) fn source_still_available(
+    platform: &Value,
+    harness: &str,
+    source_ref: &Value,
+) -> bool {
     if source_ref.is_null() {
         return is_installed(platform, harness);
     }
@@ -260,7 +264,9 @@ fn source_still_available(platform: &Value, harness: &str, source_ref: &Value) -
     })
 }
 
-fn normalize_reason(reason: Option<&str>) -> Option<&'static str> {
+pub(in crate::store::work::personal) fn normalize_reason(
+    reason: Option<&str>,
+) -> Option<&'static str> {
     match reason? {
         "agy_snapshot_requires_gemini" | "scene_unsupported" => Some("scene_unsupported"),
         "host_not_installed" => Some("host_not_installed"),
@@ -277,7 +283,11 @@ fn normalize_reason(reason: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn source_incomplete(scope: &str, truncated: bool, reason: Option<&str>) -> bool {
+pub(in crate::store::work::personal) fn source_incomplete(
+    scope: &str,
+    truncated: bool,
+    reason: Option<&str>,
+) -> bool {
     if truncated {
         return true;
     }
@@ -434,8 +444,27 @@ impl Call<'_> {
         let mut scene_rejected = false;
         let mut raw_discovered_matches: Vec<(u8, Value)> = Vec::new();
         let mut effort_rejected_count = 0usize;
+        let mut omitted_targets: u64 = 0;
 
-        if let Some(entries) = discovery_data.and_then(Value::as_array) {
+        let discovery_entries: Option<&[Value]> = match discovery_data {
+            Some(Value::Array(arr)) => Some(arr.as_slice()),
+            Some(Value::Object(obj)) => {
+                omitted_targets = obj
+                    .get("omitted_targets")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                obj.get("entries")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+            }
+            _ => None,
+        };
+        if omitted_targets > 0 {
+            any_incomplete = true;
+            discovery_reasons.insert("discovery_truncated".into());
+        }
+
+        if let Some(entries) = discovery_entries {
             for entry in entries {
                 if let Some(err) = entry["error"].as_str() {
                     if err == "stale_project_instance" {
@@ -777,6 +806,9 @@ impl Call<'_> {
             "total": saved_profiles.len(),
             "verified_ms": Value::Null,
         });
+        if omitted_targets > 0 {
+            result["omitted_targets"] = json!(omitted_targets);
+        }
         if let Some(m) = match_result {
             result["match_result"] = m;
         }
@@ -787,7 +819,8 @@ impl Call<'_> {
             result["project"] = json!(proj);
             result["scene"] = json!(effective_scene);
         }
-        paginate(&mut result, "items", &self.args["cursor"])?;
+        page_size(&mut result, "items", &self.args["cursor"], 12)?;
+        budget_models_response(&mut result);
         Ok(result)
     }
 
@@ -802,115 +835,91 @@ impl Call<'_> {
         project: Option<&str>,
         instance: Option<&str>,
     ) -> Value {
-        let refresh = self.args["refresh"] == true;
-        let harnesses: Vec<String> = if let Some(h) = harness_filter {
-            vec![h.to_owned()]
-        } else if let Some(acc) = account_filter {
-            let mut matched: Vec<String> = platform_sources(platform)
-                .iter()
-                .filter(|s| {
-                    s["alias"]
-                        .as_str()
-                        .is_some_and(|a| people::fold(a) == people::fold(acc))
-                })
-                .filter_map(|s| s["harness"].as_str().map(str::to_owned))
-                .collect();
-            matched.sort();
-            matched.dedup();
-            if matched.is_empty() && people::fold(acc) == "host login" {
-                platform["installed"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            } else {
-                matched
-            }
-        } else {
+        json!({
+            "model_discovery": build_discovery_plan_for(
+                platform,
+                harness_filter,
+                account_filter,
+                role,
+                scene,
+                project,
+                instance,
+                self.args["refresh"] == true,
+            )
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::store::work::personal) fn build_discovery_plan_for(
+    platform: &Value,
+    harness_filter: Option<&str>,
+    account_filter: Option<&str>,
+    role: &str,
+    scene: &str,
+    project: Option<&str>,
+    instance: Option<&str>,
+    refresh: bool,
+) -> Value {
+    let harnesses: Vec<String> = if let Some(h) = harness_filter {
+        vec![h.to_owned()]
+    } else if let Some(acc) = account_filter {
+        let mut matched: Vec<String> = platform_sources(platform)
+            .iter()
+            .filter(|s| {
+                s["alias"]
+                    .as_str()
+                    .is_some_and(|a| people::fold(a) == people::fold(acc))
+            })
+            .filter_map(|s| s["harness"].as_str().map(str::to_owned))
+            .collect();
+        matched.sort();
+        matched.dedup();
+        if matched.is_empty() && people::fold(acc) == "host login" {
             platform["installed"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect()
-        };
+        } else {
+            matched
+        }
+    } else {
+        platform["installed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
 
-        let mut targets = Vec::new();
-        for h in harnesses {
-            if targets.len() >= MAX_TARGETS {
-                break;
-            }
-            if !is_installed(platform, &h) {
-                targets.push(json!({
-                    "alias": account_filter.unwrap_or("host login"),
-                    "harness": h,
-                    "source_ref": Value::Null,
-                    "unavailable": "host_not_installed",
-                }));
-                continue;
-            }
-            let matching_sources: Vec<&Value> = platform_sources(platform)
-                .iter()
-                .filter(|s| s["harness"].as_str() == Some(h.as_str()))
-                .filter(|s| {
-                    account_filter.is_none_or(|want| {
-                        s["alias"]
-                            .as_str()
-                            .is_some_and(|a| people::fold(a) == people::fold(want))
-                    })
+    let mut all_targets = Vec::new();
+    for h in harnesses {
+        if !is_installed(platform, &h) {
+            all_targets.push(json!({
+                "alias": account_filter.unwrap_or("host login"),
+                "harness": h,
+                "source_ref": Value::Null,
+                "unavailable": "host_not_installed",
+            }));
+            continue;
+        }
+        let matching_sources: Vec<&Value> = platform_sources(platform)
+            .iter()
+            .filter(|s| s["harness"].as_str() == Some(h.as_str()))
+            .filter(|s| {
+                account_filter.is_none_or(|want| {
+                    s["alias"]
+                        .as_str()
+                        .is_some_and(|a| people::fold(a) == people::fold(want))
                 })
-                .collect();
+            })
+            .collect();
 
-            if let Some(acc) = account_filter {
-                if people::fold(acc) == "host login" {
-                    targets.push(make_target(
-                        "host login",
-                        &h,
-                        Value::Null,
-                        role,
-                        scene,
-                        project,
-                        instance,
-                        refresh,
-                    ));
-                } else if matching_sources.is_empty() {
-                    // Explicit account requested, not found -> never silently fall back!
-                    targets.push(json!({
-                        "alias": acc,
-                        "harness": h,
-                        "source_ref": Value::Null,
-                        "unavailable": "model_source_unavailable",
-                    }));
-                } else {
-                    for s in matching_sources {
-                        if targets.len() >= MAX_TARGETS {
-                            break;
-                        }
-                        if s["available"] != true {
-                            targets.push(json!({
-                                "alias": s["alias"],
-                                "harness": h,
-                                "source_ref": s["source_ref"],
-                                "unavailable": "model_source_unavailable",
-                            }));
-                        } else {
-                            targets.push(make_target(
-                                s["alias"].as_str().unwrap_or(acc),
-                                &h,
-                                s["source_ref"].clone(),
-                                role,
-                                scene,
-                                project,
-                                instance,
-                                refresh,
-                            ));
-                        }
-                    }
-                }
-            } else if matching_sources.is_empty() {
-                // No imported private source for this harness -> probe ambient host login.
-                targets.push(make_target(
+        if let Some(acc) = account_filter {
+            if people::fold(acc) == "host login" {
+                all_targets.push(make_target(
                     "host login",
                     &h,
                     Value::Null,
@@ -920,21 +929,26 @@ impl Call<'_> {
                     instance,
                     refresh,
                 ));
+            } else if matching_sources.is_empty() {
+                // Explicit account requested, not found -> never silently fall back!
+                all_targets.push(json!({
+                    "alias": acc,
+                    "harness": h,
+                    "source_ref": Value::Null,
+                    "unavailable": "model_source_unavailable",
+                }));
             } else {
                 for s in matching_sources {
-                    if targets.len() >= MAX_TARGETS {
-                        break;
-                    }
                     if s["available"] != true {
-                        targets.push(json!({
+                        all_targets.push(json!({
                             "alias": s["alias"],
                             "harness": h,
                             "source_ref": s["source_ref"],
                             "unavailable": "model_source_unavailable",
                         }));
                     } else {
-                        targets.push(make_target(
-                            s["alias"].as_str().unwrap_or("source"),
+                        all_targets.push(make_target(
+                            s["alias"].as_str().unwrap_or(acc),
                             &h,
                             s["source_ref"].clone(),
                             role,
@@ -946,25 +960,148 @@ impl Call<'_> {
                     }
                 }
             }
-        }
-
-        // If user asked for a specific account alias that matched no harness/source at all:
-        if targets.is_empty() {
-            if let Some(acc) = account_filter {
-                targets.push(json!({
-                    "alias": acc,
-                    "harness": harness_filter.unwrap_or(""),
-                    "source_ref": Value::Null,
-                    "unavailable": "model_source_unavailable",
-                }));
+        } else if matching_sources.is_empty() {
+            // No imported private source for this harness -> probe ambient host login.
+            all_targets.push(make_target(
+                "host login",
+                &h,
+                Value::Null,
+                role,
+                scene,
+                project,
+                instance,
+                refresh,
+            ));
+        } else {
+            for s in matching_sources {
+                if s["available"] != true {
+                    all_targets.push(json!({
+                        "alias": s["alias"],
+                        "harness": h,
+                        "source_ref": s["source_ref"],
+                        "unavailable": "model_source_unavailable",
+                    }));
+                } else {
+                    all_targets.push(make_target(
+                        s["alias"].as_str().unwrap_or("source"),
+                        &h,
+                        s["source_ref"].clone(),
+                        role,
+                        scene,
+                        project,
+                        instance,
+                        refresh,
+                    ));
+                }
             }
         }
+    }
 
-        json!({
-            "model_discovery": {
-                "targets": targets,
+    // If user asked for a specific account alias that matched no harness/source at all:
+    if all_targets.is_empty() {
+        if let Some(acc) = account_filter {
+            all_targets.push(json!({
+                "alias": acc,
+                "harness": harness_filter.unwrap_or(""),
+                "source_ref": Value::Null,
+                "unavailable": "model_source_unavailable",
+            }));
+        }
+    }
+
+    let omitted_targets = all_targets.len().saturating_sub(MAX_TARGETS);
+    all_targets.truncate(MAX_TARGETS);
+
+    json!({
+        "targets": all_targets,
+        "omitted_targets": omitted_targets,
+    })
+}
+
+/// Keep the complete `chat_lookup(view="models")` payload strictly beneath
+/// `Call::record`'s 24 KiB limit even with many saved profiles or multi-source
+/// discovery catalogs, preserving exact totals and omission counts.
+fn budget_models_response(result: &mut Value) {
+    const MAX_PAYLOAD_BYTES: usize = 20_480;
+    // Align saved_profiles with the paginated items page first to avoid duplicating
+    // a large saved catalog verbatim alongside `items`.
+    if let (Some(total), Some(items_len)) = (
+        result["total"].as_u64(),
+        result["items"].as_array().map(Vec::len),
+    ) {
+        if (items_len as u64) < total {
+            let page_items = result["items"].clone();
+            result["saved_profiles"] = page_items;
+            result["saved_profiles_omitted"] = json!(total.saturating_sub(items_len as u64));
+        }
+    }
+    if result.to_string().len() <= MAX_PAYLOAD_BYTES {
+        return;
+    }
+    // Trim non-matched tail entries from the largest discoverable_models sources first.
+    loop {
+        if result.to_string().len() <= MAX_PAYLOAD_BYTES {
+            return;
+        }
+        let largest = result["discoverable_models"]
+            .as_array()
+            .and_then(|sources| {
+                sources
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let len = s["models"].as_array().map_or(0, Vec::len);
+                        (len > 1).then_some((len, i))
+                    })
+                    .max()
+                    .map(|(_, i)| i)
+            });
+        let Some(idx) = largest else {
+            break;
+        };
+        if let Some(src) = result["discoverable_models"]
+            .as_array_mut()
+            .and_then(|arr| arr.get_mut(idx))
+        {
+            if let Some(models) = src["models"].as_array_mut() {
+                let drop_n = (models.len() / 2).max(1);
+                let keep = models.len().saturating_sub(drop_n).max(1);
+                let dropped = models.len().saturating_sub(keep);
+                models.truncate(keep);
+                let prev_omitted = src["omitted_models"].as_u64().unwrap_or(0);
+                src["omitted_models"] = json!(prev_omitted + dropped as u64);
             }
-        })
+        }
+    }
+    // Next trim appointments_in_use if still over budget.
+    if result.to_string().len() > MAX_PAYLOAD_BYTES {
+        let orig = result["appointments_in_use"].as_array().map_or(0, Vec::len);
+        let mut popped_count = 0usize;
+        while result.to_string().len() > MAX_PAYLOAD_BYTES {
+            let popped = result["appointments_in_use"]
+                .as_array_mut()
+                .and_then(Vec::pop)
+                .is_some();
+            if !popped {
+                break;
+            }
+            popped_count += 1;
+        }
+        if popped_count > 0 && orig > 0 {
+            result["appointments_omitted"] = json!(popped_count);
+        }
+    }
+    // Finally trim saved_profiles tail if still over budget (items remains paginated).
+    while result.to_string().len() > MAX_PAYLOAD_BYTES {
+        let popped = result["saved_profiles"]
+            .as_array_mut()
+            .and_then(|arr| (arr.len() > 1).then(|| arr.pop()).flatten())
+            .is_some();
+        if !popped {
+            break;
+        }
+        let prev = result["saved_profiles_omitted"].as_u64().unwrap_or(0);
+        result["saved_profiles_omitted"] = json!(prev + 1);
     }
 }
 

@@ -14,6 +14,7 @@ fn label(value: &Value) -> String {
 fn origin(v: &Value) -> &'static str {
     match text(v) {
         "explicit" => tr("specified", "指定"),
+        "new_profile" => tr("new profile", "新建实例"),
         "project_default" => tr("project default", "项目默认"),
         "global_default" => tr("global default", "全局默认"),
         "person" => tr("personal", "个人"),
@@ -57,6 +58,21 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         tr("Transfer", "调入"),
         e["transfer"]
     ));
+    for prof in items(&e["create_profiles"]) {
+        lines.push(format!(
+            "{} {} ({}) · {} · {} · {} · {}",
+            tr("New model profile", "新建模型实例"),
+            label(&prof["name"]),
+            label(&prof["profile_id"]),
+            label(&prof["harness"]),
+            label(&prof["account"]),
+            label(&prof["model"]),
+            prof["effort"]
+                .as_str()
+                .map(view::visible)
+                .unwrap_or_else(|| tr("default effort", "默认档位").into()),
+        ));
+    }
     if t.is_object() {
         lines.push(format!(
             "{} {} #{} · {} v{}",
@@ -253,6 +269,14 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
                 label(&item["project"]),
                 tr("Snapshot", "快照"),
                 label(&item["snapshot_id"])
+            )),
+            "profile" => lines.push(format!(
+                "{} {} ({}) · {} · {}",
+                tr("Saved profile", "已保存实例"),
+                label(&item["profile_id"]),
+                label(&item["account"]),
+                label(&item["harness"]),
+                label(&item["model"])
             )),
             "created" => lines.push(format!(
                 "{} {} #{}",
