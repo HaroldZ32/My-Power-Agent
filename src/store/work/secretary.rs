@@ -9,7 +9,7 @@ pub(in crate::store::work) use continuity::message as staffing_message;
 pub(super) mod answers;
 mod cards;
 pub(super) mod inquiries;
-mod overview;
+pub(in crate::store::work) mod overview;
 pub(in crate::store::work) use overview::{
     current_cards, order_activity, people as overview_people, People as OverviewPeople,
 };

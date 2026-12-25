@@ -732,6 +732,14 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     }
     if req["action"] == "personal.interrupt" || turn["cancelling"] == true {
         reason = json!("service_interrupted");
+    } else if turn["loop_stop_reason"].is_string()
+        && matches!(
+            reason.as_str(),
+            Some("service_interrupted" | "empty_service_reply") | None
+        )
+        && req["answer"].as_str().is_none_or(|s| s.trim().is_empty())
+    {
+        reason = turn["loop_stop_reason"].clone();
     } else if reason.is_null() {
         if let Err(e) = current(db, &turn) {
             reason = json!(e.code());
@@ -5539,5 +5547,352 @@ mod tests {
         .unwrap();
         assert_eq!(alpha_latest_status["request"], "alpha-newer-denied");
         assert_eq!(alpha_latest_status["status"], "denied");
+    }
+
+    #[test]
+    fn b5_v1_same_continuation_reuse_reference_only_loop_stop_and_scope_invalidation() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let p_a = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action":"create","version":Board::load(&tx,&p_a).unwrap().version,
+                    "request_id":"a-o1","outcome":"ALPHA-SECRET-ORDER-1","scope":"s","acceptance":"a"
+                }),
+                None,
+            )
+            .unwrap();
+            let p_b = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({
+                    "action":"enable","version":Board::load(&tx,&p_b).unwrap().version,
+                    "request_id":"b-en"
+                }),
+                None,
+            )
+            .unwrap();
+            let p_b = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({
+                    "action":"join","agent":"8381","harness":"pi",
+                    "version":Board::load(&tx,&p_b).unwrap().version,"request_id":"b-j"
+                }),
+                None,
+            )
+            .unwrap();
+            let p_b = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({
+                    "action":"leader","agent":"8381",
+                    "version":Board::load(&tx,&p_b).unwrap().version,"request_id":"b-l"
+                }),
+                None,
+            )
+            .unwrap();
+            let p_b = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({
+                    "action":"create","version":Board::load(&tx,&p_b).unwrap().version,
+                    "request_id":"b-o1","outcome":"BETA-SECRET-ORDER-1","scope":"s","acceptance":"a"
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // 1. Single-use grant ("once") on alpha progress: 1st call prompts permission once;
+        // in resumed round 1, calls 2..=5 return reference-only reuse without replaying lines
+        // or prompting again; 6th identical no-progress call stops the loop!
+        begin(db, &message(db, "v1-once-5x")).unwrap();
+        let r0 = launch_round(db, "v1-once-5x", Some(0)).unwrap();
+        assert_eq!(r0["starts"], 1);
+        let c1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-once-5x","actor":actor,"attempt":1,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"progress"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(c1["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-once-5x","attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let dec = requests::decide(
+            db,
+            &json!({"id":c1["request"],"revision":1,"decision":"once"}),
+        )
+        .unwrap();
+        assert_eq!(dec["state"], "allowed_once");
+        let cont = &dec["resume"]["continuation"];
+        assert!(cont.to_string().contains("ALPHA-SECRET-ORDER-1"));
+        let orig_call_id = cont["call_id"].as_str().unwrap().to_owned();
+
+        let r1 = launch_round(db, "v1-once-5x", Some(1)).unwrap();
+        assert_eq!(r1["starts"], 2);
+        for expected_repeat in 1..=4 {
+            // Even when project is omitted on call 3, canonical target resolution matches alpha!
+            let args = if expected_repeat == 2 {
+                json!({"view":"progress","cursor":Value::Null})
+            } else {
+                json!({"project":"alpha","view":"progress"})
+            };
+            let dup = requests::tool(
+                db,
+                &json!({
+                    "request_id":"v1-once-5x","actor":actor,"attempt":2,"tool":"chat_lookup",
+                    "args":args
+                }),
+            )
+            .unwrap();
+            assert_eq!(dup["state"], "verified");
+            assert_eq!(dup["reused"], true);
+            assert_eq!(dup["no_new_information"], true);
+            assert_eq!(dup["reference_call_id"], orig_call_id);
+            assert_eq!(dup["delivered_via"], "continuation");
+            assert_eq!(dup["repeat_count"], expected_repeat);
+            // Reference-only: restricted lines/order titles must NOT be replayed!
+            assert!(dup.get("lines").is_none());
+            assert!(!dup.to_string().contains("ALPHA-SECRET-ORDER-1"));
+            if expected_repeat == 4 {
+                assert_eq!(dup["loop_warning"], true);
+            }
+        }
+        // Other project (beta) has zero extra permission under alpha's single-use grant!
+        // Before stopping loop, verify 6th identical call triggers loop_stopped and blocks 7th call.
+        let stop6 = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-once-5x","actor":actor,"attempt":2,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"progress"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(stop6["state"], "loop_stopped");
+        assert_eq!(stop6["hard_stop_loop"], true);
+        assert_eq!(stop6["reason"], "lookup_no_progress_loop");
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id":"v1-once-5x","actor":actor,"attempt":2,"tool":"chat_lookup",
+                    "args":{"project":"alpha","view":"progress"}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "lookup_no_progress_loop"
+        );
+        let ended = finish(
+            db,
+            &json!({"request_id":"v1-once-5x","attempt":2,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(ended["status"], "interrupted");
+        assert_eq!(ended["reason"], "lookup_no_progress_loop");
+
+        // 2. New turn ("换轮"): prior turn's allowed_once must NOT carry over; must prompt again!
+        // Also test Cancel ("取消"): cancelling the prompt leaves status=interrupted, reason=cancelled,
+        // and does NOT queue a resume round!
+        begin(db, &message(db, "v1-new-turn-cancel")).unwrap();
+        launch_round(db, "v1-new-turn-cancel", Some(0)).unwrap();
+        let next_turn_lookup = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-new-turn-cancel","actor":actor,"attempt":1,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"progress"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(next_turn_lookup["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-new-turn-cancel","attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let cancelled = requests::decide(
+            db,
+            &json!({"id":next_turn_lookup["request"],"revision":1,"decision":"cancel"}),
+        )
+        .unwrap();
+        assert_eq!(cancelled["state"], "cancelled");
+        assert!(cancelled.get("resume").is_none());
+        let cancelled_turn = receipt(db, "v1-new-turn-cancel").unwrap();
+        assert_eq!(cancelled_turn["status"], "interrupted");
+        assert_eq!(cancelled_turn["reason"], "cancelled");
+        assert_eq!(cancelled_turn["starts"], 1);
+
+        // 3. Page change ("换页"), data change ("内容变化"), and project change ("换工程") under allowed_once:
+        for i in 0..4 {
+            db.execute(
+                "INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,created_ms)
+                 VALUES(?1,'alpha','8381','decision',?2,?3)",
+                params![format!("hq-{i}"), format!("Decision {i}"), i as i64 + 10],
+            )
+            .unwrap();
+        }
+        // Extra 12 decisions so decisions view spans >1 page (limit 12).
+        for i in 4..15 {
+            db.execute(
+                "INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,created_ms)
+                 VALUES(?1,'alpha','8381','decision',?2,?3)",
+                params![format!("hq-{i}"), format!("Decision {i}"), i as i64 + 10],
+            )
+            .unwrap();
+        }
+        begin(db, &message(db, "v1-page-and-project")).unwrap();
+        launch_round(db, "v1-page-and-project", Some(0)).unwrap();
+        let d_p1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-page-and-project","actor":actor,"attempt":1,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"decisions"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(d_p1["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-page-and-project","attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let d_dec = requests::decide(
+            db,
+            &json!({"id":d_p1["request"],"revision":1,"decision":"once"}),
+        )
+        .unwrap();
+        let page1_cursor = d_dec["resume"]["continuation"]["cursor"].clone();
+        assert!(page1_cursor.is_object());
+        launch_round(db, "v1-page-and-project", Some(1)).unwrap();
+
+        // Same page 1 reuses reference with 0 popups!
+        let d_same = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-page-and-project","actor":actor,"attempt":2,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"decisions"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(d_same["reused"], true);
+        assert!(d_same.get("items").is_none());
+
+        // Mutating underlying decisions invalidates fresh() -> allowed_once must re-prompt!
+        db.execute(
+            "INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,created_ms)
+             VALUES('hq-new','alpha','8381','decision','New decision',999)",
+            [],
+        )
+        .unwrap();
+        let d_changed = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-page-and-project","actor":actor,"attempt":2,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"decisions"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(d_changed["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-page-and-project","attempt":2,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let d_dec2 = requests::decide(
+            db,
+            &json!({"id":d_changed["request"],"revision":2,"decision":"once"}),
+        )
+        .unwrap();
+        let refreshed_cursor = d_dec2["resume"]["continuation"]["cursor"].clone();
+        launch_round(db, "v1-page-and-project", Some(2)).unwrap();
+
+        // Changing page (cursor != null) under allowed_once does NOT upgrade once to session -> prompts!
+        let d_page2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-page-and-project","actor":actor,"attempt":3,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"decisions","cursor":refreshed_cursor}
+            }),
+        )
+        .unwrap();
+        assert_eq!(d_page2["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-page-and-project","attempt":3,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":d_page2["request"],"revision":3,"decision":"session"}),
+        )
+        .unwrap();
+        let r3 = launch_round(db, "v1-page-and-project", Some(3)).unwrap();
+
+        // Even with session grant on alpha decisions, switching project to beta still requires permission!
+        let beta_check = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-page-and-project","actor":actor,"attempt":4,"tool":"chat_lookup",
+                "args":{"project":"beta","view":"decisions"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(beta_check["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-page-and-project","attempt":4,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":beta_check["request"],"revision":4,"decision":"cancel"}),
+        )
+        .unwrap();
+
+        // Revoking session ("/revoke") invalidates alpha's session grant immediately!
+        requests::revoke(
+            db,
+            &json!({"action":"personal.revoke","session":r3["session"],"to":r3["to"]}),
+        )
+        .unwrap();
+        begin(db, &message(db, "v1-after-revoke")).unwrap();
+        launch_round(db, "v1-after-revoke", Some(0)).unwrap();
+        let after_revoke = requests::tool(
+            db,
+            &json!({
+                "request_id":"v1-after-revoke","actor":actor,"attempt":1,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"decisions"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(after_revoke["state"], "waiting");
     }
 }

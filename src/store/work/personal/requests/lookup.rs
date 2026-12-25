@@ -322,35 +322,25 @@ impl Call<'_> {
         self.can_read(&resource)?;
         if granted.is_none() {
             let allow_reuse = !(models_view && self.args["refresh"] == true);
-            match self.allowed(&resource)? {
-                Some(true) => {
-                    if allow_reuse {
-                        if let Some(reused) = self.reuse_in_turn(&resource)? {
-                            return self.record(&resource, reused);
-                        }
-                    }
+            let perm = self.allowed(&resource)?;
+            if perm == Some(false) {
+                return self.record(
+                    &json!({"view":topic}),
+                    json!({"state":"denied","reason":"user_denied_scope"}),
+                );
+            }
+            if allow_reuse {
+                if let Some(reused) = self.reuse_in_turn(&resource, topic, perm == Some(true))? {
+                    return self.record(&resource, reused);
                 }
-                Some(false) => {
-                    return self.record(
-                        &json!({"view":topic}),
-                        json!({"state":"denied","reason":"user_denied_scope"}),
-                    )
-                }
-                None if self.secretary() && secretary_direct_view(topic) => {
-                    if allow_reuse {
-                        if let Some(reused) = self.reuse_in_turn(&resource)? {
-                            return self.record(&resource, reused);
-                        }
-                    }
-                }
-                None => {
-                    return self.ask(
-                        "permission",
-                        &resource,
-                        json!({"session_allowed":!matches!(topic,"coordination"|"reports"),"minutes":15,
-                        "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else {24},"runs":0}),
-                    )
-                }
+            }
+            if perm.is_none() && !(self.secretary() && secretary_direct_view(topic)) {
+                return self.ask(
+                    "permission",
+                    &resource,
+                    json!({"session_allowed":!matches!(topic,"coordination"|"reports"),"minutes":15,
+                    "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else {24},"runs":0}),
+                );
             }
         }
         let mut result = if staff_config {
@@ -434,40 +424,177 @@ impl Call<'_> {
         }
         let mut result = json!({"project":project,"version":board.version,"topic":"reports","items":items,"total":items.len()});
         page_size(&mut result, "items", &self.args["cursor"], 3)?;
+        result["data_version"] = json!(reports_fingerprint(
+            self.db,
+            project,
+            field(resource, "instance")?,
+            board
+        )?);
         Ok(result)
     }
 
-    fn reuse_in_turn(&self, resource: &Value) -> Result<Option<Value>> {
+    fn reuse_in_turn(
+        &self,
+        resource: &Value,
+        topic: &str,
+        session_allowed: bool,
+    ) -> Result<Option<Value>> {
+        let scope = self.scope(resource);
+        let want_args = canonical_lookup_args(self.args, resource);
+        let current_round = self.turn["round"].as_u64().unwrap_or(0);
+        let current_input_version = current_round + 1;
         let mut stmt = self.db.prepare(
-            "SELECT result FROM chat_calls
+            "SELECT id,args,result FROM chat_calls
              WHERE session=?1 AND turn=?2 AND tool='chat_lookup' AND scope=?3
-               AND args=?4 AND result->>'state'='verified'
              ORDER BY seq DESC",
         )?;
         let rows = stmt
-            .query_map(
-                params![
-                    self.session(),
-                    self.key(),
-                    self.scope(resource),
-                    self.args.to_string()
-                ],
-                |r| stored_json(r.get(0)?),
-            )?
+            .query_map(params![self.session(), self.key(), &scope], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    stored_json(r.get(1)?)?,
+                    stored_json(r.get(2)?)?,
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some(latest) = rows.first() else {
+        let Some((orig_id, _, orig_result)) = rows.iter().find(|(_, stored_args, res)| {
+            res["state"] == "verified"
+                && res["reused"] != true
+                && canonical_lookup_args(stored_args, resource) == want_args
+        }) else {
             return Ok(None);
         };
-        if !fresh(self.db, resource, latest)? {
+        let orig_input_version = orig_result["input_version"].as_u64().unwrap_or(0);
+        let direct_or_session =
+            session_allowed || (self.secretary() && secretary_direct_view(topic));
+
+        // Verify that this exact verified result was already delivered into the active
+        // continuation or round and remains authorized under current permissions.
+        let delivered_via = if let Some(dec_id) = self.turn["decision_id"]
+            .as_str()
+            .filter(|_| self.turn["continuation"]["call_id"].as_str() == Some(orig_id.as_str()))
+        {
+            match super::get(self.db, dec_id) {
+                Ok(r)
+                    if r["native"] != true
+                        && r["turn"] == self.key()
+                        && r["session"] == self.session()
+                        && r["requester"] == self.turn["to"]
+                        && r["kind"] == "permission"
+                        && r["call_id"] == orig_id.as_str()
+                        && r["scope"] == scope
+                        && r["purpose"].as_str().unwrap_or("answer_current_question")
+                            == "answer_current_question"
+                        && r["operation"].as_str().unwrap_or("read") == "read"
+                        && matches!(
+                            r["state"].as_str(),
+                            Some("allowed_once" | "allowed_session")
+                        )
+                        && r["expires_ms"].as_i64().unwrap_or(0) > now_ms() =>
+                {
+                    Some("continuation")
+                }
+                _ => None,
+            }
+        } else if orig_input_version == current_input_version && direct_or_session {
+            Some("same_round")
+        } else if orig_input_version < current_input_version && direct_or_session {
+            let (ev, _) = super::turn_evidence(self.db, self.turn)?;
+            let present_in_evidence = ev.iter().any(|item| {
+                item["call_id"] == orig_id.as_str()
+                    && item["reusable"] == true
+                    && item["result"].is_object()
+            });
+            present_in_evidence.then_some("turn_evidence")
+        } else {
+            None
+        };
+        let Some(via) = delivered_via else {
+            return Ok(None);
+        };
+        if !fresh(self.db, resource, orig_result)? {
             return Ok(None);
         }
-        let mut reused = latest.clone();
+
+        let prior_reuses_in_round = rows
+            .iter()
+            .filter(|(_, stored_args, res)| {
+                res["input_version"].as_u64() == Some(current_input_version)
+                    && (res["reused"] == true || res["state"] == "loop_stopped")
+                    && res["reference_call_id"].as_str() == Some(orig_id.as_str())
+                    && canonical_lookup_args(stored_args, resource) == want_args
+            })
+            .count();
+        let repeat_count = prior_reuses_in_round + 1;
+        if repeat_count >= 5 {
+            self.db.execute(
+                "UPDATE personal_turns SET body=json_set(body,'$.loop_stop_reason','lookup_no_progress_loop') WHERE request_id=?1",
+                [self.key()],
+            )?;
+            return Ok(Some(json!({
+                "state": "loop_stopped",
+                "reused": false,
+                "no_new_information": true,
+                "loop_stopped": true,
+                "hard_stop_loop": true,
+                "reason": "lookup_no_progress_loop",
+                "reference_call_id": orig_id,
+                "delivered_via": via,
+                "repeat_count": repeat_count,
+                "gap": "identical_lookup_no_progress",
+                "message": "Same scope, filters, page, and data version were already delivered with no progress; stopping repeated lookup loop.",
+            })));
+        }
+
+        // Never re-query business tables; for restricted views, return reference-only
+        // metadata without replaying restricted body content.
+        let is_restricted = !(self.secretary() && secretary_direct_view(topic));
+        let next_steps = if repeat_count >= 4 {
+            json!([
+                "stop_repeating_and_answer_from_reference",
+                "explain_missing_filter_page_or_scope_gap"
+            ])
+        } else {
+            json!([
+                "use_existing_verified_result",
+                "ask_user_for_missing_constraint_or_change_query"
+            ])
+        };
+        let mut reused = if is_restricted {
+            let mut stub = json!({});
+            for meta_key in [
+                "project",
+                "project_status",
+                "topic",
+                "version",
+                "data_version",
+                "activity_version",
+                "people_version",
+                "directory_version",
+                "observation",
+                "identity",
+                "total",
+                "cursor",
+            ] {
+                if !orig_result[meta_key].is_null() {
+                    stub[meta_key] = orig_result[meta_key].clone();
+                }
+            }
+            stub
+        } else {
+            orig_result.clone()
+        };
+        reused["state"] = json!("verified");
         reused["reused"] = json!(true);
         reused["no_new_information"] = json!(true);
-        reused["next_steps"] = json!([
-            "use_existing_verified_result",
-            "ask_user_for_missing_constraint_or_change_query"
-        ]);
+        reused["reference_call_id"] = json!(orig_id);
+        reused["delivered_via"] = json!(via);
+        reused["repeat_count"] = json!(repeat_count);
+        reused["next_steps"] = next_steps;
+        if repeat_count >= 4 {
+            reused["loop_warning"] = json!(true);
+            reused["gap"] = json!("identical_lookup_already_delivered");
+        }
         Ok(Some(reused))
     }
 
@@ -865,6 +992,11 @@ impl Call<'_> {
                 *row = json!({"kind":row["kind"],"id":row["id"],"title":safe.chars().take(160).collect::<String>(),
                         "phase":row["phase"],"next":row["next"],"updated_ms":row["updated_ms"]});
             }
+            page["data_version"] = json!(decisions_fingerprint(
+                self.db,
+                field(resource, "project")?,
+                field(resource, "instance")?
+            )?);
             return Ok(page);
         }
         let project = field(resource, "project")?;
@@ -875,12 +1007,11 @@ impl Call<'_> {
             return self.reports(resource, &board);
         }
         if topic == "deliveries" {
+            let uid = field(resource, "instance")?;
             let mut s = self
                 .db
                 .prepare("SELECT body FROM delivery_orders WHERE uid=? ORDER BY rowid DESC")?;
-            let rows = s.query_map([field(resource, "instance")?], |row| {
-                stored_json(row.get(0)?)
-            })?;
+            let rows = s.query_map([uid], |row| stored_json(row.get(0)?))?;
             let mut items = Vec::new();
             for order in rows {
                 let o = order?;
@@ -889,11 +1020,12 @@ impl Call<'_> {
             }
             let mut result = json!({"items":items,"version":board.version});
             paginate(&mut result, "items", &self.args["cursor"])?;
+            result["data_version"] = json!(deliveries_fingerprint(self.db, uid, board.version)?);
             return Ok(result);
         }
         if topic == "meetings" {
-            let mut items =
-                meetings::chat::active_questions(self.db, field(resource, "instance")?)?;
+            let uid = field(resource, "instance")?;
+            let mut items = meetings::chat::active_questions(self.db, uid)?;
             for row in &mut items {
                 let q = &row["question"];
                 let safe = |s: &Value, n: usize| {
@@ -910,6 +1042,12 @@ impl Call<'_> {
             }
             let mut result = json!({"project":project,"version":board.version,"items":items,"total":items.len()});
             page_size(&mut result, "items", &self.args["cursor"], 3)?;
+            result["data_version"] = json!(meetings_fingerprint(
+                self.db,
+                uid,
+                board.version,
+                &p.status
+            )?);
             return Ok(result);
         }
         if topic == "briefing" {
@@ -1009,6 +1147,19 @@ impl Call<'_> {
             result["people_version"] = json!(team_people_fingerprint(self.db, &board)?);
         } else if matches!(topic, "progress" | "attention") {
             result["activity_version"] = json!(project_activity_fingerprint(
+                self.db,
+                project,
+                field(resource, "instance")?
+            )?);
+        } else if topic == "groups" {
+            result["data_version"] = json!(groups_fingerprint(
+                self.db,
+                field(resource, "instance")?,
+                board.version,
+                &p.status
+            )?);
+        } else if topic == "decisions" {
+            result["data_version"] = json!(decisions_fingerprint(
                 self.db,
                 project,
                 field(resource, "instance")?
@@ -1200,7 +1351,161 @@ fn project_activity_fingerprint(db: &Connection, project: &str, uid: &str) -> Re
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(sha256_hex(&json!([meetings, runs]).to_string()))
+    let questions: Vec<(String, String, Option<String>)> =
+        if database::has_table(db, "human_questions")? {
+            let mut q = db.prepare_cached(
+            "SELECT id,status,answer_text FROM human_questions WHERE project_name=? ORDER BY rowid",
+        )?;
+            let mapped = q.query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+    let grants: Vec<(String, String)> = if database::has_table(db, "goal_grants")? {
+        let mut g =
+            db.prepare_cached("SELECT goal,body FROM goal_grants WHERE uid=? ORDER BY goal")?;
+        let mapped = g.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(sha256_hex(
+        &json!([meetings, runs, questions, grants]).to_string(),
+    ))
+}
+
+fn canonical_lookup_args(args: &Value, resource: &Value) -> Value {
+    let Some(obj) = args.as_object() else {
+        return args.clone();
+    };
+    let has_resolved_project = resource["project"].is_string() && resource["instance"].is_string();
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        if has_resolved_project && k == "project" {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Value::Object(out)
+}
+
+fn deliveries_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
+    let rows: Vec<String> = if database::has_table(db, "delivery_orders")? {
+        let mut s =
+            db.prepare_cached("SELECT body FROM delivery_orders WHERE uid=? ORDER BY rowid DESC")?;
+        let mapped = s.query_map([uid], |r| r.get(0))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(sha256_hex(&json!([board_ver, rows]).to_string()))
+}
+
+fn meetings_fingerprint(
+    db: &Connection,
+    uid: &str,
+    board_ver: u64,
+    status: &str,
+) -> Result<String> {
+    let rows: Vec<(String, String, String)> = if database::has_table(db, "requirement_meetings")? {
+        let mut s = db.prepare_cached(
+            "SELECT id,phase,body FROM requirement_meetings WHERE uid=? ORDER BY id",
+        )?;
+        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(sha256_hex(&json!([board_ver, status, rows]).to_string()))
+}
+
+fn groups_fingerprint(db: &Connection, uid: &str, board_ver: u64, status: &str) -> Result<String> {
+    if !database::has_table(db, "work_groups")? {
+        return Ok(sha256_hex(&json!([board_ver, status]).to_string()));
+    }
+    let groups: Vec<(String, i64, String, String, Option<String>)> = {
+        let mut s = db.prepare_cached(
+            "SELECT id,revision,name,state,lead FROM work_groups WHERE uid=? ORDER BY id",
+        )?;
+        let mapped = s.query_map([uid], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let members: Vec<(String, String, String)> = if database::has_table(db, "work_group_members")? {
+        let mut s = db.prepare_cached(
+            "SELECT group_id,agent,identity FROM work_group_members WHERE uid=? ORDER BY group_id,agent",
+        )?;
+        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let orders: Vec<(String, String)> = if database::has_table(db, "work_group_orders")? {
+        let mut s = db.prepare_cached(
+            "SELECT group_id,order_id FROM work_group_orders WHERE uid=? ORDER BY group_id,order_id",
+        )?;
+        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(sha256_hex(
+        &json!([board_ver, status, groups, members, orders]).to_string(),
+    ))
+}
+
+fn decisions_fingerprint(db: &Connection, project: &str, uid: &str) -> Result<String> {
+    let summary = secretary::overview::read(
+        db,
+        &json!({"view":"project","project":project,"instance":uid}),
+    )?;
+    let activity = project_activity_fingerprint(db, project, uid)?;
+    let deliveries = deliveries_fingerprint(db, uid, summary["version"].as_u64().unwrap_or(0))?;
+    let director_rows: Vec<(i64, String, Option<String>)> =
+        if database::has_table(db, "director_entries")? {
+            let mut s = db.prepare_cached(
+                "SELECT seq,status,reply FROM director_entries WHERE project=? ORDER BY seq",
+            )?;
+            let mapped = s.query_map([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+    let shortages: Vec<(String, String, String)> = if database::has_table(db, "staffing_needs")? {
+        let mut s =
+            db.prepare_cached("SELECT id,state,body FROM staffing_needs WHERE uid=? ORDER BY id")?;
+        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(sha256_hex(
+        &json!([
+            project,
+            uid,
+            summary["status"],
+            summary["version"],
+            summary["decisions"],
+            summary["updated_ms"],
+            activity,
+            deliveries,
+            director_rows,
+            shortages,
+        ])
+        .to_string(),
+    ))
+}
+
+fn reports_fingerprint(db: &Connection, project: &str, uid: &str, board: &Board) -> Result<String> {
+    let activity = project_activity_fingerprint(db, project, uid)?;
+    let people = team_people_fingerprint(db, board)?;
+    Ok(sha256_hex(
+        &json!([board.version, activity, people]).to_string(),
+    ))
 }
 
 fn account_alias(platform: &Value, source_ref: &Value) -> Value {
@@ -1432,8 +1737,31 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
             let snap = director::coordination::owner::snapshot(db)?;
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
-        // Deliveries, meetings, decisions, groups, and one-time reports can change independently of board.version.
-        "deliveries" | "meetings" | "decisions" | "groups" | "reports" => Ok(false),
+        "deliveries" | "meetings" | "decisions" | "groups" | "reports" => {
+            let (Some(name), Some(uid)) =
+                (resource["project"].as_str(), resource["instance"].as_str())
+            else {
+                return Ok(false);
+            };
+            if project_ref(db, name, uid).is_err() || !result["data_version"].is_string() {
+                return Ok(false);
+            }
+            if view == "decisions" {
+                return Ok(result["data_version"] == decisions_fingerprint(db, name, uid)?);
+            }
+            let Some(p) = Store::query_project(db, name)? else {
+                return Ok(false);
+            };
+            let board = Board::load(db, &p)?;
+            let current = match view {
+                "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
+                "meetings" => meetings_fingerprint(db, uid, board.version, &p.status)?,
+                "groups" => groups_fingerprint(db, uid, board.version, &p.status)?,
+                "reports" => reports_fingerprint(db, name, uid, &board)?,
+                _ => return Ok(false),
+            };
+            Ok(result["data_version"] == current)
+        }
         _ => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())

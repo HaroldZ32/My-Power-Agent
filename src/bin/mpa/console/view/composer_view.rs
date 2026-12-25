@@ -433,6 +433,10 @@ impl App {
                             "Question cancelled or unavailable. No answer sent.",
                             "宿主提问已取消或不可用，未发送答案。",
                         )),
+                        Some("lookup_no_progress_loop") => Some(tr(
+                            "Stopped repeated identical query with no new progress; existing result unchanged or missing filter/page.",
+                            "相同范围与参数的查询连续无进展，已停止重复循环；现有证据未变，如需更多信息请指明页码、筛选条件或范围。",
+                        )),
                         other => other,
                     })
                     .unwrap_or(if turn["status"] == "generating" {
