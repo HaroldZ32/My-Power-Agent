@@ -400,15 +400,13 @@ impl Call<'_> {
     }
 
     fn run(&self, platform: &Value) -> Result<Value> {
-        match self.tool {
-            "chat_question" => self.question(),
-            "chat_lookup" => self.lookup(None, platform),
-            "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
-            | "chat_coordination" | "chat_delivery" | "chat_staffing" => {
-                plans::propose(self, platform)
-            }
-            "chat_follow" => plans::follow(self),
-            _ => invalid("tool_not_available"),
+        use super::catalog::PersonalTool;
+        match PersonalTool::parse(self.tool) {
+            Some(PersonalTool::Question) => self.question(),
+            Some(PersonalTool::Lookup) => self.lookup(None, platform),
+            Some(PersonalTool::Plan(_)) => plans::propose(self, platform),
+            Some(PersonalTool::Follow) => plans::follow(self),
+            None => invalid("tool_not_available"),
         }
     }
 }
@@ -816,9 +814,8 @@ pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
     Ok(exists)
 }
 
-pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
-    let obj = args.as_object()?;
-    let allowed: &[&str] = match tool {
+pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
+    Some(match tool {
         "chat_lookup" => &[
             "view", "project", "person", "people", "role", "harness", "discover", "refresh",
             "query", "model", "account", "effort", "scene", "turn",
@@ -883,7 +880,12 @@ pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
             "revision",
         ],
         _ => return None,
-    };
+    })
+}
+
+pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
+    let obj = args.as_object()?;
+    let allowed = safe_args_fields(tool)?;
     let mut out = serde_json::Map::new();
     for &key in allowed {
         if let Some(v) = obj.get(key) {

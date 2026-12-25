@@ -92,8 +92,8 @@ R01 与 R12 实测影响未批事项、面板或关联编号，没有观察到�
 <a id="m64"></a>
 ### M64　固定反例，统一动作与回执
 
-- [ ] **A1　把故障变成回归。** 复用 [roadmap_lab](../tests/e2e/roadmap_lab.py)、[个人工具测试](../tests/e2e/personal_tools.py)与[对话旅程](../tests/e2e/continuity_journey.py)。为 R01–R12 各建反例和只改一个变量的成功对照。采集实际可见工具、去敏参数、所选对象、许可次数、方案状态、业务版本与回执。先验证错误答案、错误对象、缺少工具、意外审批卡必定判失败。基线失败留在独立记录，修复合入时启用常规回归。
-- [ ] **A2　列全 0 号动作。** 对照 [Admin API](../src/admin.rs#L378)、[工单状态机](../src/store/work.rs#L965)、[旧提案](../src/store/work/director.rs#L190)、[MCP 声明](../src/mcp.rs#L683)与[实际分发](../src/store/work/personal/requests.rs#L405)。每个动作登记主体、入口、对象、可查询字段、参数、限制、许可、预览、执行函数、回执和正反用例。按角色及开关生成可发现工具或契约测试，缺处理分支和声明不一致时失败。新增用户动作必须同步声明首页路径或有依据的排除理由。
+- [x] **A1　把故障变成回归。** 复用 [roadmap_lab](../tests/e2e/roadmap_lab.py)、[个人工具测试](../tests/e2e/personal_tools.py)与[对话旅程](../tests/e2e/continuity_journey.py)。为 R01–R12 各建反例和只改一个变量的成功对照。采集实际可见工具、去敏参数、所选对象、许可次数、方案状态、业务版本与回执。先验证错误答案、错误对象、缺少工具、意外审批卡必定判失败。基线失败留在独立记录，修复合入时启用常规回归。（见 [`tests/e2e/baseline_r01_r12.py`](../tests/e2e/baseline_r01_r12.py) 与 [M64 基线复现记录](baseline-m64.zh-CN.md)）
+- [x] **A2　列全 0 号动作。** 对照 [Admin API](../src/admin.rs#L378)、[工单状态机](../src/store/work.rs#L965)、[旧提案](../src/store/work/director.rs#L190)、[MCP 声明](../src/mcp.rs#L683)与[实际分发](../src/store/work/personal/requests.rs#L405)。每个动作登记主体、入口、对象、可查询字段、参数、限制、许可、预览、执行函数、回执和正反用例。按角色及开关生成可发现工具或契约测试，缺处理分支和声明不一致时失败。新增用户动作必须同步声明首页路径或有依据的排除理由。（见 [`src/store/work/personal/catalog.rs`](../src/store/work/personal/catalog.rs) 与 [O47–O53 补充及 O34 字段表](secretary-actions-m64-m70.zh-CN.md#catalog-audit)）
 - [ ] **A3　统一提案到执行的核对。** 复用 [preview、authorize、perform](../src/store/work/personal/requests/plans.rs)，共享手工入口的业务校验与事务。预览绑定会话身份、来源轮次、工程实例、不可变对象、原版本、变更字段、受众、费用和影响集。审批只来自用户。修改对象、内容、费用范围或依赖后旧审批失效。执行时在业务事务内再验，不依赖模型自报的版本、价格或权限。并发确认和超时重放使用同一请求标识。
 - [ ] **A4　明确决定和回执。** 在[客户端审核页](../src/bin/mpa/console/requests/plans.rs)与服务端分别区分读取许可、澄清、自选、未批方案、业务放行和已执行操作。统一显示未提交、待批、已拒绝、已撤回、已失效、已完成、部分完成、结果待核对。每次写入返回目标、前后状态、版本和回执引用。外部动作丢响应先按原标识对账，结果未知时禁止重发或宣称成功。聊天摘要可从原回执恢复并标明当前状态是否又变化。
 

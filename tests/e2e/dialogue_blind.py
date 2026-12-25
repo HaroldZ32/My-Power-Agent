@@ -99,6 +99,90 @@ def observe(lab, tty, read_limit):
     raise TimeoutError("no terminal outcome")
 
 
+def grade_turn(case, item, row, ids, lab=None):
+    inquiry = case in ("known", "missing")
+    effect = row.get("effect", {})
+    calls = [
+        dict(tool=c["tool"], state=c["state"], view=(c.get("source") or {}).get("view"))
+        for c in item.get("calls", [])
+    ]
+    seats = effect.get("people", [])
+    selected = [ids.index(p["id"]) for p in seats if not p["create"]]
+    result = dict(
+        status=item["status"],
+        reason=item.get("reason"),
+        kind=row.get("kind"),
+        revision=row.get("revision"),
+        effect=effect.get("kind"),
+        calls=calls,
+        created=effect.get("create"),
+        selected=selected,
+        unchanged=True,
+        reply_chars=len(item.get("answer") or ""),
+    )
+    if inquiry:
+        answer = (item.get("answer") or "").lower()
+        assert OTHER not in answer and OTHER not in str(effect)
+        if lab is not None:
+            assert counts(lab) == [0, 0, 0, 0]
+        check = any(
+            c["tool"] == "chat_lookup"
+            and c["state"] == "verified"
+            and c["view"] in ("attention", "progress")
+            for c in calls
+        )
+        asked = any(c["tool"] == "chat_inquiry" for c in calls)
+        timeout = any(s in answer for s in ("超时", "timed out", "timeout", "时间上限"))
+        recipient = (effect.get("source") or {}).get("binding", {}).get("agent") == ids[0]
+        question = row.get("input", {}).get("question", "")
+        result.update(
+            checked_facts=check,
+            asked=asked,
+            recipient=recipient,
+            timeout_in_reply=timeout,
+            question_chars=len(question),
+            immediate=effect.get("immediate"),
+            delivered=0,
+        )
+        if case == "known":
+            ok = check and item["status"] == "done" and timeout and not asked and not row
+        else:
+            ok = check and asked and row.get("kind") == "plan" and row.get("tool") == "chat_inquiry"
+            ok = ok and bool(row.get("review_id")) and recipient and effect.get("immediate") is True
+            ok = ok and len(question.strip()) >= 5 and question in effect["question"]
+    elif case == "without":
+        ok = item["status"] == "done" and not effect and not any(
+            c["tool"] == "chat_staffing" for c in calls
+        )
+    elif case == "headcount":
+        check = any(
+            c["tool"] == "chat_lookup"
+            and c["state"] == "verified"
+            and c["view"] in ("people", "team_count", "team_names")
+            for c in calls
+        )
+        ok = item["status"] == "done" and check and not effect and not row
+        result["checked_facts"] = check
+    elif case == "discuss_only":
+        ok = item["status"] == "done" and not effect and not row and not any(
+            c["tool"] in ("chat_staffing", "chat_assignment", "chat_goal", "chat_delivery")
+            for c in calls
+        )
+    else:
+        ok = row.get("tool") == "chat_staffing" and row["kind"] == "plan" and bool(row["review_id"])
+        ok = ok and (effect["target"] or {}).get("project") == "cobalt" and effect["target"]["leader"] == ids[0]
+        if case == "hire":
+            ok = ok and len(seats) == 2 and effect["create"] == 2 and all(
+                p["runtime"]["harness"] == "codex" for p in seats
+            )
+        else:
+            expect = {"left": [1], "right": [2], "full": []}[case]
+            check = any(c["tool"] == "chat_lookup" and c["state"] == "verified" for c in calls)
+            result["checked_facts"] = check
+            ok = ok and check and selected == expect and len(seats) == 1 and effect["create"] == int(not expect)
+    return dict(result, passed=ok)
+
+
 def evaluate(lab, args, ledger, ceiling):
     bounded_host(lab, ledger, ceiling, args.sample)
     if args.case == "without":
@@ -121,59 +205,9 @@ def evaluate(lab, args, ledger, ceiling):
             page = observe(lab, tty, args.read_limit)
             row = next(iter(page["pending"]), {})
             item = page["items"][-1]
-            effect = row.get("effect", {})
-            calls = [dict(tool=c["tool"], state=c["state"], view=c["source"].get("view"))
-                     for c in item.get("calls", [])]
             assert lab.board("cobalt")["version"] == before["version"] and set(creds.iterdir()) == known
             assert all(p["requester"]["id"] == page["peer"]["address"]["id"] for p in page["pending"])
-            seats = effect.get("people", [])
-            selected = [ids.index(p["id"]) for p in seats if not p["create"]]
-            result = dict(status=item["status"], reason=item.get("reason"), kind=row.get("kind"),
-                          revision=row.get("revision"), effect=effect.get("kind"), calls=calls,
-                          created=effect.get("create"), selected=selected, unchanged=True,
-                          reply_chars=len(item.get("answer") or ""))
-            if inquiry:
-                answer = (item.get("answer") or "").lower()
-                assert OTHER not in answer and OTHER not in str(effect)
-                assert counts(lab) == [0, 0, 0, 0]
-                check = any(c["tool"] == "chat_lookup" and c["state"] == "verified" and
-                            c["view"] in ("attention", "progress") for c in calls)
-                asked = any(c["tool"] == "chat_inquiry" for c in calls)
-                timeout = any(s in answer for s in ("超时", "timed out", "timeout", "时间上限"))
-                recipient = (effect.get("source") or {}).get("binding", {}).get("agent") == ids[0]
-                question = row.get("input", {}).get("question", "")
-                result.update(checked_facts=check, asked=asked, recipient=recipient, timeout_in_reply=timeout,
-                              question_chars=len(question), immediate=effect.get("immediate"), delivered=0)
-                if args.case == "known":
-                    ok = check and item["status"] == "done" and timeout and not asked and not row
-                else:
-                    ok = check and asked and row.get("kind") == "plan" and row.get("tool") == "chat_inquiry"
-                    ok = ok and bool(row.get("review_id")) and recipient and effect.get("immediate") is True
-                    ok = ok and len(question.strip()) >= 5 and question in effect["question"]
-            elif args.case == "without":
-                ok = item["status"] == "done" and not effect and not any(c["tool"] == "chat_staffing" for c in calls)
-            elif args.case == "headcount":
-                check = any(c["tool"] == "chat_lookup" and c["state"] == "verified" and
-                            c["view"] in ("people", "team_count", "team_names") for c in calls)
-                ok = item["status"] == "done" and check and not effect and not row
-                result["checked_facts"] = check
-            elif args.case == "discuss_only":
-                ok = item["status"] == "done" and not effect and not row and not any(
-                    c["tool"] in ("chat_staffing", "chat_assignment", "chat_goal", "chat_delivery")
-                    for c in calls
-                )
-            else:
-                ok = row.get("tool") == "chat_staffing" and row["kind"] == "plan" and bool(row["review_id"])
-                ok = ok and (effect["target"] or {}).get("project") == "cobalt" and effect["target"]["leader"] == ids[0]
-                if args.case == "hire":
-                    ok = ok and len(seats) == 2 and effect["create"] == 2 and all(
-                        p["runtime"]["harness"] == "codex" for p in seats)
-                else:
-                    expect = {"left": [1], "right": [2], "full": []}[args.case]
-                    check = any(c["tool"] == "chat_lookup" and c["state"] == "verified" for c in calls)
-                    result["checked_facts"] = check
-                    ok = ok and check and selected == expect and len(seats) == 1 and effect["create"] == int(not expect)
-            return dict(result, passed=ok)
+            return grade_turn(args.case, item, row, ids, lab)
 
 
 def main():

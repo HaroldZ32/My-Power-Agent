@@ -1,6 +1,22 @@
 //! Human inbox and proposal ledger. Model output never enters the user command
 //! path directly. Check the appointment and the order version again at commit.
 use super::*;
+
+pub(in crate::store::work) const DIRECTOR_PROPOSAL_ACTIONS: &[&str] = &[
+    "create",
+    "issue.authorize",
+    "move",
+    "hold",
+    "release",
+    "answer",
+    "answer_question",
+    "accept",
+    "rework",
+    "approve",
+    "retry",
+    "cancel",
+    "publish",
+];
 pub(super) mod coordination;
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -190,22 +206,7 @@ fn execute_proposal(
         }
         let op = &reply["operation"];
         let action = field(op, "action")?;
-        if !matches!(
-            action,
-            "create"
-                | "issue.authorize"
-                | "move"
-                | "hold"
-                | "release"
-                | "answer"
-                | "answer_question"
-                | "accept"
-                | "rework"
-                | "approve"
-                | "retry"
-                | "cancel"
-                | "publish"
-        ) {
+        if !DIRECTOR_PROPOSAL_ACTIONS.contains(&action) {
             return invalid("unsupported_proposal");
         }
         if author != "secretary" {

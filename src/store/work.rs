@@ -14,6 +14,10 @@ pub(super) mod interaction;
 mod meetings;
 mod models;
 pub(super) mod personal;
+pub use personal::catalog::{
+    personal_chat_tools, ActorScope, ExcludedSurfaceSpec, HomeRoute, UserActionSpec,
+    EXCLUDED_NON_USER0_SURFACES, USER0_WORK_TX_ACTIONS, USER_ACTION_CATALOG,
+};
 mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
