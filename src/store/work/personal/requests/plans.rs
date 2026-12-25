@@ -95,7 +95,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         PlanTool::Meeting => meeting::preview(call, env),
         PlanTool::Coordination => coordination::preview(call, env, previous),
         PlanTool::Delivery => handover::preview(call, env, previous),
-        PlanTool::Order => order::preview(call, env),
+        PlanTool::Order => order::preview(call, env, previous),
         PlanTool::Staffing => staffing::preview(call, env, previous),
     }
 }
@@ -135,6 +135,11 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             immutable_targets.push(json!({k: effect[k]["id"]}));
         }
     }
+    for c in entries(&effect["candidates"]) {
+        if c["id"].is_string() {
+            immutable_targets.push(json!({"work_order": c["id"]}));
+        }
+    }
     if effect["review"]["review_id"].is_string() {
         immutable_targets.push(json!({"coordination_review": effect["review"]["review_id"]}));
     }
@@ -154,6 +159,15 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             "work_order_version".into(),
             effect["work_order"]["version"].clone(),
         );
+    }
+    if !entries(&effect["candidates"]).is_empty() {
+        let mut cvers = serde_json::Map::new();
+        for c in entries(&effect["candidates"]) {
+            if let (Some(cid), Some(cver)) = (c["id"].as_str(), c["version"].as_u64()) {
+                cvers.insert(cid.to_owned(), json!(cver));
+            }
+        }
+        pre_versions.insert("candidate_versions".into(), Value::Object(cvers));
     }
     if !effect["order"]["serial"].is_null() {
         pre_versions.insert("delivery_serial".into(), effect["order"]["serial"].clone());
@@ -203,6 +217,9 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             json!(entries(&effect["create_profiles"]).len()),
         );
     }
+    if effect["scope"].is_object() {
+        changed_fields.insert("scope".into(), effect["scope"].clone());
+    }
 
     let dependencies = json!({
         "handover": effect["handover"],
@@ -213,6 +230,8 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     let impact_set = json!({
         "people_count": entries(&effect["people"]).len(),
         "seats_count": entries(&effect["seats"]).len(),
+        "candidates_count": entries(&effect["candidates"]).len(),
+        "skipped_total": effect["skipped"]["total"],
         "revoked_director_entries": effect["revoked"],
         "roots_affected": effect["roots"],
         "excluded": effect["exclude"],
@@ -220,6 +239,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             .as_u64()
             .unwrap_or_else(|| entries(&effect["impact"]["dependent_orders"]).len() as u64),
         "wakes_parent": effect["impact"]["wakes_parent"],
+        "woken_parents_count": effect["impact"]["woken_parents_total"],
     });
 
     json!({
@@ -303,6 +323,12 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         details["replaces"] = effective_prior["id"].clone();
         details["previous_effect"] = effective_prior["effect"].clone();
         details["completed"] = json!(summary(call.db, field(&effective_prior, "id")?)?);
+        if details["effect"]["kind"] == "order" && effective_prior["effect"]["kind"] == "order" {
+            let diff = order::compute_drift_diff(&effective_prior["effect"], &details["effect"]);
+            if diff["has_drift"] == true {
+                details["drift_diff"] = diff;
+            }
+        }
     }
     let project = match (
         effect["target"]["project"].as_str(),
@@ -584,6 +610,15 @@ fn format_request_status(db: &Connection, identity: &str, r: &Value) -> Result<V
         }
         if r["state"] == "done" && r["receipt"]["result"].is_object() {
             out["result"] = r["receipt"]["result"].clone();
+        }
+        if r["receipt"]["drift_diff"].is_object() {
+            out["drift_diff"] = r["receipt"]["drift_diff"].clone();
+        }
+        if r["receipt"]["reason"].is_string() {
+            out["reason"] = r["receipt"]["reason"].clone();
+        }
+        if r["receipt"]["replacement"].is_string() {
+            out["replacement"] = r["receipt"]["replacement"].clone();
         }
         if r["receipt"].is_object() {
             let drift = live_receipt_drift(db, r)?;
@@ -1435,6 +1470,13 @@ fn build_receipt_summary(
     if !e["work_order"]["version"].is_null() {
         before.insert("order_version".into(), e["work_order"]["version"].clone());
     }
+    if e["scope"].is_object() {
+        for k in ["planned_count", "eligible_total", "skipped_total"] {
+            if !e["scope"][k].is_null() {
+                before.insert(k.into(), e["scope"][k].clone());
+            }
+        }
+    }
     if !e["order"]["state"].is_null() {
         before.insert("delivery_state".into(), e["order"]["state"].clone());
     }
@@ -1492,7 +1534,17 @@ fn build_receipt_summary(
     {
         after.insert("status".into(), json!(st));
     }
-    for k in ["created", "joined", "created_profiles", "count"] {
+    for k in [
+        "created",
+        "joined",
+        "created_profiles",
+        "count",
+        "cancelled_count",
+        "skipped_count",
+        "failed_count",
+        "unexecuted_count",
+        "next_batch_required",
+    ] {
         if !result_val[k].is_null() {
             after.insert(k.into(), result_val[k].clone());
         }
@@ -1635,6 +1687,47 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                     }
                 }
             }
+            if e["kind"] == "order" && e["action"] == "clear_queue" {
+                let batch_items = entries(&receipt["result"]["cancelled"]);
+                if !batch_items.is_empty() {
+                    let mut still_cancelled = 0usize;
+                    let mut state_drifted = false;
+                    let mut ver_drifted = false;
+                    for item in batch_items {
+                        if let Some(oid) = item["id"].as_str() {
+                            if let Ok(idx) = board.index(oid) {
+                                let live_o = &board.orders[idx];
+                                if live_o.state == "CANCELLED" {
+                                    still_cancelled += 1;
+                                } else {
+                                    state_drifted = true;
+                                }
+                                if let Some(rec_ov) = item["order_version"].as_u64() {
+                                    if live_o.version != rec_ov {
+                                        ver_drifted = true;
+                                    }
+                                }
+                            } else {
+                                state_drifted = true;
+                            }
+                        }
+                    }
+                    details.insert("cancelled_count".into(), json!(batch_items.len()));
+                    details.insert("still_cancelled_count".into(), json!(still_cancelled));
+                    if state_drifted {
+                        changed = true;
+                        if !reasons.contains(&"order_state_changed") {
+                            reasons.push("order_state_changed");
+                        }
+                    }
+                    if ver_drifted {
+                        changed = true;
+                        if !reasons.contains(&"order_version_changed") {
+                            reasons.push("order_version_changed");
+                        }
+                    }
+                }
+            }
             if !is_goal {
                 if let Some(did) = e["order"]["id"]
                     .as_str()
@@ -1701,7 +1794,7 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
             "done" => "completed",
             "executing" if !steps.is_empty() => "partially_completed",
             "executing" => "pending",
-            "replaced" | "superseded" | "expired" | "revoked" => "invalidated",
+            "replaced" | "superseded" | "expired" | "revoked" | "obsolete" => "invalidated",
             "cancelled" if !steps.is_empty() => "partially_completed",
             "cancelled" => "withdrawn",
             "denied" => "denied",
@@ -1908,6 +2001,76 @@ pub(in crate::store::work) fn perform(
             complete(tx, &r, &mut out, req["resume"] == true)?;
             return Ok(out);
         }
+        Preview::Unavailable(reason) if call.tool == "chat_order" && !issuing => {
+            let drift_diff = order::compute_drift_diff(&r["effect"], &Value::Null);
+            let planned = r["effect"]["scope"]["planned_count"]
+                .as_u64()
+                .unwrap_or_else(|| u64::from(r["effect"]["work_order"]["id"].is_string()));
+            let resume = req["resume"] == true
+                && budget::available(tx, field(&r["requester"], "identity")?)?;
+            let mut result = publish(
+                tx,
+                &r,
+                json!({
+                    "state": "obsolete",
+                    "reason": reason,
+                    "drift_diff": drift_diff,
+                    "result": {
+                        "kind": "order",
+                        "action": r["effect"]["action"],
+                        "status": "INVALIDATED",
+                        "confirmed": false,
+                        "reason": reason,
+                        "cancelled_count": 0,
+                        "skipped_count": r["effect"]["skipped"]["total"].as_u64().unwrap_or(0),
+                        "failed_count": 0,
+                        "unexecuted_count": planned,
+                    },
+                }),
+            )?;
+            matters::sync_decision(tx, &r, "obsolete", &result)?;
+            let turn_key = field(&r, "turn")?;
+            let continuation = json!({
+                "state": "obsolete",
+                "unified_state": result["unified_state"],
+                "confirmed": false,
+                "reason": reason,
+                "drift_diff": result["drift_diff"],
+                "tool": r["tool"],
+                "request": r["id"],
+                "receipt_ref": result["receipt_ref"],
+                "receipt_summary": result["receipt_summary"],
+                "result": result["result"],
+            });
+            let mut recorded = continuation.clone();
+            recorded["observed_ms"] = json!(now_ms());
+            if r["effect"]["target"]["project"].is_string()
+                && r["effect"]["target"]["instance"].is_string()
+            {
+                recorded["source"] = json!({
+                    "project": r["effect"]["target"]["project"],
+                    "instance": r["effect"]["target"]["instance"],
+                });
+            }
+            tx.execute(
+                "UPDATE chat_calls SET result=? WHERE id=? AND turn=?",
+                params![recorded.to_string(), field(&r, "call_id")?, turn_key],
+            )?;
+            tx.execute(
+                "UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
+                 '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
+                params![
+                    if resume { "queued" } else { "done" },
+                    field(&r, "id")?,
+                    continuation.to_string(),
+                    turn_key
+                ],
+            )?;
+            if resume {
+                result["resume"] = receipt(tx, turn_key)?;
+            }
+            return Ok(ControlOutcome::plain(result));
+        }
         _ => return conflict("plan_conditions_changed"),
     };
     let fresh_envelope = plan_envelope(&call, &effect);
@@ -1918,6 +2081,16 @@ pub(in crate::store::work) fn perform(
         }
         // A material change invalidates this approval. Display the revised
         // plan including prior, irreversible steps, without repeating them.
+        let drift_diff = if r["effect"]["kind"] == "order" && effect["kind"] == "order" {
+            let d = order::compute_drift_diff(&r["effect"], &effect);
+            if d["has_drift"] == true {
+                d
+            } else {
+                Value::Null
+            }
+        } else {
+            Value::Null
+        };
         let fresh = Call {
             id: mint_random_hex(16)?,
             ..call
@@ -1927,12 +2100,11 @@ pub(in crate::store::work) fn perform(
         tx.execute("INSERT INTO chat_plan_steps SELECT ?,step,body,created_ms FROM chat_plan_steps WHERE request=?",
             params![field(&replacement,"request")?,id])?;
         tx.execute("UPDATE personal_turns SET body=json_remove(body,'$.decision_id','$.continuation') WHERE request_id=?",[key])?;
-        return publish(
-            tx,
-            &r,
-            json!({"state":"replaced","replacement":replacement["request"]}),
-        )
-        .map(ControlOutcome::plain);
+        let mut replaced_body = json!({"state":"replaced","replacement":replacement["request"]});
+        if drift_diff.is_object() {
+            replaced_body["drift_diff"] = drift_diff;
+        }
+        return publish(tx, &r, replaced_body).map(ControlOutcome::plain);
     }
     let Some(plan_tool) = crate::store::work::personal::catalog::PlanTool::parse(call.tool) else {
         return invalid("unsupported_plan");

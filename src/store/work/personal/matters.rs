@@ -254,6 +254,11 @@ fn safe_effect_summary(effect: &Value) -> Value {
             "version": effect["work_order"]["version"],
         });
     }
+    if effect["scope"].is_object() {
+        out["planned_count"] = effect["scope"]["planned_count"].clone();
+        out["eligible_total"] = effect["scope"]["eligible_total"].clone();
+        out["batch_truncated"] = effect["scope"]["batch_truncated"].clone();
+    }
     if effect["create"].is_number() {
         out["create"] = effect["create"].clone();
     }
@@ -728,6 +733,20 @@ pub(super) fn sync_decision(
             body["missing"] = json!(["resume_or_reconcile_partial_plan"]);
             "waiting_decision"
         }
+        "obsolete" => {
+            body["last_reason"] = reply["reason"].clone();
+            body["missing"] = json!(["reverify_live_board_and_repropose_if_needed"]);
+            body["receipt_ref"] = json!({
+                "request_id": req_id,
+                "revision": request["revision"],
+                "state": "obsolete",
+                "unified_state": "invalidated",
+                "confirmed": false,
+                "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
+                "reason": reply["reason"],
+            });
+            "open"
+        }
         _ => return Ok(()),
     };
     let mut next_proj = matter["project"].as_str().map(str::to_owned);
@@ -907,7 +926,7 @@ fn matter_category_and_unified_state(
                 }
                 "denied" => "denied",
                 "cancelled" => "withdrawn",
-                "expired" | "revoked" | "superseded" | "replaced" => "invalidated",
+                "expired" | "revoked" | "superseded" | "replaced" | "obsolete" => "invalidated",
                 "done" => "completed",
                 _ => "unsubmitted",
             };
@@ -967,7 +986,10 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
                 )
                 .optional()
             {
-                if matches!(req_st.as_str(), "expired" | "revoked" | "superseded") {
+                if matches!(
+                    req_st.as_str(),
+                    "expired" | "revoked" | "superseded" | "replaced" | "obsolete"
+                ) {
                     item["request_state"] = json!(req_st);
                     item["requires_fresh_review"] = json!(true);
                 }

@@ -206,7 +206,7 @@ pub(super) fn unified_request_state(r: &Value, stale_project: bool) -> &'static 
                 "withdrawn"
             }
         }
-        "expired" | "revoked" | "superseded" | "replaced" => "invalidated",
+        "expired" | "revoked" | "superseded" | "replaced" | "obsolete" => "invalidated",
         "done" | "answered" | "allowed_once" | "allowed_session" => "completed",
         _ => "pending",
     }
@@ -1190,7 +1190,14 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "max_calls",
             "minutes",
         ],
-        "chat_order" => &["action", "project", "order"],
+        "chat_order" => &[
+            "action",
+            "project",
+            "order",
+            "orders",
+            "include_held",
+            "include_awaiting_approval",
+        ],
         "chat_meeting" => &["action", "project", "goal", "meeting", "choice"],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[
@@ -1508,7 +1515,14 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         || r["session"] != turn["session"]
         || !matches!(
             r["state"].as_str(),
-            Some("answered" | "allowed_once" | "allowed_session" | "done" | "superseded")
+            Some(
+                "answered"
+                    | "allowed_once"
+                    | "allowed_session"
+                    | "done"
+                    | "superseded"
+                    | "obsolete"
+            )
         )
         || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
