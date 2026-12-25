@@ -1403,9 +1403,21 @@ pub(super) fn preview(
                 .collect();
 
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_goal_grant = grants::Gate::load(db, &project, &b)?.summary().filter(|g| {
+                let grant_goal = g["goal"].as_str();
+                grant_goal == Some(root_id)
+                    || rev_out["affected"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .any(|aid| {
+                            b.index(aid).ok().is_some_and(|aidx| {
+                                let ao = &b.orders[aidx];
+                                grant_goal == Some(ao.parent.as_deref().unwrap_or(ao.id.as_str()))
+                            })
+                        })
+            });
 
             let mut effect = json!({
                 "kind": "order",

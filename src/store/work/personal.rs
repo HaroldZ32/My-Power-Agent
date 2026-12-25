@@ -9891,5 +9891,126 @@ mod tests {
             &json!({"request_id": "c6-grants-25", "attempt": 2, "text": "all 25 grants paged"}),
         )
         .unwrap();
+
+        // Regression 3 (Codex P2): execution hold ("先别开工") blocks requeueing actions
+        // (`revise`, `reassign`, `answer`, `scope_decide`, `integration_retry`).
+        for (idx, blocked_args) in [
+            json!({"action": "revise", "project": "alpha", "order": root_id, "acceptance": "held"}),
+            json!({"action": "reassign", "project": "alpha", "order": sub_id, "owner": "8382"}),
+            json!({"action": "answer", "project": "alpha", "order": sub_id, "answer": "JSON"}),
+            json!({"action": "scope_decide", "project": "alpha", "order": sub_id, "approve": true}),
+            json!({"action": "integration_retry", "project": "alpha", "integration_id": "COMP-C6-1"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tid = format!("c6-hold-run-guard-{idx}");
+            let out = run_order_plan(
+                db,
+                &tid,
+                "改一下这张单的验收条件，但先别开工",
+                blocked_args,
+            );
+            assert_eq!(out["blocked_by_intent"], true, "case {idx}: {out}");
+        }
+
+        // Regression 4 (Codex P2): `integration_retry` includes `impact.active_goal_grant` and
+        // sets `cost_bound.paid_runs == true` when `automatic == false` and a single-goal grant is active!
+        {
+            db.execute(
+                "UPDATE snapshot_compositions SET state='failed', detail='{\"reason\":\"worker_interrupted\"}' WHERE id='COMP-C6-1'",
+                [],
+            )
+            .unwrap();
+            let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(db, &p_cur).unwrap();
+            let r_idx = b_cur.index(&root_id).unwrap();
+            let r_ver = b_cur.orders[r_idx].version;
+            b_cur.orders[r_idx].integration = Some(json!({
+                "id": "COMP-C6-1",
+                "kind": "goal",
+                "state": "failed"
+            }));
+            b_cur.automatic = false;
+            b_cur.version += 1;
+            b_cur.save(db, "alpha").unwrap();
+            db.execute(
+                "UPDATE snapshot_compositions SET plan=json_set(plan,'$.version',?1) WHERE id='COMP-C6-1'",
+                [r_ver as i64],
+            )
+            .unwrap();
+
+            let tx = db.transaction().unwrap();
+            let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let mut b_tx = Board::load(&tx, &p_tx).unwrap();
+            let dl = now_ms() + 900_000;
+            let prev = grants::request(
+                &tx,
+                &p_tx,
+                &mut b_tx,
+                &json!({
+                    "action": "grant.preview",
+                    "expected_instance": alpha_uid,
+                    "goal": root_id,
+                    "max_calls": 3,
+                    "deadline_ms": dl,
+                    "children": "scope",
+                    "meetings": false
+                }),
+            )
+            .unwrap()
+            .value;
+            grants::request(
+                &tx,
+                &p_tx,
+                &mut b_tx,
+                &json!({
+                    "action": "grant.apply",
+                    "expected_instance": alpha_uid,
+                    "goal": root_id,
+                    "max_calls": 3,
+                    "deadline_ms": dl,
+                    "children": "scope",
+                    "meetings": false,
+                    "review_id": prev["review_id"],
+                    "request_id": "c6-int-grant-active"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let mut t_int_cost = message(db, "c6-int-cost");
+        t_int_cost["text"] = json!("重试失败集成 COMP-C6-1");
+        begin(db, &t_int_cost).unwrap();
+        launch_round(db, "c6-int-cost", Some(0)).unwrap();
+        let int_prop = requests::tool(
+            db,
+            &json!({
+                "request_id": "c6-int-cost",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_order",
+                "args": {"action": "integration_retry", "project": "alpha", "integration_id": "COMP-C6-1"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(int_prop["state"], "waiting");
+        let int_card = requests::inspect(
+            db,
+            &json!({"action": "personal.request", "id": int_prop["request"]}),
+        )
+        .unwrap();
+        assert!(int_card["effect"]["impact"]["active_goal_grant"].is_object());
+        assert_eq!(int_card["envelope"]["cost_bound"]["paid_runs"], true);
+        finish(
+            db,
+            &json!({"request_id": "c6-int-cost", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id": int_prop["request"], "revision": int_prop["revision"], "decision": "deny"}),
+        )
+        .unwrap();
     }
 }

@@ -959,7 +959,18 @@ pub(super) fn check_turn_allows_tool_proposal(
             let action = args["action"].as_str().unwrap_or_default();
             let starts_or_queues_execution = matches!(
                 action,
-                "publish" | "rework" | "retry" | "release" | "approve" | "move"
+                "publish"
+                    | "rework"
+                    | "retry"
+                    | "release"
+                    | "approve"
+                    | "move"
+                    | "revise"
+                    | "reassign"
+                    | "answer"
+                    | "answer_question"
+                    | "scope_decide"
+                    | "integration_retry"
             ) || (action == "automatic"
                 && args["automatic"] == true)
                 || (action == "create" && args["draft"] != true);

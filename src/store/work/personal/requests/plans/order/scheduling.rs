@@ -723,6 +723,11 @@ pub(super) fn preview(
                 return Ok(Preview::Unavailable("stale_integration"));
             }
 
+            let root_id = target_o.parent.as_deref().unwrap_or(target_o.id.as_str());
+            let active_goal_grant = grants::Gate::load(db, &project, &b)?
+                .summary()
+                .filter(|g| g["goal"].as_str() == Some(root_id));
+
             let mut effect = json!({
                 "kind": "order",
                 "action": "integration_retry",
@@ -743,6 +748,9 @@ pub(super) fn preview(
                     "output": comp_row["output"],
                     "reason": comp_row["detail"]["reason"],
                     "next_state": "queued",
+                },
+                "impact": {
+                    "active_goal_grant": active_goal_grant,
                 },
                 "input": input,
             });
