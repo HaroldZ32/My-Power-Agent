@@ -9155,6 +9155,48 @@ mod tests {
         assert_eq!(b_rev.orders[b_rev.index(&sub1_id).unwrap()].state, "READY");
         assert_eq!(b_rev.orders[b_rev.index(&sub2_id).unwrap()].state, "READY");
 
+        // Standalone `technical_meeting` revision on root goal applies `technical_meeting = true`!
+        assert!(!b_rev.orders[b_rev.index(&root_id).unwrap()].technical_meeting);
+        let rev_tm = run_order_plan(
+            db,
+            "c5-rev-tm-only",
+            "开启 ROOT-MAIN 的技术会议委托标志",
+            json!({
+                "action": "revise",
+                "project": "alpha",
+                "order": root_id,
+                "technical_meeting": true
+            }),
+        );
+        assert_eq!(rev_tm["state"], "done");
+        let b_tm = Board::load(db, &p_alpha).unwrap();
+        assert!(b_tm.orders[b_tm.index(&root_id).unwrap()].technical_meeting);
+        // Repeating the identical `technical_meeting: true` revision now fails with `no_order_fields_changed`.
+        let mut t_tm_dup = message(db, "c5-rev-tm-dup");
+        t_tm_dup["text"] = json!("再次设置相同的 technical_meeting");
+        begin(db, &t_tm_dup).unwrap();
+        launch_round(db, "c5-rev-tm-dup", Some(0)).unwrap();
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id": "c5-rev-tm-dup",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_order",
+                    "args": {"action": "revise", "project": "alpha", "order": root_id, "technical_meeting": true}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "no_order_fields_changed"
+        );
+        finish(
+            db,
+            &json!({"request_id": "c5-rev-tm-dup", "attempt": 1, "text": "unchanged"}),
+        )
+        .unwrap();
+
         // Reassign sub1 from 8382 to 8383, and verify bound verifier subtask cannot be reassigned (`reissue_verification_required`)!
         let reas_done = run_order_plan(
             db,

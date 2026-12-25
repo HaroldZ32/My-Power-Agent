@@ -469,6 +469,14 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
                 tr("New acceptance", "修改后验收条件"),
                 label(&af["acceptance"]),
             ));
+            if o["kind"] == "goal" && o["technical_meeting"] != af["technical_meeting"] {
+                lines.push(format!(
+                    "{}  {} → {}",
+                    tr("Technical meeting delegation", "技术会议授权"),
+                    o["technical_meeting"] == true,
+                    af["technical_meeting"] == true,
+                ));
+            }
             let ro_total = e["impact"]["reopened_dependents_total"]
                 .as_u64()
                 .unwrap_or(0);

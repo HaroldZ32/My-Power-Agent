@@ -909,9 +909,14 @@ impl Board {
         if r.get("input_baseline").is_some() {
             target.input_baseline = Some(field(r, "input_baseline")?.into());
         }
+        if target.parent.is_some() && r.get("technical_meeting").is_some() {
+            return invalid("technical_meeting_requires_root_goal");
+        }
         if prior != meetings::requirement(target) {
             target.decisions.clear();
             target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
+        } else if target.parent.is_none() && r.get("technical_meeting").is_some() {
+            target.technical_meeting = flag(r, "technical_meeting")?;
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {

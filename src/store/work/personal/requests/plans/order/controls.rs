@@ -279,6 +279,7 @@ fn order_brief(
         "next": next,
         "hold": o.hold,
         "approval": o.approval,
+        "technical_meeting": o.technical_meeting,
         "blockers": blockers_preview,
         "blockers_count": blockers_count,
         "blockers_truncated": blockers_count > 16,
@@ -1370,11 +1371,11 @@ pub(super) fn preview(
                 input["technical_meeting"] = json!(tm);
             }
 
-            let rev_out = dry_run(db, || {
+            let (rev_out, after_tm) = dry_run(db, || {
                 let mut b_check = b.clone();
                 let res = b_check.apply(&p, "0", &input)?;
                 b_check.after_action(db, &p, "0", &input)?;
-                Ok(res)
+                Ok((res, b_check.orders[idx].technical_meeting))
             })?;
 
             let affected_ids: Vec<String> = rev_out["affected"]
@@ -1415,6 +1416,7 @@ pub(super) fn preview(
                     "outcome": new_outcome,
                     "acceptance": new_acceptance,
                     "input_baseline": new_baseline.or_else(|| o.input_baseline.clone()),
+                    "technical_meeting": after_tm,
                     "next_state": if o.state == "DRAFT" { "DRAFT" } else { "READY" },
                 },
                 "impact": {
