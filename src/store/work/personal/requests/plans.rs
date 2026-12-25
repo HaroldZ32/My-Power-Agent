@@ -152,7 +152,7 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         effect["target"]["instance"].as_str(),
     ) {
         (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
-        _ => matters::resolve_project_from_args(call.db, call.args),
+        _ => effective_plan_topic(call),
     };
     let replaces = effective_prior["id"].as_str().map(str::to_owned);
     let mut resource = json!({"kind":effect["kind"],"review_id":digest});
@@ -799,36 +799,43 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
             })
             .collect();
 
-    if action == "status" && active_reqs.is_empty() {
-        let mut done_stmt = call.db.prepare(&format!(
-            "{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC"
+    if action == "status" && active_reqs.is_empty() && !open_matters.is_empty() {
+        let mut plan_stmt = call.db.prepare(&format!(
+            "{REQUEST} WHERE identity=?1 AND kind='plan' ORDER BY seq DESC"
         ))?;
-        let mut done_rows = done_stmt.query([identity])?;
-        let mut matched_done = None;
-        while let Some(row) = done_rows.next()? {
+        let mut plan_rows = plan_stmt.query([identity])?;
+        let mut latest_scoped_plan = None;
+        while let Some(row) = plan_rows.next()? {
             let r = read(row)?;
+            if want_project.is_none()
+                && r["session"] != call.turn["session"]
+                && r["state"] != "done"
+            {
+                continue;
+            }
             let r_scope = request_project_scope(call.db, identity, &r);
             if check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok() {
-                matched_done = Some(r);
+                latest_scoped_plan = Some(r);
                 break;
             }
         }
-        if let Some(done_r) = matched_done {
-            let done_ms = done_r["created_ms"].as_i64().unwrap_or(0);
+        if let Some(latest_r) = latest_scoped_plan.filter(|r| r["state"] == "done") {
+            let done_ms = latest_r["receipt"]["updated_ms"]
+                .as_i64()
+                .or_else(|| latest_r["created_ms"].as_i64())
+                .unwrap_or(0);
             let newest_open_ms = open_matters
                 .first()
                 .and_then(|m| m["updated_ms"].as_i64())
                 .unwrap_or(-1);
             if done_ms > newest_open_ms {
                 if let Some(exp_rev) = expected_revision {
-                    if done_r["revision"].as_i64() != Some(exp_rev) {
+                    if latest_r["revision"].as_i64() != Some(exp_rev) {
                         return conflict("stale_request_revision");
                     }
                 }
-                let mut out = format_request_status(call.db, identity, &done_r)?;
-                if !open_matters.is_empty() {
-                    out["older_open_matters"] = json!(open_matters.len());
-                }
+                let mut out = format_request_status(call.db, identity, &latest_r)?;
+                out["older_open_matters"] = json!(open_matters.len());
                 return call.record(&json!({"kind":"plan_status"}), out);
             }
         }
@@ -1001,7 +1008,7 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     // completed/inactive plan strictly within `want_project` (never another project's plan).
     if action == "status" {
         let mut stmt = call.db.prepare(&format!(
-            "{REQUEST} WHERE identity=?1 AND kind='plan' ORDER BY seq DESC"
+            "{REQUEST} WHERE identity=?1 AND kind='plan' ORDER BY coalesce(CAST(receipt->>'updated_ms' AS INTEGER), created_ms) DESC, seq DESC"
         ))?;
         let mut rows = stmt.query([identity])?;
         while let Some(row) = rows.next()? {
@@ -1105,10 +1112,12 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
 
 fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
     let id = field(r, "id")?;
+    let now = now_ms();
     result["id"] = json!(id);
     result["revision"] = r["revision"].clone();
     result["turn"] = r["turn"].clone();
     result["review_id"] = r["review_id"].clone();
+    result["updated_ms"] = json!(now);
     result["completed"] = json!(summary(db, id)?);
     let value = result.to_string();
     db.execute(
@@ -1116,7 +1125,7 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
         params![field(&result, "state")?, value, id],
     )?;
     db.execute("UPDATE personal_turns SET body=json_set(body,'$.business',json(?)),updated_ms=?,seen_ms=NULL WHERE request_id=?",
-        params![value,now_ms(),field(r,"turn")?])?;
+        params![value,now,field(r,"turn")?])?;
     Ok(result)
 }
 
@@ -1149,6 +1158,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     // Retain a local project reference without adding its internal keys to
     // the model receipt. A later "this one" still requires a scoped read.
     let mut recorded = continuation.clone();
+    recorded["observed_ms"] = json!(now_ms());
     if let Some(binding) = entries(&result["completed"])
         .iter()
         .chain(std::iter::once(&r["effect"]["target"]))

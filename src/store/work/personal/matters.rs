@@ -917,7 +917,7 @@ pub(super) fn latest_verified_project(db: &Connection, session: &str) -> Result<
             "SELECT result->'source' FROM chat_calls
              WHERE session=? AND result->>'state' IN ('verified','done')
                AND json_type(result,'$.source.project')='text'
-             ORDER BY seq DESC LIMIT 1",
+             ORDER BY coalesce(CAST(result->>'observed_ms' AS INTEGER), created_ms) DESC, seq DESC LIMIT 1",
             [session],
             |r| stored_json(r.get(0)?),
         )
@@ -952,7 +952,7 @@ pub(super) fn session_topic_project(
              OR (json_type(result,'$.source.topic_project')='text'
                  AND json_type(result,'$.source.topic_instance')='text')
            )
-         ORDER BY seq DESC LIMIT 1",
+         ORDER BY coalesce(CAST(result->>'observed_ms' AS INTEGER), created_ms) DESC, seq DESC LIMIT 1",
     )?;
     let mut rows = stmt.query([session])?;
     while let Some(row) = rows.next()? {

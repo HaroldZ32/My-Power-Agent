@@ -620,6 +620,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if request["state"] == "executing" && request["kind"] == "plan" && action == "cancel" {
         let mut result = request["receipt"].clone();
         result["state"] = json!("cancelled");
+        result["updated_ms"] = json!(now_ms());
         result["cancel"] = req.clone();
         db.execute(
             "UPDATE chat_requests SET state='cancelled',receipt=? WHERE id=?",
@@ -762,6 +763,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ => field(&reply, "state")?,
     };
     result["state"] = json!(state);
+    result["updated_ms"] = json!(now_ms());
     let expires = if state == "allowed_session" {
         now_ms() + ALLOW_MS
     } else {

@@ -5469,5 +5469,75 @@ mod tests {
             .collect();
         assert!(opt_reqs.contains(&omitted_clarify["request"].as_str().unwrap()));
         assert!(opt_reqs.contains(&omitted_unavail["matter_id"].as_str().unwrap()));
+
+        // Answering an older deferred Beta clarification AFTER a newer Alpha lookup updates
+        // observed_ms on the Beta call so session_topic_project switches back to Beta!
+        let _alpha_intervening = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-follow","actor":actor,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"team_count"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
+            matters::TopicProject::Live {
+                project: "alpha".into(),
+                instance: alpha_uid.clone(),
+            }
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        requests::decide(
+            &s.db,
+            &json!({
+                "id": omitted_clarify["request"],
+                "revision": omitted_clarify["revision"],
+                "decision": "answer",
+                "choices": [1]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
+            matters::TopicProject::Live {
+                project: "beta".into(),
+                instance: real_beta_uid,
+            }
+        );
+
+        // When alpha has an older done plan and a newer denied plan (and zero active/open items),
+        // status(project="alpha") returns the newer denied plan rather than the older done plan!
+        s.db.execute(
+            "UPDATE chat_requests SET state='cancelled' WHERE id='req-ambig-a'",
+            [],
+        )
+        .unwrap();
+        s.db.execute("DELETE FROM chat_open_matters WHERE identity=?1", [&ident])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.db.execute(
+            "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
+             VALUES('alpha-newer-denied',?1,?2,'v2-omitted-follow','c9','plan',1,'s','denied',?3,?4,?5,?6)",
+            params![
+                ident,
+                sess,
+                now_ms(),
+                now_ms() + 60_000,
+                json!({"effect":{"target":{"project":"alpha","instance":alpha_uid}}}).to_string(),
+                json!({"state":"denied","updated_ms":now_ms()}).to_string(),
+            ],
+        )
+        .unwrap();
+        let alpha_latest_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-follow","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"alpha"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(alpha_latest_status["request"], "alpha-newer-denied");
+        assert_eq!(alpha_latest_status["status"], "denied");
     }
 }
