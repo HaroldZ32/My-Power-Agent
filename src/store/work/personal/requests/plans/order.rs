@@ -550,9 +550,10 @@ fn preview_single_cancel(
         .iter()
         .filter(|c| c.parent.as_deref() == Some(o.id.as_str()))
         .count();
+    let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
     let active_goal_grant = grants::Gate::load(db, &project, &b)?
         .summary()
-        .filter(|g| g["goal"].as_str() == Some(o.id.as_str()));
+        .filter(|g| g["goal"].as_str() == Some(root_id));
 
     let input = json!({"action": "cancel", "id": o.id});
     dry_run(db, || {
@@ -1072,7 +1073,7 @@ fn preview_clear_queue(
     let active_goal_grant = grants::Gate::load(db, &project, &b)?.summary().filter(|g| {
         g["goal"]
             .as_str()
-            .is_some_and(|gid| batch_id_set.contains(gid))
+            .is_some_and(|gid| batch_id_set.contains(gid) || woken_parent_ids.contains(gid))
     });
 
     let skipped_total: usize = by_reason.values().sum();

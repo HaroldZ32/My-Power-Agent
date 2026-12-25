@@ -218,13 +218,28 @@ fn review_clear_queue(e: &Value, lines: &mut Vec<String>) {
     if let Some(n) = e["note"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
-    lines.push(
-        tr(
-            "Single-project atomic commit · 0 new paid runs · keeps scheduling & residents intact · history preserved",
-            "单工程原子提交 · 0 次新增付费运行 · 不停用调度或常驻进程 · 保留完整历史记录",
-        )
-        .into(),
-    );
+    let wakes_paid_parent = impact["wakes_parent"] == true
+        && (t["automatic"] == true
+            || items(&impact["woken_parents"])
+                .iter()
+                .any(|w| w["id"] == impact["active_goal_grant"]["goal"]));
+    if wakes_paid_parent {
+        lines.push(
+            tr(
+                "Single-project atomic commit · Warning: waking surviving parent goals under active scheduling/grant may start paid runs (cost unknown) · history preserved",
+                "单工程原子提交 · 费用提示：唤醒存活父目标在当前自动执行或授权下可能触发付费运行（金额未知） · 保留完整历史记录",
+            )
+            .into(),
+        );
+    } else {
+        lines.push(
+            tr(
+                "Single-project atomic commit · 0 new paid runs · keeps scheduling & residents intact · history preserved",
+                "单工程原子提交 · 0 次新增付费运行 · 不停用调度或常驻进程 · 保留完整历史记录",
+            )
+            .into(),
+        );
+    }
 }
 
 fn format_owner_caption(id: Option<&str>, name: Option<&str>) -> String {
@@ -774,13 +789,25 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     if let Some(n) = e["note"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
-    lines.push(
-        tr(
-            "Cancels only this verified work order · 0 new paid runs · history preserved",
-            "批准后仅取消该已核验工单 · 0 次新增付费运行 · 保留完整历史记录",
-        )
-        .into(),
-    );
+    let wakes_paid_parent = impact["wakes_parent"] == true
+        && (t["automatic"] == true || impact["active_goal_grant"].is_object());
+    if wakes_paid_parent {
+        lines.push(
+            tr(
+                "Cancels only this verified work order · Warning: waking parent goal under active scheduling/grant may start paid runs (cost unknown) · history preserved",
+                "批准后仅取消该已核验工单 · 费用提示：唤醒父目标在当前自动执行或授权下可能触发付费运行（金额未知） · 保留完整历史记录",
+            )
+            .into(),
+        );
+    } else {
+        lines.push(
+            tr(
+                "Cancels only this verified work order · 0 new paid runs · history preserved",
+                "批准后仅取消该已核验工单 · 0 次新增付费运行 · 保留完整历史记录",
+            )
+            .into(),
+        );
+    }
 }
 
 pub(super) fn receipt(item: &Value) -> String {

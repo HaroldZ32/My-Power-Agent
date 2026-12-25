@@ -10015,5 +10015,77 @@ mod tests {
             &json!({"id": int_prop["request"], "revision": int_prop["revision"], "decision": "deny"}),
         )
         .unwrap();
+
+        // Regression 5 (Codex P2): multi-choice (`multiple=true`) project question answer joined with `\n` succeeds!
+        db.execute(
+            "INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,options_json,metadata_json,created_ms)
+             VALUES('HQ-MULTI-1','alpha','8382','decision','Select platforms','[\"Linux\",\"macOS\",\"Windows\"]','{\"multiple\":true}',600)",
+            [],
+        )
+        .unwrap();
+        let multi_hq_done = run_order_plan(
+            db,
+            "c6-hq-multi",
+            "答复多选项目请示 HQ-MULTI-1 选择前两项",
+            json!({"action": "answer_question", "project": "alpha", "question_id": "HQ-MULTI-1", "choices": [1, 2]}),
+        );
+        assert_eq!(multi_hq_done["state"], "done");
+        assert_eq!(
+            Store::query_question(db, "alpha", "HQ-MULTI-1")
+                .unwrap()
+                .unwrap()
+                .answer_text
+                .as_deref(),
+            Some("Linux\nmacOS")
+        );
+
+        // Regression 6 (Codex P2): `cancel` and `clear_queue` on a child subtask whose parent
+        // survives under an active goal grant (or `automatic == true`) account for `paid_runs == true`!
+        {
+            let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(db, &p_cur).unwrap();
+            let s_idx = b_cur.index(&sub_id).unwrap();
+            b_cur.orders[s_idx].state = "READY".into();
+            b_cur.version += 1;
+            b_cur.save(db, "alpha").unwrap();
+        }
+        for (idx, cancel_args) in [
+            json!({"action": "cancel", "project": "alpha", "order": sub_id}),
+            json!({"action": "clear_queue", "project": "alpha", "orders": [sub_id]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tid = format!("c6-cancel-wake-cost-{idx}");
+            let mut t_c = message(db, &tid);
+            t_c["text"] = json!("取消子单 C6-SUB");
+            begin(db, &t_c).unwrap();
+            launch_round(db, &tid, Some(0)).unwrap();
+            let c_prop = requests::tool(
+                db,
+                &json!({"request_id": tid, "actor": actor, "attempt": 1, "tool": "chat_order", "args": cancel_args}),
+            )
+            .unwrap();
+            assert_eq!(c_prop["state"], "waiting");
+            let c_card = requests::inspect(
+                db,
+                &json!({"action": "personal.request", "id": c_prop["request"]}),
+            )
+            .unwrap();
+            assert_eq!(
+                c_card["envelope"]["cost_bound"]["paid_runs"], true,
+                "case {idx}"
+            );
+            finish(
+                db,
+                &json!({"request_id": tid, "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                db,
+                &json!({"id": c_prop["request"], "revision": c_prop["revision"], "decision": "deny"}),
+            )
+            .unwrap();
+        }
     }
 }

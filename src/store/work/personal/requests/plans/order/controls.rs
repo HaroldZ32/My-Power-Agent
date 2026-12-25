@@ -1239,7 +1239,11 @@ pub(super) fn preview(
                     .ok_or_else(|| Error::Request("empty_answer".into()))?
             };
 
-            if answer_text.len() > 16384 || answer_text.chars().any(people::unsafe_char) {
+            if answer_text.len() > 16384
+                || answer_text
+                    .chars()
+                    .any(|c| c != '\n' && people::unsafe_char(c))
+            {
                 return invalid("invalid_answer");
             }
 

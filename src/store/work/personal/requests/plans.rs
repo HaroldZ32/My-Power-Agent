@@ -229,11 +229,18 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     let paid_runs = if ek == "order" {
         let scheduling_live = effect["target"]["automatic"] == true
             || effect["impact"]["active_goal_grant"].is_object();
+        let clear_wakes_granted_parent = entries(&effect["impact"]["woken_parents"])
+            .iter()
+            .any(|w| w["id"] == effect["impact"]["active_goal_grant"]["goal"]);
         (ea == Some("automatic") && effect["after_automatic"] == true)
             || (ea == Some("accept")
                 && (effect["impact"]["wakes_parent"] == true
                     || effect["impact"]["unblocks_dependents"] == true)
                 && scheduling_live)
+            || (ea == Some("cancel") && effect["impact"]["wakes_parent"] == true && scheduling_live)
+            || (ea == Some("clear_queue")
+                && effect["impact"]["wakes_parent"] == true
+                && (effect["target"]["automatic"] == true || clear_wakes_granted_parent))
             || (matches!(
                 ea,
                 Some(
