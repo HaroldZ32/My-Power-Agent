@@ -557,12 +557,52 @@ pub(super) fn preview(
             let note_str = note
                 .clone()
                 .ok_or_else(|| Error::Request("missing_review_note".into()))?;
+            let holds_exec = op == "accept"
+                && crate::store::work::personal::intent::turn_holds_execution(call.turn);
+            if holds_exec
+                && call
+                    .args
+                    .get("order")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                let submitted: Vec<&Order> = b
+                    .orders
+                    .iter()
+                    .filter(|o| {
+                        o.state == "SUBMITTED" && o.run.is_none() && !live_runs.contains(&o.id)
+                    })
+                    .collect();
+                if !submitted.is_empty()
+                    && submitted.iter().all(|o| {
+                        o.parent.is_some()
+                            || b.orders.iter().any(|dep| {
+                                !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
+                                    && dep.depends_on.iter().any(|d| d == &o.id)
+                            })
+                    })
+                {
+                    return Ok(Preview::BlockedByIntent(
+                        crate::store::work::personal::intent::TurnDisposition::ExplicitHold,
+                    ));
+                }
+            }
             let idx = match select_filtered_order(
                 call,
                 &project,
                 &uid,
                 &b,
-                |_, o| o.state == "SUBMITTED" && o.run.is_none() && !live_runs.contains(&o.id),
+                |_, o| {
+                    o.state == "SUBMITTED"
+                        && o.run.is_none()
+                        && !live_runs.contains(&o.id)
+                        && (!holds_exec
+                            || (o.parent.is_none()
+                                && !b.orders.iter().any(|dep| {
+                                    !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
+                                        && dep.depends_on.iter().any(|d| d == &o.id)
+                                })))
+                },
                 "no_submitted_orders",
                 if op == "accept" {
                     "Which submitted work order to accept? · 请选择要验收的已提交工单"

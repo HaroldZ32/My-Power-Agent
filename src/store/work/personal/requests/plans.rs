@@ -71,6 +71,7 @@ enum Preview {
     Discover(Value),
     Clarify(Value),
     Unavailable(&'static str),
+    BlockedByIntent(crate::store::work::personal::intent::TurnDisposition),
 }
 
 type PlanCheck<T> = Result<std::result::Result<T, Preview>>;
@@ -465,6 +466,37 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
     Some((p, u))
 }
 
+fn record_intent_block(
+    call: &Call<'_>,
+    resolved_topic: Option<(String, String)>,
+    disp: crate::store::work::personal::intent::TurnDisposition,
+) -> Result<Value> {
+    let mut resource = json!({"kind": "plan_guard"});
+    if let Some((p, u)) = resolved_topic {
+        resource["topic_project"] = json!(p);
+        resource["topic_instance"] = json!(u);
+    } else if let Some(raw_p) = call.args["project"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        resource["unresolved_topic_project"] = json!(raw_p);
+    }
+    call.record(
+        &resource,
+        json!({
+            "state": "blocked_by_turn_intent",
+            "blocked_by_intent": true,
+            "disposition": disp.as_str(),
+            "reason": "non_delegating_turn_cannot_create_plan",
+            "next_steps": [
+                "answer_or_clarify_in_conversation_without_persisting_matter",
+                "wait_for_explicit_user_delegation_before_proposing"
+            ],
+        }),
+    )
+}
+
 pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
     let resolved_topic = effective_plan_topic(call);
     if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
@@ -473,30 +505,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         call.args,
         resolved_topic.as_ref().map(|(p, _)| p.as_str()),
     ) {
-        let mut resource = json!({"kind": "plan_guard"});
-        if let Some((p, u)) = resolved_topic {
-            resource["topic_project"] = json!(p);
-            resource["topic_instance"] = json!(u);
-        } else if let Some(raw_p) = call.args["project"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            resource["unresolved_topic_project"] = json!(raw_p);
-        }
-        return call.record(
-            &resource,
-            json!({
-                "state": "blocked_by_turn_intent",
-                "blocked_by_intent": true,
-                "disposition": disp.as_str(),
-                "reason": "non_delegating_turn_cannot_create_plan",
-                "next_steps": [
-                    "answer_or_clarify_in_conversation_without_persisting_matter",
-                    "wait_for_explicit_user_delegation_before_proposing"
-                ],
-            }),
-        );
+        return record_intent_block(call, resolved_topic, disp);
     }
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
@@ -515,7 +524,34 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         }
     };
     match preview(call, env, &prior)? {
-        Preview::Plan(effect) => present(call, effect, &prior),
+        Preview::Plan(effect) => {
+            if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
+                let env_check = plan_envelope(call, &effect);
+                let enables_execution = env_check["cost_bound"]["paid_runs"] == true
+                    || (effect["kind"] == "order"
+                        && effect["action"] == "accept"
+                        && (effect["impact"]["wakes_parent"] == true
+                            || effect["impact"]["unblocks_dependents"] == true));
+                if enables_execution {
+                    let topic = match (
+                        effect["target"]["project"].as_str(),
+                        effect["target"]["instance"].as_str(),
+                    ) {
+                        (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
+                        _ => effective_plan_topic(call),
+                    };
+                    return record_intent_block(
+                        call,
+                        topic,
+                        crate::store::work::personal::intent::TurnDisposition::ExplicitHold,
+                    );
+                }
+            }
+            present(call, effect, &prior)
+        }
+        Preview::BlockedByIntent(disp) => {
+            record_intent_block(call, effective_plan_topic(call), disp)
+        }
         Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
         Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {

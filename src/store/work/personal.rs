@@ -9893,13 +9893,16 @@ mod tests {
         .unwrap();
 
         // Regression 3 (Codex P2): execution hold ("先别开工") blocks requeueing actions
-        // (`revise`, `reassign`, `answer`, `scope_decide`, `integration_retry`).
+        // (`revise`, `reassign`, `answer`, `scope_decide`, `integration_retry`) AND child `accept`
+        // (both explicit `order` and omitted `order`, because accepting a child calls `wake_parent`).
         for (idx, blocked_args) in [
             json!({"action": "revise", "project": "alpha", "order": root_id, "acceptance": "held"}),
             json!({"action": "reassign", "project": "alpha", "order": sub_id, "owner": "8382"}),
             json!({"action": "answer", "project": "alpha", "order": sub_id, "answer": "JSON"}),
             json!({"action": "scope_decide", "project": "alpha", "order": sub_id, "approve": true}),
             json!({"action": "integration_retry", "project": "alpha", "integration_id": "COMP-C6-1"}),
+            json!({"action": "accept", "project": "alpha", "order": sub_id, "note": "accept child"}),
+            json!({"action": "accept", "project": "alpha", "note": "accept omitted child"}),
         ]
         .into_iter()
         .enumerate()
@@ -9908,7 +9911,7 @@ mod tests {
             let out = run_order_plan(
                 db,
                 &tid,
-                "改一下这张单的验收条件，但先别开工",
+                "把这张子单验收掉，但先别开工",
                 blocked_args,
             );
             assert_eq!(out["blocked_by_intent"], true, "case {idx}: {out}");
