@@ -1229,9 +1229,11 @@ def run_r08_variant(seat_count, check_models_role_and_chat_obs):
             obs = {}
 
             def script(api, messages, names):
+                if api.turn_no == 1:
+                    return "R08-WARMUP"
                 tool_msgs = parse_tool_msgs(messages)
                 if not tool_msgs:
-                    return "chat_lookup", dict(view="models", discover=False)
+                    return "chat_lookup", dict(view="models", harness="pi", discover=True)
                 if len(tool_msgs) == 1:
                     obs["all_models"] = tool_msgs[0]
                     if check_models_role_and_chat_obs:
@@ -1256,7 +1258,11 @@ def run_r08_variant(seat_count, check_models_role_and_chat_obs):
             c_before = cred_count(lab)
 
             with Terminal(lab).open("zh", 112, 34) as tty:
-                say(tty, "先跑一轮秘书对话留下运行观测再核对席位")
+                api.turn_no = 1
+                say(tty, "先完成一轮秘书对话以记录真实运行观测")
+                tty.wait("R08-WARMUP", absent=("正在回复",), timeout=25)
+                api.turn_no = 2
+                say(tty, "核对在用席位与秘书聊天运行观测")
                 tty.wait("R08-CHECKED", absent=("正在回复",), timeout=35)
 
             violations = []
@@ -1270,11 +1276,12 @@ def run_r08_variant(seat_count, check_models_role_and_chat_obs):
                 leader_appts = (obs.get("leader_lookup") or {}).get("appointments_in_use") or []
                 if any(a.get("role") != "leader" for a in leader_appts):
                     violations.append("models_leader_filter_mixed_members")
-                rows = (obs.get("staff_cfg") or {}).get("rows") or []
-                sec_chat = next((r for r in rows if r.get("scope") == "personal_chat"), {})
-                status = (sec_chat.get("observed") or {}).get("status")
-                if status == "never_run" or not rows:
-                    violations.append("personal_chat_observed_status_missing_or_never_run")
+                items = (obs.get("staff_cfg") or {}).get("items") or []
+                sec_chat = next((r for r in items if r.get("scope_kind") == "personal_chat"), None)
+                if sec_chat is None:
+                    violations.append("missing_secretary_personal_chat_item")
+                elif (sec_chat.get("observed") or {}).get("status") == "never_run":
+                    violations.append("active_secretary_personal_chat_hardcoded_never_run")
                 if (obs.get("all_models") or {}).get("verified_ms") is None:
                     violations.append("models_verified_ms_null")
             else:
