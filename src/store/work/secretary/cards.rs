@@ -23,7 +23,7 @@ pub(in crate::store::work) struct Activity {
     pub(super) scope: String,
     pub(super) execution: grants::Gate,
     occupied: BTreeSet<String>,
-    pub(super) updated: BTreeMap<String, i64>,
+    pub(in crate::store::work) updated: BTreeMap<String, i64>,
 }
 impl Activity {
     pub(in crate::store::work) fn current(
@@ -54,7 +54,7 @@ impl Activity {
         Ok(activity)
     }
 
-    pub(super) fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
+    pub(in crate::store::work) fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
         let mut activity = Self::current(db, project, b)?;
         let mut st=db.prepare(
             "SELECT item, max(time) FROM (

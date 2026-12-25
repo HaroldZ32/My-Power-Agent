@@ -8,6 +8,7 @@ mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
 mod meeting;
+pub(in crate::store::work::personal) mod order;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -75,12 +76,7 @@ enum Preview {
 type PlanCheck<T> = Result<std::result::Result<T, Preview>>;
 
 fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
-    if choices.is_empty() || choices.len() > 8 {
-        return invalid("narrow_the_selection");
-    }
-    Ok(Preview::Clarify(
-        json!({"question":question,"choices":choices,"multiple":false,"allow_text":false}),
-    ))
+    super::build_paged_question(question, choices, None, 0, true).map(Preview::Clarify)
 }
 
 fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
@@ -99,6 +95,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         PlanTool::Meeting => meeting::preview(call, env),
         PlanTool::Coordination => coordination::preview(call, env, previous),
         PlanTool::Delivery => handover::preview(call, env, previous),
+        PlanTool::Order => order::preview(call, env),
         PlanTool::Staffing => staffing::preview(call, env, previous),
     }
 }
@@ -133,7 +130,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             "identity": s["person"]["identity"],
         }));
     }
-    for k in ["goal", "order", "meeting"] {
+    for k in ["goal", "order", "meeting", "work_order"] {
         if effect[k]["id"].is_string() {
             immutable_targets.push(json!({k: effect[k]["id"]}));
         }
@@ -151,6 +148,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     }
     if !effect["goal"]["version"].is_null() {
         pre_versions.insert("goal_version".into(), effect["goal"]["version"].clone());
+    }
+    if !effect["work_order"]["version"].is_null() {
+        pre_versions.insert(
+            "work_order_version".into(),
+            effect["work_order"]["version"].clone(),
+        );
     }
     if !effect["order"]["serial"].is_null() {
         pre_versions.insert("delivery_serial".into(), effect["order"]["serial"].clone());
@@ -170,7 +173,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
-        ("inquiry" | "meeting" | "goal" | "coordination", _) => "project_shared",
+        ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
         _ => "local_control_plane",
     };
     let paid_runs = (ek == "goal"
@@ -213,6 +216,10 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "revoked_director_entries": effect["revoked"],
         "roots_affected": effect["roots"],
         "excluded": effect["exclude"],
+        "dependents_count": effect["impact"]["dependent_orders_total"]
+            .as_u64()
+            .unwrap_or_else(|| entries(&effect["impact"]["dependent_orders"]).len() as u64),
+        "wakes_parent": effect["impact"]["wakes_parent"],
     });
 
     json!({
@@ -426,6 +433,9 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
         Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {
+            if call.tool == "chat_import" || question["local_choices"] == true {
+                question["allow_text"] = json!(false);
+            }
             question["input"] = call.args.clone();
             let topic = effective_plan_topic(call);
             let mut resource = json!({"kind":"plan_details"});
@@ -1399,6 +1409,12 @@ fn build_receipt_summary(
     {
         target.insert("person".into(), json!(pid));
     }
+    if let Some(wo) = e["work_order"]["id"]
+        .as_str()
+        .or_else(|| result_val["order_id"].as_str())
+    {
+        target.insert("order_id".into(), json!(wo));
+    }
 
     let mut before = serde_json::Map::new();
     if !e["target"]["version"].is_null() {
@@ -1412,6 +1428,12 @@ fn build_receipt_summary(
     }
     if !e["goal"]["version"].is_null() {
         before.insert("goal_version".into(), e["goal"]["version"].clone());
+    }
+    if !e["work_order"]["state"].is_null() {
+        before.insert("order_state".into(), e["work_order"]["state"].clone());
+    }
+    if !e["work_order"]["version"].is_null() {
+        before.insert("order_version".into(), e["work_order"]["version"].clone());
     }
     if !e["order"]["state"].is_null() {
         before.insert("delivery_state".into(), e["order"]["state"].clone());
@@ -1461,6 +1483,8 @@ fn build_receipt_summary(
     }
     if is_goal && !result_val["version"].is_null() {
         after.insert("order_version".into(), result_val["version"].clone());
+    } else if !result_val["order_version"].is_null() {
+        after.insert("order_version".into(), result_val["order_version"].clone());
     }
     if let Some(st) = result_val["status"]
         .as_str()
@@ -1578,6 +1602,10 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                     .as_str()
                     .or_else(|| e["order"]["id"].as_str())
                     .or_else(|| e["goal"]["id"].as_str())
+            } else if e["kind"] == "order" {
+                e["work_order"]["id"]
+                    .as_str()
+                    .or_else(|| receipt["result"]["order_id"].as_str())
             } else {
                 e["goal"]["id"]
                     .as_str()
@@ -1594,12 +1622,15 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                             reasons.push("order_state_changed");
                         }
                     }
-                    if is_goal {
-                        if let Some(rec_ov) = receipt["result"]["version"].as_u64() {
-                            if live_o.version != rec_ov {
-                                changed = true;
-                                reasons.push("order_version_changed");
-                            }
+                    let rec_order_ver = if is_goal {
+                        receipt["result"]["version"].as_u64()
+                    } else {
+                        receipt["result"]["order_version"].as_u64()
+                    };
+                    if let Some(rec_ov) = rec_order_ver {
+                        if live_o.version != rec_ov {
+                            changed = true;
+                            reasons.push("order_version_changed");
                         }
                     }
                 }
@@ -1920,6 +1951,7 @@ pub(in crate::store::work) fn perform(
             coordination::apply(tx, &r, req)?
         }
         crate::store::work::personal::catalog::PlanTool::Delivery => handover::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Order => order::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Staffing => staffing::apply(tx, &r, req)?,
     };
     if issuing {

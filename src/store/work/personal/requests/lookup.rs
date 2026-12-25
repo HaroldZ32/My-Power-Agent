@@ -147,8 +147,9 @@ impl Call<'_> {
         models::check_fields(
             self.args,
             &[
-                "view", "project", "cursor", "person", "people", "role", "harness", "discover",
-                "refresh", "query", "model", "account", "effort", "scene", "turn",
+                "view", "project", "filter", "order_id", "cursor", "person", "people", "role",
+                "harness", "discover", "refresh", "query", "model", "account", "effort", "scene",
+                "turn",
             ],
         )?;
         let topic = field(self.args, "view")?;
@@ -156,6 +157,7 @@ impl Call<'_> {
         let staff_config = topic == "staff_config";
         let models_view = topic == "models";
         let history_view = topic == "history";
+        let progress_or_attention = matches!(topic, "progress" | "attention");
         if matches!(
             topic,
             "candidates"
@@ -207,7 +209,15 @@ impl Call<'_> {
         if has_model_only_filters && !models_view {
             return invalid("invalid_chat_view_filter");
         }
-        if self.args.get("query").is_some_and(|v| !v.is_null()) && !(models_view || history_view) {
+        if self.args.get("query").is_some_and(|v| !v.is_null())
+            && !(models_view || history_view || progress_or_attention)
+        {
+            return invalid("invalid_chat_view_filter");
+        }
+        if self.args.get("filter").is_some_and(|v| !v.is_null()) && !progress_or_attention {
+            return invalid("invalid_chat_view_filter");
+        }
+        if self.args.get("order_id").is_some_and(|v| !v.is_null()) && !progress_or_attention {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("turn").is_some_and(|v| !v.is_null()) && !history_view {
@@ -217,6 +227,58 @@ impl Call<'_> {
             && !matches!(topic, "people" | "staff_config" | "models")
         {
             return invalid("invalid_chat_view_filter");
+        }
+        if progress_or_attention {
+            if let Some(q) = self.args.get("query").filter(|v| !v.is_null()) {
+                if q.as_str().is_none_or(|s| {
+                    s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+                }) {
+                    return invalid("invalid_chat_view_filter");
+                }
+            }
+            if let Some(f) = self.args.get("filter").filter(|v| !v.is_null()) {
+                let valid = matches!(
+                    (topic, f.as_str()),
+                    ("attention", Some("attention"))
+                        | (
+                            "progress",
+                            Some(
+                                "all"
+                                    | "queued"
+                                    | "open"
+                                    | "active"
+                                    | "blocked"
+                                    | "attention"
+                                    | "decisions"
+                                    | "goals"
+                                    | "subtasks"
+                                    | "draft"
+                                    | "failed"
+                                    | "waiting"
+                                    | "user_review"
+                                    | "leader_review"
+                                    | "accepted"
+                                    | "cancelled",
+                            ),
+                        )
+                );
+                if !valid {
+                    return invalid("invalid_chat_view_filter");
+                }
+            }
+            if let Some(oid) = self.args.get("order_id").filter(|v| !v.is_null()) {
+                if oid.as_str().is_none_or(|s| {
+                    s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+                }) {
+                    return invalid("invalid_chat_view_filter");
+                }
+                if self.args.get("filter").is_some_and(|v| !v.is_null())
+                    || self.args.get("query").is_some_and(|v| !v.is_null())
+                    || !self.args["cursor"].is_null()
+                {
+                    return invalid("invalid_chat_view_filter");
+                }
+            }
         }
         if models_view {
             models_view::validate_args(self.args)?;
@@ -310,10 +372,16 @@ impl Call<'_> {
             if needs_project_clarification(&targets) {
                 let names = targets
                     .iter()
-                    .map(|p| p["project"].clone())
-                    .collect::<Vec<_>>();
-                return self.ask("question",&json!({"kind":"project_choice"}),
-                     json!({"question":"Which project? · 请选择本次指代的项目","choices":names,"objects":targets,"multiple":false,"allow_text":false}));
+                    .map(|p| field(p, "project").map(str::to_owned))
+                    .collect::<Result<Vec<_>>>()?;
+                let q = super::build_paged_question(
+                    "Which project? · 请选择本次指代的项目",
+                    names,
+                    Some(targets),
+                    0,
+                    false,
+                )?;
+                return self.ask("question", &json!({"kind":"project_choice"}), q);
             }
             let mut target = targets.pop().unwrap();
             target["view"] = json!(topic);
@@ -564,8 +632,11 @@ impl Call<'_> {
             let mut stub = json!({});
             for meta_key in [
                 "project",
+                "instance",
                 "project_status",
                 "topic",
+                "filter",
+                "sort_order",
                 "version",
                 "data_version",
                 "activity_version",
@@ -573,7 +644,11 @@ impl Call<'_> {
                 "directory_version",
                 "observation",
                 "identity",
+                "board_total",
                 "total",
+                "shown",
+                "truncated",
+                "truncation_reason",
                 "cursor",
             ] {
                 if !orig_result[meta_key].is_null() {
@@ -1236,6 +1311,68 @@ impl Call<'_> {
             paginate(&mut result, "people", &self.args["cursor"])?;
             return Ok(result);
         }
+        if matches!(topic, "progress" | "attention") {
+            return self.progress_orders(resource, topic, &p, &board);
+        }
+        if topic == "groups" {
+            let uid = field(resource, "instance")?;
+            let page = groups::query(
+                self.db,
+                &json!({"action":"groups.list","project":project,"instance":uid}),
+            )?;
+            let clean = |v: &Value| -> String {
+                prompt_text(v.as_str().unwrap_or_default())
+                    .unwrap_or_else(|_| "[withheld]".into())
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(96)
+                    .collect()
+            };
+            let mut lines = Vec::new();
+            for item in page["groups"].as_array().into_iter().flatten() {
+                if let Some(gid) = item["group_id"].as_str() {
+                    lines.push(json!({
+                        "kind": "group",
+                        "group_id": gid,
+                        "title": clean(&item["name"]),
+                        "orders": item["orders"],
+                        "blocked": item["blocked"],
+                        "decisions": item["decisions"],
+                        "archived": item["archived"],
+                    }));
+                }
+            }
+            if page["ungrouped"].is_object() && page["ungrouped"]["orders"] != 0 {
+                let u = &page["ungrouped"];
+                lines.push(json!({
+                    "kind": "group",
+                    "group_id": "ungrouped",
+                    "title": clean(&u["name"]),
+                    "orders": u["orders"],
+                    "blocked": u["blocked"],
+                    "decisions": u["decisions"],
+                    "archived": u["archived"],
+                }));
+            }
+            let data_ver = groups_fingerprint(self.db, project, uid, &board, &p.status)?;
+            let cursor_rev = sha256_hex(&json!(["groups_v1", project, uid, &data_ver]).to_string());
+            let total = lines.len();
+            let mut result = json!({
+                "project": project,
+                "instance": uid,
+                "project_status": p.status,
+                "version": board.version,
+                "data_version": data_ver,
+                "topic": "groups",
+                "total": total,
+                "lines": lines,
+            });
+            page_size_with_revision(&mut result, "lines", &self.args["cursor"], 12, cursor_rev)?;
+            let shown = result["lines"].as_array().map_or(0, Vec::len);
+            result["shown"] = json!(shown);
+            result["truncated"] = json!(result["cursor"].is_object());
+            return Ok(result);
+        }
         let view = secretary::answers::read(
             self.db,
             &json!({"action":"work.answer","project":project,"instance":resource["instance"],"topic":topic}),
@@ -1243,20 +1380,6 @@ impl Call<'_> {
         let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"topic":topic});
         if topic.starts_with("team_") {
             result["people_version"] = json!(team_people_fingerprint(self.db, &board)?);
-        } else if matches!(topic, "progress" | "attention") {
-            result["activity_version"] = json!(project_activity_fingerprint(
-                self.db,
-                project,
-                field(resource, "instance")?
-            )?);
-        } else if topic == "groups" {
-            result["data_version"] = json!(groups_fingerprint(
-                self.db,
-                project,
-                field(resource, "instance")?,
-                &board,
-                &p.status
-            )?);
         } else if topic == "decisions" {
             result["data_version"] = json!(decisions_fingerprint(
                 self.db,
@@ -1325,19 +1448,433 @@ impl Call<'_> {
                     .unwrap_or_default());
             }
         }
-        if matches!(topic, "attention" | "progress") && self.secretary() {
-            for line in result["lines"].as_array_mut().into_iter().flatten() {
-                if line["kind"] == "order" && line["phase"] == "failed" {
-                    let o = &board.orders[board.index(field(line, "order_id")?)?];
-                    line["failure_receipt"] =
-                        failure(self.db, project, field(resource, "instance")?, o)?;
-                }
-            }
-        }
         if result["people"].is_array() {
             paginate(&mut result, "people", &self.args["cursor"])?;
         } else if !self.args["cursor"].is_null() {
             return invalid("invalid_cursor");
+        }
+        Ok(result)
+    }
+
+    fn progress_orders(
+        &self,
+        resource: &Value,
+        topic: &str,
+        p: &ProjectRecord,
+        board: &Board,
+    ) -> Result<Value> {
+        const PAGE_LIMIT: usize = 12;
+        const BYTE_CAP: usize = 8_192;
+
+        let project = field(resource, "project")?;
+        let uid = field(resource, "instance")?;
+        let activity_ver = project_activity_fingerprint(self.db, project, uid)?;
+        let summary = secretary::overview::read(
+            self.db,
+            &json!({"view":"project","project":project,"instance":uid}),
+        )?;
+        let project_header = json!({
+            "kind": "project",
+            "project": summary["project"],
+            "total": summary["total"],
+            "attention": summary["attention"],
+            "decisions": summary["decisions"],
+        });
+
+        let profiles = secretary::overview_people(self.db)?;
+        let activity = secretary::Activity::load(self.db, project, board)?;
+        let live_run_orders: BTreeSet<String> = {
+            let mut st = self.db.prepare(
+                "SELECT DISTINCT order_id FROM work_runs WHERE project=?1 AND ended_ms IS NULL",
+            )?;
+            let rows = st.query_map([project], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+        };
+        let clean_text = |raw: &str, max_chars: usize| -> String {
+            prompt_text(raw)
+                .unwrap_or_else(|_| "[withheld]".into())
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_chars)
+                .collect()
+        };
+
+        let classified: Vec<_> = secretary::order_activity(board, &activity, &p.status, &profiles)
+            .enumerate()
+            .map(|(idx, (o, act))| (idx, o, act))
+            .collect();
+
+        // Single-order detail lookup (`order_id` supplied).
+        if let Some(target_oid) = self
+            .args
+            .get("order_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let Some(&(idx, o, ref act)) = classified.iter().find(|(_, o, _)| o.id == target_oid)
+            else {
+                return Ok(json!({
+                    "project": project,
+                    "instance": uid,
+                    "project_status": p.status,
+                    "version": board.version,
+                    "activity_version": activity_ver,
+                    "topic": topic,
+                    "found": false,
+                    "reason": "work_order_not_found",
+                    "order_id": target_oid,
+                    "order": Value::Null,
+                    "board_total": board.orders.len(),
+                    "total": 0,
+                    "shown": 0,
+                    "truncated": false,
+                    "truncation_reason": Value::Null,
+                    "lines": [project_header],
+                }));
+            };
+            let owner_verified = profiles
+                .get(&o.owner)
+                .is_some_and(|(_, ident)| board.owner_verified(o, ident));
+            let owner_name = if owner_verified {
+                profiles
+                    .get(&o.owner)
+                    .map(|(n, _)| Value::String(clean_text(n, 64)))
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            const REL_CAP: usize = 24;
+            const BLOCKER_CAP: usize = 16;
+            let blockers_count = act.blockers.len();
+            let bounded_blockers: Vec<&str> = act
+                .blockers
+                .iter()
+                .take(BLOCKER_CAP)
+                .map(String::as_str)
+                .collect();
+            let open_children_all: Vec<&str> = board
+                .orders
+                .iter()
+                .filter(|c| {
+                    c.parent.as_deref() == Some(o.id.as_str())
+                        && !matches!(c.state.as_str(), "ACCEPTED" | "CANCELLED")
+                })
+                .map(|c| c.id.as_str())
+                .collect();
+            let dependent_orders_all: Vec<&str> = board
+                .orders
+                .iter()
+                .filter(|d| {
+                    !matches!(d.state.as_str(), "ACCEPTED" | "CANCELLED")
+                        && d.depends_on.iter().any(|dep| dep == &o.id)
+                })
+                .map(|d| d.id.as_str())
+                .collect();
+            let open_children_count = open_children_all.len();
+            let dependent_orders_count = dependent_orders_all.len();
+            let depends_on_count = o.depends_on.len();
+            let meetings_count = o.meeting_waits.len();
+            let open_children: Vec<&str> = open_children_all.into_iter().take(REL_CAP).collect();
+            let dependent_orders: Vec<&str> =
+                dependent_orders_all.into_iter().take(REL_CAP).collect();
+            let depends_on: Vec<&str> = o
+                .depends_on
+                .iter()
+                .take(REL_CAP)
+                .map(String::as_str)
+                .collect();
+            let meetings: Vec<&str> = o
+                .meeting_waits
+                .iter()
+                .take(REL_CAP)
+                .map(String::as_str)
+                .collect();
+            let rel_truncated = open_children_count > REL_CAP
+                || dependent_orders_count > REL_CAP
+                || depends_on_count > REL_CAP
+                || meetings_count > REL_CAP;
+            let cancel_blocker = super::plans::order::order_cancel_blocker(
+                p,
+                board,
+                o,
+                live_run_orders.contains(&o.id),
+            );
+            let mut detail = json!({
+                "kind": "order",
+                "order_id": o.id,
+                "order_kind": if o.parent.is_some() { "subtask" } else { "goal" },
+                "parent": o.parent,
+                "queue_position": idx + 1,
+                "version": o.version,
+                "title": clean_text(&o.outcome, 200),
+                "scope": clean_text(&o.scope, 512),
+                "acceptance": clean_text(&o.acceptance, 512),
+                "phase": act.phase,
+                "state": o.state,
+                "next": act.next,
+                "owner": if owner_verified { o.owner.as_str() } else { "" },
+                "owner_name": owner_name,
+                "actor": act.actor,
+                "hold": o.hold,
+                "approval": o.approval,
+                "blockers": bounded_blockers,
+                "blockers_count": blockers_count,
+                "blockers_truncated": blockers_count > BLOCKER_CAP,
+                "depends_on": depends_on,
+                "depends_on_count": depends_on_count,
+                "depends_on_truncated": depends_on_count > REL_CAP,
+                "open_children": open_children,
+                "open_children_count": open_children_count,
+                "open_children_truncated": open_children_count > REL_CAP,
+                "dependent_orders": dependent_orders,
+                "dependent_orders_count": dependent_orders_count,
+                "dependent_orders_truncated": dependent_orders_count > REL_CAP,
+                "meetings": meetings,
+                "meetings_count": meetings_count,
+                "meetings_truncated": meetings_count > REL_CAP,
+                "updated_ms": activity.updated.get(&o.id),
+                "cancellable": cancel_blocker.is_none(),
+                "cancel_blocker": cancel_blocker,
+            });
+            let mut brief_line = json!({
+                "kind": "order",
+                "order_id": o.id,
+                "order_kind": detail["order_kind"],
+                "parent": o.parent,
+                "queue_position": idx + 1,
+                "version": o.version,
+                "title": clean_text(&o.outcome, 96),
+                "phase": act.phase,
+                "state": o.state,
+                "next": act.next,
+                "owner": detail["owner"],
+                "owner_name": detail["owner_name"],
+                "actor": act.actor,
+                "blockers": bounded_blockers,
+                "blockers_count": blockers_count,
+                "blockers_truncated": blockers_count > BLOCKER_CAP,
+                "open_children_count": open_children_count,
+                "dependent_orders_count": dependent_orders_count,
+                "cancellable": cancel_blocker.is_none(),
+                "cancel_blocker": cancel_blocker,
+            });
+            if self.secretary() && act.phase == "failed" {
+                let f = failure(self.db, project, uid, o)?;
+                detail["failure_receipt"] = f.clone();
+                brief_line["failure_receipt"] = f;
+            }
+            return Ok(json!({
+                "project": project,
+                "instance": uid,
+                "project_status": p.status,
+                "version": board.version,
+                "activity_version": activity_ver,
+                "topic": topic,
+                "found": true,
+                "order_id": target_oid,
+                "order": detail,
+                "board_total": board.orders.len(),
+                "total": 1,
+                "shown": 1,
+                "truncated": rel_truncated,
+                "truncation_reason": if rel_truncated { json!("relationship_preview_limit") } else { Value::Null },
+                "lines": [project_header, brief_line],
+            }));
+        }
+
+        // Paginated queue / order list in stable 1-based `queue_position` order.
+        let effective_filter = self.args["filter"]
+            .as_str()
+            .unwrap_or(if topic == "attention" {
+                "attention"
+            } else {
+                "all"
+            });
+        let query = self.args["query"].as_str().map(people::fold);
+
+        let mut matching = Vec::new();
+        for &(idx, o, ref act) in &classified {
+            let matches_stage = match effective_filter {
+                "all" => true,
+                "queued" => act.phase == "queued",
+                "open" => !matches!(act.phase, "accepted" | "cancelled"),
+                "active" => matches!(act.phase, "running" | "starting" | "finishing"),
+                "blocked" => !act.blockers.is_empty(),
+                "attention" => act.attention,
+                "decisions" => act.decision,
+                "goals" => o.parent.is_none(),
+                "subtasks" => o.parent.is_some(),
+                phase => act.phase == phase,
+            };
+            if !matches_stage {
+                continue;
+            }
+            let owner_verified = profiles
+                .get(&o.owner)
+                .is_some_and(|(_, ident)| board.owner_verified(o, ident));
+            let owner_raw_name = if owner_verified {
+                profiles.get(&o.owner).map(|(n, _)| n.as_str())
+            } else {
+                None
+            };
+            if let Some(ref q) = query {
+                let hit = people::fold(&o.id).contains(q)
+                    || people::fold(&o.outcome).contains(q)
+                    || (owner_verified && people::fold(&o.owner).contains(q))
+                    || owner_raw_name.is_some_and(|n| people::fold(n).contains(q));
+                if !hit {
+                    continue;
+                }
+            }
+            let open_children_count = board
+                .orders
+                .iter()
+                .filter(|c| {
+                    c.parent.as_deref() == Some(o.id.as_str())
+                        && !matches!(c.state.as_str(), "ACCEPTED" | "CANCELLED")
+                })
+                .count();
+            let dependent_orders_count = board
+                .orders
+                .iter()
+                .filter(|d| {
+                    !matches!(d.state.as_str(), "ACCEPTED" | "CANCELLED")
+                        && d.depends_on.iter().any(|dep| dep == &o.id)
+                })
+                .count();
+            let cancel_blocker = super::plans::order::order_cancel_blocker(
+                p,
+                board,
+                o,
+                live_run_orders.contains(&o.id),
+            );
+            const ROW_BLOCKER_CAP: usize = 16;
+            let blockers_count = act.blockers.len();
+            let bounded_blockers: Vec<&str> = act
+                .blockers
+                .iter()
+                .take(ROW_BLOCKER_CAP)
+                .map(String::as_str)
+                .collect();
+            let mut row = json!({
+                "kind": "order",
+                "order_id": o.id,
+                "order_kind": if o.parent.is_some() { "subtask" } else { "goal" },
+                "parent": o.parent,
+                "queue_position": idx + 1,
+                "version": o.version,
+                "title": clean_text(&o.outcome, 96),
+                "phase": act.phase,
+                "state": o.state,
+                "next": act.next,
+                "owner": if owner_verified { o.owner.as_str() } else { "" },
+                "owner_name": owner_raw_name.map(|n| clean_text(n, 64)),
+                "actor": act.actor,
+                "hold": o.hold,
+                "approval": o.approval,
+                "blockers": bounded_blockers,
+                "blockers_count": blockers_count,
+                "blockers_truncated": blockers_count > ROW_BLOCKER_CAP,
+                "open_children_count": open_children_count,
+                "dependent_orders_count": dependent_orders_count,
+                "updated_ms": activity.updated.get(&o.id),
+                "cancellable": cancel_blocker.is_none(),
+                "cancel_blocker": cancel_blocker,
+            });
+            if self.secretary() && act.phase == "failed" {
+                row["failure_receipt"] = failure(self.db, project, uid, o)?;
+            }
+            matching.push(row);
+        }
+
+        let cursor_rev = sha256_hex(
+            &json!([
+                "progress_v1",
+                project,
+                uid,
+                board.version,
+                &p.status,
+                &activity_ver,
+                topic,
+                effective_filter,
+                &query,
+            ])
+            .to_string(),
+        );
+        let cursor = &self.args["cursor"];
+        let offset = if cursor.is_null() {
+            0
+        } else {
+            models::check_fields(cursor, &["revision", "offset"])?;
+            if cursor["revision"] != cursor_rev {
+                return conflict("chat_page_changed");
+            }
+            if matching.is_empty() {
+                return invalid("invalid_cursor");
+            }
+            integer(
+                cursor.get("offset"),
+                1,
+                matching.len() as i64,
+                "invalid_cursor",
+            )? as usize
+        };
+
+        let max_end = (offset + PAGE_LIMIT).min(matching.len());
+        let mut end = offset;
+        let mut bytes = 0usize;
+        let mut hit_byte_cap = false;
+        for item in &matching[offset..max_end] {
+            let sz = item.to_string().len() + 2;
+            if end > offset && bytes + sz > BYTE_CAP {
+                hit_byte_cap = true;
+                break;
+            }
+            bytes += sz;
+            end += 1;
+        }
+        let more = end < matching.len();
+        let mut page_orders: Vec<Value> = matching[offset..end].to_vec();
+        for (idx, row) in page_orders.iter_mut().enumerate() {
+            row["page_ordinal"] = json!(idx + 1);
+            row["list_ordinal"] = json!(offset + idx + 1);
+        }
+        let truncation_reason = if !more {
+            Value::Null
+        } else if hit_byte_cap {
+            json!("byte_budget")
+        } else {
+            json!("page_limit")
+        };
+        let mut lines = Vec::with_capacity(page_orders.len() + 1);
+        lines.push(project_header);
+        lines.extend(page_orders.iter().cloned());
+
+        let mut result = json!({
+            "project": project,
+            "instance": uid,
+            "project_status": p.status,
+            "version": board.version,
+            "activity_version": activity_ver,
+            "topic": topic,
+            "filter": effective_filter,
+            "sort_order": "queue_position",
+            "board_total": board.orders.len(),
+            "counts": summary["counts"],
+            "total": matching.len(),
+            "offset": offset,
+            "shown": page_orders.len(),
+            "truncated": more,
+            "truncation_reason": truncation_reason,
+            "orders": page_orders,
+            "lines": lines,
+        });
+        if more {
+            result["cursor"] = json!({
+                "revision": cursor_rev,
+                "offset": end,
+            });
         }
         Ok(result)
     }

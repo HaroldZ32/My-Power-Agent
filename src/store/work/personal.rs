@@ -435,23 +435,44 @@ pub(super) fn parse_display_ordinal(raw: &str) -> Option<usize> {
         .trim_start_matches("the ")
         .trim_end_matches(" one")
         .trim_end_matches(" person")
+        .trim_end_matches(" work order")
+        .trim_end_matches(" order")
+        .trim_end_matches(" task")
+        .trim_end_matches(" item")
     {
         "first" | "1st" => return Some(1),
         "second" | "2nd" => return Some(2),
         "third" | "3rd" => return Some(3),
         "fourth" | "4th" => return Some(4),
         "fifth" | "5th" => return Some(5),
+        "sixth" | "6th" => return Some(6),
+        "seventh" | "7th" => return Some(7),
+        "eighth" | "8th" => return Some(8),
+        "ninth" | "9th" => return Some(9),
+        "tenth" | "10th" => return Some(10),
         _ => {}
     }
-    for prefix in ["前面", "刚才", "上面", "上次", "其中"] {
+    for prefix in ["前面", "刚才", "上面", "上次", "其中", "里面", "里头", "里"] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest.trim();
         }
     }
     let rest = s.strip_prefix('第')?;
-    let num_part = ["个人", "个", "位", "名", "人"]
-        .into_iter()
-        .find_map(|suf| rest.strip_suffix(suf))?;
+    let num_part = [
+        "张工单",
+        "张单",
+        "个人",
+        "张",
+        "单",
+        "条",
+        "项",
+        "个",
+        "位",
+        "名",
+        "人",
+    ]
+    .into_iter()
+    .find_map(|suf| rest.strip_suffix(suf))?;
     if let Ok(n) = num_part.parse::<usize>() {
         return (1..=64).contains(&n).then_some(n);
     }
@@ -7211,5 +7232,886 @@ mod tests {
             .code(),
             "invalid_cursor"
         );
+    }
+
+    #[test]
+    fn c1_c2_v3_v4_progress_pagination_order_detail_and_single_order_cancel() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            for mut r in [
+                json!({"action": "enable"}),
+                json!({"action": "join", "agent": "8381", "harness": "codex"}),
+                json!({"action": "leader", "agent": "8381"}),
+            ] {
+                let pb = Store::query_project(&tx, "beta").unwrap().unwrap();
+                r["version"] = json!(Board::load(&tx, &pb).unwrap().version);
+                r["request_id"] = json!(mint_random_hex(8).unwrap());
+                Store::work_tx(&tx, "beta", "0", &r, None).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let actor = secretary_id(&s.db).unwrap();
+
+        // Grant session read permission on alpha & beta progress so we can inspect 0, 1, 12, 13, 19 orders cleanly.
+        let mut t0 = message(&s.db, "c1-perm");
+        t0["text"] = json!("查看 alpha 进度");
+        begin(&s.db, &t0).unwrap();
+        launch_round(&s.db, "c1-perm", Some(0)).unwrap();
+        let ask_alpha = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-perm", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress"}}),
+        )
+        .unwrap();
+        assert_eq!(ask_alpha["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-perm", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let dec_alpha = requests::decide(
+            &s.db,
+            &json!({"id": ask_alpha["request"], "revision": ask_alpha["revision"], "decision": "session"}),
+        )
+        .unwrap();
+        // Verify 0-order board projection right from the permission continuation!
+        let p0 = launch_round(&s.db, "c1-perm", Some(1)).unwrap()["continuation"].clone();
+        assert_eq!(p0["total"], 0);
+        assert_eq!(p0["shown"], 0);
+        assert_eq!(p0["truncated"], false);
+        assert!(p0["cursor"].is_null());
+        assert_eq!(dec_alpha["unified_state"], "completed");
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-perm", "attempt": 2, "answer": "alpha empty"}),
+        )
+        .unwrap();
+
+        // Seed beta with a same-titled order to verify cross-project isolation.
+        {
+            let tx = s.db.transaction().unwrap();
+            let pb = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action": "create", "version": Board::load(&tx, &pb).unwrap().version, "request_id": "beta-same-1", "outcome": "SHARED-TITLE-01", "scope": "beta-s", "acceptance": "beta-a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Helper to append root orders on alpha and verify 1, 12, 13, 19 counts via pagination.
+        let add_alpha_order =
+            |db: &mut Connection, idx: usize, title: &str, draft: bool| -> String {
+                let tx = db.transaction().unwrap();
+                let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+                let out = Store::work_tx(
+                    &tx,
+                    "alpha",
+                    "0",
+                    &json!({
+                        "action": "create",
+                        "version": Board::load(&tx, &p).unwrap().version,
+                        "request_id": format!("alpha-create-{idx}"),
+                        "draft": draft,
+                        "outcome": title,
+                        "scope": format!("scope-{idx}"),
+                        "acceptance": format!("accept-{idx}"),
+                    }),
+                    None,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                out.value["id"].as_str().unwrap().to_owned()
+            };
+
+        let mut expected_ids = Vec::new();
+        for target_count in [1usize, 12, 13, 19] {
+            while expected_ids.len() < target_count {
+                let n = expected_ids.len() + 1;
+                let title = if n == 1 {
+                    "SHARED-TITLE-01".to_owned()
+                } else {
+                    format!("ALPHA-QUEUE-{n:02}")
+                };
+                let is_draft = n == 19;
+                expected_ids.push(add_alpha_order(&mut s.db, n, &title, is_draft));
+            }
+            let tid = format!("c1-count-{target_count}");
+            let mut m = message(&s.db, &tid);
+            m["text"] = json!(format!("核对 alpha {target_count} 张工单"));
+            begin(&s.db, &m).unwrap();
+            launch_round(&s.db, &tid, Some(0)).unwrap();
+
+            let mut collected = Vec::new();
+            let mut cur = Value::Null;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                let mut args = json!({"project": "alpha", "view": "progress"});
+                if !cur.is_null() {
+                    args["cursor"] = cur.clone();
+                }
+                let res = requests::tool(
+                    &s.db,
+                    &json!({"request_id": tid, "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": args}),
+                )
+                .unwrap();
+                assert_eq!(res["total"], target_count);
+                assert_eq!(res["sort_order"], "queue_position");
+                for row in res["orders"].as_array().unwrap() {
+                    collected.push(row["order_id"].as_str().unwrap().to_owned());
+                }
+                if target_count <= 12 {
+                    assert_eq!(res["truncated"], false);
+                    assert!(res["truncation_reason"].is_null());
+                    assert!(res["cursor"].is_null());
+                } else if pages == 1 {
+                    assert_eq!(res["shown"], 12);
+                    assert_eq!(res["truncated"], true);
+                    assert_eq!(res["truncation_reason"], "page_limit");
+                    assert!(res["cursor"].is_object());
+                }
+                cur = res["cursor"].clone();
+                if cur.is_null() {
+                    break;
+                }
+            }
+            assert_eq!(collected, expected_ids, "count={target_count}");
+            finish(
+                &s.db,
+                &json!({"request_id": tid, "attempt": 1, "answer": "ok"}),
+            )
+            .unwrap();
+        }
+
+        // Verify filter="queued" (18 READY vs 1 DRAFT), order_id detail lookup, and stale cursor invalidation!
+        let mut tf = message(&s.db, "c1-filter-detail");
+        tf["text"] = json!("按状态过滤与按单补读 alpha 工单");
+        begin(&s.db, &tf).unwrap();
+        launch_round(&s.db, "c1-filter-detail", Some(0)).unwrap();
+
+        let queued_p1 = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "filter": "queued"}}),
+        )
+        .unwrap();
+        assert_eq!(queued_p1["total"], 18);
+        assert_eq!(queued_p1["board_total"], 19);
+        assert_eq!(queued_p1["shown"], 12);
+        let stale_cur = queued_p1["cursor"].clone();
+        assert!(stale_cur.is_object());
+
+        // Switching filter with page-1 cursor from filter="queued" is rejected with chat_page_changed!
+        assert_eq!(
+            requests::tool(
+                &s.db,
+                &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "filter": "draft", "cursor": stale_cur}}),
+            )
+            .unwrap_err()
+            .code(),
+            "chat_page_changed"
+        );
+
+        let draft_only = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "filter": "draft"}}),
+        )
+        .unwrap();
+        assert_eq!(draft_only["total"], 1);
+        assert_eq!(draft_only["orders"][0]["order_id"], expected_ids[18]);
+
+        // Single-order detail lookup (`order_id`) returns full sanitized scope/acceptance & cancellable status.
+        let detail = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "order_id": expected_ids[1]}}),
+        )
+        .unwrap();
+        assert_eq!(detail["found"], true);
+        assert_eq!(detail["order"]["queue_position"], 2);
+        assert_eq!(detail["order"]["scope"], "scope-2");
+        assert_eq!(detail["order"]["acceptance"], "accept-2");
+        assert_eq!(detail["order"]["cancellable"], true);
+
+        let missing_detail = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "order_id": "WO-NONEXISTENT"}}),
+        )
+        .unwrap();
+        assert_eq!(missing_detail["found"], false);
+        assert_eq!(missing_detail["reason"], "work_order_not_found");
+
+        // Concurrent board modification (hold order #1) invalidates `stale_cur` with chat_page_changed!
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action": "hold", "id": expected_ids[0], "version": Board::load(&tx, &p).unwrap().version, "request_id": "hold-1"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            requests::tool(
+                &s.db,
+                &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "filter": "queued", "cursor": stale_cur}}),
+            )
+            .unwrap_err()
+            .code(),
+            "chat_page_changed"
+        );
+
+        // Because this turn switched filters ("queued" -> "draft"), observed_orders marks ordinal_ambiguous=true,
+        // so ordinal "第二张" refuses to guess and opens a paged 19-candidate clarification card (`paged_total == 19`)!
+        let ambig_try = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
+        )
+        .unwrap();
+        assert_eq!(ambig_try["state"], "waiting");
+        let ambig_req = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": ambig_try["request"]}),
+        )
+        .unwrap();
+        assert_eq!(ambig_req["kind"], "question");
+        assert_eq!(ambig_req["paged_total"], 19);
+        assert_eq!(ambig_req["choices"].as_array().unwrap().len(), 8);
+        assert_eq!(ambig_req["allow_text"], true);
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ambig_try["request"], "revision": ambig_try["revision"], "decision": "cancel"}),
+        )
+        .unwrap();
+
+        // C2: Single-page display ordinal ("第二张") + pre-approval zero writes + concurrent drift replacement + approval & receipt drift!
+        let mut tc2 = message(&s.db, "c2-ordinal-cancel");
+        tc2["text"] = json!("只取消 alpha 里第二张工单");
+        begin(&s.db, &tc2).unwrap();
+        launch_round(&s.db, "c2-ordinal-cancel", Some(0)).unwrap();
+        let page1 = requests::tool(
+            &s.db,
+            &json!({"request_id": "c2-ordinal-cancel", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress"}}),
+        )
+        .unwrap();
+        assert_eq!(page1["orders"][1]["order_id"], expected_ids[1]);
+
+        let b_ver_before = {
+            let p = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            Board::load(&s.db, &p).unwrap().version
+        };
+        let prop = requests::tool(
+            &s.db,
+            &json!({"request_id": "c2-ordinal-cancel", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
+        )
+        .unwrap();
+        assert_eq!(prop["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "c2-ordinal-cancel", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let plan_id = prop["request"].as_str().unwrap().to_owned();
+        let card = requests::inspect(&s.db, &json!({"action": "personal.request", "id": plan_id}))
+            .unwrap();
+        assert_eq!(card["effect"]["kind"], "order");
+        assert_eq!(card["effect"]["action"], "cancel");
+        assert_eq!(card["effect"]["work_order"]["id"], expected_ids[1]);
+        assert_eq!(card["effect"]["work_order"]["queue_position"], 2);
+
+        // Pre-approval: board version & order state are completely unchanged!
+        {
+            let p = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let b = Board::load(&s.db, &p).unwrap();
+            assert_eq!(b.version, b_ver_before);
+            assert_eq!(b.orders[1].state, "READY");
+        }
+
+        // Inject concurrent board change before executing approval -> old approval is invalidated ("replaced"), 0 orders cancelled!
+        requests::decide(
+            &s.db,
+            &json!({"id": plan_id, "revision": prop["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        let extra_id = add_alpha_order(&mut s.db, 20, "ALPHA-CONCURRENT-NEW", false);
+        let repl_id = {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"id": plan_id, "resume": true, "platform": {}}),
+                16,
+            )
+            .unwrap()
+            .value;
+            assert_eq!(out["state"], "replaced");
+            assert_eq!(out["unified_state"], "invalidated");
+            let rid = out["replacement"].as_str().unwrap().to_owned();
+            tx.commit().unwrap();
+            rid
+        };
+        {
+            let p = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let b = Board::load(&s.db, &p).unwrap();
+            assert_eq!(b.orders[1].state, "READY");
+            assert_eq!(b.orders[b.index(&extra_id).unwrap()].state, "READY");
+        }
+
+        // Approve the refreshed replacement plan -> cancels ONLY expected_ids[1], leaving extra_id & beta untouched!
+        let repl_card =
+            requests::inspect(&s.db, &json!({"action": "personal.request", "id": repl_id}))
+                .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": repl_id, "revision": repl_card["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let done = perform(
+                &tx,
+                &json!({"id": repl_id, "resume": false, "platform": {}}),
+                16,
+            )
+            .unwrap()
+            .value;
+            assert_eq!(done["state"], "done");
+            assert_eq!(done["unified_state"], "completed");
+            assert_eq!(done["confirmed"], true);
+            assert_eq!(done["result"]["order_id"], expected_ids[1]);
+            assert_eq!(done["result"]["state"], "CANCELLED");
+            assert_eq!(
+                done["receipt_summary"]["target"]["order_id"],
+                expected_ids[1]
+            );
+            assert_eq!(done["receipt_summary"]["before"]["order_state"], "READY");
+            assert_eq!(done["receipt_summary"]["after"]["status"], "CANCELLED");
+            tx.commit().unwrap();
+        }
+        {
+            let pa = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let ba = Board::load(&s.db, &pa).unwrap();
+            assert_eq!(ba.orders[1].state, "CANCELLED");
+            assert_eq!(ba.orders[0].state, "READY");
+            assert_eq!(ba.orders[ba.index(&extra_id).unwrap()].state, "READY");
+            let pb = Store::query_project(&s.db, "beta").unwrap().unwrap();
+            let bb = Board::load(&s.db, &pb).unwrap();
+            assert_eq!(bb.orders[0].state, "READY");
+        }
+        let saved_done =
+            requests::inspect(&s.db, &json!({"action": "personal.request", "id": repl_id}))
+                .unwrap();
+        assert_eq!(
+            requests::plans::live_receipt_drift(&s.db, &saved_done).unwrap()["changed"],
+            false
+        );
+
+        // Already-cancelled order, active running order, and parent with open child subtask are all blocked cleanly!
+        let mut t_guards = message(&s.db, "c2-guards");
+        t_guards["text"] = json!("校验取消拦截规则");
+        begin(&s.db, &t_guards).unwrap();
+        launch_round(&s.db, "c2-guards", Some(0)).unwrap();
+
+        let already = requests::tool(
+            &s.db,
+            &json!({"request_id": "c2-guards", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": expected_ids[1]}}),
+        )
+        .unwrap();
+        assert_eq!(already["state"], "unavailable");
+        assert_eq!(already["reason"], "order_already_cancelled");
+
+        // Create a child subtask under expected_ids[2] by leader ("8382") and verify unfinished_children blocks parent cancel,
+        // while cancelling the child subtask succeeds!
+        let leader_id = {
+            let p = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            Board::load(&s.db, &p).unwrap().leader.unwrap()
+        };
+        let child_id = {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            // Release hold on expected_ids[0] is unrelated; expected_ids[2] is unlocked READY root goal.
+            let b = Board::load(&tx, &p).unwrap();
+            let member_id = b.seats.keys().find(|k| *k != &leader_id).unwrap().clone();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                &leader_id,
+                &json!({
+                    "action": "create",
+                    "version": b.version,
+                    "request_id": "leader-sub-1",
+                    "parent": expected_ids[2],
+                    "owner": member_id,
+                    "outcome": "ALPHA-CHILD-SUBTASK",
+                    "scope": "sub-s",
+                    "acceptance": "sub-a",
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["id"].as_str().unwrap().to_owned()
+        };
+
+        let parent_blocked = requests::tool(
+            &s.db,
+            &json!({"request_id": "c2-guards", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": expected_ids[2]}}),
+        )
+        .unwrap();
+        assert_eq!(parent_blocked["state"], "unavailable");
+        assert_eq!(parent_blocked["reason"], "unfinished_children");
+
+        // Simulate active run on expected_ids[3] -> blocked with active_work_run!
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,order_id,owner,started_ms) VALUES('run-live-3','alpha',?1,?2,12345)",
+            params![expected_ids[3], leader_id],
+        )
+        .unwrap();
+        let active_blocked = requests::tool(
+            &s.db,
+            &json!({"request_id": "c2-guards", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": expected_ids[3]}}),
+        )
+        .unwrap();
+        assert_eq!(active_blocked["state"], "unavailable");
+        assert_eq!(active_blocked["reason"], "active_work_run");
+        s.db.execute(
+            "UPDATE work_runs SET ended_ms=12399 WHERE id='run-live-3'",
+            [],
+        )
+        .unwrap();
+
+        // Propose cancelling child subtask -> succeeds and shows parent_order impact!
+        let child_prop = requests::tool(
+            &s.db,
+            &json!({"request_id": "c2-guards", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": child_id}}),
+        )
+        .unwrap();
+        assert_eq!(child_prop["state"], "waiting");
+        let child_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": child_prop["request"]}),
+        )
+        .unwrap();
+        assert_eq!(child_card["effect"]["work_order"]["kind"], "subtask");
+        assert_eq!(
+            child_card["effect"]["impact"]["parent_order"]["id"],
+            expected_ids[2]
+        );
+        assert_eq!(child_card["effect"]["impact"]["wakes_parent"], true);
+        finish(
+            &s.db,
+            &json!({"request_id": "c2-guards", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": child_prop["request"], "revision": child_prop["revision"], "decision": "cancel"}),
+        )
+        .unwrap();
+
+        // Add two more orders on beta first so beta has 3 open orders (1 SHARED-TITLE-01, 2 BETA-KW-*)
+        {
+            let tx = s.db.transaction().unwrap();
+            for k in 2..=3 {
+                let pb = Store::query_project(&tx, "beta").unwrap().unwrap();
+                Store::work_tx(
+                    &tx,
+                    "beta",
+                    "0",
+                    &json!({"action": "create", "version": Board::load(&tx, &pb).unwrap().version, "request_id": format!("beta-extra-{k}"), "outcome": format!("BETA-KW-{k}"), "scope": "s", "acceptance": "a"}),
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Same-turn keyword `query` switch marks ordinal_ambiguous=true (refusing blind ordinal cancellation),
+        // and single-order detail with 300 open children stays well within the 24 KiB record cap!
+        let mut t_rel = message(&s.db, "c1-query-and-300-children");
+        t_rel["text"] = json!("校验同轮关键词切换与多子单详情体积上限");
+        begin(&s.db, &t_rel).unwrap();
+        launch_round(&s.db, "c1-query-and-300-children", Some(0)).unwrap();
+
+        // First progress lookup on beta (`query: "SHARED"`) prompts for session read permission
+        let ask_beta = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "beta", "view": "progress", "query": "SHARED"}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ask_beta["request"], "revision": ask_beta["revision"], "decision": "session"}),
+        )
+        .unwrap();
+        launch_round(&s.db, "c1-query-and-300-children", Some(1)).unwrap();
+
+        // Second progress lookup on beta in the same turn with a DIFFERENT `query` ("BETA-KW"):
+        requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "actor": actor, "attempt": 2, "tool": "chat_lookup", "args": {"project": "beta", "view": "progress", "query": "BETA-KW"}}),
+        )
+        .unwrap();
+        // Now ordinal "第二张" on beta MUST clarify (`kind == "question"`) rather than proposing a plan card (`kind == "plan"`)!
+        let kw_ambig = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "actor": actor, "attempt": 2, "tool": "chat_order", "args": {"action": "cancel", "project": "beta", "order": "第二张"}}),
+        )
+        .unwrap();
+        assert_eq!(kw_ambig["state"], "waiting");
+        let kw_req = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": kw_ambig["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            kw_req["kind"], "question",
+            "changing query must trigger clarification rather than silent ordinal plan: {kw_req}"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": kw_ambig["request"], "revision": kw_ambig["revision"], "decision": "cancel"}),
+        )
+        .unwrap();
+
+        // Seed 300 open child subtasks on alpha under expected_ids[2] and inspect `order_id` detail!
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let b = Board::load(&tx, &p).unwrap();
+            let member_id = b.seats.keys().find(|k| *k != &leader_id).unwrap().clone();
+            for c_idx in 0..299 {
+                let p_cur = Store::query_project(&tx, "alpha").unwrap().unwrap();
+                let v_cur = Board::load(&tx, &p_cur).unwrap().version;
+                Store::work_tx(
+                    &tx,
+                    "alpha",
+                    &leader_id,
+                    &json!({
+                        "action": "create",
+                        "version": v_cur,
+                        "request_id": format!("bulk-sub-{c_idx}"),
+                        "parent": expected_ids[2],
+                        "owner": member_id,
+                        "outcome": format!("SUB-{c_idx:03}"),
+                        "scope": format!("sub-scope-{c_idx}"),
+                        "acceptance": "a",
+                    }),
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let mut t_big = message(&s.db, "c1-300-children-detail");
+        t_big["text"] = json!("查看有 300 张子单的根目标详情");
+        begin(&s.db, &t_big).unwrap();
+        launch_round(&s.db, "c1-300-children-detail", Some(0)).unwrap();
+        let big_detail = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-300-children-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "order_id": expected_ids[2]}}),
+        )
+        .unwrap();
+        assert_eq!(big_detail["found"], true);
+        assert_eq!(big_detail["order"]["open_children_count"], 300);
+        assert_eq!(big_detail["order"]["open_children_truncated"], true);
+        assert_eq!(
+            big_detail["order"]["open_children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            24
+        );
+        assert_eq!(big_detail["truncated"], true);
+        assert_eq!(
+            big_detail["truncation_reason"],
+            "relationship_preview_limit"
+        );
+        assert!(big_detail.to_string().len() < 12_288);
+    }
+
+    #[test]
+    fn c4_v5_paged_clarification_0_1_8_9_10_candidates_and_oversized_blocker_bounds() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let actor = secretary_id(&s.db).unwrap();
+
+        let add_goal = |db: &mut Connection, idx: usize| -> String {
+            let tx = db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "create",
+                    "version": Board::load(&tx, &p).unwrap().version,
+                    "request_id": format!("c4-g-{idx}"),
+                    "outcome": format!("C4-GOAL-{idx:02}"),
+                    "scope": format!("c4-scope-{idx}"),
+                    "acceptance": "a",
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["id"].as_str().unwrap().to_owned()
+        };
+
+        // 0 candidates -> Unavailable("no_matching_goal") / Unavailable("no_open_orders")
+        let mut t0 = message(&s.db, "c4-0");
+        t0["text"] = json!("运行或取消一个目标");
+        begin(&s.db, &t0).unwrap();
+        launch_round(&s.db, "c4-0", Some(0)).unwrap();
+        let g0 = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-0", "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "run", "project": "alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(g0["state"], "unavailable");
+        assert_eq!(g0["reason"], "no_matching_goal");
+        let o0 = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-0", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(o0["state"], "unavailable");
+        assert_eq!(o0["reason"], "no_open_orders");
+        finish(
+            &s.db,
+            &json!({"request_id": "c4-0", "attempt": 1, "answer": "0"}),
+        )
+        .unwrap();
+
+        // 1, 8, 9, 10 candidates
+        let mut ids = Vec::new();
+        for count in [1usize, 8, 9, 10] {
+            while ids.len() < count {
+                let n = ids.len() + 1;
+                ids.push(add_goal(&mut s.db, n));
+            }
+            let tid = format!("c4-n-{count}");
+            let mut m = message(&s.db, &tid);
+            m["text"] = json!(format!("在 {count} 个目标里挑一个开工"));
+            begin(&s.db, &m).unwrap();
+            launch_round(&s.db, &tid, Some(0)).unwrap();
+            let res = requests::tool(
+                &s.db,
+                &json!({"request_id": tid, "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "run", "project": "alpha"}}),
+            )
+            .unwrap();
+            assert_eq!(res["state"], "waiting", "count={count}: {res}");
+            finish(
+                &s.db,
+                &json!({"request_id": tid, "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            let card = requests::inspect(
+                &s.db,
+                &json!({"action": "personal.request", "id": res["request"]}),
+            )
+            .unwrap();
+            if count == 1 {
+                // Sole candidate directly proposes the reviewable plan card!
+                assert_eq!(card["kind"], "plan");
+                requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "deny"}),
+                )
+                .unwrap();
+            } else if count == 8 {
+                assert_eq!(card["kind"], "question");
+                assert_eq!(card["choices"].as_array().unwrap().len(), 8);
+                assert!(card["choices"][0].as_str().unwrap().contains("[目标]"));
+                requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "cancel"}),
+                )
+                .unwrap();
+            } else if count == 9 {
+                // Page 1 has 7 items + Next (8 choices total); Next flips to Page 2 (items 8..=9 + Previous = 3 choices)!
+                assert_eq!(card["kind"], "question");
+                assert_eq!(card["paged_total"], 9);
+                assert_eq!(card["choices"].as_array().unwrap().len(), 8);
+                let flip = requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "answer", "choices": [8]}),
+                )
+                .unwrap();
+                assert_eq!(flip["state"], "paged");
+                let page2 = &flip["next_request"];
+                assert_eq!(page2["paged_offset"], 7);
+                assert_eq!(page2["choices"].as_array().unwrap().len(), 3);
+                // Flip back to Page 1 via Previous (#3)
+                let back = requests::decide(
+                    &s.db,
+                    &json!({"id": page2["id"], "revision": page2["revision"], "decision": "answer", "choices": [3]}),
+                )
+                .unwrap();
+                assert_eq!(back["state"], "paged");
+                assert_eq!(back["next_request"]["paged_offset"], 0);
+                requests::decide(
+                    &s.db,
+                    &json!({"id": back["next_id"], "revision": back["revision"], "decision": "cancel"}),
+                )
+                .unwrap();
+            } else {
+                // count == 10: flip to Page 2, pick item #3 on Page 2 (global candidate #10!), verify continuation!
+                assert_eq!(card["paged_total"], 10);
+                let flip = requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "answer", "choices": [8]}),
+                )
+                .unwrap();
+                let page2 = &flip["next_request"];
+                assert_eq!(page2["choices"].as_array().unwrap().len(), 4); // items 8, 9, 10 + Previous
+                let picked = requests::decide(
+                    &s.db,
+                    &json!({"id": page2["id"], "revision": page2["revision"], "decision": "answer", "choices": [3]}),
+                )
+                .unwrap();
+                assert_eq!(picked["state"], "answered");
+                let resumed = launch_round(&s.db, &tid, Some(1)).unwrap();
+                assert_eq!(resumed["continuation"]["selected_index"], 10);
+                let chosen_label = resumed["continuation"]["choices"][0]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(chosen_label.contains("C4-GOAL-10"), "{chosen_label}");
+                // Feeding chosen_label directly back to chat_goal resolves goal #10 cleanly!
+                let prop10 = requests::tool(
+                    &s.db,
+                    &json!({"request_id": tid, "actor": actor, "attempt": 2, "tool": "chat_goal", "args": {"action": "run", "project": "alpha", "goal": chosen_label}}),
+                )
+                .unwrap();
+                assert_eq!(prop10["state"], "waiting");
+                let plan10 = requests::inspect(
+                    &s.db,
+                    &json!({"action": "personal.request", "id": prop10["request"]}),
+                )
+                .unwrap();
+                assert_eq!(plan10["kind"], "plan");
+                assert_eq!(plan10["effect"]["order"]["id"], ids[9]);
+                finish(
+                    &s.db,
+                    &json!({"request_id": tid, "attempt": 2, "reason": "service_interrupted"}),
+                )
+                .unwrap();
+                requests::decide(
+                    &s.db,
+                    &json!({"id": prop10["request"], "revision": prop10["revision"], "decision": "deny"}),
+                )
+                .unwrap();
+            }
+        }
+
+        // Oversized blocker row check (PRRT_kwDOV9jTzs7I3w3e):
+        // Create 440 additional open orders and 1 order depending on all 450 open orders (`450` `dependency:<id>` blockers!).
+        while ids.len() < 450 {
+            let n = ids.len() + 1;
+            ids.push(add_goal(&mut s.db, n));
+        }
+        let heavy_id = {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let mut b = Board::load(&tx, &p).unwrap();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "create",
+                    "version": b.version,
+                    "request_id": "c4-heavy-dep",
+                    "outcome": "HEAVY-450-DEPS",
+                    "scope": "heavy-scope",
+                    "acceptance": "a",
+                }),
+                None,
+            )
+            .unwrap();
+            let hid = out.value["id"].as_str().unwrap().to_owned();
+            b = Board::load(&tx, &p).unwrap();
+            let hidx = b.index(&hid).unwrap();
+            b.orders[hidx].depends_on = ids.clone();
+            b.version += 1;
+            b.save(&tx, "alpha").unwrap();
+            tx.commit().unwrap();
+            hid
+        };
+
+        // Grant session read permission and read both progress list (query="HEAVY-450-DEPS") and order_id detail!
+        let mut th = message(&s.db, "c4-heavy-read");
+        th["text"] = json!("读取 450 项依赖阻塞的工单");
+        begin(&s.db, &th).unwrap();
+        launch_round(&s.db, "c4-heavy-read", Some(0)).unwrap();
+        let ask_h = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-heavy-read", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "query": "HEAVY-450-DEPS"}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "c4-heavy-read", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ask_h["request"], "revision": ask_h["revision"], "decision": "session"}),
+        )
+        .unwrap();
+        let list_heavy =
+            launch_round(&s.db, "c4-heavy-read", Some(1)).unwrap()["continuation"].clone();
+        assert_eq!(list_heavy["total"], 1);
+        assert_eq!(list_heavy["orders"][0]["order_id"], heavy_id);
+        assert_eq!(
+            list_heavy["orders"][0]["blockers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(list_heavy["orders"][0]["blockers_count"].as_u64().unwrap() >= 450);
+        assert_eq!(list_heavy["orders"][0]["blockers_truncated"], true);
+        assert!(list_heavy.to_string().len() < 12_288);
+
+        let det_heavy = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-heavy-read", "actor": actor, "attempt": 2, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "order_id": heavy_id}}),
+        )
+        .unwrap();
+        assert_eq!(det_heavy["found"], true);
+        assert_eq!(det_heavy["order"]["blockers"].as_array().unwrap().len(), 16);
+        assert_eq!(det_heavy["order"]["blockers_truncated"], true);
+        assert_eq!(det_heavy["order"]["depends_on_count"], 450);
+        assert_eq!(det_heavy["order"]["depends_on_truncated"], true);
+        assert!(det_heavy.to_string().len() < 12_288);
     }
 }

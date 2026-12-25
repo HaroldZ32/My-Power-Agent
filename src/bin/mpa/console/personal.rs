@@ -525,6 +525,13 @@ impl App {
             Operation::Decide => {
                 let req: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
                 let reply = client.secretary(req).await?;
+                if reply["state"] == "paged" && reply["next_request"].is_object() {
+                    let next_req = reply["next_request"].clone();
+                    self.personal.shown.insert(text(&next_req["id"]).to_owned());
+                    self.personal.panel = Some(requests::Panel::new(next_req));
+                    self.notice = tr("Page updated", "已切换候选页").into();
+                    return Ok(());
+                }
                 self.notice = match text(&reply["state"]) {
                     "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
                     "denied" => tr("Declined · no action", "已拒绝 · 未执行"),

@@ -7,8 +7,9 @@ mod plan;
 mod work;
 pub(crate) use work::snapshot_record;
 pub use work::{
-    personal_chat_tools, ActorScope, ExcludedSurfaceSpec, HomeRoute, UserActionSpec, WorkCommand,
-    EXCLUDED_NON_USER0_SURFACES, USER0_WORK_TX_ACTIONS, USER_ACTION_CATALOG,
+    is_personal_chat_tool, is_personal_plan_tool, personal_chat_tools, ActorScope,
+    ExcludedSurfaceSpec, HomeRoute, UserActionSpec, WorkCommand, EXCLUDED_NON_USER0_SURFACES,
+    USER0_WORK_TX_ACTIONS, USER_ACTION_CATALOG,
 };
 mod queue;
 use crate::storage::database::{self, Kind};

@@ -38,7 +38,6 @@ from terminal_lab import Terminal
 # an enforced passing regression test in both standalone runs and team_matrix.sh dialogue.
 BASELINE_OPEN_DEFECTS = {
     "R02",
-    "R04",
     "R05",
     "R07",
     "R08",

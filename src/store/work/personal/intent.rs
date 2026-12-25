@@ -756,6 +756,13 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "task",
             ],
         ),
+        "chat_order" => has_any(
+            clause,
+            &[
+                "工单", "单据", "子单", "目标", "取消", "队列", "排队", "order", "queue", "cancel",
+                "task", "goal",
+            ],
+        ),
         "chat_assignment" => has_any(
             clause,
             &[
