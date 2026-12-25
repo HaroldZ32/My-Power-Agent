@@ -194,7 +194,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
         return manager(call);
     }
     let mut refs = call.targets()?;
-    if refs.len() > 1 {
+    if lookup::needs_project_clarification(&refs) {
         return clarify(
             "Which project? · 请选择项目",
             refs.iter()

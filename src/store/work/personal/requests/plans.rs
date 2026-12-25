@@ -152,14 +152,15 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         effect["target"]["instance"].as_str(),
     ) {
         (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
-        _ => None,
+        _ => matters::resolve_project_from_args(call.db, call.args),
     };
     let replaces = effective_prior["id"].as_str().map(str::to_owned);
-    let waiting = call.ask(
-        "plan",
-        &json!({"kind":effect["kind"],"review_id":digest}),
-        details,
-    )?;
+    let mut resource = json!({"kind":effect["kind"],"review_id":digest});
+    if let Some((ref p, ref u)) = project {
+        resource["topic_project"] = json!(p);
+        resource["topic_instance"] = json!(u);
+    }
+    let waiting = call.ask("plan", &resource, details)?;
     if let Some((old_id, old_turn)) = supersede_old_draft {
         call.db.execute(
             "UPDATE chat_requests SET state='superseded' WHERE id=? AND state IN ('pending','deferred')",
@@ -213,11 +214,13 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {
             question["input"] = call.args.clone();
-            let waiting = call.ask(
-                "question",
-                &json!({"kind":"plan_details"}),
-                question.clone(),
-            )?;
+            let topic = matters::resolve_project_from_args(call.db, call.args);
+            let mut resource = json!({"kind":"plan_details"});
+            if let Some((ref p, ref u)) = topic {
+                resource["topic_project"] = json!(p);
+                resource["topic_instance"] = json!(u);
+            }
+            let waiting = call.ask("question", &resource, question.clone())?;
             if let Some(req_id) = waiting["request"].as_str() {
                 matters::record_proposal_outcome(
                     call.db,
@@ -227,13 +230,25 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
                     matters::ProposalOutcome::Clarifying {
                         request_id: req_id.to_owned(),
                         question,
-                        project: None,
+                        project: topic,
                     },
                 )?;
             }
             Ok(waiting)
         }
         Preview::Unavailable(reason) => {
+            let topic = matters::resolve_project_from_args(call.db, call.args);
+            let mut resource = json!({"kind":"plan"});
+            if let Some((ref p, ref u)) = topic {
+                resource["topic_project"] = json!(p);
+                resource["topic_instance"] = json!(u);
+            } else if let Some(raw_p) = call.args["project"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                resource["unresolved_topic_project"] = json!(raw_p);
+            }
             let matter = matters::record_proposal_outcome(
                 call.db,
                 call.turn,
@@ -241,7 +256,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
                 call.args,
                 matters::ProposalOutcome::Failed {
                     reason,
-                    project: None,
+                    project: topic,
                 },
             )?;
             let mut body = json!({"state":"unavailable","reason":reason});
@@ -249,9 +264,101 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
                 body["matter_id"] = m["matter_id"].clone();
                 body["matter_revision"] = m["revision"].clone();
             }
-            call.record(&json!({"kind":"plan"}), body)
+            call.record(&resource, body)
         }
     }
+}
+
+fn request_project_scope(db: &Connection, identity: &str, r: &Value) -> Option<(String, String)> {
+    if let (Some(p), Some(u)) = (
+        r["effect"]["target"]["project"].as_str(),
+        r["effect"]["target"]["instance"].as_str(),
+    ) {
+        return Some((p.to_owned(), u.to_owned()));
+    }
+    if let (Some(p), Some(u)) = (
+        r["resource"]["project"].as_str(),
+        r["resource"]["instance"].as_str(),
+    ) {
+        return Some((p.to_owned(), u.to_owned()));
+    }
+    if let (Some(p), Some(u)) = (
+        r["resource"]["topic_project"].as_str(),
+        r["resource"]["topic_instance"].as_str(),
+    ) {
+        return Some((p.to_owned(), u.to_owned()));
+    }
+    if let Some(req_id) = r["id"].as_str() {
+        if let Ok(Some(m)) = matters::read_matter_by_request(db, identity, req_id) {
+            if let (Some(p), Some(u)) = (m["project"].as_str(), m["instance"].as_str()) {
+                return Some((p.to_owned(), u.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+fn request_available_actions(db: &Connection, identity: &str, r: &Value) -> Vec<&'static str> {
+    let stale_proj = request_project_scope(db, identity, r)
+        .is_some_and(|(p, u)| lookup::project_ref(db, &p, &u).is_err());
+    let expired = r["expires_ms"].as_i64().unwrap_or_default() <= now_ms();
+    match r["state"].as_str() {
+        Some("pending" | "deferred" | "executing") if !expired => {
+            if stale_proj {
+                vec!["status", "withdraw"]
+            } else {
+                vec!["status", "continue", "withdraw"]
+            }
+        }
+        _ => vec!["status"],
+    }
+}
+
+fn format_request_status(db: &Connection, identity: &str, r: &Value) -> Result<Value> {
+    let actions = request_available_actions(db, identity, r);
+    let proj_scope = request_project_scope(db, identity, r);
+    let mut out = json!({
+        "state": "verified",
+        "kind": r["kind"],
+        "request": r["id"],
+        "revision": r["revision"],
+        "status": r["state"],
+        "available_actions": actions,
+    });
+    if let Some((p, u)) = proj_scope {
+        out["project"] = json!(p);
+        if lookup::project_ref(db, &p, &u).is_err() {
+            out["stale_project_instance"] = json!(true);
+        }
+    }
+    if r["kind"] == "plan" {
+        out["completed"] = json!(summary(db, field(r, "id")?)?.len());
+        if r["state"] == "done" && r["receipt"]["result"].is_object() {
+            out["result"] = r["receipt"]["result"].clone();
+        }
+    } else if r["kind"] == "question" {
+        out["question"] = r["question"].clone();
+    }
+    Ok(out)
+}
+
+fn check_scope_against_live_project(
+    item_scope: Option<&(String, String)>,
+    want_project: Option<&(String, String)>,
+) -> std::result::Result<(), &'static str> {
+    let Some((want_p, want_u)) = want_project else {
+        return Ok(());
+    };
+    let Some((got_p, got_u)) = item_scope else {
+        return Err("conflicting_follow_scope");
+    };
+    if people::fold(got_p) != people::fold(want_p) {
+        return Err("conflicting_follow_scope");
+    }
+    if got_u != want_u {
+        return Err("stale_project_instance");
+    }
+    Ok(())
 }
 
 pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
@@ -269,9 +376,16 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     if !call.secretary() {
         return invalid("secretary_required");
     }
+    expire(call.db)?;
     let identity = field(&call.turn["to"], "identity")?;
     let action = field(call.args, "action")?;
-    let id = call
+    if !matches!(
+        action,
+        "status" | "matters" | "continue" | "withdraw" | "dismiss"
+    ) {
+        return invalid("invalid_follow_action");
+    }
+    let req_id = call
         .args
         .get("request")
         .filter(|v| !v.is_null())
@@ -314,149 +428,543 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
         let out = matters::list_for_follow(call.db, identity, matter_id, project, status_filter)?;
         return call.record(&json!({"kind":"open_matters"}), out);
     }
-    if action == "dismiss" {
-        let Some(mid) = matter_id else {
-            return invalid("missing_matter_id");
-        };
-        let out = matters::dismiss(call.db, identity, mid, expected_revision)?;
-        return call.record(&json!({"kind":"open_matters"}), out);
-    }
 
-    if action == "status" {
-        if let Some(mid) = matter_id {
-            let out = matters::list_for_follow(call.db, identity, Some(mid), project, Some("all"))?;
-            if out["open"].as_array().is_none_or(Vec::is_empty)
-                && out["recent_done"].as_array().is_none_or(Vec::is_empty)
-                && out["closed"].as_array().is_none_or(Vec::is_empty)
-            {
+    // Resolve explicit project filter consistently across dismiss, status, continue, and withdraw.
+    let want_project: Option<(String, String)> = match project {
+        None => None,
+        Some(raw_p) => match matters::match_live_project(call.db, raw_p)? {
+            matters::LiveProjectMatch::Exact(name, uid) => Some((name, uid)),
+            matters::LiveProjectMatch::Ambiguous(options) => {
                 return call.record(
                     &json!({"kind":"open_matters"}),
-                    json!({"state":"unavailable","reason":"unknown_open_matter"}),
+                    json!({
+                        "state": "ambiguous_target",
+                        "reason": "ambiguous_project_reference",
+                        "options": options,
+                    }),
                 );
             }
-            return call.record(&json!({"kind":"open_matters"}), out);
-        }
-        if let Some(req_id) = id {
-            let target = call
-                .db
-                .query_row(
-                    &format!("{REQUEST} WHERE identity=?1 AND kind='plan' AND id=?2 ORDER BY seq DESC LIMIT 1"),
-                    params![identity, req_id],
-                    read,
-                )
-                .optional()?;
-            let Some(r) = target else {
+            matters::LiveProjectMatch::NotFound => {
+                let had_historical: bool = database::has_table(call.db, "chat_open_matters")?
+                    && call.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_open_matters WHERE identity=?1 AND lower(coalesce(project,''))=lower(?2))",
+                        params![identity, raw_p.trim()],
+                        |r| r.get(0),
+                    )?;
+                let reason = if had_historical {
+                    "stale_project_instance"
+                } else {
+                    "project_not_found"
+                };
                 return call.record(
-                    &json!({"kind":"plan"}),
-                    json!({"state":"unavailable","reason":"no_plan"}),
+                    &json!({"kind":"open_matters"}),
+                    json!({"state":"unavailable","reason":reason,"project":raw_p}),
                 );
-            };
-            let mut out = json!({
-                "state":"verified",
-                "request":r["id"],
-                "revision":r["revision"],
-                "status":r["state"],
-                "completed":summary(call.db,field(&r,"id")?)?.len(),
-            });
-            if r["state"] == "done" && r["receipt"]["result"].is_object() {
-                out["result"] = r["receipt"]["result"].clone();
             }
-            return call.record(&json!({"kind":"plan_status"}), out);
-        }
-        let target = call
+        },
+    };
+
+    // Intersect explicit `matter_id` and `request` if both are supplied.
+    let explicit_matter = match matter_id {
+        Some(mid) => Some(
+            matters::read_matter_by_id(call.db, identity, mid)?
+                .ok_or_else(|| Error::NotFound("unknown_open_matter".into()))?,
+        ),
+        None => None,
+    };
+    let explicit_request = match req_id {
+        Some(rid) => call
             .db
             .query_row(
-                &format!("{REQUEST} WHERE session=?1 AND kind='plan' ORDER BY seq DESC LIMIT 1"),
-                params![call.session()],
+                &format!(
+                    "{REQUEST} WHERE identity=?1 AND kind IN ('plan','question') AND id=?2 ORDER BY seq DESC LIMIT 1"
+                ),
+                params![identity, rid],
                 read,
             )
-            .optional()?
-            .or_else(|| {
-                call.db
-                    .query_row(
-                        &format!("{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC LIMIT 1"),
-                        params![identity],
-                        read,
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-            });
-        let latest_plan_ms = target
-            .as_ref()
-            .and_then(|r| r["created_ms"].as_i64())
-            .unwrap_or(0);
-        if let Some(open_matter) =
-            matters::latest_unapproved_open(call.db, identity, latest_plan_ms)?
-        {
-            let mut out = json!({
-                "state": "verified",
-                "kind": "open_matter",
-                "matter": open_matter,
-            });
-            if let Some(r) = target {
-                out["latest_plan"] = json!({
-                    "request": r["id"],
-                    "revision": r["revision"],
-                    "status": r["state"],
-                });
-            }
-            return call.record(&json!({"kind":"open_matters"}), out);
-        }
-        let Some(r) = target else {
-            return call.record(
-                &json!({"kind":"plan"}),
-                json!({"state":"unavailable","reason":"no_plan"}),
-            );
-        };
-        let mut out = json!({
-            "state":"verified",
-            "request":r["id"],
-            "revision":r["revision"],
-            "status":r["state"],
-            "completed":summary(call.db,field(&r,"id")?)?.len(),
-        });
-        if r["state"] == "done" && r["receipt"]["result"].is_object() {
-            out["result"] = r["receipt"]["result"].clone();
-        }
-        return call.record(&json!({"kind":"plan_status"}), out);
-    }
-
-    let target = call
-        .db
-        .query_row(
-            &format!("{REQUEST} WHERE session=?1 AND kind='plan' AND (?2 IS NULL OR id=?2) ORDER BY seq DESC LIMIT 1"),
-            params![call.session(), id],
-            read,
-        )
-        .optional()?;
-    let Some(r) = target else {
+            .optional()?,
+        None => None,
+    };
+    if req_id.is_some() && explicit_request.is_none() {
         return call.record(
             &json!({"kind":"plan"}),
             json!({"state":"unavailable","reason":"no_plan"}),
         );
-    };
-    match action {
-        "withdraw" | "continue"
-            if matches!(
-                r["state"].as_str(),
-                Some("pending" | "deferred" | "executing")
-            ) =>
-        {
-            // Route to the original decision. Neither its answer nor any
-            // change of business state comes from the model.
-            let id = field(&r, "id")?;
-            if r["state"] == "deferred" {
-                call.db
-                    .execute("UPDATE chat_requests SET state='pending' WHERE id=?", [id])?;
-            }
-            call.record(
-                &json!({"kind":"plan_status"}),
-                json!({"state":"pending_decision","request":id,"action":action}),
-            )
-        }
-        _ => invalid("inactive_chat_request"),
     }
+    if let (Some(m), Some(rid)) = (&explicit_matter, req_id) {
+        if m["request_id"].as_str() != Some(rid) {
+            return call.record(
+                &json!({"kind":"open_matters"}),
+                json!({"state":"unavailable","reason":"conflicting_follow_target"}),
+            );
+        }
+    }
+    if let Some(m) = &explicit_matter {
+        let m_scope = match (m["project"].as_str(), m["instance"].as_str()) {
+            (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
+            _ => None,
+        };
+        if let Err(reason) =
+            check_scope_against_live_project(m_scope.as_ref(), want_project.as_ref())
+        {
+            if action == "dismiss" {
+                return conflict(reason);
+            }
+            return call.record(
+                &json!({"kind":"open_matters"}),
+                json!({"state":"unavailable","reason":reason}),
+            );
+        }
+        if let Some(exp_rev) = expected_revision {
+            if m["revision"].as_i64() != Some(exp_rev) {
+                return conflict("stale_matter_revision");
+            }
+        }
+    }
+    if let Some(r) = &explicit_request {
+        let r_scope = request_project_scope(call.db, identity, r);
+        if let Err(reason) =
+            check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref())
+        {
+            return call.record(
+                &json!({"kind":"plan"}),
+                json!({"state":"unavailable","reason":reason}),
+            );
+        }
+        if explicit_matter.is_none() {
+            if let Some(exp_rev) = expected_revision {
+                if r["revision"].as_i64() != Some(exp_rev) {
+                    return conflict("stale_request_revision");
+                }
+            }
+        }
+    }
+
+    if action == "dismiss" {
+        if let Some(mid) = matter_id {
+            let out = matters::dismiss(
+                call.db,
+                identity,
+                mid,
+                want_project.as_ref(),
+                expected_revision,
+            )?;
+            return call.record(&json!({"kind":"open_matters"}), out);
+        }
+        let candidates =
+            matters::active_open_matters_in_scope(call.db, identity, want_project.as_ref())?;
+        if candidates.is_empty() {
+            return invalid("missing_matter_id");
+        }
+        let options: Vec<Value> = candidates
+            .iter()
+            .take(8)
+            .map(|m| matters::format_for_model(call.db, m))
+            .collect();
+        return call.record(
+            &json!({"kind":"open_matters"}),
+            json!({
+                "state": "ambiguous_target",
+                "reason": "select_matter_to_dismiss",
+                "options": options,
+            }),
+        );
+    }
+
+    // Explicit `matter_id` or `request` handled uniformly for `status`, `continue`, and `withdraw`.
+    if let Some(m) = explicit_matter {
+        if action == "status" {
+            let out = matters::list_for_follow(
+                call.db,
+                identity,
+                m["matter_id"].as_str(),
+                m["project"].as_str(),
+                Some("all"),
+            )?;
+            return call.record(&json!({"kind":"open_matters"}), out);
+        }
+        // `continue` or `withdraw` on an explicit `matter_id`
+        if let (Some(p), Some(u)) = (m["project"].as_str(), m["instance"].as_str()) {
+            if lookup::project_ref(call.db, p, u).is_err() && action == "continue" {
+                return call.record(
+                    &json!({"kind":"open_matters"}),
+                    json!({
+                        "state": "unavailable",
+                        "reason": "stale_project_instance",
+                        "matter_id": m["matter_id"],
+                        "available_actions": ["status", "dismiss"],
+                    }),
+                );
+            }
+        }
+        if let Some(linked_rid) = m["request_id"].as_str() {
+            if let Some(r) = call
+                .db
+                .query_row(
+                    &format!("{REQUEST} WHERE identity=?1 AND id=?2"),
+                    params![identity, linked_rid],
+                    read,
+                )
+                .optional()?
+            {
+                if matches!(
+                    r["state"].as_str(),
+                    Some("pending" | "deferred" | "executing")
+                ) {
+                    if r["state"] == "deferred" {
+                        call.db.execute(
+                            "UPDATE chat_requests SET state='pending' WHERE id=?",
+                            [linked_rid],
+                        )?;
+                    }
+                    return call.record(
+                        &json!({"kind":"plan_status"}),
+                        json!({
+                            "state": "pending_decision",
+                            "kind": r["kind"],
+                            "request": linked_rid,
+                            "matter_id": m["matter_id"],
+                            "action": action,
+                            "available_actions": request_available_actions(call.db, identity, &r),
+                        }),
+                    );
+                }
+            }
+        }
+        return match m["state"].as_str() {
+            Some("open" | "waiting_decision") if action == "continue" => call.record(
+                &json!({"kind":"open_matters"}),
+                json!({
+                    "state": "verified",
+                    "kind": "open_matter",
+                    "action": "continue",
+                    "matter": matters::format_for_model(call.db, &m),
+                }),
+            ),
+            Some("open" | "waiting_decision") => call.record(
+                &json!({"kind":"open_matters"}),
+                json!({
+                    "state": "unavailable",
+                    "reason": "no_active_request_use_dismiss",
+                    "matter_id": m["matter_id"],
+                    "available_actions": matters::available_actions_for_matter(call.db, &m),
+                }),
+            ),
+            Some("done") => call.record(
+                &json!({"kind":"open_matters"}),
+                json!({
+                    "state": "unavailable",
+                    "reason": "already_completed",
+                    "matter_id": m["matter_id"],
+                    "available_actions": ["status"],
+                }),
+            ),
+            _ => call.record(
+                &json!({"kind":"open_matters"}),
+                json!({
+                    "state": "unavailable",
+                    "reason": "inactive_open_matter",
+                    "matter_id": m["matter_id"],
+                    "available_actions": ["status"],
+                }),
+            ),
+        };
+    }
+
+    if let Some(r) = explicit_request {
+        if action == "status" {
+            let out = format_request_status(call.db, identity, &r)?;
+            return call.record(&json!({"kind":"plan_status"}), out);
+        }
+        let r_scope = request_project_scope(call.db, identity, &r);
+        if action == "continue"
+            && r_scope
+                .as_ref()
+                .is_some_and(|(p, u)| lookup::project_ref(call.db, p, u).is_err())
+        {
+            return call.record(
+                &json!({"kind":"plan"}),
+                json!({
+                    "state": "unavailable",
+                    "reason": "stale_project_instance",
+                    "request": r["id"],
+                    "available_actions": ["status", "withdraw"],
+                }),
+            );
+        }
+        return match r["state"].as_str() {
+            Some("pending" | "deferred" | "executing") => {
+                let rid = field(&r, "id")?;
+                if r["state"] == "deferred" {
+                    call.db
+                        .execute("UPDATE chat_requests SET state='pending' WHERE id=?", [rid])?;
+                }
+                call.record(
+                    &json!({"kind":"plan_status"}),
+                    json!({
+                        "state": "pending_decision",
+                        "kind": r["kind"],
+                        "request": rid,
+                        "action": action,
+                        "available_actions": request_available_actions(call.db, identity, &r),
+                    }),
+                )
+            }
+            Some("done") => call.record(
+                &json!({"kind":"plan"}),
+                json!({
+                    "state": "unavailable",
+                    "reason": "already_completed",
+                    "request": r["id"],
+                    "available_actions": ["status"],
+                }),
+            ),
+            Some("expired") => call.record(
+                &json!({"kind":"plan"}),
+                json!({
+                    "state": "unavailable",
+                    "reason": "request_expired",
+                    "request": r["id"],
+                    "available_actions": ["status"],
+                }),
+            ),
+            _ => invalid("inactive_chat_request"),
+        };
+    }
+
+    // Omitted both `matter_id` and `request`: collect all active requests (`plan` and `question`)
+    // plus open matters strictly within `want_project` (or `identity` when `project` omitted).
+    // Never fall back to an unrelated project's latest plan!
+    let mut active_reqs = Vec::new();
+    let mut req_stmt = call.db.prepare(&format!(
+        "{REQUEST} WHERE identity=?1 AND kind IN ('plan','question') AND state IN ('pending','deferred','executing') ORDER BY seq DESC"
+    ))?;
+    let req_rows = req_stmt
+        .query_map([identity], read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut covered_req_ids = BTreeSet::new();
+    for r in req_rows {
+        let r_scope = request_project_scope(call.db, identity, &r);
+        if check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok() {
+            if let Some(rid) = r["id"].as_str() {
+                covered_req_ids.insert(rid.to_owned());
+            }
+            active_reqs.push(r);
+        }
+    }
+    let open_matters: Vec<Value> =
+        matters::active_open_matters_in_scope(call.db, identity, want_project.as_ref())?
+            .into_iter()
+            .filter(|m| {
+                m["request_id"]
+                    .as_str()
+                    .is_none_or(|rid| !covered_req_ids.contains(rid))
+            })
+            .collect();
+
+    if action == "status" && active_reqs.is_empty() {
+        let mut done_stmt = call.db.prepare(&format!(
+            "{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC LIMIT 24"
+        ))?;
+        let done_rows = done_stmt
+            .query_map([identity], read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(done_r) = done_rows.into_iter().find(|r| {
+            let r_scope = request_project_scope(call.db, identity, r);
+            check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok()
+        }) {
+            let done_ms = done_r["created_ms"].as_i64().unwrap_or(0);
+            let newest_open_ms = open_matters
+                .first()
+                .and_then(|m| m["updated_ms"].as_i64())
+                .unwrap_or(-1);
+            if done_ms > newest_open_ms {
+                let mut out = format_request_status(call.db, identity, &done_r)?;
+                if !open_matters.is_empty() {
+                    out["older_open_matters"] = json!(open_matters.len());
+                }
+                return call.record(&json!({"kind":"plan_status"}), out);
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    enum Candidate {
+        Req(Value),
+        Matter(Value),
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+    for m in &open_matters {
+        candidates.push(Candidate::Matter(m.clone()));
+    }
+    for r in &active_reqs {
+        candidates.push(Candidate::Req(r.clone()));
+    }
+
+    let mut status_ambiguous_options: Option<Vec<Value>> = None;
+    if candidates.len() > 1 {
+        let options: Vec<Value> = candidates
+            .iter()
+            .take(8)
+            .map(|c| match c {
+                Candidate::Matter(m) => matters::format_for_model(call.db, m),
+                Candidate::Req(r) => format_request_status(call.db, identity, r)
+                    .unwrap_or_else(|_| json!({"request": r["id"], "status": r["state"]})),
+            })
+            .collect();
+        if action == "status" {
+            status_ambiguous_options = Some(options);
+        } else {
+            return call.record(
+                &json!({"kind":"open_matters"}),
+                json!({
+                    "state": "ambiguous_target",
+                    "reason": "multiple_open_matters",
+                    "options": options,
+                }),
+            );
+        }
+    }
+
+    if let Some(single) = candidates.into_iter().next() {
+        return match single {
+            Candidate::Matter(m) => {
+                if action == "status" {
+                    let mut out = json!({
+                        "state": "verified",
+                        "kind": "open_matter",
+                        "matter": matters::format_for_model(call.db, &m),
+                    });
+                    if let Some(opts) = status_ambiguous_options {
+                        out["ambiguous"] = json!(true);
+                        out["options"] = json!(opts);
+                    }
+                    if want_project.is_none() {
+                        if let Some(done_r) = call
+                            .db
+                            .query_row(
+                                &format!(
+                                    "{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC LIMIT 1"
+                                ),
+                                [identity],
+                                read,
+                            )
+                            .optional()?
+                        {
+                            out["latest_plan"] = json!({
+                                "request": done_r["id"],
+                                "revision": done_r["revision"],
+                                "status": done_r["state"],
+                            });
+                        }
+                    }
+                    call.record(&json!({"kind":"open_matters"}), out)
+                } else if action == "continue" {
+                    if let (Some(p), Some(u)) = (m["project"].as_str(), m["instance"].as_str()) {
+                        if lookup::project_ref(call.db, p, u).is_err() {
+                            return call.record(
+                                &json!({"kind":"open_matters"}),
+                                json!({
+                                    "state": "unavailable",
+                                    "reason": "stale_project_instance",
+                                    "matter_id": m["matter_id"],
+                                    "available_actions": ["status", "dismiss"],
+                                }),
+                            );
+                        }
+                    }
+                    call.record(
+                        &json!({"kind":"open_matters"}),
+                        json!({
+                            "state": "verified",
+                            "kind": "open_matter",
+                            "action": "continue",
+                            "matter": matters::format_for_model(call.db, &m),
+                        }),
+                    )
+                } else {
+                    call.record(
+                        &json!({"kind":"open_matters"}),
+                        json!({
+                            "state": "unavailable",
+                            "reason": "no_active_request_use_dismiss",
+                            "matter_id": m["matter_id"],
+                            "available_actions": matters::available_actions_for_matter(call.db, &m),
+                        }),
+                    )
+                }
+            }
+            Candidate::Req(r) => {
+                if action == "status" {
+                    let out = format_request_status(call.db, identity, &r)?;
+                    call.record(&json!({"kind":"plan_status"}), out)
+                } else {
+                    let r_scope = request_project_scope(call.db, identity, &r);
+                    if action == "continue"
+                        && r_scope
+                            .as_ref()
+                            .is_some_and(|(p, u)| lookup::project_ref(call.db, p, u).is_err())
+                    {
+                        return call.record(
+                            &json!({"kind":"plan"}),
+                            json!({
+                                "state": "unavailable",
+                                "reason": "stale_project_instance",
+                                "request": r["id"],
+                                "available_actions": ["status", "withdraw"],
+                            }),
+                        );
+                    }
+                    let rid = field(&r, "id")?;
+                    if r["state"] == "deferred" {
+                        call.db.execute(
+                            "UPDATE chat_requests SET state='pending' WHERE id=?",
+                            [rid],
+                        )?;
+                    }
+                    call.record(
+                        &json!({"kind":"plan_status"}),
+                        json!({
+                            "state": "pending_decision",
+                            "kind": r["kind"],
+                            "request": rid,
+                            "action": action,
+                            "available_actions": request_available_actions(call.db, identity, &r),
+                        }),
+                    )
+                }
+            }
+        };
+    }
+
+    // Zero active/open items in scope: only `action == "status"` may inspect the latest
+    // completed/inactive plan strictly within `want_project` (never another project's plan).
+    if action == "status" {
+        let mut stmt = call.db.prepare(&format!(
+            "{REQUEST} WHERE identity=?1 AND kind='plan' ORDER BY seq DESC LIMIT 24"
+        ))?;
+        let rows = stmt
+            .query_map([identity], read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for r in rows {
+            if want_project.is_none()
+                && r["session"] != call.turn["session"]
+                && r["state"] != "done"
+            {
+                continue;
+            }
+            let r_scope = request_project_scope(call.db, identity, &r);
+            if check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok() {
+                let out = format_request_status(call.db, identity, &r)?;
+                return call.record(&json!({"kind":"plan_status"}), out);
+            }
+        }
+    }
+
+    call.record(
+        &json!({"kind":"plan"}),
+        json!({"state":"unavailable","reason":"no_plan"}),
+    )
 }
 
 pub(in crate::store::work::personal) fn cancel_pending(

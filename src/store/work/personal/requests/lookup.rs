@@ -38,20 +38,55 @@ pub(super) fn project_ref(db: &Connection, name: &str, uid: &str) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn needs_project_clarification(targets: &[Value]) -> bool {
+    targets.len() > 1
+        || targets
+            .first()
+            .is_some_and(|t| t["confirm_recreated"] == true)
+}
+
 impl Call<'_> {
     pub(super) fn targets(&self) -> Result<Vec<Value>> {
         let project = self.args["project"].as_str().unwrap_or("").trim();
         if project.is_empty() {
-            let prior=self.db.query_row("SELECT result->'source' FROM chat_calls WHERE session=? AND result->>'state' IN ('verified','done')
-                AND json_type(result,'$.source.project')='text' ORDER BY seq DESC LIMIT 1",[self.session()],|r|stored_json(r.get(0)?)).optional()?;
-            return match prior {
-                Some(p) => {
-                    project_ref(self.db, field(&p, "project")?, field(&p, "instance")?)?;
-                    Ok(vec![
-                        json!({"project":p["project"],"instance":p["instance"]}),
-                    ])
+            let ident = if self.secretary() {
+                self.turn["to"]["identity"].as_str()
+            } else {
+                None
+            };
+            return match matters::session_topic_project(self.db, self.session(), ident)? {
+                matters::TopicProject::Live {
+                    project, instance, ..
+                } => Ok(vec![json!({"project": project, "instance": instance})]),
+                matters::TopicProject::Stale { .. } | matters::TopicProject::Unresolved
+                    if self.secretary() =>
+                {
+                    let mut live = Vec::new();
+                    let mut stmt = self
+                        .db
+                        .prepare("SELECT project,uid FROM project_instances ORDER BY project")?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(r) = rows.next()? {
+                        if live.len() < 9 {
+                            live.push(json!({
+                                "project": r.get::<_, String>(0)?,
+                                "instance": r.get::<_, String>(1)?,
+                                "confirm_recreated": true,
+                            }));
+                        }
+                    }
+                    if live.is_empty() {
+                        invalid("project_reference_required")
+                    } else if live.len() > 8 {
+                        invalid("narrow_project_reference")
+                    } else {
+                        Ok(live)
+                    }
                 }
-                None => invalid("project_reference_required"),
+                matters::TopicProject::Stale { .. } => conflict("stale_project_instance"),
+                matters::TopicProject::Unresolved | matters::TopicProject::None => {
+                    invalid("project_reference_required")
+                }
             };
         }
         let needle = people::fold(project);
@@ -259,12 +294,20 @@ impl Call<'_> {
                 targets = visible;
             }
             if targets.is_empty() {
+                let mut res = json!({"view": topic});
+                if let Some(raw_p) = self.args["project"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    res["unresolved_topic_project"] = json!(raw_p);
+                }
                 return self.record(
-                    &json!({"view":topic}),
+                    &res,
                     json!({"state":"unavailable","reason":"no_visible_match"}),
                 );
             }
-            if targets.len() > 1 {
+            if needs_project_clarification(&targets) {
                 let names = targets
                     .iter()
                     .map(|p| p["project"].clone())
