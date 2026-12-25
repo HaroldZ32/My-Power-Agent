@@ -6,6 +6,7 @@ mod delivery;
 mod goal;
 mod inquiry;
 mod meeting;
+mod order;
 
 fn label(value: &Value) -> String {
     view::visible(text(value)).replace('\n', " ")
@@ -173,6 +174,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
         "delivery" => delivery::review(e, lines),
         "goal" => goal::review(e, lines),
+        "order" => order::review(e, lines),
         "assignment" => assignment::review(e, lines),
         "intake" => {
             lines.push(

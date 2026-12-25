@@ -261,20 +261,10 @@ impl ControlPlaneHandle {
             .as_str()
             .filter(|_| req["op"] != "whoami")
         {
-            let planning = matches!(
-                req["op"].as_str(),
-                Some(
-                    "chat_assignment"
-                        | "chat_import"
-                        | "chat_goal"
-                        | "chat_inquiry"
-                        | "chat_meeting"
-                        | "chat_coordination"
-                        | "chat_delivery"
-                        | "chat_staffing"
-                        | "chat_follow"
-                )
-            ) && scope.role == ServiceRole::Secretary
+            let planning = req["op"]
+                .as_str()
+                .is_some_and(|op| crate::store::is_personal_plan_tool(op) || op == "chat_follow")
+                && scope.role == ServiceRole::Secretary
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
@@ -313,7 +303,16 @@ impl ControlPlaneHandle {
             if !self.services.live(token) {
                 return Some(denied());
             }
-            let output = result.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}));
+            let output = result.unwrap_or_else(|e| {
+                let mut err = json!({"ok":false,"error":e.code()});
+                if e.code() == "chat_page_changed" {
+                    err["recovery_hint"] = json!(
+                        "re-run chat_lookup or chat_follow without cursor to load page 1 of the updated revision"
+                    );
+                    err["next_steps"] = json!(["omit_cursor_and_reload_first_page"]);
+                }
+                err
+            });
             if output["state"] == "waiting" || output["hard_stop_loop"] == true {
                 // Business decisions outlive the bounded provider session, and
                 // runaway identical no-progress loops stop immediately.

@@ -61,6 +61,7 @@ fn kind_from_tool(tool: &str) -> &'static str {
         "chat_assignment" => "assignment",
         "chat_import" => "intake",
         "chat_goal" => "goal",
+        "chat_order" => "order",
         "chat_inquiry" => "inquiry",
         "chat_meeting" => "meeting",
         "chat_coordination" => "coordination",
@@ -241,6 +242,17 @@ fn safe_effect_summary(effect: &Value) -> Value {
     let mut out = json!({"kind": kind});
     if let Some(proj) = effect["target"]["project"].as_str() {
         out["project"] = json!(proj);
+    }
+    if let Some(act) = effect["action"].as_str() {
+        out["action"] = json!(act);
+    }
+    if effect["work_order"].is_object() {
+        out["work_order"] = json!({
+            "id": effect["work_order"]["id"],
+            "kind": effect["work_order"]["kind"],
+            "state": effect["work_order"]["state"],
+            "version": effect["work_order"]["version"],
+        });
     }
     if effect["create"].is_number() {
         out["create"] = effect["create"].clone();

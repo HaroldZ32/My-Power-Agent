@@ -150,6 +150,18 @@ pub fn personal_chat_tools(
                 false,
             ));
             available.push(mcp_tool(
+                "chat_order",
+                "Propose a reviewable work-order operation on a project board. Supports action=cancel to cancel a single open work order (root goal or child subtask) after verifying project instance, active runs, order state, open child subtasks, and dependent orders. Supply order by exact order_id, 1-based displayed ordinal from the latest single-page progress view (e.g. '2' or '第二张'), or title substring, or omit order to select from open orders. Never modifies the board before local human approval, and never substitutes dismissing a personal matter, cancelling a meeting, or cancelling a delivery for cancelling a work order.",
+                &["action"],
+                json!({
+                    "action":{"type":"string","enum":["cancel"]},
+                    "project":{"type":"string","maxLength":256},
+                    "order":{"type":"string","maxLength":256},
+                    "note":{"type":"string","maxLength":500}
+                }),
+                false,
+            ));
+            available.push(mcp_tool(
                 "chat_inquiry",
                 "Propose one specific private message to the current project leader only if the user wants an inquiry and a verified chat_lookup attention or progress result this turn leaves the question unanswered. If a failure receipt explains it, report that instead. Supply a concise standalone question without quoting private context. For an immediate answer request one optional billable reply with immediate=true. No message is sent until the human reviews the exact recipient, text and cost.",
                 &["question"],
@@ -237,6 +249,33 @@ pub fn personal_chat_tools(
     let mut lookup_props = json!({
         "view": {"type": "string", "enum": views},
         "project": {"type": "string", "maxLength": 256},
+        "filter": {
+            "type": "string",
+            "enum": [
+                "all",
+                "queued",
+                "open",
+                "active",
+                "blocked",
+                "attention",
+                "decisions",
+                "goals",
+                "subtasks",
+                "draft",
+                "failed",
+                "waiting",
+                "user_review",
+                "leader_review",
+                "accepted",
+                "cancelled"
+            ],
+            "description": "Optional order stage/status filter on progress view (e.g. queued, open, blocked, draft, failed, cancelled)."
+        },
+        "order_id": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Optional exact order_id on progress or attention view to inspect single-order detail (scope, acceptance, queue_position, parent, open_children, dependent_orders, blockers, and cancellability)."
+        },
         "cursor": {
             "type": "object",
             "additionalProperties": false,
@@ -260,7 +299,7 @@ pub fn personal_chat_tools(
         lookup_props["harness"] = json!({"type": "string", "enum": ["pi", "codex", "dsh", "agy"], "description": "Optional harness filter for models view; triggers live read-only discovery for that harness."});
         lookup_props["discover"] = json!({"type": "boolean", "description": "Set true on models view to probe installed host models read-only without paid calls or creating profiles."});
         lookup_props["refresh"] = json!({"type": "boolean", "description": "Set true on models view to bypass cached discovery and re-probe hosts."});
-        lookup_props["query"] = json!({"type": "string", "maxLength": 128, "description": "Optional exact or colloquial model name to match on models view (e.g. 'GLM5.3 Flash' or 'fixture/glm-5.3-flash')."});
+        lookup_props["query"] = json!({"type": "string", "maxLength": 128, "description": "Optional keyword or model query on models, history, progress, or attention views."});
         lookup_props["model"] = json!({"type": "string", "maxLength": 128, "description": "Alias for query on models view."});
         lookup_props["account"] = json!({"type": "string", "maxLength": 128, "description": "Optional masked account alias (or 'host login') filter on models view; never silently falls back to another account."});
         lookup_props["effort"] = json!({"type": "string", "enum": ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "description": "Optional explicit effort constraint on models view; never silently downgraded."});
@@ -295,6 +334,7 @@ pub(super) enum PlanTool {
     Assignment,
     Import,
     Goal,
+    Order,
     Inquiry,
     Meeting,
     Coordination,
@@ -308,6 +348,7 @@ impl PlanTool {
             "chat_assignment" => Self::Assignment,
             "chat_import" => Self::Import,
             "chat_goal" => Self::Goal,
+            "chat_order" => Self::Order,
             "chat_inquiry" => Self::Inquiry,
             "chat_meeting" => Self::Meeting,
             "chat_coordination" => Self::Coordination,
@@ -316,6 +357,14 @@ impl PlanTool {
             _ => return None,
         })
     }
+}
+
+pub fn is_personal_plan_tool(name: &str) -> bool {
+    PlanTool::parse(name).is_some()
+}
+
+pub fn is_personal_chat_tool(name: &str) -> bool {
+    PersonalTool::parse(name).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,17 +676,36 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         work_action: Some("cancel"),
         director_proposal: Some("cancel"),
         actor: ActorScope::User0,
-        entrypoints: &["POST /api/v1/projects/{name}/work action=cancel", "director proposal cancel"],
-        object: "work_order(open) / project_queue",
+        entrypoints: &["POST /api/v1/projects/{name}/work action=cancel", "director proposal cancel", "chat_order action=cancel"],
+        object: "work_order(open)",
         queryable_fields: &["order_id", "version", "state", "phase", "hold", "approval", "children", "dependents"],
-        parameters: &["project", "order", "orders", "include_held", "include_awaiting_approval"],
-        constraints: "no active run, open non-closed order, atomic per-project batch clear",
+        parameters: &["project", "order", "note"],
+        constraints: "no active run, open non-closed order, no unfinished children",
         permission: "local user plan approval",
-        preview_fn: "plans::order::preview(cancel | clear_queue)",
-        execute_fn: "Store::work_tx(cancel | cancel.batch)",
+        preview_fn: "plans::order::preview(cancel)",
+        execute_fn: "Store::work_tx(cancel)",
         receipt: "work_log + chat_plan_steps + chat_requests.receipt",
-        home_route: HomeRoute::Planned { milestone: "M66-C2/C3", planned_tool: "chat_order" },
-        positive_case: "V4 single & 19-order batch queue cancel from home screen",
+        home_route: HomeRoute::Connected { tool: "chat_order", selector_field: Some("action"), selector_values: &["cancel"] },
+        positive_case: "tests/e2e/order_cancel_chat.py (single root goal & subtask cancel from home screen)",
+        negative_case: "tests/e2e/order_cancel_chat.py (refusal, active run, unfinished children, and stale drift leave zero unintended cancellations)",
+    },
+    UserActionSpec {
+        code: "O12.clear_queue",
+        group: "O12",
+        work_action: Some("cancel"),
+        director_proposal: None,
+        actor: ActorScope::User0,
+        entrypoints: &["POST /api/v1/projects/{name}/work action=cancel.batch"],
+        object: "project_queue",
+        queryable_fields: &["order_id", "version", "state", "phase", "hold", "approval", "children", "dependents"],
+        parameters: &["project", "orders", "include_held", "include_awaiting_approval"],
+        constraints: "server-computed full queue, atomic per-project batch clear, drift invalidation on claim/new order",
+        permission: "local user plan approval",
+        preview_fn: "plans::order::preview(clear_queue)",
+        execute_fn: "Store::work_tx(cancel.batch)",
+        receipt: "work_log + chat_plan_steps + chat_requests.receipt",
+        home_route: HomeRoute::Planned { milestone: "M66-C3", planned_tool: "chat_order" },
+        positive_case: "V4 19-order batch queue clear from home screen",
         negative_case: "V4 concurrent claim/new-order drift rolls back with zero cancellations",
     },
     UserActionSpec {
@@ -1808,6 +1876,22 @@ mod tests {
                 assert!(
                     matches!(name, "chat_question" | "chat_import"),
                     "tool `{name}` lacks safe_args field whitelist"
+                );
+            }
+
+            // Every advertised personal chat tool must be allowlisted in Pi, Codex, and AGY harness hooks.
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            for rel in [
+                "plugins/pi/extensions/agent-channel.js",
+                "plugins/codex/hooks/mpa-hook.mjs",
+                "plugins/agy/mpa-hook.mjs",
+            ] {
+                let src = std::fs::read_to_string(repo_root.join(rel))
+                    .unwrap_or_else(|e| panic!("failed reading {rel}: {e}"));
+                let quoted = format!("\"{name}\"");
+                assert!(
+                    src.contains(&quoted),
+                    "harness hook `{rel}` is missing advertised MCP tool `{name}` in CHANNEL_MCP_TOOLS"
                 );
             }
         }

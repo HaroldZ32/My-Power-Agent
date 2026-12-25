@@ -373,6 +373,70 @@ impl Call<'_> {
                     params![json!(existing).to_string(), self.key()],
                 )?;
             }
+            if matches!(resource["view"].as_str(), Some("progress" | "attention"))
+                && result["orders"].is_array()
+            {
+                if let (Some(proj), Some(inst)) =
+                    (result["project"].as_str(), result["instance"].as_str())
+                {
+                    let filt = result["filter"].as_str().unwrap_or("all");
+                    let offset = result["offset"].as_u64().unwrap_or(0);
+                    let mut existing: Vec<Value> = self
+                        .db
+                        .query_row(
+                            "SELECT body->'observed_orders' FROM personal_turns WHERE request_id=?",
+                            [self.key()],
+                            |r| r.get::<_, Option<String>>(0),
+                        )?
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default();
+                    let prior = existing
+                        .iter()
+                        .find(|e| e["project"] == proj && e["instance"] == inst)
+                        .cloned();
+                    let ambiguous = offset > 0
+                        || prior.as_ref().is_some_and(|prev| {
+                            prev["ordinal_ambiguous"] == true
+                                || prev["offset"].as_u64().unwrap_or(0) != offset
+                                || prev["filter"].as_str().unwrap_or("all") != filt
+                        });
+                    let items: Vec<Value> = result["orders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(idx, row)| {
+                            json!({
+                                "ordinal": idx + 1,
+                                "order_id": row["order_id"],
+                                "version": row["version"],
+                                "state": row["state"],
+                                "phase": row["phase"],
+                                "queue_position": row["queue_position"],
+                            })
+                        })
+                        .collect();
+                    existing.retain(|e| !(e["project"] == proj && e["instance"] == inst));
+                    existing.push(json!({
+                        "project": proj,
+                        "instance": inst,
+                        "board_version": result["version"],
+                        "filter": filt,
+                        "offset": offset,
+                        "sort_order": result["sort_order"],
+                        "ordinal_ambiguous": ambiguous,
+                        "items": items,
+                    }));
+                    if existing.len() > 16 {
+                        let drop = existing.len() - 16;
+                        existing.drain(0..drop);
+                    }
+                    self.db.execute(
+                        "UPDATE personal_turns SET body=json_set(body,'$.observed_orders',json(?)) WHERE request_id=?",
+                        params![json!(existing).to_string(), self.key()],
+                    )?;
+                }
+            }
         }
         Ok(result)
     }
@@ -992,6 +1056,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "max_calls",
             "minutes",
         ],
+        "chat_order" => &["action", "project", "order"],
         "chat_meeting" => &["action", "project", "goal", "meeting", "choice"],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[
