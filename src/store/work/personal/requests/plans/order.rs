@@ -338,20 +338,26 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value) -> Result<Preview> {
             })
         })
     });
-    let dependent_orders: Vec<Value> = b
+    const IMPACT_CAP: usize = 24;
+    let all_dependents: Vec<&Order> = b
         .orders
         .iter()
         .filter(|dep| {
             !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
                 && dep.depends_on.iter().any(|d| d == &o.id)
         })
+        .collect();
+    let dependent_orders_total = all_dependents.len();
+    let dependent_orders: Vec<Value> = all_dependents
+        .into_iter()
+        .take(IMPACT_CAP)
         .map(|dep| {
             json!({
                 "id": dep.id,
                 "version": dep.version,
                 "state": dep.state,
                 "owner": dep.owner,
-                "outcome": dep.outcome,
+                "outcome": dep.outcome.chars().take(96).collect::<String>(),
             })
         })
         .collect();
@@ -398,6 +404,8 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value) -> Result<Preview> {
             "parent_order": parent_order,
             "wakes_parent": o.parent.is_some(),
             "dependent_orders": dependent_orders,
+            "dependent_orders_total": dependent_orders_total,
+            "dependent_orders_truncated": dependent_orders_total > IMPACT_CAP,
             "closed_children_count": closed_children_count,
             "active_goal_grant": active_goal_grant,
         },

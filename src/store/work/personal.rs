@@ -7702,5 +7702,145 @@ mod tests {
             expected_ids[2]
         );
         assert_eq!(child_card["effect"]["impact"]["wakes_parent"], true);
+        finish(
+            &s.db,
+            &json!({"request_id": "c2-guards", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": child_prop["request"], "revision": child_prop["revision"], "decision": "cancel"}),
+        )
+        .unwrap();
+
+        // Add two more orders on beta first so beta has 3 open orders (1 SHARED-TITLE-01, 2 BETA-KW-*)
+        {
+            let tx = s.db.transaction().unwrap();
+            for k in 2..=3 {
+                let pb = Store::query_project(&tx, "beta").unwrap().unwrap();
+                Store::work_tx(
+                    &tx,
+                    "beta",
+                    "0",
+                    &json!({"action": "create", "version": Board::load(&tx, &pb).unwrap().version, "request_id": format!("beta-extra-{k}"), "outcome": format!("BETA-KW-{k}"), "scope": "s", "acceptance": "a"}),
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        // Same-turn keyword `query` switch marks ordinal_ambiguous=true (refusing blind ordinal cancellation),
+        // and single-order detail with 300 open children stays well within the 24 KiB record cap!
+        let mut t_rel = message(&s.db, "c1-query-and-300-children");
+        t_rel["text"] = json!("校验同轮关键词切换与多子单详情体积上限");
+        begin(&s.db, &t_rel).unwrap();
+        launch_round(&s.db, "c1-query-and-300-children", Some(0)).unwrap();
+
+        // First progress lookup on beta (`query: "SHARED"`) prompts for session read permission
+        let ask_beta = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "beta", "view": "progress", "query": "SHARED"}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ask_beta["request"], "revision": ask_beta["revision"], "decision": "session"}),
+        )
+        .unwrap();
+        launch_round(&s.db, "c1-query-and-300-children", Some(1)).unwrap();
+
+        // Second progress lookup on beta in the same turn with a DIFFERENT `query` ("BETA-KW"):
+        requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "actor": actor, "attempt": 2, "tool": "chat_lookup", "args": {"project": "beta", "view": "progress", "query": "BETA-KW"}}),
+        )
+        .unwrap();
+        // Now ordinal "第二张" on beta MUST clarify (`kind == "question"`) rather than proposing a plan card (`kind == "plan"`)!
+        let kw_ambig = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "actor": actor, "attempt": 2, "tool": "chat_order", "args": {"action": "cancel", "project": "beta", "order": "第二张"}}),
+        )
+        .unwrap();
+        assert_eq!(kw_ambig["state"], "waiting");
+        let kw_req = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": kw_ambig["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            kw_req["kind"], "question",
+            "changing query must trigger clarification rather than silent ordinal plan: {kw_req}"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "c1-query-and-300-children", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": kw_ambig["request"], "revision": kw_ambig["revision"], "decision": "cancel"}),
+        )
+        .unwrap();
+
+        // Seed 300 open child subtasks on alpha under expected_ids[2] and inspect `order_id` detail!
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let b = Board::load(&tx, &p).unwrap();
+            let member_id = b.seats.keys().find(|k| *k != &leader_id).unwrap().clone();
+            for c_idx in 0..299 {
+                let p_cur = Store::query_project(&tx, "alpha").unwrap().unwrap();
+                let v_cur = Board::load(&tx, &p_cur).unwrap().version;
+                Store::work_tx(
+                    &tx,
+                    "alpha",
+                    &leader_id,
+                    &json!({
+                        "action": "create",
+                        "version": v_cur,
+                        "request_id": format!("bulk-sub-{c_idx}"),
+                        "parent": expected_ids[2],
+                        "owner": member_id,
+                        "outcome": format!("SUB-{c_idx:03}"),
+                        "scope": format!("sub-scope-{c_idx}"),
+                        "acceptance": "a",
+                    }),
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let mut t_big = message(&s.db, "c1-300-children-detail");
+        t_big["text"] = json!("查看有 300 张子单的根目标详情");
+        begin(&s.db, &t_big).unwrap();
+        launch_round(&s.db, "c1-300-children-detail", Some(0)).unwrap();
+        let big_detail = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-300-children-detail", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "order_id": expected_ids[2]}}),
+        )
+        .unwrap();
+        assert_eq!(big_detail["found"], true);
+        assert_eq!(big_detail["order"]["open_children_count"], 300);
+        assert_eq!(big_detail["order"]["open_children_truncated"], true);
+        assert_eq!(
+            big_detail["order"]["open_children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            24
+        );
+        assert_eq!(big_detail["truncated"], true);
+        assert_eq!(
+            big_detail["truncation_reason"],
+            "relationship_preview_limit"
+        );
+        assert!(big_detail.to_string().len() < 12_288);
     }
 }

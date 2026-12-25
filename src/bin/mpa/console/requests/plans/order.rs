@@ -69,6 +69,9 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     }
     let deps = items(&impact["dependent_orders"]);
     if !deps.is_empty() {
+        let dep_total = impact["dependent_orders_total"]
+            .as_u64()
+            .unwrap_or(deps.len() as u64);
         let dep_summary = deps
             .iter()
             .take(6)
@@ -76,9 +79,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(format!(
-            "{} ({})  {dep_summary}",
+            "{} ({dep_total})  {dep_summary}",
             tr("Dependent orders blocked", "受影响依赖工单"),
-            deps.len(),
         ));
     }
     if impact["active_goal_grant"].is_object() {

@@ -1538,24 +1538,48 @@ impl Call<'_> {
             } else {
                 Value::Null
             };
-            let open_children: Vec<String> = board
+            const REL_CAP: usize = 24;
+            let open_children_all: Vec<&str> = board
                 .orders
                 .iter()
                 .filter(|c| {
                     c.parent.as_deref() == Some(o.id.as_str())
                         && !matches!(c.state.as_str(), "ACCEPTED" | "CANCELLED")
                 })
-                .map(|c| c.id.clone())
+                .map(|c| c.id.as_str())
                 .collect();
-            let dependent_orders: Vec<String> = board
+            let dependent_orders_all: Vec<&str> = board
                 .orders
                 .iter()
                 .filter(|d| {
                     !matches!(d.state.as_str(), "ACCEPTED" | "CANCELLED")
                         && d.depends_on.iter().any(|dep| dep == &o.id)
                 })
-                .map(|d| d.id.clone())
+                .map(|d| d.id.as_str())
                 .collect();
+            let open_children_count = open_children_all.len();
+            let dependent_orders_count = dependent_orders_all.len();
+            let depends_on_count = o.depends_on.len();
+            let meetings_count = o.meeting_waits.len();
+            let open_children: Vec<&str> = open_children_all.into_iter().take(REL_CAP).collect();
+            let dependent_orders: Vec<&str> =
+                dependent_orders_all.into_iter().take(REL_CAP).collect();
+            let depends_on: Vec<&str> = o
+                .depends_on
+                .iter()
+                .take(REL_CAP)
+                .map(String::as_str)
+                .collect();
+            let meetings: Vec<&str> = o
+                .meeting_waits
+                .iter()
+                .take(REL_CAP)
+                .map(String::as_str)
+                .collect();
+            let rel_truncated = open_children_count > REL_CAP
+                || dependent_orders_count > REL_CAP
+                || depends_on_count > REL_CAP
+                || meetings_count > REL_CAP;
             let cancel_blocker = super::plans::order::order_cancel_blocker(
                 p,
                 board,
@@ -1581,18 +1605,46 @@ impl Call<'_> {
                 "hold": o.hold,
                 "approval": o.approval,
                 "blockers": act.blockers,
-                "depends_on": o.depends_on,
+                "depends_on": depends_on,
+                "depends_on_count": depends_on_count,
+                "depends_on_truncated": depends_on_count > REL_CAP,
                 "open_children": open_children,
-                "open_children_count": open_children.len(),
+                "open_children_count": open_children_count,
+                "open_children_truncated": open_children_count > REL_CAP,
                 "dependent_orders": dependent_orders,
-                "dependent_orders_count": dependent_orders.len(),
-                "meetings": o.meeting_waits,
+                "dependent_orders_count": dependent_orders_count,
+                "dependent_orders_truncated": dependent_orders_count > REL_CAP,
+                "meetings": meetings,
+                "meetings_count": meetings_count,
+                "meetings_truncated": meetings_count > REL_CAP,
                 "updated_ms": activity.updated.get(&o.id),
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            let mut brief_line = json!({
+                "kind": "order",
+                "order_id": o.id,
+                "order_kind": detail["order_kind"],
+                "parent": o.parent,
+                "queue_position": idx + 1,
+                "version": o.version,
+                "title": clean_text(&o.outcome, 96),
+                "phase": act.phase,
+                "state": o.state,
+                "next": act.next,
+                "owner": detail["owner"],
+                "owner_name": detail["owner_name"],
+                "actor": act.actor,
+                "blockers": act.blockers,
+                "open_children_count": open_children_count,
+                "dependent_orders_count": dependent_orders_count,
+                "cancellable": cancel_blocker.is_none(),
+                "cancel_blocker": cancel_blocker,
+            });
             if self.secretary() && act.phase == "failed" {
-                detail["failure_receipt"] = failure(self.db, project, uid, o)?;
+                let f = failure(self.db, project, uid, o)?;
+                detail["failure_receipt"] = f.clone();
+                brief_line["failure_receipt"] = f;
             }
             return Ok(json!({
                 "project": project,
@@ -1603,13 +1655,13 @@ impl Call<'_> {
                 "topic": topic,
                 "found": true,
                 "order_id": target_oid,
-                "order": detail.clone(),
+                "order": detail,
                 "board_total": board.orders.len(),
                 "total": 1,
                 "shown": 1,
-                "truncated": false,
-                "truncation_reason": Value::Null,
-                "lines": [project_header, detail],
+                "truncated": rel_truncated,
+                "truncation_reason": if rel_truncated { json!("relationship_preview_limit") } else { Value::Null },
+                "lines": [project_header, brief_line],
             }));
         }
 

@@ -221,7 +221,9 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "revoked_director_entries": effect["revoked"],
         "roots_affected": effect["roots"],
         "excluded": effect["exclude"],
-        "dependents_count": entries(&effect["impact"]["dependent_orders"]).len(),
+        "dependents_count": effect["impact"]["dependent_orders_total"]
+            .as_u64()
+            .unwrap_or_else(|| entries(&effect["impact"]["dependent_orders"]).len() as u64),
         "wakes_parent": effect["impact"]["wakes_parent"],
     });
 

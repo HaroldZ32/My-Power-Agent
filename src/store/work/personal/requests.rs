@@ -379,8 +379,14 @@ impl Call<'_> {
                 if let (Some(proj), Some(inst)) =
                     (result["project"].as_str(), result["instance"].as_str())
                 {
+                    let view_topic = resource["view"].as_str().unwrap_or("progress");
                     let filt = result["filter"].as_str().unwrap_or("all");
                     let offset = result["offset"].as_u64().unwrap_or(0);
+                    let query_digest = self
+                        .args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .map(|q| sha256_hex(&people::fold(q)));
                     let mut existing: Vec<Value> = self
                         .db
                         .query_row(
@@ -394,12 +400,6 @@ impl Call<'_> {
                         .iter()
                         .find(|e| e["project"] == proj && e["instance"] == inst)
                         .cloned();
-                    let ambiguous = offset > 0
-                        || prior.as_ref().is_some_and(|prev| {
-                            prev["ordinal_ambiguous"] == true
-                                || prev["offset"].as_u64().unwrap_or(0) != offset
-                                || prev["filter"].as_str().unwrap_or("all") != filt
-                        });
                     let items: Vec<Value> = result["orders"]
                         .as_array()
                         .into_iter()
@@ -416,12 +416,33 @@ impl Call<'_> {
                             })
                         })
                         .collect();
+                    let curr_ids: Vec<&str> = items
+                        .iter()
+                        .filter_map(|i| i["order_id"].as_str())
+                        .collect();
+                    let ambiguous = offset > 0
+                        || prior.as_ref().is_some_and(|prev| {
+                            let prev_ids: Vec<&str> = prev["items"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|i| i["order_id"].as_str())
+                                .collect();
+                            prev["ordinal_ambiguous"] == true
+                                || prev["topic"].as_str().unwrap_or("progress") != view_topic
+                                || prev["offset"].as_u64().unwrap_or(0) != offset
+                                || prev["filter"].as_str().unwrap_or("all") != filt
+                                || prev["query_digest"].as_str() != query_digest.as_deref()
+                                || prev_ids != curr_ids
+                        });
                     existing.retain(|e| !(e["project"] == proj && e["instance"] == inst));
                     existing.push(json!({
                         "project": proj,
                         "instance": inst,
+                        "topic": view_topic,
                         "board_version": result["version"],
                         "filter": filt,
+                        "query_digest": query_digest,
                         "offset": offset,
                         "sort_order": result["sort_order"],
                         "ordinal_ambiguous": ambiguous,
