@@ -745,16 +745,20 @@ pub(super) fn check_turn_allows_tool_proposal(
     }
     let holds_run = (text_holds_run(&lower) && !overrides_run_hold)
         || cont_lower.as_deref().is_some_and(text_holds_run);
-    if holds_run && tool == "chat_goal" {
-        let action = args["action"].as_str().unwrap_or_default();
-        let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
-        // Under an active execution hold ("先别开工"), `READY` goals (including `action="publish"`
-        // and `action="create"` with `dispatch="queue"` or omitted `dispatch`, which schedules
-        // immediately on automatic projects!) are blocked; only draft registration (`dispatch="register"`)
-        // or read-only/review actions are permitted.
-        let starts_or_queues_execution = matches!(action, "run" | "publish")
-            || (action == "create" && effective_dispatch != "register");
-        if starts_or_queues_execution {
+    if holds_run {
+        if tool == "chat_goal" {
+            let action = args["action"].as_str().unwrap_or_default();
+            let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
+            // Under an active execution hold ("先别开工"), any transition into `READY` or granted
+            // execution (`run`, `publish`, `rework`, and `create` with `dispatch="queue"` or omitted
+            // `dispatch`, all of which schedule immediately on automatic projects!) is blocked;
+            // only non-executable draft registration (`dispatch="register"`) or `accept` is allowed.
+            let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")
+                || (action == "create" && effective_dispatch != "register");
+            if starts_or_queues_execution {
+                return Some(TurnDisposition::ExplicitHold);
+            }
+        } else if tool == "chat_coordination" && args["action"] == "move" {
             return Some(TurnDisposition::ExplicitHold);
         }
     }
@@ -967,6 +971,14 @@ mod tests {
                 &reg_turn,
                 "chat_goal",
                 &json!({"action": "publish", "goal": "WO-1"})
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "rework", "goal": "WO-1", "note": "fix"})
             ),
             Some(TurnDisposition::ExplicitHold)
         );
