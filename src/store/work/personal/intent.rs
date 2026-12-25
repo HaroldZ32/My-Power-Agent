@@ -241,6 +241,51 @@ fn clause_has_turn_retraction(clause: &str) -> bool {
     )
 }
 
+fn clause_has_strict_readonly_meta(clause: &str) -> bool {
+    const STRICT_ZH: &[&str] = &[
+        "只是讨论",
+        "仅讨论",
+        "纯讨论",
+        "只是聊聊",
+        "随便聊聊",
+        "光聊聊",
+        "只是问问",
+        "随便问问",
+        "光问问",
+        "仅咨询",
+        "只是咨询",
+        "只是了解",
+        "只是评估",
+    ];
+    const STRICT_EN: &[&str] = &[
+        "just discussing",
+        "for discussion",
+        "discussion only",
+        "only asking",
+        "just asking",
+        "just curious",
+        "just wondering",
+    ];
+    has_any(clause, STRICT_ZH) || has_any(clause, STRICT_EN)
+}
+
+fn clause_is_imperative_meeting_request(clause: &str) -> bool {
+    !clause_has_explicit_hold(clause)
+        && !clause_has_meta_discussion(clause)
+        && has_any(
+            clause,
+            &[
+                "开个会",
+                "开会",
+                "召开会议",
+                "发起会议",
+                "安排会议",
+                "open a meeting",
+                "start a meeting",
+            ],
+        )
+}
+
 fn clause_has_meta_discussion(clause: &str) -> bool {
     // Meta-framing indicating the user is only discussing/consulting, not delegating writes.
     // Note: intentionally excludes "先问问负责人" / "问一下负责人" (which delegates chat_inquiry).
@@ -377,24 +422,16 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let clauses = split_clauses(&outer_lower);
     let mut signals = Vec::new();
 
-    let delegates_meeting = clauses.iter().any(|c| {
-        !clause_has_explicit_hold(c)
-            && has_any(
-                c,
-                &[
-                    "开个会",
-                    "开会",
-                    "召开会议",
-                    "发起会议",
-                    "安排会议",
-                    "open a meeting",
-                    "start a meeting",
-                ],
-            )
-    });
-    let any_meta_discussion =
-        !delegates_meeting && clauses.iter().any(|c| clause_has_meta_discussion(c));
-    if any_meta_discussion {
+    let has_strict_readonly_meta = clauses.iter().any(|c| clause_has_strict_readonly_meta(c));
+    let first_imperative_meeting_idx = clauses
+        .iter()
+        .position(|c| clause_is_imperative_meeting_request(c));
+    let any_unscoped_meta_discussion = has_strict_readonly_meta
+        || clauses.iter().enumerate().any(|(idx, c)| {
+            clause_has_meta_discussion(c)
+                && !first_imperative_meeting_idx.is_some_and(|m_idx| m_idx < idx)
+        });
+    if any_unscoped_meta_discussion {
         signals.push("meta_discussion");
     }
 
@@ -424,7 +461,7 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
             ],
         ) && !clause_has_explicit_hold(c)
     });
-    if any_meta_discussion && !trailing_override {
+    if any_unscoped_meta_discussion && !trailing_override {
         return TurnIntent {
             disposition: TurnDisposition::DiscussionOnly,
             signals,
@@ -708,8 +745,18 @@ pub(super) fn check_turn_allows_tool_proposal(
     }
     let holds_run = (text_holds_run(&lower) && !overrides_run_hold)
         || cont_lower.as_deref().is_some_and(text_holds_run);
-    if holds_run && tool == "chat_goal" && (args["action"] == "run" || args["dispatch"] == "run") {
-        return Some(TurnDisposition::ExplicitHold);
+    if holds_run && tool == "chat_goal" {
+        let action = args["action"].as_str().unwrap_or_default();
+        let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
+        // Under an active execution hold ("先别开工"), `READY` goals (including `action="publish"`
+        // and `action="create"` with `dispatch="queue"` or omitted `dispatch`, which schedules
+        // immediately on automatic projects!) are blocked; only draft registration (`dispatch="register"`)
+        // or read-only/review actions are permitted.
+        let starts_or_queues_execution = matches!(action, "run" | "publish")
+            || (action == "create" && effective_dispatch != "register");
+        if starts_or_queues_execution {
+            return Some(TurnDisposition::ExplicitHold);
+        }
     }
     None
 }
@@ -788,6 +835,12 @@ mod tests {
         for (utterance, expected) in [
             (
                 "只是聊聊架构，不用建任何目标",
+                TurnDisposition::DiscussionOnly,
+            ),
+            ("只是讨论开会的成本。", TurnDisposition::DiscussionOnly),
+            ("先讨论一下开会的成本。", TurnDisposition::DiscussionOnly),
+            (
+                "开个会的事，我只是讨论一下",
                 TurnDisposition::DiscussionOnly,
             ),
             (
@@ -892,6 +945,28 @@ mod tests {
                 &reg_turn,
                 "chat_goal",
                 &json!({"action": "create", "dispatch": "run"})
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        // Queuing (explicit `dispatch="queue"` or omitted `dispatch`, or `action="publish"`) creates
+        // a READY order that schedules immediately on automatic projects, so it must also be blocked!
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "queue"})
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(&reg_turn, "chat_goal", &json!({"action": "create"})),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "publish", "goal": "WO-1"})
             ),
             Some(TurnDisposition::ExplicitHold)
         );
