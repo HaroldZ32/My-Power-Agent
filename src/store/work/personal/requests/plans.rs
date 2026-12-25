@@ -1344,6 +1344,7 @@ fn build_receipt_summary(
     r: &Value,
     completed: &[Value],
     result_val: &Value,
+    post_board_version: Option<u64>,
     unified_state: &str,
     confirmed: bool,
     reconcile_required: bool,
@@ -1419,27 +1420,37 @@ fn build_receipt_summary(
     }
 
     let is_goal = e["kind"] == "goal";
-    let after_ver = completed
-        .iter()
-        .rev()
-        .find_map(|c| c.get("board_version").filter(|v| !v.is_null()))
+    let after_ver = post_board_version
+        .map(|v| json!(v))
+        .or_else(|| {
+            result_val
+                .get("board_version")
+                .filter(|v| !v.is_null())
+                .cloned()
+        })
+        .or_else(|| {
+            completed
+                .iter()
+                .rev()
+                .find_map(|c| c.get("board_version").filter(|v| !v.is_null()).cloned())
+        })
         .or_else(|| {
             (!is_goal)
-                .then(|| result_val.get("version").filter(|v| !v.is_null()))
+                .then(|| result_val.get("version").filter(|v| !v.is_null()).cloned())
                 .flatten()
         })
         .or_else(|| {
             (!is_goal)
                 .then(|| {
-                    completed
-                        .iter()
-                        .rev()
-                        .find_map(|c| c.get("version").filter(|v| !v.is_null()))
+                    completed.iter().rev().find_map(|c| {
+                        (c["kind"] != "group")
+                            .then(|| c.get("version").filter(|v| !v.is_null()).cloned())
+                            .flatten()
+                    })
                 })
                 .flatten()
         })
-        .or_else(|| result_val.get("epoch").filter(|v| !v.is_null()))
-        .cloned();
+        .or_else(|| result_val.get("epoch").filter(|v| !v.is_null()).cloned());
     let mut after = serde_json::Map::new();
     if let Some(ref v) = after_ver {
         after.insert("version".into(), v.clone());
@@ -1526,10 +1537,15 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
             details.insert("current_project_status".into(), json!(p.status));
             details.insert("current_board_version".into(), json!(board.version));
             let is_goal = e["kind"] == "goal";
-            let recorded_board_ver = completed
-                .iter()
-                .rev()
-                .find_map(|c| c["board_version"].as_u64())
+            let recorded_board_ver = receipt["post_board_version"]
+                .as_u64()
+                .or_else(|| receipt["result"]["board_version"].as_u64())
+                .or_else(|| {
+                    completed
+                        .iter()
+                        .rev()
+                        .find_map(|c| c["board_version"].as_u64())
+                })
                 .or_else(|| {
                     (!is_goal)
                         .then(|| receipt["result"]["version"].as_u64())
@@ -1537,10 +1553,15 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                 })
                 .or_else(|| {
                     (!is_goal)
-                        .then(|| completed.iter().rev().find_map(|c| c["version"].as_u64()))
+                        .then(|| {
+                            completed.iter().rev().find_map(|c| {
+                                (c["kind"] != "group")
+                                    .then(|| c["version"].as_u64())
+                                    .flatten()
+                            })
+                        })
                         .flatten()
-                })
-                .or_else(|| e["target"]["version"].as_u64());
+                });
             if let Some(rec_v) = recorded_board_ver {
                 details.insert("recorded_board_version".into(), json!(rec_v));
                 if board.version != rec_v {
@@ -1652,10 +1673,31 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
             _ => "pending",
         }
     };
+    let post_board_version: Option<u64> = {
+        let proj_opt = r["effect"]["target"]["project"]
+            .as_str()
+            .or_else(|| steps.iter().find_map(|c| c["project"].as_str()));
+        let uid_opt = r["effect"]["target"]["instance"]
+            .as_str()
+            .or_else(|| steps.iter().find_map(|c| c["instance"].as_str()));
+        if matches!(raw_state.as_str(), "done" | "executing") {
+            match (proj_opt, uid_opt) {
+                (Some(proj), Some(uid)) if lookup::project_ref(db, proj, uid).is_ok() => {
+                    Store::query_project(db, proj)?
+                        .map(|p| Board::load(db, &p).map(|b| b.version))
+                        .transpose()?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
     let (receipt_ref, receipt_summary) = build_receipt_summary(
         r,
         &steps,
         &result["result"],
+        post_board_version,
         unified,
         confirmed,
         reconcile_req,
@@ -1666,6 +1708,9 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
     result["review_id"] = r["review_id"].clone();
     result["updated_ms"] = json!(now);
     result["completed"] = json!(steps);
+    if let Some(bv) = post_board_version {
+        result["post_board_version"] = json!(bv);
+    }
     result["unified_state"] = json!(unified);
     result["confirmed"] = json!(confirmed);
     if reconcile_req {

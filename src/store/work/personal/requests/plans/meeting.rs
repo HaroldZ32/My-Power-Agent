@@ -238,11 +238,14 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     } else {
         &card["revision"]
     };
+    let p_rec = Store::query_project(tx, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let post_bv = Board::load(tx, &p_rec)?.version;
     let step = json!({"kind":"meeting","action":e["action"],"project":project,"instance":e["target"]["instance"],
         "id":card["meeting_id"],"phase":card["phase"],"topic":e["review"]["topic"],"revision":revision,
-        "participants":e["review"]["names"],"selection":card["selection"]});
+        "board_version":post_bv,"participants":e["review"]["names"],"selection":card["selection"]});
     register(tx, id, "meeting", &step)?;
     out.value = json!({"kind":"meeting","action":e["action"],"project":project,"meeting":step["id"],
-        "question_revision":revision,"phase":step["phase"],"new_execution_authority":false});
+        "board_version":post_bv,"question_revision":revision,"phase":step["phase"],"new_execution_authority":false});
     Ok(out)
 }

@@ -27,6 +27,16 @@ fn outcome(o: &Value, action: &Value) -> Value {
 
 fn recorded(db: &Connection, r: &Value, o: &Value, mut result: Value) -> Result<Value> {
     let mut item = outcome(o, &r["effect"]["action"]);
+    if let Some(proj) = o["project"]
+        .as_str()
+        .or_else(|| r["effect"]["target"]["project"].as_str())
+    {
+        if let Some(p) = Store::query_project(db, proj)? {
+            let bv = Board::load(db, &p)?.version;
+            item["board_version"] = json!(bv);
+            result["board_version"] = json!(bv);
+        }
+    }
     item["instance"] = o["uid"].clone();
     item["destination"] = o["destination"].clone();
     item["operation_id"] = o["operation_id"].clone();

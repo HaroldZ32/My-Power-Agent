@@ -7003,6 +7003,14 @@ mod tests {
                     want_reconcile,
                     "{status_neg}"
                 );
+                // Even when effect.target.version was an older pre-operation board version (e.g. 1),
+                // publish records the true post-operation board version so immediate drift check is unchanged!
+                assert!(published["post_board_version"].is_number());
+                let saved_req =
+                    requests::inspect(&s.db, &json!({"action": "personal.request", "id": rid_neg}))
+                        .unwrap();
+                let drift_now = requests::plans::live_receipt_drift(&s.db, &saved_req).unwrap();
+                assert_eq!(drift_now["changed"], false, "{status_neg}: {drift_now}");
             }
         }
     }
