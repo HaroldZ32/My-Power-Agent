@@ -29,16 +29,179 @@ pub(super) fn roster(db: &Connection, board: Option<&Board>) -> Result<Vec<Value
 }
 
 fn named(p: &Value, s: &str) -> bool {
-    p["id"] == s.trim_start_matches('#')
+    let trimmed = s.trim();
+    p["identity"].as_str() == Some(trimmed)
+        || p["id"] == trimmed.trim_start_matches('#')
         || p["name"]
             .as_str()
-            .is_some_and(|name| people::fold(name) == people::fold(s))
+            .is_some_and(|name| people::fold(name) == people::fold(trimmed))
 }
 
-pub(super) fn select(rows: &[Value], name: &str) -> Result<std::result::Result<Value, Preview>> {
-    let found = rows.iter().filter(|p| named(p, name)).collect::<Vec<_>>();
+pub(super) fn select_for_turn(
+    db: &Connection,
+    turn: &Value,
+    rows: &[Value],
+    name: &str,
+    project_scope: Option<(&str, &str)>,
+) -> PlanCheck<(Value, Option<Value>)> {
+    let trimmed = name.trim();
+    let recent_refs = turn["recent_references"]["people"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let saved_digests = turn["reference_name_digests"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let build_diff = |ref_entry: &Value, live: &Value| -> Option<Value> {
+        if ref_entry["renamed"] == true
+            || ref_entry["identity_replaced"] == true
+            || ref_entry["left_project"] == true
+            || ref_entry["appointment_changed"] == true
+        {
+            Some(json!({
+                "id": live["id"],
+                "identity": live["identity"],
+                "current_name": live["name"],
+                "renamed": ref_entry["renamed"] == true,
+                "identity_replaced": ref_entry["identity_replaced"] == true,
+                "left_project": ref_entry["left_project"] == true,
+                "appointment_changed": ref_entry["appointment_changed"] == true,
+            }))
+        } else {
+            None
+        }
+    };
+
+    if let Some(ord) = crate::store::work::personal::parse_display_ordinal(trimmed) {
+        if recent_refs.is_empty() {
+            return Ok(Err(Preview::Unavailable("no_displayed_person_reference")));
+        }
+        let Some(ref_entry) = recent_refs
+            .iter()
+            .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
+        else {
+            return Ok(Err(Preview::Unavailable("ordinal_not_displayed")));
+        };
+        if ref_entry["ambiguous_order"] == true {
+            let found: Vec<&Value> = recent_refs
+                .iter()
+                .filter(|r| r["ambiguous_order"] == true)
+                .filter_map(|r| {
+                    let ident = r["identity"].as_str()?;
+                    rows.iter().find(|p| p["identity"].as_str() == Some(ident))
+                })
+                .collect();
+            if found.len() > 1 {
+                return Ok(Err(clarify(
+                    "Which person? · 请选择同名人员",
+                    found
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} #{} · {}",
+                                p["name"].as_str().unwrap_or_default(),
+                                p["id"].as_str().unwrap_or_default(),
+                                p["role"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect(),
+                )?));
+            }
+            return Ok(Err(Preview::Unavailable("ambiguous_displayed_person")));
+        }
+        let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
+        if let Some(p) = rows
+            .iter()
+            .find(|p| p["identity"].as_str() == Some(want_ident))
+        {
+            let diff = build_diff(ref_entry, p);
+            return Ok(Ok((p.clone(), diff)));
+        }
+        let still_exists: bool = !want_ident.is_empty()
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_profiles WHERE identity=?1)",
+                [want_ident],
+                |r| r.get(0),
+            )?;
+        if still_exists && project_scope.is_some() {
+            return Ok(Err(Preview::Unavailable("person_left_project")));
+        }
+        return Ok(Err(Preview::Unavailable("person_identity_changed")));
+    }
+
+    let mut found = rows
+        .iter()
+        .filter(|p| named(p, trimmed))
+        .collect::<Vec<_>>();
+    // Guard against homonym re-hire ("同名重聘"): if a single person on the project
+    // matched by bare name, check whether recent_references had a displayed person
+    // with that exact name digest whose immutable identity is DIFFERENT and left!
+    if found.len() == 1
+        && trimmed != found[0]["id"].as_str().unwrap_or_default()
+        && trimmed.trim_start_matches('#') != found[0]["id"].as_str().unwrap_or_default()
+        && Some(trimmed) != found[0]["identity"].as_str()
+    {
+        let want_digest = sha256_hex(&people::fold(trimmed));
+        let departed_homonym = saved_digests.iter().any(|d| {
+            d["name_digest"].as_str() == Some(want_digest.as_str())
+                && d["identity"] != found[0]["identity"]
+                && recent_refs.iter().any(|r| {
+                    r["identity"] == d["identity"]
+                        && (r["left_project"] == true || r["identity_replaced"] == true)
+                })
+        });
+        if departed_homonym {
+            return Ok(Err(Preview::Unavailable(
+                "person_left_project_homonym_rehired",
+            )));
+        }
+    }
+
+    if found.is_empty() {
+        // Check if an explicit identity/id existed in recent_references or org directory
+        // and simply left the project, or if `trimmed` was the pre-rename display name!
+        let bare = trimmed.trim_start_matches('#');
+        if project_scope.is_some() {
+            let exists_in_org: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM person_profiles WHERE identity=?1 OR agent=?2)",
+                params![trimmed, bare],
+                |r| r.get(0),
+            )?;
+            if exists_in_org {
+                return Ok(Err(Preview::Unavailable("person_left_project")));
+            }
+        }
+        let want_digest = sha256_hex(&people::fold(trimmed));
+        let renamed_idents: Vec<&str> = saved_digests
+            .iter()
+            .filter(|d| d["name_digest"].as_str() == Some(want_digest.as_str()))
+            .filter_map(|d| d["identity"].as_str())
+            .collect();
+        if !renamed_idents.is_empty() {
+            found = rows
+                .iter()
+                .filter(|p| {
+                    p["identity"]
+                        .as_str()
+                        .is_some_and(|id| renamed_idents.contains(&id))
+                })
+                .collect();
+            if found.is_empty() && project_scope.is_some() {
+                return Ok(Err(Preview::Unavailable("person_left_project")));
+            }
+        }
+    }
+
     match found.as_slice() {
-        [p] => Ok(Ok((*p).clone())),
+        [p] => {
+            let diff = recent_refs
+                .iter()
+                .find(|r| r["identity"] == p["identity"] || r["id"] == p["id"])
+                .and_then(|r| build_diff(r, p));
+            Ok(Ok(((*p).clone(), diff)))
+        }
         [] => Ok(Err(Preview::Unavailable("person_not_found"))),
         _ => Ok(Err(clarify(
             "Which person? · 请选择同名人员",
@@ -64,13 +227,19 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
     let mut req = json!({"action":a["action"],"epoch":old["epoch"]});
     let directory = roster(db, None)?;
     let current = directory.iter().find(|p| p["id"] == old["agent"]);
+    let mut ref_diff = None;
     let who = if a["action"] == "dismiss" {
         models::check_fields(a, &["action", "person"])?;
         let Some(person) = current else {
             return Ok(Preview::Unavailable("no_manager"));
         };
-        if a.get("person").is_some() && !named(person, field(a, "person")?) {
-            return Ok(Preview::Unavailable("appointment_changed"));
+        if let Some(sel) = a.get("person").and_then(Value::as_str) {
+            match select_for_turn(db, call.turn, &directory, sel, None)? {
+                Ok((picked, diff)) if picked["identity"] == person["identity"] => {
+                    ref_diff = diff;
+                }
+                _ => return Ok(Preview::Unavailable("appointment_changed")),
+            }
         }
         Value::Null
     } else {
@@ -89,10 +258,12 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 "delegation",
             ],
         )?;
-        let person = match select(&directory, field(a, "person")?)? {
-            Ok(p) => p,
-            Err(p) => return Ok(p),
-        };
+        let (person, diff) =
+            match select_for_turn(db, call.turn, &directory, field(a, "person")?, None)? {
+                Ok(pair) => pair,
+                Err(p) => return Ok(p),
+            };
+        ref_diff = diff;
         let renewal = old["agent"] == person["id"]
             && old["policy"]["expires_ms"]
                 .as_i64()
@@ -181,10 +352,12 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
         "SELECT count(*) FROM director_entries WHERE author!='secretary' AND status='pending'",
     )?;
     let revoked = revoked.query_row([], |r| r.get::<_, i64>(0))?;
-    Ok(Preview::Plan(
-        json!({"kind":"assignment","action":a["action"],"person":who,
-        "before":old,"current":current,"policy":policy,"revoked":revoked}),
-    ))
+    let mut plan_obj = json!({"kind":"assignment","action":a["action"],"person":who,
+        "before":old,"current":current,"policy":policy,"revoked":revoked});
+    if let Some(d) = ref_diff {
+        plan_obj["reference_diff"] = d;
+    }
+    Ok(Preview::Plan(plan_obj))
 }
 
 pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
@@ -226,8 +399,15 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     match action {
         "leader" => {
             models::check_fields(a, &["action", "project", "person"])?;
-            let who = match select(&people, field(a, "person")?)? {
-                Ok(p) => p,
+            let uid = field(&target, "instance")?;
+            let (who, ref_diff) = match select_for_turn(
+                db,
+                call.turn,
+                &people,
+                field(a, "person")?,
+                Some((&name, uid)),
+            )? {
+                Ok(pair) => pair,
                 Err(s) => return Ok(s),
             };
             let id = field(&who, "id")?;
@@ -245,11 +425,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
                 return Ok(Preview::Unavailable("active_work_run"));
             }
             let previous = people.iter().find(|v| v["role"] == "leader");
-            Ok(Preview::Plan(
-                json!({"kind":"assignment","action":"leader","target":target,
+            let mut plan_obj = json!({"kind":"assignment","action":"leader","target":target,
                 "person":who,"current":previous,"handover":review["handover"],
-                "roots":b.orders.iter().filter(|o|o.parent.is_none()&&!matches!(o.state.as_str(),"ACCEPTED"|"CANCELLED")).count()}),
-            ))
+                "roots":b.orders.iter().filter(|o|o.parent.is_none()&&!matches!(o.state.as_str(),"ACCEPTED"|"CANCELLED")).count()});
+            if let Some(d) = ref_diff {
+                plan_obj["reference_diff"] = d;
+            }
+            Ok(Preview::Plan(plan_obj))
         }
         "runtime" => runtime::preview(call, env, &p, &mut b, &people, target),
         _ => invalid("invalid_assignment"),

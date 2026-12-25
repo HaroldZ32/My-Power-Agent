@@ -209,11 +209,18 @@ pub(in crate::console) fn recorded_plan(r: &Value) -> String {
 }
 
 fn describe(r: &Value, actionable: bool) -> String {
-    let mut lines = vec![format!(
-        "{}  {}",
-        tr("Request", "原话"),
-        label(&r["original"])
-    )];
+    let cat = super::category_label(r);
+    let uni = super::unified_state_label(r["unified_state"].as_str().unwrap_or(
+        if r["state"] == "done" {
+            "completed"
+        } else {
+            "pending"
+        },
+    ));
+    let mut lines = vec![
+        format!("{cat} · {uni}"),
+        format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
+    ];
     if r["previous_effect"].is_object() {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
     }
@@ -234,6 +241,20 @@ fn describe(r: &Value, actionable: bool) -> String {
         tr("Review", "核对编号"),
         label(&r["review_id"])
     ));
+    for diff in r["effect"]["reference_diff"]
+        .as_object()
+        .map(|_| std::slice::from_ref(&r["effect"]["reference_diff"]))
+        .unwrap_or_else(|| items(&r["effect"]["reference_diffs"]))
+    {
+        if diff["renamed"] == true {
+            lines.push(format!(
+                "{} {} #{}",
+                tr("Note · person renamed to", "提示 · 人员已改名为"),
+                label(&diff["current_name"]),
+                label(&diff["id"])
+            ));
+        }
+    }
     effects(&r["effect"], &mut lines);
     if r["previous_effect"].is_object() {
         lines.push(tr("Previous effects", "变更前").into());
@@ -243,13 +264,27 @@ fn describe(r: &Value, actionable: bool) -> String {
 }
 
 pub(in crate::console) fn receipt(b: &Value) -> String {
+    let state_display = b["unified_state"]
+        .as_str()
+        .map(super::unified_state_label)
+        .unwrap_or_else(|| text(&b["state"]));
     let mut lines = vec![format!(
-        "{}  v{} · {} · {}",
+        "{}  v{} · {} · {} ({})",
         tr("Service receipt", "平台回执"),
         b["revision"],
         label(&b["id"]),
+        state_display,
         label(&b["state"])
     )];
+    if b["reconcile_required"] == true {
+        lines.push(
+            tr(
+                "External response uncertain · reconcile by operation ID before any retry",
+                "外部响应未知 · 请先按原标识对账，核实前禁止重发或宣称成功",
+            )
+            .into(),
+        );
+    }
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
             "delivery" | "delivery_pending" => lines.push(delivery::receipt(item)),

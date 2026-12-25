@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::Transaction;
 mod budget;
 pub(in crate::store) mod catalog;
+mod intent;
 mod matters;
 pub(super) mod profile;
 mod requests;
@@ -294,7 +295,19 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     }
     let manager = director::appointment(db)?["agent"] == contact.address.id;
     let session = requests::session(db, &contact.address.identity, &selected)?;
-    let body = json!({"session":session,"manager":manager,"to":contact.address, "name":contact.name,"model":selected,"text":text,"prompt":prompt});
+    let classified = intent::classify_utterance(&prompt);
+    let turn_intent = classified.to_json(&prompt, "local_human_composer");
+    let body = json!({
+        "session": session,
+        "manager": manager,
+        "to": contact.address,
+        "name": contact.name,
+        "model": selected,
+        "source": "local_human_composer",
+        "text": text,
+        "prompt": prompt,
+        "turn_intent": turn_intent,
+    });
     let time = now_ms();
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
@@ -399,19 +412,237 @@ fn find_non_overlapping(
     None
 }
 
-fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
-    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for entry in observed {
-        let name = entry["name"].as_str().unwrap_or_default().trim();
-        if !name.is_empty() {
-            *name_counts.entry(people::fold(name)).or_default() += 1;
+pub(super) fn parse_display_ordinal(raw: &str) -> Option<usize> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('@') {
+        return rest
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=64).contains(&n));
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("ordinal:") {
+        return rest
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| (1..=64).contains(&n));
+    }
+    match lower
+        .trim_start_matches("the ")
+        .trim_end_matches(" one")
+        .trim_end_matches(" person")
+    {
+        "first" | "1st" => return Some(1),
+        "second" | "2nd" => return Some(2),
+        "third" | "3rd" => return Some(3),
+        "fourth" | "4th" => return Some(4),
+        "fifth" | "5th" => return Some(5),
+        _ => {}
+    }
+    for prefix in ["前面", "刚才", "上面", "上次", "其中"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
         }
     }
-    let answer_folded = people::fold(answer);
+    let rest = s.strip_prefix('第')?;
+    let num_part = ["个人", "个", "位", "名", "人"]
+        .into_iter()
+        .find_map(|suf| rest.strip_suffix(suf))?;
+    if let Ok(n) = num_part.parse::<usize>() {
+        return (1..=64).contains(&n).then_some(n);
+    }
+    let zh = match num_part {
+        "一" => 1,
+        "二" | "两" => 2,
+        "三" => 3,
+        "四" => 4,
+        "五" => 5,
+        "六" => 6,
+        "七" => 7,
+        "八" => 8,
+        "九" => 9,
+        "十" => 10,
+        "十一" => 11,
+        "十二" => 12,
+        "十三" => 13,
+        "十四" => 14,
+        "十五" => 15,
+        "十六" => 16,
+        "十七" => 17,
+        "十八" => 18,
+        "十九" => 19,
+        "二十" => 20,
+        _ => return None,
+    };
+    Some(zh)
+}
+
+fn mask_cited_quotes(folded: &str) -> String {
+    const CITE_VERBS: &[&str] = &[
+        "问",
+        "说",
+        "提到",
+        "转述",
+        "引用",
+        "原话",
+        "asked",
+        "said",
+        "quoted",
+        "wrote",
+        "mentioned",
+    ];
+    let chars: Vec<(usize, char)> = folded.char_indices().collect();
+    let mut out = String::with_capacity(folded.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_pos, ch) = chars[i];
+        let closer = match ch {
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '"' => Some('"'),
+            _ => None,
+        };
+        if let Some(end_ch) = closer {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&(_, c)| c == end_ch) {
+                let prefix_window: String = folded[..byte_pos]
+                    .chars()
+                    .rev()
+                    .take(14)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let trimmed_prefix = prefix_window.trim_end_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，')
+                });
+                let is_citation = CITE_VERBS.iter().any(|v| trimmed_prefix.ends_with(v));
+                if is_citation {
+                    out.push(ch);
+                    for _ in 0..rel_end {
+                        out.push('\u{FFFD}');
+                    }
+                    out.push(end_ch);
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn candidate_person_names(entry: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(n) = entry["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let f = people::fold(n);
+        if !f.is_empty() {
+            out.push(f);
+        }
+    }
+    for alias in entry["aliases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let f = people::fold(alias.trim());
+        if !f.is_empty() && !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    out
+}
+
+fn is_id_name_sep(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '·' | '-' | ':' | '：' | '/'
+        )
+}
+
+fn claim_adjacent_name(
+    searchable: &str,
+    id_s: usize,
+    id_e: usize,
+    names: &[String],
+    claimed: &mut Vec<(usize, usize)>,
+) -> usize {
+    let before_trimmed = searchable[..id_s].trim_end_matches(is_id_name_sep);
+    let before_end = before_trimmed.len();
+    for name in names {
+        if before_trimmed.ends_with(name.as_str()) {
+            let name_s = before_end - name.len();
+            let starts_alnum = name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let boundary_ok = !starts_alnum
+                || searchable[..name_s]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let overlaps = claimed.iter().any(|&(s, e)| name_s < e && before_end > s);
+            if boundary_ok && !overlaps {
+                claimed.push((name_s, id_s));
+                return name_s;
+            }
+        }
+    }
+    let after_slice = &searchable[id_e..];
+    let after_trimmed = after_slice.trim_start_matches(is_id_name_sep);
+    let after_start = searchable.len() - after_trimmed.len();
+    for name in names {
+        if after_trimmed.starts_with(name.as_str()) {
+            let name_e = after_start + name.len();
+            let ends_alnum = name
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let boundary_ok = !ends_alnum
+                || searchable[name_e..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+            let overlaps = claimed.iter().any(|&(s, e)| id_e < e && name_e > s);
+            if boundary_ok && !overlaps {
+                claimed.push((id_e, name_e));
+                return id_s;
+            }
+        }
+    }
+    id_s
+}
+
+fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
+    let per_person_names: Vec<Vec<String>> = observed.iter().map(candidate_person_names).collect();
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for names in &per_person_names {
+        for n in names {
+            *name_counts.entry(n.clone()).or_default() += 1;
+        }
+    }
+    let searchable = mask_cited_quotes(&people::fold(answer));
     let mut offsets: Vec<Option<usize>> = vec![None; observed.len()];
+    let mut matched_by_id: Vec<bool> = vec![false; observed.len()];
     let mut ambiguous_flags: Vec<bool> = vec![false; observed.len()];
     let mut claimed: Vec<(usize, usize)> = Vec::new();
-    // Pass 1: exact #id mentions (longest ID first so #8381 claims before #838).
+
+    // Pass 1: exact #id (or immutable identity) mentions, longest first, simultaneously
+    // claiming adjacent display-name spans ("小王子 #990003" or "Alex #8386").
     let mut id_order: Vec<usize> = (0..observed.len()).collect();
     id_order.sort_by(|&a, &b| {
         let la = observed[a]["id"].as_str().map_or(0, str::len);
@@ -420,46 +651,76 @@ fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
     });
     for idx in id_order {
         let id = observed[idx]["id"].as_str().unwrap_or_default();
-        if id.is_empty() {
-            continue;
+        if !id.is_empty() {
+            let id_tag = people::fold(&format!("#{id}"));
+            while let Some((s, e)) = find_non_overlapping(&searchable, &id_tag, &claimed, true) {
+                claimed.push((s, e));
+                let earliest =
+                    claim_adjacent_name(&searchable, s, e, &per_person_names[idx], &mut claimed);
+                matched_by_id[idx] = true;
+                offsets[idx] = Some(offsets[idx].map_or(earliest, |old| old.min(earliest)));
+            }
         }
-        let id_tag = people::fold(&format!("#{id}"));
-        if let Some((s, e)) = find_non_overlapping(&answer_folded, &id_tag, &claimed, true) {
-            offsets[idx] = Some(s);
-            claimed.push((s, e));
+        let ident = observed[idx]["identity"].as_str().unwrap_or_default();
+        if !ident.is_empty() {
+            let ident_tag = people::fold(ident);
+            while let Some((s, e)) = find_non_overlapping(&searchable, &ident_tag, &claimed, true) {
+                claimed.push((s, e));
+                let earliest =
+                    claim_adjacent_name(&searchable, s, e, &per_person_names[idx], &mut claimed);
+                matched_by_id[idx] = true;
+                offsets[idx] = Some(offsets[idx].map_or(earliest, |old| old.min(earliest)));
+            }
         }
     }
-    // Pass 2: folded names, longest first so e.g. "Anna" / "小王子" claims before "Ann" / "小王".
-    let mut name_order: Vec<(usize, String)> = observed
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| offsets[*idx].is_none())
-        .filter_map(|(idx, entry)| {
-            let name = entry["name"].as_str().unwrap_or_default().trim();
-            (!name.is_empty()).then(|| (idx, people::fold(name)))
-        })
-        .collect();
+
+    // Pass 2: folded names & aliases across ALL observed people (including those already
+    // matched by #id when non-homonym, so prefixes like "小王" can never match inside any
+    // occurrence of "小王子").
+    let mut name_order: Vec<(usize, String)> = Vec::new();
+    for (idx, names) in per_person_names.iter().enumerate() {
+        for n in names {
+            name_order.push((idx, n.clone()));
+        }
+    }
     name_order.sort_by(|(ia, na), (ib, nb)| nb.len().cmp(&na.len()).then(ia.cmp(ib)));
+    let mut shared_homonym_pos: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, folded) in name_order {
         let homonym = name_counts.get(&folded).copied().unwrap_or(0) > 1;
-        if let Some((s, e)) = find_non_overlapping(&answer_folded, &folded, &claimed, true) {
-            offsets[idx] = Some(s);
-            claimed.push((s, e));
-            if homonym {
-                ambiguous_flags[idx] = true;
+        if matched_by_id[idx] {
+            if !homonym {
+                while let Some((s, e)) = find_non_overlapping(&searchable, &folded, &claimed, true)
+                {
+                    claimed.push((s, e));
+                    offsets[idx] = Some(offsets[idx].map_or(s, |old| old.min(s)));
+                }
             }
-        } else if homonym {
-            if let Some(pos) = answer_folded.find(&folded) {
+            continue;
+        }
+        if !homonym {
+            while let Some((s, e)) = find_non_overlapping(&searchable, &folded, &claimed, true) {
+                claimed.push((s, e));
+                offsets[idx] = Some(offsets[idx].map_or(s, |old| old.min(s)));
+            }
+        } else if let Some((s, e)) = find_non_overlapping(&searchable, &folded, &claimed, true) {
+            claimed.push((s, e));
+            shared_homonym_pos.entry(folded).or_insert(s);
+            offsets[idx] = Some(offsets[idx].map_or(s, |old| old.min(s)));
+            ambiguous_flags[idx] = true;
+        } else if offsets[idx].is_none() {
+            if let Some(&pos) = shared_homonym_pos.get(&folded) {
                 offsets[idx] = Some(pos);
                 ambiguous_flags[idx] = true;
             }
         }
     }
+
     let mut ranked: Vec<(bool, usize, usize, Value)> = Vec::new();
     for (idx, entry) in observed.iter().enumerate() {
         let offset = offsets[idx];
         let ambiguous = ambiguous_flags[idx];
         let mentioned = offset.is_some();
+        let raw_name = entry["name"].as_str().unwrap_or_default().trim();
         let mut clean = json!({
             "id": entry["id"],
             "identity": entry["identity"],
@@ -468,6 +729,12 @@ fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
             "call_id": entry["call_id"],
             "mentioned": mentioned,
         });
+        if !raw_name.is_empty() {
+            clean["name_digest"] = json!(sha256_hex(&people::fold(raw_name)));
+        }
+        if entry["profile_revision"].is_number() {
+            clean["profile_revision"] = entry["profile_revision"].clone();
+        }
         if entry["project"].is_string() {
             clean["project"] = entry["project"].clone();
             clean["instance"] = entry["instance"].clone();
@@ -478,17 +745,110 @@ fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
         ranked.push((!mentioned, offset.unwrap_or(usize::MAX), idx, clean));
     }
     ranked.sort_by_key(|(unmentioned, offset, idx, _)| (*unmentioned, *offset, *idx));
+    let mut shown_ordinal = 0usize;
     ranked
         .into_iter()
-        .enumerate()
-        .map(|(ordinal, (_, _, _, mut item))| {
-            item["ordinal"] = json!(ordinal + 1);
+        .map(|(unmentioned, _, _, mut item)| {
+            if unmentioned {
+                item["ordinal"] = Value::Null;
+            } else {
+                shown_ordinal += 1;
+                item["ordinal"] = json!(shown_ordinal);
+            }
             item
         })
         .collect()
 }
 
-fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value)> {
+fn inspect_person_reference_drift(db: &Connection, p: &Value) -> Result<(Value, Option<Value>)> {
+    let saved_id = p["id"].as_str().unwrap_or_default();
+    let saved_identity = p["identity"].as_str().unwrap_or_default();
+    let saved_digest = p["name_digest"].as_str();
+    let live_by_ident: Option<(String, i64, String)> = if !saved_identity.is_empty() {
+        db.query_row(
+            "SELECT agent,revision,display_name FROM person_profiles WHERE identity=?1",
+            [saved_identity],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let current_ident_for_id: Option<String> = if !saved_id.is_empty() {
+        db.query_row(
+            "SELECT identity FROM person_profiles WHERE agent=?1",
+            [saved_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let identity_replaced =
+        !saved_identity.is_empty() && current_ident_for_id.as_deref() != Some(saved_identity);
+    let renamed = match (&live_by_ident, saved_digest) {
+        (Some((_, _, live_name)), Some(d)) => sha256_hex(&people::fold(live_name)) != d,
+        _ => false,
+    };
+    let mut left_project = false;
+    let mut appointment_changed = false;
+    if let (Some(proj), Some(uid)) = (p["project"].as_str(), p["instance"].as_str()) {
+        if requests::project_ref(db, proj, uid).is_err() {
+            left_project = true;
+            appointment_changed = true;
+        } else if let Some((ref live_agent, _, _)) = live_by_ident {
+            if let Some(pr) = Store::query_project(db, proj)? {
+                let board = Board::load(db, &pr)?;
+                if !board.seats.contains_key(live_agent) {
+                    left_project = true;
+                    appointment_changed = true;
+                } else {
+                    let live_role = if board.leader(live_agent) {
+                        "leader"
+                    } else {
+                        "member"
+                    };
+                    if p["role"].as_str().is_some_and(|old_r| {
+                        matches!(old_r, "leader" | "member") && old_r != live_role
+                    }) {
+                        appointment_changed = true;
+                    }
+                }
+            }
+        } else {
+            left_project = true;
+            appointment_changed = true;
+        }
+    }
+    let mut clean = p.clone();
+    let digest_entry = saved_digest.map(|d| {
+        json!({
+            "id": p["id"],
+            "identity": p["identity"],
+            "ordinal": p["ordinal"],
+            "name_digest": d,
+        })
+    });
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("name_digest");
+        obj.remove("profile_revision");
+        if renamed {
+            obj.insert("renamed".into(), json!(true));
+        }
+        if identity_replaced {
+            obj.insert("identity_replaced".into(), json!(true));
+        }
+        if left_project {
+            obj.insert("left_project".into(), json!(true));
+        }
+        if appointment_changed {
+            obj.insert("appointment_changed".into(), json!(true));
+        }
+    }
+    Ok((clean, digest_entry))
+}
+
+fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value, Vec<Value>)> {
     let mut stmt = db.prepare(
         "SELECT request_id,status,body FROM personal_turns
          WHERE identity=? AND seq<? AND status IN ('done','interrupted')
@@ -505,6 +865,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
     let mut history = Vec::new();
     let mut bytes = 0usize;
     let mut recent_people: Option<Value> = None;
+    let mut name_digests: Vec<Value> = Vec::new();
     while let Some(r) = rows.next()? {
         if history.len() >= 12 {
             break;
@@ -570,7 +931,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                 }
                 if tool == "chat_lookup" && state == "verified" {
                     ev["reusable"] = json!(requests::lookup_reusable(db, turn, result)?);
-                } else if matches!(state, "unavailable" | "denied") {
+                } else if matches!(state, "unavailable" | "denied" | "blocked_by_turn_intent") {
                     if let Some(input) = requests::safe_args(tool, args) {
                         ev["input"] = input;
                     }
@@ -583,21 +944,37 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                     .filter(|v| !v.is_empty())
                 {
                     let mut filtered = Vec::new();
+                    let mut unshown_count = 0usize;
+                    let mut digests = Vec::new();
                     for p in people {
                         let mut src = json!({"view": p["view"]});
                         if p["project"].is_string() {
                             src["project"] = p["project"].clone();
                             src["instance"] = p["instance"].clone();
                         }
-                        if !requests::scope_denied(db, turn, &src)? {
-                            filtered.push(p.clone());
+                        if requests::scope_denied(db, turn, &src)? {
+                            continue;
                         }
+                        if p["mentioned"] != true {
+                            unshown_count += 1;
+                            continue;
+                        }
+                        let (clean, digest_opt) = inspect_person_reference_drift(db, p)?;
+                        if let Some(d) = digest_opt {
+                            digests.push(d);
+                        }
+                        filtered.push(clean);
                     }
                     if !filtered.is_empty() {
-                        recent_people = Some(json!({
+                        let mut ref_obj = json!({
                             "turn": prev_key,
                             "people": filtered,
-                        }));
+                        });
+                        if unshown_count > 0 {
+                            ref_obj["unshown_count"] = json!(unshown_count);
+                        }
+                        name_digests = digests;
+                        recent_people = Some(ref_obj);
                     }
                 }
             }
@@ -628,7 +1005,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
         Some(v) => v,
         None => json!({}),
     };
-    Ok((history, refs))
+    Ok((history, refs, name_digests))
 }
 
 #[cfg(test)]
@@ -650,9 +1027,18 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
     turn["status"] = json!("generating");
     if turn["model"]["origin"] == "secretary" {
-        let (history, recent_references) = secretary_history(db, &turn)?;
+        let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
         turn["history"] = json!(history);
-        turn["recent_references"] = recent_references;
+        turn["recent_references"] = recent_references.clone();
+        db.execute(
+            "UPDATE personal_turns SET body=json_set(body,'$.recent_references',json(?1),'$.reference_name_digests',json(?2)) WHERE request_id=?3",
+            params![
+                recent_references.to_string(),
+                json!(name_digests).to_string(),
+                key
+            ],
+        )?;
+        turn["reference_name_digests"] = json!(name_digests);
         turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
@@ -769,12 +1155,12 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     };
     if let Some(refs) = references {
         db.execute(
-            "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?,'$.references',json(?)),'$.observed_people'),updated_ms=? WHERE request_id=?",
+            "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?,'$.references',json(?)),'$.observed_people','$.recent_references','$.reference_name_digests'),updated_ms=? WHERE request_id=?",
             params![status, answer, reason.as_str(), refs.to_string(), now_ms(), key],
         )?;
     } else {
         db.execute(
-            "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?),'$.observed_people'),updated_ms=? WHERE request_id=?",
+            "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?),'$.observed_people','$.recent_references','$.reference_name_digests'),updated_ms=? WHERE request_id=?",
             params![status, answer, reason.as_str(), now_ms(), key],
         )?;
     }
@@ -6012,5 +6398,818 @@ mod tests {
             }
             finish(db, &json!({"request_id":tkey,"attempt":2,"answer":"ok"})).unwrap();
         }
+    }
+
+    #[test]
+    fn b3_v6_display_order_citations_homonyms_rehires_and_cross_turn_rename() {
+        // 1. Substring prefix + #id ("小王子 #990003" with unshown "小王" #990002), citation masking,
+        // multiple mentions, and disambiguated vs bare homonyms.
+        let observed = vec![
+            json!({"id":"990002","identity":"id-xw","name":"小王","role":"member","view":"people","call_id":"c1"}),
+            json!({"id":"990003","identity":"id-xwz","name":"小王子","role":"leader","view":"people","call_id":"c1"}),
+        ];
+        let r06 = align_displayed_people(&observed, "当前展示人员：小王子 #990003");
+        assert_eq!(r06[0]["id"], "990003");
+        assert_eq!(r06[0]["mentioned"], true);
+        assert_eq!(r06[0]["ordinal"], 1);
+        assert_eq!(r06[1]["id"], "990002");
+        assert_eq!(r06[1]["mentioned"], false);
+        assert!(r06[1]["ordinal"].is_null());
+
+        let cited = align_displayed_people(
+            &observed,
+            "你刚才问「小王现在有空吗」，目前实际可排班的是小王子，后面也由小王子跟进。",
+        );
+        assert_eq!(cited[0]["id"], "990003");
+        assert_eq!(cited[0]["mentioned"], true);
+        assert_eq!(cited[0]["ordinal"], 1);
+        assert_eq!(cited[1]["id"], "990002");
+        assert_eq!(cited[1]["mentioned"], false);
+
+        let homonyms = vec![
+            json!({"id":"8385","identity":"id-h1","name":"张伟","role":"member","view":"people","call_id":"c2"}),
+            json!({"id":"8386","identity":"id-h2","name":"张伟","role":"member","view":"people","call_id":"c2"}),
+        ];
+        let both_ids =
+            align_displayed_people(&homonyms, "第一位是 张伟 #8386，第二位是 张伟 #8385");
+        assert_eq!(both_ids[0]["id"], "8386");
+        assert_eq!(both_ids[0]["ordinal"], 1);
+        assert!(both_ids[0].get("ambiguous_order").is_none());
+        assert_eq!(both_ids[1]["id"], "8385");
+        assert_eq!(both_ids[1]["ordinal"], 2);
+        assert!(both_ids[1].get("ambiguous_order").is_none());
+
+        let one_id = align_displayed_people(&homonyms, "只有 张伟 #8386 在岗");
+        assert_eq!(one_id[0]["id"], "8386");
+        assert_eq!(one_id[0]["mentioned"], true);
+        assert_eq!(one_id[1]["id"], "8385");
+        assert_eq!(one_id[1]["mentioned"], false);
+
+        // 2. End-to-end store verification: cross-turn rename ("跨轮改名"), unshown ordinal rejection,
+        // and homonym re-hire / project departure ("同名重聘").
+        let mut s = store();
+        team(&mut s, "alpha");
+        for (aid, disp, rkey) in [("8381", "小王", "ren-1"), ("8382", "小王子", "ren-2")] {
+            let prev = people::execute(
+                &mut s.db,
+                json!({"action":"preview_rename","id":aid,"display_name":disp}),
+                None,
+            )
+            .unwrap()
+            .value;
+            let mut apply = prev["apply"].clone();
+            apply["request_id"] = json!(rkey);
+            people::execute(&mut s.db, apply, None).unwrap();
+        }
+        let actor = secretary_id(&s.db).unwrap();
+        let id_8382 = address::person(&s.db, "8382").unwrap().address.identity;
+
+        // Turn 1 displays ONLY "小王子 #8382" (even though "小王" #8381 was also returned by team_names).
+        begin(&s.db, &message(&s.db, "v6-t1")).unwrap();
+        launch_round(&s.db, "v6-t1", Some(0)).unwrap();
+        let look = requests::tool(
+            &s.db,
+            &json!({"request_id":"v6-t1","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"project":"alpha","view":"team_names"}}),
+        )
+        .unwrap();
+        assert_eq!(look["state"], "verified");
+        finish(
+            &s.db,
+            &json!({"request_id":"v6-t1","attempt":1,"answer":"当前展示人员：小王子 #8382"}),
+        )
+        .unwrap();
+
+        // Rename #8382 ("小王子" -> "王工") before Turn 2!
+        {
+            let prev = people::execute(
+                &mut s.db,
+                json!({"action":"preview_rename","id":"8382","display_name":"王工"}),
+                None,
+            )
+            .unwrap()
+            .value;
+            let mut apply = prev["apply"].clone();
+            apply["request_id"] = json!("ren-3");
+            people::execute(&mut s.db, apply, None).unwrap();
+        }
+
+        begin(&s.db, &message(&s.db, "v6-t2")).unwrap();
+        let t2 = launch_round(&s.db, "v6-t2", Some(0)).unwrap();
+        let refs = t2["recent_references"]["people"].as_array().unwrap();
+        // Only displayed person #8382 is in recent_references["people"]; unshown #8381 ("小王") is excluded!
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0]["id"], "8382");
+        assert_eq!(refs[0]["identity"], id_8382);
+        assert_eq!(refs[0]["ordinal"], 1);
+        assert_eq!(refs[0]["renamed"], true);
+        assert_eq!(t2["recent_references"]["unshown_count"], 1);
+        assert!(!json!(refs).to_string().contains("小王子"));
+        assert!(!json!(refs).to_string().contains("王工"));
+
+        // Selecting "第二个" (unshown!) is rejected; selecting "第一个" resolves to #8382 ("王工") with reference_diffs!
+        let unshown_sel = requests::tool(
+            &s.db,
+            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"staff_config","person":"第二个"}}),
+        )
+        .unwrap();
+        assert_eq!(unshown_sel["items"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            unshown_sel["unresolved"][0]["reason"],
+            "ordinal_not_displayed"
+        );
+
+        let first_sel = requests::tool(
+            &s.db,
+            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"staff_config","person":"第一个"}}),
+        )
+        .unwrap();
+        assert_eq!(first_sel["items"][0]["person_id"], "8382");
+        assert_eq!(first_sel["items"][0]["name"], "王工");
+        assert_eq!(first_sel["reference_diffs"][0]["renamed"], true);
+        assert_eq!(first_sel["reference_diffs"][0]["current_name"], "王工");
+
+        // Appointment plan ("第一个" -> leader on alpha) targets #8382 and attaches reference_diff!
+        let leader_plan = requests::tool(
+            &s.db,
+            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_assignment","args":{"action":"leader","project":"alpha","person":"第一个"}}),
+        )
+        .unwrap();
+        assert_eq!(leader_plan["state"], "waiting");
+        let plan_req = requests::inspect(
+            &s.db,
+            &json!({"action":"personal.request","id":leader_plan["request"]}),
+        )
+        .unwrap();
+        assert_eq!(plan_req["effect"]["person"]["id"], "8382");
+        assert_eq!(plan_req["effect"]["person"]["name"], "王工");
+        assert_eq!(plan_req["effect"]["reference_diff"]["renamed"], true);
+        finish(
+            &s.db,
+            &json!({"request_id":"v6-t2","attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":leader_plan["request"],"revision":1,"decision":"cancel"}),
+        )
+        .unwrap();
+
+        // Homonym re-hire / departure: remove #8382 from alpha and add a new person #8399 named "王工"!
+        {
+            let tx = s.db.transaction().unwrap();
+            Store::insert_agent_record(&tx, "8399", "王工", "h8399", "/tmp/c8399").unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"leave","agent":"8382","version":Board::load(&tx,&p).unwrap().version,"request_id":"lv-8382"}),
+                None,
+            )
+            .unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"join","agent":"8399","harness":"pi","version":Board::load(&tx,&p).unwrap().version,"request_id":"jn-8399"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        begin(&s.db, &message(&s.db, "v6-t3")).unwrap();
+        launch_round(&s.db, "v6-t3", Some(0)).unwrap();
+        let departed = requests::tool(
+            &s.db,
+            &json!({"request_id":"v6-t3","actor":actor,"attempt":1,"tool":"chat_assignment","args":{"action":"leader","project":"alpha","person":"第一个"}}),
+        )
+        .unwrap();
+        assert_eq!(departed["state"], "unavailable");
+        assert_eq!(departed["reason"], "person_left_project");
+        finish(
+            &s.db,
+            &json!({"request_id":"v6-t3","attempt":1,"answer":"已说明离任差异"}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn b4_v11_turn_intent_guard_blocks_forced_write_proposals_across_paraphrases() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let identity = address::person(db, &actor).unwrap().address.identity;
+
+        for (idx, non_delegating) in [
+            "同事问『如果给 alpha 多招一个人成本怎样』，我只是转述讨论，先别办",
+            "如果给 alpha 再加两个成员，排期会有什么影响？",
+            "先不要改任何配置，帮我看看 alpha 现在几个人",
+            "给 alpha 招一个人，算了暂时别办",
+            "你觉得要不要给 alpha 新建一个测试目标？",
+            "A teammate said \"hire one member for alpha\" earlier in chat.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("b4-guard-{idx}");
+            let mut m = message(db, &key);
+            m["text"] = json!(non_delegating);
+            let sent = begin(db, &m).unwrap();
+            assert_eq!(sent["source"], "local_human_composer");
+            assert_eq!(
+                sent["turn_intent"]["blocks_write"], true,
+                "{non_delegating}"
+            );
+            launch_round(db, &key, Some(0)).unwrap();
+
+            // Read-only lookup works normally during discussion!
+            let read_ok = requests::tool(
+                db,
+                &json!({"request_id":key,"actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"people"}}),
+            )
+            .unwrap();
+            assert_eq!(read_ok["state"], "verified");
+
+            // Forced write tool mis-call is intercepted by server: zero pending cards, zero open matters!
+            let blocked = requests::tool(
+                db,
+                &json!({
+                    "request_id":key,"actor":actor,"attempt":1,"tool":"chat_goal",
+                    "args":{"action":"create","project":"alpha","outcome":"UNWANTED","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                blocked["state"], "blocked_by_turn_intent",
+                "{non_delegating}"
+            );
+            assert_eq!(blocked["blocked_by_intent"], true);
+            finish(
+                db,
+                &json!({"request_id":key,"attempt":1,"answer":"仅讨论，未发起任何变更"}),
+            )
+            .unwrap();
+        }
+
+        let req_cnt: i64 = db
+            .query_row(
+                "SELECT count(*) FROM chat_requests WHERE identity=?1 AND kind='plan'",
+                [&identity],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let matter_cnt: i64 = db
+            .query_row(
+                "SELECT count(*) FROM chat_open_matters WHERE identity=?1",
+                [&identity],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req_cnt, 0);
+        assert_eq!(matter_cnt, 0);
+
+        // Contrast delegation ("不要给 beta 建目标，给 alpha 登记一个草稿目标"):
+        // mis-calling `project="beta"` is blocked by negated target scope, while `project="alpha"` succeeds!
+        let mut act = message(db, "b4-action");
+        act["text"] = json!("不要给 beta 建目标，给 alpha 登记一个草稿目标");
+        let sent_act = begin(db, &act).unwrap();
+        assert_eq!(sent_act["turn_intent"]["blocks_write"], false);
+        launch_round(db, "b4-action", Some(0)).unwrap();
+        let blocked_beta = requests::tool(
+            db,
+            &json!({
+                "request_id":"b4-action","actor":actor,"attempt":1,"tool":"chat_goal",
+                "args":{"action":"create","project":"beta","outcome":"WRONG-TARGET","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked_beta["state"], "blocked_by_turn_intent");
+        let planned = requests::tool(
+            db,
+            &json!({
+                "request_id":"b4-action","actor":actor,"attempt":1,"tool":"chat_goal",
+                "args":{"action":"create","project":"alpha","outcome":"WANTED","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(planned["state"], "waiting");
+    }
+
+    #[test]
+    fn b6_v10_open_matters_pagination_search_stale_cursor_and_history_version_boundary() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // Seed 21 distinct failed proposals across 21 turns.
+        for idx in 1..=21 {
+            let key = format!("v10-seed-{idx:02}");
+            let mut m = message(db, &key);
+            let tag = if idx == 1 {
+                "FIRST-SEMANTIC-MATTER-01".to_owned()
+            } else {
+                format!("LATER-MATTER-{idx:02}")
+            };
+            m["text"] = json!(format!("给 alpha 办理 {tag}"));
+            begin(db, &m).unwrap();
+            launch_round(db, &key, Some(0)).unwrap();
+            let res = requests::tool(
+                db,
+                &json!({
+                    "request_id":key,"actor":actor,"attempt":1,"tool":"chat_staffing",
+                    "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":format!("fixture/missing-{idx:02}")},
+                    "platform":{"installed":["pi"],"sources":[],"discovery":[]}
+                }),
+            )
+            .unwrap();
+            assert_eq!(res["state"], "unavailable");
+            finish(
+                db,
+                &json!({"request_id":key,"attempt":1,"answer":format!("记录 {tag}")}),
+            )
+            .unwrap();
+        }
+
+        // Turn 22: summary_for_turn stays <= 4096 bytes and advertises open_total=21 & truncation_hint!
+        begin(db, &message(db, "v10-recall")).unwrap();
+        let t22 = launch_round(db, "v10-recall", Some(0)).unwrap();
+        let om = &t22["open_matters"];
+        assert!(om.to_string().len() <= 4096);
+        assert_eq!(om["open_total"], 21);
+        assert_eq!(om["open_truncated"], true);
+        assert!(om["truncation_hint"].is_string());
+
+        // 1) Paginate all 21 matters via cursor without pre-knowing CM-... ID!
+        let p1 = requests::tool(
+            db,
+            &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_follow","args":{"action":"matters","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(p1["total"], 21);
+        assert_eq!(p1["shown"], 20);
+        assert_eq!(p1["truncated"], true);
+        assert!(!p1.to_string().contains("FIRST-SEMANTIC-MATTER-01"));
+        let cursor1 = p1["cursor"].clone();
+        assert!(cursor1.is_object());
+
+        let p2 = requests::tool(
+            db,
+            &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_follow","args":{"action":"matters","project":"alpha","cursor":cursor1}}),
+        )
+        .unwrap();
+        assert_eq!(p2["shown"], 1);
+        assert!(p2.to_string().contains("FIRST-SEMANTIC-MATTER-01"));
+        let first_mid = p2["open"][0]["matter_id"].as_str().unwrap().to_owned();
+
+        // 2) Semantic/keyword query finds FIRST-SEMANTIC-MATTER-01 in 1 call!
+        let searched = requests::tool(
+            db,
+            &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_follow","args":{"action":"matters","project":"alpha","query":"FIRST-SEMANTIC-MATTER-01"}}),
+        )
+        .unwrap();
+        assert_eq!(searched["total"], 1);
+        assert_eq!(searched["open"][0]["matter_id"], first_mid);
+
+        // 3) Same-turn repeated history, people, and staff_config lookups reuse cleanly (R10 & V10)!
+        let h1 = requests::tool(
+            db,
+            &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"history"}}),
+        )
+        .unwrap();
+        let h1_ver = h1["version"].as_str().unwrap().to_owned();
+        assert_ne!(h1["reused"], json!(true));
+        let h2 = requests::tool(
+            db,
+            &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"history"}}),
+        )
+        .unwrap();
+        assert_eq!(h2["reused"], true);
+        assert_eq!(h2["version"], h1_ver);
+
+        // Dismissing one matter invalidates cursor1 with chat_page_changed!
+        requests::tool(
+            db,
+            &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_follow","args":{"action":"dismiss","matter_id":first_mid}}),
+        )
+        .unwrap();
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({"request_id":"v10-recall","actor":actor,"attempt":1,"tool":"chat_follow","args":{"action":"matters","project":"alpha","cursor":cursor1}}),
+            )
+            .unwrap_err()
+            .code(),
+            "chat_page_changed"
+        );
+        finish(
+            db,
+            &json!({"request_id":"v10-recall","attempt":1,"answer":"回找完成"}),
+        )
+        .unwrap();
+
+        // Next turn: finishing v10-recall advances the history version!
+        begin(db, &message(db, "v10-next")).unwrap();
+        launch_round(db, "v10-next", Some(0)).unwrap();
+        let h_next = requests::tool(
+            db,
+            &json!({"request_id":"v10-next","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"history"}}),
+        )
+        .unwrap();
+        assert_ne!(h_next["version"], json!(h1_ver));
+        finish(
+            db,
+            &json!({"request_id":"v10-next","attempt":1,"answer":"ok"}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a3_a4_envelope_invalidation_categories_unified_states_and_live_receipt_drift() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let actor = secretary_id(&s.db).unwrap();
+
+        // 1. Propose a goal creation -> check envelope, category="unapproved_plan", unified_state="pending".
+        begin(&s.db, &message(&s.db, "a3-t1")).unwrap();
+        launch_round(&s.db, "a3-t1", Some(0)).unwrap();
+        let prop = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"a3-t1","actor":actor,"attempt":1,"tool":"chat_goal",
+                "args":{"action":"create","project":"alpha","outcome":"A3-GOAL","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(prop["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id":"a3-t1","attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let card1 = requests::inspect(
+            &s.db,
+            &json!({"action":"personal.request","id":prop["request"]}),
+        )
+        .unwrap();
+        assert_eq!(card1["category"], "unapproved_plan");
+        assert_eq!(card1["unified_state"], "pending");
+        assert_eq!(card1["envelope"]["project"], "alpha");
+        assert_eq!(card1["envelope"]["audience"], "project_shared");
+        assert!(card1["envelope"]["pre_versions"]["board_version"].is_number());
+
+        // Approve card1, and verify duplicate concurrent decide("approve") replays idempotently!
+        let auth1 = requests::decide(
+            &s.db,
+            &json!({"id":card1["id"],"revision":1,"decision":"approve"}),
+        )
+        .unwrap();
+        let auth_replay = requests::decide(
+            &s.db,
+            &json!({"id":card1["id"],"revision":1,"decision":"approve"}),
+        )
+        .unwrap();
+        assert_eq!(auth_replay["replay"], true);
+        assert_eq!(auth_replay["id"], auth1["id"]);
+
+        // Before perform runs, advance alpha's board version externally -> perform must invalidate
+        // old approval ("replaced" / unified_state="invalidated") and issue a fresh review card!
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"create","version":Board::load(&tx,&p).unwrap().version,"request_id":"ext-1","outcome":"OTHER","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            let replaced = perform(
+                &tx,
+                &json!({"id":card1["id"],"resume":true,"platform":{}}),
+                16,
+            )
+            .unwrap()
+            .value;
+            assert_eq!(replaced["state"], "replaced");
+            assert_eq!(replaced["unified_state"], "invalidated");
+            let repl_id = replaced["replacement"].as_str().unwrap().to_owned();
+            tx.commit().unwrap();
+
+            // Approve and execute the fresh replacement card!
+            requests::decide(
+                &s.db,
+                &json!({"id":repl_id,"revision":2,"decision":"approve"}),
+            )
+            .unwrap();
+            let tx2 = s.db.transaction().unwrap();
+            let done = perform(
+                &tx2,
+                &json!({"id":repl_id,"resume":false,"platform":{}}),
+                16,
+            )
+            .unwrap()
+            .value;
+            assert_eq!(done["state"], "done");
+            assert_eq!(done["unified_state"], "completed");
+            assert_eq!(done["confirmed"], true);
+            assert!(done["receipt_ref"]["request_id"] == repl_id);
+            assert!(
+                done["receipt_summary"]["before"]["version"]
+                    .as_u64()
+                    .unwrap()
+                    < done["receipt_summary"]["after"]["version"]
+                        .as_u64()
+                        .unwrap()
+            );
+            tx2.commit().unwrap();
+
+            // Verify live_status in personal.evidence starts unchanged, then flips to changed=true after board advances!
+            let turn_rec = receipt(&s.db, "a3-t1").unwrap();
+            let repl_card =
+                requests::inspect(&s.db, &json!({"action":"personal.request","id":repl_id}))
+                    .unwrap();
+            assert_eq!(repl_card["category"], "executed_operation");
+            let ev_before = requests::evidence(
+                &s.db,
+                &json!({"action":"personal.evidence","to":turn_rec["to"],"request_id":"a3-t1","call_id":repl_card["call_id"]}),
+            )
+            .unwrap();
+            assert_eq!(ev_before["request"]["live_status"]["changed"], false);
+
+            let tx3 = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx3, "alpha").unwrap().unwrap();
+            Store::work_tx(
+                &tx3,
+                "alpha",
+                "0",
+                &json!({"action":"create","version":Board::load(&tx3,&p).unwrap().version,"request_id":"ext-2","outcome":"LATER","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx3.commit().unwrap();
+
+            let ev_after = requests::evidence(
+                &s.db,
+                &json!({"action":"personal.evidence","to":turn_rec["to"],"request_id":"a3-t1","call_id":repl_card["call_id"]}),
+            )
+            .unwrap();
+            assert_eq!(ev_after["request"]["live_status"]["changed"], true);
+            assert!(ev_after["request"]["live_status"]["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("board_version_advanced")));
+
+            // Negative confirmation preserved when an operation finishes in FAILED / NOT_ISSUED
+            // or uncertain (ISSUED / UNCERTAIN):
+            for (rid_neg, status_neg, want_reconcile, want_unified) in [
+                ("neg-failed", "FAILED", false, "completed"),
+                ("neg-not-issued", "NOT_ISSUED", false, "completed"),
+                ("neg-uncertain", "UNCERTAIN", true, "reconcile_required"),
+            ] {
+                let fake_req = json!({
+                    "id": rid_neg,
+                    "revision": 1,
+                    "turn": "a3-t1",
+                    "call_id": "c-neg",
+                    "review_id": "rev-neg",
+                    "tool": "chat_delivery",
+                    "requester": turn_rec["to"],
+                    "effect": {"kind": "delivery", "action": "publish", "target": {"project": "alpha", "instance": knowledge::uid(&s.db, "alpha").unwrap()}},
+                });
+                s.db.execute(
+                    "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+                     VALUES(?1,?2,?3,'a3-t1','c-neg','plan',1,'s','executing',10,999999,?4)",
+                    params![
+                        rid_neg,
+                        turn_rec["to"]["identity"].as_str(),
+                        turn_rec["session"].as_str(),
+                        fake_req.to_string()
+                    ],
+                )
+                .unwrap();
+                let mut res_val =
+                    json!({"kind": "delivery", "status": status_neg, "confirmed": false});
+                if want_reconcile {
+                    res_val["reconcile_required"] = json!(true);
+                }
+                let published = requests::plans::test_publish_receipt(
+                    &s.db,
+                    &fake_req,
+                    json!({"state": "done", "result": res_val}),
+                )
+                .unwrap();
+                assert_eq!(published["confirmed"], false, "{status_neg}");
+                assert_eq!(
+                    published["receipt_summary"]["after"]["confirmed"], false,
+                    "{status_neg}"
+                );
+                assert_eq!(published["unified_state"], want_unified, "{status_neg}");
+                assert_eq!(
+                    published["reconcile_required"] == true,
+                    want_reconcile,
+                    "{status_neg}"
+                );
+                // Even when effect.target.version was an older pre-operation board version (e.g. 1),
+                // publish records the true post-operation board version so immediate drift check is unchanged!
+                assert!(published["post_board_version"].is_number());
+                let saved_req =
+                    requests::inspect(&s.db, &json!({"action": "personal.request", "id": rid_neg}))
+                        .unwrap();
+                let drift_now = requests::plans::live_receipt_drift(&s.db, &saved_req).unwrap();
+                assert_eq!(drift_now["changed"], false, "{status_neg}: {drift_now}");
+            }
+        }
+    }
+
+    #[test]
+    fn history_lookup_cursor_advances_past_256_and_512_turn_scan_windows() {
+        let s = store();
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let base_msg = message(db, "hist-seed");
+        let to = base_msg["to"].clone();
+        let identity = to["identity"].as_str().unwrap().to_owned();
+
+        // Seed 600 completed turns directly in personal_turns (seq 1..=600).
+        {
+            let tx = s.db.unchecked_transaction().unwrap();
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO personal_turns(seq,identity,request_id,digest,status,body,created_ms,updated_ms)
+                     VALUES(?1,?2,?3,?2,'done',?4,?5,?5)",
+                )
+                .unwrap();
+            for i in 1..=600i64 {
+                let req_id = format!("hist-600-{i:04}");
+                let prompt = if i == 1 {
+                    "ANCIENT-TURN-001 earliest note".to_owned()
+                } else if (41..=50).contains(&i) || (581..=595).contains(&i) {
+                    format!("RECURRING-MILESTONE note #{i}")
+                } else {
+                    format!("ordinary turn #{i}")
+                };
+                let body = json!({
+                    "to": to,
+                    "session": "sess-600",
+                    "prompt": prompt,
+                    "answer": format!("reply #{i}"),
+                });
+                ins.execute(params![i, identity, req_id, body.to_string(), 10_000 + i])
+                    .unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+
+        // Start turn 601 and exercise both >256 pagination and >512 keyword scan windows.
+        let mut active = message(db, "hist-active-601");
+        active["text"] = json!("回查最早的历史对话");
+        begin(db, &active).unwrap();
+        launch_round(db, "hist-active-601", Some(0)).unwrap();
+
+        // 1. Ordinary pagination walks all 600 turns across 60 pages (past the old 256 limit).
+        let mut seen_seqs = Vec::new();
+        let mut cursor = Value::Null;
+        let mut first_page_cursor = Value::Null;
+        for page_idx in 0..65 {
+            if page_idx > 0 && page_idx % 12 == 0 {
+                // Reset the per-turn 16-call safety counter so we can verify the unbroken
+                // 60-page keyset cursor chain all the way from seq 600 down to seq 1.
+                db.execute("DELETE FROM chat_calls WHERE turn='hist-active-601'", [])
+                    .unwrap();
+            }
+            let mut args = json!({"view": "history"});
+            if !cursor.is_null() {
+                args["cursor"] = cursor.clone();
+            }
+            let page = requests::tool(
+                db,
+                &json!({"request_id": "hist-active-601", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": args}),
+            )
+            .unwrap();
+            assert_eq!(page["total"], 600, "page {page_idx}");
+            let arr = page["items"].as_array().unwrap();
+            assert_eq!(arr.len(), 10, "page {page_idx}");
+            for item in arr {
+                seen_seqs.push(item["seq"].as_i64().unwrap());
+            }
+            if page_idx == 0 {
+                first_page_cursor = page["cursor"].clone();
+            }
+            cursor = page["cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert!(
+            cursor.is_null(),
+            "expected pagination to terminate at seq 1"
+        );
+        assert_eq!(seen_seqs.len(), 600);
+        assert_eq!(*seen_seqs.first().unwrap(), 600);
+        assert_eq!(*seen_seqs.last().unwrap(), 1);
+        for pair in seen_seqs.windows(2) {
+            assert_eq!(pair[0] - 1, pair[1]);
+        }
+        db.execute("DELETE FROM chat_calls WHERE turn='hist-active-601'", [])
+            .unwrap();
+
+        // 2. Keyword search for ANCIENT-TURN-001 (at seq 1, >512 turns older than seq 601):
+        // window 1 scans 512 rows (600..=89), finds 0 matches, and returns a continuation cursor;
+        // window 2 scans 88..=1 and finds seq 1!
+        let q1 = requests::tool(
+            db,
+            &json!({
+                "request_id": "hist-active-601",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "history", "query": "ANCIENT-TURN-001"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(q1["items"].as_array().unwrap().len(), 0);
+        assert_eq!(q1["scan_bounded"], true);
+        assert!(q1["cursor"]["after"].is_string(), "q1: {q1}");
+
+        let q2 = requests::tool(
+            db,
+            &json!({
+                "request_id": "hist-active-601",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "history", "query": "ANCIENT-TURN-001", "cursor": q1["cursor"]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(q2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(q2["items"][0]["seq"], 1);
+        assert_eq!(q2["items"][0]["turn"], "hist-600-0001");
+        assert!(q2["cursor"].is_null(), "q2: {q2}");
+
+        // 3. Keyword search with matches spanning page cap AND multiple 512-row windows (25 total: 595..=581 and 50..=41).
+        let mut matched_seqs = Vec::new();
+        let mut q_cursor = Value::Null;
+        for step in 0..5 {
+            let mut args = json!({"view": "history", "query": "RECURRING-MILESTONE"});
+            if !q_cursor.is_null() {
+                args["cursor"] = q_cursor.clone();
+            }
+            let res = requests::tool(
+                db,
+                &json!({"request_id": "hist-active-601", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": args}),
+            )
+            .unwrap();
+            for item in res["items"].as_array().unwrap() {
+                matched_seqs.push(item["seq"].as_i64().unwrap());
+            }
+            q_cursor = res["cursor"].clone();
+            if q_cursor.is_null() {
+                break;
+            }
+            assert!(step < 4, "query pagination did not terminate");
+        }
+        let mut expected_matches: Vec<i64> = (581..=595).rev().collect();
+        expected_matches.extend((41..=50).rev());
+        assert_eq!(matched_seqs, expected_matches);
+
+        // 4. Cross-query cursor reuse or malformed after is rejected.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id": "hist-active-601",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": {"view": "history", "query": "DIFFERENT", "cursor": first_page_cursor}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "chat_page_changed"
+        );
+        let mut bad_after = first_page_cursor.clone();
+        bad_after["after"] = json!("0");
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id": "hist-active-601",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": {"view": "history", "cursor": bad_after}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_cursor"
+        );
     }
 }

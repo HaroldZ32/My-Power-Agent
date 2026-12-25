@@ -268,20 +268,119 @@ impl Profiles<'_> {
 }
 
 fn matches_person(row: &Value, value: &str) -> bool {
-    row["id"] == value
+    let trimmed = value.trim();
+    row["identity"].as_str() == Some(trimmed)
+        || row["id"] == trimmed.trim_start_matches('#')
         || row["display_name"]
             .as_str()
-            .is_some_and(|s| people::fold(s) == people::fold(value))
+            .is_some_and(|s| people::fold(s) == people::fold(trimmed))
 }
 
 fn choose_existing(
+    turn: &Value,
     input: &Input,
     rows: &[Value],
     count: usize,
-) -> Result<std::result::Result<Vec<Value>, Preview>> {
+) -> PlanCheck<(Vec<Value>, Vec<Value>)> {
+    let recent_refs = turn["recent_references"]["people"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let saved_digests = turn["reference_name_digests"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut picked = vec![];
+    let mut ref_diffs = vec![];
     for name in &input.people {
-        let matches: Vec<_> = rows.iter().filter(|r| matches_person(r, name)).collect();
+        let trimmed = name.trim();
+        let matches: Vec<&Value> = if let Some(ord) =
+            crate::store::work::personal::parse_display_ordinal(trimmed)
+        {
+            if recent_refs.is_empty() {
+                return Ok(Err(Preview::Unavailable("no_displayed_person_reference")));
+            }
+            let Some(ref_entry) = recent_refs
+                .iter()
+                .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
+            else {
+                return Ok(Err(Preview::Unavailable("ordinal_not_displayed")));
+            };
+            if ref_entry["ambiguous_order"] == true {
+                let ambig: Vec<&Value> = recent_refs
+                    .iter()
+                    .filter(|r| r["ambiguous_order"] == true)
+                    .filter_map(|r| {
+                        let ident = r["identity"].as_str()?;
+                        rows.iter().find(|p| p["identity"].as_str() == Some(ident))
+                    })
+                    .collect();
+                if ambig.len() > 1 {
+                    let choices = ambig
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} #{} · {} · {}",
+                                p["display_name"].as_str().unwrap_or_default(),
+                                p["id"].as_str().unwrap_or_default(),
+                                p["role"].as_str().unwrap_or_default(),
+                                p["availability"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect();
+                    return Ok(Err(clarify("Which person? · 请选择同名人员", choices)?));
+                }
+                return Ok(Err(Preview::Unavailable("ambiguous_displayed_person")));
+            }
+            let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
+            let found: Vec<&Value> = rows
+                .iter()
+                .filter(|r| r["identity"].as_str() == Some(want_ident))
+                .collect();
+            if found.is_empty() {
+                return Ok(Err(Preview::Unavailable("person_identity_changed")));
+            }
+            found
+        } else {
+            let direct: Vec<&Value> = rows.iter().filter(|r| matches_person(r, trimmed)).collect();
+            if !direct.is_empty() {
+                if direct.len() == 1
+                    && trimmed != direct[0]["id"].as_str().unwrap_or_default()
+                    && trimmed.trim_start_matches('#')
+                        != direct[0]["id"].as_str().unwrap_or_default()
+                    && Some(trimmed) != direct[0]["identity"].as_str()
+                {
+                    let want_digest = sha256_hex(&people::fold(trimmed));
+                    let rehired_collision = saved_digests.iter().any(|d| {
+                        d["name_digest"].as_str() == Some(want_digest.as_str())
+                            && d["identity"] != direct[0]["identity"]
+                            && recent_refs.iter().any(|r| {
+                                r["identity"] == d["identity"] && r["identity_replaced"] == true
+                            })
+                    });
+                    if rehired_collision {
+                        return Ok(Err(Preview::Unavailable(
+                            "person_left_project_homonym_rehired",
+                        )));
+                    }
+                }
+                direct
+            } else {
+                let want_digest = sha256_hex(&people::fold(trimmed));
+                let renamed_idents: Vec<&str> = saved_digests
+                    .iter()
+                    .filter(|d| d["name_digest"].as_str() == Some(want_digest.as_str()))
+                    .filter_map(|d| d["identity"].as_str())
+                    .collect();
+                rows.iter()
+                    .filter(|r| {
+                        r["identity"]
+                            .as_str()
+                            .is_some_and(|id| renamed_idents.contains(&id))
+                    })
+                    .collect()
+            }
+        };
         if matches.len() > 1 {
             let choices = matches
                 .iter()
@@ -300,12 +399,31 @@ fn choose_existing(
         let Some(p) = matches.first().copied() else {
             return Ok(Err(Preview::Unavailable("person_not_found")));
         };
+        if p["reason"] == "already_on_team" {
+            return Ok(Err(Preview::Unavailable("candidate_already_on_team")));
+        }
+        if p["active"].as_i64().unwrap_or(0) != 0 {
+            return Ok(Err(Preview::Unavailable("candidate_now_busy")));
+        }
         if p["eligible"] != true
-            || p["active"] != 0
             || input.exclude.iter().any(|e| matches_person(p, e))
             || picked.iter().any(|a: &Value| a["id"] == p["id"])
         {
             return Ok(Err(Preview::Unavailable("selected_person_unavailable")));
+        }
+        if let Some(ref_entry) = recent_refs
+            .iter()
+            .find(|r| r["identity"] == p["identity"] || r["id"] == p["id"])
+        {
+            if ref_entry["renamed"] == true || ref_entry["appointment_changed"] == true {
+                ref_diffs.push(json!({
+                    "id": p["id"],
+                    "identity": p["identity"],
+                    "current_name": p["display_name"],
+                    "renamed": ref_entry["renamed"] == true,
+                    "appointment_changed": ref_entry["appointment_changed"] == true,
+                }));
+            }
         }
         picked.push(p.clone())
     }
@@ -338,7 +456,7 @@ fn choose_existing(
             )?));
         }
     }
-    Ok(Ok(picked))
+    Ok(Ok((picked, ref_diffs)))
 }
 
 fn group(db: &Connection, project: &Value, name: &str) -> Result<Value> {
@@ -1000,7 +1118,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         .filter(|p| p["planned"] != true)
         .cloned()
         .collect::<Vec<_>>();
-    let existing = match choose_existing(&input, &candidates, n)? {
+    let (existing, transfer_ref_diffs) = match choose_existing(call.turn, &input, &candidates, n)? {
         Ok(v) => v,
         Err(choice) => return Ok(choice),
     };
@@ -1318,6 +1436,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null});
     if !create_profiles.is_empty() {
         effect["create_profiles"] = json!(create_profiles);
+    }
+    if !transfer_ref_diffs.is_empty() {
+        effect["reference_diffs"] = json!(transfer_ref_diffs);
     }
     Ok(Preview::Plan(effect))
 }

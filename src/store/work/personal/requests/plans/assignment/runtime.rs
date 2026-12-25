@@ -9,8 +9,14 @@ fn installed(env: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn choose(a: &Value, people: &[Value]) -> Result<std::result::Result<Vec<Value>, Preview>> {
+fn choose(
+    call: &Call<'_>,
+    a: &Value,
+    people: &[Value],
+    project_scope: (&str, &str),
+) -> PlanCheck<(Vec<Value>, Vec<Value>)> {
     let mut selected = Vec::new();
+    let mut diffs = Vec::new();
     if let Some(role) = a.get("role") {
         if a.get("people").is_some() || !matches!(role.as_str(), Some("all" | "leader" | "member"))
         {
@@ -24,12 +30,24 @@ fn choose(a: &Value, people: &[Value]) -> Result<std::result::Result<Vec<Value>,
         );
     } else {
         for name in entries(&a["people"]) {
-            let p = match select(people, name.as_str().unwrap_or_default())? {
-                Ok(p) => p,
+            let (p, diff) = match select_for_turn(
+                call.db,
+                call.turn,
+                people,
+                name.as_str().unwrap_or_default(),
+                Some(project_scope),
+            )? {
+                Ok(pair) => pair,
                 Err(s) => return Ok(Err(s)),
             };
-            if selected.contains(&p) {
+            if selected
+                .iter()
+                .any(|existing: &Value| existing["id"] == p["id"])
+            {
                 return invalid("duplicate_agent");
+            }
+            if let Some(d) = diff {
+                diffs.push(d);
             }
             selected.push(p)
         }
@@ -39,17 +57,24 @@ fn choose(a: &Value, people: &[Value]) -> Result<std::result::Result<Vec<Value>,
             .as_array()
             .ok_or_else(|| Error::Request("invalid_exclusion".into()))?
         {
-            let p = match select(people, name.as_str().unwrap_or_default())? {
-                Ok(p) => p,
+            let (p, _) = match select_for_turn(
+                call.db,
+                call.turn,
+                people,
+                name.as_str().unwrap_or_default(),
+                Some(project_scope),
+            )? {
+                Ok(pair) => pair,
                 Err(s) => return Ok(Err(s)),
             };
-            selected.retain(|t| t != &p)
+            selected.retain(|t| t["id"] != p["id"]);
+            diffs.retain(|d| d["id"] != p["id"]);
         }
     }
     if selected.is_empty() || selected.len() > 32 {
         return invalid("narrow_runtime_selection");
     }
-    Ok(Ok(selected))
+    Ok(Ok((selected, diffs)))
 }
 
 fn profile(
@@ -167,8 +192,9 @@ pub(super) fn preview(
             "effort",
         ],
     )?;
-    let selected = match choose(a, people)? {
-        Ok(p) => p,
+    let proj_uid = field(&target, "instance")?;
+    let (selected, ref_diffs) = match choose(call, a, people, (&p.name, proj_uid))? {
+        Ok(pair) => pair,
         Err(q) => return Ok(q),
     };
     let db = call.db;
@@ -225,10 +251,12 @@ pub(super) fn preview(
     }
     input["action"] = json!("runtime.batch");
     input["preview"] = result["preview"].clone();
-    Ok(Preview::Plan(
-        json!({"kind":"assignment","action":"runtime","target":target,"create":create_list,
-        "seats":seats,"input":input}),
-    ))
+    let mut plan_obj = json!({"kind":"assignment","action":"runtime","target":target,"create":create_list,
+        "seats":seats,"input":input});
+    if !ref_diffs.is_empty() {
+        plan_obj["reference_diffs"] = json!(ref_diffs);
+    }
+    Ok(Preview::Plan(plan_obj))
 }
 
 pub(super) fn apply(

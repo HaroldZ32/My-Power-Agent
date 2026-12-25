@@ -132,6 +132,86 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
 
 const REQUEST:&str="SELECT id,kind,revision,state,created_ms,expires_ms,turn,call_id,body,decision,receipt,session,scope FROM chat_requests";
 
+pub(super) fn request_category(r: &Value) -> &'static str {
+    match r["kind"].as_str() {
+        Some("permission") => "read_permission",
+        Some("question") => {
+            if r["choice_options"].is_array()
+                || r["list_version"].is_string()
+                || r["objects"].is_array()
+                || r["local_choices"] == true
+            {
+                "user_choice"
+            } else {
+                "clarification"
+            }
+        }
+        Some("plan") => {
+            let has_completed_steps = r["receipt"]["completed"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty());
+            if r["state"] == "done" || (r["state"] == "executing" && has_completed_steps) {
+                return "executed_operation";
+            }
+            let ek = r["effect"]["kind"].as_str().unwrap_or_default();
+            let ea = r["effect"]["action"].as_str().unwrap_or_default();
+            let paid_runs = r["envelope"]["cost_bound"]["paid_runs"] == true;
+            if (ek == "delivery" && matches!(ea, "publish" | "inspect"))
+                || (ek == "goal"
+                    && (matches!(ea, "run" | "start" | "publish" | "approve")
+                        || r["effect"]["grant"].is_object()))
+                || paid_runs
+            {
+                "work_release"
+            } else {
+                "unapproved_plan"
+            }
+        }
+        _ => "clarification",
+    }
+}
+
+pub(super) fn unified_request_state(r: &Value, stale_project: bool) -> &'static str {
+    let st = r["state"].as_str().unwrap_or_default();
+    let reconcile_req = r["receipt"]["reconcile_required"] == true
+        || r["receipt"]["result"]["reconcile_required"] == true
+        || matches!(
+            r["receipt"]["result"]["status"].as_str(),
+            Some("UNCERTAIN" | "ISSUED")
+        );
+    if reconcile_req {
+        return "reconcile_required";
+    }
+    let completed_steps = r["receipt"]["completed"].as_array().map_or(0, Vec::len);
+    match st {
+        "pending" | "deferred" | "native_live" | "native_held" => {
+            if stale_project {
+                "invalidated"
+            } else {
+                "pending"
+            }
+        }
+        "executing" => {
+            if completed_steps > 0 {
+                "partially_completed"
+            } else {
+                "pending"
+            }
+        }
+        "denied" => "denied",
+        "cancelled" => {
+            if completed_steps > 0 {
+                "partially_completed"
+            } else {
+                "withdrawn"
+            }
+        }
+        "expired" | "revoked" | "superseded" | "replaced" => "invalidated",
+        "done" | "answered" | "allowed_once" | "allowed_session" => "completed",
+        _ => "pending",
+    }
+}
+
 fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mut body = stored_json(r.get(8)?)?;
     for (i, k) in [
@@ -160,6 +240,8 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
             _ => {}
         }
     }
+    body["category"] = json!(request_category(&body));
+    body["unified_state"] = json!(unified_request_state(&body, false));
     Ok(body)
 }
 
@@ -528,11 +610,14 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
             "revision",
             "state",
             "kind",
+            "category",
+            "unified_state",
             "question",
             "choices",
             "decision",
             "receipt",
             "effect",
+            "envelope",
             "previous_effect",
             "review_id",
             "original",
@@ -543,6 +628,9 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
             if let Some(v) = r.get(field) {
                 output["request"][field] = v.clone();
             }
+        }
+        if r["kind"] == "plan" && r["receipt"].is_object() {
+            output["request"]["live_status"] = plans::live_receipt_drift(db, &r)?;
         }
         if let Some(resource) = output["request"]["resource"].as_object_mut() {
             resource.remove("membership");
@@ -766,6 +854,13 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ => field(&reply, "state")?,
     };
     result["state"] = json!(state);
+    result["unified_state"] = json!(match state {
+        "denied" => "denied",
+        "cancelled" => "withdrawn",
+        "expired" | "superseded" | "revoked" => "invalidated",
+        "allowed_once" | "allowed_session" | "answered" | "done" => "completed",
+        _ => "pending",
+    });
     result["updated_ms"] = json!(now_ms());
     let expires = if state == "allowed_session" {
         now_ms() + ALLOW_MS
@@ -910,6 +1005,8 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "project",
             "status",
             "revision",
+            "query",
+            "cursor",
         ],
         _ => return None,
     })
@@ -966,14 +1063,14 @@ pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> 
         return Ok(false);
     }
     match call.allowed(&resource) {
-        Ok(Some(true)) => lookup::fresh(db, &resource, result),
+        Ok(Some(true)) => lookup::fresh_for_turn(db, &resource, result, turn["seq"].as_i64()),
         Ok(None)
             if call.secretary()
                 && result["source"]["view"]
                     .as_str()
                     .is_some_and(lookup::secretary_direct_view) =>
         {
-            lookup::fresh(db, &resource, result)
+            lookup::fresh_for_turn(db, &resource, result, turn["seq"].as_i64())
         }
         _ => Ok(false),
     }
@@ -1066,7 +1163,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 Err(_) => (false, Some("scope_changed")),
                 Ok((_, Some(false))) => (false, Some("user_denied_scope")),
                 Ok((res, Some(true))) => {
-                    if lookup::fresh(db, &res, &result)? {
+                    if lookup::fresh_for_turn(db, &res, &result, turn["seq"].as_i64())? {
                         (true, None)
                     } else {
                         (false, Some("data_changed"))
@@ -1078,7 +1175,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                             .as_str()
                             .is_some_and(lookup::secretary_direct_view) =>
                 {
-                    if lookup::fresh(db, &res, &result)? {
+                    if lookup::fresh_for_turn(db, &res, &result, turn["seq"].as_i64())? {
                         (true, None)
                     } else {
                         (false, Some("data_changed"))
@@ -1141,7 +1238,10 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 }));
                 evidence_keys.push((source.clone(), args.to_string()));
             }
-        } else if matches!(state, "unavailable" | "denied" | "loop_stopped") {
+        } else if matches!(
+            state,
+            "unavailable" | "denied" | "loop_stopped" | "blocked_by_turn_intent"
+        ) {
             let mut item = json!({
                 "call_id": id,
                 "tool": tool,

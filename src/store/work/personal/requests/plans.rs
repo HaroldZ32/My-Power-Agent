@@ -72,6 +72,8 @@ enum Preview {
     Unavailable(&'static str),
 }
 
+type PlanCheck<T> = Result<std::result::Result<T, Preview>>;
+
 fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
     if choices.is_empty() || choices.len() > 8 {
         return invalid("narrow_the_selection");
@@ -101,17 +103,159 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     }
 }
 
-fn review_id(call: &Call<'_>, effect: &Value) -> String {
-    sha256_hex(
-        &json!([
-            call.key(),
-            call.tool,
-            call.args,
-            call.turn["session"],
-            effect
-        ])
-        .to_string(),
-    )
+fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
+    let ek = effect["kind"].as_str().unwrap_or("plan");
+    let ea = effect["action"].as_str();
+    let proj = effect["target"]["project"].clone();
+    let inst = effect["target"]["instance"].clone();
+
+    let mut immutable_targets = Vec::new();
+    if inst.is_string() {
+        immutable_targets.push(json!({"project_instance": inst}));
+    }
+    if effect["person"]["identity"].is_string() || effect["person"]["id"].is_string() {
+        immutable_targets.push(json!({
+            "person_id": effect["person"]["id"],
+            "identity": effect["person"]["identity"],
+        }));
+    }
+    for p in entries(&effect["people"]) {
+        immutable_targets.push(json!({
+            "person_id": p["id"],
+            "identity": p["identity"],
+            "reference": p["reference"],
+            "create": p["create"],
+        }));
+    }
+    for s in entries(&effect["seats"]) {
+        immutable_targets.push(json!({
+            "person_id": s["person"]["id"],
+            "identity": s["person"]["identity"],
+        }));
+    }
+    for k in ["goal", "order", "meeting"] {
+        if effect[k]["id"].is_string() {
+            immutable_targets.push(json!({k: effect[k]["id"]}));
+        }
+    }
+    if effect["review"]["review_id"].is_string() {
+        immutable_targets.push(json!({"coordination_review": effect["review"]["review_id"]}));
+    }
+
+    let mut pre_versions = serde_json::Map::new();
+    if !effect["target"]["version"].is_null() {
+        pre_versions.insert("board_version".into(), effect["target"]["version"].clone());
+    }
+    if !effect["before"]["epoch"].is_null() {
+        pre_versions.insert("director_epoch".into(), effect["before"]["epoch"].clone());
+    }
+    if !effect["goal"]["version"].is_null() {
+        pre_versions.insert("goal_version".into(), effect["goal"]["version"].clone());
+    }
+    if !effect["order"]["serial"].is_null() {
+        pre_versions.insert("delivery_serial".into(), effect["order"]["serial"].clone());
+    }
+    if !effect["order"]["source"]["revision"].is_null() {
+        pre_versions.insert(
+            "delivery_source_revision".into(),
+            effect["order"]["source"]["revision"].clone(),
+        );
+    }
+    if !effect["meeting"]["revision"].is_null() {
+        pre_versions.insert(
+            "meeting_revision".into(),
+            effect["meeting"]["revision"].clone(),
+        );
+    }
+
+    let audience = match (ek, ea) {
+        ("delivery", Some("publish" | "inspect")) => "external_destination",
+        ("inquiry" | "meeting" | "goal" | "coordination", _) => "project_shared",
+        _ => "local_control_plane",
+    };
+    let paid_runs = (ek == "goal"
+        && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
+        || effect["target"]["automatic"] == true
+        || effect["target"]["grant"].is_object();
+    let cost_bound = json!({
+        "paid_runs": paid_runs,
+        "runs": effect.get("runs").cloned().unwrap_or_else(|| json!(i32::from(paid_runs))),
+        "follow_up_turns_max": 1,
+        "price": "unknown",
+    });
+
+    let mut changed_fields = serde_json::Map::new();
+    changed_fields.insert("kind".into(), json!(ek));
+    if let Some(a) = ea {
+        changed_fields.insert("action".into(), json!(a));
+    }
+    for k in ["mode", "create", "transfer", "policy", "choice"] {
+        if !effect[k].is_null() {
+            changed_fields.insert(k.into(), effect[k].clone());
+        }
+    }
+    if !entries(&effect["create_profiles"]).is_empty() {
+        changed_fields.insert(
+            "create_profiles_count".into(),
+            json!(entries(&effect["create_profiles"]).len()),
+        );
+    }
+
+    let dependencies = json!({
+        "handover": effect["handover"],
+        "coordination": effect["coordination"]["review_id"],
+        "automatic": effect["target"]["automatic"],
+        "grant": effect["target"]["grant"]["id"],
+    });
+    let impact_set = json!({
+        "people_count": entries(&effect["people"]).len(),
+        "seats_count": entries(&effect["seats"]).len(),
+        "revoked_director_entries": effect["revoked"],
+        "roots_affected": effect["roots"],
+        "excluded": effect["exclude"],
+    });
+
+    json!({
+        "identity": call.turn["to"]["identity"],
+        "session": call.turn["session"],
+        "source_turn": call.key(),
+        "project": proj,
+        "instance": inst,
+        "immutable_targets": immutable_targets,
+        "pre_versions": Value::Object(pre_versions),
+        "changed_fields": Value::Object(changed_fields),
+        "audience": audience,
+        "cost_bound": cost_bound,
+        "dependencies": dependencies,
+        "impact_set": impact_set,
+    })
+}
+
+fn review_id_with_envelope(call: &Call<'_>, effect: &Value, envelope: Option<&Value>) -> String {
+    match envelope {
+        Some(env) => sha256_hex(
+            &json!([
+                call.key(),
+                call.tool,
+                call.args,
+                call.turn["session"],
+                call.turn["to"]["identity"],
+                effect,
+                env
+            ])
+            .to_string(),
+        ),
+        None => sha256_hex(
+            &json!([
+                call.key(),
+                call.tool,
+                call.args,
+                call.turn["session"],
+                effect
+            ])
+            .to_string(),
+        ),
+    }
 }
 
 fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
@@ -139,9 +283,15 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
             }
         }
     }
-    let digest = review_id(call, &effect);
-    let mut details =
-        json!({"effect":effect,"review_id":digest,"input":call.args,"original":call.turn["text"]});
+    let envelope = plan_envelope(call, &effect);
+    let digest = review_id_with_envelope(call, &effect, Some(&envelope));
+    let mut details = json!({
+        "effect": effect,
+        "envelope": envelope,
+        "review_id": digest,
+        "input": call.args,
+        "original": call.turn["text"],
+    });
     if effective_prior.is_object() {
         details["replaces"] = effective_prior["id"].clone();
         details["previous_effect"] = effective_prior["effect"].clone();
@@ -223,6 +373,38 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
 }
 
 pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
+    let resolved_topic = effective_plan_topic(call);
+    if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
+        call.turn,
+        call.tool,
+        call.args,
+        resolved_topic.as_ref().map(|(p, _)| p.as_str()),
+    ) {
+        let mut resource = json!({"kind": "plan_guard"});
+        if let Some((p, u)) = resolved_topic {
+            resource["topic_project"] = json!(p);
+            resource["topic_instance"] = json!(u);
+        } else if let Some(raw_p) = call.args["project"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            resource["unresolved_topic_project"] = json!(raw_p);
+        }
+        return call.record(
+            &resource,
+            json!({
+                "state": "blocked_by_turn_intent",
+                "blocked_by_intent": true,
+                "disposition": disp.as_str(),
+                "reason": "non_delegating_turn_cannot_create_plan",
+                "next_steps": [
+                    "answer_or_clarify_in_conversation_without_persisting_matter",
+                    "wait_for_explicit_user_delegation_before_proposing"
+                ],
+            }),
+        );
+    }
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
         _ => {
@@ -354,24 +536,49 @@ fn request_available_actions(db: &Connection, identity: &str, r: &Value) -> Vec<
 fn format_request_status(db: &Connection, identity: &str, r: &Value) -> Result<Value> {
     let actions = request_available_actions(db, identity, r);
     let proj_scope = request_project_scope(db, identity, r);
+    let stale_proj = proj_scope
+        .as_ref()
+        .is_some_and(|(p, u)| lookup::project_ref(db, p, u).is_err());
+    let category = super::request_category(r);
+    let unified = super::unified_request_state(r, stale_proj);
     let mut out = json!({
         "state": "verified",
         "kind": r["kind"],
+        "category": category,
         "request": r["id"],
         "revision": r["revision"],
         "status": r["state"],
+        "unified_state": unified,
         "available_actions": actions,
     });
-    if let Some((p, u)) = proj_scope {
+    if let Some((p, _)) = proj_scope {
         out["project"] = json!(p);
-        if lookup::project_ref(db, &p, &u).is_err() {
+        if stale_proj {
             out["stale_project_instance"] = json!(true);
         }
     }
     if r["kind"] == "plan" {
         out["completed"] = json!(summary(db, field(r, "id")?)?.len());
+        if r["receipt"]["receipt_ref"].is_object() {
+            out["receipt_ref"] = r["receipt"]["receipt_ref"].clone();
+        }
+        if r["receipt"]["receipt_summary"].is_object() {
+            out["receipt_summary"] = r["receipt"]["receipt_summary"].clone();
+        }
+        if r["receipt"]["confirmed"].is_boolean() {
+            out["confirmed"] = r["receipt"]["confirmed"].clone();
+        }
+        if r["receipt"]["reconcile_required"] == true {
+            out["reconcile_required"] = json!(true);
+            out["confirmed"] = json!(false);
+        }
         if r["state"] == "done" && r["receipt"]["result"].is_object() {
             out["result"] = r["receipt"]["result"].clone();
+        }
+        if r["receipt"].is_object() {
+            let drift = live_receipt_drift(db, r)?;
+            out["current_state_changed"] = json!(drift["changed"] == true);
+            out["live_status"] = drift;
         }
     } else if r["kind"] == "question" {
         out["question"] = r["question"].clone();
@@ -408,6 +615,8 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
             "project",
             "status",
             "revision",
+            "query",
+            "cursor",
         ],
     )?;
     if !call.secretary() {
@@ -460,9 +669,32 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
         .filter(|v| !v.is_null())
         .map(|v| integer(Some(v), 1, i64::MAX, "invalid_matter_revision"))
         .transpose()?;
+    let query_filter = call
+        .args
+        .get("query")
+        .filter(|v| !v.is_null())
+        .map(|_| field(call.args, "query"))
+        .transpose()?;
+    if let Some(q) = query_filter {
+        if q.trim().is_empty() || q.len() > 128 || q.chars().any(people::unsafe_char) {
+            return invalid("invalid_matter_query");
+        }
+    }
+    let cursor = &call.args["cursor"];
+    if (query_filter.is_some() || !cursor.is_null()) && action != "matters" {
+        return invalid("invalid_follow_filter");
+    }
 
     if action == "matters" {
-        let out = matters::list_for_follow(call.db, identity, matter_id, project, status_filter)?;
+        let out = matters::list_for_follow(
+            call.db,
+            identity,
+            matter_id,
+            project,
+            status_filter,
+            query_filter,
+            cursor,
+        )?;
         return call.record(&json!({"kind":"open_matters"}), out);
     }
 
@@ -617,6 +849,8 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
                 m["matter_id"].as_str(),
                 m["project"].as_str(),
                 Some("all"),
+                None,
+                &Value::Null,
             )?;
             return call.record(&json!({"kind":"open_matters"}), out);
         }
@@ -1110,23 +1344,401 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     Ok(result)
 }
 
+fn build_receipt_summary(
+    r: &Value,
+    completed: &[Value],
+    result_val: &Value,
+    post_board_version: Option<u64>,
+    unified_state: &str,
+    confirmed: bool,
+    reconcile_required: bool,
+) -> (Value, Value) {
+    let id = r["id"].as_str().unwrap_or_default();
+    let e = &r["effect"];
+    let mut target = serde_json::Map::new();
+    if let Some(k) = e["kind"].as_str() {
+        target.insert("kind".into(), json!(k));
+    }
+    if let Some(a) = e["action"].as_str() {
+        target.insert("action".into(), json!(a));
+    }
+    if let Some(p) = e["target"]["project"].as_str() {
+        target.insert("project".into(), json!(p));
+    }
+    if let Some(g) = result_val["goal"]
+        .as_str()
+        .or_else(|| {
+            if e["kind"] == "goal" {
+                e["order"]["id"].as_str()
+            } else {
+                None
+            }
+        })
+        .or_else(|| e["goal"]["id"].as_str())
+        .or_else(|| result_val["id"].as_str())
+    {
+        target.insert("goal".into(), json!(g));
+    }
+    if e["kind"] != "goal" {
+        if let Some(d) = e["order"]["id"]
+            .as_str()
+            .or_else(|| result_val["delivery"].as_str())
+        {
+            target.insert("delivery".into(), json!(d));
+        }
+    }
+    if let Some(m) = e["meeting"]["id"]
+        .as_str()
+        .or_else(|| result_val["meeting"].as_str())
+    {
+        target.insert("meeting".into(), json!(m));
+    }
+    if let Some(pid) = e["person"]["id"]
+        .as_str()
+        .or_else(|| result_val["agent"].as_str())
+    {
+        target.insert("person".into(), json!(pid));
+    }
+
+    let mut before = serde_json::Map::new();
+    if !e["target"]["version"].is_null() {
+        before.insert("version".into(), e["target"]["version"].clone());
+    }
+    if !e["target"]["status"].is_null() {
+        before.insert("project_status".into(), e["target"]["status"].clone());
+    }
+    if !e["goal"]["state"].is_null() {
+        before.insert("goal_state".into(), e["goal"]["state"].clone());
+    }
+    if !e["goal"]["version"].is_null() {
+        before.insert("goal_version".into(), e["goal"]["version"].clone());
+    }
+    if !e["order"]["state"].is_null() {
+        before.insert("delivery_state".into(), e["order"]["state"].clone());
+    }
+    if !e["order"]["serial"].is_null() {
+        before.insert("delivery_serial".into(), e["order"]["serial"].clone());
+    }
+    if !e["before"]["epoch"].is_null() {
+        before.insert("director_epoch".into(), e["before"]["epoch"].clone());
+    }
+
+    let is_goal = e["kind"] == "goal";
+    let after_ver = post_board_version
+        .map(|v| json!(v))
+        .or_else(|| {
+            result_val
+                .get("board_version")
+                .filter(|v| !v.is_null())
+                .cloned()
+        })
+        .or_else(|| {
+            completed
+                .iter()
+                .rev()
+                .find_map(|c| c.get("board_version").filter(|v| !v.is_null()).cloned())
+        })
+        .or_else(|| {
+            (!is_goal)
+                .then(|| result_val.get("version").filter(|v| !v.is_null()).cloned())
+                .flatten()
+        })
+        .or_else(|| {
+            (!is_goal)
+                .then(|| {
+                    completed.iter().rev().find_map(|c| {
+                        (c["kind"] != "group")
+                            .then(|| c.get("version").filter(|v| !v.is_null()).cloned())
+                            .flatten()
+                    })
+                })
+                .flatten()
+        })
+        .or_else(|| result_val.get("epoch").filter(|v| !v.is_null()).cloned());
+    let mut after = serde_json::Map::new();
+    if let Some(ref v) = after_ver {
+        after.insert("version".into(), v.clone());
+    }
+    if is_goal && !result_val["version"].is_null() {
+        after.insert("order_version".into(), result_val["version"].clone());
+    }
+    if let Some(st) = result_val["status"]
+        .as_str()
+        .or_else(|| result_val["state"].as_str())
+    {
+        after.insert("status".into(), json!(st));
+    }
+    for k in ["created", "joined", "created_profiles", "count"] {
+        if !result_val[k].is_null() {
+            after.insert(k.into(), result_val[k].clone());
+        }
+    }
+    after.insert("completed_steps".into(), json!(completed.len()));
+    after.insert("confirmed".into(), json!(confirmed));
+    if reconcile_required {
+        after.insert("reconcile_required".into(), json!(true));
+    }
+
+    let version = after_ver
+        .or_else(|| before.get("version").cloned())
+        .unwrap_or_else(|| r["revision"].clone());
+    let receipt_ref = json!({
+        "request_id": id,
+        "revision": r["revision"],
+        "review_id": r["review_id"],
+        "turn": r["turn"],
+        "call_id": r["call_id"],
+        "unified_state": unified_state,
+    });
+    let summary_obj = json!({
+        "target": Value::Object(target),
+        "before": Value::Object(before),
+        "after": Value::Object(after),
+        "version": version,
+        "receipt_ref": receipt_ref,
+    });
+    (receipt_ref, summary_obj)
+}
+
+pub(in crate::store::work::personal) fn live_receipt_drift_by_id(
+    db: &Connection,
+    request_id: &str,
+) -> Result<Value> {
+    let Ok(r) = get(db, request_id) else {
+        return Ok(Value::Null);
+    };
+    if r["kind"] != "plan" || !r["receipt"].is_object() {
+        return Ok(Value::Null);
+    }
+    live_receipt_drift(db, &r)
+}
+
+pub(in crate::store::work::personal) fn live_receipt_drift(
+    db: &Connection,
+    r: &Value,
+) -> Result<Value> {
+    let receipt = &r["receipt"];
+    let completed = entries(&receipt["completed"]);
+    let e = &r["effect"];
+    let proj_opt = e["target"]["project"]
+        .as_str()
+        .or_else(|| completed.iter().find_map(|c| c["project"].as_str()));
+    let uid_opt = e["target"]["instance"]
+        .as_str()
+        .or_else(|| completed.iter().find_map(|c| c["instance"].as_str()));
+
+    let mut changed = false;
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let mut details = serde_json::Map::new();
+
+    if let (Some(proj), Some(uid)) = (proj_opt, uid_opt) {
+        details.insert("project".into(), json!(proj));
+        if lookup::project_ref(db, proj, uid).is_err() {
+            changed = true;
+            reasons.push("project_recreated_or_deleted");
+        } else if let Some(p) = Store::query_project(db, proj)? {
+            let board = Board::load(db, &p)?;
+            details.insert("current_project_status".into(), json!(p.status));
+            details.insert("current_board_version".into(), json!(board.version));
+            let is_goal = e["kind"] == "goal";
+            let recorded_board_ver = receipt["post_board_version"]
+                .as_u64()
+                .or_else(|| receipt["result"]["board_version"].as_u64())
+                .or_else(|| {
+                    completed
+                        .iter()
+                        .rev()
+                        .find_map(|c| c["board_version"].as_u64())
+                })
+                .or_else(|| {
+                    (!is_goal)
+                        .then(|| receipt["result"]["version"].as_u64())
+                        .flatten()
+                })
+                .or_else(|| {
+                    (!is_goal)
+                        .then(|| {
+                            completed.iter().rev().find_map(|c| {
+                                (c["kind"] != "group")
+                                    .then(|| c["version"].as_u64())
+                                    .flatten()
+                            })
+                        })
+                        .flatten()
+                });
+            if let Some(rec_v) = recorded_board_ver {
+                details.insert("recorded_board_version".into(), json!(rec_v));
+                if board.version != rec_v {
+                    changed = true;
+                    reasons.push("board_version_advanced");
+                }
+            }
+            let goal_id = if is_goal {
+                receipt["result"]["goal"]
+                    .as_str()
+                    .or_else(|| e["order"]["id"].as_str())
+                    .or_else(|| e["goal"]["id"].as_str())
+            } else {
+                e["goal"]["id"]
+                    .as_str()
+                    .or_else(|| receipt["result"]["id"].as_str())
+            };
+            if let Some(gid) = goal_id {
+                if let Ok(idx) = board.index(gid) {
+                    let live_o = &board.orders[idx];
+                    details.insert("current_order_state".into(), json!(live_o.state));
+                    details.insert("current_order_version".into(), json!(live_o.version));
+                    if let Some(rec_st) = receipt["result"]["state"].as_str() {
+                        if live_o.state != rec_st {
+                            changed = true;
+                            reasons.push("order_state_changed");
+                        }
+                    }
+                    if is_goal {
+                        if let Some(rec_ov) = receipt["result"]["version"].as_u64() {
+                            if live_o.version != rec_ov {
+                                changed = true;
+                                reasons.push("order_version_changed");
+                            }
+                        }
+                    }
+                }
+            }
+            if !is_goal {
+                if let Some(did) = e["order"]["id"]
+                    .as_str()
+                    .or_else(|| receipt["result"]["delivery"].as_str())
+                {
+                    if let Ok(live_d) =
+                        delivery::read(db, uid, &json!({"action":"delivery.get","id":did}))
+                    {
+                        let live_st = live_d["state"].as_str().unwrap_or_default();
+                        details.insert("current_delivery_state".into(), json!(live_st));
+                        if let Some(rec_st) = receipt["result"]["status"].as_str() {
+                            if live_st != rec_st {
+                                changed = true;
+                                reasons.push("delivery_state_changed");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if e["kind"] == "assignment"
+        && matches!(e["action"].as_str(), Some("appoint" | "dismiss"))
+    {
+        if let Some(rec_epoch) = receipt["result"]["epoch"].as_i64() {
+            let live_dir = director::appointment(db)?;
+            let live_epoch = live_dir["epoch"].as_i64().unwrap_or(0);
+            details.insert("recorded_epoch".into(), json!(rec_epoch));
+            details.insert("current_epoch".into(), json!(live_epoch));
+            if live_epoch != rec_epoch {
+                changed = true;
+                reasons.push("manager_appointment_changed");
+            }
+        }
+    }
+
+    details.insert("changed".into(), json!(changed));
+    if !reasons.is_empty() {
+        details.insert("reasons".into(), json!(reasons));
+    }
+    Ok(Value::Object(details))
+}
+
 fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
     let id = field(r, "id")?;
     let now = now_ms();
+    let steps = summary(db, id)?;
+    let reconcile_req = result["reconcile_required"] == true
+        || result["result"]["reconcile_required"] == true
+        || matches!(
+            result["result"]["status"].as_str(),
+            Some("UNCERTAIN" | "ISSUED")
+        );
+    let raw_state = field(&result, "state")?.to_owned();
+    let result_unconfirmed = result["result"].get("confirmed") == Some(&json!(false))
+        || matches!(
+            result["result"]["status"].as_str(),
+            Some("FAILED" | "NOT_ISSUED")
+        );
+    let confirmed = raw_state == "done" && !reconcile_req && !result_unconfirmed;
+    let unified = if reconcile_req {
+        "reconcile_required"
+    } else {
+        match raw_state.as_str() {
+            "done" => "completed",
+            "executing" if !steps.is_empty() => "partially_completed",
+            "executing" => "pending",
+            "replaced" | "superseded" | "expired" | "revoked" => "invalidated",
+            "cancelled" if !steps.is_empty() => "partially_completed",
+            "cancelled" => "withdrawn",
+            "denied" => "denied",
+            _ => "pending",
+        }
+    };
+    let post_board_version: Option<u64> = {
+        let proj_opt = r["effect"]["target"]["project"]
+            .as_str()
+            .or_else(|| steps.iter().find_map(|c| c["project"].as_str()));
+        let uid_opt = r["effect"]["target"]["instance"]
+            .as_str()
+            .or_else(|| steps.iter().find_map(|c| c["instance"].as_str()));
+        if matches!(raw_state.as_str(), "done" | "executing") {
+            match (proj_opt, uid_opt) {
+                (Some(proj), Some(uid)) if lookup::project_ref(db, proj, uid).is_ok() => {
+                    Store::query_project(db, proj)?
+                        .map(|p| Board::load(db, &p).map(|b| b.version))
+                        .transpose()?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    let (receipt_ref, receipt_summary) = build_receipt_summary(
+        r,
+        &steps,
+        &result["result"],
+        post_board_version,
+        unified,
+        confirmed,
+        reconcile_req,
+    );
     result["id"] = json!(id);
     result["revision"] = r["revision"].clone();
     result["turn"] = r["turn"].clone();
     result["review_id"] = r["review_id"].clone();
     result["updated_ms"] = json!(now);
-    result["completed"] = json!(summary(db, id)?);
+    result["completed"] = json!(steps);
+    if let Some(bv) = post_board_version {
+        result["post_board_version"] = json!(bv);
+    }
+    result["unified_state"] = json!(unified);
+    result["confirmed"] = json!(confirmed);
+    if reconcile_req {
+        result["reconcile_required"] = json!(true);
+    }
+    result["receipt_ref"] = receipt_ref;
+    result["receipt_summary"] = receipt_summary;
     let value = result.to_string();
     db.execute(
         "UPDATE chat_requests SET state=?,receipt=? WHERE id=?",
-        params![field(&result, "state")?, value, id],
+        params![raw_state, value, id],
     )?;
     db.execute("UPDATE personal_turns SET body=json_set(body,'$.business',json(?)),updated_ms=?,seen_ms=NULL WHERE request_id=?",
         params![value,now,field(r,"turn")?])?;
     Ok(result)
+}
+
+#[cfg(test)]
+pub(in crate::store::work::personal) fn test_publish_receipt(
+    db: &Connection,
+    r: &Value,
+    result: Value,
+) -> Result<Value> {
+    publish(db, r, result)
 }
 
 pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> Result<Value> {
@@ -1151,10 +1763,24 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     };
     let mut result = publish(db, r, report)?;
     matters::sync_decision(db, r, "done", &result)?;
-    // The reviewed audience receives the minimal result. No credential,
+    // The reviewed audience receives the minimal result and receipt_ref. No credential,
     // raw directory entry or unreviewed project fields enter the prompt.
-    let continuation =
-        json!({"state":"done","tool":r["tool"],"request":r["id"],"result":result["result"]});
+    let mut continuation = json!({
+        "state": "done",
+        "unified_state": result["unified_state"],
+        "confirmed": result["confirmed"],
+        "tool": r["tool"],
+        "request": r["id"],
+        "receipt_ref": result["receipt_ref"],
+        "receipt_summary": result["receipt_summary"],
+        "result": result["result"],
+    });
+    if result["reconcile_required"] == true {
+        continuation["reconcile_required"] = json!(true);
+        continuation["warning"] = json!(
+            "external_outcome_uncertain_reconcile_by_operation_id_never_resend_or_claim_success"
+        );
+    }
     // Retain a local project reference without adding its internal keys to
     // the model receipt. A later "this one" still requires a scoped read.
     let mut recorded = continuation.clone();
@@ -1217,7 +1843,12 @@ pub(in crate::store::work) fn perform(
         tool: field(&r, "tool")?,
         id: field(&r, "call_id")?.to_owned(),
     };
-    if r["review_id"] != review_id(&call, &r["effect"]) {
+    let expected_review = review_id_with_envelope(
+        &call,
+        &r["effect"],
+        r.get("envelope").filter(|v| v.is_object()),
+    );
+    if r["review_id"] != expected_review {
         return conflict("invalid_review");
     }
     if !issuing {
@@ -1248,7 +1879,9 @@ pub(in crate::store::work) fn perform(
         }
         _ => return conflict("plan_conditions_changed"),
     };
-    if effect != r["effect"] {
+    let fresh_envelope = plan_envelope(&call, &effect);
+    let envelope_changed = r["envelope"].is_object() && fresh_envelope != r["envelope"];
+    if effect != r["effect"] || envelope_changed {
         if issuing {
             return conflict("plan_conditions_changed");
         }

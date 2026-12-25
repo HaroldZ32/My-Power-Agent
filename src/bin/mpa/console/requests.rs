@@ -71,6 +71,40 @@ pub(super) fn topic(s: &str) -> &str {
     }
 }
 
+pub(in crate::console) fn category_label(r: &Value) -> &'static str {
+    match text(&r["category"]) {
+        "read_permission" => tr("Read permission", "读取许可"),
+        "user_choice" => tr("User choice", "自选"),
+        "clarification" => tr("Clarification", "澄清"),
+        "work_release" => tr("Work release", "业务放行"),
+        "executed_operation" => tr("Executed operation", "已执行操作"),
+        "unapproved_plan" => tr("Unapproved plan", "未批方案"),
+        _ => match text(&r["kind"]) {
+            "permission" => tr("Read permission", "读取许可"),
+            "plan" if r["state"] == "done" => tr("Executed operation", "已执行操作"),
+            "plan" => tr("Unapproved plan", "未批方案"),
+            _ if r["choice_options"].is_array() || r["objects"].is_array() => {
+                tr("User choice", "自选")
+            }
+            _ => tr("Clarification", "澄清"),
+        },
+    }
+}
+
+pub(in crate::console) fn unified_state_label(code: &str) -> &str {
+    match code {
+        "unsubmitted" => tr("Unsubmitted", "未提交"),
+        "pending" => tr("Pending approval", "待批"),
+        "denied" => tr("Declined", "已拒绝"),
+        "withdrawn" => tr("Withdrawn", "已撤回"),
+        "invalidated" => tr("Invalidated", "已失效"),
+        "completed" => tr("Completed", "已完成"),
+        "partially_completed" => tr("Partially completed", "部分完成"),
+        "reconcile_required" => tr("Awaiting verification", "结果待核对"),
+        _ => code,
+    }
+}
+
 pub(super) fn title(r: &Value) -> String {
     match text(&r["kind"]) {
         "plan" => format!(
@@ -430,7 +464,9 @@ impl Panel {
             )
         } else {
             format!(
-                "{}\n{cost} · {}",
+                "{} · {}\n{}\n{cost} · {}",
+                category_label(r),
+                unified_state_label(r["unified_state"].as_str().unwrap_or("pending")),
                 view::visible(text(&r["question"])),
                 tr("An answer grants no authority.", "回答不代表授权。")
             )

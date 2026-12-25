@@ -362,6 +362,9 @@ impl ControlPlaneHandle {
         });
         if secretary {
             input["open_matters"] = turn["open_matters"].clone();
+            if turn["turn_intent"].is_object() {
+                input["turn_intent"] = turn["turn_intent"].clone();
+            }
             input["preferences"] = json!(preferences);
             if memory_offline {
                 input["memory_offline"] = json!(true);
