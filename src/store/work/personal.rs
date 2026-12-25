@@ -5972,6 +5972,44 @@ mod tests {
                 reused.get("lines").is_none() && reused.get("items").is_none(),
                 "{view}: {reused}"
             );
+            if view == "groups" {
+                // Starting an active run for owner 8381 in ANOTHER project (beta) changes
+                // cross-project owner_busy activity -> invalidates groups freshness!
+                let beta_order_id =
+                    Board::load(db, &Store::query_project(db, "beta").unwrap().unwrap())
+                        .unwrap()
+                        .orders[0]
+                        .id
+                        .clone();
+                db.execute(
+                    "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+                     VALUES('beta-live-run','beta','8381',?1,50,NULL)",
+                    [&beta_order_id],
+                )
+                .unwrap();
+                let stale_groups = requests::tool(
+                    db,
+                    &json!({
+                        "request_id":tkey,"actor":actor,"attempt":2,"tool":"chat_lookup",
+                        "args":{"project":"alpha","view":"groups"}
+                    }),
+                )
+                .unwrap();
+                assert_eq!(stale_groups["state"], "waiting", "{stale_groups}");
+                db.execute("DELETE FROM work_runs WHERE id='beta-live-run'", [])
+                    .unwrap();
+                finish(
+                    db,
+                    &json!({"request_id":tkey,"attempt":2,"reason":"service_interrupted"}),
+                )
+                .unwrap();
+                requests::decide(
+                    db,
+                    &json!({"id":stale_groups["request"],"revision":2,"decision":"cancel"}),
+                )
+                .unwrap();
+                continue;
+            }
             finish(db, &json!({"request_id":tkey,"attempt":2,"answer":"ok"})).unwrap();
         }
     }

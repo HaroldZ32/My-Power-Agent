@@ -1154,8 +1154,9 @@ impl Call<'_> {
         } else if topic == "groups" {
             result["data_version"] = json!(groups_fingerprint(
                 self.db,
+                project,
                 field(resource, "instance")?,
-                board.version,
+                &board,
                 &p.status
             )?);
         } else if topic == "decisions" {
@@ -1361,20 +1362,46 @@ fn project_activity_fingerprint(db: &Connection, project: &str, uid: &str) -> Re
         } else {
             Vec::new()
         };
-    let grants: Vec<(String, String, String, i64, String)> =
-        if database::has_table(db, "goal_grants")? {
-            let mut g = db.prepare_cached(
-                "SELECT id,goal,state,expires_ms,body FROM goal_grants WHERE uid=? ORDER BY id",
-            )?;
-            let mapped = g.query_map([uid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?;
-            mapped.collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+    let now = now_ms();
+    let grants: Vec<Value> = if database::has_table(db, "goal_grants")? {
+        let mut g = db.prepare_cached(
+            "SELECT id,goal,state,expires_ms,body FROM goal_grants WHERE uid=? ORDER BY id",
+        )?;
+        let mapped = g.query_map([uid], |r| {
+            let exp: i64 = r.get(3)?;
+            Ok(json!([
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                exp,
+                exp > now,
+                r.get::<_, String>(4)?,
+            ]))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let live_runs: Vec<Value> = {
+        let mut lr = db.prepare_cached(
+            "SELECT w.project,w.owner,w.id,w.result IS NOT NULL,e.session IS NOT NULL
+             FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
+             WHERE w.ended_ms IS NULL ORDER BY w.id",
+        )?;
+        let mapped = lr.query_map([], |r| {
+            Ok(json!([
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, bool>(4)?,
+            ]))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let host_off = crate::orchestrator::is_host_mode_off_env();
     Ok(sha256_hex(
-        &json!([meetings, runs, questions, grants]).to_string(),
+        &json!([meetings, runs, questions, grants, live_runs, host_off]).to_string(),
     ))
 }
 
@@ -1426,9 +1453,19 @@ fn meetings_fingerprint(
     Ok(sha256_hex(&json!([board_ver, status, rows]).to_string()))
 }
 
-fn groups_fingerprint(db: &Connection, uid: &str, board_ver: u64, status: &str) -> Result<String> {
+fn groups_fingerprint(
+    db: &Connection,
+    project: &str,
+    uid: &str,
+    board: &Board,
+    status: &str,
+) -> Result<String> {
+    let activity = project_activity_fingerprint(db, project, uid)?;
+    let people = team_people_fingerprint(db, board)?;
     if !database::has_table(db, "work_groups")? {
-        return Ok(sha256_hex(&json!([board_ver, status]).to_string()));
+        return Ok(sha256_hex(
+            &json!([board.version, status, activity, people]).to_string(),
+        ));
     }
     let groups: Vec<Value> = {
         let mut s = db.prepare_cached(
@@ -1482,7 +1519,16 @@ fn groups_fingerprint(db: &Connection, uid: &str, board_ver: u64, status: &str) 
         Vec::new()
     };
     Ok(sha256_hex(
-        &json!([board_ver, status, groups, members, orders]).to_string(),
+        &json!([
+            board.version,
+            status,
+            activity,
+            people,
+            groups,
+            members,
+            orders
+        ])
+        .to_string(),
     ))
 }
 
@@ -1531,8 +1577,17 @@ fn decisions_fingerprint(db: &Connection, project: &str, uid: &str) -> Result<St
 fn reports_fingerprint(db: &Connection, project: &str, uid: &str, board: &Board) -> Result<String> {
     let activity = project_activity_fingerprint(db, project, uid)?;
     let people = team_people_fingerprint(db, board)?;
+    let log_seq: i64 = if database::has_table(db, "work_log")? {
+        db.query_row(
+            "SELECT coalesce(max(seq),0) FROM work_log WHERE project=?1",
+            [project],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
     Ok(sha256_hex(
-        &json!([board.version, activity, people]).to_string(),
+        &json!([board.version, activity, people, log_seq]).to_string(),
     ))
 }
 
@@ -1784,7 +1839,7 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
             let current = match view {
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
                 "meetings" => meetings_fingerprint(db, uid, board.version, &p.status)?,
-                "groups" => groups_fingerprint(db, uid, board.version, &p.status)?,
+                "groups" => groups_fingerprint(db, name, uid, &board, &p.status)?,
                 "reports" => reports_fingerprint(db, name, uid, &board)?,
                 _ => return Ok(false),
             };
