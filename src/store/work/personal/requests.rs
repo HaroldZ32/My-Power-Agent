@@ -433,6 +433,9 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
     {
         return conflict("personal_turn_inactive");
     }
+    if turn["loop_stop_reason"].is_string() {
+        return conflict("lookup_no_progress_loop");
+    }
     let tool = field(req, "tool")?;
     let args = &req["args"];
     if !args.is_object() || args.to_string().len() > 8192 {
@@ -783,6 +786,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     }
     let mut body = receipt(db, key)?;
     if resume {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("loop_stop_reason");
+        }
         body["continuation"] = reply;
         body["decision_id"] = json!(id);
         body["round"] = json!(body["round"].as_u64().unwrap_or_default() + 1);
@@ -1033,6 +1039,17 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
             }));
             continue;
         }
+        if tool == "chat_lookup" && result["reused"] == true {
+            checked.push(json!({
+                "call_id": id,
+                "tool": tool,
+                "source": source,
+                "state": "reused",
+                "reused": true,
+                "reference_call_id": result["reference_call_id"],
+            }));
+            continue;
+        }
         if tool == "chat_lookup" && state == "verified" {
             let call = Call {
                 db,
@@ -1124,7 +1141,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 }));
                 evidence_keys.push((source.clone(), args.to_string()));
             }
-        } else if matches!(state, "unavailable" | "denied") {
+        } else if matches!(state, "unavailable" | "denied" | "loop_stopped") {
             let mut item = json!({
                 "call_id": id,
                 "tool": tool,

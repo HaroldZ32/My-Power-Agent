@@ -195,7 +195,7 @@ pub(in crate::store::work) fn current_cards(
     Ok(result)
 }
 
-pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
+pub(in crate::store::work) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let mut page = Page::new(req)?;
     let view = field(req, "view")?;
     if view == "projects" {

@@ -314,9 +314,9 @@ impl ControlPlaneHandle {
                 return Some(denied());
             }
             let output = result.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}));
-            if output["state"] == "waiting" {
-                // Business decisions outlive the bounded provider session.
-                // Keep processing other conversations while the human decides.
+            if output["state"] == "waiting" || output["hard_stop_loop"] == true {
+                // Business decisions outlive the bounded provider session, and
+                // runaway identical no-progress loops stop immediately.
                 scope.stop.send_replace(true);
             } else {
                 self.event_bus().personal_event(json!({"request_id":key}));

@@ -34,13 +34,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     }
     let target = targets.pop().unwrap();
     let project = field(&target, "project")?;
-    let Some(check)=call.db.query_row(
-        "SELECT result FROM chat_calls WHERE session=? AND turn=? AND tool='chat_lookup'
-        AND result->>'state'='verified' AND result->>'$.source.instance'=? AND result->>'$.source.view' IN ('attention','progress')
-        ORDER BY seq DESC LIMIT 1", params![call.session(),call.key(),field(&target,"instance")?],
-        |r|stored_json(r.get(0)?)).optional()? else {
-            return Ok(Preview::Unavailable("verify_attention_or_progress_first"));
-        };
+    let Some(check) = call
+        .db
+        .query_row(
+            "SELECT result FROM chat_calls WHERE session=? AND turn=? AND tool='chat_lookup'
+        AND result->>'state'='verified' AND coalesce(result->>'reused',0)=0
+        AND result->>'$.source.instance'=? AND result->>'$.source.view' IN ('attention','progress')
+        ORDER BY seq DESC LIMIT 1",
+            params![call.session(), call.key(), field(&target, "instance")?],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?
+    else {
+        return Ok(Preview::Unavailable("verify_attention_or_progress_first"));
+    };
     let observed = secretary::inquiries::chat_source(call.db, project)?;
     if observed["version"] != check["version"] || observed["instance"] != target["instance"] {
         return Ok(Preview::Unavailable("project_changed_verify_again"));

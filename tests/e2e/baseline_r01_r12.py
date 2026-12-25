@@ -38,7 +38,6 @@ from terminal_lab import Terminal
 # an enforced passing regression test in both standalone runs and team_matrix.sh dialogue.
 BASELINE_OPEN_DEFECTS = {
     "R02",
-    "R03",
     "R04",
     "R05",
     "R06",
@@ -333,7 +332,14 @@ def run_r03_variant(grant_key):
                 visible_tools=api.last_tools,
                 answer=last_turn.get("answer") or "",
                 sanitized_args=sanitized_args,
-                selected_objects={"project": "alpha", "order_count": len(lab.board("alpha")["orders"])},
+                selected_objects={
+                    "project": "alpha",
+                    "order_count": len(lab.board("alpha")["orders"]),
+                    "model_requests": api.posts,
+                    "host_starts": last_turn.get("starts"),
+                    "tool_calls": len({c["call_id"] for c in (last_turn.get("calls") or [])}),
+                    "popups": popups,
+                },
                 permission_count=len(perm_reqs),
                 plan_states=[dict(id=r["id"], kind=r["kind"], state=r["state"]) for r in reqs],
                 business_versions=dict(
