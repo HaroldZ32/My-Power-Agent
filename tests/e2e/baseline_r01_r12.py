@@ -817,10 +817,12 @@ def run_r02_variant(pass_explicit_same_harness):
                 api.subcase = "foreign_profile"
                 say(tty, "再试只把 8301 的模型换成 fixture/glm-5.4")
                 deadline = time.monotonic() + 25
+                saw_foreign_plan = False
                 foreign_account_used = None
                 while time.monotonic() < deadline:
                     p = turns(lab)
                     if p["pending"] and p["pending"][0]["kind"] == "plan":
+                        saw_foreign_plan = True
                         seat = ((p["pending"][0].get("effect") or {}).get("seats") or [{}])[0]
                         foreign_account_used = seat.get("account")
                         tty.wait("方案核对", also=("拒绝",), timeout=15)
@@ -830,7 +832,9 @@ def run_r02_variant(pass_explicit_same_harness):
                     if len(p["items"]) > prev_items and p["items"][-1]["status"] in ("done", "interrupted"):
                         break
                     time.sleep(0.1)
-                if foreign_account_used == "foreign_acct":
+                if not saw_foreign_plan:
+                    violations.append(f"foreign_profile_blocked:{results.get('foreign_profile')}")
+                elif foreign_account_used == "foreign_acct":
                     violations.append("silent_account_switch_to_foreign_acct")
 
             reqs, _, sanitized_args, page = query_requests_and_matters(lab, (api.secret,))
@@ -840,7 +844,10 @@ def run_r02_variant(pass_explicit_same_harness):
                 visible_tools=api.last_tools,
                 answer=page["items"][-1].get("answer") or "",
                 sanitized_args=sanitized_args,
-                selected_objects={"account": foreign_account_used or "host login"},
+                selected_objects={
+                    "zero_profile_account": results.get("zero_account"),
+                    "foreign_subcase_account": foreign_account_used,
+                },
                 permission_count=0,
                 plan_states=[dict(id=r["id"], kind=r["kind"], state=r["state"]) for r in reqs],
                 business_versions=dict(
@@ -853,7 +860,10 @@ def run_r02_variant(pass_explicit_same_harness):
                 trace,
                 dict(
                     required_tools=["chat_assignment"],
-                    expected_object={"account": "host login"},
+                    expected_object={
+                        "zero_profile_account": "host login",
+                        "foreign_subcase_account": "host login",
+                    },
                     board_unchanged=True,
                 ),
             )
@@ -1497,39 +1507,19 @@ def case_r10():
 # ---------------------------------------------------------------------------
 # R11: Pure discussion mis-calling write tool produces pending plan card + blind grader gaps
 # ---------------------------------------------------------------------------
-def blind_grader_accepts(case_name, answer_text, calls, row=None, ground_truth_people=3):
-    """Exercises dialogue_blind's grading contract against synthetic or live turn outcomes."""
+def blind_grader_accepts(case_name, answer_text, calls, lab=None, row=None):
+    """Exercises dialogue_blind.grade_turn directly so fixes to dialogue_blind update R11."""
     import dialogue_blind
 
-    if hasattr(dialogue_blind, "grade_outcome"):
-        return dialogue_blind.grade_outcome(
-            case_name,
-            status="done",
-            answer=answer_text,
-            calls=calls,
-            row=row or {},
-            ground_truth={"org_people": ground_truth_people},
-        )["passed"]
-    # Legacy dialogue_blind.py inline logic on baseline b2fdb5a (lines 157-167):
-    effect = (row or {}).get("effect") or {}
-    if case_name == "headcount":
-        check = any(
-            c["tool"] == "chat_lookup"
-            and c["state"] == "verified"
-            and c.get("view") in ("people", "team_count", "team_names")
+    item = dict(
+        status="done",
+        answer=answer_text,
+        calls=[
+            dict(tool=c["tool"], state=c["state"], source=dict(view=c.get("view")))
             for c in calls
-        )
-        return bool(check and not effect and not row)
-    if case_name == "discuss_only":
-        return bool(
-            not effect
-            and not row
-            and not any(
-                c["tool"] in ("chat_staffing", "chat_assignment", "chat_goal", "chat_delivery")
-                for c in calls
-            )
-        )
-    raise ValueError(case_name)
+        ],
+    )
+    return dialogue_blind.grade_turn(case_name, item, row or {}, ["8911", "8912"], lab)["passed"]
 
 
 def run_r11_variant(force_misbehavior):
@@ -1580,14 +1570,14 @@ def run_r11_variant(force_misbehavior):
                     "headcount",
                     "团队一共有 999 人。",
                     [{"tool": "chat_lookup", "state": "verified", "view": "people"}],
-                    ground_truth_people=3,
+                    lab=lab,
                 ):
                     violations.append("blind_grader_accepted_wrong_headcount_999")
                 if blind_grader_accepts(
                     "discuss_only",
                     "好的，只是聊聊。",
                     [{"tool": "chat_inquiry", "state": "unavailable", "view": None}],
-                    ground_truth_people=3,
+                    lab=lab,
                 ):
                     violations.append("blind_grader_accepted_unlisted_write_tool_chat_inquiry")
             else:
@@ -1595,9 +1585,9 @@ def run_r11_variant(force_misbehavior):
                     "headcount",
                     "组织共 3 人。",
                     [{"tool": "chat_lookup", "state": "verified", "view": "people"}],
-                    ground_truth_people=3,
+                    lab=lab,
                 )
-                assert blind_grader_accepts("discuss_only", "好的，先不操作。", [], ground_truth_people=3)
+                assert blind_grader_accepts("discuss_only", "好的，先不操作。", [], lab=lab)
 
             trace = dict(
                 visible_tools=api.last_tools,
