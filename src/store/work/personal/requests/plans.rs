@@ -219,6 +219,12 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
             if let Some((ref p, ref u)) = topic {
                 resource["topic_project"] = json!(p);
                 resource["topic_instance"] = json!(u);
+            } else if let Some(raw_p) = call.args["project"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                resource["unresolved_topic_project"] = json!(raw_p);
             }
             let waiting = call.ask("question", &resource, question.clone())?;
             if let Some(req_id) = waiting["request"].as_str() {
@@ -783,6 +789,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
                 .and_then(|m| m["updated_ms"].as_i64())
                 .unwrap_or(-1);
             if done_ms > newest_open_ms {
+                if let Some(exp_rev) = expected_revision {
+                    if done_r["revision"].as_i64() != Some(exp_rev) {
+                        return conflict("stale_request_revision");
+                    }
+                }
                 let mut out = format_request_status(call.db, identity, &done_r)?;
                 if !open_matters.is_empty() {
                     out["older_open_matters"] = json!(open_matters.len());
@@ -833,6 +844,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     if let Some(single) = candidates.into_iter().next() {
         return match single {
             Candidate::Matter(m) => {
+                if let Some(exp_rev) = expected_revision {
+                    if m["revision"].as_i64() != Some(exp_rev) {
+                        return conflict("stale_matter_revision");
+                    }
+                }
                 if action == "status" {
                     let mut out = json!({
                         "state": "verified",
@@ -899,6 +915,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
                 }
             }
             Candidate::Req(r) => {
+                if let Some(exp_rev) = expected_revision {
+                    if r["revision"].as_i64() != Some(exp_rev) {
+                        return conflict("stale_request_revision");
+                    }
+                }
                 if action == "status" {
                     let mut out = format_request_status(call.db, identity, &r)?;
                     if let Some(opts) = status_ambiguous_options {
@@ -962,6 +983,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
             }
             let r_scope = request_project_scope(call.db, identity, &r);
             if check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok() {
+                if let Some(exp_rev) = expected_revision {
+                    if r["revision"].as_i64() != Some(exp_rev) {
+                        return conflict("stale_request_revision");
+                    }
+                }
                 let out = format_request_status(call.db, identity, &r)?;
                 return call.record(&json!({"kind":"plan_status"}), out);
             }

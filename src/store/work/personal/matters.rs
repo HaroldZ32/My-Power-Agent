@@ -896,6 +896,7 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
     item
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum TopicProject {
     Live {
         project: String,

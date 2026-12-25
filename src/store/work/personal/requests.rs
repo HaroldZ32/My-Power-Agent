@@ -323,9 +323,20 @@ impl Call<'_> {
             "UPDATE personal_turns SET body=json_set(body,'$.waiting',?) WHERE request_id=?",
             params![id, self.key()],
         )?;
-        // The options are private until the operator has answered.
+        // The options are private until the operator has answered; retain only
+        // non-sensitive topic scope markers so session topic resolution updates.
+        let mut recorded_source = json!({"kind":kind});
+        for k in [
+            "topic_project",
+            "topic_instance",
+            "unresolved_topic_project",
+        ] {
+            if !resource[k].is_null() {
+                recorded_source[k] = resource[k].clone();
+            }
+        }
         self.record(
-            &json!({"kind":kind}),
+            &recorded_source,
             json!({"state":"waiting","request":id,"revision":version}),
         )
     }
@@ -676,7 +687,20 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if text.len() > 2048 {
                         return invalid("invalid_revision");
                     }
-                    call.record(&json!({"kind":"edit"}),json!({"state":"answered","change":prompt_text(text)?,"prior_input":request["input"]}))?
+                    let mut edit_source = json!({"kind":"edit"});
+                    for k in [
+                        "topic_project",
+                        "topic_instance",
+                        "unresolved_topic_project",
+                    ] {
+                        if !request["resource"][k].is_null() {
+                            edit_source[k] = request["resource"][k].clone();
+                        }
+                    }
+                    call.record(
+                        &edit_source,
+                        json!({"state":"answered","change":prompt_text(text)?,"prior_input":request["input"]}),
+                    )?
                 }
                 ("question", "answer") => {
                     let mut reply = answer(&request, req)?;

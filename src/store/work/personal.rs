@@ -5283,7 +5283,7 @@ mod tests {
         for idx in 0..30 {
             s.db.execute(
                 "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
-                 VALUES(?1,?2,?3,'v2-provenanced','c1','plan',1,'s','done',?4,?5,?6,?7)",
+                 VALUES(?1,?2,?3,'v2-beta-done-turn','c1','plan',1,'s','done',?4,?5,?6,?7)",
                 params![
                     format!("beta-done-{idx:02}"),
                     ident,
@@ -5337,5 +5337,68 @@ mod tests {
         .unwrap();
         assert_eq!(req_ambig_status["ambiguous"], true);
         assert_eq!(req_ambig_status["options"].as_array().unwrap().len(), 2);
+
+        // Inferred-target revision validation: continue(project="alpha", revision=2) must fail
+        // with stale_request_revision without changing req-ambig-a from deferred to pending!
+        assert_eq!(
+            requests::tool(
+                &s.db,
+                &json!({
+                    "request_id":"v2-provenanced","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"continue","project":"alpha","revision":2}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "stale_request_revision"
+        );
+        let req_a_state: String =
+            s.db.query_row(
+                "SELECT state FROM chat_requests WHERE id='req-ambig-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req_a_state, "deferred");
+
+        // Preview::Clarify (2 READY goals on beta -> chat_goal run clarifies!) persists topic
+        // metadata in chat_calls even after an earlier verified alpha lookup!
+        let real_beta_uid = knowledge::uid(&s.db, "beta").unwrap();
+        assert_eq!(real_beta_uid, "beta-recreated-v2-uid");
+        {
+            let tx = s.db.transaction().unwrap();
+            for idx in 1..=2 {
+                let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+                let ver = Board::load(&tx, &p).unwrap().version;
+                Store::work_tx(
+                    &tx,
+                    "beta",
+                    "0",
+                    &json!({
+                        "action":"create","version":ver,"request_id":format!("b-clarify-{idx}"),
+                        "outcome":format!("BETA-GOAL-{idx}"),"scope":"s","acceptance":"a"
+                    }),
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let clarify_beta = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_goal",
+                "args":{"action":"run","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(clarify_beta["state"], "waiting");
+        assert_eq!(
+            matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
+            matters::TopicProject::Live {
+                project: "beta".into(),
+                instance: real_beta_uid,
+            }
+        );
     }
 }
