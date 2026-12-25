@@ -7024,4 +7024,192 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn history_lookup_cursor_advances_past_256_and_512_turn_scan_windows() {
+        let s = store();
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let base_msg = message(db, "hist-seed");
+        let to = base_msg["to"].clone();
+        let identity = to["identity"].as_str().unwrap().to_owned();
+
+        // Seed 600 completed turns directly in personal_turns (seq 1..=600).
+        {
+            let tx = s.db.unchecked_transaction().unwrap();
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO personal_turns(seq,identity,request_id,digest,status,body,created_ms,updated_ms)
+                     VALUES(?1,?2,?3,?2,'done',?4,?5,?5)",
+                )
+                .unwrap();
+            for i in 1..=600i64 {
+                let req_id = format!("hist-600-{i:04}");
+                let prompt = if i == 1 {
+                    "ANCIENT-TURN-001 earliest note".to_owned()
+                } else if (41..=50).contains(&i) || (581..=595).contains(&i) {
+                    format!("RECURRING-MILESTONE note #{i}")
+                } else {
+                    format!("ordinary turn #{i}")
+                };
+                let body = json!({
+                    "to": to,
+                    "session": "sess-600",
+                    "prompt": prompt,
+                    "answer": format!("reply #{i}"),
+                });
+                ins.execute(params![i, identity, req_id, body.to_string(), 10_000 + i])
+                    .unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+
+        // Start turn 601 and exercise both >256 pagination and >512 keyword scan windows.
+        let mut active = message(db, "hist-active-601");
+        active["text"] = json!("回查最早的历史对话");
+        begin(db, &active).unwrap();
+        launch_round(db, "hist-active-601", Some(0)).unwrap();
+
+        // 1. Ordinary pagination walks all 600 turns across 60 pages (past the old 256 limit).
+        let mut seen_seqs = Vec::new();
+        let mut cursor = Value::Null;
+        let mut first_page_cursor = Value::Null;
+        for page_idx in 0..65 {
+            if page_idx > 0 && page_idx % 12 == 0 {
+                // Reset the per-turn 16-call safety counter so we can verify the unbroken
+                // 60-page keyset cursor chain all the way from seq 600 down to seq 1.
+                db.execute("DELETE FROM chat_calls WHERE turn='hist-active-601'", [])
+                    .unwrap();
+            }
+            let mut args = json!({"view": "history"});
+            if !cursor.is_null() {
+                args["cursor"] = cursor.clone();
+            }
+            let page = requests::tool(
+                db,
+                &json!({"request_id": "hist-active-601", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": args}),
+            )
+            .unwrap();
+            assert_eq!(page["total"], 600, "page {page_idx}");
+            let arr = page["items"].as_array().unwrap();
+            assert_eq!(arr.len(), 10, "page {page_idx}");
+            for item in arr {
+                seen_seqs.push(item["seq"].as_i64().unwrap());
+            }
+            if page_idx == 0 {
+                first_page_cursor = page["cursor"].clone();
+            }
+            cursor = page["cursor"].clone();
+            if cursor.is_null() {
+                break;
+            }
+        }
+        assert!(
+            cursor.is_null(),
+            "expected pagination to terminate at seq 1"
+        );
+        assert_eq!(seen_seqs.len(), 600);
+        assert_eq!(*seen_seqs.first().unwrap(), 600);
+        assert_eq!(*seen_seqs.last().unwrap(), 1);
+        for pair in seen_seqs.windows(2) {
+            assert_eq!(pair[0] - 1, pair[1]);
+        }
+        db.execute("DELETE FROM chat_calls WHERE turn='hist-active-601'", [])
+            .unwrap();
+
+        // 2. Keyword search for ANCIENT-TURN-001 (at seq 1, >512 turns older than seq 601):
+        // window 1 scans 512 rows (600..=89), finds 0 matches, and returns a continuation cursor;
+        // window 2 scans 88..=1 and finds seq 1!
+        let q1 = requests::tool(
+            db,
+            &json!({
+                "request_id": "hist-active-601",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "history", "query": "ANCIENT-TURN-001"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(q1["items"].as_array().unwrap().len(), 0);
+        assert_eq!(q1["scan_bounded"], true);
+        assert!(q1["cursor"]["after"].is_string(), "q1: {q1}");
+
+        let q2 = requests::tool(
+            db,
+            &json!({
+                "request_id": "hist-active-601",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "history", "query": "ANCIENT-TURN-001", "cursor": q1["cursor"]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(q2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(q2["items"][0]["seq"], 1);
+        assert_eq!(q2["items"][0]["turn"], "hist-600-0001");
+        assert!(q2["cursor"].is_null(), "q2: {q2}");
+
+        // 3. Keyword search with matches spanning page cap AND multiple 512-row windows (25 total: 595..=581 and 50..=41).
+        let mut matched_seqs = Vec::new();
+        let mut q_cursor = Value::Null;
+        for step in 0..5 {
+            let mut args = json!({"view": "history", "query": "RECURRING-MILESTONE"});
+            if !q_cursor.is_null() {
+                args["cursor"] = q_cursor.clone();
+            }
+            let res = requests::tool(
+                db,
+                &json!({"request_id": "hist-active-601", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": args}),
+            )
+            .unwrap();
+            for item in res["items"].as_array().unwrap() {
+                matched_seqs.push(item["seq"].as_i64().unwrap());
+            }
+            q_cursor = res["cursor"].clone();
+            if q_cursor.is_null() {
+                break;
+            }
+            assert!(step < 4, "query pagination did not terminate");
+        }
+        let mut expected_matches: Vec<i64> = (581..=595).rev().collect();
+        expected_matches.extend((41..=50).rev());
+        assert_eq!(matched_seqs, expected_matches);
+
+        // 4. Cross-query cursor reuse or malformed after is rejected.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id": "hist-active-601",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": {"view": "history", "query": "DIFFERENT", "cursor": first_page_cursor}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "chat_page_changed"
+        );
+        let mut bad_after = first_page_cursor.clone();
+        bad_after["after"] = json!("0");
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id": "hist-active-601",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": {"view": "history", "cursor": bad_after}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_cursor"
+        );
+    }
 }

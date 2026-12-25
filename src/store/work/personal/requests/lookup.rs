@@ -602,17 +602,37 @@ impl Call<'_> {
     /// history beyond the rolling 12-turn / 24 KiB window. Never returns other
     /// contacts' threads, project reports, local paths, or restricted replies.
     fn chat_history(&self) -> Result<Value> {
+        const PAGE_LIMIT: usize = 10;
+        const BYTE_CAP: usize = 6_144;
         let identity = field(&self.turn["to"], "identity")?;
         let current_seq = self.turn["seq"].as_i64().unwrap_or(i64::MAX);
         let target_turn = self.args["turn"].as_str().map(str::trim);
         let query = self.args["query"].as_str().map(people::fold);
-        let version = history_version(self.db, identity, current_seq)?;
+        let (version, total_turns) = history_version_and_count(self.db, identity, current_seq)?;
+        let cursor_rev = sha256_hex(&json!([&version, identity, target_turn, &query]).to_string());
+        let cursor = &self.args["cursor"];
+        let seq_upper = if cursor.is_null() {
+            current_seq
+        } else {
+            models::check_fields(cursor, &["revision", "after"])?;
+            if cursor["revision"] != cursor_rev {
+                return conflict("chat_page_changed");
+            }
+            let Some(parsed) = cursor["after"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&n| n >= 1 && n < current_seq)
+            else {
+                return invalid("invalid_cursor");
+            };
+            parsed
+        };
         let sql_limit: i64 = if target_turn.is_some() {
             1
         } else if query.is_some() {
             512
         } else {
-            256
+            (PAGE_LIMIT + 1) as i64
         };
         let mut stmt = self.db.prepare(
             "SELECT seq,request_id,status,body,created_ms FROM personal_turns
@@ -623,12 +643,18 @@ impl Call<'_> {
         let mut call_stmt = self.db.prepare(
             "SELECT id,tool,args,result FROM chat_calls WHERE turn=? ORDER BY seq ASC LIMIT 24",
         )?;
-        let mut rows = stmt.query(params![identity, current_seq, target_turn, sql_limit])?;
+        let mut rows = stmt.query(params![identity, seq_upper, target_turn, sql_limit])?;
         let mut items = Vec::new();
+        let mut page_bytes = 0usize;
         let mut scanned = 0i64;
+        let mut window_matches = 0usize;
+        let mut last_scanned_seq: Option<i64> = None;
+        let mut last_shown_seq: Option<i64> = None;
+        let mut stopped_by_page_cap = false;
         while let Some(r) = rows.next()? {
             scanned += 1;
             let seq: i64 = r.get(0)?;
+            last_scanned_seq = Some(seq);
             let req_id: String = r.get(1)?;
             let status: String = r.get(2)?;
             let body = stored_json(r.get(3)?)?;
@@ -638,6 +664,17 @@ impl Call<'_> {
                 if !people::fold(prompt).contains(q) {
                     continue;
                 }
+            }
+            window_matches += 1;
+            if stopped_by_page_cap {
+                continue;
+            }
+            if items.len() >= PAGE_LIMIT {
+                stopped_by_page_cap = true;
+                if query.is_none() {
+                    break;
+                }
+                continue;
             }
             let calls = call_stmt
                 .query_map([&req_id], |c| {
@@ -707,21 +744,63 @@ impl Call<'_> {
                     "revision": body["business"]["revision"],
                 });
             }
+            let sz = entry.to_string().len() + 2;
+            if !items.is_empty() && page_bytes + sz > BYTE_CAP {
+                stopped_by_page_cap = true;
+                if query.is_none() {
+                    break;
+                }
+                continue;
+            }
+            page_bytes += sz;
+            last_shown_seq = Some(seq);
             items.push(entry);
         }
-        let total = items.len();
+        let has_older_beyond_window = target_turn.is_none()
+            && scanned >= sql_limit
+            && match last_scanned_seq {
+                Some(lowest_seq) => self.db.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM personal_turns
+                        WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')
+                    )",
+                    params![identity, lowest_seq],
+                    |r| r.get::<_, bool>(0),
+                )?,
+                None => false,
+            };
+        let next_before_seq = if stopped_by_page_cap {
+            last_shown_seq
+        } else if has_older_beyond_window {
+            last_scanned_seq
+        } else {
+            None
+        };
+        let total = if target_turn.is_some() {
+            items.len()
+        } else if query.is_some() {
+            window_matches
+        } else {
+            total_turns
+        };
         let mut result = json!({
             "version": version,
             "before_seq": current_seq,
             "identity": identity,
+            "shown": items.len(),
             "items": items,
             "total": total,
         });
-        if target_turn.is_none() && scanned >= sql_limit {
+        if query.is_some() && (has_older_beyond_window || !cursor.is_null()) {
             result["scan_bounded"] = json!(true);
             result["scan_limit"] = json!(sql_limit);
         }
-        page_size(&mut result, "items", &self.args["cursor"], 10)?;
+        if let Some(after_seq) = next_before_seq {
+            result["cursor"] = json!({
+                "revision": cursor_rev,
+                "after": after_seq.to_string(),
+            });
+        }
         Ok(result)
     }
 
@@ -1920,6 +1999,14 @@ fn people_directory_version(
 }
 
 fn history_version(db: &Connection, identity: &str, ceiling_seq: i64) -> Result<String> {
+    Ok(history_version_and_count(db, identity, ceiling_seq)?.0)
+}
+
+fn history_version_and_count(
+    db: &Connection,
+    identity: &str,
+    ceiling_seq: i64,
+) -> Result<(String, usize)> {
     let (cnt, max_seq, max_upd): (i64, i64, i64) = db.query_row(
         "SELECT count(*), coalesce(max(seq),0), coalesce(max(updated_ms),0)
          FROM personal_turns
@@ -1927,7 +2014,10 @@ fn history_version(db: &Connection, identity: &str, ceiling_seq: i64) -> Result<
         params![identity, ceiling_seq],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    Ok(sha256_hex(&json!([cnt, max_seq, max_upd]).to_string()))
+    Ok((
+        sha256_hex(&json!([cnt, max_seq, max_upd]).to_string()),
+        cnt.max(0) as usize,
+    ))
 }
 
 pub(super) fn fresh_for_turn(
