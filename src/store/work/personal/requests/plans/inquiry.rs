@@ -29,7 +29,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     }
     let immediate = flag(call.args, "immediate")?;
     let mut targets = call.targets()?;
-    if targets.len() != 1 {
+    if targets.len() != 1 || lookup::needs_project_clarification(&targets) {
         return Ok(Preview::Unavailable("verify_one_project_first"));
     }
     let target = targets.pop().unwrap();

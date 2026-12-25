@@ -69,57 +69,159 @@ fn kind_from_tool(tool: &str) -> &'static str {
     }
 }
 
-fn resolve_project_from_args(db: &Connection, args: &Value) -> Option<(String, String)> {
-    let raw = args["project"].as_str()?.trim();
+pub(super) enum LiveProjectMatch {
+    Exact(String, String),
+    Ambiguous(Vec<Value>),
+    NotFound,
+}
+
+pub(super) fn match_live_project(db: &Connection, raw_input: &str) -> Result<LiveProjectMatch> {
+    let raw = raw_input.trim();
     if raw.is_empty() {
-        return None;
+        return Ok(LiveProjectMatch::NotFound);
     }
-    if let Ok(Some((name, uid))) = db
+    if let Some((name, uid)) = db
         .query_row(
             "SELECT project,uid FROM project_instances WHERE project=?",
             [raw],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
-        .optional()
+        .optional()?
     {
-        return Some((name, uid));
+        return Ok(LiveProjectMatch::Exact(name, uid));
     }
     let needle = people::fold(raw);
-    let mut stmt = db
-        .prepare("SELECT project,uid FROM project_instances ORDER BY project")
-        .ok()?;
-    let mut matches = Vec::new();
-    if let Ok(mut rows) = stmt.query([]) {
-        while let Ok(Some(r)) = rows.next() {
-            if let (Ok(name), Ok(uid)) = (r.get::<_, String>(0), r.get::<_, String>(1)) {
-                if people::fold(&name) == needle {
-                    return Some((name, uid));
-                }
-                if people::fold(&name).contains(&needle) {
-                    matches.push((name, uid));
+    let mut stmt = db.prepare("SELECT project,uid FROM project_instances ORDER BY project")?;
+    let mut rows = stmt.query([])?;
+    let mut folded_exact = Vec::new();
+    let mut partial = Vec::new();
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(0)?;
+        let uid: String = r.get(1)?;
+        let f = people::fold(&name);
+        if f == needle {
+            folded_exact.push((name.clone(), uid.clone()));
+        }
+        if f.contains(&needle) {
+            partial.push(json!({"project": name, "instance": uid}));
+        }
+    }
+    if folded_exact.len() == 1 {
+        let (n, u) = folded_exact.pop().unwrap();
+        return Ok(LiveProjectMatch::Exact(n, u));
+    }
+    if partial.len() == 1 {
+        let item = partial.pop().unwrap();
+        return Ok(LiveProjectMatch::Exact(
+            item["project"].as_str().unwrap_or_default().to_owned(),
+            item["instance"].as_str().unwrap_or_default().to_owned(),
+        ));
+    }
+    if partial.len() > 1 {
+        return Ok(LiveProjectMatch::Ambiguous(partial));
+    }
+    Ok(LiveProjectMatch::NotFound)
+}
+
+pub(super) fn resolve_project_from_args(db: &Connection, args: &Value) -> Option<(String, String)> {
+    let raw = args["project"].as_str()?.trim();
+    match match_live_project(db, raw).ok()? {
+        LiveProjectMatch::Exact(name, uid) => Some((name, uid)),
+        _ => None,
+    }
+}
+
+/// Only link a personal-chat open matter to a shared `secretary_matters` row when
+/// verifiable shared provenance is supplied (matching live project instance `uid` and
+/// optional expected `revision`), or when continuing a matter whose link already holds
+/// verified provenance. Never guess from `ORDER BY updated_ms DESC LIMIT 1`.
+fn verified_secretary_matter_link(
+    db: &Connection,
+    instance: Option<&str>,
+    args: &Value,
+    turn: &Value,
+    existing: Option<&Value>,
+) -> Result<Option<(String, i64, Value)>> {
+    let Some(uid) = instance else {
+        return Ok(None);
+    };
+    let explicit_id = turn["shared_provenance"]["secretary_matter_id"]
+        .as_str()
+        .or_else(|| args["secretary_matter_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected_rev = turn["shared_provenance"]["secretary_matter_revision"]
+        .as_i64()
+        .or_else(|| turn["shared_provenance"]["revision"].as_i64())
+        .or_else(|| args["secretary_matter_revision"].as_i64());
+    let source_kind = turn["shared_provenance"]["source"]
+        .as_str()
+        .unwrap_or("explicit_shared_matter");
+
+    if let Some(mid) = explicit_id {
+        let Some((row_uid, row_rev, row_state)) = db
+            .query_row(
+                "SELECT uid,revision,state FROM secretary_matters WHERE id=?1",
+                [mid],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Err(Error::NotFound("unknown_shared_matter".into()));
+        };
+        if row_uid.as_deref() != Some(uid) {
+            return conflict("shared_matter_project_mismatch");
+        }
+        if matches!(row_state.as_str(), "done" | "cancelled") {
+            return conflict("shared_matter_closed");
+        }
+        if expected_rev.is_some_and(|exp| exp != row_rev) {
+            return conflict("stale_shared_matter_revision");
+        }
+        let prov = json!({
+            "verified": true,
+            "source": source_kind,
+            "instance": uid,
+            "revision": row_rev,
+        });
+        return Ok(Some((mid.to_owned(), row_rev, prov)));
+    }
+
+    if let Some(prev) = existing {
+        if prev["secretary_matter_provenance"]["verified"] == true {
+            if let Some(mid) = prev["secretary_matter_id"].as_str() {
+                if let Some((row_uid, row_rev, row_state)) = db
+                    .query_row(
+                        "SELECT uid,revision,state FROM secretary_matters WHERE id=?1",
+                        [mid],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                {
+                    if row_uid.as_deref() == Some(uid)
+                        && !matches!(row_state.as_str(), "done" | "cancelled")
+                    {
+                        let mut prov = prev["secretary_matter_provenance"].clone();
+                        prov["revision"] = json!(row_rev);
+                        return Ok(Some((mid.to_owned(), row_rev, prov)));
+                    }
                 }
             }
         }
     }
-    if matches.len() == 1 {
-        matches.pop()
-    } else {
-        None
-    }
-}
-
-fn linked_secretary_matter(db: &Connection, instance: Option<&str>) -> Option<(String, i64)> {
-    let uid = instance?;
-    db.query_row(
-        "SELECT id,revision FROM secretary_matters
-         WHERE uid=? AND state NOT IN ('done','cancelled') AND id NOT GLOB 'IQ-*' AND id NOT GLOB 'RM-*'
-         ORDER BY updated_ms DESC, rowid DESC LIMIT 1",
-        [uid],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-    )
-    .optional()
-    .ok()
-    .flatten()
+    Ok(None)
 }
 
 fn merge_constraints(existing: &Value, fresh: Option<Value>) -> Value {
@@ -313,11 +415,28 @@ pub(super) fn record_proposal_outcome(
     let list_version = args["choice_list_version"].as_str();
     let existing =
         find_active_for_update(db, identity, turn, kind, proj_uid, replaces, list_version)?;
-    let sec_link = linked_secretary_matter(db, proj_uid);
-    let sec_matter_id = sec_link.as_ref().map(|(id, _)| id.as_str());
-    let sec_matter_rev = sec_link.as_ref().map(|(_, rev)| *rev);
+    let sec_link = verified_secretary_matter_link(db, proj_uid, args, turn, existing.as_ref())?;
+    let sec_matter_id = sec_link.as_ref().map(|(id, _, _)| id.as_str());
+    let sec_matter_rev = sec_link.as_ref().map(|(_, rev, _)| *rev);
+    let sec_matter_prov = sec_link
+        .as_ref()
+        .map(|(_, _, p)| p.clone())
+        .unwrap_or(Value::Null);
 
     let mut body = if let Some(prev) = &existing {
+        let mut legacy_audit = prev["unverified_legacy_shared_link"].clone();
+        if legacy_audit.is_null()
+            && prev["secretary_matter_id"].is_string()
+            && prev["secretary_matter_provenance"]["verified"] != true
+        {
+            // Quarantine unverified legacy shared links into an audit-only record;
+            // never carry them forward as active shared links or write back to them.
+            legacy_audit = json!({
+                "id": prev["secretary_matter_id"],
+                "revision": prev["secretary_matter_revision"],
+                "reason": "missing_provenance"
+            });
+        }
         let mut b = json!({
             "goal": prev["goal"],
             "constraints": merge_constraints(&prev["constraints"], safe_input),
@@ -328,9 +447,13 @@ pub(super) fn record_proposal_outcome(
             "missing": json!([]),
             "effect_summary": prev["effect_summary"],
             "review_id": prev["review_id"],
-            "secretary_matter_revision": sec_matter_rev.or_else(|| prev["secretary_matter_revision"].as_i64()),
+            "secretary_matter_revision": sec_matter_rev,
+            "secretary_matter_provenance": sec_matter_prov,
             "receipt_ref": prev["receipt_ref"],
         });
+        if !legacy_audit.is_null() {
+            b["unverified_legacy_shared_link"] = legacy_audit;
+        }
         if let Some(prompt) = turn["prompt"].as_str().filter(|s| !s.trim().is_empty()) {
             b["latest_prompt"] = json!(prompt.chars().take(256).collect::<String>());
         }
@@ -353,6 +476,7 @@ pub(super) fn record_proposal_outcome(
             "effect_summary": Value::Null,
             "review_id": Value::Null,
             "secretary_matter_revision": sec_matter_rev,
+            "secretary_matter_provenance": sec_matter_prov,
             "receipt_ref": Value::Null,
         })
     };
@@ -429,7 +553,8 @@ pub(super) fn record_proposal_outcome(
         let rev = prev["revision"].as_i64().unwrap_or(1) + 1;
         let keep_proj = proj_name.or_else(|| prev["project"].as_str());
         let keep_uid = proj_uid.or_else(|| prev["instance"].as_str());
-        let keep_sec = sec_matter_id.or_else(|| prev["secretary_matter_id"].as_str());
+        // Never blindly carry forward an unverified `secretary_matter_id` column.
+        let keep_sec = sec_matter_id;
         db.execute(
             "UPDATE chat_open_matters
              SET revision=?1, state=?2, project=?3, instance=?4, source_turn=?5,
@@ -594,6 +719,7 @@ pub(super) fn dismiss(
     db: &Connection,
     identity: &str,
     matter_id: &str,
+    expected_project: Option<&(String, String)>,
     expected_revision: Option<i64>,
 ) -> Result<Value> {
     let Some(matter) = db
@@ -606,6 +732,17 @@ pub(super) fn dismiss(
     else {
         return Err(Error::NotFound("unknown_open_matter".into()));
     };
+    if let Some((want_proj, want_uid)) = expected_project {
+        let Some(m_proj) = matter["project"].as_str() else {
+            return conflict("conflicting_follow_scope");
+        };
+        if people::fold(m_proj) != people::fold(want_proj) {
+            return conflict("conflicting_follow_scope");
+        }
+        if matter["instance"].as_str() != Some(want_uid.as_str()) {
+            return conflict("stale_project_instance");
+        }
+    }
     if !matches!(matter["state"].as_str(), Some("open" | "waiting_decision")) {
         return conflict("open_matter_not_dismissible");
     }
@@ -643,13 +780,48 @@ pub(super) fn dismiss(
     }))
 }
 
-fn format_for_model(db: &Connection, m: &Value) -> Value {
+pub(super) fn available_actions_for_matter(db: &Connection, m: &Value) -> Vec<&'static str> {
+    let stale = match (m["project"].as_str(), m["instance"].as_str()) {
+        (Some(p), Some(u)) => requests::project_ref(db, p, u).is_err(),
+        _ => false,
+    };
+    let st = m["state"].as_str().unwrap_or_default();
+    if !matches!(st, "open" | "waiting_decision") {
+        return vec!["status"];
+    }
+    if let Some(req_id) = m["request_id"].as_str() {
+        if let Ok(Some(req_st)) = db
+            .query_row(
+                "SELECT state FROM chat_requests WHERE id=?",
+                [req_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if matches!(req_st.as_str(), "pending" | "deferred" | "executing") {
+                return if stale {
+                    vec!["status", "withdraw"]
+                } else {
+                    vec!["status", "continue", "withdraw"]
+                };
+            }
+        }
+    }
+    if stale {
+        vec!["status", "dismiss"]
+    } else {
+        vec!["status", "continue", "dismiss"]
+    }
+}
+
+pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
     let mut stale_project = false;
     if let (Some(proj), Some(uid)) = (m["project"].as_str(), m["instance"].as_str()) {
         if requests::project_ref(db, proj, uid).is_err() {
             stale_project = true;
         }
     }
+    let actions = available_actions_for_matter(db, m);
     let mut item = json!({
         "matter_id": m["matter_id"],
         "revision": m["revision"],
@@ -659,6 +831,7 @@ fn format_for_model(db: &Connection, m: &Value) -> Value {
         "source_turn": m["source_turn"],
         "goal": m["goal"],
         "constraints": m["constraints"],
+        "available_actions": actions,
         "updated_ms": m["updated_ms"],
     });
     if stale_project {
@@ -689,8 +862,21 @@ fn format_for_model(db: &Connection, m: &Value) -> Value {
         }
     }
     if !m["secretary_matter_id"].is_null() {
-        item["secretary_matter_id"] = m["secretary_matter_id"].clone();
-        item["secretary_matter_revision"] = m["secretary_matter_revision"].clone();
+        if m["secretary_matter_provenance"]["verified"] == true {
+            item["secretary_matter_id"] = m["secretary_matter_id"].clone();
+            item["secretary_matter_revision"] = m["secretary_matter_revision"].clone();
+            item["secretary_matter_provenance"] = m["secretary_matter_provenance"].clone();
+        } else {
+            item["unverified_shared_link"] = json!({
+                "id": m["secretary_matter_id"],
+                "verified": false
+            });
+        }
+    } else if !m["unverified_legacy_shared_link"].is_null() {
+        item["unverified_shared_link"] = json!({
+            "id": m["unverified_legacy_shared_link"]["id"],
+            "verified": false
+        });
     }
     if !m["selected"].is_null() {
         item["selected"] = m["selected"].clone();
@@ -708,6 +894,157 @@ fn format_for_model(db: &Connection, m: &Value) -> Value {
         item["receipt_ref"] = Value::Object(safe_rr);
     }
     item
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TopicProject {
+    Live {
+        project: String,
+        instance: String,
+    },
+    Stale {
+        project: String,
+        stale_instance: String,
+        recreated: bool,
+    },
+    Unresolved,
+    None,
+}
+
+pub(super) fn latest_verified_project(db: &Connection, session: &str) -> Result<Value> {
+    if let Some(p) = db
+        .query_row(
+            "SELECT result->'source' FROM chat_calls
+             WHERE session=? AND result->>'state' IN ('verified','done')
+               AND json_type(result,'$.source.project')='text'
+             ORDER BY coalesce(CAST(result->>'observed_ms' AS INTEGER), created_ms) DESC, seq DESC LIMIT 1",
+            [session],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?
+    {
+        if let (Some(name), Some(uid)) = (p["project"].as_str(), p["instance"].as_str()) {
+            if requests::project_ref(db, name, uid).is_ok() {
+                return Ok(json!({"project": name, "instance": uid}));
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+pub(super) fn session_topic_project(
+    db: &Connection,
+    session: &str,
+    identity: Option<&str>,
+) -> Result<TopicProject> {
+    let mut stmt = db.prepare(
+        "SELECT result FROM chat_calls
+         WHERE session=?1
+           AND (
+             json_type(result,'$.source.unresolved_topic_project')='text'
+             OR (result->>'state' IN ('verified','done')
+                 AND json_type(result,'$.source.project')='text'
+                 AND json_type(result,'$.source.instance')='text')
+             OR (json_extract(result,'$.source.kind')='selected_project'
+                 AND result->>'state'='answered'
+                 AND json_type(result,'$.project')='text'
+                 AND json_type(result,'$.instance')='text')
+             OR (json_type(result,'$.source.topic_project')='text'
+                 AND json_type(result,'$.source.topic_instance')='text')
+           )
+         ORDER BY coalesce(CAST(result->>'observed_ms' AS INTEGER), created_ms) DESC, seq DESC LIMIT 1",
+    )?;
+    let mut rows = stmt.query([session])?;
+    while let Some(row) = rows.next()? {
+        let res = stored_json(row.get(0)?)?;
+        let state = res["state"].as_str().unwrap_or_default();
+        let src = &res["source"];
+        if src["unresolved_topic_project"].is_string() {
+            return Ok(TopicProject::Unresolved);
+        }
+        let candidate = if matches!(state, "verified" | "done")
+            && src["project"].is_string()
+            && src["instance"].is_string()
+        {
+            Some((
+                src["project"].as_str().unwrap_or_default().to_owned(),
+                src["instance"].as_str().unwrap_or_default().to_owned(),
+            ))
+        } else if src["kind"] == "selected_project"
+            && state == "answered"
+            && res["project"].is_string()
+            && res["instance"].is_string()
+        {
+            Some((
+                res["project"].as_str().unwrap_or_default().to_owned(),
+                res["instance"].as_str().unwrap_or_default().to_owned(),
+            ))
+        } else if src["topic_project"].is_string() && src["topic_instance"].is_string() {
+            Some((
+                src["topic_project"].as_str().unwrap_or_default().to_owned(),
+                src["topic_instance"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ))
+        } else {
+            None
+        };
+        if let Some((name, uid)) = candidate {
+            if requests::project_ref(db, &name, &uid).is_ok() {
+                return Ok(TopicProject::Live {
+                    project: name,
+                    instance: uid,
+                });
+            }
+            let recreated: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_instances WHERE project=?1)",
+                [&name],
+                |r| r.get(0),
+            )?;
+            return Ok(TopicProject::Stale {
+                project: name,
+                stale_instance: uid,
+                recreated,
+            });
+        }
+    }
+    if let Some(ident) = identity {
+        if database::has_table(db, "chat_open_matters")? {
+            if let Some(m) = db
+                .query_row(
+                    &format!(
+                        "{SELECT_MATTER} WHERE identity=? AND state IN ('open','waiting_decision')
+                         AND project IS NOT NULL AND instance IS NOT NULL
+                         ORDER BY updated_ms DESC, seq DESC LIMIT 1"
+                    ),
+                    [ident],
+                    row_to_json,
+                )
+                .optional()?
+            {
+                let name = m["project"].as_str().unwrap_or_default().to_owned();
+                let uid = m["instance"].as_str().unwrap_or_default().to_owned();
+                if requests::project_ref(db, &name, &uid).is_ok() {
+                    return Ok(TopicProject::Live {
+                        project: name,
+                        instance: uid,
+                    });
+                }
+                let recreated: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_instances WHERE project=?1)",
+                    [&name],
+                    |r| r.get(0),
+                )?;
+                return Ok(TopicProject::Stale {
+                    project: name,
+                    stale_instance: uid,
+                    recreated,
+                });
+            }
+        }
+    }
+    Ok(TopicProject::None)
 }
 
 pub(super) fn summary_for_turn(db: &Connection, turn: &Value) -> Result<Value> {
@@ -729,37 +1066,28 @@ pub(super) fn summary_for_turn(db: &Connection, turn: &Value) -> Result<Value> {
         .query_map([identity], row_to_json)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    // Determine active project: latest verified project reference in this session,
-    // falling back to the most recent valid open matter's project.
     let session = turn["session"].as_str().unwrap_or_default();
-    let mut active_project = Value::Null;
-    if let Some(p) = db
-        .query_row(
-            "SELECT result->'source' FROM chat_calls
-             WHERE session=? AND result->>'state' IN ('verified','done')
-               AND json_type(result,'$.source.project')='text'
-             ORDER BY seq DESC LIMIT 1",
-            [session],
-            |r| stored_json(r.get(0)?),
-        )
-        .optional()?
-    {
-        if let (Some(name), Some(uid)) = (p["project"].as_str(), p["instance"].as_str()) {
-            if requests::project_ref(db, name, uid).is_ok() {
-                active_project = json!({"project": name, "instance": uid});
-            }
+    let verified_project = latest_verified_project(db, session)?;
+    let mut stale_topic = Value::Null;
+    let active_project = match session_topic_project(db, session, Some(identity))? {
+        TopicProject::Live {
+            project, instance, ..
+        } => json!({"project": project, "instance": instance}),
+        TopicProject::Stale {
+            project,
+            stale_instance,
+            recreated,
+        } => {
+            stale_topic = json!({
+                "project": project,
+                "stale_instance": stale_instance,
+                "recreated": recreated
+            });
+            Value::Null
         }
-    }
-    if active_project.is_null() {
-        for m in &open_raw {
-            if let (Some(name), Some(uid)) = (m["project"].as_str(), m["instance"].as_str()) {
-                if requests::project_ref(db, name, uid).is_ok() {
-                    active_project = json!({"project": name, "instance": uid});
-                    break;
-                }
-            }
-        }
-    }
+        TopicProject::Unresolved | TopicProject::None => Value::Null,
+    };
+    let topic_has_verified_facts = !active_project.is_null() && active_project == verified_project;
 
     // Serialize within a strict 4 KiB budget.
     let mut open = Vec::new();
@@ -795,12 +1123,81 @@ pub(super) fn summary_for_turn(db: &Connection, turn: &Value) -> Result<Value> {
         .map(|(k, _)| k)
         .collect();
 
-    Ok(json!({
+    let mut summary = json!({
         "active_project": active_project,
+        "verified_project": verified_project,
+        "topic_has_verified_facts": topic_has_verified_facts,
         "open": open,
         "recent_done": recent_done,
         "multiple_open_same_kind": ambiguous_kinds,
-    }))
+    });
+    if !stale_topic.is_null() {
+        summary["stale_topic_project"] = stale_topic;
+    }
+    Ok(summary)
+}
+
+pub(super) fn read_matter_by_id(
+    db: &Connection,
+    identity: &str,
+    matter_id: &str,
+) -> Result<Option<Value>> {
+    if !database::has_table(db, "chat_open_matters")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            &format!("{SELECT_MATTER} WHERE identity=?1 AND id=?2"),
+            params![identity, matter_id],
+            row_to_json,
+        )
+        .optional()?)
+}
+
+pub(super) fn read_matter_by_request(
+    db: &Connection,
+    identity: &str,
+    request_id: &str,
+) -> Result<Option<Value>> {
+    if !database::has_table(db, "chat_open_matters")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            &format!(
+                "{SELECT_MATTER} WHERE identity=?1 AND request_id=?2 ORDER BY seq DESC LIMIT 1"
+            ),
+            params![identity, request_id],
+            row_to_json,
+        )
+        .optional()?)
+}
+
+pub(super) fn active_open_matters_in_scope(
+    db: &Connection,
+    identity: &str,
+    project: Option<&(String, String)>,
+) -> Result<Vec<Value>> {
+    if !database::has_table(db, "chat_open_matters")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(&format!(
+        "{SELECT_MATTER} WHERE identity=?1 AND state IN ('open','waiting_decision') ORDER BY updated_ms DESC, seq DESC"
+    ))?;
+    let mut rows = stmt.query([identity])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let m = row_to_json(r)?;
+        if let Some((want_proj, want_uid)) = project {
+            if m["project"].as_str() != Some(want_proj.as_str())
+                || m["instance"].as_str() != Some(want_uid.as_str())
+            {
+                continue;
+            }
+        }
+        out.push(m);
+    }
+    Ok(out)
 }
 
 pub(super) fn list_for_follow(
@@ -866,26 +1263,6 @@ pub(super) fn list_for_follow(
         out["truncated"] = json!(true);
     }
     Ok(out)
-}
-
-pub(super) fn latest_unapproved_open(
-    db: &Connection,
-    identity: &str,
-    newer_than_ms: i64,
-) -> Result<Option<Value>> {
-    if !database::has_table(db, "chat_open_matters")? {
-        return Ok(None);
-    }
-    let found = db
-        .query_row(
-            &format!(
-                "{SELECT_MATTER} WHERE identity=?1 AND state='open' AND updated_ms>=?2 ORDER BY updated_ms DESC, seq DESC LIMIT 1"
-            ),
-            params![identity, newer_than_ms],
-            row_to_json,
-        )
-        .optional()?;
-    Ok(found.map(|m| format_for_model(db, &m)))
 }
 
 pub(super) fn is_list_version_stale(

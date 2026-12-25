@@ -91,7 +91,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     }
     models::check_fields(a, &fields)?;
     let mut targets = call.targets()?;
-    if targets.len() > 1 {
+    if lookup::needs_project_clarification(&targets) {
         return clarify(
             "Which project? · 请选择项目",
             targets

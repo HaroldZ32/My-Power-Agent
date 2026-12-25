@@ -364,7 +364,7 @@ fn group(db: &Connection, project: &Value, name: &str) -> Result<Value> {
 fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, Preview>> {
     let db = call.db;
     let mut targets = call.targets()?;
-    if targets.len() > 1 {
+    if lookup::needs_project_clarification(&targets) {
         let choices = targets
             .iter()
             .map(|v| v["project"].clone())

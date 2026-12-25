@@ -4898,4 +4898,646 @@ mod tests {
         .unwrap();
         assert_eq!(dismissed_revoked["status"], "cancelled");
     }
+
+    #[test]
+    fn b1_b2_follow_scope_intersection_recreation_and_provenanced_shared_links() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused-beta".into(),
+            hub_git_path: "/unused-beta".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            for mut r in [
+                json!({"action":"enable"}),
+                json!({"action":"join","agent":"8381","harness":"codex"}),
+                json!({"action":"leader","agent":"8381"}),
+            ] {
+                let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+                let b = Board::load(&tx, &p).unwrap();
+                r["version"] = json!(b.version);
+                r["expected_instance"] = json!(knowledge::uid(&tx, "beta").unwrap());
+                r["request_id"] = json!(mint_random_hex(8).unwrap());
+                Store::work_tx(&tx, "beta", "0", &r, None).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        // Seed unrelated shared tracking matters ("差旅", "发票") on alpha.
+        s.secretary(
+            &json!({"action":"track","project":"alpha","request_id":"tr-travel","text":"跟进差旅"}),
+        )
+        .unwrap();
+        let inv = s
+            .secretary(&json!({"action":"track","project":"alpha","request_id":"tr-invoice","text":"核对发票"}))
+            .unwrap()
+            .value;
+        let invoice_mid = inv["matter_id"].as_str().unwrap().to_owned();
+        let invoice_rev = inv["revision"].as_i64().unwrap_or(1);
+
+        let actor = secretary_id(&s.db).unwrap();
+
+        // 1. Alpha verified lookup + deferred plan (no shared provenance -> secretary_matter_id MUST be null!).
+        let t1 = message(&s.db, "v2-alpha-plan");
+        begin(&s.db, &t1).unwrap();
+        launch(&s.db, "v2-alpha-plan").unwrap();
+        let look_a = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-alpha-plan","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"team_count","project":"alpha"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(look_a["project"], "alpha");
+        let plan_a = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-alpha-plan","actor":actor,"tool":"chat_goal",
+                "args":{
+                    "action":"create","project":"alpha","outcome":"Alpha Draft",
+                    "scope":"s","acceptance":"a","verification":"v","dispatch":"register"
+                }
+            }),
+        )
+        .unwrap();
+        let alpha_req_id = plan_a["request"].as_str().unwrap().to_owned();
+        finish(
+            &s.db,
+            &json!({"request_id":"v2-alpha-plan","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":alpha_req_id,"revision":1,"decision":"defer"}),
+        )
+        .unwrap();
+        let (alpha_mid, alpha_sec_link): (String, Option<String>) =
+            s.db.query_row(
+                "SELECT id, secretary_matter_id FROM chat_open_matters WHERE request_id=?1",
+                [&alpha_req_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            alpha_sec_link, None,
+            "unprovenanced personal plan on alpha must not attach invoice secretary_matter_id"
+        );
+
+        // 2. Explicit failed proposal on beta switches active topic to beta while keeping verified_project == alpha.
+        let t2 = message(&s.db, "v2-beta-fail");
+        begin(&s.db, &t2).unwrap();
+        launch(&s.db, "v2-beta-fail").unwrap();
+        let fail_b = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-beta-fail","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"beta","count":1,"harness":"pi","model":"fixture/missing-v2"},
+                "platform":{"installed":["pi"],"sources":[],"discovery":[]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(fail_b["state"], "unavailable");
+        let beta_mid = fail_b["matter_id"].as_str().unwrap().to_owned();
+        finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":"v2-beta-fail","attempt":1,"answer":"Beta 缺少实例"}),
+        )
+        .unwrap();
+
+        // 3. Turn 3: check active_project == beta, verified_project == alpha, topic_has_verified_facts == false,
+        // omitted-project lookup resolves to beta, and Alpha's facts cannot authorize a Beta inquiry!
+        let t3 = message(&s.db, "v2-scope-checks");
+        begin(&s.db, &t3).unwrap();
+        let launched3 = launch(&s.db, "v2-scope-checks").unwrap();
+        assert_eq!(
+            launched3["open_matters"]["active_project"]["project"],
+            "beta"
+        );
+        assert_eq!(
+            launched3["open_matters"]["verified_project"]["project"],
+            "alpha"
+        );
+        assert_eq!(launched3["open_matters"]["topic_has_verified_facts"], false);
+
+        let omitted_lookup = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"team_count"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(omitted_lookup["project"], "beta");
+
+        let unverified_beta_inq = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_inquiry",
+                "args":{"project":"beta","question":"Why stalled?"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            unverified_beta_inq["reason"],
+            "verify_attention_or_progress_first"
+        );
+
+        // Omitted ID & project with 3 active items (alpha deferred + 2 beta open) returns ambiguous_target options!
+        let ambig = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"continue"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(ambig["state"], "ambiguous_target");
+        assert_eq!(ambig["options"].as_array().unwrap().len(), 3);
+
+        // Scoped status(project="alpha") returns Alpha's deferred plan, never Beta's open matter.
+        let st_alpha = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"alpha"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(st_alpha["request"], alpha_req_id);
+        assert_eq!(st_alpha["status"], "deferred");
+
+        // Contradictory combinations (alpha + beta_mid, beta + alpha_mid, beta + alpha_req_id) produce zero changes!
+        assert_eq!(
+            requests::tool(
+                &s.db,
+                &json!({
+                    "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"dismiss","project":"alpha","matter_id":beta_mid}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "conflicting_follow_scope"
+        );
+        assert_eq!(
+            requests::tool(
+                &s.db,
+                &json!({
+                    "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"dismiss","project":"beta","matter_id":alpha_mid}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "conflicting_follow_scope"
+        );
+        let swap_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"beta","request":alpha_req_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(swap_status["state"], "unavailable");
+        assert_eq!(swap_status["reason"], "conflicting_follow_scope");
+
+        // Same-project multiple open matters on beta also returns distinguishable beta-only options!
+        let beta_ambig = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"continue","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(beta_ambig["state"], "ambiguous_target");
+        assert_eq!(beta_ambig["options"].as_array().unwrap().len(), 2);
+
+        // Dismiss the inquiry failure on beta, then continue(project="beta") uniquely returns beta_mid while Alpha stays deferred!
+        let inq_mid = unverified_beta_inq["matter_id"].as_str().unwrap();
+        requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","project":"beta","matter_id":inq_mid}
+            }),
+        )
+        .unwrap();
+        let cont_beta = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"continue","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(cont_beta["kind"], "open_matter");
+        assert_eq!(cont_beta["matter"]["matter_id"], beta_mid);
+        let alpha_state_now: String =
+            s.db.query_row(
+                "SELECT state FROM chat_requests WHERE id=?1",
+                [&alpha_req_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(alpha_state_now, "deferred");
+
+        // Recreate beta with a brand-new instance UID -> continue(project="beta") or continue(matter_id=beta_mid)
+        // rejects with stale_project_instance!
+        s.db.execute(
+            "UPDATE project_instances SET uid='beta-recreated-v2-uid' WHERE project='beta'",
+            [],
+        )
+        .unwrap();
+        let stale_cont = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-scope-checks","actor":actor,"tool":"chat_follow",
+                "args":{"action":"continue","matter_id":beta_mid}
+            }),
+        )
+        .unwrap();
+        assert_eq!(stale_cont["state"], "unavailable");
+        assert_eq!(stale_cont["reason"], "stale_project_instance");
+
+        finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":"v2-scope-checks","attempt":1,"answer":"已核对范围"}),
+        )
+        .unwrap();
+
+        // 4. Explicit provenanced shared matter link succeeds only for matching instance & revision,
+        // while legacy unverified links are quarantined on update.
+        let t4 = message(&s.db, "v2-provenanced");
+        begin(&s.db, &t4).unwrap();
+        let mut turn4 = launch(&s.db, "v2-provenanced").unwrap();
+        let alpha_uid = knowledge::uid(&s.db, "alpha").unwrap();
+        turn4["shared_provenance"] = json!({
+            "secretary_matter_id": invoice_mid,
+            "secretary_matter_revision": invoice_rev,
+            "source": "briefing_track",
+        });
+        let prov_matter = matters::record_proposal_outcome(
+            &s.db,
+            &turn4,
+            "chat_goal",
+            &json!({"action":"create","project":"alpha"}),
+            matters::ProposalOutcome::Failed {
+                reason: "test_provenanced",
+                project: Some(("alpha".into(), alpha_uid.clone())),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let formatted_prov = matters::format_for_model(&s.db, &prov_matter);
+        assert_eq!(formatted_prov["secretary_matter_id"], invoice_mid);
+        assert_eq!(
+            formatted_prov["secretary_matter_provenance"]["verified"],
+            true
+        );
+
+        // Wrong revision or wrong project instance must reject provenanced link creation.
+        let mut bad_rev_turn = turn4.clone();
+        bad_rev_turn["shared_provenance"]["secretary_matter_revision"] = json!(invoice_rev + 99);
+        assert_eq!(
+            matters::record_proposal_outcome(
+                &s.db,
+                &bad_rev_turn,
+                "chat_goal",
+                &json!({"action":"create","project":"alpha"}),
+                matters::ProposalOutcome::Failed {
+                    reason: "bad_rev",
+                    project: Some(("alpha".into(), alpha_uid.clone())),
+                },
+            )
+            .unwrap_err()
+            .code(),
+            "stale_shared_matter_revision"
+        );
+
+        // 5. Retain topic context across >48 non-project global calls, find scoped completed
+        // plans beyond >24 later plans on other projects, and preserve ambiguity options when
+        // multiple active Candidate::Req items match status.
+        s.db.execute(
+            "DELETE FROM chat_open_matters WHERE identity=?1",
+            [turn4["to"]["identity"].as_str().unwrap()],
+        )
+        .unwrap();
+        s.db.execute(
+            "UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred')",
+            [],
+        )
+        .unwrap();
+        let sess = turn4["session"].as_str().unwrap().to_owned();
+        let ident = turn4["to"]["identity"].as_str().unwrap().to_owned();
+        let _verified_alpha = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"team_count"}
+            }),
+        )
+        .unwrap();
+        for idx in 0..55 {
+            s.db.execute(
+                "INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms)
+                 VALUES(?1,?2,'v2-global-pad','chat_lookup','s','{}',?3,?4)",
+                params![
+                    format!("pad-call-{idx:02}"),
+                    sess,
+                    json!({"state":"verified","source":{"view":"people"}}).to_string(),
+                    now_ms()
+                ],
+            )
+            .unwrap();
+        }
+        let still_alpha = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"team_count"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(still_alpha["project"], "alpha");
+
+        // Insert a completed plan on alpha followed by 30 completed plans on beta;
+        // status(project="alpha") must still locate alpha's completed plan!
+        s.db.execute(
+            "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
+             VALUES('alpha-done-plan',?1,?2,'v2-provenanced','c0','plan',1,'s','done',?3,?4,?5,?6)",
+            params![
+                ident,
+                sess,
+                now_ms(),
+                now_ms() + 60_000,
+                json!({"effect":{"target":{"project":"alpha","instance":alpha_uid}}}).to_string(),
+                json!({"state":"done"}).to_string(),
+            ],
+        )
+        .unwrap();
+        for idx in 0..30 {
+            s.db.execute(
+                "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
+                 VALUES(?1,?2,?3,'v2-beta-done-turn','c1','plan',1,'s','done',?4,?5,?6,?7)",
+                params![
+                    format!("beta-done-{idx:02}"),
+                    ident,
+                    sess,
+                    now_ms(),
+                    now_ms() + 60_000,
+                    json!({"effect":{"target":{"project":"beta","instance":"beta-recreated-v2-uid"}}}).to_string(),
+                    json!({"state":"done"}).to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        let alpha_done_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"alpha"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(alpha_done_status["request"], "alpha-done-plan");
+        assert_eq!(alpha_done_status["status"], "done");
+
+        // Two active Candidate::Req items (with zero open_matters) must preserve ambiguous+options on status!
+        for (rid, proj, puid) in [
+            ("req-ambig-a", "alpha", alpha_uid.as_str()),
+            ("req-ambig-b", "beta", "beta-recreated-v2-uid"),
+        ] {
+            s.db.execute(
+                "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+                 VALUES(?1,?2,?3,?4,'c2','plan',1,'s','deferred',?5,?6,?7)",
+                params![
+                    rid,
+                    ident,
+                    sess,
+                    rid,
+                    now_ms(),
+                    now_ms() + 60_000,
+                    json!({"effect":{"target":{"project":proj,"instance":puid}}}).to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        let req_ambig_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(req_ambig_status["ambiguous"], true);
+        assert_eq!(req_ambig_status["options"].as_array().unwrap().len(), 2);
+
+        // Inferred-target revision validation: continue(project="alpha", revision=2) must fail
+        // with stale_request_revision without changing req-ambig-a from deferred to pending!
+        assert_eq!(
+            requests::tool(
+                &s.db,
+                &json!({
+                    "request_id":"v2-provenanced","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"continue","project":"alpha","revision":2}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "stale_request_revision"
+        );
+        let req_a_state: String =
+            s.db.query_row(
+                "SELECT state FROM chat_requests WHERE id='req-ambig-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req_a_state, "deferred");
+
+        // Preview::Clarify (2 READY goals on beta -> chat_goal run clarifies!) persists topic
+        // metadata in chat_calls even after an earlier verified alpha lookup!
+        let real_beta_uid = knowledge::uid(&s.db, "beta").unwrap();
+        assert_eq!(real_beta_uid, "beta-recreated-v2-uid");
+        {
+            let tx = s.db.transaction().unwrap();
+            for idx in 1..=2 {
+                let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+                let ver = Board::load(&tx, &p).unwrap().version;
+                Store::work_tx(
+                    &tx,
+                    "beta",
+                    "0",
+                    &json!({
+                        "action":"create","version":ver,"request_id":format!("b-clarify-{idx}"),
+                        "outcome":format!("BETA-GOAL-{idx}"),"scope":"s","acceptance":"a"
+                    }),
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let clarify_beta = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_goal",
+                "args":{"action":"run","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(clarify_beta["state"], "waiting");
+        assert_eq!(
+            matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
+            matters::TopicProject::Live {
+                project: "beta".into(),
+                instance: real_beta_uid.clone(),
+            }
+        );
+
+        // Project-omitted clarification & unavailable outcomes on an established session topic
+        // retain that inferred project scope so scoped chat_follow(project="beta") finds them!
+        finish(
+            &s.db,
+            &json!({"request_id":"v2-provenanced","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":clarify_beta["request"],"revision":clarify_beta["revision"],"decision":"cancel"}),
+        )
+        .unwrap();
+        s.db.execute(
+            "UPDATE chat_requests SET state='cancelled' WHERE id='req-ambig-b'",
+            [],
+        )
+        .unwrap();
+        let t5 = message(&s.db, "v2-omitted-clarify");
+        begin(&s.db, &t5).unwrap();
+        launch(&s.db, "v2-omitted-clarify").unwrap();
+        let omitted_unavail = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-clarify","actor":actor,"tool":"chat_inquiry",
+                "args":{"question":"Why stalled?"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(omitted_unavail["state"], "unavailable");
+        let omitted_clarify = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-clarify","actor":actor,"tool":"chat_goal",
+                "args":{"action":"run"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(omitted_clarify["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id":"v2-omitted-clarify","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":omitted_clarify["request"],"revision":omitted_clarify["revision"],"decision":"defer"}),
+        )
+        .unwrap();
+        let t6 = message(&s.db, "v2-omitted-follow");
+        begin(&s.db, &t6).unwrap();
+        launch(&s.db, "v2-omitted-follow").unwrap();
+        let beta_scoped_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-follow","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(beta_scoped_status["ambiguous"], true);
+        let opt_reqs: Vec<&str> = beta_scoped_status["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["request"].as_str().or_else(|| o["matter_id"].as_str()))
+            .collect();
+        assert!(opt_reqs.contains(&omitted_clarify["request"].as_str().unwrap()));
+        assert!(opt_reqs.contains(&omitted_unavail["matter_id"].as_str().unwrap()));
+
+        // Answering an older deferred Beta clarification AFTER a newer Alpha lookup updates
+        // observed_ms on the Beta call so session_topic_project switches back to Beta!
+        let _alpha_intervening = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-follow","actor":actor,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"team_count"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
+            matters::TopicProject::Live {
+                project: "alpha".into(),
+                instance: alpha_uid.clone(),
+            }
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        requests::decide(
+            &s.db,
+            &json!({
+                "id": omitted_clarify["request"],
+                "revision": omitted_clarify["revision"],
+                "decision": "answer",
+                "choices": [1]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
+            matters::TopicProject::Live {
+                project: "beta".into(),
+                instance: real_beta_uid,
+            }
+        );
+
+        // When alpha has an older done plan and a newer denied plan (and zero active/open items),
+        // status(project="alpha") returns the newer denied plan rather than the older done plan!
+        s.db.execute(
+            "UPDATE chat_requests SET state='cancelled' WHERE id='req-ambig-a'",
+            [],
+        )
+        .unwrap();
+        s.db.execute("DELETE FROM chat_open_matters WHERE identity=?1", [&ident])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.db.execute(
+            "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
+             VALUES('alpha-newer-denied',?1,?2,'v2-omitted-follow','c9','plan',1,'s','denied',?3,?4,?5,?6)",
+            params![
+                ident,
+                sess,
+                now_ms(),
+                now_ms() + 60_000,
+                json!({"effect":{"target":{"project":"alpha","instance":alpha_uid}}}).to_string(),
+                json!({"state":"denied","updated_ms":now_ms()}).to_string(),
+            ],
+        )
+        .unwrap();
+        let alpha_latest_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-follow","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"alpha"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(alpha_latest_status["request"], "alpha-newer-denied");
+        assert_eq!(alpha_latest_status["status"], "denied");
+    }
 }
