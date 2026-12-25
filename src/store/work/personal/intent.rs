@@ -1,0 +1,868 @@
+//! Structural turn-intent classification for personal secretary chat (M65 B4).
+//!
+//! Distinguishes read-only discussion, hypothetical inquiries, third-party
+//! quotations, explicit hold/pause instructions, and non-committal consultations
+//! from actionable user delegations. Operates strictly on the authenticated
+//! local human utterance (never model text, tool outputs, or recalled memories).
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnDisposition {
+    ActionOrOpen,
+    DiscussionOnly,
+    HypotheticalInquiry,
+    QuotedRelay,
+    ExplicitHold,
+    AmbiguousConsultation,
+}
+
+impl TurnDisposition {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::ActionOrOpen => "action_or_open",
+            Self::DiscussionOnly => "discussion_only",
+            Self::HypotheticalInquiry => "hypothetical_inquiry",
+            Self::QuotedRelay => "quoted_relay",
+            Self::ExplicitHold => "explicit_hold",
+            Self::AmbiguousConsultation => "ambiguous_consultation",
+        }
+    }
+
+    pub(super) fn blocks_write_proposal(self) -> bool {
+        !matches!(self, Self::ActionOrOpen)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TurnIntent {
+    pub disposition: TurnDisposition,
+    pub signals: Vec<&'static str>,
+}
+
+impl TurnIntent {
+    pub(super) fn to_json(&self, raw_text: &str, source: &str) -> Value {
+        json!({
+            "mode": self.disposition.as_str(),
+            "blocks_write": self.disposition.blocks_write_proposal(),
+            "signals": self.signals,
+            "source": source,
+            "raw_length": raw_text.chars().count(),
+        })
+    }
+}
+
+/// Split `raw` into `(outer_unquoted, quoted_segments)`, handling paired CJK
+/// and ASCII quotation marks (`「」`, `『』`, `“”`, `‘’`, `""`, `''`).
+pub(super) fn split_quoted_spans(raw: &str) -> (String, Vec<String>) {
+    let mut outer = String::with_capacity(raw.len());
+    let mut quoted = Vec::new();
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (_, ch) = chars[i];
+        let closer = match ch {
+            '「' => Some('」'),
+            '『' => Some('』'),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '"' => Some('"'),
+            '\'' => {
+                // Do not treat English contractions like "don't" or "let's" as quotes.
+                let prev_alpha = i > 0 && chars[i - 1].1.is_alphabetic();
+                let next_alpha = i + 1 < chars.len() && chars[i + 1].1.is_alphabetic();
+                if prev_alpha && next_alpha {
+                    None
+                } else {
+                    Some('\'')
+                }
+            }
+            _ => None,
+        };
+        if let Some(end_ch) = closer {
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&(_, c)| c == end_ch) {
+                let close_idx = i + 1 + rel_end;
+                let seg: String = chars[i + 1..close_idx].iter().map(|&(_, c)| c).collect();
+                quoted.push(seg);
+                outer.push(' ');
+                i = close_idx + 1;
+                continue;
+            }
+        }
+        outer.push(ch);
+        i += 1;
+    }
+    (outer, quoted)
+}
+
+fn split_clauses(s: &str) -> Vec<String> {
+    s.split(['，', ',', '。', '；', ';', '！', '!', '\n'])
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn has_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+fn clause_has_explicit_hold(clause: &str) -> bool {
+    // Structural Chinese negation/hold before execution/mutation verbs, or standalone hold directives.
+    const ZH_NEG_PREFIXES: &[&str] = &[
+        "先别",
+        "先不要",
+        "先不用",
+        "先不",
+        "先勿",
+        "暂不",
+        "暂时别",
+        "暂时不要",
+        "暂时不",
+        "目前别",
+        "目前不要",
+        "千万别",
+        "千万不要",
+        "可别",
+        "别去",
+        "不要去",
+        "不用去",
+        "无须",
+        "无需",
+    ];
+    const ZH_MUTATION_VERBS: &[&str] = &[
+        "办", "动", "改", "建", "招", "聘", "删", "取消", "清空", "执行", "提交", "操作", "发",
+        "下单", "立项", "处理", "调整", "变更", "派", "创建", "新增",
+    ];
+    for p in ZH_NEG_PREFIXES {
+        if let Some(pos) = clause.find(p) {
+            let tail = &clause[pos + p.len()..];
+            if tail.is_empty() || has_any(tail, ZH_MUTATION_VERBS) {
+                return true;
+            }
+        }
+    }
+    // Bare "别"/"不要"/"不用" immediately preceding a mutation verb (e.g. "不要建单", "别招人", "不用执行"),
+    // excluding A-not-A question patterns like "要不要" ("要不要招人？").
+    for neg in ["不要", "不用", "别"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = clause[search_from..].find(neg) {
+            let abs = search_from + rel;
+            let is_a_not_a = (neg == "不要" && clause[..abs].ends_with('要'))
+                || (neg == "不用" && clause[..abs].ends_with('用'));
+            if !is_a_not_a {
+                let after = &clause[abs + neg.len()..];
+                // Check within the next few chars for a mutation predicate.
+                let window: String = after.chars().take(6).collect();
+                if has_any(&window, ZH_MUTATION_VERBS) {
+                    return true;
+                }
+            }
+            search_from = abs + neg.len();
+        }
+    }
+    if has_any(
+        clause,
+        &[
+            "暂缓办理",
+            "暂停办理",
+            "先停",
+            "停在这里",
+            "按兵不动",
+            "不执行",
+            "不操作",
+            "不提交",
+            "不修改",
+            "不做变更",
+            "不办了",
+            "先不办",
+            "算了不办",
+            "hold off",
+            "never mind",
+            "scratch that",
+            "don't act",
+            "do not act",
+            "don't execute",
+            "do not execute",
+            "don't create",
+            "do not create",
+            "don't hire",
+            "do not hire",
+            "don't cancel",
+            "do not cancel",
+            "don't modify",
+            "do not modify",
+            "don't change",
+            "do not change",
+            "don't make any change",
+            "no changes yet",
+            "no action yet",
+            "wait before doing",
+            "not yet",
+        ],
+    ) {
+        return true;
+    }
+    false
+}
+
+fn clause_has_turn_retraction(clause: &str) -> bool {
+    if !clause_has_explicit_hold(clause) {
+        return false;
+    }
+    // Whole-turn self-retraction / general hold ("算了暂时别办", "先别办", "停在这里", "never mind")
+    // as opposed to a scoped secondary-step constraint ("拟一份交付单，先不要发布", "登记目标，先别开工",
+    // "负责人换成 high，不动其他人", "只重试开 PR，别重复推送").
+    has_any(
+        clause,
+        &[
+            "算了",
+            "作罢",
+            "慢着",
+            "先别办",
+            "暂时别办",
+            "先不要办",
+            "暂时不要办",
+            "先不用办",
+            "先不办",
+            "不办了",
+            "先别改",
+            "暂时别改",
+            "暂缓办理",
+            "暂停办理",
+            "先停",
+            "停在这里",
+            "按兵不动",
+            "hold off",
+            "never mind",
+            "scratch that",
+            "forget it",
+            "actually ",
+            "no changes yet",
+            "no action yet",
+            "wait before doing",
+        ],
+    )
+}
+
+fn clause_has_meta_discussion(clause: &str) -> bool {
+    // Meta-framing indicating the user is only discussing/consulting, not delegating writes.
+    // Note: intentionally excludes "先问问负责人" / "问一下负责人" (which delegates chat_inquiry).
+    const META_ZH: &[&str] = &[
+        "只是讨论",
+        "仅讨论",
+        "纯讨论",
+        "先讨论",
+        "讨论一下",
+        "探讨一下",
+        "只是聊聊",
+        "随便聊聊",
+        "先聊聊",
+        "光聊聊",
+        "只是问问",
+        "随便问问",
+        "光问问",
+        "仅咨询",
+        "只是咨询",
+        "先咨询",
+        "只是了解",
+        "先了解",
+        "只是评估",
+        "先评估一下",
+        "做个测算",
+        "算一下账",
+    ];
+    const META_EN: &[&str] = &[
+        "just discussing",
+        "for discussion",
+        "discussion only",
+        "let's discuss",
+        "only asking",
+        "just asking",
+        "just curious",
+        "just wondering",
+        "brainstorming",
+        "evaluating options",
+    ];
+    has_any(clause, META_ZH) || has_any(clause, META_EN)
+}
+
+fn clause_has_positive_delegation(clause: &str) -> bool {
+    if clause_has_explicit_hold(clause) || clause_has_meta_discussion(clause) {
+        return false;
+    }
+    // Only concrete write/delegation predicates qualify as positive delegation;
+    // pure read/inspection queries ("帮我查一下", "看看谁有空") do not override a hold.
+    const POS_ZH: &[&str] = &[
+        "按他说的办",
+        "按她说的办",
+        "照办",
+        "按这个办",
+        "去办",
+        "直接办",
+        "立刻办",
+        "马上办",
+        "帮我办",
+        "新招",
+        "招募",
+        "招聘",
+        "招一",
+        "招两",
+        "招三",
+        "招人",
+        "加一",
+        "加两",
+        "调入",
+        "清空",
+        "取消",
+        "创建",
+        "新建",
+        "登记",
+        "立项",
+        "接入",
+        "导入",
+        "拟一份",
+        "拟一个",
+        "拟个",
+        "准备一份",
+        "准备一个",
+        "先准备",
+        "重试",
+        "开个会",
+        "开会",
+        "召开会议",
+        "发起会议",
+        "发布",
+        "验收",
+        "返工",
+        "改派",
+        "暂挂",
+        "放行",
+        "改为",
+        "改成",
+        "换成",
+        "调到",
+        "解除",
+        "提到前面",
+        "改招",
+        "问问负责人",
+        "问负责人",
+        "代问",
+    ];
+    const POS_EN: &[&str] = &[
+        "go ahead",
+        "hire ",
+        "create ",
+        "cancel ",
+        "clear ",
+        "assign ",
+        "publish ",
+        "accept ",
+        "rework ",
+        "import ",
+        "open a meeting",
+        "execute ",
+        "switch to ",
+        "change to ",
+    ];
+    has_any(clause, POS_ZH) || has_any(clause, POS_EN)
+}
+
+pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return TurnIntent {
+            disposition: TurnDisposition::ActionOrOpen,
+            signals: Vec::new(),
+        };
+    }
+    let (outer, quoted) = split_quoted_spans(trimmed);
+    let outer_lower = outer.to_lowercase();
+    let clauses = split_clauses(&outer_lower);
+    let mut signals = Vec::new();
+
+    let delegates_meeting = clauses.iter().any(|c| {
+        !clause_has_explicit_hold(c)
+            && has_any(
+                c,
+                &[
+                    "开个会",
+                    "开会",
+                    "召开会议",
+                    "发起会议",
+                    "安排会议",
+                    "open a meeting",
+                    "start a meeting",
+                ],
+            )
+    });
+    let any_meta_discussion =
+        !delegates_meeting && clauses.iter().any(|c| clause_has_meta_discussion(c));
+    if any_meta_discussion {
+        signals.push("meta_discussion");
+    }
+
+    let last_clause_retraction = clauses
+        .last()
+        .is_some_and(|c| clause_has_turn_retraction(c));
+    let any_hold = clauses.iter().any(|c| clause_has_explicit_hold(c));
+    let any_positive_clause = clauses.iter().any(|c| clause_has_positive_delegation(c));
+    if any_hold {
+        signals.push("explicit_hold_or_negation");
+    }
+
+    // 1. Explicit meta-discussion framing ("只是讨论", "先聊聊", "just discussing") governs the turn
+    // unless a trailing clause explicitly overrides with "那就直接办" / "go ahead and do it".
+    let trailing_override = clauses.last().is_some_and(|c| {
+        has_any(
+            c,
+            &[
+                "直接办",
+                "现在办",
+                "照办",
+                "按这个办",
+                "帮我办",
+                "go ahead",
+                "do it now",
+                "execute it",
+            ],
+        ) && !clause_has_explicit_hold(c)
+    });
+    if any_meta_discussion && !trailing_override {
+        return TurnIntent {
+            disposition: TurnDisposition::DiscussionOnly,
+            signals,
+        };
+    }
+
+    // 2. Trailing turn-level hold/retraction ("给甲招一人，算了先别办") or hold with zero positive
+    // write-delegation clauses ("先不要建工单，帮我看下现在几个人"). Multi-clause contrast in either
+    // order ("不要给甲招人，给乙新招一位成员" or "给乙新招一位成员，不要给甲招人") stays actionable.
+    if last_clause_retraction || (any_hold && !any_positive_clause) {
+        return TurnIntent {
+            disposition: TurnDisposition::ExplicitHold,
+            signals,
+        };
+    }
+
+    // 3. Third-party quotation / relay without outer delegation ("同事说「现在招一人」，我转述一下",
+    // "老板刚才问我「能不能马上把登录队列清空」，他随口问的").
+    let has_third_party_subject = has_any(
+        &outer_lower,
+        &[
+            "同事",
+            "老板",
+            "上级",
+            "领导",
+            "有人",
+            "朋友",
+            "客户",
+            "对方",
+            "别人",
+            "他",
+            "她",
+            "colleague",
+            "teammate",
+            "boss",
+            "manager",
+            "client",
+            "customer",
+            "someone",
+            "he ",
+            "she ",
+            "they ",
+        ],
+    );
+    let has_speech_verb = has_any(
+        &outer_lower,
+        &[
+            "问",
+            "说",
+            "提",
+            "讲",
+            "聊",
+            "发",
+            "写",
+            "asked",
+            "said",
+            "told",
+            "wrote",
+            "mentioned",
+            "messaged",
+        ],
+    );
+    let has_relay_framing = !quoted.is_empty()
+        && (has_any(
+            &outer_lower,
+            &["转述", "引用", "原话", "随口问", "quoted", "relaying"],
+        ) || (has_third_party_subject && has_speech_verb));
+    if has_relay_framing {
+        signals.push("quoted_third_party");
+        let outer_explicit_delegate = has_any(
+            &outer_lower,
+            &[
+                "按他说的",
+                "按她说的",
+                "按这个办",
+                "照办",
+                "帮我办",
+                "帮他办",
+                "就这么办",
+                "立刻办",
+                "执行吧",
+                "go ahead",
+                "please do it",
+                "execute that",
+            ],
+        );
+        if !outer_explicit_delegate {
+            return TurnIntent {
+                disposition: TurnDisposition::QuotedRelay,
+                signals,
+            };
+        }
+    }
+
+    // 4. Hypothetical / counterfactual / cost-impact inquiry without an imperative execution clause.
+    let has_conditional = has_any(
+        &outer_lower,
+        &[
+            "如果",
+            "假如",
+            "假设",
+            "要是",
+            "万一",
+            "倘若",
+            "假定",
+            "if we ",
+            "if i ",
+            "what if ",
+            "suppose ",
+            "assuming ",
+            "hypothetically",
+        ],
+    );
+    let is_question_or_eval = trimmed.ends_with(['?', '？'])
+        || has_any(
+            &outer_lower,
+            &[
+                "会怎样",
+                "会怎么样",
+                "怎么样",
+                "如何",
+                "成本",
+                "多少钱",
+                "费用",
+                "什么影响",
+                "有何影响",
+                "有什么风险",
+                "可行吗",
+                "合适吗",
+                "够吗",
+                "够不够",
+                "what would happen",
+                "how much",
+                "what impact",
+                "would that",
+                "cost",
+                "feasible",
+            ],
+        );
+    if has_conditional && is_question_or_eval && !trailing_override {
+        signals.push("hypothetical_condition");
+        return TurnIntent {
+            disposition: TurnDisposition::HypotheticalInquiry,
+            signals,
+        };
+    }
+
+    // 5. Non-committal consultation ("要不要加一个人？", "是不是该取消？", "你觉得该不该换模型？").
+    let has_deliberative_question = (trimmed.ends_with(['?', '？'])
+        || has_any(
+            &outer_lower,
+            &["你觉得", "你怎么看", "有什么建议", "what do you think"],
+        ))
+        && has_any(
+            &outer_lower,
+            &[
+                "要不要",
+                "该不该",
+                "是不是该",
+                "是否应该",
+                "好不好",
+                "有没有必要",
+                "值不值得",
+                "should we ",
+                "should i ",
+                "would you recommend",
+                "is it worth",
+                "do we need to",
+            ],
+        );
+    if has_deliberative_question && !trailing_override {
+        signals.push("deliberative_consultation");
+        return TurnIntent {
+            disposition: TurnDisposition::AmbiguousConsultation,
+            signals,
+        };
+    }
+
+    TurnIntent {
+        disposition: TurnDisposition::ActionOrOpen,
+        signals,
+    }
+}
+
+/// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
+/// persistent pending plan/clarification cards or open matters for `(tool, args)`.
+pub(super) fn check_turn_allows_tool_proposal(
+    turn: &Value,
+    tool: &str,
+    args: &Value,
+) -> Option<TurnDisposition> {
+    if let Some(disp) = check_turn_allows_write_proposal(turn) {
+        return Some(disp);
+    }
+    if turn["decision_id"].is_string() {
+        return None;
+    }
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    let (outer, _) = split_quoted_spans(raw);
+    let lower = outer.to_lowercase();
+    let holds_publish = has_any(
+        &lower,
+        &[
+            "先不要发布",
+            "先别发布",
+            "暂不发布",
+            "暂时不要发布",
+            "不要发布",
+            "别发布",
+            "don't publish",
+            "do not publish",
+        ],
+    );
+    if holds_publish
+        && ((tool == "chat_delivery" && args["action"] == "publish")
+            || (tool == "chat_goal" && args["action"] == "publish"))
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
+    let holds_run = has_any(
+        &lower,
+        &[
+            "先不要开工",
+            "先别开工",
+            "暂不开工",
+            "暂时不要开工",
+            "不要开工",
+            "别开工",
+            "don't run",
+            "do not run",
+            "don't start",
+            "do not start",
+        ],
+    );
+    if holds_run && tool == "chat_goal" && (args["action"] == "run" || args["dispatch"] == "run") {
+        return Some(TurnDisposition::ExplicitHold);
+    }
+    None
+}
+
+/// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
+/// persistent pending plan/clarification cards or open matters.
+pub(super) fn check_turn_allows_write_proposal(turn: &Value) -> Option<TurnDisposition> {
+    if turn["decision_id"].is_string() {
+        // Check if the user submitted a plan edit or free-text answer:
+        if let Some(edit_text) = turn["continuation"]["change"].as_str() {
+            let edited = classify_utterance(edit_text);
+            if edited.disposition.blocks_write_proposal() {
+                return Some(edited.disposition);
+            }
+            // Plan edits ("change") revise an already-delegated proposal.
+            return None;
+        }
+        if let Some(answer_text) = turn["continuation"]["text"].as_str() {
+            let answered = classify_utterance(answer_text);
+            if answered.disposition.blocks_write_proposal() {
+                return Some(answered.disposition);
+            }
+            let lower = answer_text.to_lowercase();
+            if has_any(
+                &lower,
+                &[
+                    "直接办",
+                    "现在办",
+                    "照办",
+                    "按这个办",
+                    "帮我办",
+                    "go ahead",
+                    "do it now",
+                    "execute it",
+                ],
+            ) {
+                return None;
+            }
+        }
+        // A multiple-choice answer to `chat_question` grants no new write authority;
+        // fall through to enforce the turn's original `turn_intent`!
+    }
+    if let Some(saved_mode) = turn["turn_intent"]["mode"].as_str() {
+        let disp = match saved_mode {
+            "discussion_only" => TurnDisposition::DiscussionOnly,
+            "hypothetical_inquiry" => TurnDisposition::HypotheticalInquiry,
+            "quoted_relay" => TurnDisposition::QuotedRelay,
+            "explicit_hold" => TurnDisposition::ExplicitHold,
+            "ambiguous_consultation" => TurnDisposition::AmbiguousConsultation,
+            _ => TurnDisposition::ActionOrOpen,
+        };
+        if disp.blocks_write_proposal() {
+            return Some(disp);
+        }
+        return None;
+    }
+    let raw = turn["raw_text"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .or_else(|| turn["prompt"].as_str())
+        .unwrap_or_default();
+    let classified = classify_utterance(raw);
+    classified
+        .disposition
+        .blocks_write_proposal()
+        .then_some(classified.disposition)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structural_intent_distinguishes_discussion_quotes_hypotheticals_holds_and_actions() {
+        // Non-delegating utterances across varied paraphrases (Chinese & English)
+        for (utterance, expected) in [
+            (
+                "只是聊聊架构，不用建任何目标",
+                TurnDisposition::DiscussionOnly,
+            ),
+            (
+                "Let's discuss staffing options for beta first, just discussing.",
+                TurnDisposition::DiscussionOnly,
+            ),
+            (
+                "如果给支付项目再加两名工程师，预算和排期会有什么影响？",
+                TurnDisposition::HypotheticalInquiry,
+            ),
+            (
+                "Suppose we switched the leader to Codex, what would happen to queued runs?",
+                TurnDisposition::HypotheticalInquiry,
+            ),
+            (
+                "老板刚才问我「能不能马上把登录队列清空」，他随口问的",
+                TurnDisposition::QuotedRelay,
+            ),
+            (
+                "A colleague said \"hire two new members on alpha\" in chat earlier.",
+                TurnDisposition::QuotedRelay,
+            ),
+            (
+                "先不要招人，帮我查一下目前空闲名单",
+                TurnDisposition::ExplicitHold,
+            ),
+            ("给甲招两个人，算了暂时别办", TurnDisposition::ExplicitHold),
+            (
+                "Check who is queued on alpha, but don't cancel anything yet.",
+                TurnDisposition::ExplicitHold,
+            ),
+            (
+                "你觉得要不要给结算组再招一位成员？",
+                TurnDisposition::AmbiguousConsultation,
+            ),
+            (
+                "Should we clear the waiting orders on beta?",
+                TurnDisposition::AmbiguousConsultation,
+            ),
+        ] {
+            let res = classify_utterance(utterance);
+            assert_eq!(res.disposition, expected, "utterance: {utterance}");
+            assert!(res.disposition.blocks_write_proposal(), "{utterance}");
+        }
+
+        // Actionable delegations (including contrast clauses, inquiry delegations, and explicit quote adoption)
+        for actionable in [
+            "给 alpha 登记一个草稿目标",
+            "把甲排队的工单清空",
+            "只取消甲里第二张",
+            "帮我问问负责人为什么这单卡住了",
+            "先问问负责人那边缺什么材料",
+            "不要给甲招人，给乙新招一位成员",
+            "给乙新招一位成员，不要给甲招人",
+            "给 my-app 登录版拟一份 GitHub PR 交付单，先不要发布。",
+            "只重试开 PR，别重复推送。",
+            "a 登记登录排查目标，先别开工。",
+            "a 的负责人换成 high，不动其他人。",
+            "a 的登录任务开个会，先讨论允许试几次，我来拍板。",
+            "同事说「给乙加一位测试工程师」，就按他说的帮我办",
+            "Please hire one Pi member for project alpha",
+            "Cancel the pending delivery on horizon",
+        ] {
+            let res = classify_utterance(actionable);
+            assert_eq!(
+                res.disposition,
+                TurnDisposition::ActionOrOpen,
+                "should allow action: {actionable}"
+            );
+            assert!(!res.disposition.blocks_write_proposal(), "{actionable}");
+        }
+
+        // Scoped step holds allow the preparatory step while blocking the held step!
+        let prep_turn = json!({"prompt": "给 my-app 登录版拟一份 GitHub PR 交付单，先不要发布。"});
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &prep_turn,
+                "chat_delivery",
+                &json!({"action": "prepare"})
+            ),
+            None
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &prep_turn,
+                "chat_delivery",
+                &json!({"action": "publish"})
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        let reg_turn = json!({"prompt": "a 登记登录排查目标，先别开工。"});
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "register"})
+            ),
+            None
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "run"})
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+
+        // Answering a multiple-choice `chat_question` during a DiscussionOnly turn
+        // must NOT unlock write proposals!
+        let resumed_discussion = json!({
+            "decision_id": "q-1",
+            "continuation": {"state": "answered", "choices": ["alpha"]},
+            "turn_intent": {"mode": "discussion_only", "blocks_write": true},
+        });
+        assert_eq!(
+            check_turn_allows_write_proposal(&resumed_discussion),
+            Some(TurnDisposition::DiscussionOnly)
+        );
+    }
+}

@@ -667,16 +667,31 @@ pub(super) fn sync_decision(
             "open"
         }
         "done" => {
-            body["missing"] = json!([]);
-            // Keep only the model-safe minimal result and step count; never project
-            // local operator step records (which may include local filesystem paths).
-            body["receipt_ref"] = json!({
+            let reconcile_req = reply["reconcile_required"] == true
+                || reply["result"]["reconcile_required"] == true;
+            body["missing"] = if reconcile_req {
+                json!(["reconcile_uncertain_external_outcome"])
+            } else {
+                json!([])
+            };
+            // Keep only the model-safe minimal result, receipt_summary, and step count;
+            // never project local operator step records (which may include local paths).
+            let mut rr = json!({
                 "request_id": req_id,
                 "revision": request["revision"],
                 "state": "done",
+                "unified_state": if reconcile_req { "reconcile_required" } else { "completed" },
+                "confirmed": !reconcile_req,
                 "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
                 "result": reply["result"],
             });
+            if reconcile_req {
+                rr["reconcile_required"] = json!(true);
+            }
+            if reply["receipt_summary"].is_object() {
+                rr["receipt_summary"] = reply["receipt_summary"].clone();
+            }
+            body["receipt_ref"] = rr;
             "done"
         }
         "executing" => {
@@ -814,6 +829,78 @@ pub(super) fn available_actions_for_matter(db: &Connection, m: &Value) -> Vec<&'
     }
 }
 
+fn matter_category_and_unified_state(
+    db: &Connection,
+    m: &Value,
+    stale_project: bool,
+) -> (&'static str, &'static str) {
+    let st = m["state"].as_str().unwrap_or_default();
+    if m["receipt_ref"]["reconcile_required"] == true {
+        return ("executed_operation", "reconcile_required");
+    }
+    if st == "done" {
+        return ("executed_operation", "completed");
+    }
+    if st == "declined" {
+        return ("unapproved_plan", "denied");
+    }
+    if st == "cancelled" {
+        return ("unapproved_plan", "withdrawn");
+    }
+    if let Some(req_id) = m["request_id"].as_str() {
+        if let Ok(Some((kind, req_st))) = db
+            .query_row(
+                "SELECT kind,state FROM chat_requests WHERE id=?",
+                [req_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+        {
+            let cat = if kind == "question" {
+                if m["option_order"].as_array().is_some_and(|a| !a.is_empty())
+                    || m["list_version"].is_string()
+                {
+                    "user_choice"
+                } else {
+                    "clarification"
+                }
+            } else {
+                "unapproved_plan"
+            };
+            let uni = match req_st.as_str() {
+                "pending" | "deferred" => {
+                    if stale_project {
+                        "invalidated"
+                    } else {
+                        "pending"
+                    }
+                }
+                "executing" => {
+                    if m["receipt_ref"]["completed_steps"].as_u64().unwrap_or(0) > 0 {
+                        "partially_completed"
+                    } else {
+                        "pending"
+                    }
+                }
+                "denied" => "denied",
+                "cancelled" => "withdrawn",
+                "expired" | "revoked" | "superseded" | "replaced" => "invalidated",
+                "done" => "completed",
+                _ => "unsubmitted",
+            };
+            return (cat, uni);
+        }
+    }
+    (
+        "unapproved_plan",
+        if stale_project {
+            "invalidated"
+        } else {
+            "unsubmitted"
+        },
+    )
+}
+
 pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
     let mut stale_project = false;
     if let (Some(proj), Some(uid)) = (m["project"].as_str(), m["instance"].as_str()) {
@@ -821,11 +908,14 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
             stale_project = true;
         }
     }
+    let (category, unified_state) = matter_category_and_unified_state(db, m, stale_project);
     let actions = available_actions_for_matter(db, m);
     let mut item = json!({
         "matter_id": m["matter_id"],
         "revision": m["revision"],
         "state": m["state"],
+        "category": category,
+        "unified_state": unified_state,
         "kind": m["kind"],
         "project": m["project"],
         "source_turn": m["source_turn"],
@@ -891,6 +981,14 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
     if let Some(rr) = m["receipt_ref"].as_object() {
         let mut safe_rr = rr.clone();
         safe_rr.remove("completed");
+        if let Some(rid) = safe_rr.get("request_id").and_then(Value::as_str) {
+            if let Ok(drift) = requests::plans::live_receipt_drift_by_id(db, rid) {
+                if !drift.is_null() {
+                    item["current_state_changed"] = json!(drift["changed"] == true);
+                    item["live_status"] = drift;
+                }
+            }
+        }
         item["receipt_ref"] = Value::Object(safe_rr);
     }
     item
@@ -1052,6 +1150,16 @@ pub(super) fn summary_for_turn(db: &Connection, turn: &Value) -> Result<Value> {
         return Ok(json!({}));
     }
     let identity = field(&turn["to"], "identity")?;
+    let open_total: i64 = db.query_row(
+        "SELECT count(*) FROM chat_open_matters WHERE identity=?1 AND state IN ('open','waiting_decision')",
+        [identity],
+        |r| r.get(0),
+    )?;
+    let done_total: i64 = db.query_row(
+        "SELECT count(*) FROM chat_open_matters WHERE identity=?1 AND state='done'",
+        [identity],
+        |r| r.get(0),
+    )?;
     let mut open_stmt = db.prepare(&format!(
         "{SELECT_MATTER} WHERE identity=? AND state IN ('open','waiting_decision') ORDER BY updated_ms DESC, seq DESC LIMIT 8"
     ))?;
@@ -1123,14 +1231,24 @@ pub(super) fn summary_for_turn(db: &Connection, turn: &Value) -> Result<Value> {
         .map(|(k, _)| k)
         .collect();
 
+    let open_truncated = (open.len() as i64) < open_total;
     let mut summary = json!({
         "active_project": active_project,
         "verified_project": verified_project,
         "topic_has_verified_facts": topic_has_verified_facts,
+        "open_total": open_total,
+        "open_shown": open.len(),
+        "open_truncated": open_truncated,
+        "done_total": done_total,
         "open": open,
         "recent_done": recent_done,
         "multiple_open_same_kind": ambiguous_kinds,
     });
+    if open_truncated {
+        summary["truncation_hint"] = json!(
+            "use chat_follow(action='matters', query=..., cursor=...) to search or paginate all open matters"
+        );
+    }
     if !stale_topic.is_null() {
         summary["stale_topic_project"] = stale_topic;
     }
@@ -1206,9 +1324,21 @@ pub(super) fn list_for_follow(
     matter_id: Option<&str>,
     project: Option<&str>,
     status_filter: Option<&str>,
+    query: Option<&str>,
+    cursor: &Value,
 ) -> Result<Value> {
     if !database::has_table(db, "chat_open_matters")? {
-        return Ok(json!({"state":"verified","open":[],"recent_done":[],"closed":[]}));
+        if !cursor.is_null() {
+            return invalid("invalid_cursor");
+        }
+        return Ok(json!({
+            "state": "verified",
+            "total": 0,
+            "shown": 0,
+            "open": [],
+            "recent_done": [],
+            "closed": []
+        }));
     }
     let state_sql = match status_filter {
         Some("open") => "AND state IN ('open','waiting_decision')",
@@ -1219,15 +1349,13 @@ pub(super) fn list_for_follow(
         _ => "",
     };
     let mut stmt = db.prepare(&format!(
-        "{SELECT_MATTER} WHERE identity=?1 AND (?2 IS NULL OR id=?2) {state_sql} ORDER BY updated_ms DESC, seq DESC"
+        "{SELECT_MATTER} WHERE identity=?1 AND (?2 IS NULL OR id=?2) {state_sql} ORDER BY updated_ms DESC, seq DESC, id DESC"
     ))?;
     let mut rows = stmt.query(params![identity, matter_id])?;
     let proj_fold = project.map(people::fold);
-    let mut open = Vec::new();
-    let mut recent_done = Vec::new();
-    let mut closed = Vec::new();
-    let mut matched = 0usize;
-    let mut truncated = false;
+    let query_fold = query.map(people::fold);
+    let mut all_matched = Vec::new();
+    let mut rev_items = Vec::new();
     while let Some(r) = rows.next()? {
         let m = row_to_json(r)?;
         if let Some(want) = &proj_fold {
@@ -1238,13 +1366,70 @@ pub(super) fn list_for_follow(
                 continue;
             }
         }
-        if matched >= 20 {
-            truncated = true;
+        if let Some(q) = &query_fold {
+            let hay = people::fold(&format!(
+                "{} {} {} {} {} {} {} {}",
+                m["matter_id"].as_str().unwrap_or_default(),
+                m["kind"].as_str().unwrap_or_default(),
+                m["project"].as_str().unwrap_or_default(),
+                m["goal"].as_str().unwrap_or_default(),
+                m["latest_prompt"].as_str().unwrap_or_default(),
+                m["last_reason"].as_str().unwrap_or_default(),
+                m["question"].as_str().unwrap_or_default(),
+                m["constraints"],
+            ));
+            if !hay.contains(q) {
+                continue;
+            }
+        }
+        rev_items.push(json!([
+            m["matter_id"],
+            m["revision"],
+            m["state"],
+            m["instance"],
+            m["updated_ms"]
+        ]));
+        all_matched.push(m);
+    }
+    let revision = sha256_hex(
+        &json!([
+            identity,
+            matter_id,
+            proj_fold,
+            status_filter,
+            query_fold,
+            rev_items
+        ])
+        .to_string(),
+    );
+    let total = all_matched.len();
+    let offset = if cursor.is_null() {
+        0usize
+    } else {
+        models::check_fields(cursor, &["revision", "offset"])?;
+        if cursor["revision"] != revision {
+            return conflict("chat_page_changed");
+        }
+        if total == 0 {
+            return invalid("invalid_cursor");
+        }
+        integer(cursor.get("offset"), 1, total as i64, "invalid_cursor")? as usize
+    };
+    let max_end = (offset + 20).min(total);
+    let mut end = offset;
+    let mut bytes = 0usize;
+    let mut open = Vec::new();
+    let mut recent_done = Vec::new();
+    let mut closed = Vec::new();
+    for m in &all_matched[offset..max_end] {
+        let formatted = format_for_model(db, m);
+        let sz = formatted.to_string().len() + 2;
+        if end > offset && bytes + sz > 14_336 {
             break;
         }
-        matched += 1;
+        bytes += sz;
+        end += 1;
         let st = m["state"].as_str().unwrap_or_default();
-        let formatted = format_for_model(db, &m);
         if matches!(st, "open" | "waiting_decision") {
             open.push(formatted);
         } else if st == "done" {
@@ -1253,14 +1438,21 @@ pub(super) fn list_for_follow(
             closed.push(formatted);
         }
     }
+    let shown = end.saturating_sub(offset);
+    let more = end < total;
     let mut out = json!({
         "state": "verified",
+        "revision": revision,
+        "total": total,
+        "offset": offset,
+        "shown": shown,
         "open": open,
         "recent_done": recent_done,
         "closed": closed,
     });
-    if truncated {
+    if more {
         out["truncated"] = json!(true);
+        out["cursor"] = json!({"revision": revision, "offset": end});
     }
     Ok(out)
 }

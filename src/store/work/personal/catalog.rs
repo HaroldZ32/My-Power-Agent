@@ -210,7 +210,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_follow",
-                "Inspect open matters or completed plan receipts across restarts and model switches, dismiss an unapproved open matter, or bring an active plan decision back for the human to withdraw or continue. Use action=matters to list open/recent matters, action=status (omitting request/matter_id checks recent unapproved open matters before falling back to an older approved plan), or action=dismiss with matter_id. Cannot approve anything.",
+                "Inspect open matters or completed plan receipts across restarts and model switches, search or paginate open/historical matters via query and cursor, dismiss an unapproved open matter, or bring an active plan decision back for the human to withdraw or continue. Use action=matters to list/search/paginate open and recent matters, action=status (omitting request/matter_id checks recent unapproved open matters before falling back to an older approved plan and reports live drift), or action=dismiss with matter_id. Cannot approve anything.",
                 &["action"],
                 json!({
                     "action":{"type":"string","enum":["status","withdraw","continue","matters","dismiss"]},
@@ -218,7 +218,17 @@ pub fn personal_chat_tools(
                     "matter_id":{"type":"string","maxLength":64},
                     "project":{"type":"string","maxLength":256},
                     "status":{"type":"string","enum":["open","waiting_decision","done","declined","cancelled","all"]},
-                    "revision":{"type":"integer","minimum":1}
+                    "revision":{"type":"integer","minimum":1},
+                    "query":{"type":"string","maxLength":128,"description":"Optional keyword filter across matter_id, goal, project, kind, and reason (action=matters)."},
+                    "cursor":{
+                        "type":"object",
+                        "additionalProperties":false,
+                        "properties":{
+                            "revision":{"type":"string"},
+                            "offset":{"type":"integer","minimum":1}
+                        },
+                        "required":["revision","offset"]
+                    }
                 }),
                 false,
             ));

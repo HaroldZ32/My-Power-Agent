@@ -1,9 +1,28 @@
 use super::*;
 
 fn outcome(o: &Value, action: &Value) -> Value {
-    json!({"kind":"delivery","project":o["project"],"delivery":o["id"],"action":action,
-        "revision":o["source"]["revision"],"method":o["method"],"status":o["state"],"step":o["step"],
-        "pushed":o["pushed"].is_object() || (o["method"]=="github" && o["state"]=="SUCCEEDED"),"pr_opened":o["receipt"]["pull_request"].is_object()})
+    let uncertain = matches!(o["state"].as_str(), Some("UNCERTAIN" | "ISSUED"));
+    let confirmed = match action.as_str() {
+        Some("publish" | "reconcile") => o["state"] == "SUCCEEDED",
+        _ => !uncertain && !matches!(o["state"].as_str(), Some("FAILED" | "NOT_ISSUED")),
+    };
+    let mut out = json!({
+        "kind": "delivery",
+        "project": o["project"],
+        "delivery": o["id"],
+        "action": action,
+        "revision": o["source"]["revision"],
+        "method": o["method"],
+        "status": o["state"],
+        "step": o["step"],
+        "pushed": o["pushed"].is_object() || (o["method"] == "github" && o["state"] == "SUCCEEDED"),
+        "pr_opened": o["receipt"]["pull_request"].is_object(),
+        "confirmed": confirmed,
+    });
+    if uncertain {
+        out["reconcile_required"] = json!(true);
+    }
+    out
 }
 
 fn recorded(db: &Connection, r: &Value, o: &Value, mut result: Value) -> Result<Value> {

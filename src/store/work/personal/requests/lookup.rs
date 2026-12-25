@@ -512,7 +512,7 @@ impl Call<'_> {
         let Some(via) = delivered_via else {
             return Ok(None);
         };
-        if !fresh(self.db, resource, orig_result)? {
+        if !fresh_for_turn(self.db, resource, orig_result, self.turn["seq"].as_i64())? {
             return Ok(None);
         }
 
@@ -606,23 +606,28 @@ impl Call<'_> {
         let current_seq = self.turn["seq"].as_i64().unwrap_or(i64::MAX);
         let target_turn = self.args["turn"].as_str().map(str::trim);
         let query = self.args["query"].as_str().map(people::fold);
-        let max_seq: i64 = self.db.query_row(
-            "SELECT coalesce(max(seq),0) FROM personal_turns WHERE identity=? AND seq<?",
-            params![identity, current_seq],
-            |r| r.get(0),
-        )?;
+        let version = history_version(self.db, identity, current_seq)?;
+        let sql_limit: i64 = if target_turn.is_some() {
+            1
+        } else if query.is_some() {
+            512
+        } else {
+            256
+        };
         let mut stmt = self.db.prepare(
             "SELECT seq,request_id,status,body,created_ms FROM personal_turns
              WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')
                AND (?3 IS NULL OR request_id=?3)
-             ORDER BY seq DESC",
+             ORDER BY seq DESC LIMIT ?4",
         )?;
         let mut call_stmt = self.db.prepare(
             "SELECT id,tool,args,result FROM chat_calls WHERE turn=? ORDER BY seq ASC LIMIT 24",
         )?;
-        let mut rows = stmt.query(params![identity, current_seq, target_turn])?;
+        let mut rows = stmt.query(params![identity, current_seq, target_turn, sql_limit])?;
         let mut items = Vec::new();
+        let mut scanned = 0i64;
         while let Some(r) = rows.next()? {
+            scanned += 1;
             let seq: i64 = r.get(0)?;
             let req_id: String = r.get(1)?;
             let status: String = r.get(2)?;
@@ -669,7 +674,7 @@ impl Call<'_> {
                 if result["request"].is_string() {
                     ev["request"] = result["request"].clone();
                 }
-                if matches!(state, "unavailable" | "denied") {
+                if matches!(state, "unavailable" | "denied" | "blocked_by_turn_intent") {
                     if let Some(input) = safe_args(tool, args) {
                         ev["input"] = input;
                     }
@@ -697,6 +702,7 @@ impl Call<'_> {
             if body["business"].is_object() {
                 entry["business"] = json!({
                     "state": body["business"]["state"],
+                    "unified_state": body["business"]["unified_state"],
                     "request": body["business"]["id"],
                     "revision": body["business"]["revision"],
                 });
@@ -705,11 +711,16 @@ impl Call<'_> {
         }
         let total = items.len();
         let mut result = json!({
-            "version": max_seq,
+            "version": version,
+            "before_seq": current_seq,
             "identity": identity,
             "items": items,
             "total": total,
         });
+        if target_turn.is_none() && scanned >= sql_limit {
+            result["scan_bounded"] = json!(true);
+            result["scan_limit"] = json!(sql_limit);
+        }
         page_size(&mut result, "items", &self.args["cursor"], 10)?;
         Ok(result)
     }
@@ -784,7 +795,8 @@ impl Call<'_> {
                     "manager_count": manager_count,
                     "idle_count": idle_count,
                 });
-                let (selected, unresolved) = select_people_rows(all_people, self.args)?;
+                let (selected, unresolved, ref_diffs) =
+                    select_people_rows(all_people, self.args, self.turn)?;
                 let role_filter = self.args["role"].as_str();
                 let mut items = Vec::new();
                 for p in selected {
@@ -837,6 +849,9 @@ impl Call<'_> {
                 if !unresolved.is_empty() {
                     result["unresolved"] = json!(unresolved);
                 }
+                if !ref_diffs.is_empty() {
+                    result["reference_diffs"] = json!(ref_diffs);
+                }
                 page_size(&mut result, "items", &self.args["cursor"], 12)?;
                 Ok(result)
             }
@@ -856,7 +871,8 @@ impl Call<'_> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let (selected, unresolved) = select_people_rows(all_people, self.args)?;
+        let (selected, unresolved, ref_diffs) =
+            select_people_rows(all_people, self.args, self.turn)?;
         let project_uid = resource["instance"].as_str();
         let role_filter = self.args["role"].as_str();
         let mut rows = Vec::new();
@@ -974,6 +990,9 @@ impl Call<'_> {
         });
         if !unresolved.is_empty() {
             result["unresolved"] = json!(unresolved);
+        }
+        if !ref_diffs.is_empty() {
+            result["reference_diffs"] = json!(ref_diffs);
         }
         page_size(&mut result, "items", &self.args["cursor"], 12)?;
         Ok(result)
@@ -1680,7 +1699,11 @@ fn chat_config_brief(db: &Connection, id: &str, identity: &str, platform: &Value
     Ok(desc)
 }
 
-fn select_people_rows<'a>(all: &'a [Value], args: &Value) -> Result<(Vec<&'a Value>, Vec<Value>)> {
+fn select_people_rows<'a>(
+    all: &'a [Value],
+    args: &Value,
+    turn: &Value,
+) -> Result<(Vec<&'a Value>, Vec<Value>, Vec<Value>)> {
     let mut selectors: Vec<&str> = Vec::new();
     if let Some(p) = args["person"].as_str() {
         selectors.push(p);
@@ -1693,13 +1716,107 @@ fn select_people_rows<'a>(all: &'a [Value], args: &Value) -> Result<(Vec<&'a Val
         }
     }
     if selectors.is_empty() {
-        return Ok((all.iter().collect(), Vec::new()));
+        return Ok((all.iter().collect(), Vec::new(), Vec::new()));
     }
+    let recent_refs = turn["recent_references"]["people"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let saved_digests = turn["reference_name_digests"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut selected = Vec::new();
     let mut seen_ids = BTreeSet::new();
     let mut unresolved = Vec::new();
+    let mut ref_diffs = Vec::new();
+    let record_ref_diff =
+        |ref_entry: &Value, live: &Value, selector: &str, diffs: &mut Vec<Value>| {
+            if ref_entry["renamed"] == true
+                || ref_entry["identity_replaced"] == true
+                || ref_entry["left_project"] == true
+                || ref_entry["appointment_changed"] == true
+            {
+                diffs.push(json!({
+                    "query": selector,
+                    "id": live["id"],
+                    "identity": live["identity"],
+                    "current_name": live["display_name"],
+                    "renamed": ref_entry["renamed"] == true,
+                    "identity_replaced": ref_entry["identity_replaced"] == true,
+                    "left_project": ref_entry["left_project"] == true,
+                    "appointment_changed": ref_entry["appointment_changed"] == true,
+                }));
+            }
+        };
     for raw in selectors {
         let trimmed = raw.trim();
+        if let Some(ord) = super::super::parse_display_ordinal(trimmed) {
+            if recent_refs.is_empty() {
+                unresolved.push(json!({
+                    "query": trimmed,
+                    "ordinal": ord,
+                    "reason": "no_displayed_person_reference",
+                }));
+                continue;
+            }
+            let Some(ref_entry) = recent_refs
+                .iter()
+                .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
+            else {
+                unresolved.push(json!({
+                    "query": trimmed,
+                    "ordinal": ord,
+                    "reason": "ordinal_not_displayed",
+                }));
+                continue;
+            };
+            if ref_entry["ambiguous_order"] == true {
+                let ambig: Vec<Value> = recent_refs
+                    .iter()
+                    .filter(|r| r["ambiguous_order"] == true)
+                    .filter_map(|r| {
+                        let ident = r["identity"].as_str()?;
+                        all.iter().find(|p| p["identity"].as_str() == Some(ident))
+                    })
+                    .map(|m| {
+                        json!({
+                            "id": m["id"],
+                            "identity": m["identity"],
+                            "name": m["display_name"],
+                            "role": m["role"],
+                        })
+                    })
+                    .collect();
+                unresolved.push(json!({
+                    "query": trimmed,
+                    "ordinal": ord,
+                    "reason": "ambiguous_displayed_person",
+                    "matches": ambig,
+                }));
+                continue;
+            }
+            let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
+            if let Some(live) = all
+                .iter()
+                .find(|p| p["identity"].as_str() == Some(want_ident))
+            {
+                record_ref_diff(ref_entry, live, trimmed, &mut ref_diffs);
+                if let Some(id) = live["id"].as_str() {
+                    if seen_ids.insert(id.to_owned()) {
+                        selected.push(live);
+                    }
+                }
+            } else {
+                unresolved.push(json!({
+                    "query": trimmed,
+                    "ordinal": ord,
+                    "expected_identity": want_ident,
+                    "reason": "identity_replaced_or_not_found",
+                }));
+            }
+            continue;
+        }
         let bare_id = trimmed.trim_start_matches('#');
         let folded = people::fold(trimmed);
         let exact_identity: Vec<&Value> = all
@@ -1716,17 +1833,41 @@ fn select_people_rows<'a>(all: &'a [Value], args: &Value) -> Result<(Vec<&'a Val
             if !exact_id.is_empty() {
                 exact_id
             } else {
-                all.iter()
+                let by_name: Vec<&Value> = all
+                    .iter()
                     .filter(|r| {
                         r["display_name"]
                             .as_str()
                             .is_some_and(|n| people::fold(n) == folded)
                     })
-                    .collect()
+                    .collect();
+                if !by_name.is_empty() {
+                    by_name
+                } else {
+                    let want_digest = sha256_hex(&folded);
+                    let renamed_idents: Vec<&str> = saved_digests
+                        .iter()
+                        .filter(|d| d["name_digest"].as_str() == Some(want_digest.as_str()))
+                        .filter_map(|d| d["identity"].as_str())
+                        .collect();
+                    all.iter()
+                        .filter(|r| {
+                            r["identity"]
+                                .as_str()
+                                .is_some_and(|id| renamed_idents.contains(&id))
+                        })
+                        .collect()
+                }
             }
         };
         match matches.as_slice() {
             [one] => {
+                if let Some(ref_entry) = recent_refs
+                    .iter()
+                    .find(|r| r["identity"] == one["identity"] || r["id"] == one["id"])
+                {
+                    record_ref_diff(ref_entry, one, trimmed, &mut ref_diffs);
+                }
                 if let Some(id) = one["id"].as_str() {
                     if seen_ids.insert(id.to_owned()) {
                         selected.push(*one);
@@ -1753,7 +1894,7 @@ fn select_people_rows<'a>(all: &'a [Value], args: &Value) -> Result<(Vec<&'a Val
             }
         }
     }
-    Ok((selected, unresolved))
+    Ok((selected, unresolved, ref_diffs))
 }
 
 fn people_directory_version(
@@ -1778,7 +1919,23 @@ fn people_directory_version(
     ))
 }
 
-pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result<bool> {
+fn history_version(db: &Connection, identity: &str, ceiling_seq: i64) -> Result<String> {
+    let (cnt, max_seq, max_upd): (i64, i64, i64) = db.query_row(
+        "SELECT count(*), coalesce(max(seq),0), coalesce(max(updated_ms),0)
+         FROM personal_turns
+         WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')",
+        params![identity, ceiling_seq],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(sha256_hex(&json!([cnt, max_seq, max_upd]).to_string()))
+}
+
+pub(super) fn fresh_for_turn(
+    db: &Connection,
+    resource: &Value,
+    result: &Value,
+    turn_seq: Option<i64>,
+) -> Result<bool> {
     let Some(view) = resource["view"].as_str() else {
         return Ok(false);
     };
@@ -1808,12 +1965,10 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
             let Some(identity) = result["identity"].as_str() else {
                 return Ok(false);
             };
-            let max_seq: i64 = db.query_row(
-                "SELECT coalesce(max(seq),0) FROM personal_turns WHERE identity=?",
-                [identity],
-                |r| r.get(0),
-            )?;
-            Ok(result["version"] == json!(max_seq))
+            let ceiling = turn_seq
+                .or_else(|| result["before_seq"].as_i64())
+                .unwrap_or(i64::MAX);
+            Ok(result["version"] == json!(history_version(db, identity, ceiling)?))
         }
         "projects" => Ok(result["version"] == json!(projects_directory(db)?.0)),
         "coordination" => {
@@ -1929,7 +2084,8 @@ pub(super) fn observed_people(
     } else {
         result["people"].as_array()
     };
-    let mut stmt = db.prepare_cached("SELECT identity FROM person_profiles WHERE agent=?")?;
+    let mut stmt =
+        db.prepare_cached("SELECT identity,revision FROM person_profiles WHERE agent=?")?;
     let mut out = Vec::new();
     for row in list.into_iter().flatten() {
         let Some(id) = row["id"]
@@ -1939,7 +2095,10 @@ pub(super) fn observed_people(
         else {
             continue;
         };
-        let Some(identity): Option<String> = stmt.query_row([id], |r| r.get(0)).optional()? else {
+        let Some((identity, profile_rev)): Option<(String, i64)> = stmt
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+        else {
             continue;
         };
         let name = row["name"]
@@ -1949,6 +2108,7 @@ pub(super) fn observed_people(
         let mut entry = json!({
             "id": id,
             "identity": identity,
+            "profile_revision": profile_rev,
             "name": name,
             "role": row["role"],
             "view": view,

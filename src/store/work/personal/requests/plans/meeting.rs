@@ -131,8 +131,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             let available = assignment::roster(db, Some(&board))?;
             let mut selected = Vec::new();
             for name in names(a, "participants")? {
-                match assignment::select(&available, &name)? {
-                    Ok(v) => selected.push(v["id"].clone()),
+                match assignment::select_for_turn(
+                    db,
+                    call.turn,
+                    &available,
+                    &name,
+                    Some((project, uid)),
+                )? {
+                    Ok((v, _)) => selected.push(v["id"].clone()),
                     Err(q) => return Ok(q),
                 }
             }

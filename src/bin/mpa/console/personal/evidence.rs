@@ -93,13 +93,43 @@ fn explain(report: &Value) -> String {
         lines.push(format!("{} {number}", tr("Input version", "输入版本")));
     }
     if request.is_object() {
+        let cat = requests::category_label(request);
+        let uni = request["unified_state"]
+            .as_str()
+            .map(requests::unified_state_label)
+            .unwrap_or_else(|| status(text(&request["state"])));
         lines.push(format!(
-            "{} v{} · {} · {}",
+            "{} v{} · {cat} · {uni} ({}) · {}",
             tr("Request", "请求"),
             request["revision"],
             status(text(&request["state"])),
             text(&request["id"])
         ));
+        if request["live_status"].is_object() {
+            let live = &request["live_status"];
+            if live["changed"] == true {
+                let reasons = items(&live["reasons"])
+                    .iter()
+                    .map(text)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "{} · {reasons}",
+                    tr(
+                        "Current status · changed since receipt",
+                        "当前状态 · 回执后已变化"
+                    )
+                ));
+            } else {
+                lines.push(
+                    tr(
+                        "Current status · unchanged since receipt",
+                        "当前状态 · 回执后未变化",
+                    )
+                    .to_owned(),
+                );
+            }
+        }
         if let Some(s) = request["question"].as_str() {
             lines.push(s.to_owned());
         }
