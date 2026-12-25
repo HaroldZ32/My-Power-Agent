@@ -5894,5 +5894,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(after_revoke["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":"v1-after-revoke","attempt":1,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":after_revoke["request"],"revision":1,"decision":"cancel"}),
+        )
+        .unwrap();
+
+        // 4. Exercise authorized initial reads + same-continuation reuse on groups (including
+        // nullable work_group_orders.group_id ungrouped history row!), deliveries, meetings, and reports.
+        let alpha_uid = knowledge::uid(db, "alpha").unwrap();
+        let alpha_board =
+            Board::load(db, &Store::query_project(db, "alpha").unwrap().unwrap()).unwrap();
+        let order_id = alpha_board.orders[0].id.clone();
+        let id_8381 = address::person(db, "8381").unwrap().address.identity;
+        db.execute(
+            "INSERT INTO work_groups(uid,group_id,name,version,contact,archived,created_ms,updated_ms)
+             VALUES(?1,'G-1','Core',1,'8381',0,10,10)",
+            [&alpha_uid],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO work_group_members(uid,group_id,agent,identity,appointment,mode,display_name,joined_ms,ended_ms)
+             VALUES(?1,'G-1','8381',?2,'a1','on_demand','Lead8381',10,NULL)",
+            params![alpha_uid, id_8381],
+        )
+        .unwrap();
+        // Nullable group_id row (ungrouped history) + active group_id row!
+        db.execute(
+            "INSERT INTO work_group_orders(uid,order_id,group_id,collaborators,assigned_ms,ended_ms)
+             VALUES(?1,?2,NULL,'[]',NULL,10),(?1,?2,'G-1','[]',10,NULL)",
+            params![alpha_uid, order_id],
+        )
+        .unwrap();
+        for view in ["groups", "deliveries", "meetings", "reports"] {
+            let tkey = format!("v1-view-{view}");
+            begin(db, &message(db, &tkey)).unwrap();
+            launch_round(db, &tkey, Some(0)).unwrap();
+            let w = requests::tool(
+                db,
+                &json!({
+                    "request_id":tkey,"actor":actor,"attempt":1,"tool":"chat_lookup",
+                    "args":{"project":"alpha","view":view}
+                }),
+            )
+            .unwrap();
+            assert_eq!(w["state"], "waiting", "{view}");
+            finish(
+                db,
+                &json!({"request_id":tkey,"attempt":1,"reason":"service_interrupted"}),
+            )
+            .unwrap();
+            let granted = requests::decide(
+                db,
+                &json!({"id":w["request"],"revision":1,"decision":"once"}),
+            )
+            .unwrap();
+            assert_eq!(
+                granted["resume"]["continuation"]["state"], "verified",
+                "{view}"
+            );
+            launch_round(db, &tkey, Some(1)).unwrap();
+            let reused = requests::tool(
+                db,
+                &json!({
+                    "request_id":tkey,"actor":actor,"attempt":2,"tool":"chat_lookup",
+                    "args":{"project":"alpha","view":view}
+                }),
+            )
+            .unwrap();
+            assert_eq!(reused["reused"], true, "{view}: {reused}");
+            assert!(
+                reused.get("lines").is_none() && reused.get("items").is_none(),
+                "{view}: {reused}"
+            );
+            finish(db, &json!({"request_id":tkey,"attempt":2,"answer":"ok"})).unwrap();
+        }
     }
 }

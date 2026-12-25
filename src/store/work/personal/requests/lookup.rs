@@ -1361,14 +1361,18 @@ fn project_activity_fingerprint(db: &Connection, project: &str, uid: &str) -> Re
         } else {
             Vec::new()
         };
-    let grants: Vec<(String, String)> = if database::has_table(db, "goal_grants")? {
-        let mut g =
-            db.prepare_cached("SELECT goal,body FROM goal_grants WHERE uid=? ORDER BY goal")?;
-        let mapped = g.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let grants: Vec<(String, String, String, i64, String)> =
+        if database::has_table(db, "goal_grants")? {
+            let mut g = db.prepare_cached(
+                "SELECT id,goal,state,expires_ms,body FROM goal_grants WHERE uid=? ORDER BY id",
+            )?;
+            let mapped = g.query_map([uid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
     Ok(sha256_hex(
         &json!([meetings, runs, questions, grants]).to_string(),
     ))
@@ -1426,29 +1430,53 @@ fn groups_fingerprint(db: &Connection, uid: &str, board_ver: u64, status: &str) 
     if !database::has_table(db, "work_groups")? {
         return Ok(sha256_hex(&json!([board_ver, status]).to_string()));
     }
-    let groups: Vec<(String, i64, String, String, Option<String>)> = {
+    let groups: Vec<Value> = {
         let mut s = db.prepare_cached(
-            "SELECT id,revision,name,state,lead FROM work_groups WHERE uid=? ORDER BY id",
+            "SELECT group_id,version,name,archived,contact,updated_ms FROM work_groups WHERE uid=? ORDER BY group_id",
         )?;
         let mapped = s.query_map([uid], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(json!([
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)?,
+            ]))
         })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let members: Vec<(String, String, String)> = if database::has_table(db, "work_group_members")? {
+    let members: Vec<Value> = if database::has_table(db, "work_group_members")? {
         let mut s = db.prepare_cached(
-            "SELECT group_id,agent,identity FROM work_group_members WHERE uid=? ORDER BY group_id,agent",
+            "SELECT seq,group_id,agent,identity,display_name,ended_ms FROM work_group_members WHERE uid=? ORDER BY seq",
         )?;
-        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mapped = s.query_map([uid], |r| {
+            Ok(json!([
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ]))
+        })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
-    let orders: Vec<(String, String)> = if database::has_table(db, "work_group_orders")? {
+    let orders: Vec<Value> = if database::has_table(db, "work_group_orders")? {
         let mut s = db.prepare_cached(
-            "SELECT group_id,order_id FROM work_group_orders WHERE uid=? ORDER BY group_id,order_id",
+            "SELECT seq,order_id,group_id,collaborators,ended_ms FROM work_group_orders WHERE uid=? ORDER BY seq",
         )?;
-        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mapped = s.query_map([uid], |r| {
+            Ok(json!([
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ]))
+        })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         Vec::new()
