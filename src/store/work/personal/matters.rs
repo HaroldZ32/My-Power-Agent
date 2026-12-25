@@ -936,8 +936,23 @@ pub(super) fn session_topic_project(
     session: &str,
     identity: Option<&str>,
 ) -> Result<TopicProject> {
-    let mut stmt =
-        db.prepare("SELECT result FROM chat_calls WHERE session=? ORDER BY seq DESC LIMIT 48")?;
+    let mut stmt = db.prepare(
+        "SELECT result FROM chat_calls
+         WHERE session=?1
+           AND (
+             json_type(result,'$.source.unresolved_topic_project')='text'
+             OR (result->>'state' IN ('verified','done')
+                 AND json_type(result,'$.source.project')='text'
+                 AND json_type(result,'$.source.instance')='text')
+             OR (json_extract(result,'$.source.kind')='selected_project'
+                 AND result->>'state'='answered'
+                 AND json_type(result,'$.project')='text'
+                 AND json_type(result,'$.instance')='text')
+             OR (json_type(result,'$.source.topic_project')='text'
+                 AND json_type(result,'$.source.topic_instance')='text')
+           )
+         ORDER BY seq DESC LIMIT 1",
+    )?;
     let mut rows = stmt.query([session])?;
     while let Some(row) = rows.next()? {
         let res = stored_json(row.get(0)?)?;

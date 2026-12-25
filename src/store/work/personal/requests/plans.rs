@@ -764,15 +764,19 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
 
     if action == "status" && active_reqs.is_empty() {
         let mut done_stmt = call.db.prepare(&format!(
-            "{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC LIMIT 24"
+            "{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC"
         ))?;
-        let done_rows = done_stmt
-            .query_map([identity], read)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if let Some(done_r) = done_rows.into_iter().find(|r| {
-            let r_scope = request_project_scope(call.db, identity, r);
-            check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok()
-        }) {
+        let mut done_rows = done_stmt.query([identity])?;
+        let mut matched_done = None;
+        while let Some(row) = done_rows.next()? {
+            let r = read(row)?;
+            let r_scope = request_project_scope(call.db, identity, &r);
+            if check_scope_against_live_project(r_scope.as_ref(), want_project.as_ref()).is_ok() {
+                matched_done = Some(r);
+                break;
+            }
+        }
+        if let Some(done_r) = matched_done {
             let done_ms = done_r["created_ms"].as_i64().unwrap_or(0);
             let newest_open_ms = open_matters
                 .first()
@@ -896,7 +900,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
             }
             Candidate::Req(r) => {
                 if action == "status" {
-                    let out = format_request_status(call.db, identity, &r)?;
+                    let mut out = format_request_status(call.db, identity, &r)?;
+                    if let Some(opts) = status_ambiguous_options {
+                        out["ambiguous"] = json!(true);
+                        out["options"] = json!(opts);
+                    }
                     call.record(&json!({"kind":"plan_status"}), out)
                 } else {
                     let r_scope = request_project_scope(call.db, identity, &r);
@@ -941,12 +949,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     // completed/inactive plan strictly within `want_project` (never another project's plan).
     if action == "status" {
         let mut stmt = call.db.prepare(&format!(
-            "{REQUEST} WHERE identity=?1 AND kind='plan' ORDER BY seq DESC LIMIT 24"
+            "{REQUEST} WHERE identity=?1 AND kind='plan' ORDER BY seq DESC"
         ))?;
-        let rows = stmt
-            .query_map([identity], read)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for r in rows {
+        let mut rows = stmt.query([identity])?;
+        while let Some(row) = rows.next()? {
+            let r = read(row)?;
             if want_project.is_none()
                 && r["session"] != call.turn["session"]
                 && r["state"] != "done"

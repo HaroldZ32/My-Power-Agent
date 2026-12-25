@@ -5211,12 +5211,131 @@ mod tests {
                 &json!({"action":"create","project":"alpha"}),
                 matters::ProposalOutcome::Failed {
                     reason: "bad_rev",
-                    project: Some(("alpha".into(), alpha_uid)),
+                    project: Some(("alpha".into(), alpha_uid.clone())),
                 },
             )
             .unwrap_err()
             .code(),
             "stale_shared_matter_revision"
         );
+
+        // 5. Retain topic context across >48 non-project global calls, find scoped completed
+        // plans beyond >24 later plans on other projects, and preserve ambiguity options when
+        // multiple active Candidate::Req items match status.
+        s.db.execute(
+            "DELETE FROM chat_open_matters WHERE identity=?1",
+            [turn4["to"]["identity"].as_str().unwrap()],
+        )
+        .unwrap();
+        s.db.execute(
+            "UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred')",
+            [],
+        )
+        .unwrap();
+        let sess = turn4["session"].as_str().unwrap().to_owned();
+        let ident = turn4["to"]["identity"].as_str().unwrap().to_owned();
+        let _verified_alpha = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"team_count"}
+            }),
+        )
+        .unwrap();
+        for idx in 0..55 {
+            s.db.execute(
+                "INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms)
+                 VALUES(?1,?2,'v2-global-pad','chat_lookup','s','{}',?3,?4)",
+                params![
+                    format!("pad-call-{idx:02}"),
+                    sess,
+                    json!({"state":"verified","source":{"view":"people"}}).to_string(),
+                    now_ms()
+                ],
+            )
+            .unwrap();
+        }
+        let still_alpha = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"team_count"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(still_alpha["project"], "alpha");
+
+        // Insert a completed plan on alpha followed by 30 completed plans on beta;
+        // status(project="alpha") must still locate alpha's completed plan!
+        s.db.execute(
+            "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
+             VALUES('alpha-done-plan',?1,?2,'v2-provenanced','c0','plan',1,'s','done',?3,?4,?5,?6)",
+            params![
+                ident,
+                sess,
+                now_ms(),
+                now_ms() + 60_000,
+                json!({"effect":{"target":{"project":"alpha","instance":alpha_uid}}}).to_string(),
+                json!({"state":"done"}).to_string(),
+            ],
+        )
+        .unwrap();
+        for idx in 0..30 {
+            s.db.execute(
+                "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,receipt)
+                 VALUES(?1,?2,?3,'v2-provenanced','c1','plan',1,'s','done',?4,?5,?6,?7)",
+                params![
+                    format!("beta-done-{idx:02}"),
+                    ident,
+                    sess,
+                    now_ms(),
+                    now_ms() + 60_000,
+                    json!({"effect":{"target":{"project":"beta","instance":"beta-recreated-v2-uid"}}}).to_string(),
+                    json!({"state":"done"}).to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        let alpha_done_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"alpha"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(alpha_done_status["request"], "alpha-done-plan");
+        assert_eq!(alpha_done_status["status"], "done");
+
+        // Two active Candidate::Req items (with zero open_matters) must preserve ambiguous+options on status!
+        for (rid, proj, puid) in [
+            ("req-ambig-a", "alpha", alpha_uid.as_str()),
+            ("req-ambig-b", "beta", "beta-recreated-v2-uid"),
+        ] {
+            s.db.execute(
+                "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+                 VALUES(?1,?2,?3,?4,'c2','plan',1,'s','deferred',?5,?6,?7)",
+                params![
+                    rid,
+                    ident,
+                    sess,
+                    rid,
+                    now_ms(),
+                    now_ms() + 60_000,
+                    json!({"effect":{"target":{"project":proj,"instance":puid}}}).to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        let req_ambig_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-provenanced","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(req_ambig_status["ambiguous"], true);
+        assert_eq!(req_ambig_status["options"].as_array().unwrap().len(), 2);
     }
 }
