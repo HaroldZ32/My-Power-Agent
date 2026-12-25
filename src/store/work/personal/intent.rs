@@ -884,13 +884,11 @@ pub(super) fn check_turn_allows_tool_proposal(
             }
         }
     }
-    if let Some(person) = args["person"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !candidate_targets.contains(&person) {
-            candidate_targets.push(person);
+    for key in ["person", "owner", "goal", "order"] {
+        if let Some(val) = args[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !candidate_targets.contains(&val) {
+                candidate_targets.push(val);
+            }
         }
     }
     if candidate_targets
@@ -937,7 +935,8 @@ pub(super) fn check_turn_allows_tool_proposal(
         || cont_lower.as_deref().is_some_and(text_holds_publish);
     if holds_publish
         && ((tool == "chat_delivery" && args["action"] == "publish")
-            || (tool == "chat_goal" && args["action"] == "publish"))
+            || (tool == "chat_goal" && args["action"] == "publish")
+            || (tool == "chat_order" && args["action"] == "publish"))
     {
         return Some(TurnDisposition::ExplicitHold);
     }
@@ -953,6 +952,17 @@ pub(super) fn check_turn_allows_tool_proposal(
             // only non-executable draft registration (`dispatch="register"`) or `accept` is allowed.
             let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")
                 || (action == "create" && effective_dispatch != "register");
+            if starts_or_queues_execution {
+                return Some(TurnDisposition::ExplicitHold);
+            }
+        } else if tool == "chat_order" {
+            let action = args["action"].as_str().unwrap_or_default();
+            let starts_or_queues_execution = matches!(
+                action,
+                "publish" | "rework" | "retry" | "release" | "approve" | "move"
+            ) || (action == "automatic"
+                && args["automatic"] == true)
+                || (action == "create" && args["draft"] != true);
             if starts_or_queues_execution {
                 return Some(TurnDisposition::ExplicitHold);
             }

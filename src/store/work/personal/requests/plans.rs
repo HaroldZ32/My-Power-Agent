@@ -130,10 +130,27 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             "identity": s["person"]["identity"],
         }));
     }
-    for k in ["goal", "order", "meeting", "work_order"] {
+    for k in ["goal", "order", "meeting", "work_order", "parent_order"] {
         if effect[k]["id"].is_string() {
             immutable_targets.push(json!({k: effect[k]["id"]}));
         }
+    }
+    if effect["grant"]["grant_id"].is_string() {
+        immutable_targets.push(json!({"grant_id": effect["grant"]["grant_id"]}));
+    }
+    if effect["order_question"]["question_id"].is_string() {
+        immutable_targets
+            .push(json!({"order_question_id": effect["order_question"]["question_id"]}));
+    }
+    if effect["project_question"]["question_id"].is_string() {
+        immutable_targets
+            .push(json!({"project_question_id": effect["project_question"]["question_id"]}));
+    }
+    if effect["scope_request"]["scope_id"].is_string() {
+        immutable_targets.push(json!({"scope_id": effect["scope_request"]["scope_id"]}));
+    }
+    if effect["integration"]["integration_id"].is_string() {
+        immutable_targets.push(json!({"integration_id": effect["integration"]["integration_id"]}));
     }
     for c in entries(&effect["candidates"]) {
         if c["id"].is_string() {
@@ -184,16 +201,54 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             effect["meeting"]["revision"].clone(),
         );
     }
+    if !effect["parent_order"]["version"].is_null() {
+        pre_versions.insert(
+            "parent_order_version".into(),
+            effect["parent_order"]["version"].clone(),
+        );
+    }
+    if !effect["project_question"]["prompt_digest"].is_null() {
+        pre_versions.insert(
+            "project_question_digest".into(),
+            effect["project_question"]["prompt_digest"].clone(),
+        );
+    }
+    if !effect["integration"]["revision"].is_null() {
+        pre_versions.insert(
+            "integration_revision".into(),
+            effect["integration"]["revision"].clone(),
+        );
+    }
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
         _ => "local_control_plane",
     };
-    let paid_runs = (ek == "goal"
-        && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
-        || effect["target"]["automatic"] == true
-        || effect["target"]["grant"].is_object();
+    let paid_runs = if ek == "order" {
+        (ea == Some("automatic") && effect["after_automatic"] == true)
+            || (matches!(
+                ea,
+                Some(
+                    "create"
+                        | "publish"
+                        | "release"
+                        | "approve"
+                        | "retry"
+                        | "rework"
+                        | "answer"
+                        | "revise"
+                        | "reassign"
+                        | "scope_decide"
+                        | "integration_retry"
+                )
+            ) && (effect["target"]["automatic"] == true
+                || effect["impact"]["active_goal_grant"].is_object()))
+    } else {
+        (ek == "goal" && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
+            || effect["target"]["automatic"] == true
+            || effect["target"]["grant"].is_object()
+    };
     let cost_bound = json!({
         "paid_runs": paid_runs,
         "runs": effect.get("runs").cloned().unwrap_or_else(|| json!(i32::from(paid_runs))),
@@ -1334,6 +1389,10 @@ pub(in crate::store::work::personal) fn cancel_pending(
         complete(tx, &r, &mut done, false)?;
         return Ok(Some(done.value));
     }
+    if let Some(mut done) = order::promoted(tx, &r)? {
+        complete(tx, &r, &mut done, false)?;
+        return Ok(Some(done.value));
+    }
     if !r["import_approval"].is_object() {
         return Ok(None);
     }
@@ -1977,6 +2036,10 @@ pub(in crate::store::work) fn perform(
     }
     if !issuing {
         if let Some(mut done) = goal::promoted(tx, &r)? {
+            complete(tx, &r, &mut done, req["resume"] == true)?;
+            return Ok(done);
+        }
+        if let Some(mut done) = order::promoted(tx, &r)? {
             complete(tx, &r, &mut done, req["resume"] == true)?;
             return Ok(done);
         }

@@ -160,6 +160,9 @@ pub(super) fn request_category(r: &Value) -> &'static str {
                 || (ek == "goal"
                     && (matches!(ea, "run" | "start" | "publish" | "approve")
                         || r["effect"]["grant"].is_object()))
+                || (ek == "order"
+                    && (matches!(ea, "publish" | "approve" | "release")
+                        || (ea == "automatic" && r["effect"]["after_automatic"] == true)))
                 || paid_runs
             {
                 "work_release"
@@ -1197,6 +1200,26 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "orders",
             "include_held",
             "include_awaiting_approval",
+            "parent",
+            "owner",
+            "draft",
+            "hold",
+            "approval",
+            "position",
+            "question_id",
+            "choices",
+            "priority",
+            "automatic",
+            "grant_id",
+            "max_calls",
+            "minutes",
+            "children",
+            "meetings",
+            "scope_id",
+            "approve",
+            "extend_goal",
+            "integration_id",
+            "technical_meeting",
         ],
         "chat_meeting" => &["action", "project", "goal", "meeting", "choice"],
         "chat_coordination" => &["action", "person", "project", "profile"],

@@ -1,8 +1,11 @@
-//! Reviewable single-order and bounded batch queue-clear operations on a
-//! project work board (`chat_order`). Reuses `Store::work_tx` validators,
-//! state transitions, notifications and audit receipts. Never mutates work
-//! orders before local human approval.
+//! Reviewable single-order, bounded batch queue-clear, order lifecycle, and
+//! scheduling/adjudication operations on a project work board (`chat_order`).
+//! Reuses `Store::work_tx` validators, state transitions, notifications and
+//! audit receipts. Never mutates work orders before local human approval.
 use super::*;
+mod controls;
+mod scheduling;
+pub(in crate::store::work::personal) use controls::promoted;
 
 pub(super) const MAX_CLEAR_BATCH_SIZE: usize = 64;
 const PREVIEW_IMPACT_CAP: usize = 16;
@@ -249,7 +252,7 @@ fn resolve_selector(
             many => Ok(Err(clarify_open_orders(
                 board,
                 many,
-                "Order list has not been shown yet; please confirm the exact work order · 尚未展示工单列表，请确认要取消的具体工单",
+                "Order list has not been shown yet; please confirm the exact work order · 尚未展示工单列表，请确认要办理的具体工单",
             )?)),
         };
     }
@@ -268,7 +271,7 @@ fn resolve_selector(
                 return Ok(Err(clarify_open_orders(
                     board,
                     many,
-                    "Multiple open work orders match; which one to cancel? · 多张未结工单匹配，请选择要取消的工单",
+                    "Multiple open work orders match; please choose one · 多张未结工单匹配，请选择要办理的工单",
                 )?));
             }
             _ => {}
@@ -385,7 +388,7 @@ fn extract_planned_orders(effect: &Value) -> Vec<(String, u64, String)> {
                 ))
             })
             .collect(),
-        Some("cancel") => {
+        _ if effect["work_order"]["id"].is_string() => {
             let wo = &effect["work_order"];
             match (wo["id"].as_str(), wo["version"].as_u64()) {
                 (Some(id), Some(ver)) => vec![(
@@ -1137,20 +1140,26 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, previous: &Value) -> Result
     let a = call.args;
     let db = call.db;
     let op = field(a, "action")?;
-    match op {
-        "cancel" => models::check_fields(a, &["action", "project", "order", "note"])?,
-        "clear_queue" => models::check_fields(
-            a,
-            &[
-                "action",
-                "project",
-                "orders",
-                "include_held",
-                "include_awaiting_approval",
-                "note",
-            ],
-        )?,
-        _ => return invalid("invalid_order_action"),
+    if let Some(allowed) =
+        controls::allowed_fields_for(op).or_else(|| scheduling::allowed_fields_for(op))
+    {
+        models::check_fields(a, allowed)?;
+    } else {
+        match op {
+            "cancel" => models::check_fields(a, &["action", "project", "order", "note"])?,
+            "clear_queue" => models::check_fields(
+                a,
+                &[
+                    "action",
+                    "project",
+                    "orders",
+                    "include_held",
+                    "include_awaiting_approval",
+                    "note",
+                ],
+            )?,
+            _ => return invalid("invalid_order_action"),
+        }
     }
     let note = parse_optional_note(a)?;
 
@@ -1178,6 +1187,12 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, previous: &Value) -> Result
     match op {
         "cancel" => preview_single_cancel(call, note, target, project, uid, p, b),
         "clear_queue" => preview_clear_queue(call, previous, note, target, project, uid, p, b),
+        _ if controls::allowed_fields_for(op).is_some() => {
+            controls::preview(call, op, note, target, project, uid, p, b)
+        }
+        _ if scheduling::allowed_fields_for(op).is_some() => {
+            scheduling::preview(call, op, note, target, project, uid, p, b)
+        }
         _ => invalid("invalid_order_action"),
     }
 }
@@ -1196,6 +1211,13 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     let uid = field(target, "instance")?;
     lookup::project_ref(tx, project, uid)?;
     let action = field(e, "action")?;
+
+    if controls::allowed_fields_for(action).is_some() {
+        return controls::apply(tx, id, e, project, uid, action);
+    }
+    if scheduling::allowed_fields_for(action).is_some() {
+        return scheduling::apply(tx, id, e, project, uid, action);
+    }
 
     if action == "clear_queue" {
         let mut input = e["input"].clone();
