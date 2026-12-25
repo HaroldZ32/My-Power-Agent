@@ -544,6 +544,10 @@ impl App {
                         "交付回执已保存 · 请核对状态",
                     ),
                     "done" => tr("Completed · receipt saved", "已办妥 · 回执已保存"),
+                    "obsolete" if reply["result"]["kind"] == "order" => tr(
+                        "Orders changed · 0 cancelled · verify again",
+                        "工单已变化 · 0 张取消，请重新核实",
+                    ),
                     "obsolete" => tr(
                         "Project changed · nothing sent · verify again",
                         "项目已变化 · 未投递，请重新核实",

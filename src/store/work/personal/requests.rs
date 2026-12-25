@@ -1515,7 +1515,14 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         || r["session"] != turn["session"]
         || !matches!(
             r["state"].as_str(),
-            Some("answered" | "allowed_once" | "allowed_session" | "done" | "superseded")
+            Some(
+                "answered"
+                    | "allowed_once"
+                    | "allowed_session"
+                    | "done"
+                    | "superseded"
+                    | "obsolete"
+            )
         )
         || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {

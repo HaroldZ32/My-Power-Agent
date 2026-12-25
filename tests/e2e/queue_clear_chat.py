@@ -117,6 +117,7 @@ def run_datasets_1_2_3():
                 "single_follow_denied": None,
                 "single_receipt": None,
                 "nineteen_receipt": None,
+                "obsolete_cont": None,
             }
 
             def script(_api, messages, names):
@@ -168,6 +169,12 @@ def run_datasets_1_2_3():
                     obs["nineteen_receipt"] = cont
                     return f"NINETEEN-CLEARED-{cont.get('result', {}).get('cancelled_count')}"
 
+                if obs["mode"] == "obsolete_resume_check":
+                    if not tool_msgs and not cont:
+                        return "chat_order", dict(action="clear_queue", project="cancel_read_proj")
+                    obs["obsolete_cont"] = cont
+                    return f"OBSOLETE-RESUMED-{cont.get('state')}-{cont.get('confirmed')}"
+
                 return "OK"
 
             api = setup(lab, stack, script)
@@ -186,13 +193,13 @@ def run_datasets_1_2_3():
                 scope="single-scope",
                 acceptance="single-acc",
             )["id"]
-            lab.write(
+            rc_order_id = lab.write(
                 "cancel_read_proj",
                 action="create",
                 outcome="READ-CANCEL-01",
                 scope="rc-scope",
                 acceptance="rc-acc",
-            )
+            )["id"]
             nineteen_ids = []
             for idx in range(1, 20):
                 nineteen_ids.append(
@@ -283,6 +290,20 @@ def run_datasets_1_2_3():
                 assert b_single["orders"][0]["id"] == single_order
                 assert b_single["orders"][0]["state"] == "CANCELLED"
                 assert b_single["automatic"] is False
+
+                # Obsolete invalidation + auto-resume check (PRRT_kwDOV9jTzs7I5MAc):
+                # When all planned targets become ineligible before approval, `state="obsolete"` passes
+                # `check_continuation` and auto-resumes the secretary turn to explain the invalidation!
+                obs["mode"] = "obsolete_resume_check"
+                say(tty, "把 cancel_read_proj 排队的工单清空")
+                tty.wait("清空排队工单", also=("READ-CANCEL-01", "仅批准本版"), timeout=25)
+                lab.write("cancel_read_proj", action="cancel", id=rc_order_id)
+                tty.keys("1", "Enter")
+                tty.wait("OBSOLETE-RESUMED-obsolete-False", absent=("正在回复",), timeout=25)
+                assert obs["obsolete_cont"]["state"] == "obsolete"
+                assert obs["obsolete_cont"]["unified_state"] == "invalidated"
+                assert obs["obsolete_cont"]["confirmed"] is False
+                assert obs["obsolete_cont"]["drift_diff"]["removed_total"] == 1
 
                 # Dataset 3: 19 eligible READY orders -> verify all 19 can be inspected item-by-item via PgDn on TUI modal!
                 b19_ver_before = lab.board("nineteen_proj")["version"]

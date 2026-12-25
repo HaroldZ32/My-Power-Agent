@@ -8458,7 +8458,7 @@ mod tests {
             let tx = s.db.transaction().unwrap();
             let out = requests::plans::perform(
                 &tx,
-                &json!({"id": prop_obs["request"], "platform": {}, "resume": false}),
+                &json!({"id": prop_obs["request"], "platform": {}, "resume": true}),
                 16,
             )
             .unwrap();
@@ -8468,6 +8468,21 @@ mod tests {
         assert_eq!(obs_out["state"], "obsolete");
         assert_eq!(obs_out["unified_state"], "invalidated");
         assert_eq!(obs_out["confirmed"], false);
+        assert!(obs_out["resume"].is_object());
+        // Verify `check_continuation` & `launch_round` accept `obsolete` when `resume: true`!
+        let resumed_obs = launch_round(&s.db, "cq-turn-2", Some(1)).unwrap();
+        assert_eq!(resumed_obs["continuation"]["state"], "obsolete");
+        assert_eq!(resumed_obs["continuation"]["unified_state"], "invalidated");
+        assert_eq!(resumed_obs["continuation"]["confirmed"], false);
+        assert_eq!(
+            resumed_obs["continuation"]["drift_diff"]["removed_total"],
+            1
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-2", "attempt": 2, "text": "Target order was claimed concurrently; 0 orders cancelled."}),
+        )
+        .unwrap();
         assert_eq!(
             Board::load(&s.db, &p_live).unwrap().orders[b_after_r2.index(&id_held).unwrap()].state,
             "READY"

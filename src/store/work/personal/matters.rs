@@ -926,7 +926,7 @@ fn matter_category_and_unified_state(
                 }
                 "denied" => "denied",
                 "cancelled" => "withdrawn",
-                "expired" | "revoked" | "superseded" | "replaced" => "invalidated",
+                "expired" | "revoked" | "superseded" | "replaced" | "obsolete" => "invalidated",
                 "done" => "completed",
                 _ => "unsubmitted",
             };
@@ -986,7 +986,10 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
                 )
                 .optional()
             {
-                if matches!(req_st.as_str(), "expired" | "revoked" | "superseded") {
+                if matches!(
+                    req_st.as_str(),
+                    "expired" | "revoked" | "superseded" | "replaced" | "obsolete"
+                ) {
                     item["request_state"] = json!(req_st);
                     item["requires_fresh_review"] = json!(true);
                 }
