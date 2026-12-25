@@ -6952,6 +6952,58 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!("board_version_advanced")));
+
+            // Negative confirmation preserved when an operation finishes in FAILED / NOT_ISSUED
+            // or uncertain (ISSUED / UNCERTAIN):
+            for (rid_neg, status_neg, want_reconcile, want_unified) in [
+                ("neg-failed", "FAILED", false, "completed"),
+                ("neg-not-issued", "NOT_ISSUED", false, "completed"),
+                ("neg-uncertain", "UNCERTAIN", true, "reconcile_required"),
+            ] {
+                let fake_req = json!({
+                    "id": rid_neg,
+                    "revision": 1,
+                    "turn": "a3-t1",
+                    "call_id": "c-neg",
+                    "review_id": "rev-neg",
+                    "tool": "chat_delivery",
+                    "requester": turn_rec["to"],
+                    "effect": {"kind": "delivery", "action": "publish", "target": {"project": "alpha", "instance": knowledge::uid(&s.db, "alpha").unwrap()}},
+                });
+                s.db.execute(
+                    "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+                     VALUES(?1,?2,?3,'a3-t1','c-neg','plan',1,'s','executing',10,999999,?4)",
+                    params![
+                        rid_neg,
+                        turn_rec["to"]["identity"].as_str(),
+                        turn_rec["session"].as_str(),
+                        fake_req.to_string()
+                    ],
+                )
+                .unwrap();
+                let mut res_val =
+                    json!({"kind": "delivery", "status": status_neg, "confirmed": false});
+                if want_reconcile {
+                    res_val["reconcile_required"] = json!(true);
+                }
+                let published = requests::plans::test_publish_receipt(
+                    &s.db,
+                    &fake_req,
+                    json!({"state": "done", "result": res_val}),
+                )
+                .unwrap();
+                assert_eq!(published["confirmed"], false, "{status_neg}");
+                assert_eq!(
+                    published["receipt_summary"]["after"]["confirmed"], false,
+                    "{status_neg}"
+                );
+                assert_eq!(published["unified_state"], want_unified, "{status_neg}");
+                assert_eq!(
+                    published["reconcile_required"] == true,
+                    want_reconcile,
+                    "{status_neg}"
+                );
+            }
         }
     }
 }

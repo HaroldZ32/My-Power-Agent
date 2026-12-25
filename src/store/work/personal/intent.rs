@@ -160,7 +160,7 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
             search_from = abs + neg.len();
         }
     }
-    if has_any(
+    has_any(
         clause,
         &[
             "暂缓办理",
@@ -199,10 +199,7 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
             "wait before doing",
             "not yet",
         ],
-    ) {
-        return true;
-    }
-    false
+    )
 }
 
 fn clause_has_turn_retraction(clause: &str) -> bool {
@@ -612,27 +609,9 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
 }
 
-/// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
-/// persistent pending plan/clarification cards or open matters for `(tool, args)`.
-pub(super) fn check_turn_allows_tool_proposal(
-    turn: &Value,
-    tool: &str,
-    args: &Value,
-) -> Option<TurnDisposition> {
-    if let Some(disp) = check_turn_allows_write_proposal(turn) {
-        return Some(disp);
-    }
-    if turn["decision_id"].is_string() {
-        return None;
-    }
-    let raw = turn["prompt"]
-        .as_str()
-        .or_else(|| turn["text"].as_str())
-        .unwrap_or_default();
-    let (outer, _) = split_quoted_spans(raw);
-    let lower = outer.to_lowercase();
-    let holds_publish = has_any(
-        &lower,
+fn text_holds_publish(lower: &str) -> bool {
+    has_any(
+        lower,
         &[
             "先不要发布",
             "先别发布",
@@ -643,15 +622,12 @@ pub(super) fn check_turn_allows_tool_proposal(
             "don't publish",
             "do not publish",
         ],
-    );
-    if holds_publish
-        && ((tool == "chat_delivery" && args["action"] == "publish")
-            || (tool == "chat_goal" && args["action"] == "publish"))
-    {
-        return Some(TurnDisposition::ExplicitHold);
-    }
-    let holds_run = has_any(
-        &lower,
+    )
+}
+
+fn text_holds_run(lower: &str) -> bool {
+    has_any(
+        lower,
         &[
             "先不要开工",
             "先别开工",
@@ -664,7 +640,74 @@ pub(super) fn check_turn_allows_tool_proposal(
             "don't start",
             "do not start",
         ],
-    );
+    )
+}
+
+/// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
+/// persistent pending plan/clarification cards or open matters for `(tool, args)`.
+pub(super) fn check_turn_allows_tool_proposal(
+    turn: &Value,
+    tool: &str,
+    args: &Value,
+) -> Option<TurnDisposition> {
+    if let Some(disp) = check_turn_allows_write_proposal(turn) {
+        return Some(disp);
+    }
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    let (outer, _) = split_quoted_spans(raw);
+    let lower = outer.to_lowercase();
+
+    let cont_lower = turn["continuation"]["change"]
+        .as_str()
+        .or_else(|| turn["continuation"]["text"].as_str())
+        .map(|s| split_quoted_spans(s).0.to_lowercase());
+    let overrides_publish_hold = cont_lower.as_deref().is_some_and(|c| {
+        !text_holds_publish(c)
+            && has_any(
+                c,
+                &[
+                    "直接发布",
+                    "现在发布",
+                    "立刻发布",
+                    "可以发布",
+                    "改为发布",
+                    "publish now",
+                    "go ahead and publish",
+                ],
+            )
+    });
+    let overrides_run_hold = cont_lower.as_deref().is_some_and(|c| {
+        !text_holds_run(c)
+            && has_any(
+                c,
+                &[
+                    "直接开工",
+                    "现在开工",
+                    "立刻开工",
+                    "可以开工",
+                    "改为开工",
+                    "直接启动",
+                    "直接运行",
+                    "run now",
+                    "start now",
+                    "go ahead and run",
+                ],
+            )
+    });
+
+    let holds_publish = (text_holds_publish(&lower) && !overrides_publish_hold)
+        || cont_lower.as_deref().is_some_and(text_holds_publish);
+    if holds_publish
+        && ((tool == "chat_delivery" && args["action"] == "publish")
+            || (tool == "chat_goal" && args["action"] == "publish"))
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
+    let holds_run = (text_holds_run(&lower) && !overrides_run_hold)
+        || cont_lower.as_deref().is_some_and(text_holds_run);
     if holds_run && tool == "chat_goal" && (args["action"] == "run" || args["dispatch"] == "run") {
         return Some(TurnDisposition::ExplicitHold);
     }
@@ -851,6 +894,43 @@ mod tests {
                 &json!({"action": "create", "dispatch": "run"})
             ),
             Some(TurnDisposition::ExplicitHold)
+        );
+
+        // Answering a multiple-choice `chat_question` (or permission continuation)
+        // must preserve scoped execution holds unless user text explicitly overrides them!
+        let reg_after_question = json!({
+            "prompt": "登记登录排查目标，先别开工。",
+            "decision_id": "q-proj",
+            "continuation": {"state": "answered", "project": "a", "instance": "uid-a"},
+        });
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_after_question,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "run"})
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_after_question,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "register"})
+            ),
+            None
+        );
+        let reg_after_explicit_override = json!({
+            "prompt": "a 登记登录排查目标，先别开工。",
+            "decision_id": "plan-1",
+            "continuation": {"state": "answered", "change": "改为直接开工"},
+        });
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_after_explicit_override,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "run"})
+            ),
+            None
         );
 
         // Answering a multiple-choice `chat_question` during a DiscussionOnly turn

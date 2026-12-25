@@ -669,6 +669,17 @@ pub(super) fn sync_decision(
         "done" => {
             let reconcile_req = reply["reconcile_required"] == true
                 || reply["result"]["reconcile_required"] == true;
+            let confirmed = reply
+                .get("confirmed")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    !reconcile_req
+                        && reply["result"].get("confirmed") != Some(&json!(false))
+                        && !matches!(
+                            reply["result"]["status"].as_str(),
+                            Some("FAILED" | "NOT_ISSUED")
+                        )
+                });
             body["missing"] = if reconcile_req {
                 json!(["reconcile_uncertain_external_outcome"])
             } else {
@@ -681,7 +692,7 @@ pub(super) fn sync_decision(
                 "revision": request["revision"],
                 "state": "done",
                 "unified_state": if reconcile_req { "reconcile_required" } else { "completed" },
-                "confirmed": !reconcile_req,
+                "confirmed": confirmed,
                 "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
                 "result": reply["result"],
             });

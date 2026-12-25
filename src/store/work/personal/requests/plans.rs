@@ -561,6 +561,9 @@ fn format_request_status(db: &Connection, identity: &str, r: &Value) -> Result<V
         if r["receipt"]["receipt_summary"].is_object() {
             out["receipt_summary"] = r["receipt"]["receipt_summary"].clone();
         }
+        if r["receipt"]["confirmed"].is_boolean() {
+            out["confirmed"] = r["receipt"]["confirmed"].clone();
+        }
         if r["receipt"]["reconcile_required"] == true {
             out["reconcile_required"] = json!(true);
             out["confirmed"] = json!(false);
@@ -1342,6 +1345,7 @@ fn build_receipt_summary(
     completed: &[Value],
     result_val: &Value,
     unified_state: &str,
+    confirmed: bool,
     reconcile_required: bool,
 ) -> (Value, Value) {
     let id = r["id"].as_str().unwrap_or_default();
@@ -1455,7 +1459,7 @@ fn build_receipt_summary(
         }
     }
     after.insert("completed_steps".into(), json!(completed.len()));
-    after.insert("confirmed".into(), json!(!reconcile_required));
+    after.insert("confirmed".into(), json!(confirmed));
     if reconcile_required {
         after.insert("reconcile_required".into(), json!(true));
     }
@@ -1628,6 +1632,12 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
             Some("UNCERTAIN" | "ISSUED")
         );
     let raw_state = field(&result, "state")?.to_owned();
+    let result_unconfirmed = result["result"].get("confirmed") == Some(&json!(false))
+        || matches!(
+            result["result"]["status"].as_str(),
+            Some("FAILED" | "NOT_ISSUED")
+        );
+    let confirmed = raw_state == "done" && !reconcile_req && !result_unconfirmed;
     let unified = if reconcile_req {
         "reconcile_required"
     } else {
@@ -1642,8 +1652,14 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
             _ => "pending",
         }
     };
-    let (receipt_ref, receipt_summary) =
-        build_receipt_summary(r, &steps, &result["result"], unified, reconcile_req);
+    let (receipt_ref, receipt_summary) = build_receipt_summary(
+        r,
+        &steps,
+        &result["result"],
+        unified,
+        confirmed,
+        reconcile_req,
+    );
     result["id"] = json!(id);
     result["revision"] = r["revision"].clone();
     result["turn"] = r["turn"].clone();
@@ -1651,7 +1667,7 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
     result["updated_ms"] = json!(now);
     result["completed"] = json!(steps);
     result["unified_state"] = json!(unified);
-    result["confirmed"] = json!(raw_state == "done" && !reconcile_req);
+    result["confirmed"] = json!(confirmed);
     if reconcile_req {
         result["reconcile_required"] = json!(true);
     }
@@ -1665,6 +1681,15 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
     db.execute("UPDATE personal_turns SET body=json_set(body,'$.business',json(?)),updated_ms=?,seen_ms=NULL WHERE request_id=?",
         params![value,now,field(r,"turn")?])?;
     Ok(result)
+}
+
+#[cfg(test)]
+pub(in crate::store::work::personal) fn test_publish_receipt(
+    db: &Connection,
+    r: &Value,
+    result: Value,
+) -> Result<Value> {
+    publish(db, r, result)
 }
 
 pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> Result<Value> {
