@@ -680,12 +680,161 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
+fn clause_has_target_negation(clause: &str) -> bool {
+    clause_has_explicit_hold(clause)
+        || has_any(
+            clause,
+            &[
+                "不要给",
+                "别给",
+                "不用给",
+                "不要动",
+                "别动",
+                "不动",
+                "不要改",
+                "别改",
+                "不改",
+                "不要碰",
+                "别碰",
+                "不是给",
+                "don't touch",
+                "do not touch",
+                "not for ",
+                "not on ",
+                "don't assign",
+                "do not assign",
+            ],
+        )
+}
+
+fn contains_target_token(clause: &str, raw_target: &str) -> bool {
+    let t = raw_target.trim().trim_start_matches('#').to_lowercase();
+    if t.is_empty() {
+        return false;
+    }
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let starts_ident = t.chars().next().is_some_and(is_ident);
+    let ends_ident = t.chars().last().is_some_and(is_ident);
+    let mut start = 0usize;
+    while start < clause.len() {
+        let Some(rel) = clause[start..].find(&t) else {
+            break;
+        };
+        let abs = start + rel;
+        let end = abs + t.len();
+        let left_ok = !starts_ident
+            || clause[..abs]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_ident(c));
+        let right_ok = !ends_ident || clause[end..].chars().next().is_none_or(|c| !is_ident(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + clause[abs..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
+    match tool {
+        "chat_staffing" => has_any(
+            clause,
+            &["招", "聘", "调入", "增员", "hire", "staff", "recruit"],
+        ),
+        "chat_goal" => has_any(
+            clause,
+            &[
+                "目标",
+                "工单",
+                "建单",
+                "建目标",
+                "登记",
+                "开工",
+                "goal",
+                "order",
+                "task",
+            ],
+        ),
+        "chat_assignment" => has_any(
+            clause,
+            &[
+                "改",
+                "换",
+                "配置",
+                "模型",
+                "负责人",
+                "总经理",
+                "assign",
+                "leader",
+                "model",
+                "runtime",
+            ],
+        ),
+        "chat_delivery" => has_any(
+            clause,
+            &["交付", "发布", "推送", "deliver", "publish", "push"],
+        ),
+        "chat_meeting" => has_any(clause, &["开会", "会议", "meeting"]),
+        "chat_inquiry" => has_any(clause, &["问", "代问", "inquir", "ask"]),
+        _ => true,
+    }
+}
+
+fn target_is_negated_in_clauses(
+    initial_clauses: &[String],
+    cont_clauses: &[String],
+    tool: &str,
+    target: &str,
+) -> bool {
+    // If a subsequent user edit/answer positively delegates to `target` without negating it,
+    // that explicit continuation overrides the initial prompt's target negation.
+    let overridden_in_cont = cont_clauses.iter().any(|c| {
+        !clause_has_target_negation(c)
+            && clause_has_positive_delegation(c)
+            && contains_target_token(c, target)
+    });
+    let negated_in_cont = cont_clauses
+        .iter()
+        .any(|c| clause_has_target_negation(c) && contains_target_token(c, target));
+    if negated_in_cont {
+        return true;
+    }
+    if overridden_in_cont {
+        return false;
+    }
+    let negated_initial: Vec<&String> = initial_clauses
+        .iter()
+        .filter(|c| clause_has_target_negation(c) && contains_target_token(c, target))
+        .collect();
+    if negated_initial.is_empty() {
+        return false;
+    }
+    let also_positive_initial = initial_clauses.iter().any(|c| {
+        !clause_has_target_negation(c)
+            && clause_has_positive_delegation(c)
+            && contains_target_token(c, target)
+    });
+    if !also_positive_initial {
+        // Target only appeared in negated clause(s) (e.g. "不要给 beta 建目标，给 alpha 登记..."):
+        // block ALL write proposals targeting `beta`!
+        return true;
+    }
+    // Same target appeared in both a negated clause and a positive clause (e.g. "不要给甲招人，给甲建目标"):
+    // block tools matching the negated domain (or general "动"/"办" holds).
+    negated_initial.iter().any(|c| {
+        has_any(c, &["动", "办", "碰", "touch", "act"])
+            || negated_clause_matches_tool_domain(c, tool)
+    })
+}
+
 /// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
 /// persistent pending plan/clarification cards or open matters for `(tool, args)`.
 pub(super) fn check_turn_allows_tool_proposal(
     turn: &Value,
     tool: &str,
     args: &Value,
+    resolved_project: Option<&str>,
 ) -> Option<TurnDisposition> {
     if let Some(disp) = check_turn_allows_write_proposal(turn) {
         return Some(disp);
@@ -701,6 +850,48 @@ pub(super) fn check_turn_allows_tool_proposal(
         .as_str()
         .or_else(|| turn["continuation"]["text"].as_str())
         .map(|s| split_quoted_spans(s).0.to_lowercase());
+    let initial_clauses = split_clauses(&lower);
+    let cont_clauses = cont_lower.as_deref().map(split_clauses).unwrap_or_default();
+
+    // Enforce negated project / person scopes in contrast delegations (e.g.
+    // "不要给 beta 建目标，给 alpha 登记一个草稿目标" or "不要改小王，把小李换成 high").
+    let mut candidate_targets: Vec<&str> = Vec::new();
+    if let Some(rp) = resolved_project.map(str::trim).filter(|s| !s.is_empty()) {
+        candidate_targets.push(rp);
+    }
+    if let Some(ap) = args["project"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !candidate_targets.contains(&ap) {
+            candidate_targets.push(ap);
+        }
+    }
+    for key in ["projects", "people"] {
+        for item in args[key].as_array().into_iter().flatten() {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !candidate_targets.contains(&s) {
+                    candidate_targets.push(s);
+                }
+            }
+        }
+    }
+    if let Some(person) = args["person"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !candidate_targets.contains(&person) {
+            candidate_targets.push(person);
+        }
+    }
+    if candidate_targets
+        .into_iter()
+        .any(|t| target_is_negated_in_clauses(&initial_clauses, &cont_clauses, tool, t))
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
     let overrides_publish_hold = cont_lower.as_deref().is_some_and(|c| {
         !text_holds_publish(c)
             && has_any(
@@ -923,7 +1114,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &prep_turn,
                 "chat_delivery",
-                &json!({"action": "prepare"})
+                &json!({"action": "prepare"}),
+                Some("my-app"),
             ),
             None
         );
@@ -931,7 +1123,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &prep_turn,
                 "chat_delivery",
-                &json!({"action": "publish"})
+                &json!({"action": "publish"}),
+                Some("my-app"),
             ),
             Some(TurnDisposition::ExplicitHold)
         );
@@ -940,7 +1133,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_turn,
                 "chat_goal",
-                &json!({"action": "create", "dispatch": "register"})
+                &json!({"action": "create", "dispatch": "register"}),
+                Some("a"),
             ),
             None
         );
@@ -948,7 +1142,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_turn,
                 "chat_goal",
-                &json!({"action": "create", "dispatch": "run"})
+                &json!({"action": "create", "dispatch": "run"}),
+                Some("a"),
             ),
             Some(TurnDisposition::ExplicitHold)
         );
@@ -958,19 +1153,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_turn,
                 "chat_goal",
-                &json!({"action": "create", "dispatch": "queue"})
-            ),
-            Some(TurnDisposition::ExplicitHold)
-        );
-        assert_eq!(
-            check_turn_allows_tool_proposal(&reg_turn, "chat_goal", &json!({"action": "create"})),
-            Some(TurnDisposition::ExplicitHold)
-        );
-        assert_eq!(
-            check_turn_allows_tool_proposal(
-                &reg_turn,
-                "chat_goal",
-                &json!({"action": "publish", "goal": "WO-1"})
+                &json!({"action": "create", "dispatch": "queue"}),
+                Some("a"),
             ),
             Some(TurnDisposition::ExplicitHold)
         );
@@ -978,7 +1162,58 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_turn,
                 "chat_goal",
-                &json!({"action": "rework", "goal": "WO-1", "note": "fix"})
+                &json!({"action": "create"}),
+                Some("a"),
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "publish", "goal": "WO-1"}),
+                Some("a"),
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action": "rework", "goal": "WO-1", "note": "fix"}),
+                Some("a"),
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+
+        // Contrast delegation ("不要给 beta 建目标，给 alpha 登记一个草稿目标"):
+        // affirmative target `alpha` is allowed, while negated target `beta` (either explicit in
+        // args or resolved from session topic when omitted!) is blocked!
+        let contrast_turn = json!({"prompt": "不要给 beta 建目标，给 alpha 登记一个草稿目标"});
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &contrast_turn,
+                "chat_goal",
+                &json!({"action": "create", "project": "alpha", "dispatch": "register"}),
+                Some("alpha"),
+            ),
+            None
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &contrast_turn,
+                "chat_goal",
+                &json!({"action": "create", "project": "beta", "dispatch": "register"}),
+                Some("beta"),
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &contrast_turn,
+                "chat_goal",
+                &json!({"action": "create", "dispatch": "register"}),
+                Some("beta"),
             ),
             Some(TurnDisposition::ExplicitHold)
         );
@@ -994,7 +1229,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_after_question,
                 "chat_goal",
-                &json!({"action": "create", "dispatch": "run"})
+                &json!({"action": "create", "dispatch": "run"}),
+                Some("a"),
             ),
             Some(TurnDisposition::ExplicitHold)
         );
@@ -1002,7 +1238,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_after_question,
                 "chat_goal",
-                &json!({"action": "create", "dispatch": "register"})
+                &json!({"action": "create", "dispatch": "register"}),
+                Some("a"),
             ),
             None
         );
@@ -1015,7 +1252,8 @@ mod tests {
             check_turn_allows_tool_proposal(
                 &reg_after_explicit_override,
                 "chat_goal",
-                &json!({"action": "create", "dispatch": "run"})
+                &json!({"action": "create", "dispatch": "run"}),
+                Some("a"),
             ),
             None
         );

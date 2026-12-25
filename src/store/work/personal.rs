@@ -6670,12 +6670,22 @@ mod tests {
         assert_eq!(req_cnt, 0);
         assert_eq!(matter_cnt, 0);
 
-        // Contrast delegation ("不要给 beta 建目标，给 alpha 登记一个草稿目标") IS allowed!
+        // Contrast delegation ("不要给 beta 建目标，给 alpha 登记一个草稿目标"):
+        // mis-calling `project="beta"` is blocked by negated target scope, while `project="alpha"` succeeds!
         let mut act = message(db, "b4-action");
         act["text"] = json!("不要给 beta 建目标，给 alpha 登记一个草稿目标");
         let sent_act = begin(db, &act).unwrap();
         assert_eq!(sent_act["turn_intent"]["blocks_write"], false);
         launch_round(db, "b4-action", Some(0)).unwrap();
+        let blocked_beta = requests::tool(
+            db,
+            &json!({
+                "request_id":"b4-action","actor":actor,"attempt":1,"tool":"chat_goal",
+                "args":{"action":"create","project":"beta","outcome":"WRONG-TARGET","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked_beta["state"], "blocked_by_turn_intent");
         let planned = requests::tool(
             db,
             &json!({

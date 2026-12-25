@@ -373,11 +373,15 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
 }
 
 pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
+    let resolved_topic = effective_plan_topic(call);
     if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
-        call.turn, call.tool, call.args,
+        call.turn,
+        call.tool,
+        call.args,
+        resolved_topic.as_ref().map(|(p, _)| p.as_str()),
     ) {
         let mut resource = json!({"kind": "plan_guard"});
-        if let Some((p, u)) = effective_plan_topic(call) {
+        if let Some((p, u)) = resolved_topic {
             resource["topic_project"] = json!(p);
             resource["topic_instance"] = json!(u);
         } else if let Some(raw_p) = call.args["project"]
