@@ -1184,13 +1184,6 @@ impl Call<'_> {
         if topic == "grants" {
             let uid = field(resource, "instance")?;
             let mut b_copy = board.clone();
-            let raw = grants::request(
-                self.db,
-                &p,
-                &mut b_copy,
-                &json!({"action":"grant.list","expected_instance":uid}),
-            )?
-            .value;
             let clean_title = |v: &Value| -> String {
                 prompt_text(v.as_str().unwrap_or_default())
                     .unwrap_or_else(|_| "[withheld]".into())
@@ -1200,36 +1193,61 @@ impl Call<'_> {
                     .collect()
             };
             let mut items = Vec::new();
-            for g in raw["grants"].as_array().into_iter().flatten() {
-                let goal_title = g["goal"]
-                    .as_str()
-                    .and_then(|gid| board.index(gid).ok())
-                    .map(|idx| clean_title(&json!(board.orders[idx].outcome)))
+            let mut in_flight_all: Vec<String> = Vec::new();
+            let mut offset: i64 = 0;
+            loop {
+                let raw = grants::request(
+                    self.db,
+                    &p,
+                    &mut b_copy,
+                    &json!({
+                        "action": "grant.list",
+                        "expected_instance": uid,
+                        "offset": offset,
+                    }),
+                )?
+                .value;
+                if offset == 0 {
+                    in_flight_all = raw["in_flight"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                }
+                let page_rows = raw["grants"]
+                    .as_array()
+                    .map(Vec::as_slice)
                     .unwrap_or_default();
-                let max_c = g["max_calls"].as_u64().unwrap_or(0);
-                let rem_c = g["remaining"].as_u64().unwrap_or(0);
-                items.push(json!({
-                    "grant_id": g["grant_id"],
-                    "goal": g["goal"],
-                    "goal_title": goal_title,
-                    "state": g["state"],
-                    "max_calls": max_c,
-                    "remaining": rem_c,
-                    "used_calls": max_c.saturating_sub(rem_c),
-                    "deadline_ms": g["deadline_ms"],
-                    "children": g["children"],
-                    "meetings": g["meetings"],
-                    "in_flight": g["in_flight"],
-                    "created_ms": g["created_ms"],
-                    "closed_ms": g["closed_ms"],
-                }));
+                for g in page_rows {
+                    let goal_title = g["goal"]
+                        .as_str()
+                        .and_then(|gid| board.index(gid).ok())
+                        .map(|idx| clean_title(&json!(board.orders[idx].outcome)))
+                        .unwrap_or_default();
+                    let max_c = g["max_calls"].as_u64().unwrap_or(0);
+                    let rem_c = g["remaining"].as_u64().unwrap_or(0);
+                    items.push(json!({
+                        "grant_id": g["grant_id"],
+                        "goal": g["goal"],
+                        "goal_title": goal_title,
+                        "state": g["state"],
+                        "max_calls": max_c,
+                        "remaining": rem_c,
+                        "used_calls": max_c.saturating_sub(rem_c),
+                        "deadline_ms": g["deadline_ms"],
+                        "children": g["children"],
+                        "meetings": g["meetings"],
+                        "in_flight": g["in_flight"],
+                        "created_ms": g["created_ms"],
+                        "closed_ms": g["closed_ms"],
+                    }));
+                }
+                if raw["more"] != true || page_rows.is_empty() {
+                    break;
+                }
+                offset += page_rows.len() as i64;
             }
-            let in_flight_all: Vec<String> = raw["in_flight"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
             let in_flight_count = in_flight_all.len();
             let in_flight_preview: Vec<String> = in_flight_all.into_iter().take(24).collect();
             let data_ver = grants_fingerprint(self.db, uid, board.version, board.automatic)?;
@@ -2294,7 +2312,7 @@ fn grants_fingerprint(
 ) -> Result<String> {
     let rows: Vec<(String, String, String)> = if database::has_table(db, "goal_grants")? {
         let mut st = db.prepare_cached(
-            "SELECT id,state,body FROM goal_grants WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC LIMIT 64",
+            "SELECT id,state,body FROM goal_grants WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC",
         )?;
         let mapped = st.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?

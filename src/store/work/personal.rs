@@ -9679,5 +9679,175 @@ mod tests {
         );
         assert_eq!(int_dup["state"], "unavailable");
         assert_eq!(int_dup["reason"], "integration_not_failed");
+
+        // Regression 1 (Codex P2): accepting a submitted child subtask while `automatic == true`
+        // (or while an active single-goal grant covers the parent goal) sets `paid_runs == true`
+        // and records `active_goal_grant` because `Board::apply` calls `wake_parent`.
+        {
+            let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(db, &p_cur).unwrap();
+            let s_idx = b_cur.index(&sub_id).unwrap();
+            b_cur.orders[s_idx].state = "SUBMITTED".into();
+            b_cur.orders[s_idx].result = Some("verified child".into());
+            b_cur.automatic = true;
+            b_cur.version += 1;
+            b_cur.save(db, "alpha").unwrap();
+        }
+        let mut t_acc_cost = message(db, "c6-accept-cost");
+        t_acc_cost["text"] = json!("验收子单 C6-SUB");
+        begin(db, &t_acc_cost).unwrap();
+        launch_round(db, "c6-accept-cost", Some(0)).unwrap();
+        let acc_prop = requests::tool(
+            db,
+            &json!({
+                "request_id": "c6-accept-cost",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_order",
+                "args": {"action": "accept", "project": "alpha", "order": sub_id, "note": "looks good"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(acc_prop["state"], "waiting");
+        let acc_card = requests::inspect(
+            db,
+            &json!({"action": "personal.request", "id": acc_prop["request"]}),
+        )
+        .unwrap();
+        assert_eq!(acc_card["effect"]["impact"]["wakes_parent"], true);
+        assert_eq!(acc_card["envelope"]["cost_bound"]["paid_runs"], true);
+        finish(
+            db,
+            &json!({"request_id": "c6-accept-cost", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id": acc_prop["request"], "revision": acc_prop["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        // Regression 2 (Codex P2): `chat_lookup(view="grants")` preserves upstream pagination
+        // beyond 20 historical grants (e.g. 25 grants -> 12 + 12 + 1 = 25 across 3 chat pages).
+        {
+            let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(db, &p_cur).unwrap();
+            b_cur.automatic = false;
+            b_cur.version += 1;
+            b_cur.save(db, "alpha").unwrap();
+
+            for idx in 1..=24 {
+                let tx = db.transaction().unwrap();
+                let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+                let mut b_tx = Board::load(&tx, &p_tx).unwrap();
+                let dl = now_ms() + 600_000 + idx;
+                let prev = grants::request(
+                    &tx,
+                    &p_tx,
+                    &mut b_tx,
+                    &json!({
+                        "action": "grant.preview",
+                        "expected_instance": alpha_uid,
+                        "goal": root_id,
+                        "max_calls": 2,
+                        "deadline_ms": dl,
+                        "children": "none",
+                        "meetings": false
+                    }),
+                )
+                .unwrap()
+                .value;
+                let applied = grants::request(
+                    &tx,
+                    &p_tx,
+                    &mut b_tx,
+                    &json!({
+                        "action": "grant.apply",
+                        "expected_instance": alpha_uid,
+                        "goal": root_id,
+                        "max_calls": 2,
+                        "deadline_ms": dl,
+                        "children": "none",
+                        "meetings": false,
+                        "review_id": prev["review_id"],
+                        "request_id": format!("c6-hist-grant-{idx}")
+                    }),
+                )
+                .unwrap()
+                .value;
+                grants::request(
+                    &tx,
+                    &p_tx,
+                    &mut b_tx,
+                    &json!({
+                        "action": "grant.stop",
+                        "expected_instance": alpha_uid,
+                        "grant_id": applied["grant_id"],
+                        "request_id": format!("c6-hist-stop-{idx}")
+                    }),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+        }
+
+        begin(db, &message(db, "c6-grants-25")).unwrap();
+        launch_round(db, "c6-grants-25", Some(0)).unwrap();
+        let gp1_wait = requests::tool(
+            db,
+            &json!({"request_id": "c6-grants-25", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "grants"}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id": "c6-grants-25", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let gp1_dec = requests::decide(
+            db,
+            &json!({"id": gp1_wait["request"], "revision": 1, "decision": "session"}),
+        )
+        .unwrap();
+        let gp1 = &gp1_dec["resume"]["continuation"];
+        assert_eq!(gp1["total"], 25);
+        assert_eq!(gp1["shown"], 12);
+        assert!(gp1["cursor"].is_object());
+
+        launch_round(db, "c6-grants-25", Some(1)).unwrap();
+        let gp2 = requests::tool(
+            db,
+            &json!({
+                "request_id": "c6-grants-25",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_lookup",
+                "args": {"project": "alpha", "view": "grants", "cursor": gp1["cursor"]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(gp2["total"], 25);
+        assert_eq!(gp2["shown"], 12);
+        assert!(gp2["cursor"].is_object());
+
+        let gp3 = requests::tool(
+            db,
+            &json!({
+                "request_id": "c6-grants-25",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_lookup",
+                "args": {"project": "alpha", "view": "grants", "cursor": gp2["cursor"]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(gp3["total"], 25);
+        assert_eq!(gp3["shown"], 1);
+        assert!(gp3["cursor"].is_null());
+        assert_eq!(gp3["items"][0]["grant_id"], grant_id);
+        finish(
+            db,
+            &json!({"request_id": "c6-grants-25", "attempt": 2, "text": "all 25 grants paged"}),
+        )
+        .unwrap();
     }
 }

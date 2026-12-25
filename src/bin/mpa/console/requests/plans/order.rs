@@ -624,7 +624,11 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
 
+    let scheduling_live = t["automatic"] == true || e["impact"]["active_goal_grant"].is_object();
     let may_charge = (action == "automatic" && e["after_automatic"] == true)
+        || (action == "accept"
+            && (e["impact"]["wakes_parent"] == true || e["impact"]["unblocks_dependents"] == true)
+            && scheduling_live)
         || (matches!(
             action,
             "create"
@@ -638,7 +642,7 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
                 | "reassign"
                 | "scope_decide"
                 | "integration_retry"
-        ) && (t["automatic"] == true || e["impact"]["active_goal_grant"].is_object()));
+        ) && scheduling_live);
 
     if may_charge {
         lines.push(

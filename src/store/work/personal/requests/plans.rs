@@ -226,7 +226,13 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         _ => "local_control_plane",
     };
     let paid_runs = if ek == "order" {
+        let scheduling_live = effect["target"]["automatic"] == true
+            || effect["impact"]["active_goal_grant"].is_object();
         (ea == Some("automatic") && effect["after_automatic"] == true)
+            || (ea == Some("accept")
+                && (effect["impact"]["wakes_parent"] == true
+                    || effect["impact"]["unblocks_dependents"] == true)
+                && scheduling_live)
             || (matches!(
                 ea,
                 Some(
@@ -242,8 +248,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
                         | "scope_decide"
                         | "integration_retry"
                 )
-            ) && (effect["target"]["automatic"] == true
-                || effect["impact"]["active_goal_grant"].is_object()))
+            ) && scheduling_live)
     } else {
         (ek == "goal" && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
             || effect["target"]["automatic"] == true

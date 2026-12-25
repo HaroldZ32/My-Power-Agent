@@ -360,7 +360,18 @@ pub(super) fn preview(
                 }
             }
 
-            let full_grant = listed["grants"]
+            let listed_one = grants::request(
+                db,
+                &p,
+                &mut b_copy,
+                &json!({
+                    "action": "grant.list",
+                    "expected_instance": uid,
+                    "grant_id": active_gid,
+                }),
+            )?
+            .value;
+            let full_grant = listed_one["grants"]
                 .as_array()
                 .into_iter()
                 .flatten()

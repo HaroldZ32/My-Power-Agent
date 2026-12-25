@@ -647,11 +647,25 @@ pub(super) fn preview(
             })?;
 
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = (op == "rework")
-                .then(|| grants::Gate::load(db, &project, &b))
-                .transpose()?
-                .and_then(|g| g.summary())
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let wakes_parent = o.parent.is_some();
+            let unblocks_dependents = b.orders.iter().any(|dep| {
+                !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
+                    && dep.depends_on.iter().any(|d| d == &o.id)
+            });
+            let active_goal_grant = grants::Gate::load(db, &project, &b)?.summary().filter(|g| {
+                let grant_goal = g["goal"].as_str();
+                if op == "rework" {
+                    grant_goal == Some(root_id)
+                } else {
+                    (wakes_parent && grant_goal == Some(root_id))
+                        || b.orders.iter().any(|dep| {
+                            !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
+                                && dep.depends_on.iter().any(|d| d == &o.id)
+                                && grant_goal
+                                    == Some(dep.parent.as_deref().unwrap_or(dep.id.as_str()))
+                        })
+                }
+            });
 
             let effect = json!({
                 "kind": "order",
@@ -662,7 +676,8 @@ pub(super) fn preview(
                 "promotes_snapshot_version": is_goal_promotion,
                 "note": note_str,
                 "impact": {
-                    "wakes_parent": o.parent.is_some(),
+                    "wakes_parent": wakes_parent,
+                    "unblocks_dependents": unblocks_dependents,
                     "active_goal_grant": active_goal_grant,
                 },
                 "input": input,
