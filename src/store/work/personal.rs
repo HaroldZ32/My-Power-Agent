@@ -7450,16 +7450,6 @@ mod tests {
         assert_eq!(missing_detail["found"], false);
         assert_eq!(missing_detail["reason"], "work_order_not_found");
 
-        // Because this turn switched filters ("queued" -> "draft"), observed_orders marks ordinal_ambiguous=true,
-        // so ordinal "第二张" refuses to guess!
-        let ambig_try = requests::tool(
-            &s.db,
-            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
-        );
-        // With 19 open orders > 8, clarify currently returns narrow_the_selection (until C4 lands paged clarify),
-        // proving it refused to blindly cancel order #2!
-        assert!(ambig_try.is_err() || ambig_try.unwrap()["state"] == "waiting");
-
         // Concurrent board modification (hold order #1) invalidates `stale_cur` with chat_page_changed!
         {
             let tx = s.db.transaction().unwrap();
@@ -7483,9 +7473,32 @@ mod tests {
             .code(),
             "chat_page_changed"
         );
+
+        // Because this turn switched filters ("queued" -> "draft"), observed_orders marks ordinal_ambiguous=true,
+        // so ordinal "第二张" refuses to guess and opens a paged 19-candidate clarification card (`paged_total == 19`)!
+        let ambig_try = requests::tool(
+            &s.db,
+            &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
+        )
+        .unwrap();
+        assert_eq!(ambig_try["state"], "waiting");
+        let ambig_req = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": ambig_try["request"]}),
+        )
+        .unwrap();
+        assert_eq!(ambig_req["kind"], "question");
+        assert_eq!(ambig_req["paged_total"], 19);
+        assert_eq!(ambig_req["choices"].as_array().unwrap().len(), 8);
+        assert_eq!(ambig_req["allow_text"], true);
         finish(
             &s.db,
-            &json!({"request_id": "c1-filter-detail", "attempt": 1, "answer": "done"}),
+            &json!({"request_id": "c1-filter-detail", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ambig_try["request"], "revision": ambig_try["revision"], "decision": "cancel"}),
         )
         .unwrap();
 
@@ -7842,5 +7855,263 @@ mod tests {
             "relationship_preview_limit"
         );
         assert!(big_detail.to_string().len() < 12_288);
+    }
+
+    #[test]
+    fn c4_v5_paged_clarification_0_1_8_9_10_candidates_and_oversized_blocker_bounds() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let actor = secretary_id(&s.db).unwrap();
+
+        let add_goal = |db: &mut Connection, idx: usize| -> String {
+            let tx = db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "create",
+                    "version": Board::load(&tx, &p).unwrap().version,
+                    "request_id": format!("c4-g-{idx}"),
+                    "outcome": format!("C4-GOAL-{idx:02}"),
+                    "scope": format!("c4-scope-{idx}"),
+                    "acceptance": "a",
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["id"].as_str().unwrap().to_owned()
+        };
+
+        // 0 candidates -> Unavailable("no_matching_goal") / Unavailable("no_open_orders")
+        let mut t0 = message(&s.db, "c4-0");
+        t0["text"] = json!("运行或取消一个目标");
+        begin(&s.db, &t0).unwrap();
+        launch_round(&s.db, "c4-0", Some(0)).unwrap();
+        let g0 = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-0", "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "run", "project": "alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(g0["state"], "unavailable");
+        assert_eq!(g0["reason"], "no_matching_goal");
+        let o0 = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-0", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(o0["state"], "unavailable");
+        assert_eq!(o0["reason"], "no_open_orders");
+        finish(
+            &s.db,
+            &json!({"request_id": "c4-0", "attempt": 1, "answer": "0"}),
+        )
+        .unwrap();
+
+        // 1, 8, 9, 10 candidates
+        let mut ids = Vec::new();
+        for count in [1usize, 8, 9, 10] {
+            while ids.len() < count {
+                let n = ids.len() + 1;
+                ids.push(add_goal(&mut s.db, n));
+            }
+            let tid = format!("c4-n-{count}");
+            let mut m = message(&s.db, &tid);
+            m["text"] = json!(format!("在 {count} 个目标里挑一个开工"));
+            begin(&s.db, &m).unwrap();
+            launch_round(&s.db, &tid, Some(0)).unwrap();
+            let res = requests::tool(
+                &s.db,
+                &json!({"request_id": tid, "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "run", "project": "alpha"}}),
+            )
+            .unwrap();
+            assert_eq!(res["state"], "waiting", "count={count}: {res}");
+            finish(
+                &s.db,
+                &json!({"request_id": tid, "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            let card = requests::inspect(
+                &s.db,
+                &json!({"action": "personal.request", "id": res["request"]}),
+            )
+            .unwrap();
+            if count == 1 {
+                // Sole candidate directly proposes the reviewable plan card!
+                assert_eq!(card["kind"], "plan");
+                requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "deny"}),
+                )
+                .unwrap();
+            } else if count == 8 {
+                assert_eq!(card["kind"], "question");
+                assert_eq!(card["choices"].as_array().unwrap().len(), 8);
+                assert!(card["choices"][0].as_str().unwrap().contains("[目标]"));
+                requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "cancel"}),
+                )
+                .unwrap();
+            } else if count == 9 {
+                // Page 1 has 7 items + Next (8 choices total); Next flips to Page 2 (items 8..=9 + Previous = 3 choices)!
+                assert_eq!(card["kind"], "question");
+                assert_eq!(card["paged_total"], 9);
+                assert_eq!(card["choices"].as_array().unwrap().len(), 8);
+                let flip = requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "answer", "choices": [8]}),
+                )
+                .unwrap();
+                assert_eq!(flip["state"], "paged");
+                let page2 = &flip["next_request"];
+                assert_eq!(page2["paged_offset"], 7);
+                assert_eq!(page2["choices"].as_array().unwrap().len(), 3);
+                // Flip back to Page 1 via Previous (#3)
+                let back = requests::decide(
+                    &s.db,
+                    &json!({"id": page2["id"], "revision": page2["revision"], "decision": "answer", "choices": [3]}),
+                )
+                .unwrap();
+                assert_eq!(back["state"], "paged");
+                assert_eq!(back["next_request"]["paged_offset"], 0);
+                requests::decide(
+                    &s.db,
+                    &json!({"id": back["next_id"], "revision": back["revision"], "decision": "cancel"}),
+                )
+                .unwrap();
+            } else {
+                // count == 10: flip to Page 2, pick item #3 on Page 2 (global candidate #10!), verify continuation!
+                assert_eq!(card["paged_total"], 10);
+                let flip = requests::decide(
+                    &s.db,
+                    &json!({"id": res["request"], "revision": res["revision"], "decision": "answer", "choices": [8]}),
+                )
+                .unwrap();
+                let page2 = &flip["next_request"];
+                assert_eq!(page2["choices"].as_array().unwrap().len(), 4); // items 8, 9, 10 + Previous
+                let picked = requests::decide(
+                    &s.db,
+                    &json!({"id": page2["id"], "revision": page2["revision"], "decision": "answer", "choices": [3]}),
+                )
+                .unwrap();
+                assert_eq!(picked["state"], "answered");
+                let resumed = launch_round(&s.db, &tid, Some(1)).unwrap();
+                assert_eq!(resumed["continuation"]["selected_index"], 10);
+                let chosen_label = resumed["continuation"]["choices"][0]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(chosen_label.contains("C4-GOAL-10"), "{chosen_label}");
+                // Feeding chosen_label directly back to chat_goal resolves goal #10 cleanly!
+                let prop10 = requests::tool(
+                    &s.db,
+                    &json!({"request_id": tid, "actor": actor, "attempt": 2, "tool": "chat_goal", "args": {"action": "run", "project": "alpha", "goal": chosen_label}}),
+                )
+                .unwrap();
+                assert_eq!(prop10["state"], "waiting");
+                let plan10 = requests::inspect(
+                    &s.db,
+                    &json!({"action": "personal.request", "id": prop10["request"]}),
+                )
+                .unwrap();
+                assert_eq!(plan10["kind"], "plan");
+                assert_eq!(plan10["effect"]["order"]["id"], ids[9]);
+                finish(
+                    &s.db,
+                    &json!({"request_id": tid, "attempt": 2, "reason": "service_interrupted"}),
+                )
+                .unwrap();
+                requests::decide(
+                    &s.db,
+                    &json!({"id": prop10["request"], "revision": prop10["revision"], "decision": "deny"}),
+                )
+                .unwrap();
+            }
+        }
+
+        // Oversized blocker row check (PRRT_kwDOV9jTzs7I3w3e):
+        // Create 440 additional open orders and 1 order depending on all 450 open orders (`450` `dependency:<id>` blockers!).
+        while ids.len() < 450 {
+            let n = ids.len() + 1;
+            ids.push(add_goal(&mut s.db, n));
+        }
+        let heavy_id = {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let mut b = Board::load(&tx, &p).unwrap();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "create",
+                    "version": b.version,
+                    "request_id": "c4-heavy-dep",
+                    "outcome": "HEAVY-450-DEPS",
+                    "scope": "heavy-scope",
+                    "acceptance": "a",
+                }),
+                None,
+            )
+            .unwrap();
+            let hid = out.value["id"].as_str().unwrap().to_owned();
+            b = Board::load(&tx, &p).unwrap();
+            let hidx = b.index(&hid).unwrap();
+            b.orders[hidx].depends_on = ids.clone();
+            b.version += 1;
+            b.save(&tx, "alpha").unwrap();
+            tx.commit().unwrap();
+            hid
+        };
+
+        // Grant session read permission and read both progress list (query="HEAVY-450-DEPS") and order_id detail!
+        let mut th = message(&s.db, "c4-heavy-read");
+        th["text"] = json!("读取 450 项依赖阻塞的工单");
+        begin(&s.db, &th).unwrap();
+        launch_round(&s.db, "c4-heavy-read", Some(0)).unwrap();
+        let ask_h = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-heavy-read", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "query": "HEAVY-450-DEPS"}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "c4-heavy-read", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ask_h["request"], "revision": ask_h["revision"], "decision": "session"}),
+        )
+        .unwrap();
+        let list_heavy =
+            launch_round(&s.db, "c4-heavy-read", Some(1)).unwrap()["continuation"].clone();
+        assert_eq!(list_heavy["total"], 1);
+        assert_eq!(list_heavy["orders"][0]["order_id"], heavy_id);
+        assert_eq!(
+            list_heavy["orders"][0]["blockers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(list_heavy["orders"][0]["blockers_count"].as_u64().unwrap() >= 450);
+        assert_eq!(list_heavy["orders"][0]["blockers_truncated"], true);
+        assert!(list_heavy.to_string().len() < 12_288);
+
+        let det_heavy = requests::tool(
+            &s.db,
+            &json!({"request_id": "c4-heavy-read", "actor": actor, "attempt": 2, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "order_id": heavy_id}}),
+        )
+        .unwrap();
+        assert_eq!(det_heavy["found"], true);
+        assert_eq!(det_heavy["order"]["blockers"].as_array().unwrap().len(), 16);
+        assert_eq!(det_heavy["order"]["blockers_truncated"], true);
+        assert_eq!(det_heavy["order"]["depends_on_count"], 450);
+        assert_eq!(det_heavy["order"]["depends_on_truncated"], true);
+        assert!(det_heavy.to_string().len() < 12_288);
     }
 }

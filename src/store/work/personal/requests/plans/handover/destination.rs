@@ -4,6 +4,7 @@ fn choices(question: &str, options: Vec<String>) -> Result<Option<Preview>> {
     let mut q = clarify(question, options)?;
     if let Preview::Clarify(v) = &mut q {
         v["local_choices"] = json!(true);
+        v["allow_text"] = json!(false);
     }
     Ok(Some(q))
 }

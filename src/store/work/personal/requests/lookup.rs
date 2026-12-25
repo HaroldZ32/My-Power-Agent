@@ -372,10 +372,16 @@ impl Call<'_> {
             if needs_project_clarification(&targets) {
                 let names = targets
                     .iter()
-                    .map(|p| p["project"].clone())
-                    .collect::<Vec<_>>();
-                return self.ask("question",&json!({"kind":"project_choice"}),
-                     json!({"question":"Which project? · 请选择本次指代的项目","choices":names,"objects":targets,"multiple":false,"allow_text":false}));
+                    .map(|p| field(p, "project").map(str::to_owned))
+                    .collect::<Result<Vec<_>>>()?;
+                let q = super::build_paged_question(
+                    "Which project? · 请选择本次指代的项目",
+                    names,
+                    Some(targets),
+                    0,
+                    false,
+                )?;
+                return self.ask("question", &json!({"kind":"project_choice"}), q);
             }
             let mut target = targets.pop().unwrap();
             target["view"] = json!(topic);
@@ -1539,6 +1545,14 @@ impl Call<'_> {
                 Value::Null
             };
             const REL_CAP: usize = 24;
+            const BLOCKER_CAP: usize = 16;
+            let blockers_count = act.blockers.len();
+            let bounded_blockers: Vec<&str> = act
+                .blockers
+                .iter()
+                .take(BLOCKER_CAP)
+                .map(String::as_str)
+                .collect();
             let open_children_all: Vec<&str> = board
                 .orders
                 .iter()
@@ -1604,7 +1618,9 @@ impl Call<'_> {
                 "actor": act.actor,
                 "hold": o.hold,
                 "approval": o.approval,
-                "blockers": act.blockers,
+                "blockers": bounded_blockers,
+                "blockers_count": blockers_count,
+                "blockers_truncated": blockers_count > BLOCKER_CAP,
                 "depends_on": depends_on,
                 "depends_on_count": depends_on_count,
                 "depends_on_truncated": depends_on_count > REL_CAP,
@@ -1635,7 +1651,9 @@ impl Call<'_> {
                 "owner": detail["owner"],
                 "owner_name": detail["owner_name"],
                 "actor": act.actor,
-                "blockers": act.blockers,
+                "blockers": bounded_blockers,
+                "blockers_count": blockers_count,
+                "blockers_truncated": blockers_count > BLOCKER_CAP,
                 "open_children_count": open_children_count,
                 "dependent_orders_count": dependent_orders_count,
                 "cancellable": cancel_blocker.is_none(),
@@ -1731,6 +1749,14 @@ impl Call<'_> {
                 o,
                 live_run_orders.contains(&o.id),
             );
+            const ROW_BLOCKER_CAP: usize = 16;
+            let blockers_count = act.blockers.len();
+            let bounded_blockers: Vec<&str> = act
+                .blockers
+                .iter()
+                .take(ROW_BLOCKER_CAP)
+                .map(String::as_str)
+                .collect();
             let mut row = json!({
                 "kind": "order",
                 "order_id": o.id,
@@ -1747,7 +1773,9 @@ impl Call<'_> {
                 "actor": act.actor,
                 "hold": o.hold,
                 "approval": o.approval,
-                "blockers": act.blockers,
+                "blockers": bounded_blockers,
+                "blockers_count": blockers_count,
+                "blockers_truncated": blockers_count > ROW_BLOCKER_CAP,
                 "open_children_count": open_children_count,
                 "dependent_orders_count": dependent_orders_count,
                 "updated_ms": activity.updated.get(&o.id),

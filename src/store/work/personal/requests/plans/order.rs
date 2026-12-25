@@ -378,6 +378,10 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value) -> Result<Preview> {
         Ok(())
     })?;
 
+    const BLOCKER_CAP: usize = 16;
+    let blockers_count = blockers.len();
+    let blockers_preview: Vec<String> = blockers.into_iter().take(BLOCKER_CAP).collect();
+
     let mut effect = json!({
         "kind": "order",
         "action": "cancel",
@@ -393,7 +397,9 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value) -> Result<Preview> {
             "next": next,
             "hold": o.hold,
             "approval": o.approval,
-            "blockers": blockers,
+            "blockers": blockers_preview,
+            "blockers_count": blockers_count,
+            "blockers_truncated": blockers_count > BLOCKER_CAP,
             "owner": if owner_verified { Value::String(o.owner.clone()) } else { Value::Null },
             "owner_name": owner_name,
             "outcome": o.outcome,

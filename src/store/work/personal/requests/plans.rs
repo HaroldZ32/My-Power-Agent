@@ -76,12 +76,7 @@ enum Preview {
 type PlanCheck<T> = Result<std::result::Result<T, Preview>>;
 
 fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
-    if choices.is_empty() || choices.len() > 8 {
-        return invalid("narrow_the_selection");
-    }
-    Ok(Preview::Clarify(
-        json!({"question":question,"choices":choices,"multiple":false,"allow_text":false}),
-    ))
+    super::build_paged_question(question, choices, None, 0, true).map(Preview::Clarify)
 }
 
 fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
@@ -438,6 +433,9 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
         Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {
+            if call.tool == "chat_import" || question["local_choices"] == true {
+                question["allow_text"] = json!(false);
+            }
             question["input"] = call.args.clone();
             let topic = effective_plan_topic(call);
             let mut resource = json!({"kind":"plan_details"});

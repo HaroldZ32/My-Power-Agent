@@ -40,10 +40,16 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
             continue;
         }
         if let Some(name) = selector {
-            if o.id == name {
+            let trimmed = name.trim();
+            if o.id == trimmed {
                 return Ok(Ok(i));
             }
-            if !people::fold(&o.outcome).contains(&people::fold(name)) {
+            if let Some(tail_id) = trimmed.rsplit(" · ").next().map(str::trim) {
+                if tail_id != trimmed && o.id == tail_id {
+                    return Ok(Ok(i));
+                }
+            }
+            if !people::fold(&o.outcome).contains(&people::fold(trimmed)) {
                 continue;
             }
         }
@@ -67,8 +73,12 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
                 .map(|i| {
                     let o = &b.orders[*i];
                     format!(
-                        "{} · {} · {}",
-                        o.outcome.chars().take(96).collect::<String>(),
+                        "[目标] {} · {} · {}",
+                        o.outcome
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(84)
+                            .collect::<String>(),
                         o.state,
                         o.id
                     )

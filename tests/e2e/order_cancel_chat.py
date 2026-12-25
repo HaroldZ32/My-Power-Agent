@@ -172,6 +172,16 @@ def run():
                         )
                     return "C2-CHILD-CANCELLED"
 
+                if obs["mode"] == "c4_paged_clarify":
+                    if not tool_msgs and not cont:
+                        return "chat_order", dict(action="cancel", project="beta")
+                    chosen = ((cont.get("choices") or [None])[0]) or cont.get("text")
+                    if chosen and not tool_msgs:
+                        return "chat_order", dict(
+                            action="cancel", project="beta", order=chosen
+                        )
+                    return "C4-PAGED-SELECTED"
+
                 return "OK"
 
             lead_api = lab.account(stack, "lead_beta", "8602", "pi")
@@ -357,6 +367,19 @@ def run():
                     o for o in lab.board("beta")["orders"] if o.get("outcome") == "BETA-CHILD-01"
                 )
                 assert child_after["state"] == "CANCELLED"
+
+                # 9. C4 / V5: Omitting `order` across 19 open beta orders opens paged choice card;
+                # flip to Page 2 ("8", "Enter") and pick item #2 on Page 2 ("2", "Enter" -> #9 BETA-ORD-09), then decline!
+                obs["mode"] = "c4_paged_clarify"
+                say(tty, "在 beta 全部未结工单里翻页挑一张取消")
+                lab.until(lambda: turns(lab), lambda v: bool(v["pending"]), timeout=25)
+                tty.wait("下一页", also=("1–7 / 19",), timeout=15)
+                tty.keys("8", "Enter")
+                tty.wait("上一页", also=("8–13 / 19", "BETA-ORD-09"), timeout=15)
+                tty.keys("2", "Enter")
+                tty.wait("仅批准本版", also=("BETA-ORD-09",), timeout=25)
+                tty.keys("n")
+                tty.wait("已拒绝", timeout=15)
 
             # Prompt leak audit: ensure no local root path leaked into model prompts
             for prompt_str in api.prompts:

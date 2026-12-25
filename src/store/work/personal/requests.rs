@@ -267,9 +267,15 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
           AND t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END)
           ORDER BY seq LIMIT 50"
     ))?;
-    let pending = stmt
+    let mut pending = stmt
         .query_map([&identity], read)?
         .collect::<rusqlite::Result<Vec<Value>>>()?;
+    for item in &mut pending {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("paged_all_choices");
+            obj.remove("paged_all_objects");
+        }
+    }
     view["pending"] = json!(pending);
     // Only local navigation data crosses thread boundaries. Do not project
     // prompts, arguments, decisions or previous model inputs here.
@@ -477,7 +483,7 @@ impl Call<'_> {
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
         let version = self.db.query_row(
-            "SELECT count(*)+1 FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0",
+            "SELECT count(*)+1 FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
             [self.key()],
             |r| r.get::<_, i64>(0),
         )?;
@@ -880,13 +886,120 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     )?
                 }
                 ("question", "answer") => {
+                    if req.get("text").is_none() {
+                        if let Some(picked_idx) = req["choices"]
+                            .as_array()
+                            .filter(|a| a.len() == 1)
+                            .and_then(|a| a[0].as_u64())
+                            .map(|n| n as usize)
+                        {
+                            if let Some(target_offset) = request["paged_nav"]
+                                .as_array()
+                                .and_then(|nav| nav.get(picked_idx.saturating_sub(1)))
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                            {
+                                let all_choices: Vec<String> = request["paged_all_choices"]
+                                    .as_array()
+                                    .ok_or_else(|| Error::Request("invalid_choice".into()))?
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect();
+                                let all_objects = request["paged_all_objects"].as_array().cloned();
+                                let base_q = request["base_question"]
+                                    .as_str()
+                                    .or_else(|| request["question"].as_str())
+                                    .unwrap_or_default();
+                                let allow_text = request["allow_text"] == true;
+                                let mut next_details = build_paged_question(
+                                    base_q,
+                                    all_choices,
+                                    all_objects,
+                                    target_offset,
+                                    allow_text,
+                                )?;
+                                for carry in [
+                                    "requester",
+                                    "name",
+                                    "audience",
+                                    "resource",
+                                    "model",
+                                    "tool",
+                                    "input",
+                                    "local_choices",
+                                ] {
+                                    if !request[carry].is_null() {
+                                        next_details[carry] = request[carry].clone();
+                                    }
+                                }
+                                next_details["paged_flip"] = json!(true);
+                                let next_id = mint_random_hex(16)?;
+                                let now = now_ms();
+                                let identity = field(&turn["to"], "identity")?;
+                                let rev = request["revision"].as_i64().unwrap_or(1);
+                                let scope_str = call.scope(&request["resource"]);
+                                db.execute(
+                                    "UPDATE chat_requests SET state='superseded', decision=?1 WHERE id=?2",
+                                    params![req.to_string(), id],
+                                )?;
+                                db.execute(
+                                    "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+                                     VALUES(?1,?2,?3,?4,?5,'question',?6,?7,'pending',?8,?9,?10)",
+                                    params![
+                                        next_id,
+                                        identity,
+                                        call.session(),
+                                        key,
+                                        call_id,
+                                        rev,
+                                        scope_str,
+                                        now,
+                                        now + WAIT_MS,
+                                        next_details.to_string(),
+                                    ],
+                                )?;
+                                db.execute(
+                                    "UPDATE personal_turns SET body=json_set(body,'$.waiting',?1), updated_ms=?2 WHERE request_id=?3",
+                                    params![next_id, now, key],
+                                )?;
+                                db.execute(
+                                    "UPDATE chat_open_matters SET request_id=?1, updated_ms=?2 WHERE identity=?3 AND request_id=?4",
+                                    params![next_id, now, identity, id],
+                                )?;
+                                let mut next_req = get(db, &next_id)?;
+                                if let Some(obj) = next_req.as_object_mut() {
+                                    obj.remove("paged_all_choices");
+                                    obj.remove("paged_all_objects");
+                                }
+                                return Ok(json!({
+                                    "id": id,
+                                    "revision": rev,
+                                    "turn": key,
+                                    "state": "paged",
+                                    "unified_state": "pending",
+                                    "next_id": next_id,
+                                    "next_request": next_req,
+                                }));
+                            }
+                        }
+                    }
                     let mut reply = answer(&request, req)?;
                     if (request["tool"] == "chat_import" || request["local_choices"] == true)
                         && request["allow_text"] == false
                     {
                         // Source choices are local file paths, not model data.
-                        reply["choices"] = req["choices"].clone();
-                        reply["source_index"] = req["choices"][0].clone();
+                        let base_off = request["paged_offset"].as_u64().unwrap_or(0);
+                        let local_idx = req["choices"][0].as_u64().unwrap_or(1);
+                        reply["choices"] = json!([base_off + local_idx]);
+                        reply["source_index"] = json!(base_off + local_idx);
+                    } else if let Some(base_off) = request["paged_offset"].as_u64() {
+                        if let Some(local_idx) = req["choices"]
+                            .as_array()
+                            .filter(|a| a.len() == 1)
+                            .and_then(|a| a[0].as_u64())
+                        {
+                            reply["selected_index"] = json!(base_off + local_idx);
+                        }
                     }
                     if request["input"].is_object() {
                         reply["prior_input"] = request["input"].clone()
@@ -1455,4 +1568,88 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn build_paged_question(
+    base_question: &str,
+    all_choices: Vec<String>,
+    all_objects: Option<Vec<Value>>,
+    offset: usize,
+    allow_text_when_paged: bool,
+) -> Result<Value> {
+    if all_choices.is_empty() {
+        return invalid("narrow_the_selection");
+    }
+    if let Some(ref objs) = all_objects {
+        if objs.len() != all_choices.len() {
+            return invalid("invalid_question_choices");
+        }
+    }
+    let total = all_choices.len();
+    if total <= 8 && offset == 0 {
+        let mut q = json!({
+            "question": base_question,
+            "choices": all_choices,
+            "multiple": false,
+            "allow_text": false,
+        });
+        if let Some(objs) = all_objects {
+            q["objects"] = json!(objs);
+        }
+        return Ok(q);
+    }
+    if offset >= total {
+        return invalid("invalid_choice");
+    }
+    let has_prev = offset > 0;
+    let cap_if_last = 8 - usize::from(has_prev);
+    let remaining = total - offset;
+    let (item_count, has_next) = if remaining <= cap_if_last {
+        (remaining, false)
+    } else {
+        (cap_if_last - 1, true)
+    };
+    let end = offset + item_count;
+    let mut page_choices: Vec<String> = all_choices[offset..end].to_vec();
+    let mut nav_targets: Vec<Value> = vec![Value::Null; item_count];
+    if has_prev {
+        let prev_offset = if offset <= 7 {
+            0
+        } else {
+            offset.saturating_sub(6)
+        };
+        page_choices.push(format!(
+            "Previous page · 上一页 ({}–{offset} / {total})",
+            prev_offset + 1
+        ));
+        nav_targets.push(json!(prev_offset));
+    }
+    if has_next {
+        let next_offset = end;
+        let next_rem = total - next_offset;
+        let next_span = if next_rem <= 7 { next_rem } else { 6 };
+        let next_end = (next_offset + next_span).min(total);
+        page_choices.push(format!(
+            "Next page · 下一页 ({}–{next_end} / {total})",
+            next_offset + 1
+        ));
+        nav_targets.push(json!(next_offset));
+    }
+    let paged_title = format!("{base_question} ({}–{end} / {total})", offset + 1);
+    let mut q = json!({
+        "question": paged_title,
+        "base_question": base_question,
+        "choices": page_choices,
+        "paged_nav": nav_targets,
+        "paged_all_choices": all_choices,
+        "paged_offset": offset,
+        "paged_total": total,
+        "multiple": false,
+        "allow_text": allow_text_when_paged,
+    });
+    if let Some(objs) = all_objects {
+        q["objects"] = json!(objs[offset..end]);
+        q["paged_all_objects"] = json!(objs);
+    }
+    Ok(q)
 }
