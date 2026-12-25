@@ -191,6 +191,37 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
     Ok(waiting)
 }
 
+fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
+    if let Some(pair) = matters::resolve_project_from_args(call.db, call.args) {
+        return Some(pair);
+    }
+    if call
+        .args
+        .get("project")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    use crate::store::work::personal::catalog::PlanTool;
+    match PlanTool::parse(call.tool)? {
+        PlanTool::Import | PlanTool::Coordination => return None,
+        PlanTool::Assignment
+            if matches!(call.args["action"].as_str(), Some("appoint" | "dismiss")) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let refs = call.targets().ok()?;
+    if refs.len() != 1 || lookup::needs_project_clarification(&refs) {
+        return None;
+    }
+    let p = refs[0]["project"].as_str()?.to_owned();
+    let u = refs[0]["instance"].as_str()?.to_owned();
+    Some((p, u))
+}
+
 pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
@@ -214,7 +245,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {
             question["input"] = call.args.clone();
-            let topic = matters::resolve_project_from_args(call.db, call.args);
+            let topic = effective_plan_topic(call);
             let mut resource = json!({"kind":"plan_details"});
             if let Some((ref p, ref u)) = topic {
                 resource["topic_project"] = json!(p);
@@ -243,7 +274,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
             Ok(waiting)
         }
         Preview::Unavailable(reason) => {
-            let topic = matters::resolve_project_from_args(call.db, call.args);
+            let topic = effective_plan_topic(call);
             let mut resource = json!({"kind":"plan"});
             if let Some((ref p, ref u)) = topic {
                 resource["topic_project"] = json!(p);

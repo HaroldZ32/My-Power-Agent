@@ -5397,8 +5397,77 @@ mod tests {
             matters::session_topic_project(&s.db, &sess, Some(&ident)).unwrap(),
             matters::TopicProject::Live {
                 project: "beta".into(),
-                instance: real_beta_uid,
+                instance: real_beta_uid.clone(),
             }
         );
+
+        // Project-omitted clarification & unavailable outcomes on an established session topic
+        // retain that inferred project scope so scoped chat_follow(project="beta") finds them!
+        finish(
+            &s.db,
+            &json!({"request_id":"v2-provenanced","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":clarify_beta["request"],"revision":clarify_beta["revision"],"decision":"cancel"}),
+        )
+        .unwrap();
+        s.db.execute(
+            "UPDATE chat_requests SET state='cancelled' WHERE id='req-ambig-b'",
+            [],
+        )
+        .unwrap();
+        let t5 = message(&s.db, "v2-omitted-clarify");
+        begin(&s.db, &t5).unwrap();
+        launch(&s.db, "v2-omitted-clarify").unwrap();
+        let omitted_unavail = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-clarify","actor":actor,"tool":"chat_inquiry",
+                "args":{"question":"Why stalled?"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(omitted_unavail["state"], "unavailable");
+        let omitted_clarify = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-clarify","actor":actor,"tool":"chat_goal",
+                "args":{"action":"run"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(omitted_clarify["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id":"v2-omitted-clarify","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":omitted_clarify["request"],"revision":omitted_clarify["revision"],"decision":"defer"}),
+        )
+        .unwrap();
+        let t6 = message(&s.db, "v2-omitted-follow");
+        begin(&s.db, &t6).unwrap();
+        launch(&s.db, "v2-omitted-follow").unwrap();
+        let beta_scoped_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id":"v2-omitted-follow","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(beta_scoped_status["ambiguous"], true);
+        let opt_reqs: Vec<&str> = beta_scoped_status["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["request"].as_str().or_else(|| o["matter_id"].as_str()))
+            .collect();
+        assert!(opt_reqs.contains(&omitted_clarify["request"].as_str().unwrap()));
+        assert!(opt_reqs.contains(&omitted_unavail["matter_id"].as_str().unwrap()));
     }
 }
