@@ -206,7 +206,7 @@ pub(super) fn unified_request_state(r: &Value, stale_project: bool) -> &'static 
                 "withdrawn"
             }
         }
-        "expired" | "revoked" | "superseded" | "replaced" => "invalidated",
+        "expired" | "revoked" | "superseded" | "replaced" | "obsolete" => "invalidated",
         "done" | "answered" | "allowed_once" | "allowed_session" => "completed",
         _ => "pending",
     }
@@ -1190,7 +1190,14 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "max_calls",
             "minutes",
         ],
-        "chat_order" => &["action", "project", "order"],
+        "chat_order" => &[
+            "action",
+            "project",
+            "order",
+            "orders",
+            "include_held",
+            "include_awaiting_approval",
+        ],
         "chat_meeting" => &["action", "project", "goal", "meeting", "choice"],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[

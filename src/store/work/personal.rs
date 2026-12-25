@@ -8114,4 +8114,444 @@ mod tests {
         assert_eq!(det_heavy["order"]["depends_on_truncated"], true);
         assert!(det_heavy.to_string().len() < 12_288);
     }
+
+    #[test]
+    fn cancel_batch_is_atomic_rolls_back_mid_batch_error_and_replays_idempotently() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let uid = knowledge::uid(&s.db, "alpha").unwrap();
+        let mut order_ids = Vec::new();
+        for idx in 1..=3 {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let b = Board::load(&tx, &p).unwrap();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "create",
+                    "version": b.version,
+                    "request_id": format!("cb-seed-{idx}"),
+                    "outcome": format!("CB-ORD-{idx}"),
+                    "scope": format!("cb-scope-{idx}"),
+                    "acceptance": "a",
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            order_ids.push(out.value["id"].as_str().unwrap().to_owned());
+        }
+
+        // Inject an active delivery_plans row referencing order #3 on a snapshot project record
+        // so `after_action` (`delivery::plan::guard`) fails with `immutable_delivery_plan`
+        // AFTER orders #1 and #2 have already executed inside `SAVEPOINT cancel_batch`!
+        s.db.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        s.db.execute(
+            "INSERT INTO delivery_plans(uid,goal,order_id,revision,snapshot_id,requests,targets,delivery_ids)
+             VALUES(?1,?2,?2,1,'snap-1','[]','[]','[\"d-1\"]')",
+            params![uid, order_ids[2]],
+        )
+        .unwrap();
+        s.db.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+
+        let p0 = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+        let mut p_snap = p0.clone();
+        p_snap.snapshot_id = Some("snap-1".into());
+        let b_before = Board::load(&s.db, &p0).unwrap();
+        let mut b_mem = b_before.clone();
+        let err = b_mem
+            .cancel_batch(
+                &s.db,
+                &p_snap,
+                "0",
+                &json!({
+                    "action": "cancel.batch",
+                    "version": b_before.version,
+                    "expected_instance": uid,
+                    "request_id": "cb-mid-fail",
+                    "orders": [
+                        {"id": order_ids[0], "version": 1},
+                        {"id": order_ids[1], "version": 1},
+                        {"id": order_ids[2], "version": 1},
+                    ],
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "immutable_delivery_plan");
+        // In-memory board AND SQLite state were rolled back completely (order #1 and #2 still READY v1!).
+        for (i, o) in b_mem.orders.iter().enumerate() {
+            assert_eq!(o.state, "READY", "order {i} mutated despite rollback");
+            assert_eq!(o.version, 1);
+        }
+
+        // Remove the active delivery guard and run via `Store::work_tx`, then replay identical `request_id`.
+        s.db.execute("DELETE FROM delivery_plans WHERE uid=?1", [&uid])
+            .unwrap();
+        let req = json!({
+            "action": "cancel.batch",
+            "version": b_before.version,
+            "expected_instance": uid,
+            "request_id": "cb-atomic-ok",
+            "orders": [
+                {"id": order_ids[0], "version": 1},
+                {"id": order_ids[1], "version": 1},
+                {"id": order_ids[2], "version": 1},
+            ],
+        });
+        let first = {
+            let tx = s.db.transaction().unwrap();
+            let out = Store::work_tx(&tx, "alpha", "0", &req, None).unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(first["cancelled_count"], 3);
+        let b_after = Board::load(&s.db, &p0).unwrap();
+        assert_eq!(b_after.version, b_before.version + 1);
+        assert!(b_after
+            .orders
+            .iter()
+            .all(|o| o.state == "CANCELLED" && o.version == 2));
+
+        let replayed = {
+            let tx = s.db.transaction().unwrap();
+            let out = Store::work_tx(&tx, "alpha", "0", &req, None).unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(replayed, first);
+        assert_eq!(Board::load(&s.db, &p0).unwrap().version, b_after.version);
+    }
+
+    #[test]
+    fn clear_queue_handles_drift_replacement_obsolete_invalidation_and_64_batch_split() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let actor = secretary_id(&s.db).unwrap();
+        let add_order = |db: &mut Connection, idx: usize, hold: bool| -> String {
+            let tx = db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let b = Board::load(&tx, &p).unwrap();
+            let out = Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "create",
+                    "version": b.version,
+                    "request_id": format!("cq-ord-{idx}-{hold}"),
+                    "outcome": format!("CQ-ORD-{idx:02}"),
+                    "scope": format!("cq-scope-{idx}-{hold}"),
+                    "acceptance": "a",
+                    "hold": hold,
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["id"].as_str().unwrap().to_owned()
+        };
+
+        let id1 = add_order(&mut s.db, 1, false);
+        let id2 = add_order(&mut s.db, 2, false);
+        let id_held = add_order(&mut s.db, 3, true);
+
+        // 1. Omitting `include_held` when a held READY order exists asks a scope clarification question!
+        let mut t1 = message(&s.db, "cq-turn-1");
+        t1["text"] = json!("把 alpha 排队的工单清空");
+        begin(&s.db, &t1).unwrap();
+        launch_round(&s.db, "cq-turn-1", Some(0)).unwrap();
+        let ask_scope = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-1", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "clear_queue", "project": "alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(ask_scope["state"], "waiting");
+        let q_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": ask_scope["request"]}),
+        )
+        .unwrap();
+        assert_eq!(q_card["kind"], "question");
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-1", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": ask_scope["request"], "revision": ask_scope["revision"], "decision": "answer", "choices": [1]}),
+        )
+        .unwrap();
+        launch_round(&s.db, "cq-turn-1", Some(1)).unwrap();
+
+        // Propose with `include_held: false` -> plans id1 & id2, skips id_held.
+        let prop1 = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-1", "actor": actor, "attempt": 2, "tool": "chat_order", "args": {"action": "clear_queue", "project": "alpha", "include_held": false}}),
+        )
+        .unwrap();
+        assert_eq!(prop1["state"], "waiting");
+        let r1 = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": prop1["request"]}),
+        )
+        .unwrap();
+        assert_eq!(r1["effect"]["scope"]["planned_count"], 2);
+        assert_eq!(
+            r1["effect"]["skipped"]["by_reason"]["held_excluded_from_scope"],
+            1
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-1", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // 1b. Editing a `clear_queue` plan card with `"只取消第二张"` resolves ordinal #2 (`id2`) from the superseded plan card!
+        let mut t_edit = message(&s.db, "cq-turn-edit");
+        t_edit["text"] = json!("先拟办清空再改口只取消第二张");
+        begin(&s.db, &t_edit).unwrap();
+        launch_round(&s.db, "cq-turn-edit", Some(0)).unwrap();
+        let prop_ed = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-edit", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "clear_queue", "project": "alpha", "include_held": false}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-edit", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": prop_ed["request"], "revision": prop_ed["revision"], "decision": "edit", "text": "只取消第二张"}),
+        )
+        .unwrap();
+        launch_round(&s.db, "cq-turn-edit", Some(1)).unwrap();
+        let prop_only2 = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-edit", "actor": actor, "attempt": 2, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
+        )
+        .unwrap();
+        let r_only2 = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": prop_only2["request"]}),
+        )
+        .unwrap();
+        assert_eq!(r_only2["effect"]["work_order"]["id"], id2);
+        assert_eq!(r_only2["replaces"], prop_ed["request"]);
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-edit", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": prop_only2["request"], "revision": prop_only2["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        // 2. Concurrent drift BEFORE approval: another client claims id1 (live work_runs row) AND adds id4!
+        let id4 = add_order(&mut s.db, 4, false);
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms) VALUES('run-claim-1','alpha','8381',?1,100)",
+            [&id1],
+        )
+        .unwrap();
+
+        requests::decide(
+            &s.db,
+            &json!({"id": prop1["request"], "revision": prop1["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        let replaced = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": prop1["request"], "platform": {}, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(replaced["state"], "replaced");
+        assert_eq!(replaced["unified_state"], "invalidated");
+        // ZERO cancellations occurred, especially NOT cancelling newly added id4!
+        let p_live = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+        let b_live = Board::load(&s.db, &p_live).unwrap();
+        assert!(b_live.orders.iter().all(|o| o.state == "READY"));
+
+        // Replacement card r2 highlights added=[id4] and removed=[id1], and approving r2 succeeds without false re-drift!
+        let r2_id = replaced["replacement"].as_str().unwrap().to_owned();
+        let r2 =
+            requests::inspect(&s.db, &json!({"action": "personal.request", "id": r2_id})).unwrap();
+        assert_eq!(r2["drift_diff"]["added_total"], 1);
+        assert_eq!(r2["drift_diff"]["added"][0]["id"], id4);
+        assert_eq!(r2["drift_diff"]["removed_total"], 1);
+        assert_eq!(r2["drift_diff"]["removed"][0]["id"], id1);
+
+        requests::decide(
+            &s.db,
+            &json!({"id": r2_id, "revision": r2["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        let done_r2 = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": r2_id, "platform": {}, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(done_r2["state"], "done");
+        assert_eq!(done_r2["result"]["cancelled_count"], 2); // id2 and id4 cancelled; id1 (running) and id_held untouched!
+        let b_after_r2 = Board::load(&s.db, &p_live).unwrap();
+        assert_eq!(
+            b_after_r2.orders[b_after_r2.index(&id1).unwrap()].state,
+            "READY"
+        );
+        assert_eq!(
+            b_after_r2.orders[b_after_r2.index(&id2).unwrap()].state,
+            "CANCELLED"
+        );
+        assert_eq!(
+            b_after_r2.orders[b_after_r2.index(&id_held).unwrap()].state,
+            "READY"
+        );
+        assert_eq!(
+            b_after_r2.orders[b_after_r2.index(&id4).unwrap()].state,
+            "CANCELLED"
+        );
+
+        // 3. Obsolete invalidation: propose clearing id_held (`include_held: true`), then claim id_held before approval -> `obsolete`, 0 changes!
+        let mut t2 = message(&s.db, "cq-turn-2");
+        t2["text"] = json!("把 alpha 暂挂排队工单也清空");
+        begin(&s.db, &t2).unwrap();
+        launch_round(&s.db, "cq-turn-2", Some(0)).unwrap();
+        let prop_obs = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-2", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "clear_queue", "project": "alpha", "include_held": true}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-2", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms) VALUES('run-claim-2','alpha','8382',?1,200)",
+            [&id_held],
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": prop_obs["request"], "revision": prop_obs["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        let obs_out = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": prop_obs["request"], "platform": {}, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(obs_out["state"], "obsolete");
+        assert_eq!(obs_out["unified_state"], "invalidated");
+        assert_eq!(obs_out["confirmed"], false);
+        assert_eq!(
+            Board::load(&s.db, &p_live).unwrap().orders[b_after_r2.index(&id_held).unwrap()].state,
+            "READY"
+        );
+
+        // 4. >64 batch split: add 70 new queued orders -> batch 1 clears 64 (`unexecuted_count: 6`), batch 2 clears 6!
+        for idx in 10..80 {
+            add_order(&mut s.db, idx, false);
+        }
+        let mut t3 = message(&s.db, "cq-turn-70");
+        t3["text"] = json!("分批清空 70 张排队工单");
+        begin(&s.db, &t3).unwrap();
+        launch_round(&s.db, "cq-turn-70", Some(0)).unwrap();
+        let prop70 = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-70", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "clear_queue", "project": "alpha", "include_held": false}}),
+        )
+        .unwrap();
+        let card70 = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": prop70["request"]}),
+        )
+        .unwrap();
+        assert_eq!(card70["effect"]["scope"]["eligible_total"], 70);
+        assert_eq!(card70["effect"]["scope"]["planned_count"], 64);
+        assert_eq!(card70["effect"]["scope"]["batch_truncated"], true);
+        assert_eq!(card70["effect"]["scope"]["unexecuted_next_batch_count"], 6);
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-70", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": prop70["request"], "revision": prop70["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        let batch1_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": prop70["request"], "platform": {}, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(batch1_done["result"]["cancelled_count"], 64);
+        assert_eq!(batch1_done["result"]["unexecuted_count"], 6);
+        assert_eq!(batch1_done["result"]["next_batch_required"], true);
+
+        let mut t4 = message(&s.db, "cq-turn-70-part2");
+        t4["text"] = json!("继续清空剩余 6 张排队工单");
+        begin(&s.db, &t4).unwrap();
+        launch_round(&s.db, "cq-turn-70-part2", Some(0)).unwrap();
+        let prop6 = requests::tool(
+            &s.db,
+            &json!({"request_id": "cq-turn-70-part2", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "clear_queue", "project": "alpha", "include_held": false}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "cq-turn-70-part2", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id": prop6["request"], "revision": prop6["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        let batch2_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": prop6["request"], "platform": {}, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(batch2_done["result"]["cancelled_count"], 6);
+        assert_eq!(batch2_done["result"]["unexecuted_count"], 0);
+        assert_eq!(batch2_done["result"]["next_batch_required"], false);
+    }
 }

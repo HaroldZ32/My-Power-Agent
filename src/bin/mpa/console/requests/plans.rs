@@ -226,6 +226,61 @@ fn describe(r: &Value, actionable: bool) -> String {
     if r["previous_effect"].is_object() {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
     }
+    if r["drift_diff"]["has_drift"] == true {
+        let dd = &r["drift_diff"];
+        let added = items(&dd["added"]);
+        if !added.is_empty() {
+            let sample = added
+                .iter()
+                .take(6)
+                .map(|x| format!("{} ({})", label(&x["id"]), label(&x["outcome"])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "{} ({})  {sample}",
+                tr("Drift · newly added items", "并发变更 · 新增排队项"),
+                dd["added_total"],
+            ));
+        }
+        let removed = items(&dd["removed"]);
+        if !removed.is_empty() {
+            let sample = removed
+                .iter()
+                .take(6)
+                .map(|x| format!("{} ({})", label(&x["id"]), label(&x["outcome"])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "{} ({})  {sample}",
+                tr(
+                    "Drift · removed or claimed items",
+                    "并发变更 · 移出或已领取项"
+                ),
+                dd["removed_total"],
+            ));
+        }
+        let ver_changed = items(&dd["version_changed"]);
+        if !ver_changed.is_empty() {
+            let sample = ver_changed
+                .iter()
+                .take(6)
+                .map(|x| {
+                    format!(
+                        "{} (v{}→v{})",
+                        label(&x["id"]),
+                        x["before_version"],
+                        x["version"]
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "{} ({})  {sample}",
+                tr("Drift · version-changed items", "并发变更 · 版本变化项"),
+                dd["version_changed_total"],
+            ));
+        }
+    }
     if r["receipt"].is_object() {
         lines.push(receipt(&r["receipt"]))
     }
@@ -291,6 +346,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
         match text(&item["kind"]) {
             "delivery" | "delivery_pending" => lines.push(delivery::receipt(item)),
             "goal" => lines.push(goal::receipt(item)),
+            "order" => lines.push(order::receipt(item)),
             "inquiry" => lines.push(inquiry::receipt(item)),
             "meeting" => lines.push(meeting::receipt(item)),
             "coordination" => lines.push(coordination::result(item)),
@@ -337,7 +393,14 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
             _ => {}
         }
     }
-    if b["reason"].is_string() {
+    if b["state"] == "obsolete" && b["reason"].is_string() {
+        lines.push(format!(
+            "{} ({}) · {}",
+            tr("Plan invalidated before execution", "方案执行前已失效"),
+            label(&b["reason"]),
+            tr("0 work orders changed", "0 张工单变更"),
+        ));
+    } else if b["reason"].is_string() {
         lines.push(format!(
             "{} {} · Ctrl+O",
             tr("Paused", "暂停原因"),
