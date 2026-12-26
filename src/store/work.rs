@@ -219,7 +219,7 @@ pub enum WorkCommand {
 pub(super) struct Board {
     #[serde(default)]
     priority: i64,
-    version: u64,
+    pub(super) version: u64,
     automatic: bool,
     enabled: bool,
     leader: Option<String>,

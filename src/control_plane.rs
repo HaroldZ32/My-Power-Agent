@@ -818,6 +818,18 @@ impl ControlPlaneHandle {
         head_only: bool,
     ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.create_project_locked(name, location, snapshot, head_only, None)
+            .await
+    }
+
+    pub(crate) async fn create_project_locked(
+        &self,
+        name: &str,
+        location: &Path,
+        snapshot: bool,
+        head_only: bool,
+        chat_plan: Option<(&str, &str, Option<Value>)>,
+    ) -> Result<ProjectRecord, ControlError> {
         self.check_project_available(name, location).await?;
         if head_only {
             if snapshot || !location.is_absolute() || !location.join(".git").exists() {
@@ -850,14 +862,22 @@ impl ControlPlaneHandle {
         clone_hub(location, &hub_git, head_only).map_err(ControlError::Internal)?;
 
         let canonical_loc = fs::canonicalize(location).unwrap_or_else(|_| location.to_path_buf());
-        let val = match self
-            .send_control(ControlCommand::CreateProject {
+        let cmd = match chat_plan {
+            Some((req_id, ws_mode, pending_staffing)) => ControlCommand::CreateProjectChecked {
                 name: name.to_owned(),
                 location: canonical_loc.display().to_string(),
                 hub_git_path: hub_git.display().to_string(),
-            })
-            .await
-        {
+                workspace_mode: ws_mode.to_owned(),
+                pending_staffing,
+                chat_request_id: req_id.to_owned(),
+            },
+            None => ControlCommand::CreateProject {
+                name: name.to_owned(),
+                location: canonical_loc.display().to_string(),
+                hub_git_path: hub_git.display().to_string(),
+            },
+        };
+        let val = match self.send_control(cmd).await {
             Ok(v) => v,
             Err(err) => {
                 if !ws_root_existed && ws_root.exists() {
@@ -1034,10 +1054,32 @@ impl ControlPlaneHandle {
         status: &str,
     ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.set_project_status_locked(project_name, status, None, None, None, None, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn set_project_status_locked(
+        &self,
+        project_name: &str,
+        status: &str,
+        expected_instance: Option<&str>,
+        expected_status: Option<&str>,
+        expected_board_version: Option<u64>,
+        expected_residents: Option<usize>,
+        expected_active_runs: Option<usize>,
+        chat_request_id: Option<&str>,
+    ) -> Result<ProjectRecord, ControlError> {
         let val = self
-            .send_control(ControlCommand::SetProjectStatus {
+            .send_control(ControlCommand::SetProjectStatusChecked {
                 project_name: project_name.to_owned(),
                 status: status.to_owned(),
+                expected_instance: expected_instance.map(str::to_owned),
+                expected_status: expected_status.map(str::to_owned),
+                expected_board_version,
+                expected_residents,
+                expected_active_runs,
+                chat_request_id: chat_request_id.map(str::to_owned),
             })
             .await?;
         match status {
@@ -1071,9 +1113,52 @@ impl ControlPlaneHandle {
         force: bool,
     ) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.delete_project_locked(project_name, force, None, None, None, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn delete_project_locked(
+        &self,
+        project_name: &str,
+        force: bool,
+        expected_instance: Option<&str>,
+        expected_status: Option<&str>,
+        expected_board_version: Option<u64>,
+        expected_residents: Option<usize>,
+        chat_request_id: Option<&str>,
+    ) -> Result<Value, ControlError> {
         let _snapshots = self.snapshot_lock.write().await;
         validate_project_name(project_name)?;
+        if expected_instance.is_some() || expected_board_version.is_some() {
+            let board = self
+                .work(crate::store::WorkCommand::User {
+                    project: project_name.to_owned(),
+                    request: json!({"action": "list"}),
+                })
+                .await?;
+            if let Some(want_uid) = expected_instance {
+                if board["instance"].as_str() != Some(want_uid) {
+                    return Err(ControlError::Conflict("stale_project_instance".into()));
+                }
+            }
+            if let Some(want_ver) = expected_board_version {
+                if board["version"].as_u64() != Some(want_ver) {
+                    return Err(ControlError::Conflict("stale_work_version".into()));
+                }
+            }
+        }
         let proj = self.get_project(project_name).await?;
+        if let Some(want_st) = expected_status {
+            if proj.status != want_st {
+                return Err(ControlError::Conflict("project_status_changed".into()));
+            }
+        }
+        if let Some(want_res) = expected_residents {
+            if proj.members.len() != want_res {
+                return Err(ControlError::Conflict("project_members_changed".into()));
+            }
+        }
         if !proj.members.is_empty() && !force {
             return Err(ControlError::Conflict("project_has_active_members".into()));
         }
@@ -1091,9 +1176,14 @@ impl ControlPlaneHandle {
             }
         }
         let res = self
-            .send_control(ControlCommand::DeleteProject {
+            .send_control(ControlCommand::DeleteProjectChecked {
                 project_name: project_name.to_owned(),
                 force,
+                expected_instance: expected_instance.map(str::to_owned),
+                expected_status: expected_status.map(str::to_owned),
+                expected_board_version,
+                expected_residents,
+                chat_request_id: chat_request_id.map(str::to_owned),
             })
             .await?;
         let ws_root = self

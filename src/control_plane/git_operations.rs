@@ -65,41 +65,8 @@ impl ControlPlaneHandle {
                 operation,
             } => {
                 let _guard = self.lifecycle_lock.lock().await;
-                let intent = Intent {
-                    branch,
-                    target_ref,
-                    operation,
-                };
-                intent
-                    .validate()
-                    .map_err(|code| ControlError::Invalid(code.into()))?;
-                let prior = self
-                    .git_record(
-                        name,
-                        GitCommand::Lookup {
-                            request_id: request_id.clone(),
-                            intent: intent.clone(),
-                        },
-                    )
-                    .await?;
-                if prior["operation_id"].is_string() {
-                    return Ok(prior);
-                }
-                let uid = prior["project_uid"]
-                    .as_str()
-                    .ok_or_else(|| conflict("stale_project_instance"))?;
-                let project = self.get_project(name).await?;
-                let binding = delivery::review(&project, intent, uid.to_owned())
+                self.prepare_git_locked(name, request_id, branch, target_ref, operation, None)
                     .await
-                    .map_err(conflict)?;
-                self.git_record(
-                    name,
-                    GitCommand::Prepare {
-                        request_id,
-                        binding: Box::new(binding),
-                    },
-                )
-                .await
             }
             GitAction::Approve {
                 operation_id: id,
@@ -118,6 +85,57 @@ impl ControlPlaneHandle {
             }
             GitAction::Execute { operation_id } => self.execute_delivery(name, operation_id).await,
         }
+    }
+
+    pub(crate) async fn prepare_git_locked(
+        &self,
+        name: &str,
+        request_id: String,
+        branch: String,
+        target_ref: String,
+        operation: Operation,
+        expected_instance: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let intent = Intent {
+            branch,
+            target_ref,
+            operation,
+        };
+        intent
+            .validate()
+            .map_err(|code| ControlError::Invalid(code.into()))?;
+        let prior = self
+            .git_record(
+                name,
+                GitCommand::Lookup {
+                    request_id: request_id.clone(),
+                    intent: intent.clone(),
+                },
+            )
+            .await?;
+        if let Some(want_uid) = expected_instance {
+            if prior["project_uid"].as_str() != Some(want_uid) {
+                return Err(conflict("stale_project_instance"));
+            }
+        }
+        if prior["operation_id"].is_string() {
+            return Ok(prior);
+        }
+        let uid = prior["project_uid"]
+            .as_str()
+            .ok_or_else(|| conflict("stale_project_instance"))?;
+        let project = self.get_project(name).await?;
+        let binding = delivery::review(&project, intent, uid.to_owned())
+            .await
+            .map_err(conflict)?;
+        self.git_record(
+            name,
+            GitCommand::Prepare {
+                request_id,
+                binding: Box::new(binding),
+            },
+        )
+        .await
     }
 
     async fn reconcile(&self, name: &str, op: Value) -> Result<Value, ControlError> {
@@ -144,6 +162,14 @@ impl ControlPlaneHandle {
 
     async fn execute_delivery(&self, name: &str, id: String) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.execute_delivery_locked(name, id).await
+    }
+
+    pub(crate) async fn execute_delivery_locked(
+        &self,
+        name: &str,
+        id: String,
+    ) -> Result<Value, ControlError> {
         let op = self.git_record(name, GitCommand::Get(id.clone())).await?;
         match op["state"].as_str() {
             Some("issued" | "applied" | "failed") => return self.reconcile(name, op).await,

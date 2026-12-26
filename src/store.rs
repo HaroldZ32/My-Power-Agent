@@ -430,6 +430,14 @@ pub enum ControlCommand {
         location: String,
         hub_git_path: String,
     },
+    CreateProjectChecked {
+        name: String,
+        location: String,
+        hub_git_path: String,
+        workspace_mode: String,
+        pending_staffing: Option<Value>,
+        chat_request_id: String,
+    },
     GetProject {
         name: String,
     },
@@ -446,9 +454,28 @@ pub enum ControlCommand {
         project_name: String,
         status: String,
     },
+    SetProjectStatusChecked {
+        project_name: String,
+        status: String,
+        expected_instance: Option<String>,
+        expected_status: Option<String>,
+        expected_board_version: Option<u64>,
+        expected_residents: Option<usize>,
+        expected_active_runs: Option<usize>,
+        chat_request_id: Option<String>,
+    },
     DeleteProject {
         project_name: String,
         force: bool,
+    },
+    DeleteProjectChecked {
+        project_name: String,
+        force: bool,
+        expected_instance: Option<String>,
+        expected_status: Option<String>,
+        expected_board_version: Option<u64>,
+        expected_residents: Option<usize>,
+        chat_request_id: Option<String>,
     },
     HireAgent {
         agent_id: String,
@@ -2751,6 +2778,44 @@ impl Store {
                 tx.commit()?;
                 Ok(out)
             }
+            ControlCommand::CreateProjectChecked {
+                name,
+                location,
+                hub_git_path,
+                workspace_mode,
+                pending_staffing,
+                chat_request_id,
+            } => {
+                let tx = self.db.transaction()?;
+                work::personal::verify_executing_chat_plan(&tx, &chat_request_id)?;
+                project_imports::available(&tx, &name, &location)?;
+                let out = project_imports::insert_project(&tx, &name, &location, &hub_git_path)?;
+                let proj = Self::query_project(&tx, &name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                let uid: String = tx.query_row(
+                    "SELECT uid FROM project_instances WHERE project = ?1",
+                    [&name],
+                    |r| r.get(0),
+                )?;
+                let board = work::Board::load(&tx, &proj)?;
+                let mut step_val = json!({
+                    "kind": "project",
+                    "action": "create",
+                    "project": proj.name,
+                    "instance": uid,
+                    "status": proj.status,
+                    "workspace_mode": workspace_mode,
+                    "automatic": false,
+                    "board_version": board.version,
+                });
+                if let Some(mut carried) = pending_staffing.filter(Value::is_object) {
+                    carried["project"] = json!(name);
+                    step_val["pending_staffing"] = carried;
+                }
+                work::personal::record_project_plan_step(&tx, &chat_request_id, &step_val)?;
+                tx.commit()?;
+                Ok(out)
+            }
             ControlCommand::GetProject { name } => {
                 validate_project_name(&name)?;
                 let proj = Self::query_project(&self.db, &name)?
@@ -2831,6 +2896,25 @@ impl Store {
             ControlCommand::SetProjectStatus {
                 project_name,
                 status,
+            } => self.execute_control(ControlCommand::SetProjectStatusChecked {
+                project_name,
+                status,
+                expected_instance: None,
+                expected_status: None,
+                expected_board_version: None,
+                expected_residents: None,
+                expected_active_runs: None,
+                chat_request_id: None,
+            }),
+            ControlCommand::SetProjectStatusChecked {
+                project_name,
+                status,
+                expected_instance,
+                expected_status,
+                expected_board_version,
+                expected_residents,
+                expected_active_runs,
+                chat_request_id,
             } => {
                 validate_project_name(&project_name)?;
                 if !matches!(status.as_str(), "active" | "paused" | "aborted" | "deleted") {
@@ -2838,6 +2922,48 @@ impl Store {
                 }
                 let now = now_ms();
                 let tx = self.db.transaction()?;
+                if let Some(ref req_id) = chat_request_id {
+                    work::personal::verify_executing_chat_plan(&tx, req_id)?;
+                }
+                let before_proj = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                let cur_uid: String = tx.query_row(
+                    "SELECT uid FROM project_instances WHERE project = ?1",
+                    [&project_name],
+                    |r| r.get(0),
+                )?;
+                if let Some(ref want_uid) = expected_instance {
+                    if cur_uid != *want_uid {
+                        return conflict("stale_project_instance");
+                    }
+                }
+                if let Some(ref want_status) = expected_status {
+                    if before_proj.status != *want_status {
+                        return conflict("project_status_changed");
+                    }
+                }
+                if let Some(want_ver) = expected_board_version {
+                    let before_board = work::Board::load(&tx, &before_proj)?;
+                    if before_board.version != want_ver {
+                        return conflict("stale_work_version");
+                    }
+                }
+                if let Some(want_res) = expected_residents {
+                    if before_proj.members.len() != want_res {
+                        return conflict("project_members_changed");
+                    }
+                }
+                if let Some(want_runs) = expected_active_runs {
+                    let live_runs: i64 = tx.query_row(
+                        "SELECT count(*) FROM work_runs WHERE project = ?1 AND ended_ms IS NULL",
+                        [&project_name],
+                        |r| r.get(0),
+                    )?;
+                    if live_runs.max(0) as usize != want_runs {
+                        return conflict("active_work_run_changed");
+                    }
+                }
+                let before_status_str = before_proj.status.clone();
                 let changed = tx.execute(
                     "UPDATE projects SET status = ?1, updated_ms = ?2 WHERE name = ?3",
                     params![status, now, project_name],
@@ -2896,6 +3022,25 @@ impl Store {
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 work::Board::on_status(&tx, &proj)?;
+                if let Some(ref req_id) = chat_request_id {
+                    let after_board = work::Board::load(&tx, &proj)?;
+                    let action_name = match status.as_str() {
+                        "paused" => "pause",
+                        "active" => "resume",
+                        "aborted" => "abort",
+                        other => other,
+                    };
+                    let step_val = json!({
+                        "kind": "project",
+                        "action": action_name,
+                        "project": proj.name,
+                        "instance": cur_uid,
+                        "before_status": before_status_str,
+                        "status": proj.status,
+                        "board_version": after_board.version,
+                    });
+                    work::personal::record_project_plan_step(&tx, req_id, &step_val)?;
+                }
                 tx.commit()?;
                 Ok(ControlOutcome {
                     value: serde_json::to_value(&proj).unwrap_or(Value::Null),
@@ -2911,11 +3056,57 @@ impl Store {
             ControlCommand::DeleteProject {
                 project_name,
                 force,
+            } => self.execute_control(ControlCommand::DeleteProjectChecked {
+                project_name,
+                force,
+                expected_instance: None,
+                expected_status: None,
+                expected_board_version: None,
+                expected_residents: None,
+                chat_request_id: None,
+            }),
+            ControlCommand::DeleteProjectChecked {
+                project_name,
+                force,
+                expected_instance,
+                expected_status,
+                expected_board_version,
+                expected_residents,
+                chat_request_id,
             } => {
                 validate_project_name(&project_name)?;
                 let tx = self.db.transaction()?;
+                if let Some(ref req_id) = chat_request_id {
+                    work::personal::verify_executing_chat_plan(&tx, req_id)?;
+                }
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                let cur_uid: String = tx.query_row(
+                    "SELECT uid FROM project_instances WHERE project = ?1",
+                    [&project_name],
+                    |r| r.get(0),
+                )?;
+                if let Some(ref want_uid) = expected_instance {
+                    if cur_uid != *want_uid {
+                        return conflict("stale_project_instance");
+                    }
+                }
+                if let Some(ref want_status) = expected_status {
+                    if proj.status != *want_status {
+                        return conflict("project_status_changed");
+                    }
+                }
+                if let Some(want_ver) = expected_board_version {
+                    let cur_board = work::Board::load(&tx, &proj)?;
+                    if cur_board.version != want_ver {
+                        return conflict("stale_work_version");
+                    }
+                }
+                if let Some(want_res) = expected_residents {
+                    if proj.members.len() != want_res {
+                        return conflict("project_members_changed");
+                    }
+                }
                 git_operations::check_deletion(&tx, &project_name)?;
                 work::prepare_delivery_deletion(&tx, &proj)?;
                 work::prepare_meeting_deletion(&tx, &proj)?;
@@ -2948,6 +3139,24 @@ impl Store {
                     )?;
                 }
                 tx.execute("DELETE FROM projects WHERE name = ?1", [&project_name])?;
+                if let Some(ref req_id) = chat_request_id {
+                    work::personal::invalidate_deleted_project_records(
+                        &tx,
+                        &project_name,
+                        &cur_uid,
+                        req_id,
+                    )?;
+                    let step_val = json!({
+                        "kind": "project",
+                        "action": "delete",
+                        "project": project_name,
+                        "instance": cur_uid,
+                        "deleted": true,
+                        "status": "deleted",
+                        "force": force,
+                    });
+                    work::personal::record_project_plan_step(&tx, req_id, &step_val)?;
+                }
                 tx.commit()?;
                 work::flush_index(&self.db);
                 Ok(ControlOutcome {

@@ -4,7 +4,7 @@ use super::*;
 
 mod lookup;
 pub(super) mod native;
-pub(in crate::store::work) mod plans;
+pub(in crate::store) mod plans;
 
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 const ALLOW_MS: i64 = 15 * 60 * 1000;
@@ -308,7 +308,7 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(body)
 }
 
-fn get(db: &Connection, id: &str) -> Result<Value> {
+pub(super) fn get(db: &Connection, id: &str) -> Result<Value> {
     db.query_row(&format!("{REQUEST} WHERE id=?"), [id], read)
         .optional()?
         .ok_or_else(|| Error::NotFound("unknown_chat_request".into()))
@@ -1223,8 +1223,22 @@ pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
 pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "chat_lookup" => &[
-            "view", "project", "person", "people", "role", "harness", "discover", "refresh",
-            "query", "model", "account", "effort", "scene", "profile", "turn",
+            "view",
+            "project",
+            "person",
+            "people",
+            "role",
+            "harness",
+            "discover",
+            "refresh",
+            "query",
+            "model",
+            "account",
+            "effort",
+            "scene",
+            "profile",
+            "turn",
+            "target_revision",
         ],
         "chat_staffing" => &[
             "mode",
@@ -1287,6 +1301,19 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "service_role",
             "clear",
             "timezone",
+        ],
+        "chat_project" => &[
+            "action",
+            "project",
+            "source",
+            "snapshot",
+            "force",
+            "branch",
+            "target_ref",
+            "git_mode",
+            "operation_id",
+            "target_revision",
+            "staffing",
         ],
         "chat_goal" => &[
             "action",

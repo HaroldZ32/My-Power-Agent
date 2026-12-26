@@ -61,6 +61,7 @@ fn kind_from_tool(tool: &str) -> &'static str {
         "chat_assignment" => "assignment",
         "chat_model_config" => "model_config",
         "chat_import" => "intake",
+        "chat_project" => "project",
         "chat_goal" => "goal",
         "chat_order" => "order",
         "chat_inquiry" => "inquiry",
@@ -241,7 +242,10 @@ fn merge_constraints(existing: &Value, fresh: Option<Value>) -> Value {
 fn safe_effect_summary(effect: &Value) -> Value {
     let kind = effect["kind"].as_str().unwrap_or("plan");
     let mut out = json!({"kind": kind});
-    if let Some(proj) = effect["target"]["project"].as_str() {
+    if let Some(proj) = effect["target"]["project"]
+        .as_str()
+        .or_else(|| effect["project"].as_str())
+    {
         out["project"] = json!(proj);
     }
     if let Some(act) = effect["action"].as_str() {

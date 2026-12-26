@@ -35,6 +35,14 @@ pub(super) fn topic(s: &str) -> &str {
             "Execution grants, remaining calls and in-flight runs",
             "执行授权、剩余调用数与在途运行",
         ),
+        "versions" => tr(
+            "Formal promoted snapshot revisions and restore history",
+            "正式快照版本与恢复历史",
+        ),
+        "git_operations" => tr(
+            "Project Git branch operations and reconciliation states",
+            "项目 Git 分支操作与核对状态",
+        ),
         "coordination" => tr(
             "Competing projects, names, priorities and order states",
             "跨项目争用人、项目、优先级与工单状态",

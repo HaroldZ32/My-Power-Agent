@@ -8,6 +8,9 @@ mod intent;
 mod matters;
 pub(super) mod profile;
 mod requests;
+pub(in crate::store) use requests::plans::project::{
+    invalidate_deleted_project_records, record_project_plan_step, verify_executing_chat_plan,
+};
 pub(super) use requests::plans::{inquiry, perform};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -11522,5 +11525,503 @@ mod tests {
         .unwrap();
         assert_eq!(omit_rt["state"], "unavailable", "{omit_rt}");
         assert_eq!(omit_rt["reason"], "discovery_truncated");
+    }
+
+    #[test]
+    fn m68_e1_project_lifecycle_git_versions_and_uid_cascade() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let alpha_uid: String =
+            s.db.query_row(
+                "SELECT uid FROM project_instances WHERE project='alpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let actor = secretary_id(&s.db).unwrap();
+        let platform = json!({"installed": ["pi"], "sources": []});
+
+        // 1. Local-source clarification on chat_project(action="create") sets local_choices=true
+        //    and never leaks raw local paths into chat_open_matters or continuation.
+        let mut m_loc = message(&s.db, "m68-e1-local-choice");
+        m_loc["text"] = json!("把 “/tmp/secret-repo-a” 或 “/tmp/secret-repo-b” 建成项目");
+        begin(&s.db, &m_loc).unwrap();
+        launch_round(&s.db, "m68-e1-local-choice", Some(0)).unwrap();
+        let ask_loc = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-local-choice",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "create"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(ask_loc["state"], "waiting", "{ask_loc}");
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-local-choice", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let matters_dump =
+            matters::summary_for_turn(&s.db, &receipt(&s.db, "m68-e1-local-choice").unwrap())
+                .unwrap()
+                .to_string();
+        assert!(
+            !matters_dump.contains("secret-repo-a") && !matters_dump.contains("secret-repo-b"),
+            "raw local path leaked into open_matters: {matters_dump}"
+        );
+        let answered = requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": ask_loc["request"], "revision": 1, "decision": "answer", "choices": [2]}),
+        )
+        .unwrap();
+        assert_eq!(answered["state"], "answered");
+        let resumed_loc = launch_round(&s.db, "m68-e1-local-choice", Some(1)).unwrap();
+        assert_eq!(resumed_loc["continuation"]["source_index"], 2);
+        let model_visible = json!({
+            "user": resumed_loc["prompt"],
+            "continuation": resumed_loc["continuation"],
+            "open_matters": resumed_loc["open_matters"],
+            "turn_evidence": resumed_loc["turn_evidence"],
+            "history": resumed_loc["history"],
+        })
+        .to_string();
+        assert!(
+            !model_visible.contains("secret-repo"),
+            "raw local path leaked into model-visible payload: {model_visible}"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-local-choice", "attempt": 2, "answer": "ok"}),
+        )
+        .unwrap();
+
+        // 2. Managed empty project create preview requires project_create_check inspection first.
+        let mut m_create = message(&s.db, "m68-e1-empty-create");
+        m_create["text"] = json!("新建空白项目 gamma");
+        begin(&s.db, &m_create).unwrap();
+        launch_round(&s.db, "m68-e1-empty-create", Some(0)).unwrap();
+        let need_insp = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-empty-create",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "create", "project": "gamma"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            need_insp["local_inspection"]["operation"],
+            "project_create_check"
+        );
+        let mut plat_checked = platform.clone();
+        plat_checked["inspection"] = json!({
+            "request": need_insp["local_inspection"],
+            "workspace_clear": true
+        });
+        let create_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-empty-create",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "create", "project": "gamma"},
+                "platform": plat_checked
+            }),
+        )
+        .unwrap();
+        assert_eq!(create_plan["state"], "waiting", "{create_plan}");
+        let create_req = requests::get(&s.db, create_plan["request"].as_str().unwrap()).unwrap();
+        assert_eq!(create_req["effect"]["workspace_mode"], "managed_empty");
+        assert_eq!(create_req["envelope"]["cost_bound"]["paid_runs"], false);
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-empty-create", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": create_plan["request"], "revision": 1, "decision": "deny"}),
+        )
+        .unwrap();
+        assert!(Store::query_project(&s.db, "gamma").unwrap().is_none());
+
+        // 3. Pause / resume + execution-hold guard when automatic=true.
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let bv = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action": "automatic", "on": true, "version": bv, "request_id": "auto-on"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        s.execute_control(ControlCommand::SetProjectStatusChecked {
+            project_name: "alpha".into(),
+            status: "paused".into(),
+            expected_instance: Some(alpha_uid.clone()),
+            expected_status: Some("active".into()),
+            expected_board_version: None,
+            expected_residents: None,
+            expected_active_runs: None,
+            chat_request_id: None,
+        })
+        .unwrap();
+        assert_eq!(
+            s.execute_control(ControlCommand::SetProjectStatusChecked {
+                project_name: "alpha".into(),
+                status: "paused".into(),
+                expected_instance: Some("wrong-uid".into()),
+                expected_status: Some("paused".into()),
+                expected_board_version: None,
+                expected_residents: None,
+                expected_active_runs: None,
+                chat_request_id: None,
+            })
+            .unwrap_err()
+            .code(),
+            "stale_project_instance"
+        );
+        assert_eq!(
+            s.execute_control(ControlCommand::SetProjectStatusChecked {
+                project_name: "alpha".into(),
+                status: "active".into(),
+                expected_instance: Some(alpha_uid.clone()),
+                expected_status: Some("active".into()),
+                expected_board_version: None,
+                expected_residents: None,
+                expected_active_runs: None,
+                chat_request_id: None,
+            })
+            .unwrap_err()
+            .code(),
+            "project_status_changed"
+        );
+
+        let mut m_hold = message(&s.db, "m68-e1-resume-hold");
+        m_hold["text"] = json!("恢复项目 alpha，但先别开工");
+        begin(&s.db, &m_hold).unwrap();
+        launch_round(&s.db, "m68-e1-resume-hold", Some(0)).unwrap();
+        let blocked_resume = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-resume-hold",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "resume", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked_resume["state"], "blocked_by_turn_intent");
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-resume-hold", "attempt": 1, "answer": "held"}),
+        )
+        .unwrap();
+
+        // Restore active status for git_operations & delete cascade tests.
+        s.execute_control(ControlCommand::SetProjectStatusChecked {
+            project_name: "alpha".into(),
+            status: "active".into(),
+            expected_instance: Some(alpha_uid.clone()),
+            expected_status: Some("paused".into()),
+            expected_board_version: None,
+            expected_residents: None,
+            expected_active_runs: None,
+            chat_request_id: None,
+        })
+        .unwrap();
+
+        // 4. git_operations & versions lookups strip raw repository paths and return clean git_hub versions note.
+        crate::store::git_operations::initialize(&mut s.db).unwrap();
+        let raw_secret_repo = "/private/host/checkout/alpha-secret";
+        let binding = json!({
+            "project_uid": alpha_uid,
+            "repository": raw_secret_repo,
+            "repository_id": "repo-id-1",
+            "hub_id": "hub-id-1",
+            "intent": {"operation": "create_branch", "branch": "work/1", "target_ref": "refs/heads/feat-1"},
+            "source_commit": "1111111111111111111111111111111111111111",
+            "expected_old": Value::Null,
+            "checkout": "refs/heads/main",
+            "checkout_commit": "0000000000000000000000000000000000000000"
+        });
+        let digest = sha256_hex(&binding.to_string());
+        s.db.execute(
+            "INSERT INTO git_operations(id,uid,actor,request_id,request_hash,repository,target_ref,binding,digest,state,created_ms)
+             VALUES('gop-1',?1,'0','req-gop-1','rh-1',?2,'refs/heads/feat-1',?3,?4,'pending',1700000000000)",
+            params![alpha_uid, raw_secret_repo, binding.to_string(), digest],
+        )
+        .unwrap();
+
+        let mut m_gops = message(&s.db, "m68-e1-lookups");
+        m_gops["text"] = json!("查看 alpha 的 Git 操作和正式版本");
+        begin(&s.db, &m_gops).unwrap();
+        launch_round(&s.db, "m68-e1-lookups", Some(0)).unwrap();
+        let ask_gops = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-lookups",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "git_operations", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(ask_gops["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-lookups", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let gops_res = requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": ask_gops["request"], "revision": 1, "decision": "session"}),
+        )
+        .unwrap();
+        assert_eq!(gops_res["state"], "allowed_session");
+        let resumed_gops = launch_round(&s.db, "m68-e1-lookups", Some(1)).unwrap();
+        let cont_str = resumed_gops["continuation"].to_string();
+        assert!(cont_str.contains("gop-1"));
+        assert!(
+            !cont_str.contains(raw_secret_repo),
+            "raw repository path leaked in git_operations lookup: {cont_str}"
+        );
+        // Same-turn reuse works cleanly via git_operations_fingerprint.
+        let reused_gops = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-lookups",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_lookup",
+                "args": {"view": "git_operations", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(reused_gops["reused"], true);
+
+        let ask_vers = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-lookups",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_lookup",
+                "args": {"view": "versions", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(ask_vers["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-lookups", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": ask_vers["request"], "revision": 2, "decision": "once"}),
+        )
+        .unwrap();
+        let resumed_vers = launch_round(&s.db, "m68-e1-lookups", Some(2)).unwrap();
+        assert_eq!(resumed_vers["continuation"]["project_kind"], "git_hub");
+        assert_eq!(resumed_vers["continuation"]["total"], 0);
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-lookups", "attempt": 3, "answer": "checked"}),
+        )
+        .unwrap();
+
+        // 5. Delete without force blocked on enabled board; forced delete cascades obsolete/revoked/cancelled
+        //    onto pending plans, session read grants, and open matters, allows continuation launch,
+        //    and flags drift on same-name project recreation.
+        let mut m_stale_plan = message(&s.db, "m68-e1-pending-pause");
+        m_stale_plan["text"] = json!("暂停 alpha");
+        begin(&s.db, &m_stale_plan).unwrap();
+        launch_round(&s.db, "m68-e1-pending-pause", Some(0)).unwrap();
+        let stale_pause = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-pending-pause",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "pause", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(stale_pause["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-pending-pause", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        let mut m_del = message(&s.db, "m68-e1-delete");
+        m_del["text"] = json!("强制删除项目 alpha");
+        begin(&s.db, &m_del).unwrap();
+        launch_round(&s.db, "m68-e1-delete", Some(0)).unwrap();
+        let unforced = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-delete",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "delete", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(unforced["state"], "unavailable");
+        assert_eq!(unforced["reason"], "project_has_work_board_requires_force");
+
+        let del_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m68-e1-delete",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_project",
+                "args": {"action": "delete", "project": "alpha", "force": true},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(del_plan["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-delete", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let del_id = del_plan["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": del_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let step1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": del_id, "platform": platform, "resume": true}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(step1["project_job"]["action"], "delete");
+        assert_eq!(step1["project_job"]["expected_instance"], alpha_uid);
+
+        // Also verify crash-recovery: committing DeleteProjectChecked with `chat_request_id`
+        // persists the durable `project` step AND cascades UID invalidation atomically inside
+        // the delete transaction, so `plans::perform` with NO `project_done` completes cleanly!
+        s.execute_control(ControlCommand::DeleteProjectChecked {
+            project_name: "alpha".into(),
+            force: true,
+            expected_instance: Some(alpha_uid.clone()),
+            expected_status: Some("active".into()),
+            expected_board_version: step1["project_job"]["expected_board_version"].as_u64(),
+            expected_residents: Some(0),
+            chat_request_id: Some(del_id.clone()),
+        })
+        .unwrap();
+
+        let done_del = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({
+                    "id": del_id,
+                    "platform": platform,
+                    "resume": true
+                }),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(done_del["state"], "done", "{done_del}");
+        assert_eq!(done_del["confirmed"], true);
+
+        // Prior pending pause plan is now obsolete, session read permit is revoked,
+        // and continuation turn launches cleanly without failing check_continuation!
+        assert_eq!(
+            requests::get(&s.db, stale_pause["request"].as_str().unwrap()).unwrap()["state"],
+            "obsolete"
+        );
+        assert_eq!(
+            requests::get(&s.db, ask_gops["request"].as_str().unwrap()).unwrap()["state"],
+            "revoked"
+        );
+        let resumed_after_del = launch_round(&s.db, "m68-e1-delete", Some(1)).unwrap();
+        assert_eq!(
+            resumed_after_del["continuation"]["result"]["status"],
+            "deleted"
+        );
+
+        let drift_before_recreate =
+            requests::plans::live_receipt_drift_by_id(&s.db, &del_id).unwrap();
+        assert_eq!(drift_before_recreate["changed"], false);
+        assert_eq!(drift_before_recreate["project_deleted"], true);
+
+        // Recreate same-name project "alpha" -> fresh uid, delete receipt reports recreation drift,
+        // and old obsolete pause plan cannot be approved!
+        s.execute_control(ControlCommand::CreateProject {
+            name: "alpha".into(),
+            location: "/unused-new".into(),
+            hub_git_path: "/unused-new".into(),
+        })
+        .unwrap();
+        let new_alpha_uid: String =
+            s.db.query_row(
+                "SELECT uid FROM project_instances WHERE project='alpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(new_alpha_uid, alpha_uid);
+        let drift_after_recreate =
+            requests::plans::live_receipt_drift_by_id(&s.db, &del_id).unwrap();
+        assert_eq!(drift_after_recreate["changed"], true);
+        assert_eq!(
+            drift_after_recreate["recreated_instance"],
+            json!(new_alpha_uid)
+        );
+        assert_eq!(
+            requests::decide(
+                &s.db,
+                &json!({"action": "personal.decide", "id": stale_pause["request"], "revision": 1, "decision": "approve"}),
+            )
+            .unwrap_err()
+            .code(),
+            "inactive_chat_request"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "m68-e1-delete", "attempt": 2, "answer": "deleted"}),
+        )
+        .unwrap();
     }
 }
