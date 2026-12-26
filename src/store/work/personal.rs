@@ -10142,5 +10142,173 @@ mod tests {
             )
             .unwrap();
         }
+
+        // Regression 8 (Codex P2): when `clear_queue` wakes >16 surviving parents (`PREVIEW_IMPACT_CAP = 16`)
+        // and the actively granted goal sorts beyond the first 16 entries in `woken_parents`,
+        // `wakes_granted_parent` and `cost_bound.paid_runs` are still `true`!
+        {
+            let mut batch_children = vec![sub_id.clone()];
+            let mut extra_root_ids = Vec::new();
+            for idx in 1..=18 {
+                let tx = db.transaction().unwrap();
+                let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+                let r_extra = Store::work_tx(
+                    &tx,
+                    "alpha",
+                    "0",
+                    &json!({
+                        "action": "create",
+                        "version": Board::load(&tx, &p_tx).unwrap().version,
+                        "request_id": format!("c6-extra-root-{idx}"),
+                        "outcome": format!("EXTRA-ROOT-{idx}"),
+                        "scope": format!("extra/r{idx}"),
+                        "acceptance": "ok"
+                    }),
+                    None,
+                )
+                .unwrap()
+                .value["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let c_extra = Store::work_tx(
+                    &tx,
+                    "alpha",
+                    "0",
+                    &json!({
+                        "action": "create",
+                        "parent": r_extra,
+                        "owner": "8382",
+                        "version": Board::load(&tx, &p_tx).unwrap().version,
+                        "request_id": format!("c6-extra-child-{idx}"),
+                        "outcome": format!("EXTRA-CHILD-{idx}"),
+                        "scope": format!("extra/r{idx}/c.rs"),
+                        "acceptance": "ok"
+                    }),
+                    None,
+                )
+                .unwrap()
+                .value["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                tx.commit().unwrap();
+                extra_root_ids.push(r_extra);
+                batch_children.push(c_extra);
+            }
+            // Pick the lexicographically LAST root goal so it is guaranteed to fall outside
+            // the first 16 `BTreeSet` entries (`woken_parents` preview)!
+            let mut all_woken_roots = extra_root_ids;
+            all_woken_roots.push(root_id.clone());
+            all_woken_roots.sort();
+            let tail_granted_root = all_woken_roots.last().unwrap().clone();
+
+            {
+                let tx = db.transaction().unwrap();
+                let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+                let mut b_tx = Board::load(&tx, &p_tx).unwrap();
+                if let Some(open_id) = tx
+                    .query_row(
+                        "SELECT id FROM goal_grants WHERE uid=?1 AND state='active'",
+                        [&alpha_uid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .unwrap()
+                {
+                    grants::request(
+                        &tx,
+                        &p_tx,
+                        &mut b_tx,
+                        &json!({
+                            "action": "grant.stop",
+                            "expected_instance": alpha_uid,
+                            "grant_id": open_id,
+                            "request_id": "c6-stop-before-tail"
+                        }),
+                    )
+                    .unwrap();
+                }
+                let dl = now_ms() + 900_000;
+                let prev = grants::request(
+                    &tx,
+                    &p_tx,
+                    &mut b_tx,
+                    &json!({
+                        "action": "grant.preview",
+                        "expected_instance": alpha_uid,
+                        "goal": tail_granted_root,
+                        "max_calls": 3,
+                        "deadline_ms": dl,
+                        "children": "scope",
+                        "meetings": false
+                    }),
+                )
+                .unwrap()
+                .value;
+                grants::request(
+                    &tx,
+                    &p_tx,
+                    &mut b_tx,
+                    &json!({
+                        "action": "grant.apply",
+                        "expected_instance": alpha_uid,
+                        "goal": tail_granted_root,
+                        "max_calls": 3,
+                        "deadline_ms": dl,
+                        "children": "scope",
+                        "meetings": false,
+                        "review_id": prev["review_id"],
+                        "request_id": "c6-tail-grant-apply"
+                    }),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+
+            let mut t_tail = message(db, "c6-clear-19-woken");
+            t_tail["text"] = json!("批量取消这 19 张子单");
+            begin(db, &t_tail).unwrap();
+            launch_round(db, "c6-clear-19-woken", Some(0)).unwrap();
+            let tail_prop = requests::tool(
+                db,
+                &json!({
+                    "request_id": "c6-clear-19-woken",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_order",
+                    "args": {"action": "clear_queue", "project": "alpha", "orders": batch_children}
+                }),
+            )
+            .unwrap();
+            assert_eq!(tail_prop["state"], "waiting");
+            let tail_card = requests::inspect(
+                db,
+                &json!({"action": "personal.request", "id": tail_prop["request"]}),
+            )
+            .unwrap();
+            assert_eq!(tail_card["effect"]["impact"]["woken_parents_total"], 19);
+            assert_eq!(
+                tail_card["effect"]["impact"]["woken_parents_truncated"],
+                true
+            );
+            assert!(!tail_card["effect"]["impact"]["woken_parents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["id"] == tail_granted_root));
+            assert_eq!(tail_card["effect"]["impact"]["wakes_granted_parent"], true);
+            assert_eq!(tail_card["envelope"]["cost_bound"]["paid_runs"], true);
+            finish(
+                db,
+                &json!({"request_id": "c6-clear-19-woken", "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                db,
+                &json!({"id": tail_prop["request"], "revision": tail_prop["revision"], "decision": "deny"}),
+            )
+            .unwrap();
+        }
     }
 }

@@ -1075,6 +1075,10 @@ fn preview_clear_queue(
             .as_str()
             .is_some_and(|gid| batch_id_set.contains(gid) || woken_parent_ids.contains(gid))
     });
+    let wakes_granted_parent = active_goal_grant
+        .as_ref()
+        .and_then(|g| g["goal"].as_str())
+        .is_some_and(|gid| woken_parent_ids.contains(gid));
 
     let skipped_total: usize = by_reason.values().sum();
     let input = json!({
@@ -1118,6 +1122,7 @@ fn preview_clear_queue(
         },
         "impact": {
             "wakes_parent": woken_parents_total > 0,
+            "wakes_granted_parent": wakes_granted_parent,
             "woken_parents": woken_parents_preview,
             "woken_parents_total": woken_parents_total,
             "woken_parents_truncated": woken_parents_total > PREVIEW_IMPACT_CAP,

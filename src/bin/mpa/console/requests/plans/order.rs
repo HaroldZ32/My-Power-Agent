@@ -219,10 +219,7 @@ fn review_clear_queue(e: &Value, lines: &mut Vec<String>) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
     let wakes_paid_parent = impact["wakes_parent"] == true
-        && (t["automatic"] == true
-            || items(&impact["woken_parents"])
-                .iter()
-                .any(|w| w["id"] == impact["active_goal_grant"]["goal"]));
+        && (t["automatic"] == true || impact["wakes_granted_parent"] == true);
     if wakes_paid_parent {
         lines.push(
             tr(
