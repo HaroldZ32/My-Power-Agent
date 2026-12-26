@@ -4,7 +4,7 @@ use super::*;
 
 mod lookup;
 pub(super) mod native;
-pub(in crate::store::work) mod plans;
+pub(in crate::store) mod plans;
 
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 const ALLOW_MS: i64 = 15 * 60 * 1000;

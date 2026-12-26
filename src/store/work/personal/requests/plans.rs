@@ -10,7 +10,7 @@ mod intake;
 mod meeting;
 mod model_config;
 pub(in crate::store::work::personal) mod order;
-mod project;
+pub(in crate::store) mod project;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {

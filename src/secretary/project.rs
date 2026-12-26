@@ -197,7 +197,10 @@ impl ControlPlaneHandle {
         }
     }
 
-    pub(super) async fn execute_chat_project_job(
+    /// Execute a `chat_project` job while the caller already holds `self.lifecycle_lock`,
+    /// keeping authorization, workspace allocation, business mutation, and receipt
+    /// completion serialized against concurrent cancellations or same-name recreations.
+    pub(super) async fn execute_chat_project_job_locked(
         &self,
         job: &Value,
     ) -> Result<Value, ControlError> {
@@ -215,14 +218,25 @@ impl ControlPlaneHandle {
                     .ok_or_else(|| invalid("invalid_project"))?;
                 validate_project_name(name)?;
                 let mode = job["workspace_mode"].as_str().unwrap_or("managed_empty");
+                let pending_staffing = job
+                    .get("pending_staffing")
+                    .filter(|v| v.is_object())
+                    .cloned();
                 let record = if mode == "local_git_hub" {
                     let loc = job["location"]
                         .as_str()
                         .ok_or_else(|| invalid("invalid_project_source"))?;
                     let path = Path::new(loc);
+                    let snapshot = job["snapshot"] == true;
                     self.check_snapshot_location(path).await?;
-                    self.create_project_with_options(name, path, job["snapshot"] == true, false)
-                        .await?
+                    self.create_project_locked(
+                        name,
+                        path,
+                        snapshot,
+                        !snapshot,
+                        Some((req_id, mode, pending_staffing)),
+                    )
+                    .await?
                 } else {
                     let ws_root = self
                         .orchestrator()
@@ -255,7 +269,13 @@ impl ControlPlaneHandle {
                         return Err(conflict(&e));
                     }
                     match self
-                        .create_project_with_options(name, &origin_dir, false, false)
+                        .create_project_locked(
+                            name,
+                            &origin_dir,
+                            false,
+                            false,
+                            Some((req_id, mode, pending_staffing)),
+                        )
                         .await
                     {
                         Ok(rec) => rec,
@@ -295,12 +315,19 @@ impl ControlPlaneHandle {
                 let after_status = job["after_status"]
                     .as_str()
                     .ok_or_else(|| invalid("invalid_project"))?;
+                let expected_board_version = job["expected_board_version"].as_u64();
+                let expected_residents = job["expected_residents"].as_u64().map(|n| n as usize);
+                let expected_active_runs = job["expected_active_runs"].as_u64().map(|n| n as usize);
                 let updated = self
-                    .set_project_status_checked(
+                    .set_project_status_locked(
                         name,
                         after_status,
                         Some(expected_instance),
                         Some(before_status),
+                        expected_board_version,
+                        expected_residents,
+                        expected_active_runs,
+                        Some(req_id),
                     )
                     .await?;
                 let board = self
@@ -326,9 +353,20 @@ impl ControlPlaneHandle {
                 let expected_instance = job["expected_instance"]
                     .as_str()
                     .ok_or_else(|| invalid("invalid_project"))?;
+                let expected_status = job["expected_status"].as_str();
+                let expected_board_version = job["expected_board_version"].as_u64();
+                let expected_residents = job["expected_residents"].as_u64().map(|n| n as usize);
                 let force = job["force"] == true;
                 let deleted = self
-                    .delete_project_checked(name, force, Some(expected_instance))
+                    .delete_project_locked(
+                        name,
+                        force,
+                        Some(expected_instance),
+                        expected_status,
+                        expected_board_version,
+                        expected_residents,
+                        Some(req_id),
+                    )
                     .await?;
                 json!({
                     "kind": "project",
@@ -369,19 +407,15 @@ impl ControlPlaneHandle {
                     _ => return Err(invalid("invalid_git_mode")),
                 };
                 let prepared = self
-                    .git_operation(
+                    .prepare_git_locked(
                         name,
-                        GitAction::Prepare {
-                            request_id: git_req_id,
-                            branch: branch.clone(),
-                            target_ref: target_ref.clone(),
-                            operation,
-                        },
+                        git_req_id,
+                        branch.clone(),
+                        target_ref.clone(),
+                        operation,
+                        Some(expected_instance),
                     )
                     .await?;
-                if prepared["project_uid"].as_str() != Some(expected_instance) {
-                    return Err(conflict("stale_project_instance"));
-                }
                 let op_id = prepared["operation_id"]
                     .as_str()
                     .ok_or_else(|| conflict("git_invalid_binding"))?
@@ -409,14 +443,7 @@ impl ControlPlaneHandle {
                     )
                     .await?;
                 }
-                let executed = self
-                    .git_operation(
-                        name,
-                        GitAction::Execute {
-                            operation_id: op_id.clone(),
-                        },
-                    )
-                    .await?;
+                let executed = self.execute_delivery_locked(name, op_id.clone()).await?;
                 let git_state = executed["state"].as_str().unwrap_or("unknown");
                 let uncertain = git_state == "issued" || executed["needs_reconciliation"] == true;
                 let mut out = json!({

@@ -83,7 +83,12 @@ def verify_create_status_delete_and_recreation():
                     assert str(api.secret_repo) not in wire, "raw local path leaked to model"
                     if cont.get("state") == "done":
                         return "E1-LOCAL-GIT-CREATED"
-                    return "chat_project", dict(action="create", project="gitbox", source=1)
+                    return "chat_project", dict(
+                        action="create",
+                        project=api.target_proj,
+                        source=1,
+                        snapshot=bool(getattr(api, "use_snapshot", False)),
+                    )
 
                 if api.step in ("pause", "resume", "abort"):
                     if cont.get("state") == "done":
@@ -130,6 +135,8 @@ def verify_create_status_delete_and_recreation():
                 "-qm",
                 "init gitbox",
             )
+            local_repo_head = git(lab, local_repo, "rev-parse", "HEAD")
+            (local_repo / "README.md").write_text("# Gitbox dirty uncommitted\n")
             api.secret_repo = local_repo
 
             with Terminal(lab).open("zh", 136, 45) as tty:
@@ -172,16 +179,45 @@ def verify_create_status_delete_and_recreation():
                 assert len(b_phoenix["seats"]) == 2 and b_phoenix["leader"] in b_phoenix["seats"]
                 staffed_ids = sorted(b_phoenix["seats"].keys())
 
-                # 1c. Create a Git-hub project `gitbox` from user-supplied `[local source]` without leaking raw path.
-                api.step, api.number = "create_local_git", 2
+                # 1c. Create a Git-hub project `gitbox` from dirty user-supplied `[local source]` (`snapshot=False`)
+                #     cloning ONLY committed HEAD without modifying dirty working tree; also verify `snapshot=True`
+                #     on a dirty HEAD displays the source-mutation warning!
+                api.step, api.target_proj, api.use_snapshot, api.number = (
+                    "create_local_git",
+                    "gitbox-snap-warn",
+                    True,
+                    1,
+                )
+                tty.paste(f"把 “{local_repo}” 开启快照创建为项目 gitbox-snap-warn")
+                tty.keys("Enter")
+                req_snap_warn = pending(lab, tty)
+                assert req_snap_warn["effect"]["source_summary"]["writes_source"] is True
+                tty.wait(
+                    "风险提示：已启用 --snapshot，可能初始化并提交源目录文件",
+                    also=("gitbox-snap-warn",),
+                )
+                tty.keys("n")
+                tty.wait("已拒绝")
+                assert git(lab, local_repo, "rev-parse", "HEAD") == local_repo_head
+
+                api.step, api.target_proj, api.use_snapshot, api.number = (
+                    "create_local_git",
+                    "gitbox",
+                    False,
+                    2,
+                )
                 tty.paste(f"把 “{local_repo}” 接入创建为 Git 仓库项目 gitbox")
                 tty.keys("Enter")
                 req_gitbox = pending(lab, tty)
-                tty.wait("创建项目", also=("gitbox", "本机 Git 仓库接入", str(local_repo)))
+                assert req_gitbox["effect"]["source_summary"]["writes_source"] is False
+                assert req_gitbox["effect"]["source_summary"]["dirty_count"] == 1
+                tty.wait("创建项目", also=("gitbox", "仅克隆已提交 HEAD", str(local_repo)))
                 tty.keys("1", "Enter")
                 tty.wait("E1-LOCAL-GIT-CREATED", absent=("正在回复",), timeout=35)
                 b_gitbox = lab.board("gitbox")
                 assert b_gitbox["status"] == "active" and not b_gitbox["automatic"]
+                assert git(lab, local_repo, "rev-parse", "HEAD") == local_repo_head
+                assert (local_repo / "README.md").read_text() == "# Gitbox dirty uncommitted\n"
 
                 # 1d. Pause / Resume / Abort on `gitbox` + concurrent status drift test + order impact on abort.
                 lab.write("gitbox", action="enable")

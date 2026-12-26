@@ -282,6 +282,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 }
                 let canonical_loc = field(inspected, "canonical_location")?;
                 project_imports::available(db, &proj_name, canonical_loc)?;
+                let is_git_repo = inspected["is_git_repo"] == true;
+                let has_head = inspected["has_head"] == true;
+                let dirty_count = inspected["dirty_count"].as_u64().unwrap_or(0);
+                let writes_source = snapshot && (!is_git_repo || !has_head || dirty_count > 0);
                 let mut plan_obj = json!({
                     "kind": "project",
                     "action": "create",
@@ -291,10 +295,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "location": canonical_loc,
                     "snapshot": snapshot,
                     "source_summary": {
-                        "is_git_repo": inspected["is_git_repo"] == true,
-                        "has_head": inspected["has_head"] == true,
-                        "dirty_count": inspected["dirty_count"].as_u64().unwrap_or(0),
-                        "writes_source": snapshot && inspected["has_head"] != true,
+                        "is_git_repo": is_git_repo,
+                        "has_head": has_head,
+                        "dirty_count": dirty_count,
+                        "writes_source": writes_source,
                     },
                     "auto_run": false,
                 });
@@ -869,7 +873,43 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
 }
 
-fn invalidate_deleted_project_records(
+pub(in crate::store) fn verify_executing_chat_plan(
+    tx: &Transaction<'_>,
+    req_id: &str,
+) -> Result<()> {
+    if !database::has_table(tx, "chat_requests")? {
+        return conflict("inactive_plan");
+    }
+    let ok: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM chat_requests
+            WHERE id=?1 AND kind='plan' AND state='executing'
+              AND json_extract(decision,'$.decision')='approve'
+        )",
+        [req_id],
+        |r| r.get(0),
+    )?;
+    if !ok {
+        return conflict("inactive_plan");
+    }
+    Ok(())
+}
+
+pub(in crate::store) fn record_project_plan_step(
+    tx: &Transaction<'_>,
+    req_id: &str,
+    body: &Value,
+) -> Result<()> {
+    if database::has_table(tx, "chat_plan_steps")? {
+        tx.execute(
+            "INSERT OR REPLACE INTO chat_plan_steps VALUES(?1,'project',?2,?3)",
+            params![req_id, body.to_string(), now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(in crate::store) fn invalidate_deleted_project_records(
     tx: &Transaction<'_>,
     project: &str,
     uid: &str,
@@ -941,6 +981,15 @@ pub(super) fn finish(
     let e = &r["effect"];
     let action = field(e, "action")?;
 
+    if let Some(saved) = step(tx, id, "project")? {
+        if action == "delete" {
+            let project = field(&e["target"], "project")?;
+            let uid = field(&e["target"], "instance")?;
+            invalidate_deleted_project_records(tx, project, uid, id)?;
+        }
+        return Ok(Some(ControlOutcome::plain(saved)));
+    }
+
     if action == "version_restore" {
         let project = field(&e["target"], "project")?;
         let uid = field(&e["target"], "instance")?;
@@ -1009,6 +1058,25 @@ pub(super) fn finish(
                     }
                 }
             }
+        } else if action == "git_revoke" {
+            let uid = field(&e["target"], "instance")?;
+            let project = field(&e["target"], "project")?;
+            let oid = field(&e["git"], "operation_id")?;
+            if let Some(op) = read_git_op_safe(tx, uid, oid)? {
+                if op["state"] == "revoked" {
+                    let step_val = json!({
+                        "kind": "project",
+                        "action": "git_revoke",
+                        "project": project,
+                        "instance": uid,
+                        "operation_id": oid,
+                        "status": "REVOKED",
+                        "git_state": "revoked",
+                    });
+                    register(tx, id, "project", &step_val)?;
+                    return Ok(Some(ControlOutcome::plain(step_val)));
+                }
+            }
         }
         return Ok(None);
     }
@@ -1041,6 +1109,10 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     let e = &r["effect"];
     let action = field(e, "action")?;
 
+    if let Some(saved) = step(tx, id, "project")? {
+        return Ok(ControlOutcome::plain(saved));
+    }
+
     if action == "version_restore" {
         let project = field(&e["target"], "project")?;
         let mut vreq = e["input"].clone();
@@ -1061,12 +1133,16 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
             "project": e["project"],
             "location": e["location"],
             "snapshot": e["snapshot"] == true,
+            "pending_staffing": e["pending_staffing"],
         }),
         "pause" | "resume" | "abort" => json!({
             "request_id": id,
             "action": action,
             "project": e["target"]["project"],
             "expected_instance": e["target"]["instance"],
+            "expected_board_version": e["target"]["version"],
+            "expected_residents": e["impact"]["resident_members_count"],
+            "expected_active_runs": e["impact"]["active_runs_count"],
             "before_status": e["before_status"],
             "after_status": e["after_status"],
         }),
@@ -1075,6 +1151,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
             "action": "delete",
             "project": e["target"]["project"],
             "expected_instance": e["target"]["instance"],
+            "expected_status": e["target"]["status"],
+            "expected_board_version": e["target"]["version"],
+            "expected_residents": e["impact"]["resident_members_count"],
             "force": e["force"] == true,
         }),
         "git_apply" => json!({

@@ -8,6 +8,9 @@ mod intent;
 mod matters;
 pub(super) mod profile;
 mod requests;
+pub(in crate::store) use requests::plans::project::{
+    invalidate_deleted_project_records, record_project_plan_step, verify_executing_chat_plan,
+};
 pub(super) use requests::plans::{inquiry, perform};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -11670,6 +11673,10 @@ mod tests {
             status: "paused".into(),
             expected_instance: Some(alpha_uid.clone()),
             expected_status: Some("active".into()),
+            expected_board_version: None,
+            expected_residents: None,
+            expected_active_runs: None,
+            chat_request_id: None,
         })
         .unwrap();
         assert_eq!(
@@ -11678,6 +11685,10 @@ mod tests {
                 status: "paused".into(),
                 expected_instance: Some("wrong-uid".into()),
                 expected_status: Some("paused".into()),
+                expected_board_version: None,
+                expected_residents: None,
+                expected_active_runs: None,
+                chat_request_id: None,
             })
             .unwrap_err()
             .code(),
@@ -11689,6 +11700,10 @@ mod tests {
                 status: "active".into(),
                 expected_instance: Some(alpha_uid.clone()),
                 expected_status: Some("active".into()),
+                expected_board_version: None,
+                expected_residents: None,
+                expected_active_runs: None,
+                chat_request_id: None,
             })
             .unwrap_err()
             .code(),
@@ -11724,6 +11739,10 @@ mod tests {
             status: "active".into(),
             expected_instance: Some(alpha_uid.clone()),
             expected_status: Some("paused".into()),
+            expected_board_version: None,
+            expected_residents: None,
+            expected_active_runs: None,
+            chat_request_id: None,
         })
         .unwrap();
 
@@ -11914,10 +11933,17 @@ mod tests {
         assert_eq!(step1["project_job"]["action"], "delete");
         assert_eq!(step1["project_job"]["expected_instance"], alpha_uid);
 
+        // Also verify crash-recovery: committing DeleteProjectChecked with `chat_request_id`
+        // persists the durable `project` step AND cascades UID invalidation atomically inside
+        // the delete transaction, so `plans::perform` with NO `project_done` completes cleanly!
         s.execute_control(ControlCommand::DeleteProjectChecked {
             project_name: "alpha".into(),
             force: true,
             expected_instance: Some(alpha_uid.clone()),
+            expected_status: Some("active".into()),
+            expected_board_version: step1["project_job"]["expected_board_version"].as_u64(),
+            expected_residents: Some(0),
+            chat_request_id: Some(del_id.clone()),
         })
         .unwrap();
 
@@ -11928,20 +11954,7 @@ mod tests {
                 &json!({
                     "id": del_id,
                     "platform": platform,
-                    "resume": true,
-                    "project_done": {
-                        "request_id": del_id,
-                        "action": "delete",
-                        "result": {
-                            "kind": "project",
-                            "action": "delete",
-                            "project": "alpha",
-                            "instance": alpha_uid,
-                            "deleted": true,
-                            "status": "deleted",
-                            "force": true
-                        }
-                    }
+                    "resume": true
                 }),
                 16,
             )

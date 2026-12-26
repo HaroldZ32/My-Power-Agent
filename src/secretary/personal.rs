@@ -153,10 +153,21 @@ impl ControlPlaneHandle {
             request["dispatched"] = json!(dispatched);
             let result = self.secretary_store(request.clone()).await?;
             if result["project_job"].is_object() {
-                drop(guard);
                 project_done = self
-                    .execute_chat_project_job(&result["project_job"])
+                    .execute_chat_project_job_locked(&result["project_job"])
                     .await?;
+                request["project_done"] = project_done.take();
+                let done_res = self.secretary_store(request).await?;
+                if !done_res["project_job"].is_object()
+                    && !done_res["delivery_job"].is_object()
+                    && !done_res["promote"].is_object()
+                    && !done_res["local_inspection"].is_object()
+                    && !done_res["import_approval"].is_object()
+                    && !done_res["confirm"].is_string()
+                    && !done_res["issue"].is_object()
+                {
+                    return Ok(done_res);
+                }
             } else if result["delivery_job"].is_object() {
                 drop(guard);
                 let job = &result["delivery_job"];
