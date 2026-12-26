@@ -140,9 +140,9 @@ impl ControlPlaneHandle {
         let mut inspection = Value::Null;
         let mut imported = Value::Null;
         // Two passes per new contact (issue, verify), plus profile creation and
-        // one transaction to join the complete team. No network calls under the lock.
+        // one transaction to join the complete team (up to 16 new contacts per batch).
         let mut dispatched = false;
-        for _ in 0..=24 {
+        for _ in 0..=96 {
             let guard = self.lifecycle_lock.lock().await;
             let mut request = json!({"action":"personal.perform","id":id,"platform":self.plan_platform().await,
                 "confirmed":confirmed,"resume":enabled("MPA_CHAT_RESUME") && enabled("MPA_PERSONAL_CHAT") && !is_host_mode_off_env()});
@@ -294,12 +294,40 @@ impl ControlPlaneHandle {
             .await
             .map_err(|_| invalid("personal_queue_timeout"))??;
         self.event_bus().personal_event(json!({"request_id":key}));
+        let mut preserve_original_turn_seat = false;
         let (role, status) = if secretary {
-            let status = self.secretary_store(json!({"action":"status"})).await?;
-            if status["version"] != turn["model"]["version"]
-                || status["agent_id"] != turn["to"]["id"]
+            let mut status = self.secretary_store(json!({"action":"status"})).await?;
+            let sec_pol = &status["policy"]["secretary"];
+            let same_sec_model = sec_pol.is_object()
+                && sec_pol["harness"] == turn["model"]["harness"]
+                && sec_pol["model"] == turn["model"]["model"]
+                && sec_pol["effort"] == turn["model"]["effort"]
+                && sec_pol["profile_id"] == turn["model"]["binding"]["profile_id"]
+                && sec_pol["revision"] == turn["model"]["binding"]["revision"];
+            let own_secretary_switch = turn["continuation"]["tool"] == "chat_model_config"
+                && turn["continuation"]["state"] == "done"
+                && turn["continuation"]["result"]["action"] == "service_set"
+                && turn["continuation"]["result"]["service_role"] == "secretary";
+            if status["agent_id"] != turn["to"]["id"] || (!same_sec_model && !own_secretary_switch)
             {
                 return Err(invalid("personal_model_changed"));
+            }
+            if !same_sec_model && own_secretary_switch {
+                // Keep the active turn on its original host configuration to report the receipt,
+                // activating the new secretary profile on the next turn (`after_session: true`).
+                preserve_original_turn_seat = true;
+                let mut orig = json!({
+                    "harness": turn["model"]["harness"],
+                    "model": turn["model"]["model"],
+                });
+                if turn["model"]["effort"].is_string() {
+                    orig["effort"] = turn["model"]["effort"].clone();
+                }
+                if turn["model"]["binding"].is_object() {
+                    orig["profile_id"] = turn["model"]["binding"]["profile_id"].clone();
+                    orig["revision"] = turn["model"]["binding"]["revision"].clone();
+                }
+                status["policy"]["secretary"] = orig;
             }
             (ServiceRole::Secretary, status)
         } else {
@@ -368,6 +396,9 @@ impl ControlPlaneHandle {
             input["preferences"] = json!(preferences);
             if memory_offline {
                 input["memory_offline"] = json!(true);
+            }
+            if preserve_original_turn_seat {
+                input["preserve_original_turn_seat"] = json!(true);
             }
         }
         self.service_turn(role, &status, input, None).await

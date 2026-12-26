@@ -6,7 +6,10 @@ use super::super::lookup::models_view::{
 };
 use super::*;
 
-#[derive(Deserialize, Default)]
+const SINGLE_BATCH_CAP: usize = 16;
+const MAX_STAFFING_REQUEST: usize = 64;
+
+#[derive(Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct Input {
     mode: String,
@@ -41,7 +44,7 @@ impl Input {
         let n = self
             .count
             .unwrap_or_else(|| (self.names.len() + self.people.len()).max(1));
-        if !(1..=8).contains(&n)
+        if !(1..=MAX_STAFFING_REQUEST).contains(&n)
             || self.names.len() + self.people.len() > n
             || !matches!(self.mode.as_str(), "hire" | "transfer" | "fill" | "mixed")
             || self.mode == "mixed" && (self.people.is_empty() || self.people.len() >= n)
@@ -50,7 +53,7 @@ impl Input {
             || self.mode == "transfer" && !self.names.is_empty()
             || self.project.is_none()
                 && (self.mode != "hire" || self.leader.is_some() || self.group.is_some())
-            || self.exclude.len() > 32
+            || self.exclude.len() > 64
             || self
                 .names
                 .iter()
@@ -180,6 +183,11 @@ impl Profiles<'_> {
                 let Some(sel) = seat.model.as_deref() else {
                     continue;
                 };
+                if let Some(ref eff) = x.effort {
+                    if models::effort(&seat.harness, Some(sel), &json!(eff)).is_err() {
+                        continue;
+                    }
+                }
                 let prov = sel.split_once('/').map(|(p, _)| p);
                 let bare = sel.split_once('/').map(|(_, id)| id);
                 let Some(t) = match_tier(want_model, prov, bare, None, sel) else {
@@ -195,6 +203,32 @@ impl Profiles<'_> {
             return Ok(Err(Preview::Unavailable("no_compatible_profile")));
         }
         let best_tier = candidates.iter().map(|(t, _)| *t).min().unwrap_or(0);
+        if best_tier == 4 {
+            let distinct_models: BTreeSet<&str> = candidates
+                .iter()
+                .filter(|(t, _)| *t == 4)
+                .filter_map(|(_, v)| v["model"].as_str())
+                .collect();
+            if distinct_models.len() > 1 {
+                let choices = candidates
+                    .iter()
+                    .filter(|(t, _)| *t == 4)
+                    .map(|(_, v)| {
+                        format!(
+                            "{} · {} · {} · {}",
+                            v["profile_id"].as_str().unwrap_or_default(),
+                            alias(self.env, v).unwrap_or_default(),
+                            v["harness"].as_str().unwrap_or_default(),
+                            v["model"].as_str().unwrap_or("default")
+                        )
+                    })
+                    .collect();
+                return Ok(Err(clarify(
+                    "Multiple profiles matched; please choose the exact profile · 匹配到多个模型实例，请明确选择",
+                    choices,
+                )?));
+            }
+        }
         let mut candidates: Vec<Value> = candidates
             .into_iter()
             .filter(|(t, _)| *t == best_tier)
@@ -224,26 +258,31 @@ impl Profiles<'_> {
             .iter()
             .take_while(|other| preferred(other).0 == rank)
             .collect();
-        if options
-            .iter()
-            .any(|other| other["source_ref"] != p["source_ref"] || other["harness"] != p["harness"])
-        {
+        let source_conflict = options.iter().any(|other| {
+            other["source_ref"] != p["source_ref"] || other["harness"] != p["harness"]
+        });
+        let effort_conflict =
+            x.effort.is_none() && options.iter().any(|other| other["effort"] != p["effort"]);
+        if source_conflict || effort_conflict {
             let choices = options
                 .into_iter()
                 .map(|v| {
                     format!(
-                        "{} · {} · {} · {}",
+                        "{} · {} · {} · {} · {}",
                         v["profile_id"].as_str().unwrap_or_default(),
                         alias(self.env, v).unwrap_or_default(),
                         v["harness"].as_str().unwrap_or_default(),
-                        v["model"].as_str().unwrap_or("default")
+                        v["model"].as_str().unwrap_or("default"),
+                        v["effort"].as_str().unwrap_or("default effort"),
                     )
                 })
                 .collect();
-            return Ok(Err(clarify(
-                "Which billing source? · 请选用哪个账号和模型实例",
-                choices,
-            )?));
+            let prompt = if source_conflict {
+                "Which billing source? · 请选用哪个账号和模型实例"
+            } else {
+                "Which effort profile? · 请选用哪个档位的模型实例"
+            };
+            return Ok(Err(clarify(prompt, choices)?));
         }
         Ok(Ok(
             json!({"binding":binding(p),"harness":p["harness"],"model":p["model"],"effort":p["effort"],
@@ -482,6 +521,23 @@ fn group(db: &Connection, project: &Value, name: &str) -> Result<Value> {
 fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, Preview>> {
     let db = call.db;
     let mut targets = call.targets()?;
+    if targets.is_empty()
+        && call.turn["continuation"]["tool"] == "chat_import"
+        && call.turn["continuation"]["state"] == "done"
+    {
+        if let Some(imp_proj) = call.turn["continuation"]["result"]["project"].as_str() {
+            if let Some(uid) = db
+                .query_row(
+                    "SELECT uid FROM project_instances WHERE project=?1",
+                    [imp_proj],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                targets.push(json!({"project": imp_proj, "instance": uid}));
+            }
+        }
+    }
     if lookup::needs_project_clarification(&targets) {
         let choices = targets
             .iter()
@@ -531,7 +587,7 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         target["keep"] = json!(active);
     } else if input.leader.is_none() {
         let mut choices = vec!["First addition leads · 由本批第一人兼任，不增员".to_owned()];
-        for id in b.seats.keys().take(6) {
+        for id in b.seats.keys() {
             let contact = address::person(db, id)?;
             choices.push(format!("{} #{id} · 由现有成员负责", contact.name))
         }
@@ -666,6 +722,7 @@ struct DiscoveredOption {
 
 struct DiscoveryScan {
     options: Vec<DiscoveredOption>,
+    raw_options: Vec<DiscoveredOption>,
     any_incomplete: bool,
     first_reason: Option<&'static str>,
     effort_rejected: usize,
@@ -673,6 +730,7 @@ struct DiscoveryScan {
 
 fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<DiscoveryScan> {
     let mut options = Vec::new();
+    let mut raw_options = Vec::new();
     let mut any_incomplete = false;
     let mut first_reason: Option<&'static str> = None;
     let mut effort_rejected = 0usize;
@@ -749,13 +807,8 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
             if selection.is_empty() {
                 continue;
             }
-            let effort_cap = m["effort"].clone();
-            if check_effort(h, input.effort.as_deref(), &effort_cap) == EffortCheck::Unsupported {
-                effort_rejected += 1;
-                continue;
-            }
             let cref = candidate_ref(session, h, source_ref, selection, input.effort.as_deref());
-            options.push(DiscoveredOption {
+            let raw_opt = DiscoveredOption {
                 candidate_ref: cref,
                 harness: h.to_owned(),
                 account: account.to_owned(),
@@ -765,11 +818,25 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
                 display_name: m["display_name"].as_str().map(str::to_owned),
                 selection: selection.to_owned(),
                 current: m["current"] == true,
-            });
+            };
+            raw_options.push(raw_opt.clone());
+            let effort_cap = m["effort"].clone();
+            if let Some(ref eff) = input.effort {
+                if models::effort(h, Some(selection), &json!(eff)).is_err() {
+                    effort_rejected += 1;
+                    continue;
+                }
+            }
+            if check_effort(h, input.effort.as_deref(), &effort_cap) == EffortCheck::Unsupported {
+                effort_rejected += 1;
+                continue;
+            }
+            options.push(raw_opt);
         }
     }
     Ok(DiscoveryScan {
         options,
+        raw_options,
         any_incomplete,
         first_reason,
         effort_rejected,
@@ -806,13 +873,9 @@ fn clarify_model_choices(
         .collect();
     ranked.sort_by_key(|(not_mentioned, not_current, i, _)| (*not_mentioned, *not_current, *i));
     let mut choices = Vec::new();
-    let mut choice_options = Vec::new();
-    let mut canonical = Vec::new();
+    let mut all_choice_options = Vec::new();
     let mut seen_labels = BTreeSet::new();
     for (not_mentioned, _, _, o) in ranked {
-        if choices.len() >= 8 {
-            break;
-        }
         let mentioned = !not_mentioned;
         let mut label = format!("{} · {} · {}", o.selection, o.harness, o.account);
         if let Some(eff) = requested_effort {
@@ -825,14 +888,7 @@ fn clarify_model_choices(
             continue;
         }
         let ordinal = choices.len() + 1;
-        canonical.push(json!([
-            ordinal,
-            o.candidate_ref,
-            o.harness,
-            o.account,
-            o.selection
-        ]));
-        choice_options.push(json!({
+        all_choice_options.push(json!({
             "ordinal": ordinal,
             "candidate_ref": o.candidate_ref,
             "harness": o.harness,
@@ -847,24 +903,15 @@ fn clarify_model_choices(
     if choices.is_empty() {
         return Ok(Preview::Unavailable("no_compatible_profile"));
     }
-    let nonce = mint_random_hex(6)?;
-    let list_version = format!(
-        "ml-{}",
-        &sha256_hex(&json!([session, turn_id, nonce, canonical]).to_string())[..12]
-    );
     let question = if refreshed {
         "Model list changed; please choose from the refreshed options · 原选项列表已变化，请从最新可选模型中选择"
     } else {
         "Choose a model before reviewing the full staffing plan · 请选择模型（确定后再核对完整招聘方案）"
     };
-    Ok(Preview::Clarify(json!({
-        "question": question,
-        "choices": choices,
-        "choice_options": choice_options,
-        "list_version": list_version,
-        "multiple": false,
-        "allow_text": true,
-    })))
+    let mut q = super::super::build_paged_question(question, choices, None, 0, true)?;
+    q["allow_text"] = json!(true);
+    super::super::attach_paged_choice_options(&mut q, all_choice_options, 0, session, turn_id)?;
+    Ok(Preview::Clarify(q))
 }
 
 fn find_matching_saved_profile(
@@ -1071,11 +1118,114 @@ fn revalidate_executing_profiles(
     Ok(Ok(verified))
 }
 
+fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Option<Value>) {
+    if requested_total <= SINGLE_BATCH_CAP {
+        return (raw, requested_total, None);
+    }
+    let n = SINGLE_BATCH_CAP;
+    let max_existing = if raw.mode == "mixed" && raw.leader.as_deref() == Some("first_hire") {
+        n - 1
+    } else {
+        n
+    };
+    let take_people = raw.people.len().min(max_existing);
+    let rem_people = raw.people[take_people..].to_vec();
+    let hire_slots = n - take_people;
+    let take_names = raw.names.len().min(hire_slots);
+    let rem_names = raw.names[take_names..].to_vec();
+    let (batch_positions, rem_positions) = if raw.positions.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if raw.mode == "mixed" {
+        let total_people = raw.people.len().min(raw.positions.len());
+        let transfer_pos = &raw.positions[..total_people];
+        let hire_pos = &raw.positions[total_people..];
+        let take_hire_pos = hire_slots.min(hire_pos.len());
+        let mut bp = transfer_pos[..take_people.min(transfer_pos.len())].to_vec();
+        bp.extend_from_slice(&hire_pos[..take_hire_pos]);
+        let mut rp = transfer_pos[take_people.min(transfer_pos.len())..].to_vec();
+        rp.extend_from_slice(&hire_pos[take_hire_pos..]);
+        (bp, rp)
+    } else {
+        (raw.positions[..n].to_vec(), raw.positions[n..].to_vec())
+    };
+    let batch_mode = if raw.mode == "mixed" {
+        if take_people == 0 {
+            "hire".to_owned()
+        } else if take_people == n {
+            "transfer".to_owned()
+        } else {
+            "mixed".to_owned()
+        }
+    } else {
+        raw.mode.clone()
+    };
+    let rem_count = requested_total - n;
+    let rem_mode = if raw.mode == "mixed" {
+        if rem_people.is_empty() {
+            "hire"
+        } else if rem_people.len() == rem_count {
+            "transfer"
+        } else {
+            "mixed"
+        }
+    } else {
+        raw.mode.as_str()
+    };
+    let split = json!({
+        "requested_total": requested_total,
+        "current_batch": n,
+        "remaining_count": rem_count,
+        "batch_index": 1,
+        "total_batches": requested_total.div_ceil(SINGLE_BATCH_CAP),
+        "remaining_plan": {
+            "mode": rem_mode,
+            "project": raw.project,
+            "count": rem_count,
+            "people": rem_people,
+            "exclude": raw.exclude.clone(),
+            "names": rem_names,
+            "positions": rem_positions,
+            "position": raw.position,
+            "harness": raw.harness,
+            "profile": raw.profile,
+            "model": raw.model,
+            "effort": raw.effort,
+            "account": raw.account,
+            "candidate_ref": raw.candidate_ref.clone(),
+            "group": raw.group,
+        }
+    });
+    let batch_input = Input {
+        mode: batch_mode,
+        count: Some(n),
+        people: raw.people[..take_people].to_vec(),
+        names: raw.names[..take_names].to_vec(),
+        positions: batch_positions,
+        ..raw
+    };
+    (batch_input, n, Some(split))
+}
+
 pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Preview> {
     let db = call.db;
-    let input: Input = serde_json::from_value(call.args.clone())
+    let mut raw_input: Input = serde_json::from_value(call.args.clone())
         .map_err(|_| Error::Request("invalid_staffing_fields".into()))?;
-    let n = input.count()?;
+    if raw_input.project.is_none()
+        && call.turn["continuation"]["tool"] == "chat_import"
+        && call.turn["continuation"]["state"] == "done"
+    {
+        if let Some(imp_proj) = call.turn["continuation"]["result"]["project"].as_str() {
+            raw_input.project = Some(imp_proj.to_owned());
+        }
+    }
+    if raw_input.choice_list_version.is_some()
+        && raw_input.candidate_ref.is_none()
+        && !raw_input.choose_model
+    {
+        return invalid("candidate_ref_required_for_choice_list_version");
+    }
+    let requested_total = raw_input.count()?;
+    let (input, n, mut batch_split) = split_staffing_batch(raw_input, requested_total);
     let mut target = Value::Null;
     let mut query = json!({});
     if input.project.is_some() {
@@ -1083,6 +1233,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             Ok(p) => p,
             Err(choice) => return Ok(choice),
         };
+        if let Some(ref mut sp) = batch_split {
+            sp["remaining_plan"]["project"] = target["project"].clone();
+        }
         if prior["state"] == "executing"
             && prior["effect"]["target"]["instance"] != target["instance"]
         {
@@ -1176,7 +1329,27 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     {
         let identity = field(&call.turn["to"], "identity")?;
         let stale_list = if let Some(want_lv) = input.choice_list_version.as_deref() {
-            matters::is_list_version_stale(db, identity, "chat_staffing", proj_uid, want_lv)?
+            if let Some(want_ref) = input.candidate_ref.as_deref() {
+                !matters::choice_list_contains_candidate(
+                    db,
+                    call.session(),
+                    identity,
+                    "chat_staffing",
+                    proj_uid,
+                    want_lv,
+                    want_ref,
+                    input.effort.as_deref(),
+                )?
+            } else {
+                matters::is_list_version_stale(
+                    db,
+                    call.session(),
+                    identity,
+                    "chat_staffing",
+                    proj_uid,
+                    want_lv,
+                )?
+            }
         } else {
             false
         };
@@ -1336,6 +1509,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         ));
                     }
                     let q = input.model.as_deref().unwrap_or_default();
+                    let raw_tier4_sels: BTreeSet<&str> = scan
+                        .raw_options
+                        .iter()
+                        .filter_map(|o| {
+                            match_tier(
+                                q,
+                                o.provider.as_deref(),
+                                o.id.as_deref(),
+                                o.display_name.as_deref(),
+                                &o.selection,
+                            )
+                            .and_then(|t| (t == 4).then_some(o.selection.as_str()))
+                        })
+                        .collect();
                     let mut matched: Vec<(u8, &DiscoveredOption)> = scan
                         .options
                         .iter()
@@ -1350,6 +1537,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             .map(|t| (t, o))
                         })
                         .collect();
+                    let tier4_sels: BTreeSet<&str> = matched
+                        .iter()
+                        .filter(|(t, _)| *t == 4)
+                        .map(|(_, o)| o.selection.as_str())
+                        .collect();
                     let best_t = matched.iter().map(|(t, _)| *t).min();
                     matched.retain(|(t, _)| Some(*t) == best_t);
                     if matched.is_empty() {
@@ -1361,7 +1553,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         }
                         return Ok(Preview::Unavailable("no_compatible_profile"));
                     }
-                    if matched.len() > 1 {
+                    let distinct_matched: BTreeSet<&str> =
+                        matched.iter().map(|(_, o)| o.selection.as_str()).collect();
+                    if matched.len() > 1
+                        || distinct_matched.len() > 1
+                        || (best_t == Some(4) && (tier4_sels.len() > 1 || raw_tier4_sels.len() > 1))
+                    {
                         let opts: Vec<DiscoveredOption> =
                             matched.into_iter().map(|(_, o)| o.clone()).collect();
                         return clarify_model_choices(
@@ -1434,6 +1631,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
     let mut effect = json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
         "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null});
+    if let Some(split) = batch_split {
+        effect["batch_split"] = split;
+    }
     if !create_profiles.is_empty() {
         effect["create_profiles"] = json!(create_profiles);
     }
@@ -1610,6 +1810,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         return conflict("unexpected_issuance");
     }
     let mut result = json!({"kind":"staffing","people":people,"created":e["create"],"transferred":e["transfer"],"joined":0});
+    if !e["batch_split"].is_null() {
+        result["batch_split"] = e["batch_split"].clone();
+    }
     if !created_profiles.is_empty() {
         result["profiles_created"] = json!(created_profiles);
     }

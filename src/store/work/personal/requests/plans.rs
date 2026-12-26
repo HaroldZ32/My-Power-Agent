@@ -8,6 +8,7 @@ mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
 mod meeting;
+mod model_config;
 pub(in crate::store::work::personal) mod order;
 mod staffing;
 
@@ -89,7 +90,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         return invalid("unsupported_plan");
     };
     match plan_tool {
-        PlanTool::Assignment => assignment::preview(call, env),
+        PlanTool::Assignment => assignment::preview(call, env, previous),
         PlanTool::Import => intake::preview(call, env),
         PlanTool::Goal => goal::preview(call, env),
         PlanTool::Inquiry => inquiry::preview(call, env),
@@ -98,6 +99,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         PlanTool::Delivery => handover::preview(call, env, previous),
         PlanTool::Order => order::preview(call, env, previous),
         PlanTool::Staffing => staffing::preview(call, env, previous),
+        PlanTool::ModelConfig => model_config::preview(call, env, previous),
     }
 }
 
@@ -220,6 +222,18 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             effect["integration"]["revision"].clone(),
         );
     }
+    if !effect["catalog_version"].is_null() {
+        pre_versions.insert("catalog_version".into(), effect["catalog_version"].clone());
+    }
+    if !effect["service_version"].is_null() {
+        pre_versions.insert("service_version".into(), effect["service_version"].clone());
+    }
+    if !effect["before_version"].is_null() {
+        pre_versions.insert(
+            "chat_profile_version".into(),
+            effect["before_version"].clone(),
+        );
+    }
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
@@ -276,6 +290,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         (ek == "goal" && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
             || effect["target"]["automatic"] == true
             || effect["target"]["grant"].is_object()
+            || effect["execution_impact"]["may_trigger_paid_runs"] == true
     };
     let cost_bound = json!({
         "paid_runs": paid_runs,
@@ -375,7 +390,7 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
     if effective_prior.is_null() && call.secretary() {
         if let Some(lv) = call.args["choice_list_version"].as_str() {
             let identity = field(&call.turn["to"], "identity")?;
-            if let Some(old_id) = matters::pending_draft_request_id(
+            if let Some((old_id, old_kind)) = matters::pending_draft_request_id(
                 call.db,
                 identity,
                 call.tool,
@@ -387,7 +402,9 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
                         if let Some(old_turn) = old_req["turn"].as_str() {
                             supersede_old_draft = Some((old_id, old_turn.to_owned()));
                         }
-                        effective_prior = old_req;
+                        if old_kind == "plan" {
+                            effective_prior = old_req;
+                        }
                     }
                 }
             }
@@ -475,6 +492,9 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
         PlanTool::Assignment
             if matches!(call.args["action"].as_str(), Some("appoint" | "dismiss")) =>
         {
+            return None;
+        }
+        PlanTool::ModelConfig if !matches!(call.args["action"].as_str(), Some("runtime_clean")) => {
             return None;
         }
         _ => {}
@@ -2251,6 +2271,9 @@ pub(in crate::store::work) fn perform(
         crate::store::work::personal::catalog::PlanTool::Delivery => handover::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Order => order::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Staffing => staffing::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::ModelConfig => {
+            model_config::apply(tx, &r, req)?
+        }
     };
     if issuing {
         return Ok(result);

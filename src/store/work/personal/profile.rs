@@ -37,7 +37,10 @@ pub(super) fn record(db: &Connection, scope: &str) -> Result<Value> {
     Ok(r.unwrap_or(json!({"version":0,"binding":null})))
 }
 
-pub(super) fn selected(db: &Connection, address: &address::Address) -> Result<(Value, Seat)> {
+pub(in crate::store::work) fn selected(
+    db: &Connection,
+    address: &address::Address,
+) -> Result<(Value, Seat)> {
     let (version, origin, seat) = if address.id == secretary_id(db)? {
         let (version, seat) = roles::service_seat(db, "secretary")?;
         (json!(version), "secretary", seat)
@@ -54,10 +57,32 @@ pub(super) fn selected(db: &Connection, address: &address::Address) -> Result<(V
         let binding = models::Binding::from_request(&setting["binding"])?;
         (setting["version"].clone(), scope, binding.resolve(db)?)
     };
+    let fp_material = if origin == "secretary" {
+        json!(["secretary", seat])
+    } else {
+        json!([version, seat])
+    };
     let view = json!({"harness":seat.harness,"model":seat.model,"effort":seat.effort,
         "source":seat.source_ref.as_ref().map(|s| &s.source_id), "origin":origin,"binding":seat.profile,
-        "fingerprint":sha256_hex(&json!([version,seat]).to_string()),"version":version});
+        "fingerprint":sha256_hex(&fp_material.to_string()),"version":version});
     Ok((view, seat))
+}
+
+pub(in crate::store::work) fn legacy_secretary_fingerprint(
+    selected: &Value,
+    seat: &Seat,
+) -> Option<String> {
+    (selected["origin"] == "secretary")
+        .then(|| sha256_hex(&json!([selected["version"], seat]).to_string()))
+}
+
+pub(in crate::store::work) fn fingerprint_matches(
+    selected: &Value,
+    seat: &Seat,
+    candidate_fp: &str,
+) -> bool {
+    selected["fingerprint"].as_str() == Some(candidate_fp)
+        || legacy_secretary_fingerprint(selected, seat).as_deref() == Some(candidate_fp)
 }
 
 pub(super) fn describe(db: &Connection, address: &address::Address) -> Result<Value> {

@@ -41,17 +41,32 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     plans::initialize(db)
 }
 
-pub(super) fn session(db: &Connection, identity: &str, model: &Value) -> Result<String> {
+pub(super) fn session_with_seat(
+    db: &Connection,
+    identity: &str,
+    model: &Value,
+    seat: &Seat,
+) -> Result<String> {
     let fp = field(model, "fingerprint")?;
-    if let Some(id) = db
+    if let Some((id, saved_fp)) = db
         .query_row(
-            "SELECT session FROM chat_sessions WHERE identity=? AND fingerprint=?",
-            params![identity, fp],
-            |r| r.get::<_, String>(0),
+            "SELECT session, fingerprint FROM chat_sessions WHERE identity=?",
+            [identity],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?
     {
-        return Ok(id);
+        if saved_fp == fp {
+            return Ok(id);
+        }
+        if profile::legacy_secretary_fingerprint(model, seat).as_deref() == Some(saved_fp.as_str())
+        {
+            db.execute(
+                "UPDATE chat_sessions SET fingerprint=?1 WHERE identity=?2",
+                params![fp, identity],
+            )?;
+            return Ok(id);
+        }
     }
     revoke_identity(db, identity)?;
     let id = mint_random_hex(16)?;
@@ -62,13 +77,58 @@ pub(super) fn session(db: &Connection, identity: &str, model: &Value) -> Result<
     Ok(id)
 }
 
-pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
-    let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE identity=? AND session=? AND fingerprint=?)",
-        params![field(&turn["to"],"identity")?,field(turn,"session")?,field(&turn["model"],"fingerprint")?],|r|r.get(0))?;
-    if !valid {
-        return conflict("chat_session_revoked");
+pub(super) fn turn_approved_own_secretary_switch(db: &Connection, turn: &Value) -> Result<bool> {
+    let Some(turn_id) = turn["request_id"].as_str() else {
+        return Ok(false);
+    };
+    if !database::has_table(db, "chat_requests")? {
+        return Ok(false);
     }
-    Ok(())
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM chat_requests
+           WHERE turn=?1 AND kind='plan' AND state='done'
+             AND body->'effect'->>'kind'='model_config'
+             AND body->'effect'->>'action'='service_set'
+             AND body->'effect'->>'service_role'='secretary'
+         )",
+        [turn_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
+    let identity = field(&turn["to"], "identity")?;
+    let want_sess = field(turn, "session")?;
+    let turn_fp = field(&turn["model"], "fingerprint")?;
+    let Some(saved_fp): Option<String> = db
+        .query_row(
+            "SELECT fingerprint FROM chat_sessions WHERE identity=?1 AND session=?2",
+            params![identity, want_sess],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return conflict("chat_session_revoked");
+    };
+    if saved_fp == turn_fp {
+        return Ok(());
+    }
+    if turn["model"]["origin"] == "secretary" {
+        let addr: address::Address = serde_json::from_value(turn["to"].clone())
+            .map_err(|_| Error::Request("invalid_contact".into()))?;
+        if let Ok((selected, seat)) = profile::selected(db, &addr) {
+            if selected["fingerprint"].as_str() == Some(saved_fp.as_str())
+                && profile::fingerprint_matches(&selected, &seat, turn_fp)
+            {
+                return Ok(());
+            }
+        }
+        if turn_approved_own_secretary_switch(db, turn)? {
+            return Ok(());
+        }
+    }
+    conflict("chat_session_revoked")
 }
 
 fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
@@ -277,6 +337,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         if let Some(obj) = item.as_object_mut() {
             obj.remove("paged_all_choices");
             obj.remove("paged_all_objects");
+            obj.remove("paged_all_choice_options");
         }
     }
     view["pending"] = json!(pending);
@@ -841,6 +902,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if action == "defer" && !expired {
         db.execute("UPDATE chat_requests SET state='deferred' WHERE id=?", [id])?;
         result["state"] = json!("deferred");
+        matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
     }
     let reply = match (field(&request, "kind")?, action) {
@@ -909,6 +971,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     .filter_map(|v| v.as_str().map(str::to_owned))
                                     .collect();
                                 let all_objects = request["paged_all_objects"].as_array().cloned();
+                                let all_choice_opts =
+                                    request["paged_all_choice_options"].as_array().cloned();
                                 let base_q = request["base_question"]
                                     .as_str()
                                     .or_else(|| request["question"].as_str())
@@ -921,6 +985,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     target_offset,
                                     allow_text,
                                 )?;
+                                if let Some(full_opts) = all_choice_opts {
+                                    attach_paged_choice_options(
+                                        &mut next_details,
+                                        full_opts,
+                                        target_offset,
+                                        call.session(),
+                                        key,
+                                    )?;
+                                }
                                 for carry in [
                                     "requester",
                                     "name",
@@ -965,14 +1038,19 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "UPDATE personal_turns SET body=json_set(body,'$.waiting',?1), updated_ms=?2 WHERE request_id=?3",
                                     params![next_id, now, key],
                                 )?;
-                                db.execute(
-                                    "UPDATE chat_open_matters SET request_id=?1, updated_ms=?2 WHERE identity=?3 AND request_id=?4",
-                                    params![next_id, now, identity, id],
+                                matters::record_page_flip(
+                                    db,
+                                    identity,
+                                    id,
+                                    &next_id,
+                                    target_offset,
+                                    &next_details,
                                 )?;
                                 let mut next_req = get(db, &next_id)?;
                                 if let Some(obj) = next_req.as_object_mut() {
                                     obj.remove("paged_all_choices");
                                     obj.remove("paged_all_objects");
+                                    obj.remove("paged_all_choice_options");
                                 }
                                 return Ok(json!({
                                     "id": id,
@@ -1146,7 +1224,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "chat_lookup" => &[
             "view", "project", "person", "people", "role", "harness", "discover", "refresh",
-            "query", "model", "account", "effort", "scene", "turn",
+            "query", "model", "account", "effort", "scene", "profile", "turn",
         ],
         "chat_staffing" => &[
             "mode",
@@ -1182,8 +1260,33 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "profile",
             "new_profile",
             "harness",
+            "account",
             "model",
             "effort",
+            "inherit",
+            "reset_model",
+            "reset_effort",
+        ],
+        "chat_model_config" => &[
+            "action",
+            "profile",
+            "profile_id",
+            "base_profile",
+            "name",
+            "harness",
+            "account",
+            "model",
+            "effort",
+            "reset_model",
+            "reset_effort",
+            "project",
+            "role",
+            "person",
+            "clean_mode",
+            "chat_scope",
+            "service_role",
+            "clear",
+            "timezone",
         ],
         "chat_goal" => &[
             "action",
@@ -1689,4 +1792,47 @@ pub(super) fn build_paged_question(
         q["paged_all_objects"] = json!(objs);
     }
     Ok(q)
+}
+
+pub(super) fn attach_paged_choice_options(
+    q: &mut Value,
+    all_choice_options: Vec<Value>,
+    offset: usize,
+    session: &str,
+    turn_id: &str,
+) -> Result<()> {
+    let item_count = q["paged_nav"]
+        .as_array()
+        .map(|nav| nav.iter().filter(|v| v.is_null()).count())
+        .unwrap_or_else(|| q["choices"].as_array().map_or(0, Vec::len));
+    let end = (offset + item_count).min(all_choice_options.len());
+    let mut page_opts = Vec::with_capacity(end.saturating_sub(offset));
+    let mut canonical = Vec::with_capacity(end.saturating_sub(offset));
+    for (idx, raw) in all_choice_options[offset..end].iter().enumerate() {
+        let ordinal = idx + 1;
+        let mut item = raw.clone();
+        item["ordinal"] = json!(ordinal);
+        item["global_ordinal"] = json!(offset + ordinal);
+        canonical.push(json!([
+            ordinal,
+            offset + ordinal,
+            item["candidate_ref"],
+            item["harness"],
+            item["account"],
+            item["selection"],
+            item["effort"],
+        ]));
+        page_opts.push(item);
+    }
+    let nonce = mint_random_hex(6)?;
+    let lv = format!(
+        "ml-{}",
+        &sha256_hex(&json!([session, turn_id, nonce, offset, canonical]).to_string())[..12]
+    );
+    q["choice_options"] = Value::Array(page_opts);
+    if all_choice_options.len() > 8 || offset > 0 {
+        q["paged_all_choice_options"] = Value::Array(all_choice_options);
+    }
+    q["list_version"] = json!(lv);
+    Ok(())
 }

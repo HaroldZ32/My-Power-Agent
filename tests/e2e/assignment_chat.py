@@ -74,6 +74,9 @@ def runtime(lab, active):
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         engine.workflow = hold
+        models_file = lab.home / "private-engineering" / "models.json"
+        models_file.write_text(models_file.read_text().replace('"reasoning": false', '"reasoning": true'))
+        lab.refs["engineering"] = lab.import_login("engineering")
         api = setup(lab, stack, proposed)
         stack.callback(release.set)
         api.tool = "chat_assignment"

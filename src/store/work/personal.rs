@@ -284,8 +284,8 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     let contact = peer(db, req)?;
     let text = field(req, "text")?;
     let prompt = prompt_text(text)?;
-    let (selected, _) = profile::selected(db, &contact.address)?;
-    if field(req, "fingerprint")? != selected["fingerprint"] {
+    let (selected, seat) = profile::selected(db, &contact.address)?;
+    if !profile::fingerprint_matches(&selected, &seat, field(req, "fingerprint")?) {
         return conflict("personal_model_changed");
     }
     budget::require(db, &contact.address.identity)?;
@@ -294,7 +294,7 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
         return conflict("personal_queue_full");
     }
     let manager = director::appointment(db)?["agent"] == contact.address.id;
-    let session = requests::session(db, &contact.address.identity, &selected)?;
+    let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
     let classified = intent::classify_utterance(&prompt);
     let turn_intent = classified.to_json(&prompt, "local_human_composer");
     let body = json!({
@@ -334,7 +334,11 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
     if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
         return conflict("contact_changed");
     }
-    if profile::selected(db, &contact.address)?.0 != turn["model"] {
+    let (selected, seat) = profile::selected(db, &contact.address)?;
+    let turn_fp = turn["model"]["fingerprint"].as_str().unwrap_or_default();
+    if !profile::fingerprint_matches(&selected, &seat, turn_fp)
+        && !requests::turn_approved_own_secretary_switch(db, turn)?
+    {
         return conflict("personal_model_changed");
     }
     Ok(())
@@ -1238,7 +1242,24 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
                 return conflict("personal_turn_inactive");
             }
             let contact = peer(tx, &turn)?;
-            let mut launch = json!(profile::selected(tx, &contact.address)?.1);
+            let seat = if requests::turn_approved_own_secretary_switch(tx, &turn)? {
+                let orig_seat = if turn["model"]["binding"].is_object() {
+                    models::Binding::from_request(&turn["model"]["binding"])?.resolve(tx)?
+                } else {
+                    Seat {
+                        harness: field(&turn["model"], "harness")?.to_owned(),
+                        model: turn["model"]["model"].as_str().map(str::to_owned),
+                        effort: turn["model"]["effort"].as_str().map(str::to_owned),
+                        profile: None,
+                        source_ref: None,
+                    }
+                };
+                orig_seat.available(tx)?;
+                orig_seat
+            } else {
+                profile::selected(tx, &contact.address)?.1
+            };
+            let mut launch = json!(seat);
             launch["appointment"] = json!({"person_id":contact.address.id,"identity":contact.address.identity,
                 "fingerprint":turn["model"]["fingerprint"]});
             Ok(launch)
@@ -10310,5 +10331,1196 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn m67_d1_d6_runtime_matching_choice_observations_and_model_config_edge_cases() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let alpha_uid = knowledge::uid(&s.db, "alpha").unwrap();
+        let actor = secretary_id(&s.db).unwrap();
+        let platform_disc = json!({
+            "installed": ["pi", "codex"],
+            "sources": [],
+            "discovery": [{
+                "harness": "pi",
+                "source_ref": null,
+                "alias": "host login",
+                "available": true,
+                "response": {
+                    "scope": "account",
+                    "host_version": "0.52.12",
+                    "truncated": false,
+                    "observed_ms": 1700000500000i64,
+                    "models": [
+                        {"provider": "fixture", "id": "glm-5.3", "display_name": "GLM 5.3", "selection": "fixture/glm-5.3", "current": true, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}},
+                        {"provider": "fixture", "id": "glm-5.3-flash", "display_name": "GLM 5.3 Flash", "selection": "fixture/glm-5.3-flash", "current": false, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}},
+                        {"provider": "fixture", "id": "glm-5.4", "display_name": "GLM 5.4", "selection": "fixture/glm-5.4", "current": false, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}},
+                        {"provider": "fixture", "id": "dup-model", "display_name": "Dup A", "selection": "fixture/dup-model", "current": false, "effort": {"kind": "none"}},
+                        {"provider": "fixture", "id": "dup_model", "display_name": "Dup B", "selection": "fixture/dup_model", "current": false, "effort": {"kind": "none"}}
+                    ]
+                }
+            }]
+        });
+
+        // 1. D1 + D2: Direct 0-profile seat with explicit effort="high" keeps effort & host login
+        //    when switching model with explicit same harness="pi", and reset_effort clears effort.
+        {
+            let tx = s.db.transaction().unwrap();
+            let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p_tx).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "runtime.set",
+                    "agent": "8381",
+                    "harness": "pi",
+                    "model": "fixture/glm-5.3",
+                    "effort": "high",
+                    "expected_instance": alpha_uid,
+                    "version": v,
+                    "request_id": "m67-seed-rt"
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(models::version(&s.db).unwrap(), 0);
+
+        let run_tool =
+            |store: &mut Store, tid: &str, text: &str, tool: &str, args: Value| -> Value {
+                let mut m = message(&store.db, tid);
+                m["text"] = json!(text);
+                begin(&store.db, &m).unwrap();
+                launch_round(&store.db, tid, Some(0)).unwrap();
+                let prop = requests::tool(
+                    &store.db,
+                    &json!({
+                        "request_id": tid,
+                        "actor": actor,
+                        "attempt": 1,
+                        "tool": tool,
+                        "args": args,
+                        "platform": platform_disc
+                    }),
+                )
+                .unwrap();
+                finish(
+                    &store.db,
+                    &json!({"request_id": tid, "attempt": 1, "reason": "service_interrupted"}),
+                )
+                .unwrap();
+                prop
+            };
+
+        let rt_prop = run_tool(
+            &mut s,
+            "m67-direct-rt",
+            "只把 8381 的模型换成 GLM5.3 Flash",
+            "chat_assignment",
+            json!({"action": "runtime", "project": "alpha", "people": ["8381"], "harness": "pi", "model": "GLM5.3 Flash"}),
+        );
+        assert_eq!(rt_prop["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": rt_prop["request"], "revision": rt_prop["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let platform_no_disc = json!({"installed": ["pi", "codex"], "sources": []});
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": rt_prop["request"], "platform": platform_no_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+        assert_eq!(models::version(&s.db).unwrap(), 0);
+        let b_after_rt = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            b_after_rt.seats["8381"].model.as_deref(),
+            Some("fixture/glm-5.3-flash")
+        );
+        assert_eq!(b_after_rt.seats["8381"].effort.as_deref(), Some("high"));
+        assert!(b_after_rt.seats["8381"].profile.is_none());
+
+        // Folded-key collision (`dup-model` vs `dup_model`) refuses unique match; `+` variant rejects.
+        let col_lookup = run_tool(
+            &mut s,
+            "m67-folded-col",
+            "查看 dup model 型号",
+            "chat_lookup",
+            json!({"view": "models", "harness": "pi", "query": "dup model", "discover": true}),
+        );
+        assert_eq!(
+            col_lookup["match_result"]["match_state"],
+            "ambiguous_folded_collision"
+        );
+        assert!(col_lookup["match_result"]["unique"].is_null());
+        assert!(col_lookup["field_boundaries"].is_object());
+
+        let plus_rej = run_tool(
+            &mut s,
+            "m67-plus-rej",
+            "把 8381 换成 fixture/glm-5.4+",
+            "chat_assignment",
+            json!({"action": "runtime", "project": "alpha", "people": ["8381"], "harness": "pi", "model": "fixture/glm-5.4+"}),
+        );
+        assert_eq!(plus_rej["state"], "unavailable");
+        assert_eq!(plus_rej["reason"], "model_not_found");
+
+        // 2. D4: Distinguish `unobserved` (prior run exists under older config) vs `never_run` (0 runs).
+        let id_8381 = address::person(&s.db, "8381").unwrap().address.identity;
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+             VALUES('RUN-M67-OLD','alpha','8381','ORD-1',1700000100000,1700000200000)",
+            [],
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT INTO run_environments(run,claim,session)
+             VALUES('RUN-M67-OLD',?1,?2)",
+            params![
+                json!({
+                    "instance": alpha_uid,
+                    "owner_identity": id_8381,
+                    "harness": "pi",
+                    "requested_model": "fixture/glm-5.3",
+                    "requested_effort": "high"
+                })
+                .to_string(),
+                json!({
+                    "model": "fixture/glm-5.3",
+                    "effort": "high",
+                    "sent_effort": "high",
+                    "effort_status": "verified"
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        let sc = run_tool(
+            &mut s,
+            "m67-obs-distinction",
+            "核对 8381 与 8382 的实测状态",
+            "chat_lookup",
+            json!({"view": "staff_config", "project": "alpha", "people": ["8381", "8382"]}),
+        );
+        let sc_map: BTreeMap<(String, String), Value> = sc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    (
+                        r["person_id"].as_str().unwrap().to_owned(),
+                        r["scope_kind"].as_str().unwrap().to_owned(),
+                    ),
+                    r.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sc_map[&("8381".into(), "project_seat".into())]["observed"]["status"],
+            "unobserved"
+        );
+        assert_eq!(
+            sc_map[&("8381".into(), "project_seat".into())]["observed"]["prior_observed_ms"],
+            1700000200000i64
+        );
+        assert_eq!(
+            sc_map[&("8382".into(), "project_seat".into())]["observed"]["status"],
+            "host_default"
+        );
+
+        // 3. D6 (O32): `runtime_clean` `cancel_pending` clears a queued runtime switch on a running seat!
+        {
+            s.db.execute(
+                "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+                 VALUES('RUN-M67-LIVE','alpha','8381','ORD-LIVE',1700000300000,NULL)",
+                [],
+            )
+            .unwrap();
+            let p_cur = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(&s.db, &p_cur).unwrap();
+            b_cur.pending_runtimes.insert(
+                "8381".into(),
+                Seat::native("pi", Some("fixture/glm-5.4".into())),
+            );
+            b_cur
+                .pending_after
+                .insert("8381".into(), "RUN-M67-LIVE".into());
+            b_cur.version += 1;
+            b_cur.save(&s.db, "alpha").unwrap();
+        }
+        let clean_pend = run_tool(
+            &mut s,
+            "m67-cancel-pending",
+            "撤销 8381 排队中的待生效运行配置",
+            "chat_model_config",
+            json!({
+                "action": "runtime_clean",
+                "project": "alpha",
+                "person": "8381",
+                "clean_mode": "cancel_pending"
+            }),
+        );
+        assert_eq!(clean_pend["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": clean_pend["request"], "revision": clean_pend["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": clean_pend["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+        let b_after_clean = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert!(!b_after_clean.pending_runtimes.contains_key("8381"));
+        assert_eq!(
+            b_after_clean.seats["8381"].model.as_deref(),
+            Some("fixture/glm-5.3-flash")
+        );
+        s.db.execute(
+            "UPDATE work_runs SET ended_ms=1700000400000 WHERE id='RUN-M67-LIVE'",
+            [],
+        )
+        .unwrap();
+
+        // 4. D6 (O33): `profile_create` Save-As via `base_profile` inherits base settings cleanly.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "base-p1",
+                "name": "BaseP1",
+                "harness": "pi",
+                "model": "fixture/glm-5.3",
+                "effort": "medium",
+                "request_id": "m67-seed-base"
+            }),
+        )
+        .unwrap();
+        let save_as = run_tool(
+            &mut s,
+            "m67-save-as",
+            "基于 BaseP1 另存为新实例 DerivedP2，强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_create",
+                "base_profile": "base-p1",
+                "profile_id": "derived-p2",
+                "name": "DerivedP2",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(save_as["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": save_as["request"], "revision": save_as["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": save_as["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+        let derived = models::lookup_profile(&s.db, "derived-p2", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(derived.harness, "pi");
+        assert_eq!(derived.model.as_deref(), Some("fixture/glm-5.3"));
+        assert_eq!(derived.effort.as_deref(), Some("high"));
+
+        // 5. D6 (O34): `service_set` executes cleanly without `platform["discovery"]` on perform!
+        let svc_set = run_tool(
+            &mut s,
+            "m67-svc-set",
+            "将总经理模型设为 GLM5.3 Flash，时区设为 UTC+08:00",
+            "chat_model_config",
+            json!({
+                "action": "service_set",
+                "service_role": "manager",
+                "harness": "pi",
+                "model": "GLM5.3 Flash",
+                "timezone": "UTC+08:00"
+            }),
+        );
+        assert_eq!(svc_set["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": svc_set["request"], "revision": svc_set["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let platform_no_disc = json!({"installed": ["pi", "codex"], "sources": []});
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": svc_set["request"], "platform": platform_no_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+
+        // 6. Codex PR #233 P2 regressions:
+        //    (a) Selecting an explicit cross-harness profile (`codex-prof` on `codex`) WITHOUT passing
+        //        `harness` derives `target_harness == "codex"` and binds `codex-prof` with 0 new profiles.
+        //    (b) Switching a seat from a private-source profile with an effort override back to
+        //        `account: "host login"` together with `reset_effort: true` sets `host_login: true`
+        //        alongside `effort: null` and produces a valid reviewable plan.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "codex-prof",
+                "name": "CodexProf",
+                "harness": "codex",
+                "model": "gpt-5.4",
+                "request_id": "m67-seed-codex-prof"
+            }),
+        )
+        .unwrap();
+        let cross_prof = run_tool(
+            &mut s,
+            "m67-cross-harness-profile",
+            "把 8381 切换到 CodexProf 实例",
+            "chat_assignment",
+            json!({"action": "runtime", "project": "alpha", "people": ["8381"], "profile": "codex-prof"}),
+        );
+        assert_eq!(cross_prof["state"], "waiting", "{cross_prof}");
+        let cross_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": cross_prof["request"]}),
+        )
+        .unwrap();
+        assert_eq!(cross_card["effect"]["create"].as_array().unwrap().len(), 0);
+        assert_eq!(cross_card["effect"]["seats"][0]["new"]["harness"], "codex");
+        assert_eq!(
+            cross_card["effect"]["seats"][0]["new"]["profile_id"],
+            "codex-prof"
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": cross_prof["request"], "revision": cross_prof["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        let src_ref: crate::orchestrator::sources::SourceRef = serde_json::from_value(json!({
+            "kind": "pi",
+            "source_id": "11111111111111111111111111111111",
+            "revision": 1
+        }))
+        .unwrap();
+        {
+            let p_cur = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(&s.db, &p_cur).unwrap();
+            b_cur.activate(
+                "8381",
+                Seat {
+                    harness: "pi".into(),
+                    model: Some("fixture/glm-5.3".into()),
+                    effort: Some("high".into()),
+                    profile: Some(models::Binding {
+                        profile_id: "priv-effort-prof".into(),
+                        revision: 1,
+                    }),
+                    source_ref: Some(src_ref),
+                },
+            );
+            b_cur.version += 1;
+            b_cur.save(&s.db, "alpha").unwrap();
+        }
+        let host_reset = run_tool(
+            &mut s,
+            "m67-host-login-reset-eff",
+            "把 8381 切回 host login 并恢复默认档位",
+            "chat_assignment",
+            json!({
+                "action": "runtime",
+                "project": "alpha",
+                "people": ["8381"],
+                "account": "host login",
+                "reset_effort": true
+            }),
+        );
+        assert_eq!(host_reset["state"], "waiting", "{host_reset}");
+        let host_reset_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": host_reset["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            host_reset_card["effect"]["seats"][0]["account"],
+            "host login"
+        );
+        assert!(host_reset_card["effect"]["seats"][0]["new"]["effort"].is_null());
+        assert!(host_reset_card["effect"]["seats"][0]["new"]["profile_id"].is_null());
+        requests::decide(
+            &s.db,
+            &json!({"id": host_reset["request"], "revision": host_reset["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let platform_no_disc = json!({"installed": ["pi", "codex"], "sources": []});
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": host_reset["request"], "platform": platform_no_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+
+        // 7. Codex PR #233 round-2 P2 regressions:
+        //    (a) `chat_staffing` with `model: "GLM5.3 Flash"` ignores a saved profile whose display
+        //        name is `"GLM5.3 Flash"` when its underlying `model` is `"fixture/glm-5.4"`,
+        //        falling through to discovery and matching `"fixture/glm-5.3-flash"`.
+        //    (b) `chat_lookup(view="models", profile="BaseP1")` resolves display names across
+        //        `appointments_in_use` and `profile_references`, not just `saved_profiles`.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "misleading-staff-prof",
+                "name": "GLM5.3 Flash",
+                "harness": "pi",
+                "model": "fixture/glm-5.4",
+                "request_id": "m67-seed-misleading-staff"
+            }),
+        )
+        .unwrap();
+        let staff_flash = run_tool(
+            &mut s,
+            "m67-staff-ignore-misleading-name",
+            "给 alpha 招一人用 GLM5.3 Flash",
+            "chat_staffing",
+            json!({"mode": "hire", "project": "alpha", "count": 1, "harness": "pi", "model": "GLM5.3 Flash"}),
+        );
+        assert_eq!(staff_flash["state"], "waiting", "{staff_flash}");
+        let staff_flash_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": staff_flash["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            staff_flash_card["effect"]["create_profiles"][0]["model"],
+            "fixture/glm-5.3-flash"
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": staff_flash["request"], "revision": staff_flash["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        {
+            let tx = s.db.transaction().unwrap();
+            let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p_tx).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "join",
+                    "agent": "8382",
+                    "harness": "pi",
+                    "profile_id": "base-p1",
+                    "revision": 1,
+                    "expected_instance": alpha_uid,
+                    "version": v,
+                    "request_id": "m67-bind-8382-basep1"
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let by_name = run_tool(
+            &mut s,
+            "m67-models-filter-by-display-name",
+            "按名称 BaseP1 查询模型使用情况",
+            "chat_lookup",
+            json!({"view": "models", "profile": "BaseP1", "discover": false}),
+        );
+        assert_eq!(by_name["appointments_total"], 1, "{by_name}");
+        assert_eq!(by_name["appointments_in_use"][0]["person_id"], "8382");
+        assert_eq!(by_name["appointments_in_use"][0]["profile_id"], "base-p1");
+
+        // 8. Round-3 Codex & Copilot regressions:
+        //    (a) `service_set` checks discovered effort capability (`effort.kind == "none"` rejects `effort: "high"`).
+        //    (b) `split_staffing_batch` preserves `exclude` (and `candidate_ref`) in `remaining_plan`.
+        //    (c) Legacy `[version, seat]` secretary fingerprint upgrades without `personal_model_changed` or session revocation.
+        let svc_eff_rej = run_tool(
+            &mut s,
+            "m67-svc-effort-cap-check",
+            "把总经理模型设为 dup-model 且强度设为 high",
+            "chat_model_config",
+            json!({
+                "action": "service_set",
+                "service_role": "manager",
+                "harness": "pi",
+                "model": "fixture/dup-model",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(svc_eff_rej["state"], "unavailable", "{svc_eff_rej}");
+        assert_eq!(svc_eff_rej["reason"], "effort_unsupported");
+
+        let split_excl = run_tool(
+            &mut s,
+            "m67-split-keep-exclude",
+            "给 alpha 补足 20 人但排除 8382",
+            "chat_staffing",
+            json!({
+                "mode": "fill",
+                "project": "alpha",
+                "count": 20,
+                "exclude": ["8382"],
+                "harness": "pi",
+                "model": "fixture/glm-5.3",
+                "effort": "medium"
+            }),
+        );
+        assert_eq!(split_excl["state"], "waiting", "{split_excl}");
+        let split_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": split_excl["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            split_card["effect"]["batch_split"]["remaining_plan"]["exclude"],
+            json!(["8382"])
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": split_excl["request"], "revision": split_excl["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        let sec_contact = address::person(&s.db, &actor).unwrap().address;
+        let (sec_view, sec_seat) = profile::selected(&s.db, &sec_contact).unwrap();
+        let legacy_fp = profile::legacy_secretary_fingerprint(&sec_view, &sec_seat).unwrap();
+        let mut legacy_msg = message(&s.db, "m67-legacy-sec-fp");
+        legacy_msg["fingerprint"] = json!(legacy_fp);
+        begin(&s.db, &legacy_msg).unwrap();
+        launch_round(&s.db, "m67-legacy-sec-fp", Some(0)).unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-legacy-sec-fp", "attempt": 1, "answer": "legacy ok"}),
+        )
+        .unwrap();
+
+        // 9. Round-4 Codex P2 regression:
+        //    `profile_edit` (and `profile_create` via `base_profile`) checks discovered model
+        //    capabilities on effort-only edits or when repeating the existing model.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "no-effort-prof",
+                "name": "NoEffortProf",
+                "harness": "pi",
+                "model": "fixture/dup-model",
+                "request_id": "m67-seed-no-effort-prof"
+            }),
+        )
+        .unwrap();
+        let pedit_eff_only = run_tool(
+            &mut s,
+            "m67-pedit-effort-only-cap",
+            "把 NoEffortProf 的强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_edit",
+                "profile": "no-effort-prof",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(pedit_eff_only["state"], "unavailable", "{pedit_eff_only}");
+        assert_eq!(pedit_eff_only["reason"], "effort_unsupported");
+
+        let pedit_repeat_m = run_tool(
+            &mut s,
+            "m67-pedit-repeat-model-cap",
+            "把 NoEffortProf 保持 dup-model 但强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_edit",
+                "profile": "no-effort-prof",
+                "model": "fixture/dup-model",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(pedit_repeat_m["state"], "unavailable", "{pedit_repeat_m}");
+        assert_eq!(pedit_repeat_m["reason"], "effort_unsupported");
+
+        let pcreate_base_eff = run_tool(
+            &mut s,
+            "m67-pcreate-base-effort-cap",
+            "基于 NoEffortProf 另存为新实例并把强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_create",
+                "base_profile": "no-effort-prof",
+                "profile_id": "derived-no-eff",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(
+            pcreate_base_eff["state"], "unavailable",
+            "{pcreate_base_eff}"
+        );
+        assert_eq!(pcreate_base_eff["reason"], "effort_unsupported");
+
+        // 10. Round-5 Codex P2 regression:
+        //     `profile_edit` (and `profile_create` via `base_profile`) changing ONLY `account`
+        //     without an effort override verifies that the target account offers the inherited model.
+        let src_ref_other = json!({
+            "kind": "pi",
+            "source_id": "22222222222222222222222222222222",
+            "revision": 1
+        });
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "host-only-prof",
+                "name": "HostOnlyProf",
+                "harness": "pi",
+                "model": "fixture/private-exclusive-model",
+                "request_id": "m67-seed-host-only-prof"
+            }),
+        )
+        .unwrap();
+        let platform_with_priv = json!({
+            "installed": ["pi", "codex"],
+            "sources": [{
+                "harness": "pi",
+                "alias": "priv-acc",
+                "available": true,
+                "source_ref": src_ref_other
+            }],
+            "discovery": [{
+                "harness": "pi",
+                "source_ref": src_ref_other,
+                "alias": "priv-acc",
+                "available": true,
+                "response": {
+                    "scope": "account",
+                    "host_version": "0.52.12",
+                    "truncated": false,
+                    "observed_ms": 1700000500000i64,
+                    "models": [
+                        {"provider": "fixture", "id": "glm-5.3", "display_name": "GLM 5.3", "selection": "fixture/glm-5.3", "current": true, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}}
+                    ]
+                }
+            }]
+        });
+        let mut m_acc = message(&s.db, "m67-pedit-account-only-missing-model");
+        m_acc["text"] = json!("把 HostOnlyProf 切换到 priv-acc 账号");
+        begin(&s.db, &m_acc).unwrap();
+        launch_round(&s.db, "m67-pedit-account-only-missing-model", Some(0)).unwrap();
+        let pedit_acc_only = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-pedit-account-only-missing-model",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_model_config",
+                "args": {
+                    "action": "profile_edit",
+                    "profile": "host-only-prof",
+                    "account": "priv-acc"
+                },
+                "platform": platform_with_priv
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-pedit-account-only-missing-model", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(pedit_acc_only["state"], "unavailable", "{pedit_acc_only}");
+        assert_eq!(pedit_acc_only["reason"], "model_not_found");
+
+        // 11. Round-6 Copilot regressions:
+        //     (a) Effort-only `chat_assignment(action="runtime")` checks discovered model capability.
+        //     (b) Multi-account batch `chat_assignment(action="runtime")` collects discovery targets
+        //         for every seat's account in a single discovery request.
+        //     (c) `chat_staffing` clarifies when two equally ranked profiles on the same account/model
+        //         differ in `effort` and `effort` was omitted, and detects raw folded-name collisions
+        //         (`dup-model` vs `dup_model`) even when only one supports the requested effort.
+        {
+            let p_cur = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(&s.db, &p_cur).unwrap();
+            b_cur.activate("8381", Seat::native("pi", Some("fixture/dup-model".into())));
+            b_cur.activate(
+                "8382",
+                Seat {
+                    harness: "pi".into(),
+                    model: Some("fixture/glm-5.3".into()),
+                    effort: None,
+                    profile: None,
+                    source_ref: Some(serde_json::from_value(src_ref_other.clone()).unwrap()),
+                },
+            );
+            b_cur.version += 1;
+            b_cur.save(&s.db, "alpha").unwrap();
+        }
+        let rt_eff_only_rej = run_tool(
+            &mut s,
+            "m67-rt-effort-only-cap",
+            "把 8381 的强度改为 high",
+            "chat_assignment",
+            json!({
+                "action": "runtime",
+                "project": "alpha",
+                "people": ["8381"],
+                "effort": "high"
+            }),
+        );
+        assert_eq!(rt_eff_only_rej["state"], "unavailable", "{rt_eff_only_rej}");
+        assert_eq!(rt_eff_only_rej["reason"], "effort_unsupported");
+
+        let platform_no_disc_two_accs = json!({
+            "installed": ["pi", "codex"],
+            "sources": [{
+                "harness": "pi",
+                "alias": "priv-acc",
+                "available": true,
+                "source_ref": src_ref_other
+            }]
+        });
+        let mut m_batch = message(&s.db, "m67-rt-multi-account-disc");
+        m_batch["text"] = json!("把 alpha 全员模型换成 GLM5.3 Flash");
+        begin(&s.db, &m_batch).unwrap();
+        launch_round(&s.db, "m67-rt-multi-account-disc", Some(0)).unwrap();
+        let batch_disc = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-rt-multi-account-disc",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {
+                    "action": "runtime",
+                    "project": "alpha",
+                    "role": "all",
+                    "model": "GLM5.3 Flash"
+                },
+                "platform": platform_no_disc_two_accs
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-rt-multi-account-disc", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(
+            batch_disc["model_discovery"]["targets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{batch_disc}"
+        );
+
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "eff-low-p",
+                "name": "EffLowP",
+                "harness": "pi",
+                "model": "fixture/unique-eff-model",
+                "effort": "low",
+                "request_id": "m67-seed-eff-low"
+            }),
+        )
+        .unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "eff-high-p",
+                "name": "EffHighP",
+                "harness": "pi",
+                "model": "fixture/unique-eff-model",
+                "effort": "high",
+                "request_id": "m67-seed-eff-high"
+            }),
+        )
+        .unwrap();
+        let staff_eff_conflict = run_tool(
+            &mut s,
+            "m67-staff-same-source-effort-conflict",
+            "新招一人用 fixture/unique-eff-model",
+            "chat_staffing",
+            json!({"mode": "hire", "count": 1, "harness": "pi", "model": "fixture/unique-eff-model"}),
+        );
+        assert_eq!(
+            staff_eff_conflict["state"], "waiting",
+            "{staff_eff_conflict}"
+        );
+        let eff_q = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": staff_eff_conflict["request"]}),
+        )
+        .unwrap();
+        assert_eq!(eff_q["kind"], "question", "{eff_q}");
+
+        let platform_mixed_dup = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": [{
+                "harness": "pi",
+                "source_ref": null,
+                "alias": "host login",
+                "available": true,
+                "response": {
+                    "scope": "account",
+                    "host_version": "0.52.12",
+                    "truncated": false,
+                    "observed_ms": 1700000500000i64,
+                    "models": [
+                        {"provider": "fixture", "id": "col-a", "display_name": "Col A", "selection": "fixture/col-model", "current": false, "effort": {"kind": "fixed", "levels": ["high"]}},
+                        {"provider": "fixture", "id": "col_a", "display_name": "Col B", "selection": "fixture/col_model", "current": false, "effort": {"kind": "none"}}
+                    ]
+                }
+            }]
+        });
+        let mut m_col = message(&s.db, "m67-staff-raw-collision-before-effort");
+        m_col["text"] = json!("新招一人用 col model 强度 high");
+        begin(&s.db, &m_col).unwrap();
+        launch_round(&s.db, "m67-staff-raw-collision-before-effort", Some(0)).unwrap();
+        let col_staff = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-staff-raw-collision-before-effort",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_staffing",
+                "args": {"mode": "hire", "count": 1, "harness": "pi", "model": "col model", "effort": "high"},
+                "platform": platform_mixed_dup
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-staff-raw-collision-before-effort", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let col_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": col_staff["request"]}),
+        )
+        .unwrap();
+        assert_eq!(col_card["kind"], "question", "{col_card}");
+
+        // 12. Round-7 Codex P1 regression:
+        //     `profile_enable` on a disabled profile referenced by a project with `automatic == false`
+        //     but an active goal grant blocks under `turn_holds_execution` ("先别开工") and reports
+        //     `cost_bound.paid_runs == true` in its approval envelope when proposed normally.
+        {
+            let p_tx = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_tx = Board::load(&s.db, &p_tx).unwrap();
+            b_tx.automatic = false;
+            b_tx.activate(
+                "8382",
+                Seat {
+                    harness: "pi".into(),
+                    model: Some("fixture/glm-5.3".into()),
+                    effort: Some("medium".into()),
+                    profile: Some(models::Binding {
+                        profile_id: "base-p1".into(),
+                        revision: 1,
+                    }),
+                    source_ref: None,
+                },
+            );
+            b_tx.leader = Some("8382".into());
+            b_tx.version += 1;
+            b_tx.save(&s.db, "alpha").unwrap();
+        }
+        let goal_prop = run_tool(
+            &mut s,
+            "m67-seed-granted-goal",
+            "给 alpha 建目标并授权运行：核对单目标授权守卫",
+            "chat_goal",
+            json!({
+                "action": "create",
+                "project": "alpha",
+                "outcome": "Verify goal grant guard",
+                "scope": "grant-hold-goal",
+                "acceptance": "checked",
+                "verification": "unit test",
+                "dispatch": "run",
+                "max_calls": 4,
+                "minutes": 30
+            }),
+        );
+        assert_eq!(goal_prop["state"], "waiting", "{goal_prop}");
+        requests::decide(
+            &s.db,
+            &json!({"id": goal_prop["request"], "revision": goal_prop["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": goal_prop["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done", "{out}");
+        }
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "disable",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "base-p1",
+                "revision": 1,
+                "request_id": "m67-disable-base-p1"
+            }),
+        )
+        .unwrap();
+        let enable_held = run_tool(
+            &mut s,
+            "m67-enable-blocked-by-goal-grant-hold",
+            "把 BaseP1 重新启用，但先别开工",
+            "chat_model_config",
+            json!({
+                "action": "profile_enable",
+                "profile": "base-p1"
+            }),
+        );
+        assert_eq!(
+            enable_held["state"], "blocked_by_turn_intent",
+            "{enable_held}"
+        );
+        assert_eq!(enable_held["disposition"], "explicit_hold", "{enable_held}");
+
+        let enable_ok = run_tool(
+            &mut s,
+            "m67-enable-with-goal-grant-envelope",
+            "现在把 BaseP1 重新启用",
+            "chat_model_config",
+            json!({
+                "action": "profile_enable",
+                "profile": "base-p1"
+            }),
+        );
+        assert_eq!(enable_ok["state"], "waiting", "{enable_ok}");
+        let enable_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": enable_ok["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            enable_card["envelope"]["cost_bound"]["paid_runs"],
+            json!(true),
+            "{enable_card}"
+        );
+        assert_eq!(
+            enable_card["effect"]["execution_impact"]["may_trigger_paid_runs"],
+            json!(true)
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": enable_ok["request"], "revision": enable_ok["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": enable_ok["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // 13. Round-8 Copilot regressions:
+        //     (a) `service_set` with `profile` rejects conflicting explicit `account`/`harness`/`effort`.
+        //     (b) `chat_lookup(view="models", query=...)` treats two distinct sources sharing an alias
+        //         as `ambiguous_multiple_sources` (never collapsing by display alias).
+        //     (c) `assignment/runtime.rs` returns `discovery_truncated` (not `model_not_found`) when
+        //         `omitted_targets > 0` omitted the seat's account target.
+        let mut m_svc_conf = message(&s.db, "m67-svc-profile-effort-conflict");
+        m_svc_conf["text"] = json!("把总经理设为 BaseP1 实例但强度设为 high");
+        begin(&s.db, &m_svc_conf).unwrap();
+        launch_round(&s.db, "m67-svc-profile-effort-conflict", Some(0)).unwrap();
+        let svc_prof_err = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-svc-profile-effort-conflict",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_model_config",
+                "args": {
+                    "action": "service_set",
+                    "service_role": "manager",
+                    "profile": "base-p1",
+                    "effort": "high"
+                },
+                "platform": platform_disc
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(svc_prof_err.code(), "conflicting_profile_constraints");
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-svc-profile-effort-conflict", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        let src_a =
+            json!({"kind": "pi", "source_id": "33333333333333333333333333333333", "revision": 1});
+        let src_b =
+            json!({"kind": "pi", "source_id": "44444444444444444444444444444444", "revision": 1});
+        let platform_same_alias = json!({
+            "installed": ["pi"],
+            "sources": [
+                {"harness": "pi", "alias": "shared-alias", "available": true, "source_ref": src_a},
+                {"harness": "pi", "alias": "shared-alias", "available": true, "source_ref": src_b}
+            ],
+            "discovery": [
+                {
+                    "harness": "pi",
+                    "source_ref": src_a,
+                    "alias": "shared-alias",
+                    "available": true,
+                    "response": {
+                        "scope": "account",
+                        "host_version": "0.52.12",
+                        "truncated": false,
+                        "observed_ms": 1700000500000i64,
+                        "models": [{"provider": "fixture", "id": "same-m", "display_name": "Same M", "selection": "fixture/same-m", "current": false, "effort": {"kind": "none"}}]
+                    }
+                },
+                {
+                    "harness": "pi",
+                    "source_ref": src_b,
+                    "alias": "shared-alias",
+                    "available": true,
+                    "response": {
+                        "scope": "account",
+                        "host_version": "0.52.12",
+                        "truncated": false,
+                        "observed_ms": 1700000500000i64,
+                        "models": [{"provider": "fixture", "id": "same-m", "display_name": "Same M", "selection": "fixture/same-m", "current": false, "effort": {"kind": "none"}}]
+                    }
+                }
+            ]
+        });
+        let mut m_alias = message(&s.db, "m67-lookup-same-alias-two-sources");
+        m_alias["text"] = json!("查 same-m 模型");
+        begin(&s.db, &m_alias).unwrap();
+        launch_round(&s.db, "m67-lookup-same-alias-two-sources", Some(0)).unwrap();
+        let alias_lookup = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-lookup-same-alias-two-sources",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "fixture/same-m", "discover": true},
+                "platform": platform_same_alias
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-lookup-same-alias-two-sources", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(
+            alias_lookup["match_result"]["match_state"], "ambiguous_multiple_sources",
+            "{alias_lookup}"
+        );
+        assert!(alias_lookup["match_result"]["unique"].is_null());
+
+        let platform_omitted = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": {
+                "entries": [],
+                "omitted_targets": 1
+            }
+        });
+        let mut m_omit = message(&s.db, "m67-rt-omitted-targets");
+        m_omit["text"] = json!("把 8381 换成 GLM5.3 Flash");
+        begin(&s.db, &m_omit).unwrap();
+        launch_round(&s.db, "m67-rt-omitted-targets", Some(0)).unwrap();
+        let omit_rt = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-rt-omitted-targets",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {"action": "runtime", "project": "alpha", "people": ["8381"], "harness": "pi", "model": "GLM5.3 Flash"},
+                "platform": platform_omitted
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-rt-omitted-targets", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(omit_rt["state"], "unavailable", "{omit_rt}");
+        assert_eq!(omit_rt["reason"], "discovery_truncated");
     }
 }

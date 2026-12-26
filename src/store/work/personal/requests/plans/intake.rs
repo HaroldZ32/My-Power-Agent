@@ -59,7 +59,28 @@ fn source(call: &Call<'_>, sources: &[String]) -> Result<Value> {
 }
 
 pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
-    models::check_fields(call.args, &["project", "source"])?;
+    models::check_fields(call.args, &["project", "source", "staffing"])?;
+    if let Some(st) = call.args.get("staffing").filter(|v| !v.is_null()) {
+        models::check_fields(
+            st,
+            &[
+                "mode",
+                "count",
+                "names",
+                "people",
+                "exclude",
+                "position",
+                "positions",
+                "harness",
+                "profile",
+                "model",
+                "effort",
+                "account",
+                "leader",
+                "group",
+            ],
+        )?;
+    }
     let paths = sources(call)?;
     if paths.len() > 1 && call.args.get("source").is_none() {
         return clarify(
@@ -84,10 +105,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
         return Ok(Preview::Unavailable("source_issues_require_local_review"));
     }
     project_imports::available(call.db, field(&request, "project")?, field(s, "location")?)?;
-    Ok(Preview::Plan(
-        json!({"kind":"intake","source":s,"location":s["location"],"project":request["project"],
-        "write_paths":[],"status":"review"}),
-    ))
+    let mut plan_obj = json!({
+        "kind": "intake",
+        "source": s,
+        "location": s["location"],
+        "project": request["project"],
+        "write_paths": [],
+        "status": "review",
+    });
+    if let Some(st) = call.args.get("staffing").filter(|v| v.is_object()) {
+        let mut carried = st.clone();
+        carried["project"] = request["project"].clone();
+        plan_obj["pending_staffing"] = carried;
+    }
+    Ok(Preview::Plan(plan_obj))
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<ControlOutcome> {
@@ -151,7 +182,12 @@ pub(super) fn finish(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Con
         &json!({"kind":"imported","project":d["project"],"instance":d["instance"],
         "snapshot_id":d["steps"][0]["snapshot_id"],"created_directory":d["created_directory"]==true}),
     )?;
-    Ok(ControlOutcome::plain(
-        json!({"kind":"imported","project":d["project"],"automatic":false,"source_writes":false}),
-    ))
+    let mut out =
+        json!({"kind":"imported","project":d["project"],"automatic":false,"source_writes":false});
+    if r["effect"]["pending_staffing"].is_object() {
+        let mut carried = r["effect"]["pending_staffing"].clone();
+        carried["project"] = d["project"].clone();
+        out["pending_staffing"] = carried;
+    }
+    Ok(ControlOutcome::plain(out))
 }

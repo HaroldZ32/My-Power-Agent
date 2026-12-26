@@ -32,6 +32,10 @@ pub(in crate::store::work) use cards::Activity;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
 
+pub(in crate::store::work) fn check_timezone(zone: &str) -> Result<()> {
+    events::offset(zone).map(|_| ())
+}
+
 pub(in crate::store::work) fn failure_category(note: &str) -> &'static str {
     match note {
         "run timed out" => "run_timeout",
@@ -227,7 +231,21 @@ impl Service {
         if r["version"] != self.version {
             return conflict("secretary_policy_changed");
         }
-        if r["action"] == "profile" {
+        if r["action"] == "timezone" {
+            let next_tz = match r.get("timezone") {
+                None | Some(Value::Null) => None,
+                Some(_) => {
+                    let z = field(r, "timezone")?.trim();
+                    if z.is_empty() {
+                        None
+                    } else {
+                        events::offset(z)?;
+                        Some(z.to_owned())
+                    }
+                }
+            };
+            self.policy.timezone = next_tz;
+        } else if r["action"] == "profile" {
             let mut profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
             let role = field(r, "role")?;
             let slot = match role {
@@ -839,7 +857,7 @@ impl Store {
                 outcome.value.take()
             }
             "configure" => service.configure(tx, req)?,
-            "profile" | "access" => service.update_settings(tx, req)?,
+            "profile" | "access" | "timezone" => service.update_settings(tx, req)?,
             "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
             "track" | "revise" | "cancel" | "finish" | "subscribe" | "chat" | "remember" => {
                 continuity::request(tx, req, &service.id)?
