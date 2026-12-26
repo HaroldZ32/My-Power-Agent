@@ -143,7 +143,7 @@ fn collect_person_appointments(db: &Connection, agent_id: &str) -> Result<Value>
 
     let mut work_projects = Vec::new();
     let mut stmt = db.prepare(
-        "SELECT b.project, i.uid, p.status, json_extract(b.body,'$.leader') = ?1
+        "SELECT b.project, i.uid, p.status, coalesce(json_extract(b.body,'$.leader') = ?1, 0)
          FROM work_boards b
          JOIN projects p ON p.name = b.project
          JOIN project_instances i ON i.project = b.project
@@ -379,53 +379,69 @@ fn resolve_hire_runtime(
         }
     }
 
-    if explicit_h.is_none() && explicit_m.is_none() && explicit_e.is_none() {
+    if explicit_m.is_none() && explicit_e.is_none() {
         let want_role = if is_leader { "leader" } else { "member" };
-        for def in defaults {
-            let is_proj =
-                def["instance"].as_str() == Some(uid) && def["role"].as_str() == Some(want_role);
-            let is_global =
-                def["instance"].is_null() && def["role"].as_str().unwrap_or("").is_empty();
-            if !is_proj && !is_global {
-                continue;
-            }
-            let Some(b_id) = def["profile_id"].as_str() else {
-                continue;
-            };
-            if let Some(chosen) = profiles
-                .iter()
-                .find(|pr| pr["profile_id"].as_str() == Some(b_id) && pr["disabled"] != true)
-            {
-                let h = field(chosen, "harness")?.to_owned();
-                if !installed.is_empty() && !installed.contains(&h.as_str()) {
-                    continue;
+        let harness_order: Vec<Option<&str>> = if let Some(wh) = explicit_h {
+            vec![Some(wh)]
+        } else if !installed.is_empty() {
+            installed.iter().copied().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        for project_tier in [true, false] {
+            for want_h in &harness_order {
+                for def in defaults {
+                    let matches_tier = if project_tier {
+                        def["instance"].as_str() == Some(uid)
+                            && def["role"].as_str() == Some(want_role)
+                    } else {
+                        def["instance"].as_str().unwrap_or("").is_empty()
+                            && def["role"].as_str().unwrap_or("").is_empty()
+                    };
+                    if !matches_tier {
+                        continue;
+                    }
+                    if let Some(wh) = want_h {
+                        if def["harness"].as_str() != Some(*wh) {
+                            continue;
+                        }
+                    }
+                    if !def["profile_id"].is_string() || !def["revision"].is_i64() {
+                        continue;
+                    }
+                    let binding = json!({
+                        "profile_id": def["profile_id"],
+                        "revision": def["revision"],
+                    });
+                    let seat = match models::Binding::from_request(&binding)?.resolve(db) {
+                        Ok(s) => s,
+                        Err(e @ Error::Storage(_)) => return Err(e),
+                        Err(_) => continue,
+                    };
+                    if explicit_h.is_some_and(|wh| seat.harness != wh) {
+                        continue;
+                    }
+                    if !installed.is_empty() && !installed.contains(&seat.harness.as_str()) {
+                        continue;
+                    }
+                    let seat_val = json!(seat);
+                    if seat.source_ref.is_some() && staffing::alias(env, &seat_val).is_none() {
+                        continue;
+                    }
+                    let account = if seat.source_ref.is_some() {
+                        staffing::alias(env, &seat_val)
+                            .unwrap_or("unavailable")
+                            .to_owned()
+                    } else {
+                        "host login".to_owned()
+                    };
+                    return Ok(Ok(ResolvedHireRuntime {
+                        harness: seat.harness,
+                        model: seat.model,
+                        seat_pref: Some(seat_val),
+                        account,
+                    }));
                 }
-                let m = chosen["model"].as_str().map(str::to_owned);
-                let mut sp = json!({
-                    "harness": h,
-                    "model": m,
-                    "profile_id": chosen["profile_id"],
-                    "revision": def["revision"],
-                });
-                if chosen["effort"].is_string() {
-                    sp["effort"] = chosen["effort"].clone();
-                }
-                if chosen.get("source_ref").is_some_and(|v| !v.is_null()) {
-                    sp["source_ref"] = chosen["source_ref"].clone();
-                }
-                let account = if chosen.get("source_ref").is_some_and(|v| !v.is_null()) {
-                    staffing::alias(env, chosen)
-                        .unwrap_or("unavailable")
-                        .to_owned()
-                } else {
-                    "host login".to_owned()
-                };
-                return Ok(Ok(ResolvedHireRuntime {
-                    harness: h,
-                    model: m,
-                    seat_pref: Some(sp),
-                    account,
-                }));
             }
         }
     }
@@ -1107,7 +1123,27 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         None
                     };
 
-                    if target_source_ref.is_null() && old_seat["profile_id"].is_null() {
+                    let keep_existing_binding = same_harness
+                        && old_seat["profile_id"].is_string()
+                        && old_seat["revision"].is_i64()
+                        && old_seat.get("source_ref").cloned().unwrap_or(Value::Null)
+                            == target_source_ref
+                        && old_seat["model"].as_str() == next_m.as_deref()
+                        && old_seat["effort"].as_str() == next_eff.as_deref()
+                        && models::Binding::from_request(&json!({
+                            "profile_id": old_seat["profile_id"],
+                            "revision": old_seat["revision"],
+                        }))
+                        .and_then(|b| b.resolve(db))
+                        .is_ok();
+
+                    if keep_existing_binding {
+                        json!({
+                            "agent": id,
+                            "profile_id": old_seat["profile_id"],
+                            "revision": old_seat["revision"],
+                        })
+                    } else if target_source_ref.is_null() && old_seat["profile_id"].is_null() {
                         let mut item = json!({
                             "agent": id,
                             "harness": h,
@@ -1219,13 +1255,16 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "version": state["version"],
                 "changes": [change_item],
             });
-            let preview_res = match dry_run(db, || {
+            let (preview_res, post_role_ver) = match dry_run(db, || {
+                let mut req_for_roles = preview_req.clone();
                 if create_profile_spec.is_object() {
                     models::write_model(db, &create_profile_spec)?;
+                    req_for_roles["version"] = json!(models::version(db)?);
                 }
-                roles::preview_request(db, &preview_req, &installed)
+                let res = roles::preview_request(db, &req_for_roles, &installed)?;
+                Ok((res, req_for_roles["version"].clone()))
             }) {
-                Ok(res) => res,
+                Ok(pair) => pair,
                 Err(e) => match e.code() {
                     "harness_not_installed" => {
                         return Ok(Preview::Unavailable("harness_not_installed"))
@@ -1251,7 +1290,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "action": "resident.apply",
                 "project": assigned_proj,
                 "expected_instance": uid,
-                "version": state["version"],
+                "version": post_role_ver,
                 "preview": preview_res["preview"],
                 "changes": preview_req["changes"],
             });
@@ -1705,6 +1744,107 @@ pub(super) fn finish(
     }
 
     if !req["person_done"].is_object() {
+        // Crash recovery for `resident_hire` if `person_hire_db` already committed.
+        if action == "resident_hire" {
+            if let Some(db_step) = step(tx, id, "person_hire_db")? {
+                let agent_id = field(&e["person"], "id")?;
+                let proj = field(&e["target"], "project")?;
+                let uid = field(&e["target"], "instance")?;
+                if let Some(live) = Store::query_agent(tx, agent_id)? {
+                    if live.project_name.as_deref() == Some(proj) {
+                        if live.lifecycle_status == "starting" {
+                            return Ok(Some(ControlOutcome::plain(json!({
+                                "person_job": {
+                                    "request_id": id,
+                                    "action": "resident_hire",
+                                    "agent_id": e["person"]["id"],
+                                    "project": e["target"]["project"],
+                                    "expected_instance": e["target"]["instance"],
+                                    "expected_status": e["target"]["status"],
+                                    "expected_members_count": e["target"]["members_count"],
+                                    "role": e["resident"]["role"],
+                                    "is_leader": e["resident"]["is_leader"] == true,
+                                    "harness": e["resident"]["harness"],
+                                    "model": e["resident"]["model"],
+                                    "sub_model": e["resident"]["sub_model"],
+                                    "seat_preference": e["seat_preference"],
+                                }
+                            }))));
+                        }
+                        let step_val = json!({
+                            "kind": "person",
+                            "action": "resident_hire",
+                            "agent": live.id,
+                            "identity": live.identity,
+                            "name": live.display_name,
+                            "project": proj,
+                            "instance": uid,
+                            "role": db_step["role"],
+                            "is_leader": db_step["is_leader"] == true,
+                            "harness": live.harness,
+                            "model": live.model,
+                            "sub_model": live.sub_model,
+                            "status": live.lifecycle_status,
+                        });
+                        register(tx, id, "person", &step_val)?;
+                        return Ok(Some(ControlOutcome::plain(step_val)));
+                    }
+                }
+            }
+        }
+        // Crash recovery for `resident_restart` if `person_restart_started` already committed.
+        if action == "resident_restart" {
+            if let Some(started) = step(tx, id, "person_restart_started")? {
+                let agent_id = field(&e["person"], "id")?;
+                let proj = field(&e["target"], "project")?;
+                let uid = field(&e["target"], "instance")?;
+                if let Some(live) = Store::query_agent(tx, agent_id)? {
+                    if live.project_name.as_deref() == Some(proj) {
+                        let prev_ms = started["before_updated_ms"].as_i64().unwrap_or(0);
+                        let prev_st = started["before_status"].as_str().unwrap_or("");
+                        if live.updated_ms > prev_ms || live.lifecycle_status != prev_st {
+                            let step_val = json!({
+                                "kind": "person",
+                                "action": "resident_restart",
+                                "agent": live.id,
+                                "identity": live.identity,
+                                "name": live.display_name,
+                                "project": proj,
+                                "instance": uid,
+                                "before_status": e["before_status"],
+                                "status": live.lifecycle_status,
+                            });
+                            register(tx, id, "person", &step_val)?;
+                            return Ok(Some(ControlOutcome::plain(step_val)));
+                        }
+                        return Ok(Some(ControlOutcome::plain(json!({
+                            "person_job": {
+                                "request_id": id,
+                                "action": "resident_restart",
+                                "agent_id": e["person"]["id"],
+                                "project": e["target"]["project"],
+                                "expected_instance": e["target"]["instance"],
+                                "before_status": e["before_status"],
+                            }
+                        }))));
+                    }
+                }
+            }
+        }
+        // Crash recovery for `resident_kill` if DB deletion committed (`person_kill_db`)
+        // before credentials removal & memory purge finished.
+        if action == "resident_kill" && step(tx, id, "person_kill_db")?.is_some() {
+            return Ok(Some(ControlOutcome::plain(json!({
+                "person_job": {
+                    "request_id": id,
+                    "action": "resident_kill",
+                    "agent_id": e["person"]["id"],
+                    "name": e["person"]["name"],
+                    "expected_identity": e["person"]["identity"],
+                    "expected_revision": e["person_revision"],
+                }
+            }))));
+        }
         // Crash recovery for `resident_switch` if `role_receipts` already committed.
         if action == "resident_switch" && database::has_table(tx, "role_receipts")? {
             let uid = field(&e["target"], "instance")?;

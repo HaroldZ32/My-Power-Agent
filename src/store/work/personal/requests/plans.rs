@@ -2030,13 +2030,18 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                                     reasons.push("resident_lifecycle_status_changed");
                                 }
                             }
+                            let res_obj = receipt["result"].as_object();
+                            let harness_drifted = receipt["result"]["harness"].is_string()
+                                && json!(live_agent.harness) != receipt["result"]["harness"];
+                            let model_drifted = res_obj.is_some_and(|m| m.contains_key("model"))
+                                && json!(live_agent.model) != receipt["result"]["model"];
+                            let sub_model_drifted = res_obj
+                                .is_some_and(|m| m.contains_key("sub_model"))
+                                && json!(live_agent.sub_model) != receipt["result"]["sub_model"];
                             if matches!(
                                 e["action"].as_str(),
                                 Some("resident_hire" | "resident_switch")
-                            ) && ((receipt["result"]["harness"].is_string()
-                                && json!(live_agent.harness) != receipt["result"]["harness"])
-                                || (!receipt["result"]["model"].is_null()
-                                    && json!(live_agent.model) != receipt["result"]["model"]))
+                            ) && (harness_drifted || model_drifted || sub_model_drifted)
                             {
                                 changed = true;
                                 reasons.push("resident_runtime_changed");
@@ -2497,7 +2502,9 @@ pub(in crate::store::work) fn perform(
             return Ok(done);
         }
         if let Some(mut done) = person::finish(tx, &r, req)? {
-            complete(tx, &r, &mut done, req["resume"] == true)?;
+            if !done.value["person_job"].is_object() {
+                complete(tx, &r, &mut done, req["resume"] == true)?;
+            }
             return Ok(done);
         }
     }

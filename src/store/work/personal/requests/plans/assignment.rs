@@ -493,51 +493,79 @@ fn resolve_delegation_pool_entry(
         if let Ok((view, _)) = crate::store::work::personal::profile::selected(db, &contact.address)
         {
             if view["origin"] == "person" && view["binding"].is_object() {
-                let b_id = view["binding"]["profile_id"].as_str().unwrap_or_default();
-                let b_rev = view["binding"]["revision"].as_i64().unwrap_or(1);
-                if let Some(pr) = profiles
-                    .iter()
-                    .find(|pr| pr["profile_id"].as_str() == Some(b_id) && pr["disabled"] != true)
-                {
-                    let h = pr["harness"].as_str().unwrap_or_default();
-                    if explicit_harness.is_none_or(|wh| wh == h)
-                        && (installed.is_empty() || installed.contains(&h))
-                    {
-                        return Ok(Ok(json!({
-                            "agent": pid,
-                            "harness": h,
-                            "profile_id": b_id,
-                            "revision": b_rev,
-                        })));
+                match models::Binding::from_request(&view["binding"])?.resolve(db) {
+                    Ok(seat) => {
+                        let seat_val = json!(seat);
+                        if explicit_harness.is_none_or(|wh| wh == seat.harness)
+                            && (installed.is_empty() || installed.contains(&seat.harness.as_str()))
+                            && (seat.source_ref.is_none()
+                                || staffing::alias(env, &seat_val).is_some())
+                        {
+                            return Ok(Ok(json!({
+                                "agent": pid,
+                                "harness": seat.harness,
+                                "profile_id": view["binding"]["profile_id"],
+                                "revision": view["binding"]["revision"],
+                            })));
+                        }
                     }
+                    Err(e @ Error::Storage(_)) => return Err(e),
+                    Err(_) => {}
                 }
             }
         }
     }
 
-    for def in defaults {
-        let is_proj_member = def["instance"].as_str() == Some(uid)
-            && matches!(def["role"].as_str(), Some("member" | ""));
-        let is_global = def["instance"].is_null() && def["role"].as_str().unwrap_or("").is_empty();
-        if !is_proj_member && !is_global {
-            continue;
-        }
-        let h = def["harness"].as_str().unwrap_or_default();
-        if explicit_harness.is_some_and(|wh| wh != h) {
-            continue;
-        }
-        if !installed.is_empty() && !installed.contains(&h) {
-            continue;
-        }
-        if let Some(b_id) = def["profile_id"].as_str() {
-            if profiles
-                .iter()
-                .any(|pr| pr["profile_id"].as_str() == Some(b_id) && pr["disabled"] != true)
-            {
+    let harness_order: Vec<Option<&str>> = if let Some(wh) = explicit_harness {
+        vec![Some(wh)]
+    } else if !installed.is_empty() {
+        installed.iter().copied().map(Some).collect()
+    } else {
+        vec![None]
+    };
+    for project_tier in [true, false] {
+        for want_h in &harness_order {
+            for def in defaults {
+                let matches_tier = if project_tier {
+                    def["instance"].as_str() == Some(uid) && def["role"].as_str() == Some("member")
+                } else {
+                    def["instance"].as_str().unwrap_or("").is_empty()
+                        && def["role"].as_str().unwrap_or("").is_empty()
+                };
+                if !matches_tier {
+                    continue;
+                }
+                if let Some(wh) = want_h {
+                    if def["harness"].as_str() != Some(*wh) {
+                        continue;
+                    }
+                }
+                if !def["profile_id"].is_string() || !def["revision"].is_i64() {
+                    continue;
+                }
+                let binding = json!({
+                    "profile_id": def["profile_id"],
+                    "revision": def["revision"],
+                });
+                let seat = match models::Binding::from_request(&binding)?.resolve(db) {
+                    Ok(s) => s,
+                    Err(e @ Error::Storage(_)) => return Err(e),
+                    Err(_) => continue,
+                };
+                let seat_val = json!(seat);
+                if explicit_harness.is_some_and(|wh| wh != seat.harness) {
+                    continue;
+                }
+                if !installed.is_empty() && !installed.contains(&seat.harness.as_str()) {
+                    continue;
+                }
+                if seat.source_ref.is_some() && staffing::alias(env, &seat_val).is_none() {
+                    continue;
+                }
                 return Ok(Ok(json!({
                     "agent": pid,
-                    "harness": h,
-                    "profile_id": b_id,
+                    "harness": seat.harness,
+                    "profile_id": def["profile_id"],
                     "revision": def["revision"],
                 })));
             }

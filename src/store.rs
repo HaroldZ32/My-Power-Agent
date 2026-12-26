@@ -538,6 +538,7 @@ pub enum ControlCommand {
         agent_id: String,
         project_name: String,
         restored_leader_id: Option<String>,
+        chat_request_id: Option<String>,
     },
     SwitchAgent {
         agent_id: String,
@@ -707,6 +708,12 @@ pub enum ControlCommand {
     },
     ResolveAgentWorkspace {
         id: String,
+    },
+    ChatPlanStep {
+        request_id: String,
+        step: String,
+        write: Option<Value>,
+        delete: bool,
     },
 }
 
@@ -2957,6 +2964,21 @@ impl Store {
                 let tx = self.db.transaction()?;
                 if let Some(ref req_id) = chat_request_id {
                     work::personal::verify_executing_chat_plan(&tx, req_id)?;
+                    if let Some(saved_db) =
+                        work::personal::read_chat_plan_step(&tx, req_id, "person_kill_db")?
+                    {
+                        if Self::query_agent(&tx, &id)?.is_none() {
+                            tx.commit()?;
+                            self.roster.remove(&id);
+                            return Ok(ControlOutcome::plain(json!({
+                                "killed": true,
+                                "agent_id": id,
+                                "credentials_path": saved_db["credentials_path"],
+                                "identity": saved_db["identity"],
+                                "name": saved_db["name"],
+                            })));
+                        }
+                    }
                 }
                 let agent = Self::query_agent(&tx, &id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
@@ -2979,26 +3001,29 @@ impl Store {
                 if work::has_seat(&tx, &id)? {
                     return conflict("agent_has_work_seat");
                 }
+                let creds_path = agent.credentials_path.clone();
+                let ident = agent.identity.clone();
+                let disp_name = agent.display_name.clone();
                 tx.execute("DELETE FROM session_nonces WHERE agent_id = ?1", [&id])?;
                 tx.execute("DELETE FROM person_profiles WHERE agent=?1", [&id])?;
                 tx.execute("DELETE FROM agents WHERE id = ?1", [&id])?;
                 if let Some(ref req_id) = chat_request_id {
-                    let step_val = json!({
-                        "kind": "person",
-                        "action": "resident_kill",
+                    let db_step = json!({
                         "agent": id,
-                        "identity": agent.identity,
-                        "name": agent.display_name,
-                        "status": "killed",
-                        "killed": true,
+                        "identity": ident,
+                        "name": disp_name,
+                        "credentials_path": creds_path,
                     });
-                    work::personal::record_chat_plan_step(&tx, req_id, "person", &step_val)?;
+                    work::personal::record_chat_plan_step(&tx, req_id, "person_kill_db", &db_step)?;
                 }
                 tx.commit()?;
                 self.roster.remove(&id);
                 Ok(ControlOutcome::plain(json!({
                     "killed": true,
                     "agent_id": id,
+                    "credentials_path": creds_path,
+                    "identity": ident,
+                    "name": disp_name,
                 })))
             }
             ControlCommand::CreateProject {
@@ -3504,6 +3529,17 @@ impl Store {
                 let tx = self.db.transaction()?;
                 if let Some(ref req_id) = chat_request_id {
                     work::personal::verify_executing_chat_plan(&tx, req_id)?;
+                    if work::personal::read_chat_plan_step(&tx, req_id, "person_hire_db")?.is_some()
+                    {
+                        if let Some(existing) = Self::query_agent(&tx, &agent_id)? {
+                            if existing.project_name.as_deref() == Some(project_name.as_str()) {
+                                tx.commit()?;
+                                return Ok(ControlOutcome::plain(
+                                    serde_json::to_value(&existing).unwrap_or(Value::Null),
+                                ));
+                            }
+                        }
+                    }
                 }
                 let agent = Self::query_agent(&tx, &agent_id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
@@ -3580,6 +3616,18 @@ impl Store {
                 )?;
                 let updated = Self::query_agent(&tx, &agent_id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                if let Some(ref req_id) = chat_request_id {
+                    let db_step = json!({
+                        "agent": updated.id,
+                        "identity": updated.identity,
+                        "name": updated.display_name,
+                        "project": project_name,
+                        "instance": cur_uid,
+                        "role": role,
+                        "is_leader": is_leader,
+                    });
+                    work::personal::record_chat_plan_step(&tx, req_id, "person_hire_db", &db_step)?;
+                }
                 tx.commit()?;
                 Ok(ControlOutcome {
                     value: serde_json::to_value(&updated).unwrap_or(Value::Null),
@@ -3601,11 +3649,15 @@ impl Store {
                 agent_id,
                 project_name,
                 restored_leader_id,
+                chat_request_id,
             } => {
                 validate_ai_agent_id(&agent_id)?;
                 validate_project_name(&project_name)?;
                 let now = now_ms();
                 let tx = self.db.transaction()?;
+                if let Some(ref req_id) = chat_request_id {
+                    work::personal::delete_chat_plan_step(&tx, req_id, "person_hire_db")?;
+                }
                 tx.execute(
                     "DELETE FROM project_members WHERE agent_id = ?1 AND project_name = ?2",
                     params![agent_id, project_name],
@@ -4556,6 +4608,28 @@ impl Store {
                         "workspace_path": null,
                     }))),
                 }
+            }
+            ControlCommand::ChatPlanStep {
+                request_id,
+                step,
+                write,
+                delete,
+            } => {
+                let tx = self.db.transaction()?;
+                if delete {
+                    work::personal::delete_chat_plan_step(&tx, &request_id, &step)?;
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(json!({"deleted": true})));
+                }
+                if let Some(ref body) = write {
+                    work::personal::verify_executing_chat_plan(&tx, &request_id)?;
+                    work::personal::record_chat_plan_step(&tx, &request_id, &step, body)?;
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(json!({"saved": true})));
+                }
+                let val = work::personal::read_chat_plan_step(&tx, &request_id, &step)?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(json!({"step": val})))
             }
         }
     }

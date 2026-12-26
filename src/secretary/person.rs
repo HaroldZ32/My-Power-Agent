@@ -325,7 +325,10 @@ impl ControlPlaneHandle {
                     .as_str()
                     .ok_or_else(|| invalid("invalid_project"))?;
                 let restarted = self
-                    .restart_agent_locked(agent_id, Some((project, expected_instance)))
+                    .restart_agent_locked(
+                        agent_id,
+                        Some((project, expected_instance, req_id, &job["before_status"])),
+                    )
                     .await?;
                 if restarted.project_name.as_deref() != Some(project) {
                     return Err(conflict("agent_project_changed"));

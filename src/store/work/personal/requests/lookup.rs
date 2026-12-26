@@ -1502,19 +1502,9 @@ impl Call<'_> {
                 [],
                 |r| r.get(0),
             )?;
-            let mut active = Value::Null;
-            if database::has_table(self.db, "staffing_delegations")? {
-                if let Some((raw, deadline)) = self
-                    .db
-                    .query_row(
-                        "SELECT body, expires_ms FROM staffing_delegations WHERE uid=?1 AND state='active'",
-                        [uid],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
-                    )
-                    .optional()?
-                {
-                    let mut d = sanitize_del(stored_json(raw)?);
-                    let now = now_ms();
+            let now = now_ms();
+            let annotate_del = |mut d: Value, state_col: &str, deadline: i64| -> Value {
+                if state_col == "active" {
                     let stale_reason = if now >= deadline || d["deadline_ms"] != json!(deadline) {
                         Some("expired")
                     } else if mgr["agent"] != d["agent"]
@@ -1526,9 +1516,9 @@ impl Call<'_> {
                     } else if d["policy_version"] != json!(svc_ver) {
                         Some("manager_configuration_changed")
                     } else if d["leader"] != json!(board.leader)
-                        || d["leader"]
-                            .as_str()
-                            .is_some_and(|lid| d["leader_appointment"] != json!(board.appointments.get(lid)))
+                        || d["leader"].as_str().is_some_and(|lid| {
+                            d["leader_appointment"] != json!(board.appointments.get(lid))
+                        })
                     {
                         Some("leader_changed")
                     } else {
@@ -1539,19 +1529,43 @@ impl Call<'_> {
                         d["stale_reason"] = json!(why);
                     } else {
                         d["effective"] = json!(true);
-                        active = d;
                     }
+                } else {
+                    d["effective"] = json!(false);
                 }
-            }
+                d
+            };
+            let mut active = Value::Null;
             let mut history = Vec::new();
             let mut decisions = Vec::new();
             if database::has_table(self.db, "staffing_delegations")? {
+                if let Some((raw, deadline)) = self
+                    .db
+                    .query_row(
+                        "SELECT body, expires_ms FROM staffing_delegations WHERE uid=?1 AND state='active'",
+                        [uid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?
+                {
+                    let d = annotate_del(sanitize_del(stored_json(raw)?), "active", deadline);
+                    if d["effective"] == true {
+                        active = d;
+                    }
+                }
                 let mut st = self.db.prepare(
-                    "SELECT body FROM staffing_delegations WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC LIMIT 48",
+                    "SELECT state, expires_ms, body FROM staffing_delegations WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC LIMIT 48",
                 )?;
-                let rows = st.query_map([uid], |r| stored_json(r.get(0)?))?;
+                let rows = st.query_map([uid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        stored_json(r.get(2)?)?,
+                    ))
+                })?;
                 for r in rows {
-                    history.push(sanitize_del(r?));
+                    let (st_col, exp_ms, body) = r?;
+                    history.push(annotate_del(sanitize_del(body), &st_col, exp_ms));
                 }
             }
             if database::has_table(self.db, "staffing_decisions")? {
@@ -2815,19 +2829,24 @@ fn versions_fingerprint(
 }
 
 fn delegations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
+    let now = now_ms();
     let mgr = director::appointment(db)?;
+    let mgr_live =
+        mgr["agent"].is_string() && mgr["policy"]["expires_ms"].as_i64().unwrap_or(0) > now;
     let svc_ver: i64 = db.query_row(
         "SELECT version FROM secretary_service WHERE slot=1",
         [],
         |r| r.get(0),
     )?;
-    let dels: Vec<(String, String, i64, String)> =
+    let dels: Vec<(String, String, i64, bool, String)> =
         if database::has_table(db, "staffing_delegations")? {
             let mut s = db.prepare_cached(
             "SELECT id, state, expires_ms, body FROM staffing_delegations WHERE uid=?1 ORDER BY id",
         )?;
-            let mapped =
-                s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let mapped = s.query_map([uid], |r| {
+                let exp: i64 = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, exp, exp > now, r.get(3)?))
+            })?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         } else {
             Vec::new()
@@ -2843,7 +2862,19 @@ fn delegations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result
     };
     let needs = shortages::list(db, uid)?;
     Ok(sha256_hex(
-        &json!([uid, board_ver, mgr["epoch"], svc_ver, dels, decs, needs]).to_string(),
+        &json!([
+            uid,
+            board_ver,
+            mgr["agent"],
+            mgr["epoch"],
+            mgr["policy"],
+            mgr_live,
+            svc_ver,
+            dels,
+            decs,
+            needs
+        ])
+        .to_string(),
     ))
 }
 
