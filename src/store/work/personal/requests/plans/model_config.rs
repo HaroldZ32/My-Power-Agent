@@ -1358,6 +1358,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
 
             let mut role_apply_req = Value::Null;
             let mut role_effect = Value::Null;
+            let mut create_profile_spec = Value::Null;
             if let Some(role) = role_opt {
                 let clear = flag(a, "clear")?;
                 if clear && role == "secretary" {
@@ -1386,6 +1387,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     })
                 } else {
                     let old_seat = &svc_policy[role];
+                    let svc_state = roles::preview_request(
+                        db,
+                        &json!({"action": "service.list"}),
+                        &installed(env),
+                    )?;
                     let h = if a.get("harness").is_some() {
                         models::harness(a)?
                     } else if let Some(oh) = old_seat["harness"].as_str() {
@@ -1396,6 +1402,80 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     if !is_installed(env, &h) {
                         return Ok(Preview::Unavailable("host_not_installed"));
                     }
+                    let old_prof = old_seat["profile_id"].as_str().and_then(|pid| {
+                        models::lookup_profile(db, pid, old_seat["revision"].as_i64())
+                            .ok()
+                            .flatten()
+                    });
+                    let old_source_ref = old_prof
+                        .as_ref()
+                        .and_then(|p| p.source_ref.as_ref())
+                        .map(|s| json!(s))
+                        .unwrap_or(Value::Null);
+                    let had_source_pref =
+                        !svc_state["preferences"][role][&h]["source_ref"].is_null();
+                    let had_prior_effort = old_seat["effort"].is_string()
+                        || svc_state["preferences"][role][&h]["effort"].is_string();
+
+                    let req_acc = a
+                        .get("account")
+                        .filter(|v| !v.is_null())
+                        .map(|_| field(a, "account"))
+                        .transpose()?;
+                    let (target_source_ref, target_account, was_profile_bound) = if let Some(
+                        want_acc,
+                    ) = req_acc
+                    {
+                        match resolve_source_by_alias(env, &h, Some(want_acc), None)? {
+                            Ok((src, acc)) => {
+                                let same_src = old_seat["harness"].as_str() == Some(h.as_str())
+                                    && src == old_source_ref;
+                                (src, acc, same_src && old_seat["profile_id"].is_string())
+                            }
+                            Err(stop) => return Ok(stop),
+                        }
+                    } else if old_seat.is_object()
+                        && old_seat["harness"].as_str() == Some(h.as_str())
+                    {
+                        if !old_source_ref.is_null() {
+                            if !source_still_available(env, &h, &old_source_ref) {
+                                return Ok(Preview::Unavailable("model_source_unavailable"));
+                            }
+                            let acc = platform_sources(env)
+                                .iter()
+                                .find(|s| s["source_ref"] == old_source_ref)
+                                .and_then(|s| s["alias"].as_str())
+                                .unwrap_or("source")
+                                .to_owned();
+                            (old_source_ref.clone(), acc, true)
+                        } else {
+                            (
+                                Value::Null,
+                                "host login".to_owned(),
+                                old_seat["profile_id"].is_string(),
+                            )
+                        }
+                    } else if old_seat.is_object() {
+                        let avail_sources: Vec<String> = platform_sources(env)
+                            .iter()
+                            .filter(|s| {
+                                s["harness"].as_str() == Some(h.as_str()) && s["available"] == true
+                            })
+                            .map(|s| format!("{} · {h}", s["alias"].as_str().unwrap_or("source")))
+                            .collect();
+                        if !avail_sources.is_empty() {
+                            let mut choices = avail_sources;
+                            choices.push(format!("host login · {h}"));
+                            return clarify(
+                                    "Migrating service role harness; choose target account or profile · 迁移服务角色宿主需明确选择账号或实例",
+                                    choices,
+                                );
+                        }
+                        (Value::Null, "host login".to_owned(), false)
+                    } else {
+                        (Value::Null, "host login".to_owned(), false)
+                    };
+
                     let next_m: Option<String> = if flag(a, "reset_model")? {
                         None
                     } else if let Some(raw_m) = a
@@ -1415,6 +1495,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             && prior["effect"]["role_effect"]["new"]["harness"].as_str()
                                 == Some(h.as_str())
                             && is_installed(env, &h)
+                            && source_still_available(env, &h, &target_source_ref)
                             && prior["effect"]["role_effect"]["new"]["model"].is_string()
                         {
                             prior["effect"]["role_effect"]["new"]["model"]
@@ -1424,8 +1505,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             match verify_or_match_model(
                                 env,
                                 &h,
-                                "host login",
-                                &Value::Null,
+                                &target_account,
+                                &target_source_ref,
                                 raw_m.trim(),
                                 role,
                                 "service",
@@ -1434,16 +1515,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 Err(stop) => return Ok(stop),
                             }
                         }
-                    } else {
+                    } else if old_seat["harness"].as_str() == Some(h.as_str()) {
                         old_seat["model"].as_str().map(str::to_owned)
+                    } else {
+                        None
                     };
-                    let mut item = json!({
-                        "agent": role,
-                        "harness": h,
-                        "model": next_m,
-                    });
-                    if flag(a, "reset_effort")? {
-                        item["effort"] = Value::Null;
+
+                    let next_eff: Option<String> = if flag(a, "reset_effort")? {
+                        None
                     } else if let Some(raw_e) = a
                         .get("effort")
                         .filter(|v| !v.is_null())
@@ -1451,27 +1530,104 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         .transpose()?
                     {
                         if people::fold(raw_e.trim()) == "default" {
-                            item["effort"] = Value::Null;
+                            None
                         } else {
-                            item["effort"] = json!(raw_e.trim());
+                            let e_str = raw_e.trim();
+                            if models::effort(&h, next_m.as_deref(), &json!(e_str)).is_err() {
+                                return Ok(Preview::Unavailable("effort_unsupported"));
+                            }
+                            Some(e_str.to_owned())
                         }
                     } else if let Some(old_e) = old_seat["effort"].as_str() {
                         if next_m.is_some()
                             && models::effort(&h, next_m.as_deref(), &json!(old_e)).is_ok()
                         {
-                            item["effort"] = json!(old_e);
+                            Some(old_e.to_owned())
                         } else {
                             return Ok(Preview::Unavailable("reselect_effort"));
                         }
+                    } else {
+                        None
+                    };
+
+                    if target_source_ref.is_null() && !was_profile_bound {
+                        let mut item = json!({
+                            "agent": role,
+                            "harness": h,
+                            "model": next_m,
+                        });
+                        if let Some(ref e_str) = next_eff {
+                            item["effort"] = json!(e_str);
+                        } else if flag(a, "reset_effort")? || had_prior_effort {
+                            item["effort"] = Value::Null;
+                        }
+                        if item.get("effort").is_some() && had_source_pref {
+                            item["host_login"] = json!(true);
+                        }
+                        item
+                    } else {
+                        let saved_match = profiles.iter().find(|p| {
+                            p["disabled"] != true
+                                && p["harness"].as_str() == Some(h.as_str())
+                                && p["source_ref"] == target_source_ref
+                                && p["model"].as_str() == next_m.as_deref()
+                                && p["effort"].as_str() == next_eff.as_deref()
+                        });
+                        if let Some(sp) = saved_match {
+                            json!({
+                                "agent": role,
+                                "profile_id": sp["profile_id"],
+                                "revision": sp["revision"],
+                            })
+                        } else {
+                            let key = sha256_hex(
+                                &json!([
+                                    call.key(),
+                                    call.args,
+                                    role,
+                                    h,
+                                    next_m,
+                                    target_source_ref,
+                                    next_eff
+                                ])
+                                .to_string(),
+                            );
+                            let slug = format!("svc-{}", &key[..16]);
+                            let mut spec = json!({
+                                "action": "create",
+                                "version": ver,
+                                "profile_id": slug,
+                                "name": slug,
+                                "request_id": format!("{slug}-save"),
+                                "harness": h,
+                                "model": next_m,
+                            });
+                            if !target_source_ref.is_null() {
+                                spec["source_ref"] = target_source_ref;
+                            }
+                            if let Some(ref e_str) = next_eff {
+                                spec["effort"] = json!(e_str);
+                            }
+                            create_profile_spec = spec.clone();
+                            json!({
+                                "agent": role,
+                                "profile_id": slug,
+                                "revision": 1,
+                            })
+                        }
                     }
-                    item
                 };
                 let preview_req = json!({
                     "action": "service.preview",
                     "version": svc_ver,
                     "changes": [change_item],
                 });
-                let preview_res = roles::preview_request(db, &preview_req, &installed(env))?;
+                let preview_res = dry_run(db, || {
+                    if create_profile_spec.is_object() {
+                        models::write_model(db, &create_profile_spec)?;
+                    }
+                    roles::preview_request(db, &preview_req, &installed(env))
+                })?;
                 role_effect = preview_res["effects"][0].clone();
                 role_apply_req = json!({
                     "action": "service.apply",
@@ -1481,7 +1637,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 });
             }
 
-            Ok(Preview::Plan(json!({
+            let mut plan_obj = json!({
                 "kind": "model_config",
                 "action": "service_set",
                 "config_scope": "service_role",
@@ -1495,7 +1651,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "after_session": true,
                 "effective_when": "next_service_session_does_not_interrupt_current_turn",
                 "local_retained": local_retained_summary(),
-            })))
+            });
+            if create_profile_spec.is_object() {
+                plan_obj["catalog_version"] = json!(ver);
+                plan_obj["create_profile"] = create_profile_spec;
+            }
+            Ok(Preview::Plan(plan_obj))
         }
 
         _ => invalid("invalid_model_config_action"),
@@ -1600,6 +1761,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
             let mut cur_ver = e["service_version"]
                 .as_i64()
                 .ok_or_else(|| Error::Request("invalid_service_version".into()))?;
+            if e["create_profile"].is_object() {
+                models::write_model(tx, &e["create_profile"])?;
+            }
             if e["role_apply"].is_object() {
                 let mut apply_req = e["role_apply"].clone();
                 apply_req["version"] = json!(cur_ver);

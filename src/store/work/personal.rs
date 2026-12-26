@@ -10788,5 +10788,81 @@ mod tests {
             tx.commit().unwrap();
             assert_eq!(out["state"], "done");
         }
+
+        // 7. Codex PR #233 round-2 P2 regressions:
+        //    (a) `chat_staffing` with `model: "GLM5.3 Flash"` ignores a saved profile whose display
+        //        name is `"GLM5.3 Flash"` when its underlying `model` is `"fixture/glm-5.4"`,
+        //        falling through to discovery and matching `"fixture/glm-5.3-flash"`.
+        //    (b) `chat_lookup(view="models", profile="BaseP1")` resolves display names across
+        //        `appointments_in_use` and `profile_references`, not just `saved_profiles`.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "misleading-staff-prof",
+                "name": "GLM5.3 Flash",
+                "harness": "pi",
+                "model": "fixture/glm-5.4",
+                "request_id": "m67-seed-misleading-staff"
+            }),
+        )
+        .unwrap();
+        let staff_flash = run_tool(
+            &mut s,
+            "m67-staff-ignore-misleading-name",
+            "给 alpha 招一人用 GLM5.3 Flash",
+            "chat_staffing",
+            json!({"mode": "hire", "project": "alpha", "count": 1, "harness": "pi", "model": "GLM5.3 Flash"}),
+        );
+        assert_eq!(staff_flash["state"], "waiting", "{staff_flash}");
+        let staff_flash_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": staff_flash["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            staff_flash_card["effect"]["create_profiles"][0]["model"],
+            "fixture/glm-5.3-flash"
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": staff_flash["request"], "revision": staff_flash["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        {
+            let tx = s.db.transaction().unwrap();
+            let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p_tx).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "join",
+                    "agent": "8382",
+                    "harness": "pi",
+                    "profile_id": "base-p1",
+                    "revision": 1,
+                    "expected_instance": alpha_uid,
+                    "version": v,
+                    "request_id": "m67-bind-8382-basep1"
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let by_name = run_tool(
+            &mut s,
+            "m67-models-filter-by-display-name",
+            "按名称 BaseP1 查询模型使用情况",
+            "chat_lookup",
+            json!({"view": "models", "profile": "BaseP1", "discover": false}),
+        );
+        assert_eq!(by_name["appointments_total"], 1, "{by_name}");
+        assert_eq!(by_name["appointments_in_use"][0]["person_id"], "8382");
+        assert_eq!(by_name["appointments_in_use"][0]["profile_id"], "base-p1");
     }
 }

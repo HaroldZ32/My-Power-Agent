@@ -633,6 +633,18 @@ impl Call<'_> {
         let ver = models::version(self.db)?;
         let catalog = models::list(self.db, ver)?;
         let all_profiles = catalog["profiles"].as_array().cloned().unwrap_or_default();
+        let matched_profile_ids: Option<BTreeSet<String>> = profile_filter.map(|want_prof| {
+            all_profiles
+                .iter()
+                .filter(|p| {
+                    p["profile_id"].as_str() == Some(want_prof)
+                        || p["name"]
+                            .as_str()
+                            .is_some_and(|n| people::fold(n) == people::fold(want_prof))
+                })
+                .filter_map(|p| p["profile_id"].as_str().map(str::to_owned))
+                .collect()
+        });
         let verified_idx = load_verified_runtime_records(self.db, platform)?;
         let mut max_verified_ms: Option<i64> = None;
         let mut bump_verified = |t: Option<i64>| {
@@ -646,8 +658,8 @@ impl Call<'_> {
         for p in &all_profiles {
             let pid = p["profile_id"].as_str().unwrap_or_default();
             let pname = p["name"].as_str().unwrap_or_default();
-            if let Some(want_prof) = profile_filter {
-                if pid != want_prof && people::fold(pname) != people::fold(want_prof) {
+            if let Some(ref ids) = matched_profile_ids {
+                if !ids.contains(pid) {
                     continue;
                 }
             }
@@ -727,8 +739,8 @@ impl Call<'_> {
                 }
                 let prof_id = rt["profile_id"].as_str();
                 let prof_rev = rt["profile_revision"].as_i64();
-                if let Some(want_prof) = profile_filter {
-                    if prof_id != Some(want_prof) {
+                if let Some(ref ids) = matched_profile_ids {
+                    if prof_id.is_none_or(|id| !ids.contains(id)) {
                         continue;
                     }
                 }
@@ -1226,20 +1238,12 @@ impl Call<'_> {
             .cloned()
             .collect();
         let org_chat = profile::record(self.db, "organization")?;
-        let profile_references = if let Some(want_prof) = profile_filter {
-            let target_id = all_profiles
-                .iter()
-                .find(|p| {
-                    p["profile_id"].as_str() == Some(want_prof)
-                        || p["name"]
-                            .as_str()
-                            .is_some_and(|n| people::fold(n) == people::fold(want_prof))
-                })
-                .and_then(|p| p["profile_id"].as_str());
-            match target_id {
-                Some(pid) => Some(models::profile_references(self.db, pid)?),
-                None => Some(Vec::new()),
+        let profile_references = if let Some(ref ids) = matched_profile_ids {
+            let mut refs = Vec::new();
+            for pid in ids {
+                refs.extend(models::profile_references(self.db, pid)?);
             }
+            Some(refs)
         } else {
             None
         };

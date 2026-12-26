@@ -2,8 +2,7 @@
 //! catalogue and transactional team writer as the manual workflow.
 use super::super::lookup::models_view::{
     build_discovery_plan_for, candidate_ref, check_effort, is_installed, match_tier,
-    match_tier_with_aliases, normalize_reason, source_incomplete, source_still_available,
-    EffortCheck,
+    normalize_reason, source_incomplete, source_still_available, EffortCheck,
 };
 use super::*;
 
@@ -191,10 +190,7 @@ impl Profiles<'_> {
                 }
                 let prov = sel.split_once('/').map(|(p, _)| p);
                 let bare = sel.split_once('/').map(|(_, id)| id);
-                let pname = b["name"].as_str().filter(|s| !s.is_empty());
-                let aliases: Vec<&str> = pname.into_iter().collect();
-                let Some(t) = match_tier_with_aliases(want_model, prov, bare, None, &aliases, sel)
-                else {
+                let Some(t) = match_tier(want_model, prov, bare, None, sel) else {
                     continue;
                 };
                 t

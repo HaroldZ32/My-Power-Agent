@@ -211,6 +211,14 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                     lines.push(format!("  → {}", tr("Cleared", "已清空角色宿主绑定")));
                 }
             }
+            if e["create_profile"].is_object() {
+                lines.push(format!(
+                    "  {} {} ({})",
+                    tr("Save new profile", "新建模型实例"),
+                    label(&e["create_profile"]["name"]),
+                    label(&e["create_profile"]["profile_id"]),
+                ));
+            }
             if e["has_timezone_update"] == true {
                 lines.push(format!(
                     "  {} {} → {}",

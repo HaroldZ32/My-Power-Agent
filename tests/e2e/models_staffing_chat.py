@@ -784,6 +784,12 @@ def verify_d6_model_config_lifecycle():
                         model="fixture/glm-5.4",
                         timezone="UTC+08:00",
                     )
+                if api.step == "cfg_service_keep_account":
+                    return "chat_model_config", dict(
+                        action="service_set",
+                        service_role="manager",
+                        model="fixture/glm-5.4-pro",
+                    )
                 return "IDLE"
 
             api = setup_empty_catalog(
@@ -887,6 +893,44 @@ def verify_d6_model_config_lifecycle():
                 svc = lab.api("secretary", action="status")["policy"]
                 assert svc["timezone"] == "UTC+08:00"
                 assert svc["manager"]["model"] == "fixture/glm-5.4"
+
+                # Bind manager to a private-source profile ("desk") and verify a model-only
+                # service_set preserves the private "desk" source_ref instead of dropping to host login!
+                cat_v = lab.api("models", action="list")["version"]
+                lab.api(
+                    "models",
+                    action="create",
+                    request_id=nonce(),
+                    version=cat_v,
+                    profile_id="mgr-desk-v1",
+                    name="MgrDeskV1",
+                    harness="pi",
+                    model="fixture/glm-5.3-pro",
+                    effort="low",
+                    source_ref=lab.refs["desk"],
+                )
+                svc_v = lab.api("models", action="service.list")["version"]
+                prev_mgr = lab.api(
+                    "models",
+                    action="service.preview",
+                    version=svc_v,
+                    changes=[dict(agent="manager", profile_id="mgr-desk-v1", revision=1)],
+                )
+                lab.api(
+                    "models",
+                    action="service.apply",
+                    request_id=nonce(),
+                    version=svc_v,
+                    preview=prev_mgr["preview"],
+                    changes=[dict(agent="manager", profile_id="mgr-desk-v1", revision=1)],
+                )
+                api.step = "cfg_service_keep_account"
+                say(tty, "只把总经理的模型升级到 fixture/glm-5.4-pro")
+                approve_modal(lab, tty, "更新服务角色配置", "DONE-cfg_service_keep_account")
+                mgr_seat = lab.api("models", action="service.list")["seats"]["manager"]
+                assert mgr_seat["model"] == "fixture/glm-5.4-pro"
+                assert mgr_seat["effort"] == "low"
+                assert mgr_seat["source_ref"] == lab.refs["desk"]
     print("PASS: D6 (O32-O34) verified")
 
 
