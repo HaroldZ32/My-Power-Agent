@@ -208,20 +208,25 @@ fn resolve_model_on_source(
         );
         return Ok(Err(Preview::Discover(plan)));
     };
-    let entries_slice = match discovery_data {
-        Value::Array(arr) => arr.as_slice(),
-        Value::Object(obj) => obj
-            .get("entries")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default(),
-        _ => &[][..],
+    let (entries_slice, omitted_targets) = match discovery_data {
+        Value::Array(arr) => (arr.as_slice(), 0u64),
+        Value::Object(obj) => (
+            obj.get("entries")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            obj.get("omitted_targets")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
+        _ => (&[][..], 0u64),
     };
     let mut matched: Vec<(u8, String, Value)> = Vec::new();
     let mut tier4_raw: BTreeSet<String> = BTreeSet::new();
     let mut any_incomplete = false;
     let mut first_reason: Option<&'static str> = None;
     let mut unsupported_manual_ok = false;
+    let mut saw_target_entry = false;
 
     for entry in entries_slice {
         if entry["harness"].as_str() != Some(harness) {
@@ -230,6 +235,7 @@ fn resolve_model_on_source(
         if &entry["source_ref"] != source_ref {
             continue;
         }
+        saw_target_entry = true;
         if let Some(err) = entry["error"].as_str() {
             if err == "stale_project_instance" {
                 return conflict("stale_project_instance");
@@ -292,6 +298,10 @@ fn resolve_model_on_source(
                 matched.push((tier, sel.to_owned(), m["effort"].clone()));
             }
         }
+    }
+
+    if !saw_target_entry && omitted_targets > 0 {
+        return Ok(Err(Preview::Unavailable("discovery_truncated")));
     }
 
     if matched.is_empty() {

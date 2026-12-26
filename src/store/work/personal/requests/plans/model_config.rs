@@ -192,20 +192,25 @@ fn verify_or_match_model(
         );
         return Ok(Err(Preview::Discover(plan)));
     };
-    let entries_slice = match discovery_data {
-        Value::Array(arr) => arr.as_slice(),
-        Value::Object(obj) => obj
-            .get("entries")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default(),
-        _ => &[][..],
+    let (entries_slice, omitted_targets) = match discovery_data {
+        Value::Array(arr) => (arr.as_slice(), 0u64),
+        Value::Object(obj) => (
+            obj.get("entries")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            obj.get("omitted_targets")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        ),
+        _ => (&[][..], 0u64),
     };
     let mut matched: Vec<(u8, String, Value)> = Vec::new();
     let mut tier4_raw: BTreeSet<String> = BTreeSet::new();
     let mut any_incomplete = false;
     let mut first_reason: Option<&'static str> = None;
     let mut unsupported_manual_ok = false;
+    let mut saw_target_entry = false;
 
     for entry in entries_slice {
         if entry["harness"].as_str() != Some(harness) {
@@ -214,6 +219,7 @@ fn verify_or_match_model(
         if &entry["source_ref"] != source_ref {
             continue;
         }
+        saw_target_entry = true;
         if let Some(err) = entry["error"].as_str() {
             let r = normalize_reason(Some(err)).unwrap_or("discovery_failed");
             if r == "discovery_unsupported" {
@@ -270,6 +276,10 @@ fn verify_or_match_model(
                 matched.push((tier, sel.to_owned(), m["effort"].clone()));
             }
         }
+    }
+
+    if !saw_target_entry && omitted_targets > 0 {
+        return Ok(Err(Preview::Unavailable("discovery_truncated")));
     }
 
     if matched.is_empty() {
@@ -1556,6 +1566,62 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     };
                     if !is_installed(env, h) {
                         return Ok(Preview::Unavailable("model_source_unavailable"));
+                    }
+                    if a.get("harness")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| v.as_str() != Some(h))
+                    {
+                        return Ok(Preview::Unavailable("profile_harness_mismatch"));
+                    }
+                    if let Some(want_acc) = a
+                        .get("account")
+                        .filter(|v| !v.is_null())
+                        .map(|_| field(a, "account"))
+                        .transpose()?
+                    {
+                        if people::fold(prof_acc) != people::fold(want_acc) {
+                            return Ok(Preview::Unavailable("profile_account_mismatch"));
+                        }
+                    }
+                    if flag(a, "reset_model")? && prof["model"].is_string() {
+                        return invalid("conflicting_profile_constraints");
+                    }
+                    if let Some(want_m) = a
+                        .get("model")
+                        .filter(|v| !v.is_null())
+                        .map(|_| field(a, "model"))
+                        .transpose()?
+                    {
+                        let wm = want_m.trim();
+                        if matches!(people::fold(wm).as_str(), "default" | "host_default") {
+                            if prof["model"].is_string() {
+                                return invalid("conflicting_profile_constraints");
+                            }
+                        } else {
+                            let ok = prof["model"].as_str().is_some_and(|pm| {
+                                let prov = pm.split_once('/').map(|(pr, _)| pr);
+                                let bare = pm.split_once('/').map(|(_, id)| id);
+                                match_tier_with_aliases(wm, prov, bare, None, &[], pm).is_some()
+                            });
+                            if !ok {
+                                return invalid("conflicting_profile_constraints");
+                            }
+                        }
+                    }
+                    if flag(a, "reset_effort")? && prof["effort"].is_string() {
+                        return invalid("conflicting_profile_constraints");
+                    }
+                    if let Some(want_e) = a
+                        .get("effort")
+                        .filter(|v| !v.is_null())
+                        .map(|_| field(a, "effort"))
+                        .transpose()?
+                    {
+                        let want_eff_opt =
+                            (people::fold(want_e.trim()) != "default").then_some(want_e.trim());
+                        if prof["effort"].as_str() != want_eff_opt {
+                            return invalid("conflicting_profile_constraints");
+                        }
                     }
                     role_after_account = json!(prof_acc);
                     json!({

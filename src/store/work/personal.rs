@@ -11375,5 +11375,152 @@ mod tests {
             enable_card["effect"]["execution_impact"]["may_trigger_paid_runs"],
             json!(true)
         );
+        requests::decide(
+            &s.db,
+            &json!({"id": enable_ok["request"], "revision": enable_ok["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": enable_ok["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // 13. Round-8 Copilot regressions:
+        //     (a) `service_set` with `profile` rejects conflicting explicit `account`/`harness`/`effort`.
+        //     (b) `chat_lookup(view="models", query=...)` treats two distinct sources sharing an alias
+        //         as `ambiguous_multiple_sources` (never collapsing by display alias).
+        //     (c) `assignment/runtime.rs` returns `discovery_truncated` (not `model_not_found`) when
+        //         `omitted_targets > 0` omitted the seat's account target.
+        let mut m_svc_conf = message(&s.db, "m67-svc-profile-effort-conflict");
+        m_svc_conf["text"] = json!("把总经理设为 BaseP1 实例但强度设为 high");
+        begin(&s.db, &m_svc_conf).unwrap();
+        launch_round(&s.db, "m67-svc-profile-effort-conflict", Some(0)).unwrap();
+        let svc_prof_err = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-svc-profile-effort-conflict",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_model_config",
+                "args": {
+                    "action": "service_set",
+                    "service_role": "manager",
+                    "profile": "base-p1",
+                    "effort": "high"
+                },
+                "platform": platform_disc
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(svc_prof_err.code(), "conflicting_profile_constraints");
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-svc-profile-effort-conflict", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        let src_a =
+            json!({"kind": "pi", "source_id": "33333333333333333333333333333333", "revision": 1});
+        let src_b =
+            json!({"kind": "pi", "source_id": "44444444444444444444444444444444", "revision": 1});
+        let platform_same_alias = json!({
+            "installed": ["pi"],
+            "sources": [
+                {"harness": "pi", "alias": "shared-alias", "available": true, "source_ref": src_a},
+                {"harness": "pi", "alias": "shared-alias", "available": true, "source_ref": src_b}
+            ],
+            "discovery": [
+                {
+                    "harness": "pi",
+                    "source_ref": src_a,
+                    "alias": "shared-alias",
+                    "available": true,
+                    "response": {
+                        "scope": "account",
+                        "host_version": "0.52.12",
+                        "truncated": false,
+                        "observed_ms": 1700000500000i64,
+                        "models": [{"provider": "fixture", "id": "same-m", "display_name": "Same M", "selection": "fixture/same-m", "current": false, "effort": {"kind": "none"}}]
+                    }
+                },
+                {
+                    "harness": "pi",
+                    "source_ref": src_b,
+                    "alias": "shared-alias",
+                    "available": true,
+                    "response": {
+                        "scope": "account",
+                        "host_version": "0.52.12",
+                        "truncated": false,
+                        "observed_ms": 1700000500000i64,
+                        "models": [{"provider": "fixture", "id": "same-m", "display_name": "Same M", "selection": "fixture/same-m", "current": false, "effort": {"kind": "none"}}]
+                    }
+                }
+            ]
+        });
+        let mut m_alias = message(&s.db, "m67-lookup-same-alias-two-sources");
+        m_alias["text"] = json!("查 same-m 模型");
+        begin(&s.db, &m_alias).unwrap();
+        launch_round(&s.db, "m67-lookup-same-alias-two-sources", Some(0)).unwrap();
+        let alias_lookup = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-lookup-same-alias-two-sources",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "fixture/same-m", "discover": true},
+                "platform": platform_same_alias
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-lookup-same-alias-two-sources", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(
+            alias_lookup["match_result"]["match_state"], "ambiguous_multiple_sources",
+            "{alias_lookup}"
+        );
+        assert!(alias_lookup["match_result"]["unique"].is_null());
+
+        let platform_omitted = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": {
+                "entries": [],
+                "omitted_targets": 1
+            }
+        });
+        let mut m_omit = message(&s.db, "m67-rt-omitted-targets");
+        m_omit["text"] = json!("把 8381 换成 GLM5.3 Flash");
+        begin(&s.db, &m_omit).unwrap();
+        launch_round(&s.db, "m67-rt-omitted-targets", Some(0)).unwrap();
+        let omit_rt = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-rt-omitted-targets",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {"action": "runtime", "project": "alpha", "people": ["8381"], "harness": "pi", "model": "GLM5.3 Flash"},
+                "platform": platform_omitted
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-rt-omitted-targets", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(omit_rt["state"], "unavailable", "{omit_rt}");
+        assert_eq!(omit_rt["reason"], "discovery_truncated");
     }
 }

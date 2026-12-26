@@ -703,6 +703,7 @@ impl Call<'_> {
         };
 
         let mut saved_profiles = Vec::new();
+        let mut saved_profile_source_keys: BTreeMap<String, String> = BTreeMap::new();
         let mut disabled_profiles = Vec::new();
         for p in &all_profiles {
             let pid = p["profile_id"].as_str().unwrap_or_default();
@@ -752,6 +753,8 @@ impl Call<'_> {
             if p["disabled"] == true {
                 disabled_profiles.push(row);
             } else {
+                saved_profile_source_keys
+                    .insert(pid.to_owned(), canonical_source_key(&p["source_ref"]));
                 saved_profiles.push(row);
             }
         }
@@ -849,7 +852,7 @@ impl Call<'_> {
         let mut discovery_reasons: BTreeSet<String> = BTreeSet::new();
         let mut any_incomplete = false;
         let mut scene_rejected = false;
-        let mut raw_discovered_matches: Vec<(u8, Value)> = Vec::new();
+        let mut raw_discovered_matches: Vec<(u8, String, Value)> = Vec::new();
         let mut all_tier4_raw_selections: BTreeSet<String> = BTreeSet::new();
         let mut effort_rejected_count = 0usize;
         let mut omitted_targets: u64 = 0;
@@ -1042,7 +1045,11 @@ impl Call<'_> {
                                         {
                                             matched["effort_unverified"] = json!(true);
                                         }
-                                        raw_discovered_matches.push((tier, matched));
+                                        raw_discovered_matches.push((
+                                            tier,
+                                            canonical_source_key(source_ref),
+                                            matched,
+                                        ));
                                         prioritized.push(item);
                                         continue;
                                     }
@@ -1091,7 +1098,7 @@ impl Call<'_> {
 
         // Compute structured match_result whenever a model query was supplied.
         let match_result = query.map(|q| {
-            let mut saved_matches: Vec<(u8, Value)> = Vec::new();
+            let mut saved_matches: Vec<(u8, String, Value)> = Vec::new();
             for p in &saved_profiles {
                 let sel = p["model"].as_str().unwrap_or_default();
                 let bare = sel.split_once('/').map(|(_, id)| id);
@@ -1115,45 +1122,52 @@ impl Call<'_> {
                     let mut row = p.clone();
                     row["match_tier"] = json!(tier);
                     row["match_tier_name"] = json!(tier_name(tier));
-                    saved_matches.push((tier, row));
+                    let pid = p["profile"].as_str().unwrap_or_default();
+                    let src_key = saved_profile_source_keys
+                        .get(pid)
+                        .cloned()
+                        .unwrap_or_else(|| "host_login".into());
+                    saved_matches.push((tier, src_key, row));
                 }
             }
             // Apply best-tier preference within saved and discovered matches respectively,
             // never downgrading an exact match to a looser variant when an exact match exists.
             let best_tier = saved_matches
                 .iter()
-                .chain(raw_discovered_matches.iter())
-                .map(|(t, _)| *t)
+                .map(|(t, _, _)| *t)
+                .chain(raw_discovered_matches.iter().map(|(t, _, _)| *t))
                 .min();
-            let saved_best: Vec<Value> = saved_matches
+            let saved_best_pairs: Vec<(String, Value)> = saved_matches
                 .into_iter()
-                .filter(|(t, _)| Some(*t) == best_tier)
-                .map(|(_, v)| v)
+                .filter(|(t, _, _)| Some(*t) == best_tier)
+                .map(|(_, sk, v)| (sk, v))
                 .collect();
-            let discovered_best: Vec<Value> = raw_discovered_matches
+            let discovered_best_pairs: Vec<(String, Value)> = raw_discovered_matches
                 .into_iter()
-                .filter(|(t, _)| Some(*t) == best_tier)
-                .map(|(_, v)| v)
+                .filter(|(t, _, _)| Some(*t) == best_tier)
+                .map(|(_, sk, v)| (sk, v))
                 .collect();
 
-            // Deduplicate identical (harness, account, selection) across saved + discovered
+            // Deduplicate identical (harness, canonical_source_key, selection) across saved + discovered
             // so having 1 saved profile for a discoverable model still yields a unique match
-            // (preferring the saved profile while showing both), unless multiple saved profiles
-            // have conflicting effort levels or multiple distinct raw names folded to the same Tier 4 key!
+            // (preferring the saved profile while showing both), while separate sources or sealed
+            // source revisions sharing a display alias never collapse into a false unique match!
             let mut distinct_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
             let mut distinct_sources: BTreeSet<(String, String)> = BTreeSet::new();
             let mut distinct_saved_efforts: BTreeSet<Option<String>> = BTreeSet::new();
-            for item in saved_best.iter().chain(discovered_best.iter()) {
+            for (src_key, item) in saved_best_pairs.iter().chain(discovered_best_pairs.iter()) {
                 let h = item["harness"].as_str().unwrap_or_default().to_owned();
-                let acc = item["account"].as_str().unwrap_or_default().to_owned();
                 let sel = item["selection"]
                     .as_str()
                     .or_else(|| item["model"].as_str())
                     .unwrap_or_default()
                     .to_owned();
-                distinct_sources.insert((h.clone(), acc.clone()));
-                distinct_keys.insert((h, acc, sel));
+                distinct_sources.insert((h.clone(), src_key.clone()));
+                distinct_keys.insert((h, src_key.clone(), sel));
             }
+            let saved_best: Vec<Value> = saved_best_pairs.into_iter().map(|(_, v)| v).collect();
+            let discovered_best: Vec<Value> =
+                discovered_best_pairs.into_iter().map(|(_, v)| v).collect();
             for s in &saved_best {
                 distinct_saved_efforts.insert(s["effort"].as_str().map(str::to_owned));
             }
