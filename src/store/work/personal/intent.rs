@@ -785,6 +785,14 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "default", "config", "bind", "clean", "timezone",
             ],
         ),
+        "chat_project" => has_any(
+            clause,
+            &[
+                "项目", "工程", "创建", "新建", "立项", "暂停", "恢复", "中止", "删除", "分支",
+                "合并", "版本", "快照", "project", "create", "pause", "resume", "abort", "delete",
+                "branch", "merge", "git", "version", "restore",
+            ],
+        ),
         "chat_delivery" => has_any(
             clause,
             &["交付", "发布", "推送", "deliver", "publish", "push"],

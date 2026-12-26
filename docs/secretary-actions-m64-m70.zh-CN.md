@@ -103,7 +103,7 @@
 
 | 编号 | 补充核对的 0 号动作 | 原入口 | 首页路由 / 边界结论 | 核对依据与约束 |
 |---|---|---|---|---|
-| O47 | 快照正式版本查询与恢复（`version.list` / `version.get` / `version.restore`） | `/api/v1/projects/{name}/work`、`/api/v1/snapshots` | 待接入（M68 E1/E7，`chat_project`） | 追加带 `VersionProof` 的新头修订恢复指定正式版，要求看板空闲且无在途运行 |
+| O47 | 快照正式版本查询与恢复（`version.list` / `version.get` / `version.restore`） | `/api/v1/projects/{name}/work`、`/api/v1/snapshots` | 已接入（M68 E1，`chat_lookup(view="versions")` / `chat_project(action="version_restore")`） | 追加带 `VersionProof` 的新头修订恢复指定正式版，要求看板空闲且无在途运行 |
 | O48 | 项目常设增员委托与缺人裁决（`delegate` / `delegate.stop` / `delegations`） | `/api/v1/secretary`、TUI `/delegate` | 待接入（M67 D5 / M68 E2，`chat_assignment`） | 需有效总经理覆盖该工程，绑定人选池、岗位、人数、调用数和截止期 |
 | O49 | 私信收件箱与多轮自动回复策略（`/dm` `inbox` / `policy.set` / `policy.revoke`） | `/api/v1/direct`、TUI `/dm` | **权限排除**（外发单条归 O35） | 按[权限边界](plan-m64-m70.zh-CN.md#access)，他人一对一私信正文不进秘书上下文；用户明确指定收件人的外发与单次付费回复归 O35 |
 | O50 | 个人对话轮次预算与即时撤权（`personal.budget` / `personal.revoke`） | `/api/v1/secretary`、首页 `/budget` 与 `/revoke` | **本机直控边界** | 属于对秘书模型自身的付费熔断与 15 分钟读许可即时吊销开关，在首页输入框直接本机执行，禁止秘书自批提额 |

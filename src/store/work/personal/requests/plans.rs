@@ -10,6 +10,7 @@ mod intake;
 mod meeting;
 mod model_config;
 pub(in crate::store::work::personal) mod order;
+mod project;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -92,6 +93,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     match plan_tool {
         PlanTool::Assignment => assignment::preview(call, env, previous),
         PlanTool::Import => intake::preview(call, env),
+        PlanTool::Project => project::preview(call, env, previous),
         PlanTool::Goal => goal::preview(call, env),
         PlanTool::Inquiry => inquiry::preview(call, env),
         PlanTool::Meeting => meeting::preview(call, env),
@@ -106,12 +108,18 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
 fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     let ek = effect["kind"].as_str().unwrap_or("plan");
     let ea = effect["action"].as_str();
-    let proj = effect["target"]["project"].clone();
+    let proj = if effect["target"]["project"].is_string() {
+        effect["target"]["project"].clone()
+    } else {
+        effect["project"].clone()
+    };
     let inst = effect["target"]["instance"].clone();
 
     let mut immutable_targets = Vec::new();
     if inst.is_string() {
         immutable_targets.push(json!({"project_instance": inst}));
+    } else if ek == "project" && ea == Some("create") && effect["project"].is_string() {
+        immutable_targets.push(json!({"new_project": effect["project"]}));
     }
     if effect["person"]["identity"].is_string() || effect["person"]["id"].is_string() {
         immutable_targets.push(json!({
@@ -162,6 +170,18 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     }
     if effect["review"]["review_id"].is_string() {
         immutable_targets.push(json!({"coordination_review": effect["review"]["review_id"]}));
+    }
+    if effect["git"]["operation_id"].is_string() {
+        immutable_targets.push(json!({"git_operation_id": effect["git"]["operation_id"]}));
+    }
+    if effect["git"]["digest"].is_string() {
+        immutable_targets.push(json!({"git_digest": effect["git"]["digest"]}));
+    }
+    if effect["restore"]["to_snapshot_id"].is_string() {
+        immutable_targets.push(json!({
+            "restore_snapshot_id": effect["restore"]["to_snapshot_id"],
+            "target_revision": effect["restore"]["target_revision"],
+        }));
     }
 
     let mut pre_versions = serde_json::Map::new();
@@ -234,6 +254,21 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             effect["before_version"].clone(),
         );
     }
+    if !effect["before_status"].is_null() {
+        pre_versions.insert("project_status".into(), effect["before_status"].clone());
+    }
+    if !effect["git"]["digest"].is_null() {
+        pre_versions.insert("git_digest".into(), effect["git"]["digest"].clone());
+    }
+    if !effect["git"]["state"].is_null() {
+        pre_versions.insert("git_state".into(), effect["git"]["state"].clone());
+    }
+    if !effect["restore"]["current_revision"].is_null() {
+        pre_versions.insert(
+            "snapshot_revision".into(),
+            effect["restore"]["current_revision"].clone(),
+        );
+    }
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
@@ -282,6 +317,8 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             }
             _ => false,
         }
+    } else if ek == "project" {
+        effect["execution_impact"]["may_trigger_paid_runs"] == true
     } else if ek == "goal"
         && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
     {
@@ -489,6 +526,7 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
     use crate::store::work::personal::catalog::PlanTool;
     match PlanTool::parse(call.tool)? {
         PlanTool::Import | PlanTool::Coordination => return None,
+        PlanTool::Project if call.args["action"].as_str() == Some("create") => return None,
         PlanTool::Assignment
             if matches!(call.args["action"].as_str(), Some("appoint" | "dismiss")) =>
         {
@@ -1549,7 +1587,11 @@ fn build_receipt_summary(
     if let Some(a) = e["action"].as_str() {
         target.insert("action".into(), json!(a));
     }
-    if let Some(p) = e["target"]["project"].as_str() {
+    if let Some(p) = e["target"]["project"]
+        .as_str()
+        .or_else(|| e["project"].as_str())
+        .or_else(|| result_val["project"].as_str())
+    {
         target.insert("project".into(), json!(p));
     }
     if let Some(g) = result_val["goal"]
@@ -1686,6 +1728,11 @@ fn build_receipt_summary(
         "failed_count",
         "unexecuted_count",
         "next_batch_required",
+        "operation_id",
+        "git_state",
+        "revision",
+        "target_revision",
+        "snapshot_id",
     ] {
         if !result_val[k].is_null() {
             after.insert(k.into(), result_val[k].clone());
@@ -1751,13 +1798,84 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
 
     if let (Some(proj), Some(uid)) = (proj_opt, uid_opt) {
         details.insert("project".into(), json!(proj));
-        if lookup::project_ref(db, proj, uid).is_err() {
+        if e["kind"] == "project" && e["action"] == "delete" && r["state"] == "done" {
+            let current_uid: Option<String> = db
+                .query_row(
+                    "SELECT uid FROM project_instances WHERE project=?1",
+                    [proj],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match current_uid {
+                None => {
+                    details.insert("project_deleted".into(), json!(true));
+                }
+                Some(new_uid) if new_uid != uid => {
+                    details.insert("project_deleted".into(), json!(false));
+                    details.insert("recreated_instance".into(), json!(new_uid));
+                    changed = true;
+                    reasons.push("project_recreated_with_new_instance");
+                }
+                Some(_) => {
+                    changed = true;
+                    reasons.push("project_still_present");
+                }
+            }
+        } else if lookup::project_ref(db, proj, uid).is_err() {
             changed = true;
             reasons.push("project_recreated_or_deleted");
         } else if let Some(p) = Store::query_project(db, proj)? {
             let board = Board::load(db, &p)?;
             details.insert("current_project_status".into(), json!(p.status));
             details.insert("current_board_version".into(), json!(board.version));
+            if e["kind"] == "project" {
+                if matches!(
+                    e["action"].as_str(),
+                    Some("create" | "pause" | "resume" | "abort")
+                ) {
+                    if let Some(rec_st) = receipt["result"]["status"].as_str() {
+                        if p.status != rec_st {
+                            changed = true;
+                            reasons.push("project_status_changed");
+                        }
+                    }
+                } else if e["action"] == "version_restore" {
+                    if let Some(rec_rev) = receipt["result"]["revision"].as_i64() {
+                        if let Ok(head) = promotion::head(db, uid) {
+                            let live_rev = head["revision"].as_i64().unwrap_or(0);
+                            details.insert("current_snapshot_revision".into(), json!(live_rev));
+                            if live_rev != rec_rev {
+                                changed = true;
+                                reasons.push("snapshot_revision_advanced");
+                            }
+                        }
+                    }
+                } else if matches!(
+                    e["action"].as_str(),
+                    Some("git_apply" | "git_revoke" | "git_reconcile")
+                ) && database::has_table(db, "git_operations")?
+                {
+                    if let Some(oid) = receipt["result"]["operation_id"].as_str() {
+                        if let Some(live_git_st) = db
+                            .query_row(
+                                "SELECT state FROM git_operations WHERE uid=?1 AND id=?2",
+                                params![uid, oid],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()?
+                        {
+                            details.insert("current_git_state".into(), json!(live_git_st));
+                            if receipt["result"]["git_state"]
+                                .as_str()
+                                .is_some_and(|rec_st| rec_st != live_git_st)
+                            {
+                                changed = true;
+                                reasons.push("git_operation_state_changed");
+                            }
+                        }
+                    }
+                }
+            }
             let is_goal = e["kind"] == "goal";
             let recorded_board_ver = receipt["post_board_version"]
                 .as_u64()
@@ -2051,12 +2169,15 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     // the model receipt. A later "this one" still requires a scoped read.
     let mut recorded = continuation.clone();
     recorded["observed_ms"] = json!(now_ms());
-    if let Some(binding) = entries(&result["completed"])
-        .iter()
-        .chain(std::iter::once(&r["effect"]["target"]))
-        .find(|v| v["project"].is_string() && v["instance"].is_string())
-    {
-        recorded["source"] = json!({"project":binding["project"],"instance":binding["instance"]});
+    if !(r["effect"]["kind"] == "project" && r["effect"]["action"] == "delete") {
+        if let Some(binding) = entries(&result["completed"])
+            .iter()
+            .chain(std::iter::once(&r["effect"]["target"]))
+            .find(|v| v["project"].is_string() && v["instance"].is_string())
+        {
+            recorded["source"] =
+                json!({"project":binding["project"],"instance":binding["instance"]});
+        }
     }
     db.execute(
         "UPDATE chat_calls SET result=? WHERE id=? AND turn=?",
@@ -2123,6 +2244,10 @@ pub(in crate::store::work) fn perform(
             return Ok(done);
         }
         if let Some(mut done) = order::promoted(tx, &r)? {
+            complete(tx, &r, &mut done, req["resume"] == true)?;
+            return Ok(done);
+        }
+        if let Some(mut done) = project::finish(tx, &r, req)? {
             complete(tx, &r, &mut done, req["resume"] == true)?;
             return Ok(done);
         }
@@ -2260,6 +2385,7 @@ pub(in crate::store::work) fn perform(
             assignment::apply(tx, &r, req)?
         }
         crate::store::work::personal::catalog::PlanTool::Import => intake::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Project => project::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Goal => goal::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Inquiry => {
             inquiry::apply(tx, &r, req, capacity)?
@@ -2279,6 +2405,7 @@ pub(in crate::store::work) fn perform(
         return Ok(result);
     }
     if result.value["delivery_job"].is_object()
+        || result.value["project_job"].is_object()
         || result.value["local_inspection"].is_object()
         || result.value["promote"].is_object()
         || result.value["issue"].is_object()

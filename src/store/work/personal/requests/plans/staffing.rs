@@ -520,24 +520,28 @@ fn group(db: &Connection, project: &Value, name: &str) -> Result<Value> {
 
 fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, Preview>> {
     let db = call.db;
-    let mut targets = call.targets()?;
-    if targets.is_empty()
-        && call.turn["continuation"]["tool"] == "chat_import"
-        && call.turn["continuation"]["state"] == "done"
+    let mut targets = if call.args["project"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        && input.project.is_some()
     {
-        if let Some(imp_proj) = call.turn["continuation"]["result"]["project"].as_str() {
-            if let Some(uid) = db
-                .query_row(
-                    "SELECT uid FROM project_instances WHERE project=?1",
-                    [imp_proj],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                targets.push(json!({"project": imp_proj, "instance": uid}));
-            }
+        let cont_proj = input.project.as_deref().unwrap_or_default();
+        match db
+            .query_row(
+                "SELECT uid FROM project_instances WHERE project=?1",
+                [cont_proj],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(uid) => vec![json!({"project": cont_proj, "instance": uid})],
+            None => Vec::new(),
         }
-    }
+    } else {
+        call.targets()?
+    };
     if lookup::needs_project_clarification(&targets) {
         let choices = targets
             .iter()
@@ -1211,7 +1215,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     let mut raw_input: Input = serde_json::from_value(call.args.clone())
         .map_err(|_| Error::Request("invalid_staffing_fields".into()))?;
     if raw_input.project.is_none()
-        && call.turn["continuation"]["tool"] == "chat_import"
+        && (call.turn["continuation"]["tool"] == "chat_import"
+            || (call.turn["continuation"]["tool"] == "chat_project"
+                && call.turn["continuation"]["result"]["action"] == "create"))
         && call.turn["continuation"]["state"] == "done"
     {
         if let Some(imp_proj) = call.turn["continuation"]["result"]["project"].as_str() {

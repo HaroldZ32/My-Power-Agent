@@ -446,9 +446,20 @@ pub enum ControlCommand {
         project_name: String,
         status: String,
     },
+    SetProjectStatusChecked {
+        project_name: String,
+        status: String,
+        expected_instance: Option<String>,
+        expected_status: Option<String>,
+    },
     DeleteProject {
         project_name: String,
         force: bool,
+    },
+    DeleteProjectChecked {
+        project_name: String,
+        force: bool,
+        expected_instance: Option<String>,
     },
     HireAgent {
         agent_id: String,
@@ -2831,6 +2842,17 @@ impl Store {
             ControlCommand::SetProjectStatus {
                 project_name,
                 status,
+            } => self.execute_control(ControlCommand::SetProjectStatusChecked {
+                project_name,
+                status,
+                expected_instance: None,
+                expected_status: None,
+            }),
+            ControlCommand::SetProjectStatusChecked {
+                project_name,
+                status,
+                expected_instance,
+                expected_status,
             } => {
                 validate_project_name(&project_name)?;
                 if !matches!(status.as_str(), "active" | "paused" | "aborted" | "deleted") {
@@ -2838,6 +2860,33 @@ impl Store {
                 }
                 let now = now_ms();
                 let tx = self.db.transaction()?;
+                if let Some(ref want_uid) = expected_instance {
+                    let cur_uid: Option<String> = tx
+                        .query_row(
+                            "SELECT uid FROM project_instances WHERE project = ?1",
+                            [&project_name],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if cur_uid.as_deref() != Some(want_uid.as_str()) {
+                        return conflict("stale_project_instance");
+                    }
+                }
+                if let Some(ref want_status) = expected_status {
+                    let cur_status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM projects WHERE name = ?1",
+                            [&project_name],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let Some(cur_status) = cur_status else {
+                        return not_found("project_not_found");
+                    };
+                    if cur_status != *want_status {
+                        return conflict("project_status_changed");
+                    }
+                }
                 let changed = tx.execute(
                     "UPDATE projects SET status = ?1, updated_ms = ?2 WHERE name = ?3",
                     params![status, now, project_name],
@@ -2911,11 +2960,32 @@ impl Store {
             ControlCommand::DeleteProject {
                 project_name,
                 force,
+            } => self.execute_control(ControlCommand::DeleteProjectChecked {
+                project_name,
+                force,
+                expected_instance: None,
+            }),
+            ControlCommand::DeleteProjectChecked {
+                project_name,
+                force,
+                expected_instance,
             } => {
                 validate_project_name(&project_name)?;
                 let tx = self.db.transaction()?;
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if let Some(ref want_uid) = expected_instance {
+                    let cur_uid: Option<String> = tx
+                        .query_row(
+                            "SELECT uid FROM project_instances WHERE project = ?1",
+                            [&project_name],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if cur_uid.as_deref() != Some(want_uid.as_str()) {
+                        return conflict("stale_project_instance");
+                    }
+                }
                 git_operations::check_deletion(&tx, &project_name)?;
                 work::prepare_delivery_deletion(&tx, &proj)?;
                 work::prepare_meeting_deletion(&tx, &proj)?;

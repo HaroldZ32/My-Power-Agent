@@ -1033,11 +1033,24 @@ impl ControlPlaneHandle {
         project_name: &str,
         status: &str,
     ) -> Result<ProjectRecord, ControlError> {
+        self.set_project_status_checked(project_name, status, None, None)
+            .await
+    }
+
+    pub(crate) async fn set_project_status_checked(
+        &self,
+        project_name: &str,
+        status: &str,
+        expected_instance: Option<&str>,
+        expected_status: Option<&str>,
+    ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         let val = self
-            .send_control(ControlCommand::SetProjectStatus {
+            .send_control(ControlCommand::SetProjectStatusChecked {
                 project_name: project_name.to_owned(),
                 status: status.to_owned(),
+                expected_instance: expected_instance.map(str::to_owned),
+                expected_status: expected_status.map(str::to_owned),
             })
             .await?;
         match status {
@@ -1070,9 +1083,29 @@ impl ControlPlaneHandle {
         project_name: &str,
         force: bool,
     ) -> Result<Value, ControlError> {
+        self.delete_project_checked(project_name, force, None).await
+    }
+
+    pub(crate) async fn delete_project_checked(
+        &self,
+        project_name: &str,
+        force: bool,
+        expected_instance: Option<&str>,
+    ) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         let _snapshots = self.snapshot_lock.write().await;
         validate_project_name(project_name)?;
+        if let Some(want_uid) = expected_instance {
+            let board = self
+                .work(crate::store::WorkCommand::User {
+                    project: project_name.to_owned(),
+                    request: json!({"action": "list"}),
+                })
+                .await?;
+            if board["instance"].as_str() != Some(want_uid) {
+                return Err(ControlError::Conflict("stale_project_instance".into()));
+            }
+        }
         let proj = self.get_project(project_name).await?;
         if !proj.members.is_empty() && !force {
             return Err(ControlError::Conflict("project_has_active_members".into()));
@@ -1091,9 +1124,10 @@ impl ControlPlaneHandle {
             }
         }
         let res = self
-            .send_control(ControlCommand::DeleteProject {
+            .send_control(ControlCommand::DeleteProjectChecked {
                 project_name: project_name.to_owned(),
                 force,
+                expected_instance: expected_instance.map(str::to_owned),
             })
             .await?;
         let ws_root = self

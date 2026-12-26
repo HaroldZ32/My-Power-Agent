@@ -147,9 +147,25 @@ impl Call<'_> {
         models::check_fields(
             self.args,
             &[
-                "view", "project", "filter", "order_id", "cursor", "person", "people", "role",
-                "harness", "discover", "refresh", "query", "model", "account", "effort", "scene",
-                "profile", "turn",
+                "view",
+                "project",
+                "filter",
+                "order_id",
+                "cursor",
+                "person",
+                "people",
+                "role",
+                "harness",
+                "discover",
+                "refresh",
+                "query",
+                "model",
+                "account",
+                "effort",
+                "scene",
+                "profile",
+                "turn",
+                "target_revision",
             ],
         )?;
         let topic = field(self.args, "view")?;
@@ -166,6 +182,8 @@ impl Call<'_> {
                 | "coordination"
                 | "deliveries"
                 | "grants"
+                | "versions"
+                | "git_operations"
                 | "staff_config"
                 | "models"
                 | "history"
@@ -190,6 +208,8 @@ impl Call<'_> {
                     | "meetings"
                     | "deliveries"
                     | "grants"
+                    | "versions"
+                    | "git_operations"
                     | "briefing"
                     | "decisions"
                     | "groups"
@@ -217,6 +237,14 @@ impl Call<'_> {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("filter").is_some_and(|v| !v.is_null()) && !progress_or_attention {
+            return invalid("invalid_chat_view_filter");
+        }
+        if self
+            .args
+            .get("target_revision")
+            .is_some_and(|v| !v.is_null())
+            && topic != "versions"
+        {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("order_id").is_some_and(|v| !v.is_null()) && !progress_or_attention {
@@ -1281,6 +1309,208 @@ impl Call<'_> {
             result["data_version"] = json!(deliveries_fingerprint(self.db, uid, board.version)?);
             return Ok(result);
         }
+        if topic == "versions" {
+            let uid = field(resource, "instance")?;
+            let clean_text = |v: &Value, max_chars: usize| -> String {
+                prompt_text(v.as_str().unwrap_or_default())
+                    .unwrap_or_else(|_| "[withheld]".into())
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(max_chars)
+                    .collect()
+            };
+            let data_ver =
+                versions_fingerprint(self.db, uid, board.version, p.snapshot_id.is_some())?;
+            if p.snapshot_id.is_none() {
+                if !self.args["cursor"].is_null() {
+                    return invalid("invalid_cursor");
+                }
+                return Ok(json!({
+                    "project": project,
+                    "instance": uid,
+                    "project_status": p.status,
+                    "project_kind": "git_hub",
+                    "version": board.version,
+                    "data_version": data_ver,
+                    "topic": "versions",
+                    "total": 0,
+                    "shown": 0,
+                    "truncated": false,
+                    "items": [],
+                    "note": "git_hub_project_has_no_formal_snapshot_versions",
+                }));
+            }
+            let head = promotion::head(self.db, uid)?;
+            let head_rev = head["revision"].as_i64().unwrap_or(1);
+            let mut items = Vec::new();
+            if let Some(raw_rev) = self.args.get("target_revision").filter(|v| !v.is_null()) {
+                let want_rev = integer(Some(raw_rev), 1, i64::MAX, "invalid_target_revision")?;
+                if !self.args["cursor"].is_null() {
+                    return invalid("invalid_cursor");
+                }
+                match promotion::get(self.db, uid, want_rev) {
+                    Ok(rec) => {
+                        items.push(json!({
+                            "revision": want_rev,
+                            "is_head": want_rev == head_rev,
+                            "action": rec["action"],
+                            "snapshot_id": rec["snapshot_id"],
+                            "root": rec["root"],
+                            "approved_revision": rec["approved_revision"],
+                            "target_revision": rec["target_revision"],
+                            "order_id": rec["order_id"],
+                            "order_version": rec["order_version"],
+                            "outcome": rec["outcome"].as_str().map(|_| clean_text(&rec["outcome"], 160)),
+                            "note": rec["note"].as_str().map(|_| clean_text(&rec["note"], 160)),
+                            "created_ms": rec["created_ms"],
+                        }));
+                    }
+                    Err(e) if e.code() == "version_not_found" => {}
+                    Err(e) => return Err(e),
+                }
+                return Ok(json!({
+                    "project": project,
+                    "instance": uid,
+                    "project_status": p.status,
+                    "project_kind": "snapshot",
+                    "version": board.version,
+                    "head_revision": head_rev,
+                    "head_snapshot_id": head["snapshot_id"],
+                    "target_revision": want_rev,
+                    "matched": !items.is_empty(),
+                    "data_version": data_ver,
+                    "topic": "versions",
+                    "total": items.len(),
+                    "shown": items.len(),
+                    "truncated": false,
+                    "items": items,
+                }));
+            }
+            if database::has_table(self.db, "snapshot_versions")? {
+                let mut stmt = self.db.prepare(
+                    "SELECT revision, receipt FROM snapshot_versions WHERE uid=?1 ORDER BY revision DESC",
+                )?;
+                let rows = stmt.query_map([uid], |r| {
+                    Ok((r.get::<_, i64>(0)?, stored_json(r.get(1)?)?))
+                })?;
+                for row in rows {
+                    let (rev, rec) = row?;
+                    items.push(json!({
+                        "revision": rev,
+                        "is_head": rev == head_rev,
+                        "action": rec["action"],
+                        "snapshot_id": rec["snapshot_id"],
+                        "root": rec["root"],
+                        "approved_revision": rec["approved_revision"],
+                        "target_revision": rec["target_revision"],
+                        "order_id": rec["order_id"],
+                        "order_version": rec["order_version"],
+                        "outcome": rec["outcome"].as_str().map(|_| clean_text(&rec["outcome"], 120)),
+                        "note": rec["note"].as_str().map(|_| clean_text(&rec["note"], 120)),
+                        "created_ms": rec["created_ms"],
+                    }));
+                }
+            }
+            let base = promotion::get(self.db, uid, 1)?;
+            items.push(json!({
+                "revision": 1,
+                "is_head": head_rev == 1,
+                "action": base["action"],
+                "snapshot_id": base["snapshot_id"],
+                "root": base["root"],
+                "approved_revision": Value::Null,
+                "target_revision": Value::Null,
+                "created_ms": base["created_ms"],
+            }));
+            let total = items.len();
+            let cursor_rev =
+                sha256_hex(&json!(["versions_v1", project, uid, &data_ver]).to_string());
+            let mut result = json!({
+                "project": project,
+                "instance": uid,
+                "project_status": p.status,
+                "project_kind": "snapshot",
+                "version": board.version,
+                "head_revision": head_rev,
+                "head_snapshot_id": head["snapshot_id"],
+                "data_version": data_ver,
+                "topic": "versions",
+                "total": total,
+                "items": items,
+            });
+            page_size_with_revision(&mut result, "items", &self.args["cursor"], 12, cursor_rev)?;
+            let shown = result["items"].as_array().map_or(0, Vec::len);
+            result["shown"] = json!(shown);
+            result["truncated"] = json!(result["cursor"].is_object());
+            return Ok(result);
+        }
+        if topic == "git_operations" {
+            let uid = field(resource, "instance")?;
+            let mut items = Vec::new();
+            if database::has_table(self.db, "git_operations")? {
+                let mut stmt = self.db.prepare(
+                    "SELECT id,state,request_id,binding,digest,created_ms,approved_ms,reserved_ms,
+                            issued_ms,used_ms,revoked_ms,candidate,receipt
+                     FROM git_operations WHERE uid=?1 AND actor='0'
+                     ORDER BY created_ms DESC, rowid DESC",
+                )?;
+                let rows = stmt.query_map([uid], |r| {
+                    let op_id: String = r.get(0)?;
+                    let state: String = r.get(1)?;
+                    let binding = stored_json(r.get(3)?)?;
+                    let receipt = r
+                        .get::<_, Option<String>>(12)?
+                        .map(stored_json)
+                        .transpose()?;
+                    // Never expose `binding.repository` raw filesystem path to the model.
+                    Ok(json!({
+                        "operation_id": op_id,
+                        "state": state,
+                        "request_id": r.get::<_, String>(2)?,
+                        "git_mode": binding["operation"],
+                        "branch": binding["branch"],
+                        "target_ref": binding["target_ref"],
+                        "source_commit": binding["source_commit"],
+                        "expected_old": binding["expected_old"],
+                        "checkout": binding["checkout"],
+                        "checkout_commit": binding["checkout_commit"],
+                        "digest": r.get::<_, String>(4)?,
+                        "created_ms": r.get::<_, i64>(5)?,
+                        "approved_ms": r.get::<_, Option<i64>>(6)?,
+                        "reserved_ms": r.get::<_, Option<i64>>(7)?,
+                        "issued_ms": r.get::<_, Option<i64>>(8)?,
+                        "used_ms": r.get::<_, Option<i64>>(9)?,
+                        "revoked_ms": r.get::<_, Option<i64>>(10)?,
+                        "candidate": r.get::<_, Option<String>>(11)?,
+                        "receipt": receipt,
+                        "needs_reconciliation": state == "issued",
+                    }))
+                })?;
+                for row in rows {
+                    items.push(row?);
+                }
+            }
+            let data_ver = git_operations_fingerprint(self.db, uid, board.version)?;
+            let cursor_rev =
+                sha256_hex(&json!(["git_ops_v1", project, uid, &data_ver]).to_string());
+            let total = items.len();
+            let mut result = json!({
+                "project": project,
+                "instance": uid,
+                "project_status": p.status,
+                "project_kind": if p.snapshot_id.is_some() { "snapshot" } else { "git_hub" },
+                "version": board.version,
+                "data_version": data_ver,
+                "topic": "git_operations",
+                "total": total,
+                "items": items,
+            });
+            page_size_with_revision(&mut result, "items", &self.args["cursor"], 12, cursor_rev)?;
+            let shown = result["items"].as_array().map_or(0, Vec::len);
+            result["shown"] = json!(shown);
+            result["truncated"] = json!(result["cursor"].is_object());
+            return Ok(result);
+        }
         if topic == "meetings" {
             let uid = field(resource, "instance")?;
             let mut items = meetings::chat::active_questions(self.db, uid)?;
@@ -2275,6 +2505,46 @@ fn deliveries_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<
     Ok(sha256_hex(&json!([board_ver, rows]).to_string()))
 }
 
+fn versions_fingerprint(
+    db: &Connection,
+    uid: &str,
+    board_ver: u64,
+    is_snapshot: bool,
+) -> Result<String> {
+    if !is_snapshot {
+        return Ok(sha256_hex(&json!(["git_hub", uid, board_ver]).to_string()));
+    }
+    let head = promotion::head(db, uid)?;
+    Ok(sha256_hex(&json!([uid, board_ver, head]).to_string()))
+}
+
+fn git_operations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
+    let rows: Vec<Value> = if database::has_table(db, "git_operations")? {
+        let mut s = db.prepare_cached(
+            "SELECT id,state,digest,approved_ms,reserved_ms,issued_ms,used_ms,revoked_ms,candidate,receipt
+             FROM git_operations WHERE uid=?1 AND actor='0' ORDER BY created_ms DESC, rowid DESC",
+        )?;
+        let mapped = s.query_map([uid], |r| {
+            Ok(json!([
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ]))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(sha256_hex(&json!([uid, board_ver, rows]).to_string()))
+}
+
 fn meetings_fingerprint(
     db: &Connection,
     uid: &str,
@@ -2971,7 +3241,8 @@ pub(super) fn fresh_for_turn(
             let snap = director::coordination::owner::snapshot(db)?;
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
-        "deliveries" | "grants" | "meetings" | "decisions" | "groups" | "reports" => {
+        "deliveries" | "grants" | "versions" | "git_operations" | "meetings" | "decisions"
+        | "groups" | "reports" => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
             else {
@@ -2990,6 +3261,10 @@ pub(super) fn fresh_for_turn(
             let current = match view {
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
                 "grants" => grants_fingerprint(db, uid, board.version, board.automatic)?,
+                "versions" => {
+                    versions_fingerprint(db, uid, board.version, p.snapshot_id.is_some())?
+                }
+                "git_operations" => git_operations_fingerprint(db, uid, board.version)?,
                 "meetings" => meetings_fingerprint(db, uid, board.version, &p.status)?,
                 "groups" => groups_fingerprint(db, name, uid, &board, &p.status)?,
                 "reports" => reports_fingerprint(db, name, uid, &board)?,

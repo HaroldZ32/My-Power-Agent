@@ -5,6 +5,7 @@ mod conversation;
 mod drafts;
 pub(crate) mod intent;
 mod personal;
+mod project;
 pub mod proposal;
 mod service;
 mod staffing;
