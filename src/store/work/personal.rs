@@ -10917,7 +10917,8 @@ mod tests {
                 "count": 20,
                 "exclude": ["8382"],
                 "harness": "pi",
-                "model": "fixture/glm-5.3"
+                "model": "fixture/glm-5.3",
+                "effort": "medium"
             }),
         );
         assert_eq!(split_excl["state"], "waiting", "{split_excl}");
@@ -11084,5 +11085,182 @@ mod tests {
         .unwrap();
         assert_eq!(pedit_acc_only["state"], "unavailable", "{pedit_acc_only}");
         assert_eq!(pedit_acc_only["reason"], "model_not_found");
+
+        // 11. Round-6 Copilot regressions:
+        //     (a) Effort-only `chat_assignment(action="runtime")` checks discovered model capability.
+        //     (b) Multi-account batch `chat_assignment(action="runtime")` collects discovery targets
+        //         for every seat's account in a single discovery request.
+        //     (c) `chat_staffing` clarifies when two equally ranked profiles on the same account/model
+        //         differ in `effort` and `effort` was omitted, and detects raw folded-name collisions
+        //         (`dup-model` vs `dup_model`) even when only one supports the requested effort.
+        {
+            let p_cur = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(&s.db, &p_cur).unwrap();
+            b_cur.activate("8381", Seat::native("pi", Some("fixture/dup-model".into())));
+            b_cur.activate(
+                "8382",
+                Seat {
+                    harness: "pi".into(),
+                    model: Some("fixture/glm-5.3".into()),
+                    effort: None,
+                    profile: None,
+                    source_ref: Some(serde_json::from_value(src_ref_other.clone()).unwrap()),
+                },
+            );
+            b_cur.version += 1;
+            b_cur.save(&s.db, "alpha").unwrap();
+        }
+        let rt_eff_only_rej = run_tool(
+            &mut s,
+            "m67-rt-effort-only-cap",
+            "把 8381 的强度改为 high",
+            "chat_assignment",
+            json!({
+                "action": "runtime",
+                "project": "alpha",
+                "people": ["8381"],
+                "effort": "high"
+            }),
+        );
+        assert_eq!(rt_eff_only_rej["state"], "unavailable", "{rt_eff_only_rej}");
+        assert_eq!(rt_eff_only_rej["reason"], "effort_unsupported");
+
+        let platform_no_disc_two_accs = json!({
+            "installed": ["pi", "codex"],
+            "sources": [{
+                "harness": "pi",
+                "alias": "priv-acc",
+                "available": true,
+                "source_ref": src_ref_other
+            }]
+        });
+        let mut m_batch = message(&s.db, "m67-rt-multi-account-disc");
+        m_batch["text"] = json!("把 alpha 全员模型换成 GLM5.3 Flash");
+        begin(&s.db, &m_batch).unwrap();
+        launch_round(&s.db, "m67-rt-multi-account-disc", Some(0)).unwrap();
+        let batch_disc = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-rt-multi-account-disc",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {
+                    "action": "runtime",
+                    "project": "alpha",
+                    "role": "all",
+                    "model": "GLM5.3 Flash"
+                },
+                "platform": platform_no_disc_two_accs
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-rt-multi-account-disc", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(
+            batch_disc["model_discovery"]["targets"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{batch_disc}"
+        );
+
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "eff-low-p",
+                "name": "EffLowP",
+                "harness": "pi",
+                "model": "fixture/unique-eff-model",
+                "effort": "low",
+                "request_id": "m67-seed-eff-low"
+            }),
+        )
+        .unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "eff-high-p",
+                "name": "EffHighP",
+                "harness": "pi",
+                "model": "fixture/unique-eff-model",
+                "effort": "high",
+                "request_id": "m67-seed-eff-high"
+            }),
+        )
+        .unwrap();
+        let staff_eff_conflict = run_tool(
+            &mut s,
+            "m67-staff-same-source-effort-conflict",
+            "新招一人用 fixture/unique-eff-model",
+            "chat_staffing",
+            json!({"mode": "hire", "count": 1, "harness": "pi", "model": "fixture/unique-eff-model"}),
+        );
+        assert_eq!(
+            staff_eff_conflict["state"], "waiting",
+            "{staff_eff_conflict}"
+        );
+        let eff_q = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": staff_eff_conflict["request"]}),
+        )
+        .unwrap();
+        assert_eq!(eff_q["kind"], "question", "{eff_q}");
+
+        let platform_mixed_dup = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": [{
+                "harness": "pi",
+                "source_ref": null,
+                "alias": "host login",
+                "available": true,
+                "response": {
+                    "scope": "account",
+                    "host_version": "0.52.12",
+                    "truncated": false,
+                    "observed_ms": 1700000500000i64,
+                    "models": [
+                        {"provider": "fixture", "id": "col-a", "display_name": "Col A", "selection": "fixture/col-model", "current": false, "effort": {"kind": "fixed", "levels": ["high"]}},
+                        {"provider": "fixture", "id": "col_a", "display_name": "Col B", "selection": "fixture/col_model", "current": false, "effort": {"kind": "none"}}
+                    ]
+                }
+            }]
+        });
+        let mut m_col = message(&s.db, "m67-staff-raw-collision-before-effort");
+        m_col["text"] = json!("新招一人用 col model 强度 high");
+        begin(&s.db, &m_col).unwrap();
+        launch_round(&s.db, "m67-staff-raw-collision-before-effort", Some(0)).unwrap();
+        let col_staff = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-staff-raw-collision-before-effort",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_staffing",
+                "args": {"mode": "hire", "count": 1, "harness": "pi", "model": "col model", "effort": "high"},
+                "platform": platform_mixed_dup
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-staff-raw-collision-before-effort", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let col_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": col_staff["request"]}),
+        )
+        .unwrap();
+        assert_eq!(col_card["kind"], "question", "{col_card}");
     }
 }

@@ -203,8 +203,24 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                     ),
                 ));
                 if eff["new"].is_object() {
+                    let acc_text = if let Some(old_acc) = e["before_account"].as_str() {
+                        format!(
+                            "{} → {}",
+                            view::visible(old_acc),
+                            e["account"]
+                                .as_str()
+                                .map(view::visible)
+                                .unwrap_or_else(|| "host login".into())
+                        )
+                    } else {
+                        e["account"]
+                            .as_str()
+                            .map(view::visible)
+                            .unwrap_or_else(|| "host login".into())
+                    };
                     lines.push(format!(
-                        "  → {} / {} / {}",
+                        "  → {} · {} / {} / {}",
+                        acc_text,
                         label(&eff["new"]["harness"]),
                         eff["new"]["model"]
                             .as_str()
@@ -216,7 +232,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                             .unwrap_or_else(|| tr("default effort", "默认档位").into()),
                     ));
                 } else if eff["source"] == "clear" {
-                    lines.push(format!("  → {}", tr("Cleared", "已清空角色宿主绑定")));
+                    if let Some(old_acc) = e["before_account"].as_str() {
+                        lines.push(format!(
+                            "  → {} ({})",
+                            tr("Cleared", "已清空角色宿主绑定"),
+                            view::visible(old_acc),
+                        ));
+                    } else {
+                        lines.push(format!("  → {}", tr("Cleared", "已清空角色宿主绑定")));
+                    }
                 }
             }
             if e["create_profile"].is_object() {

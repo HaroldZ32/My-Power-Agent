@@ -258,26 +258,31 @@ impl Profiles<'_> {
             .iter()
             .take_while(|other| preferred(other).0 == rank)
             .collect();
-        if options
-            .iter()
-            .any(|other| other["source_ref"] != p["source_ref"] || other["harness"] != p["harness"])
-        {
+        let source_conflict = options.iter().any(|other| {
+            other["source_ref"] != p["source_ref"] || other["harness"] != p["harness"]
+        });
+        let effort_conflict =
+            x.effort.is_none() && options.iter().any(|other| other["effort"] != p["effort"]);
+        if source_conflict || effort_conflict {
             let choices = options
                 .into_iter()
                 .map(|v| {
                     format!(
-                        "{} · {} · {} · {}",
+                        "{} · {} · {} · {} · {}",
                         v["profile_id"].as_str().unwrap_or_default(),
                         alias(self.env, v).unwrap_or_default(),
                         v["harness"].as_str().unwrap_or_default(),
-                        v["model"].as_str().unwrap_or("default")
+                        v["model"].as_str().unwrap_or("default"),
+                        v["effort"].as_str().unwrap_or("default effort"),
                     )
                 })
                 .collect();
-            return Ok(Err(clarify(
-                "Which billing source? · 请选用哪个账号和模型实例",
-                choices,
-            )?));
+            let prompt = if source_conflict {
+                "Which billing source? · 请选用哪个账号和模型实例"
+            } else {
+                "Which effort profile? · 请选用哪个档位的模型实例"
+            };
+            return Ok(Err(clarify(prompt, choices)?));
         }
         Ok(Ok(
             json!({"binding":binding(p),"harness":p["harness"],"model":p["model"],"effort":p["effort"],
@@ -717,6 +722,7 @@ struct DiscoveredOption {
 
 struct DiscoveryScan {
     options: Vec<DiscoveredOption>,
+    raw_options: Vec<DiscoveredOption>,
     any_incomplete: bool,
     first_reason: Option<&'static str>,
     effort_rejected: usize,
@@ -724,6 +730,7 @@ struct DiscoveryScan {
 
 fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<DiscoveryScan> {
     let mut options = Vec::new();
+    let mut raw_options = Vec::new();
     let mut any_incomplete = false;
     let mut first_reason: Option<&'static str> = None;
     let mut effort_rejected = 0usize;
@@ -800,6 +807,19 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
             if selection.is_empty() {
                 continue;
             }
+            let cref = candidate_ref(session, h, source_ref, selection, input.effort.as_deref());
+            let raw_opt = DiscoveredOption {
+                candidate_ref: cref,
+                harness: h.to_owned(),
+                account: account.to_owned(),
+                source_ref: source_ref.clone(),
+                provider: m["provider"].as_str().map(str::to_owned),
+                id: m["id"].as_str().map(str::to_owned),
+                display_name: m["display_name"].as_str().map(str::to_owned),
+                selection: selection.to_owned(),
+                current: m["current"] == true,
+            };
+            raw_options.push(raw_opt.clone());
             let effort_cap = m["effort"].clone();
             if let Some(ref eff) = input.effort {
                 if models::effort(h, Some(selection), &json!(eff)).is_err() {
@@ -811,22 +831,12 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
                 effort_rejected += 1;
                 continue;
             }
-            let cref = candidate_ref(session, h, source_ref, selection, input.effort.as_deref());
-            options.push(DiscoveredOption {
-                candidate_ref: cref,
-                harness: h.to_owned(),
-                account: account.to_owned(),
-                source_ref: source_ref.clone(),
-                provider: m["provider"].as_str().map(str::to_owned),
-                id: m["id"].as_str().map(str::to_owned),
-                display_name: m["display_name"].as_str().map(str::to_owned),
-                selection: selection.to_owned(),
-                current: m["current"] == true,
-            });
+            options.push(raw_opt);
         }
     }
     Ok(DiscoveryScan {
         options,
+        raw_options,
         any_incomplete,
         first_reason,
         effort_rejected,
@@ -1499,6 +1509,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         ));
                     }
                     let q = input.model.as_deref().unwrap_or_default();
+                    let raw_tier4_sels: BTreeSet<&str> = scan
+                        .raw_options
+                        .iter()
+                        .filter_map(|o| {
+                            match_tier(
+                                q,
+                                o.provider.as_deref(),
+                                o.id.as_deref(),
+                                o.display_name.as_deref(),
+                                &o.selection,
+                            )
+                            .and_then(|t| (t == 4).then_some(o.selection.as_str()))
+                        })
+                        .collect();
                     let mut matched: Vec<(u8, &DiscoveredOption)> = scan
                         .options
                         .iter()
@@ -1533,7 +1557,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         matched.iter().map(|(_, o)| o.selection.as_str()).collect();
                     if matched.len() > 1
                         || distinct_matched.len() > 1
-                        || (best_t == Some(4) && tier4_sels.len() > 1)
+                        || (best_t == Some(4) && (tier4_sels.len() > 1 || raw_tier4_sels.len() > 1))
                     {
                         let opts: Vec<DiscoveredOption> =
                             matched.into_iter().map(|(_, o)| o.clone()).collect();

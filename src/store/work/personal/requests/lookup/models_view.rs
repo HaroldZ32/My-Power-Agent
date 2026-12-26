@@ -1274,8 +1274,11 @@ impl Call<'_> {
             next_steps.push("let_user_choose");
         }
 
-        // Summarize configured defaults, org chat binding, service roles, and optional profile references.
-        let defaults: Vec<Value> = catalog["defaults"]
+        // Summarize configured defaults (bounded inline so unscoped lookups with many project
+        // defaults never exceed `Call::record`'s 24 KiB budget), org chat binding, service roles,
+        // and optional profile references.
+        const MAX_INLINE_DEFAULTS: usize = 32;
+        let mut all_defaults: Vec<Value> = catalog["defaults"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1286,6 +1289,9 @@ impl Call<'_> {
             })
             .cloned()
             .collect();
+        all_defaults.sort_by_key(|d| !d["instance"].as_str().unwrap_or_default().is_empty());
+        let defaults_total = all_defaults.len();
+        let defaults: Vec<Value> = all_defaults.into_iter().take(MAX_INLINE_DEFAULTS).collect();
         let org_chat = profile::record(self.db, "organization")?;
         let profile_references = if let Some(ref ids) = matched_profile_ids {
             let mut refs = Vec::new();
@@ -1503,6 +1509,7 @@ impl Call<'_> {
             "disabled_profiles": disabled_profiles.iter().take(12).cloned().collect::<Vec<_>>(),
             "disabled_profiles_total": disabled_profiles.len(),
             "defaults": defaults,
+            "defaults_total": defaults_total,
             "org_chat_default": {
                 "version": org_chat["version"],
                 "binding": org_chat["binding"],
@@ -1541,6 +1548,9 @@ impl Call<'_> {
                 ]
             },
         });
+        if defaults_total > MAX_INLINE_DEFAULTS {
+            result["defaults_truncated"] = json!(true);
+        }
         if let Some(refs) = profile_references {
             const MAX_INLINE_REFS: usize = 32;
             let total_refs = refs.len();
@@ -1843,6 +1853,17 @@ fn budget_models_response(
                 }
                 result["profile_references"].as_array_mut().unwrap().pop();
                 result["profile_references_truncated"] = json!(true);
+            }
+        }
+        // 1c. Trim inline defaults if still over budget (preserving defaults_total and keeping org defaults at head).
+        if result.to_string().len() > MAX_PAYLOAD_BYTES && result["defaults"].is_array() {
+            while result.to_string().len() > MAX_PAYLOAD_BYTES {
+                let can_pop = result["defaults"].as_array().is_some_and(|a| a.len() > 1);
+                if !can_pop {
+                    break;
+                }
+                result["defaults"].as_array_mut().unwrap().pop();
+                result["defaults_truncated"] = json!(true);
             }
         }
         // 2. Next trim appointments_in_use if still over budget.

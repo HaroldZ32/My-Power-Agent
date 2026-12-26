@@ -485,6 +485,8 @@ pub(super) fn preview(
         || req_account.is_some()
         || !matches!(model_spec, FieldSpec::Unspecified)
         || !matches!(effort_spec, FieldSpec::Unspecified);
+    let mut pending_discovery_targets: Vec<Value> = Vec::new();
+    let mut pending_discovery_omitted: usize = 0;
 
     for person in &selected {
         let id = field(person, "id")?;
@@ -783,10 +785,13 @@ pub(super) fn preview(
         let mut discovered_effort_cap: Option<Value> = None;
         let next_model: Option<String> = match model_spec {
             FieldSpec::Unspecified => {
-                if req_profile.is_none()
-                    && !executing_without_disc
-                    && target_source_ref != current["source_ref"]
-                {
+                let source_changed =
+                    req_profile.is_none() && target_source_ref != current["source_ref"];
+                let effort_changed = matches!(
+                    effort_spec,
+                    FieldSpec::Explicit(eff) if base_effort.as_deref() != Some(eff)
+                );
+                if !executing_without_disc && (source_changed || effort_changed) {
                     if let Some(ref cur_m) = base_model {
                         let exact_saved_on_same_source =
                             entries(&catalog["profiles"]).iter().any(|v| {
@@ -814,6 +819,19 @@ pub(super) fn preview(
                                 Ok(found) => {
                                     discovered_effort_cap = Some(found.effort_cap);
                                     Some(found.selection)
+                                }
+                                Err(Preview::Discover(plan)) => {
+                                    pending_discovery_omitted +=
+                                        plan["omitted_targets"].as_u64().unwrap_or(0) as usize;
+                                    for t in entries(&plan["targets"]) {
+                                        if !pending_discovery_targets.iter().any(|existing| {
+                                            existing["harness"] == t["harness"]
+                                                && existing["source_ref"] == t["source_ref"]
+                                        }) {
+                                            pending_discovery_targets.push(t.clone());
+                                        }
+                                    }
+                                    continue;
                                 }
                                 Err(stop) => return Ok(stop),
                             }
@@ -873,6 +891,19 @@ pub(super) fn preview(
                         Ok(found) => {
                             discovered_effort_cap = Some(found.effort_cap);
                             Some(found.selection)
+                        }
+                        Err(Preview::Discover(plan)) => {
+                            pending_discovery_omitted +=
+                                plan["omitted_targets"].as_u64().unwrap_or(0) as usize;
+                            for t in entries(&plan["targets"]) {
+                                if !pending_discovery_targets.iter().any(|existing| {
+                                    existing["harness"] == t["harness"]
+                                        && existing["source_ref"] == t["source_ref"]
+                                }) {
+                                    pending_discovery_targets.push(t.clone());
+                                }
+                            }
+                            continue;
                         }
                         Err(stop) => return Ok(stop),
                     }
@@ -1017,6 +1048,18 @@ pub(super) fn preview(
             binding["agent"] = json!(id);
         }
         changes.push(binding);
+    }
+
+    if !pending_discovery_targets.is_empty() {
+        const MAX_DISCOVERY_TARGETS: usize = 8;
+        let extra = pending_discovery_targets
+            .len()
+            .saturating_sub(MAX_DISCOVERY_TARGETS);
+        pending_discovery_targets.truncate(MAX_DISCOVERY_TARGETS);
+        return Ok(Preview::Discover(json!({
+            "targets": pending_discovery_targets,
+            "omitted_targets": pending_discovery_omitted + extra,
+        })));
     }
 
     if !any_effective_directive {

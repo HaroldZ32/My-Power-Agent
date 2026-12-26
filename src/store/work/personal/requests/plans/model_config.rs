@@ -1475,13 +1475,39 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
 
             let mut role_apply_req = Value::Null;
             let mut role_effect = Value::Null;
+            let mut role_before_account = Value::Null;
+            let mut role_after_account = Value::Null;
             let mut create_profile_spec = Value::Null;
             if let Some(role) = role_opt {
                 let clear = flag(a, "clear")?;
                 if clear && role == "secretary" {
                     return Ok(Preview::Unavailable("cannot_clear_active_secretary_host"));
                 }
+                let old_seat = &svc_policy[role];
+                let old_prof = old_seat["profile_id"].as_str().and_then(|pid| {
+                    models::lookup_profile(db, pid, old_seat["revision"].as_i64())
+                        .ok()
+                        .flatten()
+                });
+                let old_source_ref = old_prof
+                    .as_ref()
+                    .and_then(|p| p.source_ref.as_ref())
+                    .map(|s| json!(s))
+                    .unwrap_or(Value::Null);
+                role_before_account = if !old_seat.is_object() {
+                    Value::Null
+                } else if old_source_ref.is_null() {
+                    json!("host login")
+                } else {
+                    platform_sources(env)
+                        .iter()
+                        .find(|s| s["source_ref"] == old_source_ref)
+                        .and_then(|s| s["alias"].as_str())
+                        .map(Value::from)
+                        .unwrap_or_else(|| json!("unavailable"))
+                };
                 let change_item = if clear {
+                    role_after_account = Value::Null;
                     json!({"agent": role, "clear": true})
                 } else if let Some(want_prof) = a
                     .get("profile")
@@ -1494,16 +1520,19 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         Err(stop) => return Ok(stop),
                     };
                     let h = field(prof, "harness")?;
-                    if !is_installed(env, h) || staffing::alias(env, prof).is_none() {
+                    let Some(prof_acc) = staffing::alias(env, prof) else {
+                        return Ok(Preview::Unavailable("model_source_unavailable"));
+                    };
+                    if !is_installed(env, h) {
                         return Ok(Preview::Unavailable("model_source_unavailable"));
                     }
+                    role_after_account = json!(prof_acc);
                     json!({
                         "agent": role,
                         "profile_id": prof["profile_id"],
                         "revision": prof["revision"],
                     })
                 } else {
-                    let old_seat = &svc_policy[role];
                     let svc_state = roles::preview_request(
                         db,
                         &json!({"action": "service.list"}),
@@ -1519,16 +1548,6 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     if !is_installed(env, &h) {
                         return Ok(Preview::Unavailable("host_not_installed"));
                     }
-                    let old_prof = old_seat["profile_id"].as_str().and_then(|pid| {
-                        models::lookup_profile(db, pid, old_seat["revision"].as_i64())
-                            .ok()
-                            .flatten()
-                    });
-                    let old_source_ref = old_prof
-                        .as_ref()
-                        .and_then(|p| p.source_ref.as_ref())
-                        .map(|s| json!(s))
-                        .unwrap_or(Value::Null);
                     let had_source_pref =
                         !svc_state["preferences"][role][&h]["source_ref"].is_null();
                     let had_prior_effort = old_seat["effort"].is_string()
@@ -1593,6 +1612,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         (Value::Null, "host login".to_owned(), false)
                     };
 
+                    role_after_account = json!(target_account.clone());
                     let mut disc_cap: Option<Value> = None;
                     let mut next_m: Option<String> = if flag(a, "reset_model")? {
                         None
@@ -1804,6 +1824,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "config_scope": "service_role",
                 "service_version": svc_ver,
                 "service_role": role_opt,
+                "before_account": role_before_account,
+                "account": role_after_account,
                 "role_effect": role_effect,
                 "role_apply": role_apply_req,
                 "before_timezone": svc_policy["timezone"],
