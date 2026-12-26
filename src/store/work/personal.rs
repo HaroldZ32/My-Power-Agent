@@ -11262,5 +11262,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(col_card["kind"], "question", "{col_card}");
+
+        // 12. Round-7 Codex P1 regression:
+        //     `profile_enable` on a disabled profile referenced by a project with `automatic == false`
+        //     but an active goal grant blocks under `turn_holds_execution` ("先别开工") and reports
+        //     `cost_bound.paid_runs == true` in its approval envelope when proposed normally.
+        {
+            let p_tx = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_tx = Board::load(&s.db, &p_tx).unwrap();
+            b_tx.automatic = false;
+            b_tx.activate(
+                "8382",
+                Seat {
+                    harness: "pi".into(),
+                    model: Some("fixture/glm-5.3".into()),
+                    effort: Some("medium".into()),
+                    profile: Some(models::Binding {
+                        profile_id: "base-p1".into(),
+                        revision: 1,
+                    }),
+                    source_ref: None,
+                },
+            );
+            b_tx.leader = Some("8382".into());
+            b_tx.version += 1;
+            b_tx.save(&s.db, "alpha").unwrap();
+        }
+        let goal_prop = run_tool(
+            &mut s,
+            "m67-seed-granted-goal",
+            "给 alpha 建目标并授权运行：核对单目标授权守卫",
+            "chat_goal",
+            json!({
+                "action": "create",
+                "project": "alpha",
+                "outcome": "Verify goal grant guard",
+                "scope": "grant-hold-goal",
+                "acceptance": "checked",
+                "verification": "unit test",
+                "dispatch": "run",
+                "max_calls": 4,
+                "minutes": 30
+            }),
+        );
+        assert_eq!(goal_prop["state"], "waiting", "{goal_prop}");
+        requests::decide(
+            &s.db,
+            &json!({"id": goal_prop["request"], "revision": goal_prop["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": goal_prop["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done", "{out}");
+        }
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "disable",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "base-p1",
+                "revision": 1,
+                "request_id": "m67-disable-base-p1"
+            }),
+        )
+        .unwrap();
+        let enable_held = run_tool(
+            &mut s,
+            "m67-enable-blocked-by-goal-grant-hold",
+            "把 BaseP1 重新启用，但先别开工",
+            "chat_model_config",
+            json!({
+                "action": "profile_enable",
+                "profile": "base-p1"
+            }),
+        );
+        assert_eq!(
+            enable_held["state"], "blocked_by_turn_intent",
+            "{enable_held}"
+        );
+        assert_eq!(enable_held["disposition"], "explicit_hold", "{enable_held}");
+
+        let enable_ok = run_tool(
+            &mut s,
+            "m67-enable-with-goal-grant-envelope",
+            "现在把 BaseP1 重新启用",
+            "chat_model_config",
+            json!({
+                "action": "profile_enable",
+                "profile": "base-p1"
+            }),
+        );
+        assert_eq!(enable_ok["state"], "waiting", "{enable_ok}");
+        let enable_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": enable_ok["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            enable_card["envelope"]["cost_bound"]["paid_runs"],
+            json!(true),
+            "{enable_card}"
+        );
+        assert_eq!(
+            enable_card["effect"]["execution_impact"]["may_trigger_paid_runs"],
+            json!(true)
+        );
     }
 }

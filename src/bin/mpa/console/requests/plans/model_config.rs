@@ -276,27 +276,41 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         .into(),
     );
     let t = &e["target"];
-    lines.push(if t["automatic"] == true {
-        tr(
-            "Existing scheduling may run paid work",
-            "已有自动调度可能触发付费运行",
-        )
-        .into()
-    } else if t["grant"].is_object() {
-        format!(
-            "{} {} · {} {}",
-            tr("Existing goal grant", "已有单目标授权"),
-            label(&t["grant"]["goal"]),
-            tr("remaining runs", "剩余运行次数"),
-            t["grant"]["remaining"]
-        )
-    } else {
-        tr(
-            "No new execution grant · 0 runs",
-            "不新增执行授权 · 0 次工程运行",
-        )
-        .into()
-    });
+    let impact_grant = e["execution_impact"]["active_grants"]
+        .as_array()
+        .and_then(|a| a.first());
+    lines.push(
+        if t["automatic"] == true || e["execution_impact"]["automatic_projects"] == true {
+            tr(
+                "Existing scheduling may run paid work",
+                "已有自动调度可能触发付费运行",
+            )
+            .into()
+        } else if t["grant"].is_object() {
+            format!(
+                "{} {} · {} {}",
+                tr("Existing goal grant", "已有单目标授权"),
+                label(&t["grant"]["goal"]),
+                tr("remaining runs", "剩余运行次数"),
+                t["grant"]["remaining"]
+            )
+        } else if let Some(g0) = impact_grant {
+            format!(
+                "{} ({}) {} · {} {}",
+                tr("Existing goal grant", "已有单目标授权"),
+                label(&g0["project"]),
+                label(&g0["grant"]["goal"]),
+                tr("remaining runs", "剩余运行次数"),
+                g0["grant"]["remaining"]
+            )
+        } else {
+            tr(
+                "No new execution grant · 0 runs",
+                "不新增执行授权 · 0 次工程运行",
+            )
+            .into()
+        },
+    );
 }
 
 pub(super) fn receipt(v: &Value) -> String {

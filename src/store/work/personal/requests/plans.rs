@@ -290,6 +290,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         (ek == "goal" && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
             || effect["target"]["automatic"] == true
             || effect["target"]["grant"].is_object()
+            || effect["execution_impact"]["may_trigger_paid_runs"] == true
     };
     let cost_bound = json!({
         "paid_runs": paid_runs,

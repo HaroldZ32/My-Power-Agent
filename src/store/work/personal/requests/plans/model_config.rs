@@ -900,8 +900,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 _ => "delete",
             };
             let ref_summary = summarize_references(db, &refs)?;
+            let mut execution_impact = Value::Null;
             if action == "profile_enable" {
                 let mut wakes_automatic = false;
+                let mut active_grants = Vec::new();
                 for proj in ref_summary["affected_projects"]
                     .as_array()
                     .into_iter()
@@ -913,15 +915,24 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         if b.automatic {
                             wakes_automatic = true;
                         }
+                        if let Some(g) = grants::Gate::load(db, proj, &b)?.summary() {
+                            active_grants.push(json!({"project": proj, "grant": g}));
+                        }
                     }
                 }
-                if wakes_automatic
+                let may_trigger_paid_runs = wakes_automatic || !active_grants.is_empty();
+                if may_trigger_paid_runs
                     && crate::store::work::personal::intent::turn_holds_execution(call.turn)
                 {
                     return Ok(Preview::BlockedByIntent(
                         crate::store::work::personal::intent::TurnDisposition::ExplicitHold,
                     ));
                 }
+                execution_impact = json!({
+                    "automatic_projects": wakes_automatic,
+                    "active_grants": active_grants,
+                    "may_trigger_paid_runs": may_trigger_paid_runs,
+                });
             }
             let spec = json!({
                 "action": model_op,
@@ -936,7 +947,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "profile_enable" => "restores_referenced_seats_for_next_run",
                 _ => "deletes_unreferenced_profile_on_approval",
             };
-            Ok(Preview::Plan(json!({
+            let mut plan_obj = json!({
                 "kind": "model_config",
                 "action": action,
                 "config_scope": "shared_profile",
@@ -954,7 +965,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "effective_when": effective_when,
                 "local_retained": local_retained_summary(),
                 "spec": spec,
-            })))
+            });
+            if execution_impact.is_object() {
+                plan_obj["execution_impact"] = execution_impact;
+            }
+            Ok(Preview::Plan(plan_obj))
         }
 
         "default_set" | "default_clear" => {
@@ -964,10 +979,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             let (target_proj, role) = if has_proj {
-                let t = match resolve_single_project(call)? {
+                let mut t = match resolve_single_project(call)? {
                     Ok(v) => v,
                     Err(stop) => return Ok(stop),
                 };
+                if let Some(pname) = t["project"].as_str().map(str::to_owned) {
+                    if let Some(pr) = Store::query_project(db, &pname)? {
+                        let b = Board::load(db, &pr)?;
+                        t["version"] = json!(b.version);
+                        t["automatic"] = json!(b.automatic);
+                        t["grant"] = grants::Gate::load(db, &pname, &b)?
+                            .summary()
+                            .unwrap_or(Value::Null);
+                    }
+                }
                 let r = a
                     .get("role")
                     .and_then(Value::as_str)
@@ -1090,6 +1115,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             let want_person = field(a, "person")?;
             let mut b = Board::load(db, &p)?;
+            let active_grant = grants::Gate::load(db, &proj_name, &b)?
+                .summary()
+                .unwrap_or(Value::Null);
             if b.enabled {
                 let roster = assignment::roster(db, Some(&b))?;
                 let (who, ref_diff) = match assignment::select_for_turn(
@@ -1145,6 +1173,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
+                                "grant": active_grant,
                             },
                             "person": who,
                             "harness": h,
@@ -1190,6 +1219,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
+                                "grant": active_grant,
                             },
                             "person": who,
                             "cancelled_pending": pending_seat,
@@ -1236,6 +1266,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
+                                "grant": active_grant,
                             },
                             "person": who,
                             "harness": h,
