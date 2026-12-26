@@ -334,7 +334,7 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
     if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
         return conflict("contact_changed");
     }
-    if profile::selected(db, &contact.address)?.0 != turn["model"] {
+    if profile::selected(db, &contact.address)?.0["fingerprint"] != turn["model"]["fingerprint"] {
         return conflict("personal_model_changed");
     }
     Ok(())
@@ -10309,6 +10309,371 @@ mod tests {
                 &json!({"id": tail_prop["request"], "revision": tail_prop["revision"], "decision": "deny"}),
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn m67_d1_d6_runtime_matching_choice_observations_and_model_config_edge_cases() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let alpha_uid = knowledge::uid(&s.db, "alpha").unwrap();
+        let actor = secretary_id(&s.db).unwrap();
+        let platform_disc = json!({
+            "installed": ["pi", "codex"],
+            "sources": [],
+            "discovery": [{
+                "harness": "pi",
+                "source_ref": null,
+                "alias": "host login",
+                "available": true,
+                "response": {
+                    "scope": "account",
+                    "host_version": "0.52.12",
+                    "truncated": false,
+                    "observed_ms": 1700000500000i64,
+                    "models": [
+                        {"provider": "fixture", "id": "glm-5.3", "display_name": "GLM 5.3", "selection": "fixture/glm-5.3", "current": true, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}},
+                        {"provider": "fixture", "id": "glm-5.3-flash", "display_name": "GLM 5.3 Flash", "selection": "fixture/glm-5.3-flash", "current": false, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}},
+                        {"provider": "fixture", "id": "glm-5.4", "display_name": "GLM 5.4", "selection": "fixture/glm-5.4", "current": false, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}},
+                        {"provider": "fixture", "id": "dup-model", "display_name": "Dup A", "selection": "fixture/dup-model", "current": false, "effort": {"kind": "none"}},
+                        {"provider": "fixture", "id": "dup_model", "display_name": "Dup B", "selection": "fixture/dup_model", "current": false, "effort": {"kind": "none"}}
+                    ]
+                }
+            }]
+        });
+
+        // 1. D1 + D2: Direct 0-profile seat with explicit effort="high" keeps effort & host login
+        //    when switching model with explicit same harness="pi", and reset_effort clears effort.
+        {
+            let tx = s.db.transaction().unwrap();
+            let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p_tx).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({
+                    "action": "runtime.set",
+                    "agent": "8381",
+                    "harness": "pi",
+                    "model": "fixture/glm-5.3",
+                    "effort": "high",
+                    "expected_instance": alpha_uid,
+                    "version": v,
+                    "request_id": "m67-seed-rt"
+                }),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(models::version(&s.db).unwrap(), 0);
+
+        let run_tool =
+            |store: &mut Store, tid: &str, text: &str, tool: &str, args: Value| -> Value {
+                let mut m = message(&store.db, tid);
+                m["text"] = json!(text);
+                begin(&store.db, &m).unwrap();
+                launch_round(&store.db, tid, Some(0)).unwrap();
+                let prop = requests::tool(
+                    &store.db,
+                    &json!({
+                        "request_id": tid,
+                        "actor": actor,
+                        "attempt": 1,
+                        "tool": tool,
+                        "args": args,
+                        "platform": platform_disc
+                    }),
+                )
+                .unwrap();
+                finish(
+                    &store.db,
+                    &json!({"request_id": tid, "attempt": 1, "reason": "service_interrupted"}),
+                )
+                .unwrap();
+                prop
+            };
+
+        let rt_prop = run_tool(
+            &mut s,
+            "m67-direct-rt",
+            "只把 8381 的模型换成 GLM5.3 Flash",
+            "chat_assignment",
+            json!({"action": "runtime", "project": "alpha", "people": ["8381"], "harness": "pi", "model": "GLM5.3 Flash"}),
+        );
+        assert_eq!(rt_prop["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": rt_prop["request"], "revision": rt_prop["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let platform_no_disc = json!({"installed": ["pi", "codex"], "sources": []});
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": rt_prop["request"], "platform": platform_no_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+        assert_eq!(models::version(&s.db).unwrap(), 0);
+        let b_after_rt = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            b_after_rt.seats["8381"].model.as_deref(),
+            Some("fixture/glm-5.3-flash")
+        );
+        assert_eq!(b_after_rt.seats["8381"].effort.as_deref(), Some("high"));
+        assert!(b_after_rt.seats["8381"].profile.is_none());
+
+        // Folded-key collision (`dup-model` vs `dup_model`) refuses unique match; `+` variant rejects.
+        let col_lookup = run_tool(
+            &mut s,
+            "m67-folded-col",
+            "查看 dup model 型号",
+            "chat_lookup",
+            json!({"view": "models", "harness": "pi", "query": "dup model", "discover": true}),
+        );
+        assert_eq!(
+            col_lookup["match_result"]["match_state"],
+            "ambiguous_folded_collision"
+        );
+        assert!(col_lookup["match_result"]["unique"].is_null());
+        assert!(col_lookup["field_boundaries"].is_object());
+
+        let plus_rej = run_tool(
+            &mut s,
+            "m67-plus-rej",
+            "把 8381 换成 fixture/glm-5.4+",
+            "chat_assignment",
+            json!({"action": "runtime", "project": "alpha", "people": ["8381"], "harness": "pi", "model": "fixture/glm-5.4+"}),
+        );
+        assert_eq!(plus_rej["state"], "unavailable");
+        assert_eq!(plus_rej["reason"], "model_not_found");
+
+        // 2. D4: Distinguish `unobserved` (prior run exists under older config) vs `never_run` (0 runs).
+        let id_8381 = address::person(&s.db, "8381").unwrap().address.identity;
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+             VALUES('RUN-M67-OLD','alpha','8381','ORD-1',1700000100000,1700000200000)",
+            [],
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT INTO run_environments(run,claim,session)
+             VALUES('RUN-M67-OLD',?1,?2)",
+            params![
+                json!({
+                    "instance": alpha_uid,
+                    "owner_identity": id_8381,
+                    "harness": "pi",
+                    "requested_model": "fixture/glm-5.3",
+                    "requested_effort": "high"
+                })
+                .to_string(),
+                json!({
+                    "model": "fixture/glm-5.3",
+                    "effort": "high",
+                    "sent_effort": "high",
+                    "effort_status": "verified"
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        let sc = run_tool(
+            &mut s,
+            "m67-obs-distinction",
+            "核对 8381 与 8382 的实测状态",
+            "chat_lookup",
+            json!({"view": "staff_config", "project": "alpha", "people": ["8381", "8382"]}),
+        );
+        let sc_map: BTreeMap<(String, String), Value> = sc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    (
+                        r["person_id"].as_str().unwrap().to_owned(),
+                        r["scope_kind"].as_str().unwrap().to_owned(),
+                    ),
+                    r.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sc_map[&("8381".into(), "project_seat".into())]["observed"]["status"],
+            "unobserved"
+        );
+        assert_eq!(
+            sc_map[&("8381".into(), "project_seat".into())]["observed"]["prior_observed_ms"],
+            1700000200000i64
+        );
+        assert_eq!(
+            sc_map[&("8382".into(), "project_seat".into())]["observed"]["status"],
+            "host_default"
+        );
+
+        // 3. D6 (O32): `runtime_clean` `cancel_pending` clears a queued runtime switch on a running seat!
+        {
+            s.db.execute(
+                "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+                 VALUES('RUN-M67-LIVE','alpha','8381','ORD-LIVE',1700000300000,NULL)",
+                [],
+            )
+            .unwrap();
+            let p_cur = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(&s.db, &p_cur).unwrap();
+            b_cur.pending_runtimes.insert(
+                "8381".into(),
+                Seat::native("pi", Some("fixture/glm-5.4".into())),
+            );
+            b_cur
+                .pending_after
+                .insert("8381".into(), "RUN-M67-LIVE".into());
+            b_cur.version += 1;
+            b_cur.save(&s.db, "alpha").unwrap();
+        }
+        let clean_pend = run_tool(
+            &mut s,
+            "m67-cancel-pending",
+            "撤销 8381 排队中的待生效运行配置",
+            "chat_model_config",
+            json!({
+                "action": "runtime_clean",
+                "project": "alpha",
+                "person": "8381",
+                "clean_mode": "cancel_pending"
+            }),
+        );
+        assert_eq!(clean_pend["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": clean_pend["request"], "revision": clean_pend["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": clean_pend["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+        let b_after_clean = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert!(!b_after_clean.pending_runtimes.contains_key("8381"));
+        assert_eq!(
+            b_after_clean.seats["8381"].model.as_deref(),
+            Some("fixture/glm-5.3-flash")
+        );
+        s.db.execute(
+            "UPDATE work_runs SET ended_ms=1700000400000 WHERE id='RUN-M67-LIVE'",
+            [],
+        )
+        .unwrap();
+
+        // 4. D6 (O33): `profile_create` Save-As via `base_profile` inherits base settings cleanly.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "base-p1",
+                "name": "BaseP1",
+                "harness": "pi",
+                "model": "fixture/glm-5.3",
+                "effort": "medium",
+                "request_id": "m67-seed-base"
+            }),
+        )
+        .unwrap();
+        let save_as = run_tool(
+            &mut s,
+            "m67-save-as",
+            "基于 BaseP1 另存为新实例 DerivedP2，强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_create",
+                "base_profile": "base-p1",
+                "profile_id": "derived-p2",
+                "name": "DerivedP2",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(save_as["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": save_as["request"], "revision": save_as["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": save_as["request"], "platform": platform_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
+        let derived = models::lookup_profile(&s.db, "derived-p2", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(derived.harness, "pi");
+        assert_eq!(derived.model.as_deref(), Some("fixture/glm-5.3"));
+        assert_eq!(derived.effort.as_deref(), Some("high"));
+
+        // 5. D6 (O34): `service_set` executes cleanly without `platform["discovery"]` on perform!
+        let svc_set = run_tool(
+            &mut s,
+            "m67-svc-set",
+            "将总经理模型设为 GLM5.3 Flash，时区设为 UTC+08:00",
+            "chat_model_config",
+            json!({
+                "action": "service_set",
+                "service_role": "manager",
+                "harness": "pi",
+                "model": "GLM5.3 Flash",
+                "timezone": "UTC+08:00"
+            }),
+        );
+        assert_eq!(svc_set["state"], "waiting");
+        requests::decide(
+            &s.db,
+            &json!({"id": svc_set["request"], "revision": svc_set["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let platform_no_disc = json!({"installed": ["pi", "codex"], "sources": []});
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": svc_set["request"], "platform": platform_no_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
         }
     }
 }

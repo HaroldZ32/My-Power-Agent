@@ -37,10 +37,6 @@ from terminal_lab import Terminal
 # As each M64-M70 fix PR lands, remove the corresponding R-ID from this set so it becomes
 # an enforced passing regression test in both standalone runs and team_matrix.sh dialogue.
 BASELINE_OPEN_DEFECTS = {
-    "R02",
-    "R05",
-    "R07",
-    "R08",
     "R11",
 }
 

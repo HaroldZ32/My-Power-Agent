@@ -59,6 +59,7 @@ fn kind_from_tool(tool: &str) -> &'static str {
     match tool {
         "chat_staffing" => "staffing",
         "chat_assignment" => "assignment",
+        "chat_model_config" => "model_config",
         "chat_import" => "intake",
         "chat_goal" => "goal",
         "chat_order" => "order",
@@ -300,6 +301,18 @@ fn safe_effect_summary(effect: &Value) -> Value {
         if !brief.is_empty() {
             out["create_profiles"] = json!(brief);
         }
+    }
+    if !effect["batch_split"].is_null() {
+        out["batch_split"] = json!({
+            "requested_total": effect["batch_split"]["requested_total"],
+            "current_batch": effect["batch_split"]["current_batch"],
+            "remaining_count": effect["batch_split"]["remaining_count"],
+        });
+    }
+    if effect["kind"] == "model_config" {
+        out["profile_id"] = effect["profile_id"].clone();
+        out["scope"] = effect["config_scope"].clone();
+        out["references_count"] = effect["references_total"].clone();
     }
     out
 }
@@ -548,6 +561,9 @@ pub(super) fn record_proposal_outcome(
             if !question["list_version"].is_null() {
                 body["list_version"] = question["list_version"].clone();
             }
+            if !question["paged_offset"].is_null() {
+                body["page_offset"] = question["paged_offset"].clone();
+            }
             body["missing"] = json!(["awaiting_user_choice"]);
             ("open", Some(request_id))
         }
@@ -659,9 +675,19 @@ pub(super) fn sync_decision(
                 "instance": reply["instance"],
                 "option": reply["selected_option"],
                 "list_version": matter["list_version"],
+                "selected_ms": now,
             });
             body["missing"] = json!(["ready_to_propose"]);
             "open"
+        }
+        "defer" => {
+            body["deferred"] = json!({
+                "request_id": req_id,
+                "revision": request["revision"],
+                "list_version": matter["list_version"],
+                "deferred_ms": now,
+            });
+            matter["state"].as_str().unwrap_or("open")
         }
         "edit" => {
             body["last_edit"] = reply["change"].clone();
@@ -1502,41 +1528,202 @@ pub(super) fn list_for_follow(
     Ok(out)
 }
 
+pub(super) fn record_page_flip(
+    db: &Connection,
+    identity: &str,
+    from_req_id: &str,
+    to_req_id: &str,
+    target_offset: usize,
+    next_details: &Value,
+) -> Result<()> {
+    if !database::has_table(db, "chat_open_matters")? {
+        return Ok(());
+    }
+    let Some(matter) = db
+        .query_row(
+            &format!(
+                "{SELECT_MATTER} WHERE identity=?1 AND request_id=?2 ORDER BY seq DESC LIMIT 1"
+            ),
+            params![identity, from_req_id],
+            row_to_json,
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mid = field(&matter, "matter_id")?.to_owned();
+    let rev = matter["revision"].as_i64().unwrap_or(1) + 1;
+    let now = now_ms();
+    let mut body = stored_json(db.query_row(
+        "SELECT body FROM chat_open_matters WHERE id=?1",
+        [&mid],
+        |r| r.get::<_, String>(0),
+    )?)?;
+    if let Some(opts) = next_details["choice_options"].as_array() {
+        body["option_order"] = Value::Array(opts.clone());
+    } else if let Some(choices) = next_details["choices"].as_array() {
+        let local_only =
+            next_details["tool"] == "chat_import" || next_details["local_choices"] == true;
+        let ordered: Vec<Value> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if local_only {
+                    json!({"ordinal": i + 1, "local_choice": true})
+                } else {
+                    json!({"ordinal": i + 1, "label": c})
+                }
+            })
+            .collect();
+        body["option_order"] = json!(ordered);
+    }
+    if !next_details["list_version"].is_null() {
+        body["list_version"] = next_details["list_version"].clone();
+    }
+    body["page_offset"] = json!(target_offset);
+    let mut hist = body["page_history"].as_array().cloned().unwrap_or_default();
+    hist.push(json!({
+        "from_request": from_req_id,
+        "to_request": to_req_id,
+        "offset": target_offset,
+        "list_version": next_details["list_version"],
+        "flipped_ms": now,
+    }));
+    if hist.len() > 16 {
+        let drop_n = hist.len() - 16;
+        hist.drain(0..drop_n);
+    }
+    body["page_history"] = Value::Array(hist);
+    db.execute(
+        "UPDATE chat_open_matters SET revision=?1, request_id=?2, body=?3, updated_ms=?4 WHERE id=?5",
+        params![rev, to_req_id, body.to_string(), now, mid],
+    )?;
+    Ok(())
+}
+
 pub(super) fn is_list_version_stale(
     db: &Connection,
+    session: &str,
     identity: &str,
     tool: &str,
     instance: Option<&str>,
     want_lv: &str,
 ) -> Result<bool> {
-    if !database::has_table(db, "chat_open_matters")? {
+    Ok(active_choice_list_options(db, session, identity, tool, instance, want_lv)?.is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn choice_list_contains_candidate(
+    db: &Connection,
+    session: &str,
+    identity: &str,
+    tool: &str,
+    instance: Option<&str>,
+    want_lv: &str,
+    want_candidate_ref: &str,
+    requested_effort: Option<&str>,
+) -> Result<bool> {
+    let Some(opts) = active_choice_list_options(db, session, identity, tool, instance, want_lv)?
+    else {
         return Ok(false);
+    };
+    let now_matched = opts.iter().any(|opt| {
+        let ref_matches = opt["candidate_ref"].as_str() == Some(want_candidate_ref);
+        let eff_compatible = match (opt["effort"].as_str(), requested_effort) {
+            (Some(card_eff), Some(req_eff)) => card_eff == req_eff,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        ref_matches && eff_compatible
+    });
+    Ok(now_matched)
+}
+
+fn active_choice_list_options(
+    db: &Connection,
+    session: &str,
+    identity: &str,
+    tool: &str,
+    instance: Option<&str>,
+    want_lv: &str,
+) -> Result<Option<Vec<Value>>> {
+    if !database::has_table(db, "chat_requests")? || want_lv.trim().is_empty() {
+        return Ok(None);
     }
-    let kind = kind_from_tool(tool);
-    let exact_match: bool = db.query_row(
+    let Some((q_id, q_state, q_expires, q_body_raw)) = db
+        .query_row(
+            "SELECT id, state, expires_ms, body
+             FROM chat_requests
+             WHERE identity=?1 AND session=?2 AND kind='question'
+               AND body->>'tool'=?3
+               AND (body->'resource'->>'topic_instance') IS ?4
+               AND body->>'list_version'=?5
+             ORDER BY seq DESC LIMIT 1",
+            params![identity, session, tool, instance, want_lv],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if q_expires <= now_ms() || !matches!(q_state.as_str(), "pending" | "deferred" | "answered") {
+        return Ok(None);
+    }
+    if database::has_table(db, "chat_open_matters")? {
+        let dismissed: bool = db.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM chat_open_matters
+               WHERE request_id=?1 AND state NOT IN ('open','waiting_decision')
+             )",
+            [&q_id],
+            |r| r.get(0),
+        )?;
+        if dismissed {
+            return Ok(None);
+        }
+    }
+    let consumed_by_terminal_plan: bool = db.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM chat_open_matters
-            WHERE identity=?1 AND kind=?2 AND instance IS ?3
-              AND state IN ('open','waiting_decision')
-              AND body->>'list_version'=?4
-        )",
-        params![identity, kind, instance, want_lv],
+           SELECT 1 FROM chat_requests
+           WHERE identity=?1 AND session=?2 AND kind='plan'
+             AND (body->'resource'->>'topic_instance') IS ?3
+             AND body->'input'->>'choice_list_version'=?4
+             AND state IN ('executing','done','cancelled','denied')
+         )",
+        params![identity, session, instance, want_lv],
         |r| r.get(0),
     )?;
-    if exact_match {
-        return Ok(false);
+    if consumed_by_terminal_plan {
+        return Ok(None);
     }
-    let has_other_live: bool = db.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM chat_open_matters
-            WHERE identity=?1 AND kind=?2 AND instance IS ?3
-              AND state IN ('open','waiting_decision')
-              AND body->>'list_version' IS NOT NULL
-        )",
-        params![identity, kind, instance],
-        |r| r.get(0),
-    )?;
-    Ok(has_other_live)
+    let q_body: Value = decode(q_body_raw)?;
+    if let Some(opts) = q_body["choice_options"].as_array() {
+        return Ok(Some(opts.clone()));
+    }
+    if database::has_table(db, "chat_open_matters")? {
+        if let Some(matter) = db
+            .query_row(
+                &format!(
+                    "{SELECT_MATTER} WHERE request_id=?1 AND state IN ('open','waiting_decision') LIMIT 1"
+                ),
+                [&q_id],
+                row_to_json,
+            )
+            .optional()?
+        {
+            if let Some(opts) = matter["option_order"].as_array() {
+                return Ok(Some(opts.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn pending_draft_request_id(
@@ -1545,22 +1732,23 @@ pub(super) fn pending_draft_request_id(
     tool: &str,
     instance: Option<&str>,
     list_version: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     if !database::has_table(db, "chat_open_matters")? {
         return Ok(None);
     }
     let kind = kind_from_tool(tool);
-    let found: Option<String> = db
+    let found: Option<(String, String)> = db
         .query_row(
-            "SELECT m.request_id FROM chat_open_matters m
+            "SELECT m.request_id, r.kind FROM chat_open_matters m
              JOIN chat_requests r ON r.id=m.request_id
              WHERE m.identity=?1 AND m.kind=?2 AND m.instance IS ?3
                AND m.body->>'list_version'=?4
-               AND m.state='waiting_decision' AND r.kind='plan'
+               AND m.state IN ('open','waiting_decision')
+               AND r.kind IN ('plan','question')
                AND r.state IN ('pending','deferred')
              ORDER BY m.updated_ms DESC, m.seq DESC LIMIT 1",
             params![identity, kind, instance, list_version],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
     Ok(found)

@@ -149,7 +149,7 @@ impl Call<'_> {
             &[
                 "view", "project", "filter", "order_id", "cursor", "person", "people", "role",
                 "harness", "discover", "refresh", "query", "model", "account", "effort", "scene",
-                "turn",
+                "profile", "turn",
             ],
         )?;
         let topic = field(self.args, "view")?;
@@ -204,7 +204,7 @@ impl Call<'_> {
             return invalid("invalid_chat_view_filter");
         }
         let has_model_only_filters = [
-            "harness", "discover", "refresh", "model", "account", "effort", "scene",
+            "harness", "discover", "refresh", "model", "account", "effort", "scene", "profile",
         ]
         .iter()
         .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
@@ -1101,6 +1101,7 @@ impl Call<'_> {
             };
             if include_chat {
                 let chat = chat_config_brief(self.db, id, identity, platform)?;
+                let chat_obs = personal_chat_observation(self.db, id, identity, &chat)?;
                 rows.push(json!({
                     "person_id": id,
                     "identity": identity,
@@ -1123,18 +1124,7 @@ impl Call<'_> {
                         "model_state": chat["model_state"],
                     },
                     "pending": Value::Null,
-                    "observed": {
-                        "status": if chat["state"] == "unconfigured" {
-                            "unconfigured"
-                        } else if chat["state"] == "unavailable" {
-                            "unavailable"
-                        } else if chat["model_state"] == "host_default" {
-                            "host_default"
-                        } else {
-                            "never_run"
-                        },
-                        "issue": chat["issue"],
-                    },
+                    "observed": chat_obs,
                 }));
             }
         }
@@ -1377,33 +1367,153 @@ impl Call<'_> {
                 }
             }
             candidates.sort_by_key(|p| p["availability"] != "idle");
-            let cap_diag = |rows: &[Value], max_bytes: usize| -> Vec<Value> {
+            let cand_rev = sha256_hex(
+                &json!([
+                    "cand_v1",
+                    project,
+                    resource["instance"],
+                    &availability["observation"],
+                    &candidates
+                ])
+                .to_string(),
+            );
+            let team_rev = sha256_hex(
+                &json!([
+                    "team_v1",
+                    project,
+                    resource["instance"],
+                    &availability["observation"],
+                    &already_on_team
+                ])
+                .to_string(),
+            );
+            let inelig_rev = sha256_hex(
+                &json!([
+                    "inelig_v1",
+                    project,
+                    resource["instance"],
+                    &availability["observation"],
+                    &ineligible
+                ])
+                .to_string(),
+            );
+            let mut cand_offset = 0usize;
+            let mut team_offset = 0usize;
+            let mut inelig_offset = 0usize;
+            let mut active_section = "cand";
+            if !self.args["cursor"].is_null() {
+                models::check_fields(&self.args["cursor"], &["revision", "offset"])?;
+                let rev_tok = field(&self.args["cursor"], "revision")?;
+                if let Some(rest) = rev_tok.strip_prefix("team:") {
+                    if rest != team_rev {
+                        return conflict("chat_page_changed");
+                    }
+                    if already_on_team.is_empty() {
+                        return invalid("invalid_cursor");
+                    }
+                    team_offset = integer(
+                        self.args["cursor"].get("offset"),
+                        1,
+                        already_on_team.len() as i64,
+                        "invalid_cursor",
+                    )? as usize;
+                    active_section = "team";
+                } else if let Some(rest) = rev_tok.strip_prefix("inelig:") {
+                    if rest != inelig_rev {
+                        return conflict("chat_page_changed");
+                    }
+                    if ineligible.is_empty() {
+                        return invalid("invalid_cursor");
+                    }
+                    inelig_offset = integer(
+                        self.args["cursor"].get("offset"),
+                        1,
+                        ineligible.len() as i64,
+                        "invalid_cursor",
+                    )? as usize;
+                    active_section = "inelig";
+                } else {
+                    let raw_rev = rev_tok.strip_prefix("cand:").unwrap_or(rev_tok);
+                    if raw_rev != cand_rev {
+                        return conflict("chat_page_changed");
+                    }
+                    if candidates.is_empty() {
+                        return invalid("invalid_cursor");
+                    }
+                    cand_offset = integer(
+                        self.args["cursor"].get("offset"),
+                        1,
+                        candidates.len() as i64,
+                        "invalid_cursor",
+                    )? as usize;
+                }
+            }
+            let slice_section = |rows: &[Value],
+                                 off: usize,
+                                 limit: usize,
+                                 max_bytes: usize|
+             -> (Vec<Value>, usize) {
+                let max_e = (off + limit).min(rows.len());
                 let mut out = Vec::new();
                 let mut used = 0usize;
-                for item in rows.iter().take(16) {
+                let mut end = off;
+                for item in &rows[off..max_e] {
                     let sz = item.to_string().len() + 2;
                     if !out.is_empty() && used + sz > max_bytes {
                         break;
                     }
                     used += sz;
+                    end += 1;
                     out.push(item.clone());
                 }
-                out
+                (out, end)
             };
+            let cand_total = candidates.len();
+            let team_total = already_on_team.len();
+            let inelig_total = ineligible.len();
+            let (cand_page, cand_end) = slice_section(&candidates, cand_offset, 24, 8_192);
+            let (team_page, team_end) = slice_section(&already_on_team, team_offset, 16, 2_048);
+            let (inelig_page, inelig_end) = slice_section(&ineligible, inelig_offset, 16, 2_048);
             let mut result = json!({
                 "project": project,
                 "project_status": p.status,
                 "version": board.version,
                 "observation": availability["observation"],
                 "topic": topic,
-                "people": candidates,
-                "total": candidates.len(),
-                "already_on_team": cap_diag(&already_on_team, 2048),
-                "already_on_team_total": already_on_team.len(),
-                "ineligible": cap_diag(&ineligible, 2048),
-                "ineligible_total": ineligible.len(),
+                "people": cand_page,
+                "total": cand_total,
+                "offset": cand_offset,
+                "shown": cand_end.saturating_sub(cand_offset),
+                "already_on_team": team_page,
+                "already_on_team_total": team_total,
+                "already_on_team_offset": team_offset,
+                "already_on_team_shown": team_end.saturating_sub(team_offset),
+                "ineligible": inelig_page,
+                "ineligible_total": inelig_total,
+                "ineligible_offset": inelig_offset,
+                "ineligible_shown": inelig_end.saturating_sub(inelig_offset),
             });
-            paginate(&mut result, "people", &self.args["cursor"])?;
+            if cand_end < cand_total {
+                let c = json!({"revision": format!("cand:{cand_rev}"), "offset": cand_end});
+                result["candidates_cursor"] = c.clone();
+                if active_section == "cand" {
+                    result["cursor"] = c;
+                }
+            }
+            if team_end < team_total {
+                let c = json!({"revision": format!("team:{team_rev}"), "offset": team_end});
+                result["already_on_team_cursor"] = c.clone();
+                if active_section == "team" {
+                    result["cursor"] = c;
+                }
+            }
+            if inelig_end < inelig_total {
+                let c = json!({"revision": format!("inelig:{inelig_rev}"), "offset": inelig_end});
+                result["ineligible_cursor"] = c.clone();
+                if active_section == "inelig" {
+                    result["cursor"] = c;
+                }
+            }
             return Ok(result);
         }
         if matches!(topic, "progress" | "attention") {
@@ -2365,11 +2475,12 @@ fn account_alias(platform: &Value, source_ref: &Value) -> Value {
 }
 
 fn describe_observation(rt: &Value) -> Value {
-    let raw = rt["model_state"].as_str().unwrap_or("unconfigured");
-    let status = match raw {
-        "unverified" => "never_run",
-        other => other,
-    };
+    let status = rt["observation_status"].as_str().unwrap_or_else(|| {
+        match rt["model_state"].as_str().unwrap_or("unconfigured") {
+            "unverified" => "never_run",
+            other => other,
+        }
+    });
     json!({
         "status": status,
         "verified": status == "observed",
@@ -2377,8 +2488,142 @@ fn describe_observation(rt: &Value) -> Value {
         "sent_effort": rt["sent_effort"],
         "reported_effort": rt["reported_effort"],
         "effort_status": rt["effort_status"],
+        "observed_ms": rt["observed_ms"],
+        "observed_run": rt["observed_run"],
+        "prior_observed_ms": rt["prior_observed_ms"],
         "issue": rt["model_issue"],
     })
+}
+
+fn personal_chat_observation(
+    db: &Connection,
+    id: &str,
+    identity: &str,
+    chat: &Value,
+) -> Result<Value> {
+    if chat["state"] == "unconfigured" {
+        return Ok(json!({
+            "status": "unconfigured",
+            "verified": false,
+            "issue": Value::Null,
+        }));
+    }
+    if chat["state"] == "unavailable" {
+        return Ok(json!({
+            "status": "unavailable",
+            "verified": false,
+            "issue": chat["issue"],
+        }));
+    }
+    let is_sec = id == secretary_id(db)?;
+    let prior_obs: Option<Value> = if database::has_table(db, "role_observations")? {
+        let (scope, owner) = if is_sec {
+            ("", "secretary")
+        } else {
+            ("chat", identity)
+        };
+        db.query_row(
+            "SELECT body FROM role_observations WHERE scope=?1 AND owner=?2",
+            params![scope, owner],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?
+        .filter(|obs| {
+            obs["appointment"]["identity"]
+                .as_str()
+                .is_none_or(|i| i == identity)
+                && obs["appointment"]["person_id"]
+                    .as_str()
+                    .is_none_or(|p| p == id)
+        })
+    } else {
+        None
+    };
+
+    let matching = prior_obs.as_ref().filter(|obs| {
+        obs["harness"] == chat["harness"]
+            && obs["requested"] == chat["model"]
+            && obs["requested_effort"] == chat["effort"]
+            && obs["profile_id"] == chat["profile_id"]
+            && obs["profile_revision"] == chat["revision"]
+    });
+
+    if let Some(obs) = matching {
+        let actual = obs["actual"].as_str().filter(|s| !s.is_empty());
+        let effort_conflict =
+            matches!(obs["effort_status"].as_str(), Some("mismatch" | "rejected"));
+        if let Some(act) = actual {
+            let h = chat["harness"].as_str().unwrap_or_default();
+            let mismatch = effort_conflict
+                || chat["model"].as_str().is_some_and(|expected| {
+                    expected != act
+                        && !(h == "pi"
+                            && expected.rsplit_once(':').is_some_and(|(base, lvl)| {
+                                base == act
+                                    && obs["sent_effort"].as_str() == Some(lvl)
+                                    && obs["effort"].as_str() == Some(lvl)
+                                    && obs["effort_status"].as_str() == Some("verified")
+                            }))
+                });
+            let st = if mismatch { "mismatch" } else { "observed" };
+            return Ok(json!({
+                "status": st,
+                "verified": st == "observed",
+                "actual_model": act,
+                "sent_effort": obs["sent_effort"],
+                "reported_effort": obs["effort"],
+                "effort_status": obs["effort_status"],
+                "observed_ms": obs["observed_ms"],
+                "observed_run": obs["run"],
+                "issue": Value::Null,
+            }));
+        }
+        if effort_conflict {
+            return Ok(json!({
+                "status": "mismatch",
+                "verified": false,
+                "actual_model": Value::Null,
+                "sent_effort": obs["sent_effort"],
+                "reported_effort": obs["effort"],
+                "effort_status": obs["effort_status"],
+                "observed_ms": obs["observed_ms"],
+                "observed_run": obs["run"],
+                "issue": Value::Null,
+            }));
+        }
+    }
+
+    if chat["model_state"] == "host_default" {
+        return Ok(json!({
+            "status": "host_default",
+            "verified": false,
+            "observed_ms": matching.and_then(|o| o["observed_ms"].as_i64()),
+            "issue": chat["issue"],
+        }));
+    }
+
+    let (launched_turns, last_turn_ms): (i64, Option<i64>) =
+        if database::has_table(db, "personal_turns")? {
+            db.query_row(
+                "SELECT count(*), max(updated_ms) FROM personal_turns
+                 WHERE identity=?1 AND coalesce(body->>'starts',0)>0",
+                [identity],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            (0, None)
+        };
+    let prior_ms = prior_obs
+        .as_ref()
+        .and_then(|o| o["observed_ms"].as_i64())
+        .or(last_turn_ms);
+    let has_prior_activity = launched_turns > 0 || prior_obs.is_some();
+    Ok(json!({
+        "status": if has_prior_activity { "unobserved" } else { "never_run" },
+        "verified": false,
+        "prior_observed_ms": prior_ms,
+        "issue": chat["issue"],
+    }))
 }
 
 fn format_appointment_brief(

@@ -6,6 +6,7 @@ mod delivery;
 mod goal;
 mod inquiry;
 mod meeting;
+mod model_config;
 mod order;
 
 fn label(value: &Value) -> String {
@@ -59,6 +60,21 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         tr("Transfer", "调入"),
         e["transfer"]
     ));
+    if e["batch_split"].is_object() {
+        let sp = &e["batch_split"];
+        lines.push(format!(
+            "{} {}/{} · {} {} / {} · {} {} ({})",
+            tr("Split batch", "拆批办理"),
+            sp["batch_index"],
+            sp["total_batches"],
+            tr("approving", "本批审批"),
+            sp["current_batch"],
+            sp["requested_total"],
+            tr("remaining preserved", "剩余已保留待下批审批"),
+            sp["remaining_count"],
+            tr("0 dropped", "不丢人"),
+        ));
+    }
     for prof in items(&e["create_profiles"]) {
         lines.push(format!(
             "{} {} ({}) · {} · {} · {} · {}",
@@ -176,6 +192,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "goal" => goal::review(e, lines),
         "order" => order::review(e, lines),
         "assignment" => assignment::review(e, lines),
+        "model_config" => model_config::review(e, lines),
         "intake" => {
             lines.push(
                 tr(
@@ -351,6 +368,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
             "meeting" => lines.push(meeting::receipt(item)),
             "coordination" => lines.push(coordination::result(item)),
             "assignment" => lines.push(assignment::receipt(item)),
+            "model_config" => lines.push(model_config::receipt(item)),
             "directory" => lines.push(format!(
                 "{} {}",
                 tr("Directory created", "已创建目录"),

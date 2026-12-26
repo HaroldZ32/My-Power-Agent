@@ -360,7 +360,7 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
     Ok(Preview::Plan(plan_obj))
 }
 
-pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
+pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Preview> {
     let a = call.args;
     let action = field(a, "action")?;
     if matches!(action, "appoint" | "dismiss") {
@@ -433,7 +433,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             }
             Ok(Preview::Plan(plan_obj))
         }
-        "runtime" => runtime::preview(call, env, &p, &mut b, &people, target),
+        "runtime" => runtime::preview(call, env, prior, &p, &mut b, &people, target),
         _ => invalid("invalid_assignment"),
     }
 }

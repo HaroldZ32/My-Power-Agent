@@ -703,9 +703,7 @@ impl ControlPlaneHandle {
             }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
-            if role != ServiceRole::Personal
-                && (opened.is_ok() || probe.is_some_and(|p| p.observed()))
-            {
+            if opened.is_ok() || probe.is_some_and(|p| p.observed()) {
                 let _ = self
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,

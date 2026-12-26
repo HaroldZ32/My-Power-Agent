@@ -174,7 +174,50 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                     seat(&change["pending"], &change["pending_account"])
                 ));
             }
-            lines.push(format!("  → {}", seat(&change["new"], &change["account"])))
+            lines.push(format!("  → {}", seat(&change["new"], &change["account"])));
+            let diffs = items(&change["changed_fields"]);
+            if !diffs.is_empty() {
+                let summary = diffs
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{}: {}→{}",
+                            label(&d["field"]),
+                            d["before"]
+                                .as_str()
+                                .map(view::visible)
+                                .unwrap_or_else(|| tr("default", "默认").into()),
+                            d["after"]
+                                .as_str()
+                                .map(view::visible)
+                                .unwrap_or_else(|| tr("default", "默认").into()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("  {} {summary}", tr("Diff", "变更字段")));
+            }
+            let kept = items(&change["inherited"]);
+            if !kept.is_empty() {
+                let kept_summary = kept
+                    .iter()
+                    .filter(|k| k["field"] != "resolution_source")
+                    .map(|k| {
+                        format!(
+                            "{}={}",
+                            label(&k["field"]),
+                            k["value"]
+                                .as_str()
+                                .map(view::visible)
+                                .unwrap_or_else(|| tr("default", "默认").into()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !kept_summary.is_empty() {
+                    lines.push(format!("  {} {kept_summary}", tr("Preserved", "保留继承")));
+                }
+            }
         }
     }
     lines.push(if t["automatic"] == true {

@@ -140,9 +140,9 @@ impl ControlPlaneHandle {
         let mut inspection = Value::Null;
         let mut imported = Value::Null;
         // Two passes per new contact (issue, verify), plus profile creation and
-        // one transaction to join the complete team. No network calls under the lock.
+        // one transaction to join the complete team (up to 16 new contacts per batch).
         let mut dispatched = false;
-        for _ in 0..=24 {
+        for _ in 0..=96 {
             let guard = self.lifecycle_lock.lock().await;
             let mut request = json!({"action":"personal.perform","id":id,"platform":self.plan_platform().await,
                 "confirmed":confirmed,"resume":enabled("MPA_CHAT_RESUME") && enabled("MPA_PERSONAL_CHAT") && !is_host_mode_off_env()});
@@ -296,8 +296,14 @@ impl ControlPlaneHandle {
         self.event_bus().personal_event(json!({"request_id":key}));
         let (role, status) = if secretary {
             let status = self.secretary_store(json!({"action":"status"})).await?;
-            if status["version"] != turn["model"]["version"]
+            let sec_pol = &status["policy"]["secretary"];
+            if !sec_pol.is_object()
                 || status["agent_id"] != turn["to"]["id"]
+                || sec_pol["harness"] != turn["model"]["harness"]
+                || sec_pol["model"] != turn["model"]["model"]
+                || sec_pol["effort"] != turn["model"]["effort"]
+                || sec_pol["profile_id"] != turn["model"]["binding"]["profile_id"]
+                || sec_pol["revision"] != turn["model"]["binding"]["revision"]
             {
                 return Err(invalid("personal_model_changed"));
             }

@@ -778,6 +778,13 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "runtime",
             ],
         ),
+        "chat_model_config" => has_any(
+            clause,
+            &[
+                "配置", "实例", "默认", "绑定", "解绑", "清理", "模型", "时区", "model", "profile",
+                "default", "config", "bind", "clean", "timezone",
+            ],
+        ),
         "chat_delivery" => has_any(
             clause,
             &["交付", "发布", "推送", "deliver", "publish", "push"],

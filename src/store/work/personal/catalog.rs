@@ -74,7 +74,7 @@ pub fn personal_chat_tools(
                 json!({
                     "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
                     "project":{"type":"string"},
-                    "count":{"type":"integer","minimum":1,"maximum":8},
+                    "count":{"type":"integer","minimum":1,"maximum":64},
                     "names":{"type":"array","description":"Explicit names for new people only","items":{"type":"string"}},
                     "people":{"type":"array","description":"Selected existing names or IDs","items":{"type":"string"}},
                     "exclude":{"type":"array","items":{"type":"string"}},
@@ -115,16 +115,85 @@ pub fn personal_chat_tools(
                     "profile":{"type":"string"},
                     "new_profile":{"type":"string"},
                     "harness":{"type":"string","enum":["pi","codex","dsh","agy"]},
+                    "account":{"type":"string","description":"Optional masked account alias or 'host login'; never silently switches unspecified accounts."},
                     "model":{"type":"string"},
-                    "effort":{"type":"string"}
+                    "effort":{"type":"string"},
+                    "inherit":{"type":"boolean","description":"Reset selected seat(s) to inherit project/global/host default for the harness."},
+                    "reset_model":{"type":"boolean","description":"Reset model to host default while preserving account and compatible settings."},
+                    "reset_effort":{"type":"boolean","description":"Clear explicit effort override back to default effort."}
+                }),
+                false,
+            ));
+            available.push(mcp_tool(
+                "chat_model_config",
+                "Propose independent maintenance of visible model settings (O32–O34): shared model_profiles (profile_create / Save-As via base_profile, profile_edit creating revision+1 while keeping pinned seats on old revisions, profile_enable, profile_disable, profile_delete blocked when references exist), organization/project model_defaults (default_set, default_clear), seat runtime cleanup (runtime_clean with clean_mode=forget_preference|cancel_pending|reset_inherit without touching shared profiles), personal/organization chat bindings (chat_bind, chat_unbind; secretary excluded), and service role settings (service_set for secretary/manager model on next_session and/or timezone). Enforces O34 field boundaries: never accepts or exposes raw source_ref IDs, paths, API keys, or OAuth tokens; refusal leaves zero residual profiles.",
+                &["action"],
+                json!({
+                    "action":{
+                        "type":"string",
+                        "enum":[
+                            "profile_create",
+                            "profile_edit",
+                            "profile_enable",
+                            "profile_disable",
+                            "profile_delete",
+                            "default_set",
+                            "default_clear",
+                            "runtime_clean",
+                            "chat_bind",
+                            "chat_unbind",
+                            "service_set"
+                        ]
+                    },
+                    "profile":{"type":"string","maxLength":128},
+                    "profile_id":{"type":"string","maxLength":80},
+                    "base_profile":{"type":"string","maxLength":128},
+                    "name":{"type":"string","maxLength":160},
+                    "harness":{"type":"string","enum":["pi","codex","dsh","agy"]},
+                    "account":{"type":"string","maxLength":128},
+                    "model":{"type":"string","maxLength":160},
+                    "effort":{"type":"string","maxLength":32},
+                    "reset_model":{"type":"boolean"},
+                    "reset_effort":{"type":"boolean"},
+                    "project":{"type":"string","maxLength":256},
+                    "role":{"type":"string","enum":["leader","member","secretary","manager"]},
+                    "person":{"type":"string","maxLength":128},
+                    "clean_mode":{"type":"string","enum":["forget_preference","cancel_pending","reset_inherit"]},
+                    "chat_scope":{"type":"string","enum":["organization","person"]},
+                    "service_role":{"type":"string","enum":["secretary","manager"]},
+                    "clear":{"type":"boolean"},
+                    "timezone":{"type":"string","maxLength":64}
                 }),
                 false,
             ));
             available.push(mcp_tool(
                 "chat_import",
-                "Propose importing the user's current [local source] after local preview. Use for direct intake requests or a submitted local directory. Never guess paths. Omit project to derive its name locally. Only use a requested technical name with letters, digits, hyphens and underscores. Source is a one-based reference when multiple paths occur. The human sees all file details locally. Approved import only makes a read-only baseline, with no paid execution. Use its approved project name for any remaining team request.",
+                "Propose importing the user's current [local source] after local preview. Use for direct intake requests or a submitted local directory. Never guess paths. Omit project to derive its name locally. Only use a requested technical name with letters, digits, hyphens and underscores. Source is a one-based reference when multiple paths occur. Optional staffing preserves requested team count, positions, role and billing source for continuation after import approval. The human sees all file details locally. Approved import only makes a read-only baseline, with no paid execution. Use its approved project name for any remaining team request.",
                 &[],
-                json!({"project":{"type":"string","maxLength":64},"source":{"type":"integer","minimum":1,"maximum":32}}),
+                json!({
+                    "project":{"type":"string","maxLength":64},
+                    "source":{"type":"integer","minimum":1,"maximum":32},
+                    "staffing":{
+                        "type":"object",
+                        "additionalProperties":false,
+                        "properties":{
+                            "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
+                            "count":{"type":"integer","minimum":1,"maximum":64},
+                            "names":{"type":"array","items":{"type":"string"}},
+                            "people":{"type":"array","items":{"type":"string"}},
+                            "exclude":{"type":"array","items":{"type":"string"}},
+                            "position":{"type":"string"},
+                            "positions":{"type":"array","items":{"type":"string"}},
+                            "harness":{"type":"string","enum":["pi","codex","dsh","agy"]},
+                            "profile":{"type":"string"},
+                            "model":{"type":"string"},
+                            "effort":{"type":"string"},
+                            "account":{"type":"string"},
+                            "leader":{"type":"string"},
+                            "group":{"type":"string"}
+                        }
+                    }
+                }),
                 false,
             ));
             available.push(mcp_tool(
@@ -378,6 +447,7 @@ pub fn personal_chat_tools(
         lookup_props["account"] = json!({"type": "string", "maxLength": 128, "description": "Optional masked account alias (or 'host login') filter on models view; never silently falls back to another account."});
         lookup_props["effort"] = json!({"type": "string", "enum": ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"], "description": "Optional explicit effort constraint on models view; never silently downgraded."});
         lookup_props["scene"] = json!({"type": "string", "enum": ["work", "snapshot", "resident", "service", "meeting", "default"], "description": "Optional target scene on models view for compatibility verification."});
+        lookup_props["profile"] = json!({"type": "string", "maxLength": 128, "description": "Optional profile ID or name filter on models view; returns exact profile_references across seats, defaults, service roles, and chat bindings."});
         lookup_props["turn"] = json!({"type": "string", "maxLength": 128, "description": "Optional turn request_id filter on history view to recall a specific older turn by reference."});
     }
     available.push(mcp_tool(
@@ -406,6 +476,7 @@ pub fn personal_chat_tools(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PlanTool {
     Assignment,
+    ModelConfig,
     Import,
     Goal,
     Order,
@@ -420,6 +491,7 @@ impl PlanTool {
     pub(super) fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "chat_assignment" => Self::Assignment,
+            "chat_model_config" => Self::ModelConfig,
             "chat_import" => Self::Import,
             "chat_goal" => Self::Goal,
             "chat_order" => Self::Order,
@@ -1259,9 +1331,13 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         preview_fn: "plans::model_config::preview(runtime_clean)",
         execute_fn: "Store::work_tx(runtime.forget | runtime.batch) / role_models(resident.forget)",
         receipt: "work_log / role_receipts + chat_requests.receipt",
-        home_route: HomeRoute::Planned { milestone: "M67-D6", planned_tool: "chat_model_config" },
-        positive_case: "D6 clears inactive preference, cancels pending switch, or resets seat to inherit default",
-        negative_case: "D6 blocks forgetting currently active non-inherited harness without replacement",
+        home_route: HomeRoute::Connected {
+            tool: "chat_model_config",
+            selector_field: Some("action"),
+            selector_values: &["runtime_clean"],
+        },
+        positive_case: "tests/e2e/models_staffing_chat.py (clears inactive preference, cancels pending switch, or resets seat to inherit default)",
+        negative_case: "tests/e2e/models_staffing_chat.py (blocks forgetting currently active non-inherited harness without replacement)",
     },
     UserActionSpec {
         code: "O33.shared_model_profiles",
@@ -1269,7 +1345,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         work_action: None,
         director_proposal: None,
         actor: ActorScope::User0,
-        entrypoints: &["POST /api/v1/models action=list|references|create|edit|enable|disable|delete", "mpa models"],
+        entrypoints: &["POST /api/v1/models action=list|references|create|edit|enable|disable|delete", "mpa models", "chat_model_config"],
         object: "model_profile",
         queryable_fields: &["profile_id", "revision", "name", "harness", "model", "effort", "account", "disabled", "references"],
         parameters: &["action", "profile_id", "name", "harness", "model", "effort", "account"],
@@ -1278,9 +1354,19 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         preview_fn: "plans::model_config::preview(profile_*)",
         execute_fn: "models::write_model",
         receipt: "model_receipts + chat_requests.receipt",
-        home_route: HomeRoute::Planned { milestone: "M67-D6", planned_tool: "chat_model_config" },
-        positive_case: "D6 creates, edits, disables, re-enables, and deletes unreferenced profile",
-        negative_case: "D6 blocks deleting referenced profile with profile_in_use",
+        home_route: HomeRoute::Connected {
+            tool: "chat_model_config",
+            selector_field: Some("action"),
+            selector_values: &[
+                "profile_create",
+                "profile_edit",
+                "profile_enable",
+                "profile_disable",
+                "profile_delete",
+            ],
+        },
+        positive_case: "tests/e2e/models_staffing_chat.py (creates, edits, disables, re-enables, and deletes unreferenced profile)",
+        negative_case: "tests/e2e/models_staffing_chat.py (blocks deleting referenced profile with profile_in_use and leaves 0 residual profiles on refusal)",
     },
     UserActionSpec {
         code: "O34.defaults_chat_bindings_and_service_roles",
@@ -1291,6 +1377,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         entrypoints: &[
             "POST /api/v1/models action=default.set|service.preview|service.apply",
             "POST /api/v1/secretary action=personal.bind|configure",
+            "chat_model_config",
         ],
         object: "model_defaults / chat_profiles / secretary_service",
         queryable_fields: &["global_defaults", "project_defaults", "org_chat_default", "person_chat_binding", "service_roles", "timezone"],
@@ -1300,9 +1387,13 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         preview_fn: "plans::model_config::preview(default_* | chat_bind | service_role)",
         execute_fn: "models::write_model(default.set) / personal::profile::bind / ControlPlaneHandle::role_models(service.apply)",
         receipt: "model_receipts / chat_profiles / role_receipts + chat_requests.receipt",
-        home_route: HomeRoute::Planned { milestone: "M67-D6", planned_tool: "chat_model_config" },
-        positive_case: "D6 sets/clears org & project defaults, personal chat binding, and service role model",
-        negative_case: "D6 never exposes raw source_ref path, API key, OAuth token, or private base URL",
+        home_route: HomeRoute::Connected {
+            tool: "chat_model_config",
+            selector_field: Some("action"),
+            selector_values: &["default_set", "default_clear", "chat_bind", "chat_unbind", "service_set"],
+        },
+        positive_case: "tests/e2e/models_staffing_chat.py (sets/clears org & project defaults, personal chat binding, and service role model)",
+        negative_case: "tests/e2e/models_staffing_chat.py (never exposes raw source_ref path, API key, OAuth token, or private base URL)",
     },
 
     // --- V. Communication, Collaboration, Delivery & Session (O35-O46) ---

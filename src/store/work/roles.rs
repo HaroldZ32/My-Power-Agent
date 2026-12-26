@@ -289,6 +289,29 @@ pub(super) fn observe(
     report: &crate::orchestrator::environment::SessionReport,
 ) -> Result<ControlOutcome> {
     let tx = db.transaction()?;
+    if project.is_none() && owner == "personal" {
+        let Some(appt) = appointment else {
+            return conflict("stale_role_session");
+        };
+        let person_id = field(appt, "person_id")?;
+        let identity = field(appt, "identity")?;
+        let contact = address::person(&tx, person_id)?;
+        if contact.address.identity != identity
+            || person_id == "0"
+            || person_id == secretary_id(&tx)?
+        {
+            return conflict("stale_role_session");
+        }
+        let (view, seat_obj) = personal::profile::selected(&tx, &contact.address)?;
+        if view["fingerprint"] != appt["fingerprint"] || view["version"].as_i64() != version {
+            return conflict("stale_role_session");
+        }
+        let mut seat = json!(seat_obj);
+        seat["appointment"] = appt.clone();
+        let outcome = save_observation(&tx, "chat", identity, session, &seat, report)?;
+        tx.commit()?;
+        return Ok(outcome);
+    }
     let seat = launch(&tx, project, owner, version)?.value;
     if appointment != seat.get("appointment") {
         return conflict("stale_role_session");
@@ -906,6 +929,172 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+pub(in crate::store::work) fn preview_request(
+    db: &Connection,
+    r: &Value,
+    installed: &[&str],
+) -> Result<Value> {
+    let (kind, action) = field(r, "action")?
+        .split_once('.')
+        .ok_or_else(|| Error::Request("invalid_role_action".into()))?;
+    let service = match kind {
+        "resident" => false,
+        "service" => true,
+        _ => return invalid("invalid_role_action"),
+    };
+    let project = if service {
+        None
+    } else {
+        let name = field(r, "project")?;
+        let p = Store::query_project(db, name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        if !matches!(p.status.as_str(), "active" | "paused") {
+            return conflict("inactive_project");
+        }
+        Some(p)
+    };
+    let uid = match &project {
+        Some(p) => knowledge::uid(db, &p.name)?,
+        None => String::new(),
+    };
+    if action != "list" && scope(r, service)? != uid {
+        return conflict("stale_project_instance");
+    }
+    let mut state = match &project {
+        Some(p) => residents(db, p, &uid)?,
+        None => services(db)?,
+    };
+    if action == "list" {
+        if project.is_some() {
+            state["runtime_defaults"] = models::defaults_preview(db, &uid)?;
+        }
+        return Ok(state);
+    }
+    workspace::check_appointment(db, r, Some((kind, &uid)))?;
+    if action != "preview" {
+        return invalid("invalid_role_action");
+    }
+    preview(db, project.as_ref(), &state, r, installed)
+}
+
+pub(in crate::store::work) fn apply_service_or_forget_tx(
+    tx: &rusqlite::Transaction<'_>,
+    r: &Value,
+    installed: &[&str],
+) -> Result<ControlOutcome> {
+    let (kind, action) = field(r, "action")?
+        .split_once('.')
+        .ok_or_else(|| Error::Request("invalid_role_action".into()))?;
+    let service = match kind {
+        "resident" if action == "forget" => false,
+        "service" if action == "apply" => true,
+        _ => return invalid("invalid_role_action"),
+    };
+    let project = if service {
+        None
+    } else {
+        let name = field(r, "project")?;
+        let p = Store::query_project(tx, name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        if !matches!(p.status.as_str(), "active" | "paused") {
+            return conflict("inactive_project");
+        }
+        Some(p)
+    };
+    let uid = match &project {
+        Some(p) => knowledge::uid(tx, &p.name)?,
+        None => String::new(),
+    };
+    if scope(r, service)? != uid {
+        return conflict("stale_project_instance");
+    }
+    let key = field(r, "request_id")?;
+    let digest = sha256_hex(&r.to_string());
+    validate_request_id(key)?;
+    if let Some((saved, reply)) = tx
+        .query_row(
+            "SELECT digest,response FROM role_receipts WHERE scope=? AND request_id=?",
+            params![uid, key],
+            |row| Ok((row.get::<_, String>(0)?, stored_json(row.get(1)?)?)),
+        )
+        .optional()?
+    {
+        check_request_match(&saved, &digest)?;
+        return Ok(ControlOutcome::plain(reply));
+    }
+    let state = match &project {
+        Some(p) => residents(tx, p, &uid)?,
+        None => services(tx)?,
+    };
+    workspace::check_appointment(tx, r, Some((kind, &uid)))?;
+    let mut outcome = ControlOutcome::plain(Value::Null);
+    let mut reply = if action == "forget" {
+        models::check_fields(
+            r,
+            &[
+                "action",
+                "project",
+                "expected_instance",
+                "version",
+                "request_id",
+                "agent",
+                "harness",
+                "expected",
+                "expected_appointment",
+            ],
+        )?;
+        let id = field(r, "agent")?;
+        let h = models::harness(r)?;
+        let prior = &state["preferences"][id][&h];
+        if r["version"] != state["version"] || !prior.is_object() || prior != &r["expected"] {
+            return conflict("role_preference_changed");
+        }
+        if state["seats"][id]["harness"] == h {
+            return conflict("replace_active_binding_first");
+        }
+        tx.execute(
+            "DELETE FROM role_preferences WHERE scope=? AND owner=? AND harness=?",
+            params![uid, id, h],
+        )?;
+        json!({"agent":id,"forgotten":prior})
+    } else {
+        let mut receipt = preview(tx, None, &state, r, installed)?;
+        if receipt["preview"] != r["preview"] {
+            return conflict("role_preview_changed");
+        }
+        for effect in receipt["effects"].as_array_mut().unwrap() {
+            let id = field(effect, "agent")?.to_owned();
+            let new: Option<Seat> = decode(effect["new"].to_string())?;
+            let profile = new.map(|s| ServiceProfile {
+                harness: s.harness,
+                model: s.model,
+                effort: s.effort,
+                profile_id: s.profile.as_ref().map(|b| b.profile_id.clone()),
+                revision: s.profile.map(|b| b.revision),
+            });
+            let mut profile = json!(profile);
+            if profile.is_object() {
+                profile["effort"] = effect["new"]["effort"].clone();
+            }
+            let response = Store::secretary_tx(
+                tx,
+                &json!({"action":"profile","role":id,"version":r["version"],"profile":profile}),
+            )?;
+            outcome.events.extend(response.events);
+            effect["policy_version"] = json!(state["version"].as_i64().unwrap() + 1);
+            effect["result"] = json!("next_session");
+        }
+        receipt
+    };
+    reply["request_id"] = json!(key);
+    tx.execute(
+        "INSERT INTO role_receipts VALUES (?,?,?,?,0,?)",
+        params![uid, key, digest, reply.to_string(), now_ms()],
+    )?;
+    outcome.value = reply;
+    Ok(outcome)
 }
 
 pub(super) fn service_seat(db: &Connection, role: &str) -> Result<(i64, Seat)> {

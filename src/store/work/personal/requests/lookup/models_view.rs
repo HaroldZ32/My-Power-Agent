@@ -21,32 +21,49 @@ const ALL_EFFORTS: &[&str] = &[
 pub(in crate::store::work::personal) const MAX_TARGETS: usize = 8;
 const MAX_MODELS_PER_SOURCE: usize = 24;
 
-/// Normalize a model name or provider segment by folding case/NFKC and removing
-/// whitespace and common separators (`-`, `_`, `:`, `/`), while preserving
-/// alphanumeric tokens and decimal version dots (`.`).
+/// Normalize a model name or provider segment conservatively by folding case/NFKC
+/// and removing only whitespace and word-join separators (`-`, `_`), while
+/// preserving numbers, decimal dots (`.`), variant punctuation (`+`, `:`, `@`),
+/// version suffixes, and semantic variant tokens like `Flash` / `Pro`.
 ///
 /// Examples:
 /// - `GLM5.3 Flash`, `GLM-5.3-Flash`, `glm-5.3-flash` -> `glm5.3flash`
+/// - `fixture/model-2+` -> provider `fixture`, id `model2+` (never matches `model2`!)
 /// - `glm-5.3` -> `glm5.3` (never matches `glm5.3flash`)
 /// - `glm-5.4` -> `glm5.4` (never matches `glm5.3flash`)
 pub(in crate::store::work::personal) fn normalize_model_key(raw: &str) -> String {
-    people::fold(raw)
+    let key: String = people::fold(raw)
         .chars()
-        .filter(|c| c.is_alphanumeric() || *c == '.')
-        .collect()
+        .filter(|c| !c.is_whitespace() && !matches!(*c, '-' | '_'))
+        .collect();
+    if key.chars().any(char::is_alphanumeric) {
+        key
+    } else {
+        String::new()
+    }
 }
 
-/// Match tier (lower is stronger) for matching a user's model query against a
-/// single concrete model entry.
-/// - `Some(1)`: exact case-insensitive match on full `selection` (`provider/model` or bare selection)
-/// - `Some(2)`: exact case-insensitive match on bare `id`/`display_name`, or normalized `(provider, id)` when query contains `/`
-/// - `Some(3)`: exact normalized equality on `id`, `display_name`, or `selection` (preserving numbers, dots, and variant tokens like `Flash`)
+pub(in crate::store::work::personal) fn tier_name(tier: u8) -> &'static str {
+    match tier {
+        1 => "exact_full_name",
+        2 => "source_scoped_bare_id",
+        3 => "explicit_alias",
+        _ => "conservative_normalized",
+    }
+}
+
+/// Shared 4-tier conservative model matcher (lower tier number is stronger):
+/// - `Some(1)` (`exact_full_name`): exact case-folded match on full `selection`
+/// - `Some(2)` (`source_scoped_bare_id`): exact case-folded match on bare `id` (or `provider/id` with matching provider)
+/// - `Some(3)` (`explicit_alias`): exact case-folded match on `display_name` or explicit `aliases`
+/// - `Some(4)` (`conservative_normalized`): exact conservative-normalized equality preserving digits, `.`, `+`, `:`, `@`, and variant tokens
 /// - `None`: no match (never uses substring/prefix guessing or version/variant downgrade)
-pub(in crate::store::work::personal) fn match_tier(
+pub(in crate::store::work::personal) fn match_tier_with_aliases(
     query: &str,
     provider: Option<&str>,
     id: Option<&str>,
     display_name: Option<&str>,
+    aliases: &[&str],
     selection: &str,
 ) -> Option<u8> {
     let q = query.trim();
@@ -58,8 +75,10 @@ pub(in crate::store::work::personal) fn match_tier(
     if sel_fold == q_fold {
         return Some(1);
     }
+    let bare_from_sel = selection.split_once('/').map(|(_, rest)| rest);
     if let Some((q_prov, q_id)) = q.split_once('/') {
         let q_prov_norm = normalize_model_key(q_prov);
+        let q_id_fold = people::fold(q_id);
         let q_id_norm = normalize_model_key(q_id);
         if q_prov_norm.is_empty() || q_id_norm.is_empty() {
             return None;
@@ -71,39 +90,64 @@ pub(in crate::store::work::personal) fn match_tier(
         if m_prov_norm != q_prov_norm {
             return None;
         }
-        let id_candidates = [
-            id,
-            display_name,
-            selection.split_once('/').map(|(_, rest)| rest),
-        ];
-        if id_candidates
+        if [id, bare_from_sel]
             .into_iter()
             .flatten()
-            .any(|cand| normalize_model_key(cand) == q_id_norm)
+            .any(|cand| people::fold(cand) == q_id_fold)
         {
             return Some(2);
         }
+        if display_name
+            .into_iter()
+            .chain(aliases.iter().copied())
+            .any(|cand| people::fold(cand) == q_id_fold)
+        {
+            return Some(3);
+        }
+        if [id, display_name, bare_from_sel]
+            .into_iter()
+            .flatten()
+            .chain(aliases.iter().copied())
+            .any(|cand| normalize_model_key(cand) == q_id_norm)
+        {
+            return Some(4);
+        }
         return None;
     }
-    for cand in [id, display_name].into_iter().flatten() {
+    for cand in [id, bare_from_sel].into_iter().flatten() {
         if people::fold(cand) == q_fold {
             return Some(2);
+        }
+    }
+    for cand in display_name.into_iter().chain(aliases.iter().copied()) {
+        if people::fold(cand) == q_fold {
+            return Some(3);
         }
     }
     let q_norm = normalize_model_key(q);
     if q_norm.is_empty() {
         return None;
     }
-    let bare_from_sel = selection.split_once('/').map(|(_, rest)| rest);
     for cand in [id, display_name, bare_from_sel, Some(selection)]
         .into_iter()
         .flatten()
+        .chain(aliases.iter().copied())
     {
         if normalize_model_key(cand) == q_norm {
-            return Some(3);
+            return Some(4);
         }
     }
     None
+}
+
+pub(in crate::store::work::personal) fn match_tier(
+    query: &str,
+    provider: Option<&str>,
+    id: Option<&str>,
+    display_name: Option<&str>,
+    selection: &str,
+) -> Option<u8> {
+    match_tier_with_aliases(query, provider, id, display_name, &[], selection)
 }
 
 /// Scoped opaque candidate reference bound to the active chat session, harness,
@@ -202,9 +246,16 @@ pub(super) fn validate_args(args: &Value) -> Result<()> {
     if let Some(role) = args.get("role").filter(|v| !v.is_null()) {
         if !matches!(
             role.as_str(),
-            Some("member" | "leader" | "secretary" | "manager")
+            Some("member" | "leader" | "secretary" | "manager" | "person")
         ) {
             return invalid("invalid_role_filter");
+        }
+    }
+    if let Some(prof) = args.get("profile").filter(|v| !v.is_null()) {
+        if prof.as_str().is_none_or(|s| {
+            s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+        }) {
+            return invalid("invalid_profile_filter");
         }
     }
     if let Some(scene) = args.get("scene").filter(|v| !v.is_null()) {
@@ -309,13 +360,242 @@ pub(in crate::store::work::personal) fn source_incomplete(
     )
 }
 
+#[derive(Default)]
+struct VerifiedRuntimeIndex {
+    by_profile_rev: BTreeMap<(String, i64), (i64, String)>,
+    by_source_model: BTreeMap<(String, String, String), (i64, String)>,
+}
+
+impl VerifiedRuntimeIndex {
+    #[allow(clippy::too_many_arguments)]
+    fn note(
+        &mut self,
+        profile_id: Option<&str>,
+        profile_rev: Option<i64>,
+        harness: &str,
+        account: &str,
+        model: &str,
+        ts: i64,
+        run_id: &str,
+    ) {
+        if ts <= 0 || harness.is_empty() || model.is_empty() {
+            return;
+        }
+        if let (Some(pid), Some(rev)) = (profile_id.filter(|s| !s.is_empty()), profile_rev) {
+            let entry = self
+                .by_profile_rev
+                .entry((pid.to_owned(), rev))
+                .or_insert_with(|| (ts, run_id.to_owned()));
+            if ts > entry.0 {
+                *entry = (ts, run_id.to_owned());
+            }
+        }
+        let key = (
+            harness.to_owned(),
+            people::fold(account),
+            people::fold(model),
+        );
+        let entry = self
+            .by_source_model
+            .entry(key)
+            .or_insert_with(|| (ts, run_id.to_owned()));
+        if ts > entry.0 {
+            *entry = (ts, run_id.to_owned());
+        }
+    }
+
+    fn for_profile(
+        &self,
+        profile_id: &str,
+        rev: i64,
+        harness: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<(i64, String)> {
+        if let Some(found) = self.by_profile_rev.get(&(profile_id.to_owned(), rev)) {
+            return Some(found.clone());
+        }
+        if let (Some(acc), Some(m)) = (account, model) {
+            let key = (harness.to_owned(), people::fold(acc), people::fold(m));
+            if let Some(found) = self.by_source_model.get(&key) {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+
+    fn for_discovered(
+        &self,
+        harness: &str,
+        account: &str,
+        selection: &str,
+    ) -> Option<(i64, String)> {
+        let key = (
+            harness.to_owned(),
+            people::fold(account),
+            people::fold(selection),
+        );
+        self.by_source_model.get(&key).cloned()
+    }
+}
+
+fn resolve_profile_account_alias(
+    db: &Connection,
+    platform: &Value,
+    pid: Option<&str>,
+    rev: Option<i64>,
+) -> String {
+    if let (Some(id), Some(r)) = (pid, rev) {
+        if let Ok(Some(prof)) = models::lookup_profile(db, id, Some(r)) {
+            let src = json!(prof.source_ref);
+            if let Some(a) = account_alias(platform, &src).as_str() {
+                return a.to_owned();
+            }
+            return String::new();
+        }
+    }
+    "host login".to_owned()
+}
+
+fn load_verified_runtime_records(
+    db: &Connection,
+    platform: &Value,
+) -> Result<VerifiedRuntimeIndex> {
+    let mut idx = VerifiedRuntimeIndex::default();
+    if database::has_table(db, "role_observations")? {
+        let mut st = db.prepare("SELECT scope,owner,body FROM role_observations")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let scope: String = r.get(0)?;
+            let _owner: String = r.get(1)?;
+            let body = stored_json(r.get(2)?)?;
+            let Some(actual) = body["actual"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if matches!(
+                body["effort_status"].as_str(),
+                Some("mismatch" | "rejected")
+            ) {
+                continue;
+            }
+            let h = body["harness"].as_str().unwrap_or_default();
+            let req_model = body["requested"].as_str();
+            let matched_model = match req_model {
+                None => true,
+                Some(expected) if expected == actual => true,
+                Some(expected) if h == "pi" => {
+                    expected.rsplit_once(':').is_some_and(|(base, lvl)| {
+                        base == actual
+                            && body["sent_effort"].as_str() == Some(lvl)
+                            && body["effort"].as_str() == Some(lvl)
+                            && body["effort_status"].as_str() == Some("verified")
+                    })
+                }
+                _ => false,
+            };
+            if !matched_model {
+                continue;
+            }
+            let Some(ts) = body["observed_ms"].as_i64().filter(|t| *t > 0) else {
+                continue;
+            };
+            if !scope.is_empty() && scope != "chat" {
+                let live_uid: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_instances WHERE uid=?1)",
+                    [&scope],
+                    |row| row.get(0),
+                )?;
+                if !live_uid {
+                    continue;
+                }
+            }
+            let pid = body["profile_id"].as_str();
+            let prev = body["profile_revision"].as_i64();
+            let acc = resolve_profile_account_alias(db, platform, pid, prev);
+            let run_id = body["run"].as_str().unwrap_or("role_session");
+            let effective_model = req_model.unwrap_or(actual);
+            idx.note(pid, prev, h, &acc, effective_model, ts, run_id);
+            if effective_model != actual {
+                idx.note(pid, prev, h, &acc, actual, ts, run_id);
+            }
+        }
+    }
+    if database::has_table(db, "work_runs")? && database::has_table(db, "run_environments")? {
+        let mut st = db.prepare(
+            "SELECT w.id, coalesce(w.ended_ms, w.started_ms), e.claim, e.session
+             FROM work_runs w
+             JOIN run_environments e ON e.run=w.id
+             JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+             WHERE e.session IS NOT NULL",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let run_id: String = r.get(0)?;
+            let ts: i64 = r.get(1)?;
+            let claim = stored_json(r.get(2)?)?;
+            let sess = stored_json(r.get(3)?)?;
+            let Some(actual) = sess["model"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if matches!(
+                sess["effort_status"].as_str(),
+                Some("mismatch" | "rejected")
+            ) {
+                continue;
+            }
+            let h = claim["harness"].as_str().unwrap_or_default();
+            let req_model = claim["requested_model"].as_str();
+            let matched_model = match req_model {
+                None => true,
+                Some(expected) if expected == actual => true,
+                Some(expected) if h == "pi" => {
+                    expected.rsplit_once(':').is_some_and(|(base, lvl)| {
+                        base == actual
+                            && sess["sent_effort"].as_str() == Some(lvl)
+                            && sess["effort"].as_str() == Some(lvl)
+                            && sess["effort_status"].as_str() == Some("verified")
+                    })
+                }
+                _ => false,
+            };
+            if !matched_model {
+                continue;
+            }
+            let pid = claim["profile_id"].as_str();
+            let prev = claim["profile_revision"].as_i64();
+            let acc = if !claim["source_ref"].is_null() {
+                account_alias(platform, &claim["source_ref"])
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                resolve_profile_account_alias(db, platform, pid, prev)
+            };
+            let effective_model = req_model.unwrap_or(actual);
+            idx.note(pid, prev, h, &acc, effective_model, ts, &run_id);
+            if effective_model != actual {
+                idx.note(pid, prev, h, &acc, actual, ts, &run_id);
+            }
+        }
+    }
+    Ok(idx)
+}
+
 impl Call<'_> {
     pub(super) fn models_view(&self, resource: &Value, platform: &Value) -> Result<Value> {
         let harness_filter = self.args["harness"].as_str();
         let account_filter = self.args["account"].as_str().map(str::trim);
         let effort_filter = self.args["effort"].as_str();
+        let profile_filter = self.args["profile"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let query = query_text(self.args);
-        let role = self.args["role"].as_str().unwrap_or("member");
+        let explicit_role_filter = self.args["role"].as_str();
+        let discovery_role = explicit_role_filter
+            .filter(|&r| r != "person")
+            .unwrap_or("member");
         let requested_scene = self.args["scene"].as_str();
         let project = resource["project"].as_str();
         let instance = resource["instance"].as_str();
@@ -338,7 +618,7 @@ impl Call<'_> {
                 platform,
                 harness_filter,
                 account_filter,
-                role,
+                discovery_role,
                 effective_scene,
                 project,
                 instance,
@@ -351,15 +631,25 @@ impl Call<'_> {
         }
 
         let ver = models::version(self.db)?;
-        let all_profiles = models::list(self.db, ver)?["profiles"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
+        let catalog = models::list(self.db, ver)?;
+        let all_profiles = catalog["profiles"].as_array().cloned().unwrap_or_default();
+        let verified_idx = load_verified_runtime_records(self.db, platform)?;
+        let mut max_verified_ms: Option<i64> = None;
+        let mut bump_verified = |t: Option<i64>| {
+            if let Some(ts) = t {
+                max_verified_ms = Some(max_verified_ms.map_or(ts, |prev| prev.max(ts)));
+            }
+        };
 
         let mut saved_profiles = Vec::new();
+        let mut disabled_profiles = Vec::new();
         for p in &all_profiles {
-            if p["disabled"] == true {
-                continue;
+            let pid = p["profile_id"].as_str().unwrap_or_default();
+            let pname = p["name"].as_str().unwrap_or_default();
+            if let Some(want_prof) = profile_filter {
+                if pid != want_prof && people::fold(pname) != people::fold(want_prof) {
+                    continue;
+                }
             }
             let h = p["harness"].as_str().unwrap_or_default();
             if harness_filter.is_some_and(|want| want != h) {
@@ -375,31 +665,58 @@ impl Call<'_> {
                 }
             }
             let installed = is_installed(platform, h);
-            let available = installed && source_still_available(platform, h, &p["source_ref"]);
-            saved_profiles.push(json!({
-                "profile": p["profile_id"],
-                "revision": p["revision"],
-                "name": p["name"],
+            let available = p["disabled"] != true
+                && installed
+                && source_still_available(platform, h, &p["source_ref"]);
+            let rev = p["revision"].as_i64().unwrap_or(1);
+            let ver_rec =
+                verified_idx.for_profile(pid, rev, h, alias.as_str(), p["model"].as_str());
+            let v_ms = ver_rec.as_ref().map(|(ts, _)| *ts);
+            bump_verified(v_ms);
+            let row = json!({
+                "profile": pid,
+                "revision": rev,
+                "name": pname,
                 "harness": h,
                 "model": p["model"],
                 "effort": p["effort"],
                 "account": alias,
+                "disabled": p["disabled"] == true,
                 "installed": installed,
                 "available": available,
                 "source_kind": "saved_profile",
-                "verified_ms": Value::Null,
-            }));
+                "verified_ms": v_ms,
+                "verification_state": if v_ms.is_some() { "verified" } else { "unknown" },
+            });
+            if p["disabled"] == true {
+                disabled_profiles.push(row);
+            } else {
+                saved_profiles.push(row);
+            }
         }
 
         // Collect appointments currently in use (clearly separated from saved profiles and discovery).
         let snap = availability::snapshot(self.db, &json!({}), None)?;
-        let mut appointments_in_use = Vec::new();
+        let mut all_appointments = Vec::new();
         for person in snap["people"].as_array().into_iter().flatten() {
             let pid = person["id"].as_str().unwrap_or_default();
+            let p_ident = person["identity"].as_str().unwrap_or_default();
             let pname = person["display_name"].as_str().unwrap_or_default();
-            for appt in person["appointments"].as_array().into_iter().flatten() {
+            let appts = person["appointments"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if explicit_role_filter == Some("person") {
+                continue;
+            }
+            for appt in appts {
                 if let Some(uid) = instance {
                     if appt["instance"].as_str() != Some(uid) {
+                        continue;
+                    }
+                }
+                if let Some(rf) = explicit_role_filter {
+                    if appt["role"].as_str() != Some(rf) {
                         continue;
                     }
                 }
@@ -408,21 +725,49 @@ impl Call<'_> {
                 if h.is_empty() || harness_filter.is_some_and(|want| want != h) {
                     continue;
                 }
-                appointments_in_use.push(json!({
+                let prof_id = rt["profile_id"].as_str();
+                let prof_rev = rt["profile_revision"].as_i64();
+                if let Some(want_prof) = profile_filter {
+                    if prof_id != Some(want_prof) {
+                        continue;
+                    }
+                }
+                let seat_acc = resolve_profile_account_alias(self.db, platform, prof_id, prof_rev);
+                if let Some(want_acc) = account_filter {
+                    if seat_acc.is_empty() || people::fold(&seat_acc) != people::fold(want_acc) {
+                        continue;
+                    }
+                }
+                let obs = describe_observation(rt);
+                if obs["status"] == "observed" {
+                    bump_verified(obs["observed_ms"].as_i64());
+                }
+                let mut appt_row = json!({
                     "person_id": pid,
+                    "identity": p_ident,
                     "name": pname,
                     "mode": appt["mode"],
                     "role": appt["role"],
                     "project": appt["project"],
+                    "instance": appt["instance"],
                     "harness": h,
+                    "account": if seat_acc.is_empty() { Value::Null } else { json!(seat_acc) },
                     "configured_model": rt["model"],
                     "effort": rt["effort"],
                     "model_state": rt["model_state"],
-                    "observed": describe_observation(rt),
-                }));
+                    "observed": obs,
+                });
+                if !rt["profile_id"].is_null() {
+                    appt_row["profile_id"] = rt["profile_id"].clone();
+                    appt_row["profile_revision"] = rt["profile_revision"].clone();
+                }
+                if appt["pending_change"] == true {
+                    appt_row["pending_change"] = json!(true);
+                }
+                all_appointments.push(appt_row);
             }
         }
-        appointments_in_use.truncate(24);
+        let appointments_total = all_appointments.len();
 
         let sources: Vec<Value> = platform_sources(platform)
             .iter()
@@ -439,12 +784,15 @@ impl Call<'_> {
 
         // Process live host discovery results if available.
         let mut discoverable_models = Vec::new();
+        let mut full_discovered_by_source: Vec<Vec<Value>> = Vec::new();
         let mut discovery_reasons: BTreeSet<String> = BTreeSet::new();
         let mut any_incomplete = false;
         let mut scene_rejected = false;
         let mut raw_discovered_matches: Vec<(u8, Value)> = Vec::new();
+        let mut all_tier4_raw_selections: BTreeSet<String> = BTreeSet::new();
         let mut effort_rejected_count = 0usize;
         let mut omitted_targets: u64 = 0;
+        let mut discoverable_models_total = 0usize;
 
         let discovery_entries: Option<&[Value]> = match discovery_data {
             Some(Value::Array(arr)) => Some(arr.as_slice()),
@@ -490,6 +838,7 @@ impl Call<'_> {
                         "models": [],
                         "total_discovered": 0,
                     }));
+                    full_discovered_by_source.push(Vec::new());
                     continue;
                 }
                 let h = entry["harness"].as_str().unwrap_or_default();
@@ -514,6 +863,7 @@ impl Call<'_> {
                         "models": [],
                         "total_discovered": 0,
                     }));
+                    full_discovered_by_source.push(Vec::new());
                     continue;
                 }
                 if !source_still_available(platform, h, source_ref) {
@@ -532,10 +882,14 @@ impl Call<'_> {
                         "models": [],
                         "total_discovered": 0,
                     }));
+                    full_discovered_by_source.push(Vec::new());
                     continue;
                 }
 
-                let resp = &entry["response"];
+                let resp = entry
+                    .get("response")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(entry);
                 let scope = resp["scope"].as_str().unwrap_or("unavailable");
                 let truncated = resp["truncated"] == true;
                 let reason = normalize_reason(resp["reason"].as_str());
@@ -560,14 +914,28 @@ impl Call<'_> {
                 // Match across ALL discovered models before capping the displayed list.
                 let mut prioritized = Vec::new();
                 let mut others = Vec::new();
+                let mut source_verified_ms: Option<i64> = None;
                 for m in all_models {
                     let selection = m["selection"].as_str().unwrap_or_default();
                     let provider = m["provider"].as_str();
                     let id = m["id"].as_str();
                     let display_name = m["display_name"].as_str();
+                    let aliases: Vec<&str> = m["aliases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
                     let effort_cap = &m["effort"];
                     let cref =
                         candidate_ref(self.session(), h, source_ref, selection, effort_filter);
+                    let m_ver = verified_idx.for_discovered(h, alias, selection);
+                    let m_v_ms = m_ver.as_ref().map(|(ts, _)| *ts);
+                    bump_verified(m_v_ms);
+                    if let Some(ts) = m_v_ms {
+                        source_verified_ms =
+                            Some(source_verified_ms.map_or(ts, |prev| prev.max(ts)));
+                    }
                     let item = json!({
                         "candidate_ref": cref,
                         "harness": h,
@@ -578,26 +946,45 @@ impl Call<'_> {
                         "selection": selection,
                         "current": m["current"] == true,
                         "effort": effort_cap,
-                        "verified_ms": Value::Null,
+                        "verified_ms": m_v_ms,
+                        "verification_state": if m_v_ms.is_some() { "verified" } else { "unknown" },
                     });
                     if let Some(q) = query {
-                        if let Some(tier) = match_tier(q, provider, id, display_name, selection) {
-                            match check_effort(h, effort_filter, effort_cap) {
-                                EffortCheck::Unsupported => {
-                                    effort_rejected_count += 1;
-                                }
-                                EffortCheck::Compatible | EffortCheck::Unverified => {
-                                    let mut matched = item.clone();
-                                    matched["match_tier"] = json!(tier);
-                                    matched["source_kind"] = json!("discoverable");
-                                    if check_effort(h, effort_filter, effort_cap)
-                                        == EffortCheck::Unverified
-                                    {
-                                        matched["effort_unverified"] = json!(true);
+                        if let Some(tier) = match_tier_with_aliases(
+                            q,
+                            provider,
+                            id,
+                            display_name,
+                            &aliases,
+                            selection,
+                        ) {
+                            if tier == 4 {
+                                all_tier4_raw_selections.insert(selection.to_owned());
+                            }
+                            let encoding_conflict = effort_filter.is_some_and(|eff| {
+                                models::effort(h, Some(selection), &json!(eff)).is_err()
+                            });
+                            if encoding_conflict {
+                                effort_rejected_count += 1;
+                            } else {
+                                match check_effort(h, effort_filter, effort_cap) {
+                                    EffortCheck::Unsupported => {
+                                        effort_rejected_count += 1;
                                     }
-                                    raw_discovered_matches.push((tier, matched));
-                                    prioritized.push(item);
-                                    continue;
+                                    EffortCheck::Compatible | EffortCheck::Unverified => {
+                                        let mut matched = item.clone();
+                                        matched["match_tier"] = json!(tier);
+                                        matched["match_tier_name"] = json!(tier_name(tier));
+                                        matched["source_kind"] = json!("discoverable");
+                                        if check_effort(h, effort_filter, effort_cap)
+                                            == EffortCheck::Unverified
+                                        {
+                                            matched["effort_unverified"] = json!(true);
+                                        }
+                                        raw_discovered_matches.push((tier, matched));
+                                        prioritized.push(item);
+                                        continue;
+                                    }
                                 }
                             }
                         }
@@ -609,9 +996,14 @@ impl Call<'_> {
                     }
                 }
                 let total_discovered = all_models.len();
-                let mut displayed = prioritized;
-                let remaining = MAX_MODELS_PER_SOURCE.saturating_sub(displayed.len());
-                displayed.extend(others.into_iter().take(remaining));
+                discoverable_models_total += total_discovered;
+                let mut ordered = prioritized;
+                ordered.extend(others);
+                let displayed: Vec<Value> = ordered
+                    .iter()
+                    .take(MAX_MODELS_PER_SOURCE)
+                    .cloned()
+                    .collect();
                 let omitted = total_discovered.saturating_sub(displayed.len());
                 let mut src_row = json!({
                     "alias": alias,
@@ -623,7 +1015,8 @@ impl Call<'_> {
                     "truncated": truncated,
                     "reason": reason,
                     "observed_ms": observed_ms,
-                    "verified_ms": Value::Null,
+                    "verified_ms": source_verified_ms,
+                    "verification_state": if source_verified_ms.is_some() { "verified" } else { "unknown" },
                     "models": displayed,
                     "total_discovered": total_discovered,
                 });
@@ -631,6 +1024,7 @@ impl Call<'_> {
                     src_row["omitted_models"] = json!(omitted);
                 }
                 discoverable_models.push(src_row);
+                full_discovered_by_source.push(ordered);
             }
         }
 
@@ -638,21 +1032,28 @@ impl Call<'_> {
         let match_result = query.map(|q| {
             let mut saved_matches: Vec<(u8, Value)> = Vec::new();
             for p in &saved_profiles {
-                if p["available"] != true {
-                    continue;
-                }
-                if let Some(want_eff) = effort_filter {
-                    if p["effort"].as_str() != Some(want_eff) {
-                        effort_rejected_count += 1;
-                        continue;
-                    }
-                }
                 let sel = p["model"].as_str().unwrap_or_default();
                 let bare = sel.split_once('/').map(|(_, id)| id);
                 let prov = sel.split_once('/').map(|(pr, _)| pr);
                 if let Some(tier) = match_tier(q, prov, bare, None, sel) {
+                    if tier == 4 {
+                        all_tier4_raw_selections.insert(sel.to_owned());
+                    }
+                    if p["available"] != true {
+                        continue;
+                    }
+                    if let Some(want_eff) = effort_filter {
+                        let h = p["harness"].as_str().unwrap_or_default();
+                        if p["effort"].as_str() != Some(want_eff)
+                            || models::effort(h, Some(sel), &json!(want_eff)).is_err()
+                        {
+                            effort_rejected_count += 1;
+                            continue;
+                        }
+                    }
                     let mut row = p.clone();
                     row["match_tier"] = json!(tier);
+                    row["match_tier_name"] = json!(tier_name(tier));
                     saved_matches.push((tier, row));
                 }
             }
@@ -676,9 +1077,11 @@ impl Call<'_> {
 
             // Deduplicate identical (harness, account, selection) across saved + discovered
             // so having 1 saved profile for a discoverable model still yields a unique match
-            // (preferring the saved profile while showing both).
+            // (preferring the saved profile while showing both), unless multiple saved profiles
+            // have conflicting effort levels or multiple distinct raw names folded to the same Tier 4 key!
             let mut distinct_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
             let mut distinct_sources: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut distinct_saved_efforts: BTreeSet<Option<String>> = BTreeSet::new();
             for item in saved_best.iter().chain(discovered_best.iter()) {
                 let h = item["harness"].as_str().unwrap_or_default().to_owned();
                 let acc = item["account"].as_str().unwrap_or_default().to_owned();
@@ -690,10 +1093,16 @@ impl Call<'_> {
                 distinct_sources.insert((h.clone(), acc.clone()));
                 distinct_keys.insert((h, acc, sel));
             }
+            for s in &saved_best {
+                distinct_saved_efforts.insert(s["effort"].as_str().map(str::to_owned));
+            }
+            let folded_collision = best_tier == Some(4) && all_tier4_raw_selections.len() > 1;
+            let saved_effort_conflict =
+                effort_filter.is_none() && saved_best.len() > 1 && distinct_saved_efforts.len() > 1;
 
             let reasons: Vec<String> = discovery_reasons.iter().cloned().collect();
             let (match_state, unique, next_steps): (&str, Value, Vec<&str>) = if any_incomplete {
-                // C3: Never claim unique match or "no models" when discovery is incomplete/truncated/timed out!
+                // Never claim unique match or "no models" when discovery is incomplete/truncated/timed out!
                 (
                     "uncertain_incomplete_discovery",
                     Value::Null,
@@ -719,6 +1128,12 @@ impl Call<'_> {
                         vec!["refresh_discovery", "switch_source", "let_user_choose"],
                     )
                 }
+            } else if folded_collision {
+                (
+                    "ambiguous_folded_collision",
+                    Value::Null,
+                    vec!["ask_user_to_choose_model"],
+                )
             } else if distinct_sources.len() > 1 {
                 (
                     "ambiguous_multiple_sources",
@@ -730,6 +1145,12 @@ impl Call<'_> {
                     "ambiguous_multiple_models",
                     Value::Null,
                     vec!["ask_user_to_choose_model"],
+                )
+            } else if saved_effort_conflict {
+                (
+                    "ambiguous_effort_conflict",
+                    Value::Null,
+                    vec!["ask_user_to_choose_effort_or_profile"],
                 )
             } else {
                 let winner = saved_best
@@ -746,6 +1167,8 @@ impl Call<'_> {
                 "account": account_filter,
                 "effort": effort_filter,
                 "match_state": match_state,
+                "best_tier": best_tier,
+                "best_tier_name": best_tier.map(tier_name),
                 "incomplete": any_incomplete,
                 "reasons": reasons,
                 "saved_matches": saved_best,
@@ -755,7 +1178,7 @@ impl Call<'_> {
             })
         });
 
-        let empty_catalog = saved_profiles.is_empty();
+        let empty_catalog = saved_profiles.is_empty() && disabled_profiles.is_empty();
         let discovery_status = if discovery_data.is_none() {
             "not_requested"
         } else if discoverable_models.is_empty() {
@@ -782,13 +1205,234 @@ impl Call<'_> {
         };
 
         let mut next_steps: Vec<&str> = Vec::new();
-        if discovery_data.is_none() && empty_catalog {
+        if discovery_data.is_none() && saved_profiles.is_empty() {
             next_steps.push("call_models_with_discover_true");
         } else if any_incomplete {
             next_steps.push("refresh_discovery");
             next_steps.push("switch_source");
             next_steps.push("let_user_choose");
         }
+
+        // Summarize configured defaults, org chat binding, service roles, and optional profile references.
+        let defaults: Vec<Value> = catalog["defaults"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| {
+                let inst = d["instance"].as_str().unwrap_or_default();
+                instance.is_none_or(|uid| inst.is_empty() || inst == uid)
+                    && harness_filter.is_none_or(|h| d["harness"].as_str() == Some(h))
+            })
+            .cloned()
+            .collect();
+        let org_chat = profile::record(self.db, "organization")?;
+        let profile_references = if let Some(want_prof) = profile_filter {
+            let target_id = all_profiles
+                .iter()
+                .find(|p| {
+                    p["profile_id"].as_str() == Some(want_prof)
+                        || p["name"]
+                            .as_str()
+                            .is_some_and(|n| people::fold(n) == people::fold(want_prof))
+                })
+                .and_then(|p| p["profile_id"].as_str());
+            match target_id {
+                Some(pid) => Some(models::profile_references(self.db, pid)?),
+                None => Some(Vec::new()),
+            }
+        } else {
+            None
+        };
+
+        // Compute deterministic, timestamp-free revision hashes for the 3 independent collections.
+        let strip_ts_list = |rows: &[Value]| -> Vec<Value> {
+            rows.iter()
+                .map(|r| {
+                    let mut c = r.clone();
+                    if let Some(obj) = c.as_object_mut() {
+                        obj.remove("verified_ms");
+                        obj.remove("observed_ms");
+                        if let Some(obs) = obj.get_mut("observed").and_then(Value::as_object_mut) {
+                            obs.remove("observed_ms");
+                            obs.remove("prior_observed_ms");
+                        }
+                        if let Some(ms) = obj.get_mut("models").and_then(Value::as_array_mut) {
+                            for m in ms {
+                                if let Some(mo) = m.as_object_mut() {
+                                    mo.remove("verified_ms");
+                                }
+                            }
+                        }
+                    }
+                    c
+                })
+                .collect()
+        };
+        let saved_rev = sha256_hex(
+            &json!([
+                ver,
+                harness_filter,
+                account_filter,
+                profile_filter,
+                strip_ts_list(&saved_profiles)
+            ])
+            .to_string(),
+        );
+        let appts_rev = sha256_hex(
+            &json!([
+                instance,
+                explicit_role_filter,
+                harness_filter,
+                account_filter,
+                profile_filter,
+                strip_ts_list(&all_appointments)
+            ])
+            .to_string(),
+        );
+        let flat_discovered_clean: Vec<Value> = full_discovered_by_source
+            .iter()
+            .map(|v| Value::Array(strip_ts_list(v)))
+            .collect();
+        let disc_rev = sha256_hex(
+            &json!([
+                harness_filter,
+                account_filter,
+                effort_filter,
+                query,
+                flat_discovered_clean
+            ])
+            .to_string(),
+        );
+
+        let saved_profiles_total = saved_profiles.len();
+        let discoverable_sources_total = discoverable_models.len();
+
+        let mut saved_offset = 0usize;
+        let mut appts_offset = 0usize;
+        let mut disc_offset = 0usize;
+        let mut active_cursor_section = "saved";
+        if !self.args["cursor"].is_null() {
+            models::check_fields(&self.args["cursor"], &["revision", "offset"])?;
+            let rev_token = field(&self.args["cursor"], "revision")?;
+            if let Some(rest) = rev_token.strip_prefix("appts:") {
+                if rest != appts_rev {
+                    return conflict("chat_page_changed");
+                }
+                if appointments_total == 0 {
+                    return invalid("invalid_cursor");
+                }
+                appts_offset = integer(
+                    self.args["cursor"].get("offset"),
+                    1,
+                    appointments_total as i64,
+                    "invalid_cursor",
+                )? as usize;
+                active_cursor_section = "appts";
+            } else if let Some(rest) = rev_token.strip_prefix("disc:") {
+                if rest != disc_rev {
+                    return conflict("chat_page_changed");
+                }
+                if discoverable_models_total == 0 {
+                    return invalid("invalid_cursor");
+                }
+                disc_offset = integer(
+                    self.args["cursor"].get("offset"),
+                    1,
+                    discoverable_models_total as i64,
+                    "invalid_cursor",
+                )? as usize;
+                active_cursor_section = "disc";
+            } else {
+                let raw_rev = rev_token.strip_prefix("saved:").unwrap_or(rev_token);
+                if raw_rev != saved_rev {
+                    return conflict("chat_page_changed");
+                }
+                if saved_profiles_total == 0 {
+                    return invalid("invalid_cursor");
+                }
+                saved_offset = integer(
+                    self.args["cursor"].get("offset"),
+                    1,
+                    saved_profiles_total as i64,
+                    "invalid_cursor",
+                )? as usize;
+                active_cursor_section = "saved";
+            }
+        }
+
+        // Paginate saved_profiles (limit 12, <= 6 KiB).
+        let saved_end = {
+            let max_e = (saved_offset + 12).min(saved_profiles_total);
+            let mut e = saved_offset;
+            let mut used = 0usize;
+            for item in &saved_profiles[saved_offset..max_e] {
+                let sz = item.to_string().len() + 2;
+                if e > saved_offset && used + sz > 6_144 {
+                    break;
+                }
+                used += sz;
+                e += 1;
+            }
+            e
+        };
+        let paged_saved = saved_profiles[saved_offset..saved_end].to_vec();
+
+        // Paginate appointments_in_use (limit 32, <= 14 KiB).
+        let appts_end = {
+            let max_e = (appts_offset + 32).min(appointments_total);
+            let mut e = appts_offset;
+            let mut used = 0usize;
+            for item in &all_appointments[appts_offset..max_e] {
+                let sz = item.to_string().len() + 2;
+                if e > appts_offset && used + sz > 14_336 {
+                    break;
+                }
+                used += sz;
+                e += 1;
+            }
+            e
+        };
+        let appointments_in_use = all_appointments[appts_offset..appts_end].to_vec();
+
+        // Paginate discoverable_models across sources when disc_offset > 0 or > MAX_MODELS_PER_SOURCE.
+        let mut disc_global_pos = 0usize;
+        let mut disc_budget_left = MAX_MODELS_PER_SOURCE;
+        let mut disc_shown_end = disc_offset;
+        for (src_idx, src_row) in discoverable_models.iter_mut().enumerate() {
+            let ordered = &full_discovered_by_source[src_idx];
+            if ordered.is_empty() {
+                continue;
+            }
+            let src_start = disc_global_pos;
+            let src_end = src_start + ordered.len();
+            disc_global_pos = src_end;
+            if disc_offset > 0 || discoverable_models_total > MAX_MODELS_PER_SOURCE {
+                if src_end <= disc_offset || disc_budget_left == 0 {
+                    src_row["models"] = json!([]);
+                    src_row["omitted_models"] = json!(ordered.len());
+                } else {
+                    let local_s = disc_offset.saturating_sub(src_start);
+                    let take_n = (ordered.len() - local_s).min(disc_budget_left);
+                    let slice = &ordered[local_s..local_s + take_n];
+                    src_row["models"] = json!(slice);
+                    let omitted = ordered.len().saturating_sub(slice.len());
+                    if omitted > 0 {
+                        src_row["omitted_models"] = json!(omitted);
+                    } else if let Some(obj) = src_row.as_object_mut() {
+                        obj.remove("omitted_models");
+                    }
+                    disc_budget_left -= take_n;
+                    disc_shown_end = src_start + local_s + take_n;
+                }
+            } else {
+                let shown_n = src_row["models"].as_array().map_or(0, Vec::len);
+                disc_shown_end += shown_n;
+            }
+        }
+        let discoverable_models_shown: usize = discoverable_models
+            .iter()
+            .map(|s| s["models"].as_array().map_or(0, Vec::len))
+            .sum();
 
         let mut result = json!({
             "version": ver,
@@ -798,13 +1442,55 @@ impl Call<'_> {
             "discovery_status": discovery_status,
             "incomplete": any_incomplete,
             "reasons": discovery_reasons.into_iter().collect::<Vec<_>>(),
-            "saved_profiles": saved_profiles,
+            "saved_profiles": paged_saved.clone(),
+            "saved_profiles_total": saved_profiles_total,
+            "saved_profiles_offset": saved_offset,
+            "saved_profiles_shown": paged_saved.len(),
+            "disabled_profiles": disabled_profiles.iter().take(12).cloned().collect::<Vec<_>>(),
+            "disabled_profiles_total": disabled_profiles.len(),
+            "defaults": defaults,
+            "org_chat_default": {
+                "version": org_chat["version"],
+                "binding": org_chat["binding"],
+            },
             "appointments_in_use": appointments_in_use,
+            "appointments_total": appointments_total,
+            "appointments_offset": appts_offset,
+            "appointments_shown": appts_end.saturating_sub(appts_offset),
             "discoverable_models": discoverable_models,
-            "items": saved_profiles,
-            "total": saved_profiles.len(),
-            "verified_ms": Value::Null,
+            "discoverable_sources_total": discoverable_sources_total,
+            "discoverable_models_total": discoverable_models_total,
+            "discoverable_models_offset": disc_offset,
+            "discoverable_models_shown": discoverable_models_shown,
+            "items": paged_saved,
+            "total": saved_profiles_total,
+            "verified_ms": max_verified_ms,
+            "field_boundaries": {
+                "proposable": [
+                    "model_profiles",
+                    "model_defaults",
+                    "seat_runtime_and_cleanup",
+                    "chat_profiles",
+                    "service_roles_and_timezone"
+                ],
+                "masked_alias_only": ["source_ref"],
+                "local_only": [
+                    "mpa models source import",
+                    "/budget",
+                    "/revoke"
+                ],
+                "hidden_secrets": [
+                    "api_keys",
+                    "oauth_tokens",
+                    "private_credential_paths",
+                    "other_contacts_sessions"
+                ]
+            },
         });
+        if let Some(refs) = profile_references {
+            result["profile_references"] = json!(refs);
+            result["profile_references_total"] = json!(refs.len());
+        }
         if omitted_targets > 0 {
             result["omitted_targets"] = json!(omitted_targets);
         }
@@ -818,28 +1504,20 @@ impl Call<'_> {
             result["project"] = json!(proj);
             result["scene"] = json!(effective_scene);
         }
-        let stable_discovery: Vec<Value> = discoverable_models
-            .iter()
-            .map(|entry| {
-                let mut e = entry.clone();
-                if let Some(obj) = e.as_object_mut() {
-                    obj.remove("observed_ms");
-                    obj.remove("verified_ms");
-                }
-                e
-            })
-            .collect();
-        let mut stable_for_rev = result.clone();
-        stable_for_rev["discoverable_models"] = Value::Array(stable_discovery);
-        let page_revision = sha256_hex(&stable_for_rev.to_string());
-        page_size_with_revision(
+
+        // Enforce 20 KiB payload ceiling while keeping all 3 independent cursors exact!
+        budget_models_response(
             &mut result,
-            "items",
-            &self.args["cursor"],
-            12,
-            page_revision,
-        )?;
-        budget_models_response(&mut result);
+            (saved_offset, &saved_rev, saved_profiles_total),
+            (appts_offset, &appts_rev, appointments_total),
+            (
+                disc_offset,
+                disc_shown_end,
+                &disc_rev,
+                discoverable_models_total,
+            ),
+            active_cursor_section,
+        );
         Ok(result)
     }
 
@@ -1038,89 +1716,125 @@ pub(in crate::store::work::personal) fn build_discovery_plan_for(
 }
 
 /// Keep the complete `chat_lookup(view="models")` payload strictly beneath
-/// `Call::record`'s 24 KiB limit even with many saved profiles or multi-source
-/// discovery catalogs, preserving exact totals and omission counts.
-fn budget_models_response(result: &mut Value) {
+/// `Call::record`'s 24 KiB limit even with many saved profiles, seats, or multi-source
+/// discovery catalogs, updating all 3 independent collection cursors accurately.
+fn budget_models_response(
+    result: &mut Value,
+    (saved_offset, saved_rev, saved_total): (usize, &str, usize),
+    (appts_offset, appts_rev, appts_total): (usize, &str, usize),
+    (disc_offset, mut disc_end, disc_rev, disc_total): (usize, usize, &str, usize),
+    active_section: &str,
+) {
     const MAX_PAYLOAD_BYTES: usize = 20_480;
-    // Align saved_profiles with the paginated items page first to avoid duplicating
-    // a large saved catalog verbatim alongside `items`.
-    if let (Some(total), Some(items_len)) = (
-        result["total"].as_u64(),
-        result["items"].as_array().map(Vec::len),
-    ) {
-        if (items_len as u64) < total {
-            let page_items = result["items"].clone();
-            result["saved_profiles"] = page_items;
-            result["saved_profiles_omitted"] = json!(total.saturating_sub(items_len as u64));
-        }
-    }
-    if result.to_string().len() <= MAX_PAYLOAD_BYTES {
-        return;
-    }
-    // Trim non-matched tail entries from the largest discoverable_models sources first.
-    loop {
-        if result.to_string().len() <= MAX_PAYLOAD_BYTES {
-            return;
-        }
-        let largest = result["discoverable_models"]
-            .as_array()
-            .and_then(|sources| {
-                sources
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| {
-                        let len = s["models"].as_array().map_or(0, Vec::len);
-                        (len > 1).then_some((len, i))
-                    })
-                    .max()
-                    .map(|(_, i)| i)
-            });
-        let Some(idx) = largest else {
-            break;
-        };
-        if let Some(src) = result["discoverable_models"]
-            .as_array_mut()
-            .and_then(|arr| arr.get_mut(idx))
-        {
-            if let Some(models) = src["models"].as_array_mut() {
-                let drop_n = (models.len() / 2).max(1);
-                let keep = models.len().saturating_sub(drop_n).max(1);
-                let dropped = models.len().saturating_sub(keep);
-                models.truncate(keep);
-                let prev_omitted = src["omitted_models"].as_u64().unwrap_or(0);
-                src["omitted_models"] = json!(prev_omitted + dropped as u64);
-            }
-        }
-    }
-    // Next trim appointments_in_use if still over budget.
     if result.to_string().len() > MAX_PAYLOAD_BYTES {
-        let orig = result["appointments_in_use"].as_array().map_or(0, Vec::len);
-        let mut popped_count = 0usize;
-        while result.to_string().len() > MAX_PAYLOAD_BYTES {
-            let popped = result["appointments_in_use"]
-                .as_array_mut()
-                .and_then(Vec::pop)
-                .is_some();
-            if !popped {
+        // 1. Trim non-matched tail entries from the largest discoverable_models sources first.
+        loop {
+            if result.to_string().len() <= MAX_PAYLOAD_BYTES {
                 break;
             }
-            popped_count += 1;
+            let largest = result["discoverable_models"]
+                .as_array()
+                .and_then(|sources| {
+                    sources
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            let len = s["models"].as_array().map_or(0, Vec::len);
+                            (len > 1).then_some((len, i))
+                        })
+                        .max()
+                        .map(|(_, i)| i)
+                });
+            let Some(idx) = largest else {
+                break;
+            };
+            if let Some(src) = result["discoverable_models"]
+                .as_array_mut()
+                .and_then(|arr| arr.get_mut(idx))
+            {
+                if let Some(models) = src["models"].as_array_mut() {
+                    let drop_n = (models.len() / 2).max(1);
+                    let keep = models.len().saturating_sub(drop_n).max(1);
+                    let dropped = models.len().saturating_sub(keep);
+                    models.truncate(keep);
+                    let prev_omitted = src["omitted_models"].as_u64().unwrap_or(0);
+                    src["omitted_models"] = json!(prev_omitted + dropped as u64);
+                }
+            }
         }
-        if popped_count > 0 && orig > 0 {
-            result["appointments_omitted"] = json!(popped_count);
+        // 2. Next trim appointments_in_use if still over budget.
+        if result.to_string().len() > MAX_PAYLOAD_BYTES {
+            let mut popped_count = 0usize;
+            while result.to_string().len() > MAX_PAYLOAD_BYTES {
+                let can_pop = result["appointments_in_use"]
+                    .as_array()
+                    .is_some_and(|a| a.len() > 1);
+                if !can_pop {
+                    break;
+                }
+                result["appointments_in_use"].as_array_mut().unwrap().pop();
+                popped_count += 1;
+            }
+            if popped_count > 0 {
+                result["appointments_omitted"] = json!(popped_count);
+            }
+        }
+        // 3. Finally trim saved_profiles / items together if still over budget.
+        while result.to_string().len() > MAX_PAYLOAD_BYTES {
+            let can_pop = result["saved_profiles"]
+                .as_array()
+                .is_some_and(|a| a.len() > 1);
+            if !can_pop {
+                break;
+            }
+            result["saved_profiles"].as_array_mut().unwrap().pop();
+            if let Some(items) = result["items"].as_array_mut() {
+                if items.len() > 1 {
+                    items.pop();
+                }
+            }
         }
     }
-    // Finally trim saved_profiles tail if still over budget (items remains paginated).
-    while result.to_string().len() > MAX_PAYLOAD_BYTES {
-        let popped = result["saved_profiles"]
-            .as_array_mut()
-            .and_then(|arr| (arr.len() > 1).then(|| arr.pop()).flatten())
-            .is_some();
-        if !popped {
-            break;
+
+    let saved_shown = result["saved_profiles"].as_array().map_or(0, Vec::len);
+    result["saved_profiles_shown"] = json!(saved_shown);
+    let saved_next = saved_offset + saved_shown;
+    if saved_next < saved_total {
+        let cur = json!({"revision": format!("saved:{saved_rev}"), "offset": saved_next});
+        result["saved_profiles_cursor"] = cur.clone();
+        result["saved_profiles_omitted"] = json!(saved_total.saturating_sub(saved_next));
+        if active_section == "saved" {
+            result["cursor"] = cur;
         }
-        let prev = result["saved_profiles_omitted"].as_u64().unwrap_or(0);
-        result["saved_profiles_omitted"] = json!(prev + 1);
+    }
+
+    let appts_shown = result["appointments_in_use"].as_array().map_or(0, Vec::len);
+    result["appointments_shown"] = json!(appts_shown);
+    let appts_next = appts_offset + appts_shown;
+    if appts_next < appts_total {
+        let cur = json!({"revision": format!("appts:{appts_rev}"), "offset": appts_next});
+        result["appointments_cursor"] = cur.clone();
+        if active_section == "appts" {
+            result["cursor"] = cur;
+        }
+    }
+
+    let disc_shown: usize = result["discoverable_models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| s["models"].as_array().map_or(0, Vec::len))
+        .sum();
+    result["discoverable_models_shown"] = json!(disc_shown);
+    if disc_offset + disc_shown < disc_end {
+        disc_end = disc_offset + disc_shown;
+    }
+    if disc_end < disc_total {
+        let cur = json!({"revision": format!("disc:{disc_rev}"), "offset": disc_end});
+        result["discoverable_cursor"] = cur.clone();
+        if active_section == "disc" {
+            result["cursor"] = cur;
+        }
     }
 }
 
@@ -1180,11 +1894,47 @@ mod tests {
         // Bare ID wins tier 2.
         assert_eq!(match_tier("glm-5.3-flash", p, id, disp, sel), Some(2));
         assert_eq!(match_tier("GLM-5.3-Flash", p, id, disp, sel), Some(2));
-        // Colloquial spacing/separator variants win tier 3.
-        assert_eq!(match_tier("GLM5.3 Flash", p, id, disp, sel), Some(3));
-        assert_eq!(match_tier("glm 5.3 flash", p, id, disp, sel), Some(3));
-        assert_eq!(match_tier("GLM_5.3_Flash", p, id, disp, sel), Some(3));
-        // Counter-examples: different version or missing variant MUST NOT match!
+        // Explicit display_name / alias wins tier 3.
+        assert_eq!(
+            match_tier_with_aliases(
+                "GLM 5.3 Flash Official",
+                p,
+                id,
+                Some("GLM 5.3 Flash Official"),
+                &["glm53f-alias"],
+                sel,
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            match_tier_with_aliases("glm53f-alias", p, id, disp, &["glm53f-alias"], sel),
+            Some(3)
+        );
+        // Conservative normalized spacing/separator variants win tier 4.
+        assert_eq!(match_tier("GLM5.3 Flash", p, id, disp, sel), Some(4));
+        assert_eq!(match_tier("glm 5.3 flash", p, id, disp, sel), Some(4));
+        assert_eq!(match_tier("GLM_5.3_Flash", p, id, disp, sel), Some(4));
+        // Counter-examples (including R07 `+` variant): MUST NOT match!
+        assert_eq!(
+            match_tier(
+                "fixture/model-2+",
+                Some("fixture"),
+                Some("model-2"),
+                Some("model-2"),
+                "fixture/model-2"
+            ),
+            None
+        );
+        assert_eq!(
+            match_tier(
+                "model-2+",
+                Some("fixture"),
+                Some("model-2"),
+                Some("model-2"),
+                "fixture/model-2"
+            ),
+            None
+        );
         assert_eq!(match_tier("glm-5.3", p, id, disp, sel), None);
         assert_eq!(match_tier("glm-5.4", p, id, disp, sel), None);
         assert_eq!(match_tier("glm-5.3-pro", p, id, disp, sel), None);

@@ -277,6 +277,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         if let Some(obj) = item.as_object_mut() {
             obj.remove("paged_all_choices");
             obj.remove("paged_all_objects");
+            obj.remove("paged_all_choice_options");
         }
     }
     view["pending"] = json!(pending);
@@ -841,6 +842,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if action == "defer" && !expired {
         db.execute("UPDATE chat_requests SET state='deferred' WHERE id=?", [id])?;
         result["state"] = json!("deferred");
+        matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
     }
     let reply = match (field(&request, "kind")?, action) {
@@ -909,6 +911,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     .filter_map(|v| v.as_str().map(str::to_owned))
                                     .collect();
                                 let all_objects = request["paged_all_objects"].as_array().cloned();
+                                let all_choice_opts =
+                                    request["paged_all_choice_options"].as_array().cloned();
                                 let base_q = request["base_question"]
                                     .as_str()
                                     .or_else(|| request["question"].as_str())
@@ -921,6 +925,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     target_offset,
                                     allow_text,
                                 )?;
+                                if let Some(full_opts) = all_choice_opts {
+                                    attach_paged_choice_options(
+                                        &mut next_details,
+                                        full_opts,
+                                        target_offset,
+                                        call.session(),
+                                        key,
+                                    )?;
+                                }
                                 for carry in [
                                     "requester",
                                     "name",
@@ -965,14 +978,19 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "UPDATE personal_turns SET body=json_set(body,'$.waiting',?1), updated_ms=?2 WHERE request_id=?3",
                                     params![next_id, now, key],
                                 )?;
-                                db.execute(
-                                    "UPDATE chat_open_matters SET request_id=?1, updated_ms=?2 WHERE identity=?3 AND request_id=?4",
-                                    params![next_id, now, identity, id],
+                                matters::record_page_flip(
+                                    db,
+                                    identity,
+                                    id,
+                                    &next_id,
+                                    target_offset,
+                                    &next_details,
                                 )?;
                                 let mut next_req = get(db, &next_id)?;
                                 if let Some(obj) = next_req.as_object_mut() {
                                     obj.remove("paged_all_choices");
                                     obj.remove("paged_all_objects");
+                                    obj.remove("paged_all_choice_options");
                                 }
                                 return Ok(json!({
                                     "id": id,
@@ -1146,7 +1164,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "chat_lookup" => &[
             "view", "project", "person", "people", "role", "harness", "discover", "refresh",
-            "query", "model", "account", "effort", "scene", "turn",
+            "query", "model", "account", "effort", "scene", "profile", "turn",
         ],
         "chat_staffing" => &[
             "mode",
@@ -1182,8 +1200,33 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "profile",
             "new_profile",
             "harness",
+            "account",
             "model",
             "effort",
+            "inherit",
+            "reset_model",
+            "reset_effort",
+        ],
+        "chat_model_config" => &[
+            "action",
+            "profile",
+            "profile_id",
+            "base_profile",
+            "name",
+            "harness",
+            "account",
+            "model",
+            "effort",
+            "reset_model",
+            "reset_effort",
+            "project",
+            "role",
+            "person",
+            "clean_mode",
+            "chat_scope",
+            "service_role",
+            "clear",
+            "timezone",
         ],
         "chat_goal" => &[
             "action",
@@ -1689,4 +1732,47 @@ pub(super) fn build_paged_question(
         q["paged_all_objects"] = json!(objs);
     }
     Ok(q)
+}
+
+pub(super) fn attach_paged_choice_options(
+    q: &mut Value,
+    all_choice_options: Vec<Value>,
+    offset: usize,
+    session: &str,
+    turn_id: &str,
+) -> Result<()> {
+    let item_count = q["paged_nav"]
+        .as_array()
+        .map(|nav| nav.iter().filter(|v| v.is_null()).count())
+        .unwrap_or_else(|| q["choices"].as_array().map_or(0, Vec::len));
+    let end = (offset + item_count).min(all_choice_options.len());
+    let mut page_opts = Vec::with_capacity(end.saturating_sub(offset));
+    let mut canonical = Vec::with_capacity(end.saturating_sub(offset));
+    for (idx, raw) in all_choice_options[offset..end].iter().enumerate() {
+        let ordinal = idx + 1;
+        let mut item = raw.clone();
+        item["ordinal"] = json!(ordinal);
+        item["global_ordinal"] = json!(offset + ordinal);
+        canonical.push(json!([
+            ordinal,
+            offset + ordinal,
+            item["candidate_ref"],
+            item["harness"],
+            item["account"],
+            item["selection"],
+            item["effort"],
+        ]));
+        page_opts.push(item);
+    }
+    let nonce = mint_random_hex(6)?;
+    let lv = format!(
+        "ml-{}",
+        &sha256_hex(&json!([session, turn_id, nonce, offset, canonical]).to_string())[..12]
+    );
+    q["choice_options"] = Value::Array(page_opts);
+    if all_choice_options.len() > 8 || offset > 0 {
+        q["paged_all_choice_options"] = Value::Array(all_choice_options);
+    }
+    q["list_version"] = json!(lv);
+    Ok(())
 }
