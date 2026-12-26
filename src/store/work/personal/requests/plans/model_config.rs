@@ -421,6 +421,28 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 Err(stop) => return Ok(stop),
             };
             let reset_m = flag(a, "reset_model")?;
+            let reset_e = flag(a, "reset_effort")?;
+            if reset_e && a.get("effort").is_some() {
+                return invalid("conflicting_effort_reset");
+            }
+            let explicit_eff = if reset_e {
+                None
+            } else if let Some(raw_e) = a
+                .get("effort")
+                .filter(|v| !v.is_null())
+                .map(|_| field(a, "effort"))
+                .transpose()?
+            {
+                let trimmed = raw_e.trim();
+                (people::fold(trimmed) != "default").then_some(trimmed)
+            } else {
+                None
+            };
+            let wanted_eff = if reset_e {
+                None
+            } else {
+                explicit_eff.or_else(|| base.and_then(|b| b["effort"].as_str()))
+            };
             let mut disc_cap: Option<Value> = None;
             let next_model: Option<String> = if reset_m {
                 if a.get("model").is_some() {
@@ -440,9 +462,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     None
                 } else {
                     let already_exact = profiles.iter().any(|p| {
-                        p["harness"].as_str() == Some(h.as_str())
+                        p["disabled"] != true
+                            && p["harness"].as_str() == Some(h.as_str())
                             && p["source_ref"] == source_ref
                             && p["model"].as_str() == Some(raw_m.trim())
+                            && (wanted_eff.is_none() || p["effort"].as_str() == wanted_eff)
                     });
                     let approved_on_executing = if executing_without_disc
                         && prior["effect"]["action"] == "profile_create"
@@ -483,11 +507,33 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 None
             };
 
-            let reset_e = flag(a, "reset_effort")?;
-            let next_effort: Option<String> = if reset_e {
-                if a.get("effort").is_some() {
-                    return invalid("conflicting_effort_reset");
+            if disc_cap.is_none() && !executing_without_disc {
+                if let (Some(want_e), Some(ref cur_m)) = (wanted_eff, &next_model) {
+                    let already_verified = profiles.iter().any(|p| {
+                        p["disabled"] != true
+                            && p["harness"].as_str() == Some(h.as_str())
+                            && p["source_ref"] == source_ref
+                            && p["model"].as_str() == Some(cur_m.as_str())
+                            && p["effort"].as_str() == Some(want_e)
+                    });
+                    if !already_verified {
+                        match verify_or_match_model(
+                            env,
+                            &h,
+                            &account,
+                            &source_ref,
+                            cur_m,
+                            "member",
+                            "default",
+                        )? {
+                            Ok((_, cap)) => disc_cap = Some(cap),
+                            Err(stop) => return Ok(stop),
+                        }
+                    }
                 }
+            }
+
+            let next_effort: Option<String> = if reset_e {
                 None
             } else if let Some(raw_e) = a
                 .get("effort")
@@ -631,6 +677,28 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 .unwrap_or("unavailable")
                 .to_owned();
             let reset_m = flag(a, "reset_model")?;
+            let reset_e = flag(a, "reset_effort")?;
+            if reset_e && a.get("effort").is_some() {
+                return invalid("conflicting_effort_reset");
+            }
+            let explicit_eff = if reset_e {
+                None
+            } else if let Some(raw_e) = a
+                .get("effort")
+                .filter(|v| !v.is_null())
+                .map(|_| field(a, "effort"))
+                .transpose()?
+            {
+                let trimmed = raw_e.trim();
+                (people::fold(trimmed) != "default").then_some(trimmed)
+            } else {
+                None
+            };
+            let wanted_eff = if reset_e {
+                None
+            } else {
+                explicit_eff.or_else(|| existing["effort"].as_str())
+            };
             let mut disc_cap: Option<Value> = None;
             let next_model: Option<String> = if reset_m {
                 if a.get("model").is_some() {
@@ -650,6 +718,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     None
                 } else if existing["model"].as_str() == Some(raw_m.trim())
                     && source_ref == existing["source_ref"]
+                    && (wanted_eff.is_none() || existing["effort"].as_str() == wanted_eff)
                 {
                     Some(raw_m.trim().to_owned())
                 } else if executing_without_disc
@@ -683,11 +752,29 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 existing["model"].as_str().map(str::to_owned)
             };
 
-            let reset_e = flag(a, "reset_effort")?;
-            let next_effort: Option<String> = if reset_e {
-                if a.get("effort").is_some() {
-                    return invalid("conflicting_effort_reset");
+            if disc_cap.is_none() && !executing_without_disc {
+                if let (Some(want_e), Some(ref cur_m)) = (wanted_eff, &next_model) {
+                    let unchanged_verified = existing["model"].as_str() == Some(cur_m.as_str())
+                        && source_ref == existing["source_ref"]
+                        && existing["effort"].as_str() == Some(want_e);
+                    if !unchanged_verified {
+                        match verify_or_match_model(
+                            env,
+                            &h,
+                            &account,
+                            &source_ref,
+                            cur_m,
+                            "member",
+                            "default",
+                        )? {
+                            Ok((_, cap)) => disc_cap = Some(cap),
+                            Err(stop) => return Ok(stop),
+                        }
+                    }
                 }
+            }
+
+            let next_effort: Option<String> = if reset_e {
                 None
             } else if let Some(raw_e) = a
                 .get("effort")

@@ -10948,5 +10948,68 @@ mod tests {
             &json!({"request_id": "m67-legacy-sec-fp", "attempt": 1, "answer": "legacy ok"}),
         )
         .unwrap();
+
+        // 9. Round-4 Codex P2 regression:
+        //    `profile_edit` (and `profile_create` via `base_profile`) checks discovered model
+        //    capabilities on effort-only edits or when repeating the existing model.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "no-effort-prof",
+                "name": "NoEffortProf",
+                "harness": "pi",
+                "model": "fixture/dup-model",
+                "request_id": "m67-seed-no-effort-prof"
+            }),
+        )
+        .unwrap();
+        let pedit_eff_only = run_tool(
+            &mut s,
+            "m67-pedit-effort-only-cap",
+            "把 NoEffortProf 的强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_edit",
+                "profile": "no-effort-prof",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(pedit_eff_only["state"], "unavailable", "{pedit_eff_only}");
+        assert_eq!(pedit_eff_only["reason"], "effort_unsupported");
+
+        let pedit_repeat_m = run_tool(
+            &mut s,
+            "m67-pedit-repeat-model-cap",
+            "把 NoEffortProf 保持 dup-model 但强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_edit",
+                "profile": "no-effort-prof",
+                "model": "fixture/dup-model",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(pedit_repeat_m["state"], "unavailable", "{pedit_repeat_m}");
+        assert_eq!(pedit_repeat_m["reason"], "effort_unsupported");
+
+        let pcreate_base_eff = run_tool(
+            &mut s,
+            "m67-pcreate-base-effort-cap",
+            "基于 NoEffortProf 另存为新实例并把强度改为 high",
+            "chat_model_config",
+            json!({
+                "action": "profile_create",
+                "base_profile": "no-effort-prof",
+                "profile_id": "derived-no-eff",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(
+            pcreate_base_eff["state"], "unavailable",
+            "{pcreate_base_eff}"
+        );
+        assert_eq!(pcreate_base_eff["reason"], "effort_unsupported");
     }
 }
