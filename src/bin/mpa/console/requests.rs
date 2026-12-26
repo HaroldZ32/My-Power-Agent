@@ -35,6 +35,14 @@ pub(super) fn topic(s: &str) -> &str {
             "Execution grants, remaining calls and in-flight runs",
             "执行授权、剩余调用数与在途运行",
         ),
+        "delegations" => tr(
+            "Standing staffing delegations, shortage requests and manager decisions",
+            "项目常设增员委托、缺人请求与总经理裁决",
+        ),
+        "residents" => tr(
+            "Resident agents, assigned projects and live process states",
+            "常驻人员、所在工程与运行进程状态",
+        ),
         "versions" => tr(
             "Formal promoted snapshot revisions and restore history",
             "正式快照版本与恢复历史",

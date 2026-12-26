@@ -100,6 +100,21 @@ fn remember(db: &Connection, scope: &str, owner: &str, seat: &Seat) -> Result<()
     Ok(())
 }
 
+pub(in crate::store) fn bind_hired_seat(
+    db: &Connection,
+    uid: &str,
+    owner: &str,
+    seat_json: &Value,
+    sub_model: Option<&str>,
+) -> Result<()> {
+    let seat: Seat = decode(seat_json.to_string())?;
+    remember(db, uid, owner, &seat)?;
+    if sub_model.is_some() {
+        remember_sub(db, uid, owner, &seat.harness, sub_model, None)?;
+    }
+    Ok(())
+}
+
 pub(super) fn references(db: &Connection, id: &str, out: &mut Vec<Value>) -> Result<()> {
     let mut st=db.prepare("SELECT r.scope,r.owner,r.harness,r.runtime,i.project FROM role_preferences r
           LEFT JOIN project_instances i ON r.scope=i.uid WHERE json_extract(r.runtime,'$.profile_id')=?

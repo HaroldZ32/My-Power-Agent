@@ -297,6 +297,13 @@ pub trait OrchestratorHooks: Send + Sync {
     }
     fn on_agent_fired<'a>(&'a self, agent_id: &'a str, project_name: &'a str)
         -> HookFuture<'a, ()>;
+    fn on_agent_stopped<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        self.on_agent_fired(agent_id, project_name)
+    }
     fn on_agent_restarted<'a>(&'a self, agent_id: &'a str) -> HookFuture<'a, ()>;
     fn on_project_paused(&self, project_name: &str) -> Result<(), String>;
     fn on_project_resumed(&self, project_name: &str) -> Result<(), String>;
@@ -414,6 +421,23 @@ impl OrchestratorHooks for SkeletonOrchestratorHooks {
             self.append_log(
                 agent_id,
                 format!("fired agent {agent_id} from project {project_name}"),
+            );
+            Ok(())
+        })
+    }
+
+    fn on_agent_stopped<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(mut guard) = self.running_hosts.write() {
+                guard.remove(agent_id);
+            }
+            self.append_log(
+                agent_id,
+                format!("stopped agent {agent_id} on project {project_name}"),
             );
             Ok(())
         })

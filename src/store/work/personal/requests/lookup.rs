@@ -14,6 +14,7 @@ pub(super) fn secretary_direct_view(view: &str) -> bool {
             | "projects"
             | "models"
             | "staff_config"
+            | "residents"
             | "history"
             | "team_count"
             | "team_names"
@@ -171,6 +172,7 @@ impl Call<'_> {
         let topic = field(self.args, "view")?;
         let global = matches!(topic, "people" | "projects" | "coordination" | "history");
         let staff_config = topic == "staff_config";
+        let residents_view = topic == "residents";
         let models_view = topic == "models";
         let history_view = topic == "history";
         let progress_or_attention = matches!(topic, "progress" | "attention");
@@ -182,9 +184,11 @@ impl Call<'_> {
                 | "coordination"
                 | "deliveries"
                 | "grants"
+                | "delegations"
                 | "versions"
                 | "git_operations"
                 | "staff_config"
+                | "residents"
                 | "models"
                 | "history"
         ) && !self.secretary()
@@ -193,6 +197,7 @@ impl Call<'_> {
         }
         if !global
             && !staff_config
+            && !residents_view
             && !models_view
             && !matches!(
                 topic,
@@ -208,6 +213,7 @@ impl Call<'_> {
                     | "meetings"
                     | "deliveries"
                     | "grants"
+                    | "delegations"
                     | "versions"
                     | "git_operations"
                     | "briefing"
@@ -220,11 +226,15 @@ impl Call<'_> {
         let has_people_filters = ["person", "people"]
             .iter()
             .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
-        if has_people_filters && !matches!(topic, "people" | "staff_config") {
+        if has_people_filters && !matches!(topic, "people" | "staff_config" | "residents") {
+            return invalid("invalid_chat_view_filter");
+        }
+        let has_harness_filter = self.args.get("harness").is_some_and(|v| !v.is_null());
+        if has_harness_filter && !(models_view || residents_view) {
             return invalid("invalid_chat_view_filter");
         }
         let has_model_only_filters = [
-            "harness", "discover", "refresh", "model", "account", "effort", "scene", "profile",
+            "discover", "refresh", "model", "account", "effort", "scene", "profile",
         ]
         .iter()
         .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
@@ -254,9 +264,18 @@ impl Call<'_> {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("role").is_some_and(|v| !v.is_null())
-            && !matches!(topic, "people" | "staff_config" | "models")
+            && !matches!(topic, "people" | "staff_config" | "models" | "residents")
         {
             return invalid("invalid_chat_view_filter");
+        }
+        if residents_view {
+            if let Some(h) = self.args.get("harness").filter(|v| !v.is_null()) {
+                if h.as_str()
+                    .is_none_or(|s| crate::orchestrator::HarnessKind::parse(s).is_err())
+                {
+                    return invalid("invalid_chat_view_filter");
+                }
+            }
         }
         if progress_or_attention {
             if let Some(q) = self.args.get("query").filter(|v| !v.is_null()) {
@@ -364,7 +383,10 @@ impl Call<'_> {
         }
         let resource = if let Some(scope) = granted {
             scope.clone()
-        } else if global || ((staff_config || models_view) && self.args.get("project").is_none()) {
+        } else if global
+            || ((staff_config || residents_view || models_view)
+                && self.args.get("project").is_none())
+        {
             if global && self.args.get("project").is_some() {
                 return invalid("invalid_project_reference");
             }
@@ -443,6 +465,8 @@ impl Call<'_> {
         }
         let mut result = if staff_config {
             self.staff_config(&resource, platform)?
+        } else if residents_view {
+            self.residents_view(&resource, platform)?
         } else if models_view {
             let out = self.models_view(&resource, platform)?;
             if out.get("model_discovery").is_some() {
@@ -1172,6 +1196,168 @@ impl Call<'_> {
         Ok(result)
     }
 
+    fn residents_view(&self, resource: &Value, platform: &Value) -> Result<Value> {
+        let project_filter = resource["project"].as_str();
+        let role_filter = self.args["role"].as_str();
+        let harness_filter = self.args["harness"].as_str();
+        let sec_id = secretary_id(self.db)?;
+        let all_agents = Store::query_all_agents(self.db)?;
+        let mut dir_rows = Vec::new();
+        for a in &all_agents {
+            if a.id == "0" || a.id == sec_id {
+                continue;
+            }
+            let effective_role = if a.is_leader {
+                "leader"
+            } else if a.project_name.is_some() {
+                "member"
+            } else {
+                "person"
+            };
+            dir_rows.push(json!({
+                "id": a.id,
+                "identity": a.identity,
+                "display_name": a.display_name,
+                "role": effective_role,
+            }));
+        }
+        let (selected_dir, unresolved, ref_diffs) =
+            select_people_rows(&dir_rows, self.args, self.turn)?;
+        let selected_ids: BTreeSet<&str> = selected_dir
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+
+        let mut items = Vec::new();
+        let mut hired_total = 0usize;
+        let mut running_hosts_total = 0usize;
+        for a in &all_agents {
+            if a.id == "0" || a.id == sec_id || !selected_ids.contains(a.id.as_str()) {
+                continue;
+            }
+            if let Some(want_proj) = project_filter {
+                if a.project_name.as_deref() != Some(want_proj) {
+                    continue;
+                }
+            }
+            let effective_role = if a.is_leader {
+                "leader"
+            } else if a.project_name.is_some() {
+                "member"
+            } else {
+                "person"
+            };
+            if let Some(rf) = role_filter {
+                if effective_role != rf {
+                    continue;
+                }
+            }
+            if let Some(hf) = harness_filter {
+                if a.harness.as_deref() != Some(hf) {
+                    continue;
+                }
+            }
+
+            let guard = Store::compute_fire_guards(self.db, &a.id)?;
+            let rt_live = &platform["resident_runtime"][&a.id];
+            let host_running = rt_live["host_running"] == true;
+            let subagent_running = rt_live["subagent_running"] == true;
+            let turn_active = rt_live["turn_active"] == true;
+            let wakeup_queue_len = rt_live["wakeup_queue_len"].as_u64().unwrap_or(0);
+            if a.project_name.is_some() {
+                hired_total += 1;
+            }
+            if host_running {
+                running_hosts_total += 1;
+            }
+            let (proj_uid, proj_status) = if let Some(ref pname) = a.project_name {
+                let uid: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT uid FROM project_instances WHERE project = ?1",
+                        [pname],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let pst: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT status FROM projects WHERE name = ?1",
+                        [pname],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                (uid, pst)
+            } else {
+                (None, None)
+            };
+            let work_seats_count: i64 = self.db.query_row(
+                "SELECT count(*) FROM work_boards b
+                 WHERE json_extract(b.body,'$.enabled')
+                   AND EXISTS(SELECT 1 FROM json_each(b.body,'$.seats') s WHERE s.key = ?1)",
+                [&a.id],
+                |r| r.get(0),
+            )?;
+            let safe_last_error = a.last_error.as_deref().map(|err| {
+                prompt_text(err)
+                    .unwrap_or_else(|_| "[withheld]".into())
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect::<String>()
+            });
+
+            items.push(json!({
+                "id": a.id,
+                "identity": a.identity,
+                "display_name": a.display_name,
+                "name_revision": a.name_revision,
+                "assigned": a.project_name.is_some(),
+                "project": a.project_name,
+                "instance": proj_uid,
+                "project_status": proj_status,
+                "is_leader": a.is_leader,
+                "role": effective_role,
+                "resident_role": a.role,
+                "harness": a.harness,
+                "model": a.model,
+                "sub_model": a.sub_model,
+                "lifecycle_status": a.lifecycle_status,
+                "host_running": host_running,
+                "subagent_running": subagent_running,
+                "turn_active": turn_active,
+                "wakeup_queue_len": wakeup_queue_len,
+                "active_subagents_count": guard.active_subagents,
+                "active_exec_jobs_count": guard.active_exec_jobs,
+                "busy_reasons": guard.busy_reasons,
+                "work_projects_count": work_seats_count,
+                "last_heartbeat_ms": a.last_heartbeat_ms,
+                "last_error": safe_last_error,
+            }));
+        }
+
+        let total = items.len();
+        let mut result = json!({
+            "topic": "residents",
+            "project": resource["project"],
+            "instance": resource["instance"],
+            "total": total,
+            "hired_total": hired_total,
+            "running_hosts_total": running_hosts_total,
+            "items": items,
+        });
+        if !unresolved.is_empty() {
+            result["unresolved"] = json!(unresolved);
+        }
+        if !ref_diffs.is_empty() {
+            result["reference_diffs"] = json!(ref_diffs);
+        }
+        page_size(&mut result, "items", &self.args["cursor"], 12)?;
+        result["shown"] = json!(result["items"].as_array().map_or(0, Vec::len));
+        result["truncated"] = json!(result["cursor"].is_object());
+        Ok(result)
+    }
+
     fn project(&self, resource: &Value, topic: &str, _platform: &Value) -> Result<Value> {
         if topic == "decisions" && self.secretary() {
             let mut page =
@@ -1285,6 +1471,130 @@ impl Call<'_> {
                 "topic": "grants",
                 "total": total,
                 "items": items,
+            });
+            page_size_with_revision(&mut result, "items", &self.args["cursor"], 12, cursor_rev)?;
+            let shown = result["items"].as_array().map_or(0, Vec::len);
+            result["shown"] = json!(shown);
+            result["truncated"] = json!(result["cursor"].is_object());
+            return Ok(result);
+        }
+        if topic == "delegations" {
+            let uid = field(resource, "instance")?;
+            let sanitize_del = |mut v: Value| -> Value {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("context");
+                    obj.remove("manager_runtime");
+                    if let Some(Value::Array(pool)) = obj.get_mut("pool") {
+                        for item in pool {
+                            if let Some(pobj) = item.as_object_mut() {
+                                if let Some(Value::Object(rt)) = pobj.get_mut("runtime") {
+                                    rt.remove("source_ref");
+                                }
+                            }
+                        }
+                    }
+                }
+                v
+            };
+            let mgr = director::appointment(self.db)?;
+            let svc_ver: i64 = self.db.query_row(
+                "SELECT version FROM secretary_service WHERE slot=1",
+                [],
+                |r| r.get(0),
+            )?;
+            let now = now_ms();
+            let annotate_del = |mut d: Value, state_col: &str, deadline: i64| -> Value {
+                if state_col == "active" {
+                    let stale_reason = if now >= deadline || d["deadline_ms"] != json!(deadline) {
+                        Some("expired")
+                    } else if mgr["agent"] != d["agent"]
+                        || mgr["epoch"] != d["epoch"]
+                        || mgr["policy"]["projects"][project] != json!(uid)
+                        || mgr["policy"]["expires_ms"].as_i64().unwrap_or(0) <= now
+                    {
+                        Some("appointment_changed")
+                    } else if d["policy_version"] != json!(svc_ver) {
+                        Some("manager_configuration_changed")
+                    } else if d["leader"] != json!(board.leader)
+                        || d["leader"].as_str().is_some_and(|lid| {
+                            d["leader_appointment"] != json!(board.appointments.get(lid))
+                        })
+                    {
+                        Some("leader_changed")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = stale_reason {
+                        d["effective"] = json!(false);
+                        d["stale_reason"] = json!(why);
+                    } else {
+                        d["effective"] = json!(true);
+                    }
+                } else {
+                    d["effective"] = json!(false);
+                }
+                d
+            };
+            let mut active = Value::Null;
+            let mut history = Vec::new();
+            let mut decisions = Vec::new();
+            if database::has_table(self.db, "staffing_delegations")? {
+                if let Some((raw, deadline)) = self
+                    .db
+                    .query_row(
+                        "SELECT body, expires_ms FROM staffing_delegations WHERE uid=?1 AND state='active'",
+                        [uid],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?
+                {
+                    let d = annotate_del(sanitize_del(stored_json(raw)?), "active", deadline);
+                    if d["effective"] == true {
+                        active = d;
+                    }
+                }
+                let mut st = self.db.prepare(
+                    "SELECT state, expires_ms, body FROM staffing_delegations WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC LIMIT 48",
+                )?;
+                let rows = st.query_map([uid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        stored_json(r.get(2)?)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (st_col, exp_ms, body) = r?;
+                    history.push(annotate_del(sanitize_del(body), &st_col, exp_ms));
+                }
+            }
+            if database::has_table(self.db, "staffing_decisions")? {
+                let mut st = self.db.prepare(
+                    "SELECT body FROM staffing_decisions WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC LIMIT 24",
+                )?;
+                let rows = st.query_map([uid], |r| stored_json(r.get(0)?))?;
+                for r in rows {
+                    decisions.push(sanitize_del(r?));
+                }
+            }
+            let needs = shortages::list(self.db, uid)?;
+            let data_ver = delegations_fingerprint(self.db, uid, board.version)?;
+            let cursor_rev =
+                sha256_hex(&json!(["delegations_v1", project, uid, &data_ver]).to_string());
+            let total = history.len();
+            let mut result = json!({
+                "project": project,
+                "instance": uid,
+                "project_status": p.status,
+                "version": board.version,
+                "policy_version": svc_ver,
+                "active": active,
+                "needs": needs,
+                "decisions": decisions,
+                "data_version": data_ver,
+                "topic": "delegations",
+                "total": total,
+                "items": history,
             });
             page_size_with_revision(&mut result, "items", &self.args["cursor"], 12, cursor_rev)?;
             let shown = result["items"].as_array().map_or(0, Vec::len);
@@ -2518,6 +2828,56 @@ fn versions_fingerprint(
     Ok(sha256_hex(&json!([uid, board_ver, head]).to_string()))
 }
 
+fn delegations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
+    let now = now_ms();
+    let mgr = director::appointment(db)?;
+    let mgr_live =
+        mgr["agent"].is_string() && mgr["policy"]["expires_ms"].as_i64().unwrap_or(0) > now;
+    let svc_ver: i64 = db.query_row(
+        "SELECT version FROM secretary_service WHERE slot=1",
+        [],
+        |r| r.get(0),
+    )?;
+    let dels: Vec<(String, String, i64, bool, String)> =
+        if database::has_table(db, "staffing_delegations")? {
+            let mut s = db.prepare_cached(
+            "SELECT id, state, expires_ms, body FROM staffing_delegations WHERE uid=?1 ORDER BY id",
+        )?;
+            let mapped = s.query_map([uid], |r| {
+                let exp: i64 = r.get(2)?;
+                Ok((r.get(0)?, r.get(1)?, exp, exp > now, r.get(3)?))
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+    let decs: Vec<(String, String, String)> = if database::has_table(db, "staffing_decisions")? {
+        let mut s = db.prepare_cached(
+            "SELECT need_id, state, body FROM staffing_decisions WHERE uid=?1 ORDER BY need_id",
+        )?;
+        let mapped = s.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let needs = shortages::list(db, uid)?;
+    Ok(sha256_hex(
+        &json!([
+            uid,
+            board_ver,
+            mgr["agent"],
+            mgr["epoch"],
+            mgr["policy"],
+            mgr_live,
+            svc_ver,
+            dels,
+            decs,
+            needs
+        ])
+        .to_string(),
+    ))
+}
+
 fn git_operations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
     let rows: Vec<Value> = if database::has_table(db, "git_operations")? {
         let mut s = db.prepare_cached(
@@ -3224,9 +3584,8 @@ pub(super) fn fresh_for_turn(
             )?;
             Ok(result["version"] == ver)
         }
-        // Models combines DB catalog with filesystem-backed sources/harnesses and
-        // live discovery (which has its own 60s cache), so always re-read fresh.
-        "models" => Ok(false),
+        // Models and residents combine DB records with live host/process state, so always re-read fresh across rounds.
+        "models" | "residents" => Ok(false),
         "history" => {
             let Some(identity) = result["identity"].as_str() else {
                 return Ok(false);
@@ -3241,8 +3600,8 @@ pub(super) fn fresh_for_turn(
             let snap = director::coordination::owner::snapshot(db)?;
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
-        "deliveries" | "grants" | "versions" | "git_operations" | "meetings" | "decisions"
-        | "groups" | "reports" => {
+        "deliveries" | "grants" | "delegations" | "versions" | "git_operations" | "meetings"
+        | "decisions" | "groups" | "reports" => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
             else {
@@ -3261,6 +3620,7 @@ pub(super) fn fresh_for_turn(
             let current = match view {
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
                 "grants" => grants_fingerprint(db, uid, board.version, board.automatic)?,
+                "delegations" => delegations_fingerprint(db, uid, board.version)?,
                 "versions" => {
                     versions_fingerprint(db, uid, board.version, p.snapshot_id.is_some())?
                 }
@@ -3343,6 +3703,7 @@ pub(super) fn observed_people(
         view,
         "people"
             | "staff_config"
+            | "residents"
             | "team_names"
             | "team_members"
             | "team_load"
@@ -3351,7 +3712,7 @@ pub(super) fn observed_people(
     ) {
         return Ok(vec![]);
     }
-    let list = if matches!(view, "people" | "staff_config") {
+    let list = if matches!(view, "people" | "staff_config" | "residents") {
         result["items"].as_array()
     } else {
         result["people"].as_array()

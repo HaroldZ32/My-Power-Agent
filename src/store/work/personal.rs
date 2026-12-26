@@ -9,7 +9,8 @@ mod matters;
 pub(super) mod profile;
 mod requests;
 pub(in crate::store) use requests::plans::project::{
-    invalidate_deleted_project_records, record_project_plan_step, verify_executing_chat_plan,
+    delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
+    record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::{inquiry, perform};
 
@@ -12023,5 +12024,1430 @@ mod tests {
             &json!({"request_id": "m68-e1-delete", "attempt": 2, "answer": "deleted"}),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn m68_e2_person_rename_leave_leader_transfers_delegation_and_residents() {
+        let mut s = store();
+        let page = list(&s.db, &json!({})).unwrap();
+        let to = page["peer"]["address"].clone();
+        let fp = page["model"]["fingerprint"].clone();
+        let actor = to["id"].clone();
+        let platform = json!({
+            "installed": ["pi", "codex"],
+            "sources": [],
+            "resident_runtime": {
+                "7101": {"host_running": true, "subagent_running": false, "turn_active": false, "wakeup_queue_len": 0}
+            }
+        });
+
+        let open_turn = |db: &Connection, tid: &str, text: &str| {
+            begin(
+                db,
+                &json!({
+                    "action": "personal.send",
+                    "text": text,
+                    "request_id": tid,
+                    "to": to,
+                    "fingerprint": fp
+                }),
+            )
+            .unwrap();
+            launch(db, tid).unwrap();
+        };
+
+        // Set up shared Pi profile + manager service profile + two on-demand projects (alpha, beta)
+        // and one resident Git-hub project (resproj).
+        let ver0 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": ver0,
+                "request_id": "e2-prof",
+                "profile_id": "pi-eng",
+                "name": "Pi Eng",
+                "harness": "pi",
+                "model": "fixture/eng"
+            }),
+        )
+        .unwrap();
+        s.secretary(&json!({
+            "action": "profile",
+            "role": "manager",
+            "profile": {"harness": "pi", "model": "fixture/eng", "profile_id": "pi-eng", "revision": 1},
+            "version": 1
+        }))
+        .unwrap();
+
+        for (id, nm) in [
+            ("7001", "Lead One"),
+            ("7002", "Dev Two"),
+            ("7003", "Dev Three"),
+            ("7004", "Mgr Four"),
+            ("7005", "Idle Pool"),
+            ("7101", "Res Alpha"),
+            ("7102", "Res Beta"),
+        ] {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: nm.into(),
+                token_hash: sha256_hex(&format!("tok-{id}")),
+                credentials_path: format!("/private/secret/creds-{id}.json"),
+            })
+            .unwrap();
+        }
+
+        for pname in ["alpha", "beta", "resproj"] {
+            s.execute_control(ControlCommand::CreateProject {
+                name: pname.into(),
+                location: format!("/private/repo/{pname}"),
+                hub_git_path: format!("/private/hub/{pname}.git"),
+            })
+            .unwrap();
+        }
+        let work_write = |st: &mut Store, proj: &str, mut r: Value| -> Value {
+            let p = Store::query_project(&st.db, proj).unwrap().unwrap();
+            r["version"] = json!(Board::load(&st.db, &p).unwrap().version);
+            r["request_id"] = json!(mint_random_hex(8).unwrap());
+            st.work_control(WorkCommand::User {
+                project: proj.into(),
+                request: r,
+            })
+            .unwrap()
+            .value
+        };
+        work_write(&mut s, "alpha", json!({"action": "enable"}));
+        work_write(&mut s, "beta", json!({"action": "enable"}));
+        for id in ["7001", "7002", "7003"] {
+            work_write(
+                &mut s,
+                "alpha",
+                json!({"action": "join", "agent": id, "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+            );
+        }
+        work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "leader", "agent": "7001"}),
+        );
+        for id in ["7002", "7001"] {
+            work_write(
+                &mut s,
+                "beta",
+                json!({"action": "join", "agent": id, "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+            );
+        }
+        work_write(&mut s, "beta", json!({"action": "leader", "agent": "7001"}));
+
+        // Hire 7101 and 7102 into resident project `resproj`.
+        s.execute_control(ControlCommand::HireAgent {
+            agent_id: "7101".into(),
+            project_name: "resproj".into(),
+            harness: "pi".into(),
+            is_leader: true,
+            role: "leader".into(),
+            model: Some("fixture/res-v1".into()),
+            sub_model: None,
+            workspace_path: "/private/ws/resproj/7101".into(),
+            branch_name: "mpa/agent-7101".into(),
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::UpdateAgentRuntime {
+            id: "7101".into(),
+            lifecycle_status: Some("idle".into()),
+            pid: Some(Some(4242)),
+            host_session_id: Some(Some("secret-host-sess".into())),
+            last_error: None,
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::HireAgent {
+            agent_id: "7102".into(),
+            project_name: "resproj".into(),
+            harness: "pi".into(),
+            is_leader: false,
+            role: "developer".into(),
+            model: Some("fixture/res-v1".into()),
+            sub_model: None,
+            workspace_path: "/private/ws/resproj/7102".into(),
+            branch_name: "mpa/agent-7102".into(),
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::UpdateAgentRuntime {
+            id: "7102".into(),
+            lifecycle_status: Some("idle".into()),
+            pid: None,
+            host_session_id: None,
+            last_error: None,
+        })
+        .unwrap();
+
+        // 1. `chat_lookup(view="residents")` is direct (no permission popup) and leaks zero secrets/paths.
+        open_turn(&s.db, "e2-res-lookup", "查看所有常驻人员状态");
+        let res_view = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-res-lookup",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "residents", "project": "resproj"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(res_view["state"], "verified");
+        assert_eq!(res_view["total"], 2);
+        let res_raw = res_view.to_string();
+        assert!(!res_raw.contains("/private/"));
+        assert!(!res_raw.contains("secret-host-sess"));
+        assert!(!res_raw.contains("credentials_path"));
+        assert!(!res_raw.contains("token_hash"));
+        assert_eq!(res_view["items"][0]["host_running"], true);
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-res-lookup", "attempt": 1, "answer": "7101 and 7102"}),
+        )
+        .unwrap();
+
+        // 2. `chat_person(action="rename")`: blocks reserved secretary, pins identity & revision,
+        //    commits idempotently, and flags drift if renamed again.
+        let sec_id = secretary_id(&s.db).unwrap();
+        open_turn(&s.db, "e2-rename-sec", "把秘书改名为小秘");
+        let sec_ren = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-rename-sec",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "rename", "person": sec_id, "name": "小秘"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(sec_ren["state"], "unavailable");
+        assert_eq!(sec_ren["reason"], "reserved_identity_not_editable");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-rename-sec", "attempt": 1, "answer": "reserved"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e2-rename", "把 Dev Two 改名为 赵工");
+        let ren_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-rename",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "rename", "person": "Dev Two", "name": "赵工"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(ren_plan["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-rename", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let ren_id = ren_plan["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": ren_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let ren_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": ren_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(ren_done["state"], "done");
+        assert_eq!(ren_done["result"]["name"], "赵工");
+        assert_eq!(ren_done["result"]["revision"], 2);
+        assert_eq!(
+            requests::plans::live_receipt_drift_by_id(&s.db, &ren_id).unwrap()["changed"],
+            false
+        );
+
+        // 3. `chat_assignment(action="leader", transfers=...)` (O26):
+        //    Create root goal + 2 child subtasks owned by 7002 (one READY, one SUBMITTED).
+        let root_goal = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "Ship O26", "scope": "src", "acceptance": "ok"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let sub_ready = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "parent": root_goal, "owner": "7002", "outcome": "Implement parser", "scope": "src/parser", "acceptance": "ok"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let sub_submitted = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "parent": root_goal, "owner": "7002", "outcome": "Submitted subtask", "scope": "src/review", "acceptance": "ok"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Transition `sub_submitted` into SUBMITTED directly on board so we test the no-self-review invariant.
+        {
+            let p_rec = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b = Board::load(&s.db, &p_rec).unwrap();
+            let idx = b.index(&sub_submitted).unwrap();
+            b.orders[idx].state = "SUBMITTED".into();
+            b.orders[idx].result = Some("done".into());
+            b.version += 1;
+            let tx = s.db.transaction().unwrap();
+            b.save(&tx, "alpha").unwrap();
+            tx.commit().unwrap();
+        }
+
+        // 3a. Attempting to transfer a SUBMITTED subtask is blocked (`submitted_subtask_requires_user_review`).
+        open_turn(
+            &s.db,
+            "e2-lead-selfrev",
+            "让赵工当 alpha 负责人并把已提交子单转给 Dev Three",
+        );
+        let self_rev = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-lead-selfrev",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {
+                    "action": "leader",
+                    "project": "alpha",
+                    "person": "赵工",
+                    "transfers": [{"order": sub_submitted, "owner": "Dev Three"}]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(self_rev["state"], "unavailable");
+        assert_eq!(self_rev["reason"], "submitted_subtask_requires_user_review");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-lead-selfrev", "attempt": 1, "answer": "user review required"}),
+        )
+        .unwrap();
+
+        // 3b. Transferring the READY subtask to Dev Three while keeping SUBMITTED for user_review succeeds atomically!
+        open_turn(
+            &s.db,
+            "e2-lead-ok",
+            "让赵工接任 alpha 负责人，把 Implement parser 转给 Dev Three",
+        );
+        let lead_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-lead-ok",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {
+                    "action": "leader",
+                    "project": "alpha",
+                    "person": "赵工",
+                    "transfers": [{"order": sub_ready, "owner": "Dev Three"}]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(lead_plan["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-lead-ok", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let lead_req_id = lead_plan["request"].as_str().unwrap().to_owned();
+        let lead_card = requests::get(&s.db, &lead_req_id).unwrap();
+        assert_eq!(
+            lead_card["effect"]["planned_transfers"][0]["to"]["id"],
+            "7003"
+        );
+        assert_eq!(
+            lead_card["effect"]["remaining_handover"][0]["action"],
+            "user_review"
+        );
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": lead_req_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let lead_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": lead_req_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(lead_done["state"], "done");
+        assert_eq!(lead_done["result"]["transferred_subtasks"], 1);
+        let alpha_b = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(alpha_b.leader.as_deref(), Some("7002"));
+        assert_eq!(
+            alpha_b.orders[alpha_b.index(&sub_ready).unwrap()].owner,
+            "7003"
+        );
+        assert_eq!(
+            alpha_b.orders[alpha_b.index(&sub_submitted).unwrap()].owner,
+            "7002"
+        );
+
+        // 4. `chat_person(action="leave")` (O27):
+        //    - Active leader 7002 cannot leave active `alpha` (`transfer_leadership_first`).
+        //    - Non-leader 7002 CAN leave `beta` while preserving `alpha` seat!
+        open_turn(&s.db, "e2-leave-lead", "让赵工退出 alpha");
+        let leave_lead = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-leave-lead",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "leave", "project": "alpha", "person": "赵工"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(leave_lead["state"], "unavailable");
+        assert_eq!(leave_lead["reason"], "transfer_leadership_first");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-leave-lead", "attempt": 1, "answer": "transfer first"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e2-leave-beta", "让赵工退出 beta 工程");
+        let leave_beta = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-leave-beta",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "leave", "project": "beta", "person": "赵工"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(leave_beta["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-leave-beta", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let leave_id = leave_beta["request"].as_str().unwrap().to_owned();
+        assert_eq!(
+            requests::get(&s.db, &leave_id).unwrap()["effect"]["impact"]["other_projects_count"],
+            1
+        );
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": leave_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let leave_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": leave_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(leave_done["state"], "done");
+        let beta_b = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "beta").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert!(!beta_b.seats.contains_key("7002"));
+        let alpha_b2 = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap();
+        assert!(alpha_b2.seats.contains_key("7002"));
+
+        // 5. `O48`: `staffing_delegate` rejected without manager, then granted after manager appointed,
+        //    inspected via `chat_lookup(view="delegations")`, and revoked via `staffing_delegate_stop`.
+        open_turn(
+            &s.db,
+            "e2-del-nomgr",
+            "给 alpha 设常设增员委托，候选人 Idle Pool",
+        );
+        let no_mgr = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-del-nomgr",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {"action": "staffing_delegate", "project": "alpha", "people": ["Idle Pool"], "roles": ["tester"]},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(no_mgr["state"], "unavailable");
+        assert_eq!(no_mgr["reason"], "manager_not_authorized");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-del-nomgr", "attempt": 1, "answer": "no mgr"}),
+        )
+        .unwrap();
+
+        s.work_control(WorkCommand::Director {
+            device: None,
+            generated: None,
+            request: json!({
+                "action": "appoint",
+                "agent": "7004",
+                "epoch": 0,
+                "level": 1,
+                "projects": ["alpha"],
+                "expires_ms": 4_102_444_800_000_i64
+            }),
+        })
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "e2-del-grant",
+            "给 alpha 授予常设增员委托，候选 Idle Pool",
+        );
+        let del_grant = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-del-grant",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {
+                    "action": "staffing_delegate",
+                    "project": "alpha",
+                    "people": ["Idle Pool"],
+                    "roles": ["tester"],
+                    "max_people": 1,
+                    "max_calls": 2,
+                    "minutes": 30
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(del_grant["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-del-grant", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let dg_id = del_grant["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": dg_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let dg_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": dg_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(dg_done["state"], "done");
+        let sd_id = dg_done["result"]["delegation_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(sd_id.starts_with("SD-"));
+
+        open_turn(&s.db, "e2-del-stop", "停止 alpha 的增员委托");
+        let del_stop = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-del-stop",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {"action": "staffing_delegate_stop", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(del_stop["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-del-stop", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let ds_id = del_stop["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": ds_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let ds_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": ds_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(ds_done["state"], "done");
+        assert_eq!(ds_done["result"]["delegation_state"], "revoked");
+        assert_eq!(
+            requests::plans::live_receipt_drift_by_id(&s.db, &dg_id).unwrap()["changed"],
+            true
+        );
+
+        // 6. Resident stop (crash-safe `StopAgentChecked` keeps project assignment) vs
+        //    dirty workspace fire guard vs `resident_kill` safety guards!
+        open_turn(&s.db, "e2-res-stop", "停止 Res Alpha 的常驻进程");
+        let stop_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-res-stop",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_stop", "person": "Res Alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(stop_plan["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-res-stop", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let stop_id = stop_plan["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": stop_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let stop_step1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": stop_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(stop_step1["person_job"]["action"], "resident_stop");
+        let res_uid = stop_step1["person_job"]["expected_instance"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.execute_control(ControlCommand::StopAgentChecked {
+            id: "7101".into(),
+            expected_project: Some("resproj".into()),
+            expected_instance: Some(res_uid.clone()),
+            chat_request_id: Some(stop_id.clone()),
+        })
+        .unwrap();
+        let stop_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": stop_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(stop_done["state"], "done");
+        assert_eq!(stop_done["result"]["status"], "stopped");
+        assert_eq!(stop_done["result"]["keeps_project_assignment"], true);
+        let after_stop = Store::query_agent(&s.db, "7101").unwrap().unwrap();
+        assert_eq!(after_stop.lifecycle_status, "stopped");
+        assert_eq!(after_stop.project_name.as_deref(), Some("resproj"));
+
+        // `resident_fire` without `force` blocks when `resident_fire_check` reports dirty Git workspace.
+        open_turn(&s.db, "e2-res-fire-dirty", "解聘 Res Beta");
+        let mut dirty_plat = platform.clone();
+        dirty_plat["inspection"] = json!({
+            "request": {"operation": "resident_fire_check", "agent_id": "7102", "project": "resproj"},
+            "busy": false,
+            "clean": false,
+            "git_issue": "resident_workspace_dirty"
+        });
+        let dirty_fire = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-res-fire-dirty",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_fire", "person": "Res Beta"},
+                "platform": dirty_plat
+            }),
+        )
+        .unwrap();
+        assert_eq!(dirty_fire["state"], "unavailable");
+        assert_eq!(
+            dirty_fire["reason"],
+            "resident_workspace_dirty_requires_force"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-res-fire-dirty", "attempt": 1, "answer": "dirty"}),
+        )
+        .unwrap();
+
+        // `resident_kill` blocks hired residents AND blocks unassigned people without `confirm_delete_history=true`.
+        open_turn(&s.db, "e2-kill-hired", "销毁 Res Beta");
+        let kill_hired = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-kill-hired",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_kill", "person": "Res Beta", "confirm_delete_history": true},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(kill_hired["state"], "unavailable");
+        assert_eq!(kill_hired["reason"], "unassign_resident_before_kill");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-kill-hired", "attempt": 1, "answer": "hired"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e2-kill-unconf", "销毁 Idle Pool");
+        let kill_unconf = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e2-kill-unconf",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_kill", "person": "Idle Pool"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(kill_unconf["state"], "unavailable");
+        assert_eq!(kill_unconf["reason"], "confirm_delete_history_required");
+        finish(
+            &s.db,
+            &json!({"request_id": "e2-kill-unconf", "attempt": 1, "answer": "confirm required"}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn m68_e2_resident_hire_and_delegation_honor_global_and_pinned_defaults() {
+        let mut s = store();
+        let page = list(&s.db, &json!({})).unwrap();
+        let to = page["peer"]["address"].clone();
+        let fp = page["model"]["fingerprint"].clone();
+        let actor = to["id"].clone();
+        let platform = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovered": [],
+            "resident_runtime": {}
+        });
+        let open_turn = |db: &Connection, tid: &str, text: &str| {
+            begin(
+                db,
+                &json!({
+                    "action": "personal.send",
+                    "text": text,
+                    "request_id": tid,
+                    "to": to,
+                    "fingerprint": fp
+                }),
+            )
+            .unwrap();
+            launch(db, tid).unwrap();
+        };
+
+        // Create profile rev 1 (`fixture/eng-v1`, `effort: low`), pin global default (`scope=""`) to rev 1,
+        // then edit profile to rev 2 (`fixture/eng-v2`, `effort: high`).
+        let v0 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": v0,
+                "request_id": "def-c1",
+                "profile_id": "pi-eng",
+                "name": "Pi Eng",
+                "harness": "pi",
+                "model": "fixture/eng-v1",
+                "effort": "low"
+            }),
+        )
+        .unwrap();
+        let v1 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "default.set",
+                "version": v1,
+                "request_id": "def-g1",
+                "harness": "pi",
+                "profile_id": "pi-eng",
+                "revision": 1
+            }),
+        )
+        .unwrap();
+        let v2 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "edit",
+                "version": v2,
+                "request_id": "def-e2",
+                "profile_id": "pi-eng",
+                "revision": 1,
+                "name": "Pi Eng",
+                "harness": "pi",
+                "model": "fixture/eng-v2",
+                "effort": "high"
+            }),
+        )
+        .unwrap();
+        s.secretary(&json!({
+            "action": "profile",
+            "role": "manager",
+            "profile": {"harness": "pi", "model": "fixture/eng-v2", "effort": "high", "profile_id": "pi-eng", "revision": 2},
+            "version": 1
+        }))
+        .unwrap();
+
+        for (id, nm) in [
+            ("7301", "Res Worker"),
+            ("7302", "Alpha Lead"),
+            ("7303", "AlphaMgr"),
+            ("7304", "Pool Worker"),
+        ] {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: nm.into(),
+                token_hash: sha256_hex(&format!("tok-{id}")),
+                credentials_path: format!("/private/secret/creds-{id}.json"),
+            })
+            .unwrap();
+        }
+        for pname in ["resproj", "alpha"] {
+            s.execute_control(ControlCommand::CreateProject {
+                name: pname.into(),
+                location: format!("/private/repo/{pname}"),
+                hub_git_path: format!("/private/hub/{pname}.git"),
+            })
+            .unwrap();
+        }
+
+        // 1. `resident_hire` without explicit runtime recognizes empty-string global default
+        //    AND resolves pinned revision 1 (`fixture/eng-v1`, `low`), NOT head revision 2!
+        open_turn(&s.db, "def-hire-global", "聘用 Res Worker 进入 resproj");
+        let hire_g = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-hire-global",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_hire", "person": "Res Worker", "project": "resproj"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(hire_g["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-hire-global", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let hg_req = requests::get(&s.db, hire_g["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hg_req["effect"]["resident"]["model"], "fixture/eng-v1");
+        assert_eq!(hg_req["effect"]["resident"]["profile_revision"], 1);
+        assert_eq!(hg_req["effect"]["resident"]["effort"], "low");
+        let seat_from_pref: crate::store::work::Seat =
+            serde_json::from_value(hg_req["effect"]["seat_preference"].clone()).unwrap();
+        seat_from_pref.available(&s.db).unwrap();
+
+        // 2. Setting a project-specific default (`revision: 2`) on `resproj` takes precedence over global default (`revision: 1`).
+        let res_uid = knowledge::uid(&s.db, "resproj").unwrap();
+        let v3 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "default.set",
+                "version": v3,
+                "request_id": "def-p2",
+                "project": "resproj",
+                "expected_instance": res_uid,
+                "role": "member",
+                "harness": "pi",
+                "profile_id": "pi-eng",
+                "revision": 2
+            }),
+        )
+        .unwrap();
+        open_turn(
+            &s.db,
+            "def-hire-proj",
+            "按项目默认聘用 Res Worker 进入 resproj",
+        );
+        let hire_p = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-hire-proj",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_hire", "person": "Res Worker", "project": "resproj", "is_leader": false},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(hire_p["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-hire-proj", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let hp_req = requests::get(&s.db, hire_p["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hp_req["effect"]["resident"]["model"], "fixture/eng-v2");
+        assert_eq!(hp_req["effect"]["resident"]["profile_revision"], 2);
+        assert_eq!(hp_req["effect"]["resident"]["effort"], "high");
+
+        // 3. `staffing_delegate` without `profile` also honors global default (`revision: 1`) first,
+        //    and gives precedence to `alpha` project member default (`revision: 2`) when configured.
+        let work_write = |st: &mut Store, proj: &str, mut r: Value| -> Value {
+            let p = Store::query_project(&st.db, proj).unwrap().unwrap();
+            r["version"] = json!(Board::load(&st.db, &p).unwrap().version);
+            r["request_id"] = json!(mint_random_hex(8).unwrap());
+            st.work_control(WorkCommand::User {
+                project: proj.into(),
+                request: r,
+            })
+            .unwrap()
+            .value
+        };
+        work_write(&mut s, "alpha", json!({"action": "enable"}));
+        work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "join", "agent": "7302", "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+        );
+        work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "leader", "agent": "7302"}),
+        );
+        s.work_control(WorkCommand::Director {
+            device: None,
+            generated: None,
+            request: json!({
+                "action": "appoint",
+                "agent": "7303",
+                "epoch": 0,
+                "level": 1,
+                "projects": ["alpha"],
+                "expires_ms": 4_102_444_800_000_i64
+            }),
+        })
+        .unwrap();
+
+        open_turn(&s.db, "def-del-global", "给 alpha 设默认增员委托");
+        let del_g = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-del-global",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {"action": "staffing_delegate", "project": "alpha", "people": ["Pool Worker"]},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(del_g["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-del-global", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let dg_req = requests::get(&s.db, del_g["request"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            dg_req["effect"]["delegation_plan"]["pool"][0]["revision"],
+            1
+        );
+
+        let alpha_uid = knowledge::uid(&s.db, "alpha").unwrap();
+        let v4 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "default.set",
+                "version": v4,
+                "request_id": "def-alpha-p2",
+                "project": "alpha",
+                "expected_instance": alpha_uid,
+                "role": "member",
+                "harness": "pi",
+                "profile_id": "pi-eng",
+                "revision": 2
+            }),
+        )
+        .unwrap();
+        open_turn(&s.db, "def-del-proj", "按项目默认给 alpha 设增员委托");
+        let del_p = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-del-proj",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_assignment",
+                "args": {"action": "staffing_delegate", "project": "alpha", "people": ["Pool Worker"]},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(del_p["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-del-proj", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let dp_req = requests::get(&s.db, del_p["request"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            dp_req["effect"]["delegation_plan"]["pool"][0]["revision"],
+            2
+        );
+
+        // 4. Leaderless enabled board (`nolead`): `rename` & `leave` decode leader comparison cleanly (`coalesce(..., 0)`).
+        s.execute_control(ControlCommand::CreateProject {
+            name: "nolead".into(),
+            location: "/private/repo/nolead".into(),
+            hub_git_path: "/private/hub/nolead.git".into(),
+        })
+        .unwrap();
+        work_write(&mut s, "nolead", json!({"action": "enable"}));
+        work_write(
+            &mut s,
+            "nolead",
+            json!({"action": "join", "agent": "7304", "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+        );
+        open_turn(&s.db, "def-nolead-leave", "让 Pool Worker 退出 nolead");
+        let nl_lv = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-nolead-leave",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "leave", "project": "nolead", "person": "Pool Worker"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(nl_lv["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-nolead-leave", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let nl_id = nl_lv["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": nl_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let nl_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": nl_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(nl_done["state"], "done");
+
+        // 5. `resident_hire` crash recovery (`person_hire_db`) + subagent-only `resident_switch`
+        //    preserving pinned rev 1 binding + `sub_model` receipt drift!
+        let hg_id = hire_g["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": hg_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let hg_step1 = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": hg_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(hg_step1["person_job"]["action"], "resident_hire");
+        // Simulate crash AFTER `HireAgentChecked` committed `person_hire_db` and agent reached `idle`, BEFORE `person_done`:
+        s.execute_control(ControlCommand::HireAgentChecked(Box::new(
+            crate::store::HireAgentCheckedArgs {
+                agent_id: "7301".into(),
+                project_name: "resproj".into(),
+                harness: "pi".into(),
+                is_leader: true,
+                role: "leader".into(),
+                model: Some("fixture/eng-v1".into()),
+                sub_model: None,
+                seat_preference: Some(hg_req["effect"]["seat_preference"].clone()),
+                workspace_path: "/private/ws/resproj/7301".into(),
+                branch_name: "mpa/agent-7301".into(),
+                expected_instance: Some(res_uid.clone()),
+                expected_status: Some("active".into()),
+                expected_members_count: Some(0),
+                chat_request_id: Some(hg_id.clone()),
+            },
+        )))
+        .unwrap();
+        s.execute_control(ControlCommand::UpdateAgentRuntime {
+            id: "7301".into(),
+            lifecycle_status: Some("idle".into()),
+            pid: None,
+            host_session_id: None,
+            last_error: None,
+        })
+        .unwrap();
+        // Recovery `perform` (without `person_done`) reconciles cleanly without `agent_already_hired`!
+        let hg_recovered = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": hg_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(hg_recovered["state"], "done");
+        assert_eq!(hg_recovered["result"]["model"], "fixture/eng-v1");
+
+        // Subagent-only `resident_switch` on `7301` (pinned to `pi-eng` rev 1 while head is rev 2)
+        // preserves `profile_revision: 1`!
+        open_turn(
+            &s.db,
+            "def-sub-sw",
+            "把 Res Worker 子模型切成 fixture/sub-x",
+        );
+        let sub_sw = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-sub-sw",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_switch", "person": "Res Worker", "sub_model": "fixture/sub-x"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(sub_sw["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-sub-sw", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let sw_req = requests::get(&s.db, sub_sw["request"].as_str().unwrap()).unwrap();
+        assert_eq!(sw_req["effect"]["new_runtime"]["profile_id"], "pi-eng");
+        assert_eq!(sw_req["effect"]["new_runtime"]["revision"], 1);
+        assert_eq!(sw_req["effect"]["new_runtime"]["model"], "fixture/eng-v1");
+
+        // Mutating `7301`'s `sub_model` marks `hg_id` receipt (`sub_model: null`) drifted!
+        s.execute_control(ControlCommand::SwitchAgent {
+            agent_id: "7301".into(),
+            harness: None,
+            model: None,
+            sub_model: Some(Some("fixture/sub-y".into())),
+        })
+        .unwrap();
+        assert_eq!(
+            requests::plans::live_receipt_drift_by_id(&s.db, &hg_id).unwrap()["changed"],
+            true
+        );
+
+        // 6. Two-phase `resident_kill` recovery (`person_kill_db` without `person` returns `person_job`
+        //    and `KillAgentChecked` replay succeeds idempotently instead of `agent_not_found`).
+        open_turn(&s.db, "def-kill-rec", "销毁 Pool Worker");
+        let kr_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-kill-rec",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {"action": "resident_kill", "person": "Pool Worker", "confirm_delete_history": true},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(kr_plan["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-kill-rec", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let kr_id = kr_plan["request"].as_str().unwrap().to_owned();
+        let kr_req = requests::get(&s.db, &kr_id).unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": kr_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        let _ = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": kr_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        s.execute_control(ControlCommand::KillAgentChecked {
+            id: "7304".into(),
+            confirm_id: "7304".into(),
+            expected_identity: kr_req["effect"]["person"]["identity"]
+                .as_str()
+                .map(str::to_owned),
+            expected_revision: kr_req["effect"]["person_revision"].as_i64(),
+            chat_request_id: Some(kr_id.clone()),
+        })
+        .unwrap();
+        // Before `person` step is recorded, `perform` MUST NOT claim done — it returns `person_job` for cleanup retry!
+        let kr_retry = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": kr_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(kr_retry["person_job"]["action"], "resident_kill");
+        // And replaying `KillAgentChecked` succeeds idempotently with saved `credentials_path`!
+        let kr_replay = s
+            .execute_control(ControlCommand::KillAgentChecked {
+                id: "7304".into(),
+                confirm_id: "7304".into(),
+                expected_identity: kr_req["effect"]["person"]["identity"]
+                    .as_str()
+                    .map(str::to_owned),
+                expected_revision: kr_req["effect"]["person_revision"].as_i64(),
+                chat_request_id: Some(kr_id.clone()),
+            })
+            .unwrap()
+            .value;
+        assert_eq!(kr_replay["killed"], true);
+        assert_eq!(
+            kr_replay["credentials_path"],
+            "/private/secret/creds-7304.json"
+        );
+
+        // 7. Explicit `account: "host login"` never falls through to an account-backed default,
+        //    and explicit `account` + incompatible `effort` rejects instead of silently dropping effort.
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: "7305".into(),
+            name: "Host Login Worker".into(),
+            token_hash: sha256_hex("tok-7305"),
+            credentials_path: "/private/secret/creds-7305.json".into(),
+        })
+        .unwrap();
+        let src_acc =
+            json!({"kind": "pi", "source_id": "33333333333333333333333333333333", "revision": 1});
+        s.db.execute(
+            "INSERT INTO model_profiles(id, revision, body) VALUES (?1, 1, ?2)",
+            params![
+                "pi-acc",
+                json!({
+                    "profile_id": "pi-acc",
+                    "revision": 1,
+                    "name": "Pi Account Low",
+                    "harness": "pi",
+                    "model": "fixture/acc-m1",
+                    "effort": "low",
+                    "source_ref": src_acc,
+                    "disabled": false,
+                    "deleted": false
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT OR REPLACE INTO model_defaults(scope, role, harness, profile_id, revision)
+             VALUES (?1, 'member', 'pi', 'pi-acc', 1)",
+            [&res_uid],
+        )
+        .unwrap();
+        let mut plat_acc = platform.clone();
+        plat_acc["sources"] = json!([
+            {"harness": "pi", "alias": "team-acc", "available": true, "source_ref": src_acc}
+        ]);
+
+        // 7a. `account: "host login"` resolves host login directly (never `pi-acc` / `team-acc`)!
+        open_turn(
+            &s.db,
+            "def-host-login",
+            "按本机登录聘用 Host Login Worker 进入 resproj",
+        );
+        let hl_hire = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-host-login",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_hire",
+                    "person": "Host Login Worker",
+                    "project": "resproj",
+                    "is_leader": false,
+                    "account": "host login"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(hl_hire["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-host-login", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let hl_req = requests::get(&s.db, hl_hire["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hl_req["effect"]["resident"]["account"], "host login");
+        assert!(hl_req["effect"]["resident"]["profile_id"].is_null());
+        assert!(hl_req["effect"]["seat_preference"].is_object());
+        assert!(hl_req["effect"]["seat_preference"]["source_ref"].is_null());
+
+        // 7b. `account: "team-acc"` + `effort: "high"` (mismatch against `pi-acc`'s `effort: "low"`)
+        //     blocks with `profile_override_requires_profile_edit`, while `effort: "low"` succeeds!
+        open_turn(
+            &s.db,
+            "def-acc-eff-bad",
+            "按 team-acc 高强度聘用 Host Login Worker",
+        );
+        let bad_eff = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-acc-eff-bad",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_hire",
+                    "person": "Host Login Worker",
+                    "project": "resproj",
+                    "is_leader": false,
+                    "account": "team-acc",
+                    "effort": "high"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_eff["state"], "unavailable");
+        assert_eq!(bad_eff["reason"], "profile_override_requires_profile_edit");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-acc-eff-bad", "attempt": 1, "answer": "mismatch"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "def-acc-eff-ok",
+            "按 team-acc 低强度聘用 Host Login Worker",
+        );
+        let ok_eff = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-acc-eff-ok",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_hire",
+                    "person": "Host Login Worker",
+                    "project": "resproj",
+                    "is_leader": false,
+                    "account": "team-acc",
+                    "effort": "low"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_eff["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-acc-eff-ok", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let ok_req = requests::get(&s.db, ok_eff["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_req["effect"]["resident"]["account"], "team-acc");
+        assert_eq!(ok_req["effect"]["resident"]["effort"], "low");
+        assert_eq!(ok_req["effect"]["resident"]["profile_id"], "pi-acc");
     }
 }

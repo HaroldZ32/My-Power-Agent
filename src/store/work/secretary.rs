@@ -17,6 +17,7 @@ mod staffing;
 pub(in crate::store::work) use staffing::delegate::{
     admit as admit_delegation, reconcile_delegation, retire_delegations,
 };
+pub(in crate::store::work) use staffing::preview_or_query_conn as staffing_preview_conn;
 pub(in crate::store) use staffing::{
     delegate::initialize_delegation, initialize_proposals, initialize_staffing,
 };
@@ -507,7 +508,7 @@ impl Service {
     }
 }
 
-fn team_member(tx: &Transaction<'_>, id: &str) -> Result<String> {
+fn team_member(tx: &Connection, id: &str) -> Result<String> {
     let Some(token) = tx
         .query_row(
             "SELECT token_hash FROM agents WHERE id=? AND NOT EXISTS (SELECT 1 FROM project_members WHERE agent_id=agents.id)
