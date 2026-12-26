@@ -8,6 +8,7 @@ mod inquiry;
 mod meeting;
 mod model_config;
 mod order;
+mod person;
 mod project;
 
 fn label(value: &Value) -> String {
@@ -192,6 +193,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "delivery" => delivery::review(e, lines),
         "goal" => goal::review(e, lines),
         "order" => order::review(e, lines),
+        "person" => person::review(e, lines),
         "project" => project::review(e, lines),
         "assignment" => assignment::review(e, lines),
         "model_config" => model_config::review(e, lines),
@@ -366,6 +368,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
             "delivery" | "delivery_pending" => lines.push(delivery::receipt(item)),
             "goal" => lines.push(goal::receipt(item)),
             "order" => lines.push(order::receipt(item)),
+            "person" => lines.push(person::receipt(item)),
             "project" => lines.push(project::receipt(item)),
             "inquiry" => lines.push(inquiry::receipt(item)),
             "meeting" => lines.push(meeting::receipt(item)),

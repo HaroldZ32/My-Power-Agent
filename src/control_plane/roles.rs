@@ -103,6 +103,10 @@ impl ControlPlaneHandle {
 
     async fn apply_roles(&self, request: Value) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.apply_roles_locked(request).await
+    }
+
+    pub(crate) async fn apply_roles_locked(&self, request: Value) -> Result<Value, ControlError> {
         let installed = [
             HarnessKind::Codex,
             HarnessKind::Dsh,

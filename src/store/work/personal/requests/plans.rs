@@ -10,6 +10,7 @@ mod intake;
 mod meeting;
 mod model_config;
 pub(in crate::store::work::personal) mod order;
+mod person;
 pub(in crate::store) mod project;
 mod staffing;
 
@@ -92,6 +93,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     };
     match plan_tool {
         PlanTool::Assignment => assignment::preview(call, env, previous),
+        PlanTool::Person => person::preview(call, env, previous),
         PlanTool::Import => intake::preview(call, env),
         PlanTool::Project => project::preview(call, env, previous),
         PlanTool::Goal => goal::preview(call, env),
@@ -125,7 +127,14 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         immutable_targets.push(json!({
             "person_id": effect["person"]["id"],
             "identity": effect["person"]["identity"],
+            "reference": effect["person"]["reference"],
         }));
+    }
+    if effect["delegation"]["delegation_id"].is_string() {
+        immutable_targets.push(json!({"delegation_id": effect["delegation"]["delegation_id"]}));
+    }
+    if effect["shortage"]["need_id"].is_string() {
+        immutable_targets.push(json!({"need_id": effect["shortage"]["need_id"]}));
     }
     for p in entries(&effect["people"]) {
         immutable_targets.push(json!({
@@ -269,6 +278,26 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             effect["restore"]["current_revision"].clone(),
         );
     }
+    if !effect["person_revision"].is_null() {
+        pre_versions.insert("person_revision".into(), effect["person_revision"].clone());
+    } else if !effect["person"]["revision"].is_null() {
+        pre_versions.insert(
+            "person_revision".into(),
+            effect["person"]["revision"].clone(),
+        );
+    }
+    if !effect["delegation"]["epoch"].is_null() {
+        pre_versions.insert(
+            "director_epoch".into(),
+            effect["delegation"]["epoch"].clone(),
+        );
+    }
+    if !effect["staffing_review_id"].is_null() {
+        pre_versions.insert(
+            "staffing_review_id".into(),
+            effect["staffing_review_id"].clone(),
+        );
+    }
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
@@ -317,7 +346,13 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             }
             _ => false,
         }
-    } else if ek == "project" {
+    } else if matches!(ek, "project" | "person")
+        || (ek == "assignment"
+            && matches!(
+                ea,
+                Some("staffing_delegate" | "staffing_delegate_stop" | "shortage_decline")
+            ))
+    {
         effect["execution_impact"]["may_trigger_paid_runs"] == true
     } else if ek == "goal"
         && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
@@ -341,7 +376,19 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     if let Some(a) = ea {
         changed_fields.insert("action".into(), json!(a));
     }
-    for k in ["mode", "create", "transfer", "policy", "choice"] {
+    for k in [
+        "mode",
+        "create",
+        "transfer",
+        "policy",
+        "choice",
+        "after_name",
+        "resident",
+        "new_runtime",
+        "delegation",
+        "shortage",
+        "planned_transfers",
+    ] {
         if !effect[k].is_null() {
             changed_fields.insert(k.into(), effect[k].clone());
         }
@@ -1670,6 +1717,17 @@ fn build_receipt_summary(
     if !e["before"]["epoch"].is_null() {
         before.insert("director_epoch".into(), e["before"]["epoch"].clone());
     }
+    if !e["before_name"].is_null() {
+        before.insert("display_name".into(), e["before_name"].clone());
+    }
+    if !e["person_revision"].is_null() {
+        before.insert("person_revision".into(), e["person_revision"].clone());
+    } else if !e["person"]["revision"].is_null() {
+        before.insert("person_revision".into(), e["person"]["revision"].clone());
+    }
+    if !e["before_status"].is_null() && e["kind"] == "person" {
+        before.insert("lifecycle_status".into(), e["before_status"].clone());
+    }
 
     let is_goal = e["kind"] == "goal";
     let after_ver = post_board_version
@@ -1733,6 +1791,13 @@ fn build_receipt_summary(
         "revision",
         "target_revision",
         "snapshot_id",
+        "name",
+        "before_name",
+        "switch_result",
+        "delegation_id",
+        "delegation_state",
+        "need_id",
+        "transferred_subtasks",
     ] {
         if !result_val[k].is_null() {
             after.insert(k.into(), result_val[k].clone());
@@ -1873,6 +1938,113 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                                 reasons.push("git_operation_state_changed");
                             }
                         }
+                    }
+                }
+            }
+            if e["kind"] == "assignment" {
+                if e["action"] == "leader" {
+                    let rec_leader = receipt["result"]["agent"]
+                        .as_str()
+                        .or_else(|| e["person"]["id"].as_str());
+                    let live_leader = if e["resident_mode"] == true {
+                        p.leader_id.as_deref()
+                    } else {
+                        board.leader.as_deref()
+                    };
+                    details.insert("current_leader".into(), json!(live_leader));
+                    if rec_leader.is_some() && live_leader != rec_leader {
+                        changed = true;
+                        reasons.push("project_leader_changed");
+                    }
+                } else if matches!(
+                    e["action"].as_str(),
+                    Some("staffing_delegate" | "staffing_delegate_stop")
+                ) && database::has_table(db, "staffing_delegations")?
+                {
+                    if let Some(did) = receipt["result"]["delegation_id"]
+                        .as_str()
+                        .or_else(|| e["delegation"]["delegation_id"].as_str())
+                    {
+                        if let Some((live_st, exp_ms)) = db
+                            .query_row(
+                                "SELECT state, expires_ms FROM staffing_delegations WHERE uid=?1 AND id=?2",
+                                params![uid, did],
+                                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                            )
+                            .optional()?
+                        {
+                            let expired = live_st == "active" && exp_ms <= now_ms();
+                            let effective_st = if expired { "expired" } else { live_st.as_str() };
+                            details.insert("current_delegation_state".into(), json!(effective_st));
+                            if let Some(rec_st) = receipt["result"]["delegation_state"].as_str() {
+                                if rec_st != effective_st {
+                                    changed = true;
+                                    reasons.push("staffing_delegation_state_changed");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if e["kind"] == "person" {
+                if let Some(aid) = receipt["result"]["agent"]
+                    .as_str()
+                    .or_else(|| e["person"]["id"].as_str())
+                {
+                    if e["action"] == "leave" {
+                        let rejoined = board.seats.contains_key(aid);
+                        details.insert("currently_seated".into(), json!(rejoined));
+                        if rejoined {
+                            changed = true;
+                            reasons.push("person_rejoined_project");
+                        }
+                    } else if let Some(live_agent) = Store::query_agent(db, aid)? {
+                        details.insert(
+                            "current_agent_project".into(),
+                            json!(live_agent.project_name),
+                        );
+                        details.insert(
+                            "current_lifecycle_status".into(),
+                            json!(live_agent.lifecycle_status),
+                        );
+                        if e["action"] == "resident_fire" {
+                            if live_agent.project_name.is_some() {
+                                changed = true;
+                                reasons.push("resident_rehired");
+                            }
+                        } else if matches!(
+                            e["action"].as_str(),
+                            Some(
+                                "resident_hire"
+                                    | "resident_switch"
+                                    | "resident_stop"
+                                    | "resident_restart"
+                            )
+                        ) {
+                            if live_agent.project_name.as_deref() != Some(proj) {
+                                changed = true;
+                                reasons.push("resident_project_changed");
+                            } else if let Some(rec_st) = receipt["result"]["status"].as_str() {
+                                if live_agent.lifecycle_status != rec_st {
+                                    changed = true;
+                                    reasons.push("resident_lifecycle_status_changed");
+                                }
+                            }
+                            if matches!(
+                                e["action"].as_str(),
+                                Some("resident_hire" | "resident_switch")
+                            ) && ((receipt["result"]["harness"].is_string()
+                                && json!(live_agent.harness) != receipt["result"]["harness"])
+                                || (!receipt["result"]["model"].is_null()
+                                    && json!(live_agent.model) != receipt["result"]["model"]))
+                            {
+                                changed = true;
+                                reasons.push("resident_runtime_changed");
+                            }
+                        }
+                    } else {
+                        changed = true;
+                        reasons.push("agent_deleted");
                     }
                 }
             }
@@ -2019,6 +2191,75 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
             if live_epoch != rec_epoch {
                 changed = true;
                 reasons.push("manager_appointment_changed");
+            } else if e["action"] == "appoint"
+                && live_dir["policy"]["expires_ms"]
+                    .as_i64()
+                    .is_some_and(|exp| exp <= now_ms())
+            {
+                changed = true;
+                reasons.push("manager_appointment_expired");
+            }
+        }
+    } else if e["kind"] == "person" {
+        if let Some(aid) = receipt["result"]["agent"]
+            .as_str()
+            .or_else(|| e["person"]["id"].as_str())
+        {
+            let live_prof: Option<(String, String, i64)> = db
+                .query_row(
+                    "SELECT identity, display_name, revision FROM person_profiles WHERE agent = ?1",
+                    [aid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if e["action"] == "resident_kill" && r["state"] == "done" {
+                let want_ident = e["person"]["identity"].as_str();
+                match live_prof {
+                    None => {
+                        details.insert("agent_killed".into(), json!(true));
+                    }
+                    Some((cur_ident, _, _)) if Some(cur_ident.as_str()) != want_ident => {
+                        details.insert("agent_killed".into(), json!(true));
+                        details.insert("agent_id_reused".into(), json!(true));
+                        changed = true;
+                        reasons.push("agent_id_reassigned");
+                    }
+                    Some(_) => {
+                        changed = true;
+                        reasons.push("agent_still_present");
+                    }
+                }
+            } else if let Some((cur_ident, cur_name, cur_rev)) = live_prof {
+                details.insert("current_display_name".into(), json!(cur_name));
+                details.insert("current_person_revision".into(), json!(cur_rev));
+                if let Some(want_ident) = e["person"]["identity"].as_str() {
+                    if cur_ident != want_ident {
+                        changed = true;
+                        reasons.push("person_identity_replaced");
+                    }
+                }
+                if e["action"] == "rename" {
+                    if let Some(rec_rev) = receipt["result"]["revision"].as_i64() {
+                        if cur_rev != rec_rev {
+                            changed = true;
+                            reasons.push("person_renamed_again");
+                        }
+                    }
+                } else if e["action"] == "resident_spawn" {
+                    if let Some(live_agent) = Store::query_agent(db, aid)? {
+                        details.insert(
+                            "current_agent_project".into(),
+                            json!(live_agent.project_name),
+                        );
+                        if live_agent.project_name.is_some() {
+                            changed = true;
+                            reasons.push("spawned_resident_subsequently_hired");
+                        }
+                    }
+                }
+            } else if r["state"] == "done" {
+                changed = true;
+                reasons.push("agent_deleted");
             }
         }
     }
@@ -2251,6 +2492,14 @@ pub(in crate::store::work) fn perform(
             complete(tx, &r, &mut done, req["resume"] == true)?;
             return Ok(done);
         }
+        if let Some(mut done) = assignment::finish(tx, &r, req)? {
+            complete(tx, &r, &mut done, req["resume"] == true)?;
+            return Ok(done);
+        }
+        if let Some(mut done) = person::finish(tx, &r, req)? {
+            complete(tx, &r, &mut done, req["resume"] == true)?;
+            return Ok(done);
+        }
     }
     if r["tool"] == "chat_import" && r["import_approval"].is_object() {
         let mut result = intake::finish(tx, &r, req)?;
@@ -2384,6 +2633,7 @@ pub(in crate::store::work) fn perform(
         crate::store::work::personal::catalog::PlanTool::Assignment => {
             assignment::apply(tx, &r, req)?
         }
+        crate::store::work::personal::catalog::PlanTool::Person => person::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Import => intake::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Project => project::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Goal => goal::apply(tx, &r, req)?,
@@ -2406,6 +2656,7 @@ pub(in crate::store::work) fn perform(
     }
     if result.value["delivery_job"].is_object()
         || result.value["project_job"].is_object()
+        || result.value["person_job"].is_object()
         || result.value["local_inspection"].is_object()
         || result.value["promote"].is_object()
         || result.value["issue"].is_object()
