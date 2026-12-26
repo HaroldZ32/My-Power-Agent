@@ -13303,5 +13303,151 @@ mod tests {
             kr_replay["credentials_path"],
             "/private/secret/creds-7304.json"
         );
+
+        // 7. Explicit `account: "host login"` never falls through to an account-backed default,
+        //    and explicit `account` + incompatible `effort` rejects instead of silently dropping effort.
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: "7305".into(),
+            name: "Host Login Worker".into(),
+            token_hash: sha256_hex("tok-7305"),
+            credentials_path: "/private/secret/creds-7305.json".into(),
+        })
+        .unwrap();
+        let src_acc =
+            json!({"kind": "pi", "source_id": "33333333333333333333333333333333", "revision": 1});
+        s.db.execute(
+            "INSERT INTO model_profiles(id, revision, body) VALUES (?1, 1, ?2)",
+            params![
+                "pi-acc",
+                json!({
+                    "profile_id": "pi-acc",
+                    "revision": 1,
+                    "name": "Pi Account Low",
+                    "harness": "pi",
+                    "model": "fixture/acc-m1",
+                    "effort": "low",
+                    "source_ref": src_acc,
+                    "disabled": false,
+                    "deleted": false
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT OR REPLACE INTO model_defaults(scope, role, harness, profile_id, revision)
+             VALUES (?1, 'member', 'pi', 'pi-acc', 1)",
+            [&res_uid],
+        )
+        .unwrap();
+        let mut plat_acc = platform.clone();
+        plat_acc["sources"] = json!([
+            {"harness": "pi", "alias": "team-acc", "available": true, "source_ref": src_acc}
+        ]);
+
+        // 7a. `account: "host login"` resolves host login directly (never `pi-acc` / `team-acc`)!
+        open_turn(
+            &s.db,
+            "def-host-login",
+            "按本机登录聘用 Host Login Worker 进入 resproj",
+        );
+        let hl_hire = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-host-login",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_hire",
+                    "person": "Host Login Worker",
+                    "project": "resproj",
+                    "is_leader": false,
+                    "account": "host login"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(hl_hire["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-host-login", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let hl_req = requests::get(&s.db, hl_hire["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hl_req["effect"]["resident"]["account"], "host login");
+        assert!(hl_req["effect"]["resident"]["profile_id"].is_null());
+        assert!(hl_req["effect"]["seat_preference"].is_object());
+        assert!(hl_req["effect"]["seat_preference"]["source_ref"].is_null());
+
+        // 7b. `account: "team-acc"` + `effort: "high"` (mismatch against `pi-acc`'s `effort: "low"`)
+        //     blocks with `profile_override_requires_profile_edit`, while `effort: "low"` succeeds!
+        open_turn(
+            &s.db,
+            "def-acc-eff-bad",
+            "按 team-acc 高强度聘用 Host Login Worker",
+        );
+        let bad_eff = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-acc-eff-bad",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_hire",
+                    "person": "Host Login Worker",
+                    "project": "resproj",
+                    "is_leader": false,
+                    "account": "team-acc",
+                    "effort": "high"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_eff["state"], "unavailable");
+        assert_eq!(bad_eff["reason"], "profile_override_requires_profile_edit");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-acc-eff-bad", "attempt": 1, "answer": "mismatch"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "def-acc-eff-ok",
+            "按 team-acc 低强度聘用 Host Login Worker",
+        );
+        let ok_eff = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-acc-eff-ok",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_hire",
+                    "person": "Host Login Worker",
+                    "project": "resproj",
+                    "is_leader": false,
+                    "account": "team-acc",
+                    "effort": "low"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_eff["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-acc-eff-ok", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let ok_req = requests::get(&s.db, ok_eff["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_req["effect"]["resident"]["account"], "team-acc");
+        assert_eq!(ok_req["effect"]["resident"]["effort"], "low");
+        assert_eq!(ok_req["effect"]["resident"]["profile_id"], "pi-acc");
     }
 }

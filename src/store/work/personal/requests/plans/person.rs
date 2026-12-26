@@ -338,19 +338,45 @@ fn resolve_hire_runtime(
         }));
     }
 
+    let mut explicit_host_login = false;
     if let Some(want_acc) = opt_trimmed(a, "account", "invalid_account")? {
-        if people::fold(want_acc) != "host login" {
-            let matching_prof = profiles.iter().find(|pr| {
-                pr["disabled"] != true
-                    && explicit_h.is_none_or(|wh| pr["harness"].as_str() == Some(wh))
-                    && explicit_m
-                        .as_deref()
-                        .is_none_or(|wm| pr["model"].as_str() == Some(wm))
-                    && staffing::alias(env, pr)
-                        .is_some_and(|al| people::fold(al) == people::fold(want_acc))
-            });
-            let Some(chosen) = matching_prof else {
+        if people::fold(want_acc) == "host login" {
+            explicit_host_login = true;
+        } else {
+            let account_candidates: Vec<&Value> = profiles
+                .iter()
+                .filter(|pr| {
+                    pr["disabled"] != true
+                        && explicit_h.is_none_or(|wh| pr["harness"].as_str() == Some(wh))
+                        && explicit_m
+                            .as_deref()
+                            .is_none_or(|wm| pr["model"].as_str() == Some(wm))
+                        && staffing::alias(env, pr)
+                            .is_some_and(|al| people::fold(al) == people::fold(want_acc))
+                })
+                .collect();
+            if account_candidates.is_empty() {
                 return Ok(Err(Preview::Unavailable("no_compatible_profile")));
+            }
+            let chosen = if let Some(e_raw) = explicit_e {
+                let mut matched = None;
+                for pr in &account_candidates {
+                    let pr_h = field(pr, "harness")?;
+                    let pr_m = pr["model"].as_str();
+                    let want_eff = models::effort(pr_h, pr_m, &json!(e_raw))?;
+                    if pr["effort"].as_str().map(str::to_owned) == want_eff {
+                        matched = Some(*pr);
+                        break;
+                    }
+                }
+                let Some(found) = matched else {
+                    return Ok(Err(Preview::Unavailable(
+                        "profile_override_requires_profile_edit",
+                    )));
+                };
+                found
+            } else {
+                account_candidates[0]
             };
             let h = field(chosen, "harness")?.to_owned();
             if !installed.is_empty() && !installed.contains(&h.as_str()) {
@@ -379,7 +405,7 @@ fn resolve_hire_runtime(
         }
     }
 
-    if explicit_m.is_none() && explicit_e.is_none() {
+    if !explicit_host_login && explicit_m.is_none() && explicit_e.is_none() {
         let want_role = if is_leader { "leader" } else { "member" };
         let harness_order: Vec<Option<&str>> = if let Some(wh) = explicit_h {
             vec![Some(wh)]
@@ -462,13 +488,20 @@ fn resolve_hire_runtime(
         }
         None => None,
     };
-    let seat_pref = eff.map(|e_val| {
-        json!({
+    let seat_pref = if let Some(e_val) = eff {
+        Some(json!({
             "harness": h,
             "model": explicit_m,
             "effort": e_val,
-        })
-    });
+        }))
+    } else if explicit_host_login {
+        Some(json!({
+            "harness": h,
+            "model": explicit_m,
+        }))
+    } else {
+        None
+    };
     Ok(Ok(ResolvedHireRuntime {
         harness: h,
         model: explicit_m,
