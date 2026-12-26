@@ -648,24 +648,37 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
     }
 
     let scheduling_live = t["automatic"] == true || e["impact"]["active_goal_grant"].is_object();
-    let may_charge = (action == "automatic" && e["after_automatic"] == true)
-        || (action == "accept"
-            && (e["impact"]["wakes_parent"] == true || e["impact"]["unblocks_dependents"] == true)
-            && scheduling_live)
-        || (matches!(
-            action,
-            "create"
-                | "publish"
-                | "release"
-                | "approve"
-                | "retry"
-                | "rework"
-                | "answer"
-                | "revise"
-                | "reassign"
-                | "scope_decide"
-                | "integration_retry"
-        ) && scheduling_live);
+    let order_unheld_and_released = o["hold"] != true && o["approval"] != true;
+    let may_charge = match action {
+        "automatic" => e["after_automatic"] == true,
+        "create" => {
+            e["subtask"]["draft"] != true
+                && e["subtask"]["hold"] != true
+                && e["subtask"]["approval"] != true
+                && scheduling_live
+        }
+        "publish" => order_unheld_and_released && scheduling_live,
+        "release" => e["keeps_approval_flag"] != true && scheduling_live,
+        "approve" => e["keeps_hold_flag"] != true && scheduling_live,
+        "revise" => {
+            let target_runnable =
+                e["after_fields"]["next_state"] != "DRAFT" && order_unheld_and_released;
+            let reopens_deps = e["impact"]["reopened_dependents_total"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0;
+            (target_runnable || reopens_deps) && scheduling_live
+        }
+        "retry" | "rework" | "answer" | "reassign" | "scope_decide" => {
+            order_unheld_and_released && scheduling_live
+        }
+        "integration_retry" => scheduling_live,
+        "accept" => {
+            (e["impact"]["wakes_parent"] == true || e["impact"]["unblocks_dependents"] == true)
+                && scheduling_live
+        }
+        _ => false,
+    };
 
     if may_charge {
         lines.push(

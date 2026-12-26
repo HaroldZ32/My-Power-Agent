@@ -985,7 +985,7 @@ pub(super) fn check_turn_allows_tool_proposal(
                     | "integration_retry"
             ) || (action == "automatic"
                 && args["automatic"] == true)
-                || (action == "create" && args["draft"] != true);
+                || (action == "create" && args["draft"] != true && args["hold"] != true);
             if starts_or_queues_execution {
                 return Some(TurnDisposition::ExplicitHold);
             }

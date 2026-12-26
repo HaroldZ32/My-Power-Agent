@@ -10087,5 +10087,60 @@ mod tests {
             )
             .unwrap();
         }
+
+        // Regression 7 (Codex P2): creating a `draft=true` child subtask (or registering a `dispatch="register"`
+        // draft goal) on an automatically scheduled / goal-granted project has `paid_runs == false`
+        // and is permitted under an explicit execution hold ("先别开工")!
+        {
+            let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(db, &p_cur).unwrap();
+            let r_idx = b_cur.index(&root_id).unwrap();
+            b_cur.orders[r_idx].integration = None;
+            b_cur.version += 1;
+            b_cur.save(db, "alpha").unwrap();
+
+            let mut t_draft_sub = message(db, "c6-draft-sub-under-hold");
+            t_draft_sub["text"] = json!("在 ROOT-MAIN 下先建一张草稿子单，先别开工");
+            begin(db, &t_draft_sub).unwrap();
+            launch_round(db, "c6-draft-sub-under-hold", Some(0)).unwrap();
+            let draft_prop = requests::tool(
+                db,
+                &json!({
+                    "request_id": "c6-draft-sub-under-hold",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_order",
+                    "args": {
+                        "action": "create",
+                        "project": "alpha",
+                        "parent": root_id,
+                        "owner": "8382",
+                        "outcome": "C6-DRAFT-HELD",
+                        "scope": "src/draft_only.rs",
+                        "acceptance": "draft ok",
+                        "write_paths": ["src/draft_only.rs"],
+                        "draft": true
+                    }
+                }),
+            )
+            .unwrap();
+            assert_eq!(draft_prop["state"], "waiting", "{draft_prop}");
+            let draft_card = requests::inspect(
+                db,
+                &json!({"action": "personal.request", "id": draft_prop["request"]}),
+            )
+            .unwrap();
+            assert_eq!(draft_card["envelope"]["cost_bound"]["paid_runs"], false);
+            finish(
+                db,
+                &json!({"request_id": "c6-draft-sub-under-hold", "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                db,
+                &json!({"id": draft_prop["request"], "revision": draft_prop["revision"], "decision": "deny"}),
+            )
+            .unwrap();
+        }
     }
 }

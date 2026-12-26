@@ -232,31 +232,48 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         let clear_wakes_granted_parent = entries(&effect["impact"]["woken_parents"])
             .iter()
             .any(|w| w["id"] == effect["impact"]["active_goal_grant"]["goal"]);
-        (ea == Some("automatic") && effect["after_automatic"] == true)
-            || (ea == Some("accept")
-                && (effect["impact"]["wakes_parent"] == true
+        let order_unheld_and_released =
+            effect["work_order"]["hold"] != true && effect["work_order"]["approval"] != true;
+        match ea {
+            Some("automatic") => effect["after_automatic"] == true,
+            Some("create") => {
+                effect["subtask"]["draft"] != true
+                    && effect["subtask"]["hold"] != true
+                    && effect["subtask"]["approval"] != true
+                    && scheduling_live
+            }
+            Some("publish") => order_unheld_and_released && scheduling_live,
+            Some("release") => effect["keeps_approval_flag"] != true && scheduling_live,
+            Some("approve") => effect["keeps_hold_flag"] != true && scheduling_live,
+            Some("revise") => {
+                let target_runnable =
+                    effect["after_fields"]["next_state"] != "DRAFT" && order_unheld_and_released;
+                let reopens_deps = effect["impact"]["reopened_dependents_total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0;
+                (target_runnable || reopens_deps) && scheduling_live
+            }
+            Some("retry" | "rework" | "answer" | "reassign" | "scope_decide") => {
+                order_unheld_and_released && scheduling_live
+            }
+            Some("integration_retry") => scheduling_live,
+            Some("accept") => {
+                (effect["impact"]["wakes_parent"] == true
                     || effect["impact"]["unblocks_dependents"] == true)
-                && scheduling_live)
-            || (ea == Some("cancel") && effect["impact"]["wakes_parent"] == true && scheduling_live)
-            || (ea == Some("clear_queue")
-                && effect["impact"]["wakes_parent"] == true
-                && (effect["target"]["automatic"] == true || clear_wakes_granted_parent))
-            || (matches!(
-                ea,
-                Some(
-                    "create"
-                        | "publish"
-                        | "release"
-                        | "approve"
-                        | "retry"
-                        | "rework"
-                        | "answer"
-                        | "revise"
-                        | "reassign"
-                        | "scope_decide"
-                        | "integration_retry"
-                )
-            ) && scheduling_live)
+                    && scheduling_live
+            }
+            Some("cancel") => effect["impact"]["wakes_parent"] == true && scheduling_live,
+            Some("clear_queue") => {
+                effect["impact"]["wakes_parent"] == true
+                    && (effect["target"]["automatic"] == true || clear_wakes_granted_parent)
+            }
+            _ => false,
+        }
+    } else if ek == "goal"
+        && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
+    {
+        false
     } else {
         (ek == "goal" && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
             || effect["target"]["automatic"] == true
