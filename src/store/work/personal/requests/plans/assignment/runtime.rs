@@ -492,15 +492,15 @@ pub(super) fn preview(
         let seat_role = if b.leader(id) { "leader" } else { "member" };
         let current = json!(b.pending_runtimes.get(id).unwrap_or(&b.seats[id]));
         let cur_harness = field(&current, "harness")?;
-        let target_harness = req_harness.as_deref().unwrap_or(cur_harness).to_owned();
-        if target_harness != cur_harness {
-            any_effective_directive = true;
-        }
-        if !is_installed(env, &target_harness) {
-            return Ok(Preview::Unavailable("host_not_installed"));
-        }
 
         if inherit_reset {
+            let target_harness = req_harness.as_deref().unwrap_or(cur_harness).to_owned();
+            if target_harness != cur_harness {
+                any_effective_directive = true;
+            }
+            if !is_installed(env, &target_harness) {
+                return Ok(Preview::Unavailable("host_not_installed"));
+            }
             changes.push(json!({
                 "agent": id,
                 "harness": target_harness,
@@ -509,9 +509,18 @@ pub(super) fn preview(
             continue;
         }
 
-        // 1. Resolve target account/source_ref and base fields WITHOUT ever silently picking
-        //    a foreign account or failing on 0 saved profiles when explicit harness == current harness.
-        let (target_source_ref, target_account, base_model, base_effort, was_profile_bound): (
+        // 1. Resolve target harness, account/source_ref, and base fields WITHOUT ever silently
+        //    picking a foreign account or failing on 0 saved profiles when explicit harness == current harness.
+        //    When an explicit `profile` is requested without `harness`, derive `target_harness` from that profile.
+        let (
+            target_harness,
+            target_source_ref,
+            target_account,
+            base_model,
+            base_effort,
+            was_profile_bound,
+        ): (
+            String,
             Value,
             String,
             Option<String>,
@@ -538,18 +547,34 @@ pub(super) fn preview(
             }) {
                 return Ok(Preview::Unavailable("profile_harness_mismatch"));
             }
-            let matching_avail: Vec<&Value> = matching_all
+            let matching_harness: Vec<&Value> = matching_all
                 .into_iter()
                 .filter(|v| {
                     req_harness
                         .as_deref()
                         .is_none_or(|h| v["harness"].as_str() == Some(h))
-                        && staffing::alias(env, v).is_some()
                 })
                 .collect();
+            let matching_installed: Vec<&Value> = matching_harness
+                .iter()
+                .copied()
+                .filter(|v| is_installed(env, v["harness"].as_str().unwrap_or_default()))
+                .collect();
+            if matching_installed.is_empty() {
+                return Ok(Preview::Unavailable("host_not_installed"));
+            }
+            let matching_avail: Vec<&Value> = matching_installed
+                .iter()
+                .copied()
+                .filter(|v| staffing::alias(env, v).is_some())
+                .collect();
             if matching_avail.is_empty() {
+                let fallback_h = req_harness
+                    .as_deref()
+                    .or_else(|| matching_installed[0]["harness"].as_str())
+                    .unwrap_or(cur_harness);
                 let choices =
-                    available_account_choices_for_harness(&catalog, env, &target_harness, snapshot);
+                    available_account_choices_for_harness(&catalog, env, fallback_h, snapshot);
                 if choices.is_empty() {
                     return Ok(Preview::Unavailable("account_unavailable"));
                 }
@@ -576,6 +601,10 @@ pub(super) fn preview(
                 );
             }
             let prof = matching_avail[0];
+            let prof_h = field(prof, "harness")?.to_owned();
+            if prof_h != cur_harness {
+                any_effective_directive = true;
+            }
             let acc = staffing::alias(env, prof)
                 .unwrap_or("host login")
                 .to_owned();
@@ -584,37 +613,114 @@ pub(super) fn preview(
                     return Ok(Preview::Unavailable("profile_account_mismatch"));
                 }
             }
-            if snapshot
-                && prof["harness"].as_str() == Some("agy")
-                && prof["source_ref"]["kind"] == "agy-oauth"
-            {
+            if snapshot && prof_h == "agy" && prof["source_ref"]["kind"] == "agy-oauth" {
                 return Ok(Preview::Unavailable("scene_unsupported"));
             }
             (
+                prof_h,
                 prof["source_ref"].clone(),
                 acc,
                 prof["model"].as_str().map(str::to_owned),
                 prof["effort"].as_str().map(str::to_owned),
                 Some((*prof).clone()),
             )
-        } else if let Some(want_acc) = req_account {
-            let (src_ref, acc_name) = if people::fold(want_acc) == "host login" {
-                if snapshot && target_harness == "agy" {
-                    return Ok(Preview::Unavailable("scene_unsupported"));
+        } else {
+            let target_harness = req_harness.as_deref().unwrap_or(cur_harness).to_owned();
+            if target_harness != cur_harness {
+                any_effective_directive = true;
+            }
+            if !is_installed(env, &target_harness) {
+                return Ok(Preview::Unavailable("host_not_installed"));
+            }
+            if let Some(want_acc) = req_account {
+                let (src_ref, acc_name) = if people::fold(want_acc) == "host login" {
+                    if snapshot && target_harness == "agy" {
+                        return Ok(Preview::Unavailable("scene_unsupported"));
+                    }
+                    (Value::Null, "host login".to_owned())
+                } else {
+                    let matched_sources: Vec<&Value> = platform_sources(env)
+                        .iter()
+                        .filter(|s| {
+                            s["harness"].as_str() == Some(target_harness.as_str())
+                                && s["alias"]
+                                    .as_str()
+                                    .is_some_and(|a| people::fold(a) == people::fold(want_acc))
+                                && s["available"] == true
+                        })
+                        .collect();
+                    if matched_sources.is_empty() {
+                        let choices = available_account_choices_for_harness(
+                            &catalog,
+                            env,
+                            &target_harness,
+                            snapshot,
+                        );
+                        if choices.is_empty() {
+                            return Ok(Preview::Unavailable("account_unavailable"));
+                        }
+                        return clarify(
+                            "Requested account unavailable; choose an available account or profile · 指定账号不可用，请选择可用账号或实例",
+                            choices,
+                        );
+                    }
+                    let s = matched_sources[0];
+                    if snapshot && target_harness == "agy" && s["source_ref"]["kind"] == "agy-oauth"
+                    {
+                        return Ok(Preview::Unavailable("scene_unsupported"));
+                    }
+                    (
+                        s["source_ref"].clone(),
+                        s["alias"].as_str().unwrap_or(want_acc).to_owned(),
+                    )
+                };
+                let same_source = target_harness == cur_harness && src_ref == current["source_ref"];
+                let bm = if target_harness == cur_harness {
+                    current["model"].as_str().map(str::to_owned)
+                } else {
+                    None
+                };
+                let be = current["effort"].as_str().map(str::to_owned);
+                let bp = if same_source && current["profile_id"].is_string() {
+                    Some(current.clone())
+                } else {
+                    None
+                };
+                (target_harness, src_ref, acc_name, bm, be, bp)
+            } else if target_harness != cur_harness {
+                // Migrating host harness without explicit profile or account -> always ask explicitly!
+                let choices =
+                    available_account_choices_for_harness(&catalog, env, &target_harness, snapshot);
+                if choices.is_empty() {
+                    return Ok(Preview::Unavailable("account_unavailable"));
                 }
-                (Value::Null, "host login".to_owned())
+                return clarify(
+                    "Migrating host harness; choose target account or profile · 迁移宿主需明确选择目标账号或实例",
+                    choices,
+                );
             } else {
-                let matched_sources: Vec<&Value> = platform_sources(env)
-                    .iter()
-                    .filter(|s| {
-                        s["harness"].as_str() == Some(target_harness.as_str())
-                            && s["alias"]
-                                .as_str()
-                                .is_some_and(|a| people::fold(a) == people::fold(want_acc))
-                            && s["available"] == true
-                    })
-                    .collect();
-                if matched_sources.is_empty() {
+                // Same harness (whether `harness` was omitted OR explicitly passed equal to `cur_harness`).
+                if snapshot
+                    && target_harness == "agy"
+                    && (current["source_ref"].is_null()
+                        || current["source_ref"]["kind"] == "agy-oauth")
+                {
+                    let choices = available_account_choices_for_harness(
+                        &catalog,
+                        env,
+                        &target_harness,
+                        snapshot,
+                    );
+                    if choices.is_empty() {
+                        return Ok(Preview::Unavailable("scene_unsupported"));
+                    }
+                    return clarify(
+                        "Current account is incompatible with snapshot work; choose a compatible source · 当前账号不兼容快照工程，请选择兼容来源",
+                        choices,
+                    );
+                }
+                let Some(orig_acc) = staffing::alias(env, &current) else {
+                    // Original account invalid/unavailable -> NEVER pick a unique foreign account!
                     let choices = available_account_choices_for_harness(
                         &catalog,
                         env,
@@ -625,79 +731,20 @@ pub(super) fn preview(
                         return Ok(Preview::Unavailable("account_unavailable"));
                     }
                     return clarify(
-                        "Requested account unavailable; choose an available account or profile · 指定账号不可用，请选择可用账号或实例",
+                        "Original account unavailable; choose a replacement account or profile · 原账号已失效，请选择替换账号或实例",
                         choices,
                     );
-                }
-                let s = matched_sources[0];
-                if snapshot && target_harness == "agy" && s["source_ref"]["kind"] == "agy-oauth" {
-                    return Ok(Preview::Unavailable("scene_unsupported"));
-                }
+                };
+                let bp = current["profile_id"].is_string().then(|| current.clone());
                 (
-                    s["source_ref"].clone(),
-                    s["alias"].as_str().unwrap_or(want_acc).to_owned(),
+                    target_harness,
+                    current["source_ref"].clone(),
+                    orig_acc.to_owned(),
+                    current["model"].as_str().map(str::to_owned),
+                    current["effort"].as_str().map(str::to_owned),
+                    bp,
                 )
-            };
-            let same_source = target_harness == cur_harness && src_ref == current["source_ref"];
-            let bm = if target_harness == cur_harness {
-                current["model"].as_str().map(str::to_owned)
-            } else {
-                None
-            };
-            let be = current["effort"].as_str().map(str::to_owned);
-            let bp = if same_source && current["profile_id"].is_string() {
-                Some(current.clone())
-            } else {
-                None
-            };
-            (src_ref, acc_name, bm, be, bp)
-        } else if target_harness != cur_harness {
-            // Migrating host harness without explicit profile or account -> always ask explicitly!
-            let choices =
-                available_account_choices_for_harness(&catalog, env, &target_harness, snapshot);
-            if choices.is_empty() {
-                return Ok(Preview::Unavailable("account_unavailable"));
             }
-            return clarify(
-                "Migrating host harness; choose target account or profile · 迁移宿主需明确选择目标账号或实例",
-                choices,
-            );
-        } else {
-            // Same harness (whether `harness` was omitted OR explicitly passed equal to `cur_harness`).
-            if snapshot
-                && target_harness == "agy"
-                && (current["source_ref"].is_null() || current["source_ref"]["kind"] == "agy-oauth")
-            {
-                let choices =
-                    available_account_choices_for_harness(&catalog, env, &target_harness, snapshot);
-                if choices.is_empty() {
-                    return Ok(Preview::Unavailable("scene_unsupported"));
-                }
-                return clarify(
-                    "Current account is incompatible with snapshot work; choose a compatible source · 当前账号不兼容快照工程，请选择兼容来源",
-                    choices,
-                );
-            }
-            let Some(orig_acc) = staffing::alias(env, &current) else {
-                // Original account invalid/unavailable -> NEVER pick a unique foreign account!
-                let choices =
-                    available_account_choices_for_harness(&catalog, env, &target_harness, snapshot);
-                if choices.is_empty() {
-                    return Ok(Preview::Unavailable("account_unavailable"));
-                }
-                return clarify(
-                    "Original account unavailable; choose a replacement account or profile · 原账号已失效，请选择替换账号或实例",
-                    choices,
-                );
-            };
-            let bp = current["profile_id"].is_string().then(|| current.clone());
-            (
-                current["source_ref"].clone(),
-                orig_acc.to_owned(),
-                current["model"].as_str().map(str::to_owned),
-                current["effort"].as_str().map(str::to_owned),
-                bp,
-            )
         };
 
         // 2. Resolve model (using shared D2 4-tier matching when an explicit model is requested).
@@ -837,21 +884,26 @@ pub(super) fn preview(
                 "harness": target_harness,
                 "model": next_model,
             });
-            if let Some(ref eff) = next_effort {
-                direct["effort"] = json!(eff);
-                let had_source_pref = b
-                    .preferences
+            let had_source_pref = b
+                .preferences
+                .get(id)
+                .and_then(|m| m.get(&target_harness))
+                .is_some_and(|s| s.source_ref.is_some())
+                || b.seats
+                    .get(id)
+                    .is_some_and(|s| s.harness == target_harness && s.source_ref.is_some());
+            let had_prior_effort = current["effort"].is_string()
+                || b.preferences
                     .get(id)
                     .and_then(|m| m.get(&target_harness))
-                    .is_some_and(|s| s.source_ref.is_some())
-                    || b.seats.get(id).is_some_and(|s| s.source_ref.is_some());
-                if had_source_pref {
-                    direct["host_login"] = json!(true);
-                }
-            } else if matches!(effort_spec, FieldSpec::ResetDefault)
-                && current["effort"].is_string()
-            {
+                    .is_some_and(|s| s.effort.is_some());
+            if let Some(ref eff) = next_effort {
+                direct["effort"] = json!(eff);
+            } else if matches!(effort_spec, FieldSpec::ResetDefault) || had_prior_effort {
                 direct["effort"] = Value::Null;
+            }
+            if direct.get("effort").is_some() && had_source_pref {
+                direct["host_login"] = json!(true);
             }
             direct
         } else if let Some(saved_prof) = matching_saved {

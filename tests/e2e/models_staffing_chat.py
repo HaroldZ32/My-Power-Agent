@@ -142,6 +142,16 @@ def verify_v7_runtime_and_matching():
                             effort="low",
                         )
                     return "V7-BATCH-PROPOSED"
+                if api.step == "host_login_reset_effort":
+                    if not tmsgs:
+                        return "chat_assignment", dict(
+                            action="runtime",
+                            project="alpha",
+                            people=["8712"],
+                            account="host login",
+                            reset_effort=True,
+                        )
+                    return "V7-HOST-RESET-PROPOSED"
                 return "IDLE"
 
             api = setup_empty_catalog(lab, stack, script, model_ids=model_ids)
@@ -260,6 +270,16 @@ def verify_v7_runtime_and_matching():
                 assert b_final["seats"]["8711"].get("source_ref") is None
                 assert b_final["seats"]["8712"]["effort"] == "low"
                 assert b_final["seats"]["8712"]["source_ref"] == foreign_ref
+
+                # E. Codex PR #233 P2 live verification: switching 8712 from private source_ref
+                #    with effort="low" back to account="host login" + reset_effort=True succeeds!
+                api.step = "host_login_reset_effort"
+                say(tty, "把 8712 切回 host login 并恢复默认强度")
+                approve_modal(lab, tty, "切换任职模型", "V7-DONE-host_login_reset_effort")
+                b_after_reset = lab.board("alpha")
+                assert b_after_reset["seats"]["8712"].get("source_ref") is None
+                assert b_after_reset["seats"]["8712"].get("profile_id") is None
+                assert b_after_reset["seats"]["8712"].get("effort") is None
     print("PASS: V7 (D1 + D2 + O31) verified")
 
 

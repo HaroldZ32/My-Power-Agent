@@ -10675,5 +10675,118 @@ mod tests {
             tx.commit().unwrap();
             assert_eq!(out["state"], "done");
         }
+
+        // 6. Codex PR #233 P2 regressions:
+        //    (a) Selecting an explicit cross-harness profile (`codex-prof` on `codex`) WITHOUT passing
+        //        `harness` derives `target_harness == "codex"` and binds `codex-prof` with 0 new profiles.
+        //    (b) Switching a seat from a private-source profile with an effort override back to
+        //        `account: "host login"` together with `reset_effort: true` sets `host_login: true`
+        //        alongside `effort: null` and produces a valid reviewable plan.
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "codex-prof",
+                "name": "CodexProf",
+                "harness": "codex",
+                "model": "gpt-5.4",
+                "request_id": "m67-seed-codex-prof"
+            }),
+        )
+        .unwrap();
+        let cross_prof = run_tool(
+            &mut s,
+            "m67-cross-harness-profile",
+            "把 8381 切换到 CodexProf 实例",
+            "chat_assignment",
+            json!({"action": "runtime", "project": "alpha", "people": ["8381"], "profile": "codex-prof"}),
+        );
+        assert_eq!(cross_prof["state"], "waiting", "{cross_prof}");
+        let cross_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": cross_prof["request"]}),
+        )
+        .unwrap();
+        assert_eq!(cross_card["effect"]["create"].as_array().unwrap().len(), 0);
+        assert_eq!(cross_card["effect"]["seats"][0]["new"]["harness"], "codex");
+        assert_eq!(
+            cross_card["effect"]["seats"][0]["new"]["profile_id"],
+            "codex-prof"
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": cross_prof["request"], "revision": cross_prof["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        let src_ref: crate::orchestrator::sources::SourceRef = serde_json::from_value(json!({
+            "kind": "pi",
+            "source_id": "11111111111111111111111111111111",
+            "revision": 1
+        }))
+        .unwrap();
+        {
+            let p_cur = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b_cur = Board::load(&s.db, &p_cur).unwrap();
+            b_cur.activate(
+                "8381",
+                Seat {
+                    harness: "pi".into(),
+                    model: Some("fixture/glm-5.3".into()),
+                    effort: Some("high".into()),
+                    profile: Some(models::Binding {
+                        profile_id: "priv-effort-prof".into(),
+                        revision: 1,
+                    }),
+                    source_ref: Some(src_ref),
+                },
+            );
+            b_cur.version += 1;
+            b_cur.save(&s.db, "alpha").unwrap();
+        }
+        let host_reset = run_tool(
+            &mut s,
+            "m67-host-login-reset-eff",
+            "把 8381 切回 host login 并恢复默认档位",
+            "chat_assignment",
+            json!({
+                "action": "runtime",
+                "project": "alpha",
+                "people": ["8381"],
+                "account": "host login",
+                "reset_effort": true
+            }),
+        );
+        assert_eq!(host_reset["state"], "waiting", "{host_reset}");
+        let host_reset_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": host_reset["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            host_reset_card["effect"]["seats"][0]["account"],
+            "host login"
+        );
+        assert!(host_reset_card["effect"]["seats"][0]["new"]["effort"].is_null());
+        assert!(host_reset_card["effect"]["seats"][0]["new"]["profile_id"].is_null());
+        requests::decide(
+            &s.db,
+            &json!({"id": host_reset["request"], "revision": host_reset["revision"], "decision": "approve"}),
+        )
+        .unwrap();
+        {
+            let platform_no_disc = json!({"installed": ["pi", "codex"], "sources": []});
+            let tx = s.db.transaction().unwrap();
+            let out = perform(
+                &tx,
+                &json!({"action": "personal.perform", "id": host_reset["request"], "platform": platform_no_disc}),
+                16,
+            )
+            .unwrap()
+            .value;
+            tx.commit().unwrap();
+            assert_eq!(out["state"], "done");
+        }
     }
 }
