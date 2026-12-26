@@ -11011,5 +11011,78 @@ mod tests {
             "{pcreate_base_eff}"
         );
         assert_eq!(pcreate_base_eff["reason"], "effort_unsupported");
+
+        // 10. Round-5 Codex P2 regression:
+        //     `profile_edit` (and `profile_create` via `base_profile`) changing ONLY `account`
+        //     without an effort override verifies that the target account offers the inherited model.
+        let src_ref_other = json!({
+            "kind": "pi",
+            "source_id": "22222222222222222222222222222222",
+            "revision": 1
+        });
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": models::version(&s.db).unwrap(),
+                "profile_id": "host-only-prof",
+                "name": "HostOnlyProf",
+                "harness": "pi",
+                "model": "fixture/private-exclusive-model",
+                "request_id": "m67-seed-host-only-prof"
+            }),
+        )
+        .unwrap();
+        let platform_with_priv = json!({
+            "installed": ["pi", "codex"],
+            "sources": [{
+                "harness": "pi",
+                "alias": "priv-acc",
+                "available": true,
+                "source_ref": src_ref_other
+            }],
+            "discovery": [{
+                "harness": "pi",
+                "source_ref": src_ref_other,
+                "alias": "priv-acc",
+                "available": true,
+                "response": {
+                    "scope": "account",
+                    "host_version": "0.52.12",
+                    "truncated": false,
+                    "observed_ms": 1700000500000i64,
+                    "models": [
+                        {"provider": "fixture", "id": "glm-5.3", "display_name": "GLM 5.3", "selection": "fixture/glm-5.3", "current": true, "effort": {"kind": "fixed", "levels": ["low", "medium", "high"]}}
+                    ]
+                }
+            }]
+        });
+        let mut m_acc = message(&s.db, "m67-pedit-account-only-missing-model");
+        m_acc["text"] = json!("把 HostOnlyProf 切换到 priv-acc 账号");
+        begin(&s.db, &m_acc).unwrap();
+        launch_round(&s.db, "m67-pedit-account-only-missing-model", Some(0)).unwrap();
+        let pedit_acc_only = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "m67-pedit-account-only-missing-model",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_model_config",
+                "args": {
+                    "action": "profile_edit",
+                    "profile": "host-only-prof",
+                    "account": "priv-acc"
+                },
+                "platform": platform_with_priv
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-pedit-account-only-missing-model", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        assert_eq!(pedit_acc_only["state"], "unavailable", "{pedit_acc_only}");
+        assert_eq!(pedit_acc_only["reason"], "model_not_found");
     }
 }

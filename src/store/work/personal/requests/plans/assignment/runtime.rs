@@ -775,16 +775,58 @@ pub(super) fn preview(
         };
 
         // 2. Resolve model (using shared D2 4-tier matching when an explicit model is requested).
+        let wanted_eff_for_saved = match effort_spec {
+            FieldSpec::ResetDefault => None,
+            FieldSpec::Explicit(eff) => Some(eff),
+            FieldSpec::Unspecified => base_effort.as_deref(),
+        };
         let mut discovered_effort_cap: Option<Value> = None;
         let next_model: Option<String> = match model_spec {
-            FieldSpec::Unspecified => base_model.clone(),
+            FieldSpec::Unspecified => {
+                if req_profile.is_none()
+                    && !executing_without_disc
+                    && target_source_ref != current["source_ref"]
+                {
+                    if let Some(ref cur_m) = base_model {
+                        let exact_saved_on_same_source =
+                            entries(&catalog["profiles"]).iter().any(|v| {
+                                v["disabled"] != true
+                                    && v["harness"].as_str() == Some(target_harness.as_str())
+                                    && v["source_ref"] == target_source_ref
+                                    && v["model"].as_str() == Some(cur_m.as_str())
+                                    && (wanted_eff_for_saved.is_none()
+                                        || v["effort"].as_str() == wanted_eff_for_saved)
+                            });
+                        if exact_saved_on_same_source {
+                            Some(cur_m.clone())
+                        } else {
+                            match resolve_model_on_source(
+                                env,
+                                &target_harness,
+                                &target_account,
+                                &target_source_ref,
+                                cur_m,
+                                seat_role,
+                                scene,
+                                &p.name,
+                                proj_uid,
+                            )? {
+                                Ok(found) => {
+                                    discovered_effort_cap = Some(found.effort_cap);
+                                    Some(found.selection)
+                                }
+                                Err(stop) => return Ok(stop),
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    base_model.clone()
+                }
+            }
             FieldSpec::ResetDefault => None,
             FieldSpec::Explicit(raw_q) => {
-                let wanted_eff_for_saved = match effort_spec {
-                    FieldSpec::ResetDefault => None,
-                    FieldSpec::Explicit(eff) => Some(eff),
-                    FieldSpec::Unspecified => base_effort.as_deref(),
-                };
                 let exact_saved_on_same_source = entries(&catalog["profiles"]).iter().any(|v| {
                     v["disabled"] != true
                         && v["harness"].as_str() == Some(target_harness.as_str())
@@ -794,6 +836,7 @@ pub(super) fn preview(
                             || v["effort"].as_str() == wanted_eff_for_saved)
                 });
                 let unchanged_base_with_effort = base_model.as_deref() == Some(raw_q)
+                    && target_source_ref == current["source_ref"]
                     && (wanted_eff_for_saved.is_none()
                         || wanted_eff_for_saved == base_effort.as_deref());
                 let approved_on_executing = if executing_without_disc

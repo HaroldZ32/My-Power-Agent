@@ -444,7 +444,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 explicit_eff.or_else(|| base.and_then(|b| b["effort"].as_str()))
             };
             let mut disc_cap: Option<Value> = None;
-            let next_model: Option<String> = if reset_m {
+            let mut next_model: Option<String> = if reset_m {
                 if a.get("model").is_some() {
                     return invalid("conflicting_model_reset");
                 }
@@ -508,13 +508,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             };
 
             if disc_cap.is_none() && !executing_without_disc {
-                if let (Some(want_e), Some(ref cur_m)) = (wanted_eff, &next_model) {
+                if let Some(cur_m) = next_model.clone() {
                     let already_verified = profiles.iter().any(|p| {
                         p["disabled"] != true
                             && p["harness"].as_str() == Some(h.as_str())
                             && p["source_ref"] == source_ref
                             && p["model"].as_str() == Some(cur_m.as_str())
-                            && p["effort"].as_str() == Some(want_e)
+                            && (wanted_eff.is_none() || p["effort"].as_str() == wanted_eff)
                     });
                     if !already_verified {
                         match verify_or_match_model(
@@ -522,11 +522,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             &h,
                             &account,
                             &source_ref,
-                            cur_m,
+                            &cur_m,
                             "member",
                             "default",
                         )? {
-                            Ok((_, cap)) => disc_cap = Some(cap),
+                            Ok((sel, cap)) => {
+                                disc_cap = Some(cap);
+                                next_model = Some(sel);
+                            }
                             Err(stop) => return Ok(stop),
                         }
                     }
@@ -700,7 +703,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 explicit_eff.or_else(|| existing["effort"].as_str())
             };
             let mut disc_cap: Option<Value> = None;
-            let next_model: Option<String> = if reset_m {
+            let mut next_model: Option<String> = if reset_m {
                 if a.get("model").is_some() {
                     return invalid("conflicting_model_reset");
                 }
@@ -753,21 +756,24 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             };
 
             if disc_cap.is_none() && !executing_without_disc {
-                if let (Some(want_e), Some(ref cur_m)) = (wanted_eff, &next_model) {
-                    let unchanged_verified = existing["model"].as_str() == Some(cur_m.as_str())
-                        && source_ref == existing["source_ref"]
-                        && existing["effort"].as_str() == Some(want_e);
-                    if !unchanged_verified {
+                if let Some(cur_m) = next_model.clone() {
+                    let source_changed = source_ref != existing["source_ref"];
+                    let effort_changed = wanted_eff
+                        .is_some_and(|want_e| existing["effort"].as_str() != Some(want_e));
+                    if source_changed || effort_changed {
                         match verify_or_match_model(
                             env,
                             &h,
                             &account,
                             &source_ref,
-                            cur_m,
+                            &cur_m,
                             "member",
                             "default",
                         )? {
-                            Ok((_, cap)) => disc_cap = Some(cap),
+                            Ok((sel, cap)) => {
+                                disc_cap = Some(cap);
+                                next_model = Some(sel);
+                            }
                             Err(stop) => return Ok(stop),
                         }
                     }
@@ -1588,7 +1594,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     };
 
                     let mut disc_cap: Option<Value> = None;
-                    let next_m: Option<String> = if flag(a, "reset_model")? {
+                    let mut next_m: Option<String> = if flag(a, "reset_model")? {
                         None
                     } else if let Some(raw_m) = a
                         .get("model")
@@ -1636,26 +1642,34 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         None
                     };
 
-                    if disc_cap.is_none()
-                        && !executing_without_disc
-                        && !flag(a, "reset_effort")?
-                        && a.get("effort")
-                            .filter(|v| !v.is_null())
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| people::fold(s.trim()) != "default")
-                    {
-                        if let Some(ref cur_m) = next_m {
-                            match verify_or_match_model(
-                                env,
-                                &h,
-                                &target_account,
-                                &target_source_ref,
-                                cur_m,
-                                role,
-                                "service",
-                            )? {
-                                Ok((_, cap)) => disc_cap = Some(cap),
-                                Err(stop) => return Ok(stop),
+                    if disc_cap.is_none() && !executing_without_disc {
+                        let source_changed = target_source_ref != old_source_ref;
+                        let effort_changed = !flag(a, "reset_effort")?
+                            && a.get("effort")
+                                .filter(|v| !v.is_null())
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| {
+                                    let t = s.trim();
+                                    people::fold(t) != "default"
+                                        && old_seat["effort"].as_str() != Some(t)
+                                });
+                        if source_changed || effort_changed {
+                            if let Some(cur_m) = next_m.clone() {
+                                match verify_or_match_model(
+                                    env,
+                                    &h,
+                                    &target_account,
+                                    &target_source_ref,
+                                    &cur_m,
+                                    role,
+                                    "service",
+                                )? {
+                                    Ok((sel, cap)) => {
+                                        disc_cap = Some(cap);
+                                        next_m = Some(sel);
+                                    }
+                                    Err(stop) => return Ok(stop),
+                                }
                             }
                         }
                     }
