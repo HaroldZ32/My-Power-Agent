@@ -336,7 +336,7 @@ struct Order {
 }
 
 impl Order {
-    fn has_bound_verifier(&self) -> bool {
+    pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
     }
 
@@ -726,7 +726,7 @@ impl Board {
             .clone()
             .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
         let (owner, parent) = if r.get("parent").is_some() {
-            if actor != leader {
+            if actor != leader && actor != "0" {
                 return invalid("only_leader_can_delegate");
             }
             let pid = field(r, "parent")?;
@@ -800,7 +800,7 @@ impl Board {
         if require_independent && (parent.is_some() || !self.enabled) {
             return invalid("independent_check_requires_managed_goal");
         }
-        let meeting_first = actor == "0" && meetings::requested(r)?;
+        let meeting_first = actor == "0" && parent.is_none() && meetings::requested(r)?;
         if meeting_first && !self.enabled {
             return invalid("meeting_requires_on_demand");
         }
@@ -824,7 +824,7 @@ impl Board {
             },
             feedback: vec![],
             git_check,
-            technical_meeting: actor == "0" && flag(r, "technical_meeting")?,
+            technical_meeting: actor == "0" && parent.is_none() && flag(r, "technical_meeting")?,
             meeting_first,
             id: id.clone(),
             owner,
@@ -909,9 +909,14 @@ impl Board {
         if r.get("input_baseline").is_some() {
             target.input_baseline = Some(field(r, "input_baseline")?.into());
         }
+        if target.parent.is_some() && r.get("technical_meeting").is_some() {
+            return invalid("technical_meeting_requires_root_goal");
+        }
         if prior != meetings::requirement(target) {
             target.decisions.clear();
             target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
+        } else if target.parent.is_none() && r.get("technical_meeting").is_some() {
+            target.technical_meeting = flag(r, "technical_meeting")?;
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
@@ -1804,9 +1809,6 @@ impl Store {
             {
                 return conflict("agent_has_resident_host");
             }
-        }
-        if action == "create" && req.get("parent").is_some() && actor == "0" {
-            return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
         let mut result = if action == "runtime.set" {

@@ -31,6 +31,10 @@ pub(super) struct Panel {
 pub(super) fn topic(s: &str) -> &str {
     match s {
         "deliveries" => tr("Delivery IDs, revisions and states", "交付编号、版本与状态"),
+        "grants" => tr(
+            "Execution grants, remaining calls and in-flight runs",
+            "执行授权、剩余调用数与在途运行",
+        ),
         "coordination" => tr(
             "Competing projects, names, priorities and order states",
             "跨项目争用人、项目、优先级与工单状态",

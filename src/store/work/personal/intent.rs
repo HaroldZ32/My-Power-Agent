@@ -835,6 +835,38 @@ fn target_is_negated_in_clauses(
     })
 }
 
+pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bool {
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    let lower = split_quoted_spans(raw).0.to_lowercase();
+    let cont_lower = turn["continuation"]["change"]
+        .as_str()
+        .or_else(|| turn["continuation"]["text"].as_str())
+        .map(|s| split_quoted_spans(s).0.to_lowercase());
+    let overrides_run_hold = cont_lower.as_deref().is_some_and(|c| {
+        !text_holds_run(c)
+            && has_any(
+                c,
+                &[
+                    "直接开工",
+                    "现在开工",
+                    "立刻开工",
+                    "可以开工",
+                    "改为开工",
+                    "直接启动",
+                    "直接运行",
+                    "run now",
+                    "start now",
+                    "go ahead and run",
+                ],
+            )
+    });
+    (text_holds_run(&lower) && !overrides_run_hold)
+        || cont_lower.as_deref().is_some_and(text_holds_run)
+}
+
 /// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
 /// persistent pending plan/clarification cards or open matters for `(tool, args)`.
 pub(super) fn check_turn_allows_tool_proposal(
@@ -884,13 +916,11 @@ pub(super) fn check_turn_allows_tool_proposal(
             }
         }
     }
-    if let Some(person) = args["person"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !candidate_targets.contains(&person) {
-            candidate_targets.push(person);
+    for key in ["person", "owner", "goal", "order"] {
+        if let Some(val) = args[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !candidate_targets.contains(&val) {
+                candidate_targets.push(val);
+            }
         }
     }
     if candidate_targets
@@ -914,35 +944,16 @@ pub(super) fn check_turn_allows_tool_proposal(
                 ],
             )
     });
-    let overrides_run_hold = cont_lower.as_deref().is_some_and(|c| {
-        !text_holds_run(c)
-            && has_any(
-                c,
-                &[
-                    "直接开工",
-                    "现在开工",
-                    "立刻开工",
-                    "可以开工",
-                    "改为开工",
-                    "直接启动",
-                    "直接运行",
-                    "run now",
-                    "start now",
-                    "go ahead and run",
-                ],
-            )
-    });
-
     let holds_publish = (text_holds_publish(&lower) && !overrides_publish_hold)
         || cont_lower.as_deref().is_some_and(text_holds_publish);
     if holds_publish
         && ((tool == "chat_delivery" && args["action"] == "publish")
-            || (tool == "chat_goal" && args["action"] == "publish"))
+            || (tool == "chat_goal" && args["action"] == "publish")
+            || (tool == "chat_order" && args["action"] == "publish"))
     {
         return Some(TurnDisposition::ExplicitHold);
     }
-    let holds_run = (text_holds_run(&lower) && !overrides_run_hold)
-        || cont_lower.as_deref().is_some_and(text_holds_run);
+    let holds_run = turn_holds_execution(turn);
     if holds_run {
         if tool == "chat_goal" {
             let action = args["action"].as_str().unwrap_or_default();
@@ -953,6 +964,28 @@ pub(super) fn check_turn_allows_tool_proposal(
             // only non-executable draft registration (`dispatch="register"`) or `accept` is allowed.
             let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")
                 || (action == "create" && effective_dispatch != "register");
+            if starts_or_queues_execution {
+                return Some(TurnDisposition::ExplicitHold);
+            }
+        } else if tool == "chat_order" {
+            let action = args["action"].as_str().unwrap_or_default();
+            let starts_or_queues_execution = matches!(
+                action,
+                "publish"
+                    | "rework"
+                    | "retry"
+                    | "release"
+                    | "approve"
+                    | "move"
+                    | "revise"
+                    | "reassign"
+                    | "answer"
+                    | "answer_question"
+                    | "scope_decide"
+                    | "integration_retry"
+            ) || (action == "automatic"
+                && args["automatic"] == true)
+                || (action == "create" && args["draft"] != true && args["hold"] != true);
             if starts_or_queues_execution {
                 return Some(TurnDisposition::ExplicitHold);
             }

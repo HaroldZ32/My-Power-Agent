@@ -2,7 +2,7 @@
 //! switch, issues a delivery capability, or follows a project name on reuse.
 use super::*;
 mod api;
-pub(super) use api::request;
+pub(in crate::store::work) use api::request;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "goal_grants")? {

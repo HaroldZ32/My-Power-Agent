@@ -88,7 +88,12 @@ pub(super) fn request(
     Ok(())
 }
 
-pub(super) fn current(db: &Connection, p: &ProjectRecord, b: &Board, o: &Order) -> Result<bool> {
+pub(in crate::store::work) fn current(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    o: &Order,
+) -> Result<bool> {
     let req = &o.scope_request;
     if req["instance"] != knowledge::uid(db, &p.name)?
         || req["owner"] != o.owner
@@ -114,7 +119,7 @@ pub(super) fn current(db: &Connection, p: &ProjectRecord, b: &Board, o: &Order) 
     Ok(true)
 }
 
-pub(super) fn decide(
+pub(in crate::store::work) fn decide(
     db: &Connection,
     p: &ProjectRecord,
     b: &mut Board,
