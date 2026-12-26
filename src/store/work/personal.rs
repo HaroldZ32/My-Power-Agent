@@ -284,8 +284,8 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     let contact = peer(db, req)?;
     let text = field(req, "text")?;
     let prompt = prompt_text(text)?;
-    let (selected, _) = profile::selected(db, &contact.address)?;
-    if field(req, "fingerprint")? != selected["fingerprint"] {
+    let (selected, seat) = profile::selected(db, &contact.address)?;
+    if !profile::fingerprint_matches(&selected, &seat, field(req, "fingerprint")?) {
         return conflict("personal_model_changed");
     }
     budget::require(db, &contact.address.identity)?;
@@ -294,7 +294,7 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
         return conflict("personal_queue_full");
     }
     let manager = director::appointment(db)?["agent"] == contact.address.id;
-    let session = requests::session(db, &contact.address.identity, &selected)?;
+    let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
     let classified = intent::classify_utterance(&prompt);
     let turn_intent = classified.to_json(&prompt, "local_human_composer");
     let body = json!({
@@ -334,7 +334,11 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
     if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
         return conflict("contact_changed");
     }
-    if profile::selected(db, &contact.address)?.0["fingerprint"] != turn["model"]["fingerprint"] {
+    let (selected, seat) = profile::selected(db, &contact.address)?;
+    let turn_fp = turn["model"]["fingerprint"].as_str().unwrap_or_default();
+    if !profile::fingerprint_matches(&selected, &seat, turn_fp)
+        && !requests::turn_approved_own_secretary_switch(db, turn)?
+    {
         return conflict("personal_model_changed");
     }
     Ok(())
@@ -1238,7 +1242,24 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
                 return conflict("personal_turn_inactive");
             }
             let contact = peer(tx, &turn)?;
-            let mut launch = json!(profile::selected(tx, &contact.address)?.1);
+            let seat = if requests::turn_approved_own_secretary_switch(tx, &turn)? {
+                let orig_seat = if turn["model"]["binding"].is_object() {
+                    models::Binding::from_request(&turn["model"]["binding"])?.resolve(tx)?
+                } else {
+                    Seat {
+                        harness: field(&turn["model"], "harness")?.to_owned(),
+                        model: turn["model"]["model"].as_str().map(str::to_owned),
+                        effort: turn["model"]["effort"].as_str().map(str::to_owned),
+                        profile: None,
+                        source_ref: None,
+                    }
+                };
+                orig_seat.available(tx)?;
+                orig_seat
+            } else {
+                profile::selected(tx, &contact.address)?.1
+            };
+            let mut launch = json!(seat);
             launch["appointment"] = json!({"person_id":contact.address.id,"identity":contact.address.identity,
                 "fingerprint":turn["model"]["fingerprint"]});
             Ok(launch)
@@ -10864,5 +10885,68 @@ mod tests {
         assert_eq!(by_name["appointments_total"], 1, "{by_name}");
         assert_eq!(by_name["appointments_in_use"][0]["person_id"], "8382");
         assert_eq!(by_name["appointments_in_use"][0]["profile_id"], "base-p1");
+
+        // 8. Round-3 Codex & Copilot regressions:
+        //    (a) `service_set` checks discovered effort capability (`effort.kind == "none"` rejects `effort: "high"`).
+        //    (b) `split_staffing_batch` preserves `exclude` (and `candidate_ref`) in `remaining_plan`.
+        //    (c) Legacy `[version, seat]` secretary fingerprint upgrades without `personal_model_changed` or session revocation.
+        let svc_eff_rej = run_tool(
+            &mut s,
+            "m67-svc-effort-cap-check",
+            "把总经理模型设为 dup-model 且强度设为 high",
+            "chat_model_config",
+            json!({
+                "action": "service_set",
+                "service_role": "manager",
+                "harness": "pi",
+                "model": "fixture/dup-model",
+                "effort": "high"
+            }),
+        );
+        assert_eq!(svc_eff_rej["state"], "unavailable", "{svc_eff_rej}");
+        assert_eq!(svc_eff_rej["reason"], "effort_unsupported");
+
+        let split_excl = run_tool(
+            &mut s,
+            "m67-split-keep-exclude",
+            "给 alpha 补足 20 人但排除 8382",
+            "chat_staffing",
+            json!({
+                "mode": "fill",
+                "project": "alpha",
+                "count": 20,
+                "exclude": ["8382"],
+                "harness": "pi",
+                "model": "fixture/glm-5.3"
+            }),
+        );
+        assert_eq!(split_excl["state"], "waiting", "{split_excl}");
+        let split_card = requests::inspect(
+            &s.db,
+            &json!({"action": "personal.request", "id": split_excl["request"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            split_card["effect"]["batch_split"]["remaining_plan"]["exclude"],
+            json!(["8382"])
+        );
+        requests::decide(
+            &s.db,
+            &json!({"id": split_excl["request"], "revision": split_excl["revision"], "decision": "deny"}),
+        )
+        .unwrap();
+
+        let sec_contact = address::person(&s.db, &actor).unwrap().address;
+        let (sec_view, sec_seat) = profile::selected(&s.db, &sec_contact).unwrap();
+        let legacy_fp = profile::legacy_secretary_fingerprint(&sec_view, &sec_seat).unwrap();
+        let mut legacy_msg = message(&s.db, "m67-legacy-sec-fp");
+        legacy_msg["fingerprint"] = json!(legacy_fp);
+        begin(&s.db, &legacy_msg).unwrap();
+        launch_round(&s.db, "m67-legacy-sec-fp", Some(0)).unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "m67-legacy-sec-fp", "attempt": 1, "answer": "legacy ok"}),
+        )
+        .unwrap();
     }
 }

@@ -790,6 +790,13 @@ def verify_d6_model_config_lifecycle():
                         service_role="manager",
                         model="fixture/glm-5.4-pro",
                     )
+                if api.step == "cfg_service_self":
+                    return "chat_model_config", dict(
+                        action="service_set",
+                        service_role="secretary",
+                        harness="pi",
+                        model="fixture/glm-5.3-pro",
+                    )
                 return "IDLE"
 
             api = setup_empty_catalog(
@@ -931,6 +938,16 @@ def verify_d6_model_config_lifecycle():
                 assert mgr_seat["model"] == "fixture/glm-5.4-pro"
                 assert mgr_seat["effort"] == "low"
                 assert mgr_seat["source_ref"] == lab.refs["desk"]
+
+                # Updating secretary's OWN service profile completes the active receipt turn on its
+                # original host configuration (`after_session: true`, no `personal_model_changed` abort)!
+                api.step = "cfg_service_self"
+                say(tty, "把秘书自己的模型切到 fixture/glm-5.3-pro，下一会话生效")
+                approve_modal(lab, tty, "更新服务角色配置", "DONE-cfg_service_self")
+                assert (
+                    lab.api("secretary", action="status")["policy"]["secretary"]["model"]
+                    == "fixture/glm-5.3-pro"
+                )
     print("PASS: D6 (O32-O34) verified")
 
 

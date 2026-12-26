@@ -360,10 +360,24 @@ pub(in crate::store::work::personal) fn source_incomplete(
     )
 }
 
+fn canonical_source_key(source_ref: &Value) -> String {
+    if source_ref.is_null() {
+        "host_login".to_owned()
+    } else {
+        format!(
+            "{}:{}:{}",
+            source_ref["kind"].as_str().unwrap_or_default(),
+            source_ref["source_id"].as_str().unwrap_or_default(),
+            source_ref["revision"].as_i64().unwrap_or_default()
+        )
+    }
+}
+
 #[derive(Default)]
 struct VerifiedRuntimeIndex {
     by_profile_rev: BTreeMap<(String, i64), (i64, String)>,
     by_source_model: BTreeMap<(String, String, String), (i64, String)>,
+    profile_sources: BTreeMap<(String, i64), Value>,
 }
 
 impl VerifiedRuntimeIndex {
@@ -373,7 +387,7 @@ impl VerifiedRuntimeIndex {
         profile_id: Option<&str>,
         profile_rev: Option<i64>,
         harness: &str,
-        account: &str,
+        source_ref: &Value,
         model: &str,
         ts: i64,
         run_id: &str,
@@ -392,7 +406,7 @@ impl VerifiedRuntimeIndex {
         }
         let key = (
             harness.to_owned(),
-            people::fold(account),
+            canonical_source_key(source_ref),
             people::fold(model),
         );
         let entry = self
@@ -409,14 +423,18 @@ impl VerifiedRuntimeIndex {
         profile_id: &str,
         rev: i64,
         harness: &str,
-        account: Option<&str>,
+        source_ref: &Value,
         model: Option<&str>,
     ) -> Option<(i64, String)> {
         if let Some(found) = self.by_profile_rev.get(&(profile_id.to_owned(), rev)) {
             return Some(found.clone());
         }
-        if let (Some(acc), Some(m)) = (account, model) {
-            let key = (harness.to_owned(), people::fold(acc), people::fold(m));
+        if let Some(m) = model {
+            let key = (
+                harness.to_owned(),
+                canonical_source_key(source_ref),
+                people::fold(m),
+            );
             if let Some(found) = self.by_source_model.get(&key) {
                 return Some(found.clone());
             }
@@ -427,41 +445,69 @@ impl VerifiedRuntimeIndex {
     fn for_discovered(
         &self,
         harness: &str,
-        account: &str,
+        source_ref: &Value,
         selection: &str,
     ) -> Option<(i64, String)> {
         let key = (
             harness.to_owned(),
-            people::fold(account),
+            canonical_source_key(source_ref),
             people::fold(selection),
         );
         self.by_source_model.get(&key).cloned()
     }
+
+    fn profile_account_alias(
+        &self,
+        platform: &Value,
+        pid: Option<&str>,
+        rev: Option<i64>,
+    ) -> String {
+        if let (Some(id), Some(r)) = (pid, rev) {
+            if let Some(src) = self.profile_sources.get(&(id.to_owned(), r)) {
+                return account_alias(platform, src)
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned();
+            }
+        }
+        "host login".to_owned()
+    }
 }
 
-fn resolve_profile_account_alias(
-    db: &Connection,
-    platform: &Value,
-    pid: Option<&str>,
-    rev: Option<i64>,
-) -> String {
-    if let (Some(id), Some(r)) = (pid, rev) {
-        if let Ok(Some(prof)) = models::lookup_profile(db, id, Some(r)) {
-            let src = json!(prof.source_ref);
-            if let Some(a) = account_alias(platform, &src).as_str() {
-                return a.to_owned();
-            }
-            return String::new();
+fn load_verified_runtime_records(db: &Connection) -> Result<VerifiedRuntimeIndex> {
+    let mut idx = VerifiedRuntimeIndex::default();
+    if database::has_table(db, "model_profiles")? {
+        let mut st = db.prepare("SELECT id, revision, body FROM model_profiles")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let pid: String = r.get(0)?;
+            let rev: i64 = r.get(1)?;
+            let body = stored_json(r.get(2)?)?;
+            idx.profile_sources
+                .insert((pid, rev), body["source_ref"].clone());
         }
     }
-    "host login".to_owned()
-}
-
-fn load_verified_runtime_records(
-    db: &Connection,
-    platform: &Value,
-) -> Result<VerifiedRuntimeIndex> {
-    let mut idx = VerifiedRuntimeIndex::default();
+    let mut live_uids = BTreeSet::new();
+    if database::has_table(db, "project_instances")? {
+        let mut st = db.prepare("SELECT uid FROM project_instances")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            live_uids.insert(r.get::<_, String>(0)?);
+        }
+    }
+    let lookup_src = |map: &BTreeMap<(String, i64), Value>,
+                      pid: Option<&str>,
+                      rev: Option<i64>,
+                      direct_src: &Value|
+     -> Option<Value> {
+        if !direct_src.is_null() {
+            return Some(direct_src.clone());
+        }
+        if let (Some(id), Some(r)) = (pid.filter(|s| !s.is_empty()), rev) {
+            return map.get(&(id.to_owned(), r)).cloned();
+        }
+        Some(Value::Null)
+    };
     if database::has_table(db, "role_observations")? {
         let mut st = db.prepare("SELECT scope,owner,body FROM role_observations")?;
         let mut rows = st.query([])?;
@@ -499,62 +545,66 @@ fn load_verified_runtime_records(
             let Some(ts) = body["observed_ms"].as_i64().filter(|t| *t > 0) else {
                 continue;
             };
-            if !scope.is_empty() && scope != "chat" {
-                let live_uid: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM project_instances WHERE uid=?1)",
-                    [&scope],
-                    |row| row.get(0),
-                )?;
-                if !live_uid {
-                    continue;
-                }
+            if !scope.is_empty() && scope != "chat" && !live_uids.contains(&scope) {
+                continue;
             }
             let pid = body["profile_id"].as_str();
             let prev = body["profile_revision"].as_i64();
-            let acc = resolve_profile_account_alias(db, platform, pid, prev);
+            let Some(src) = lookup_src(&idx.profile_sources, pid, prev, &body["source_ref"]) else {
+                continue;
+            };
             let run_id = body["run"].as_str().unwrap_or("role_session");
             let effective_model = req_model.unwrap_or(actual);
-            idx.note(pid, prev, h, &acc, effective_model, ts, run_id);
+            idx.note(pid, prev, h, &src, effective_model, ts, run_id);
             if effective_model != actual {
-                idx.note(pid, prev, h, &acc, actual, ts, run_id);
+                idx.note(pid, prev, h, &src, actual, ts, run_id);
             }
         }
     }
     if database::has_table(db, "work_runs")? && database::has_table(db, "run_environments")? {
         let mut st = db.prepare(
-            "SELECT w.id, coalesce(w.ended_ms, w.started_ms), e.claim, e.session
+            "SELECT max(w.id),
+                    max(coalesce(w.ended_ms, w.started_ms)),
+                    e.claim->>'harness',
+                    e.claim->>'requested_model',
+                    e.session->>'model',
+                    e.session->>'effort_status',
+                    e.session->>'sent_effort',
+                    e.session->>'effort',
+                    e.claim->>'profile_id',
+                    e.claim->>'profile_revision',
+                    json_extract(e.claim, '$.source_ref')
              FROM work_runs w
              JOIN run_environments e ON e.run=w.id
              JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
              JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
-             WHERE e.session IS NOT NULL",
+             WHERE e.session IS NOT NULL
+             GROUP BY 3, 4, 5, 6, 7, 8, 9, 10, 11",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             let run_id: String = r.get(0)?;
             let ts: i64 = r.get(1)?;
-            let claim = stored_json(r.get(2)?)?;
-            let sess = stored_json(r.get(3)?)?;
-            let Some(actual) = sess["model"].as_str().filter(|s| !s.is_empty()) else {
+            let h: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+            let req_model: Option<String> = r.get(3)?;
+            let Some(actual) = r.get::<_, Option<String>>(4)?.filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if matches!(
-                sess["effort_status"].as_str(),
-                Some("mismatch" | "rejected")
-            ) {
+            let eff_status: Option<String> = r.get(5)?;
+            if matches!(eff_status.as_deref(), Some("mismatch" | "rejected")) {
                 continue;
             }
-            let h = claim["harness"].as_str().unwrap_or_default();
-            let req_model = claim["requested_model"].as_str();
-            let matched_model = match req_model {
+            let sent_eff: Option<String> = r.get(6)?;
+            let rep_eff: Option<String> = r.get(7)?;
+            let matched_model = match req_model.as_deref() {
                 None => true,
                 Some(expected) if expected == actual => true,
                 Some(expected) if h == "pi" => {
                     expected.rsplit_once(':').is_some_and(|(base, lvl)| {
                         base == actual
-                            && sess["sent_effort"].as_str() == Some(lvl)
-                            && sess["effort"].as_str() == Some(lvl)
-                            && sess["effort_status"].as_str() == Some("verified")
+                            && sent_eff.as_deref() == Some(lvl)
+                            && rep_eff.as_deref() == Some(lvl)
+                            && eff_status.as_deref() == Some("verified")
                     })
                 }
                 _ => false,
@@ -562,20 +612,19 @@ fn load_verified_runtime_records(
             if !matched_model {
                 continue;
             }
-            let pid = claim["profile_id"].as_str();
-            let prev = claim["profile_revision"].as_i64();
-            let acc = if !claim["source_ref"].is_null() {
-                account_alias(platform, &claim["source_ref"])
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned()
-            } else {
-                resolve_profile_account_alias(db, platform, pid, prev)
+            let pid: Option<String> = r.get(8)?;
+            let prev: Option<i64> = r.get(9)?;
+            let raw_src: Value = r
+                .get::<_, Option<String>>(10)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or(Value::Null);
+            let Some(src) = lookup_src(&idx.profile_sources, pid.as_deref(), prev, &raw_src) else {
+                continue;
             };
-            let effective_model = req_model.unwrap_or(actual);
-            idx.note(pid, prev, h, &acc, effective_model, ts, &run_id);
+            let effective_model = req_model.as_deref().unwrap_or(&actual);
+            idx.note(pid.as_deref(), prev, &h, &src, effective_model, ts, &run_id);
             if effective_model != actual {
-                idx.note(pid, prev, h, &acc, actual, ts, &run_id);
+                idx.note(pid.as_deref(), prev, &h, &src, &actual, ts, &run_id);
             }
         }
     }
@@ -645,7 +694,7 @@ impl Call<'_> {
                 .filter_map(|p| p["profile_id"].as_str().map(str::to_owned))
                 .collect()
         });
-        let verified_idx = load_verified_runtime_records(self.db, platform)?;
+        let verified_idx = load_verified_runtime_records(self.db)?;
         let mut max_verified_ms: Option<i64> = None;
         let mut bump_verified = |t: Option<i64>| {
             if let Some(ts) = t {
@@ -682,7 +731,7 @@ impl Call<'_> {
                 && source_still_available(platform, h, &p["source_ref"]);
             let rev = p["revision"].as_i64().unwrap_or(1);
             let ver_rec =
-                verified_idx.for_profile(pid, rev, h, alias.as_str(), p["model"].as_str());
+                verified_idx.for_profile(pid, rev, h, &p["source_ref"], p["model"].as_str());
             let v_ms = ver_rec.as_ref().map(|(ts, _)| *ts);
             bump_verified(v_ms);
             let row = json!({
@@ -744,7 +793,7 @@ impl Call<'_> {
                         continue;
                     }
                 }
-                let seat_acc = resolve_profile_account_alias(self.db, platform, prof_id, prof_rev);
+                let seat_acc = verified_idx.profile_account_alias(platform, prof_id, prof_rev);
                 if let Some(want_acc) = account_filter {
                     if seat_acc.is_empty() || people::fold(&seat_acc) != people::fold(want_acc) {
                         continue;
@@ -941,7 +990,7 @@ impl Call<'_> {
                     let effort_cap = &m["effort"];
                     let cref =
                         candidate_ref(self.session(), h, source_ref, selection, effort_filter);
-                    let m_ver = verified_idx.for_discovered(h, alias, selection);
+                    let m_ver = verified_idx.for_discovered(h, source_ref, selection);
                     let m_v_ms = m_ver.as_ref().map(|(ts, _)| *ts);
                     bump_verified(m_v_ms);
                     if let Some(ts) = m_v_ms {
@@ -1259,6 +1308,7 @@ impl Call<'_> {
                         if let Some(obs) = obj.get_mut("observed").and_then(Value::as_object_mut) {
                             obs.remove("observed_ms");
                             obs.remove("prior_observed_ms");
+                            obs.remove("observed_run");
                         }
                         if let Some(ms) = obj.get_mut("models").and_then(Value::as_array_mut) {
                             for m in ms {
@@ -1492,8 +1542,14 @@ impl Call<'_> {
             },
         });
         if let Some(refs) = profile_references {
-            result["profile_references"] = json!(refs);
-            result["profile_references_total"] = json!(refs.len());
+            const MAX_INLINE_REFS: usize = 32;
+            let total_refs = refs.len();
+            let bounded_refs: Vec<Value> = refs.into_iter().take(MAX_INLINE_REFS).collect();
+            result["profile_references"] = json!(bounded_refs);
+            result["profile_references_total"] = json!(total_refs);
+            if total_refs > MAX_INLINE_REFS {
+                result["profile_references_truncated"] = json!(true);
+            }
         }
         if omitted_targets > 0 {
             result["omitted_targets"] = json!(omitted_targets);
@@ -1731,25 +1787,32 @@ fn budget_models_response(
 ) {
     const MAX_PAYLOAD_BYTES: usize = 20_480;
     if result.to_string().len() > MAX_PAYLOAD_BYTES {
-        // 1. Trim non-matched tail entries from the largest discoverable_models sources first.
+        // 1. Trim discoverable_models strictly from the global tail (last non-empty source)
+        //    so the returned models always form a contiguous prefix `[disc_offset .. disc_end)`.
         loop {
             if result.to_string().len() <= MAX_PAYLOAD_BYTES {
                 break;
             }
-            let largest = result["discoverable_models"]
+            let total_shown: usize = result["discoverable_models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| s["models"].as_array().map_or(0, Vec::len))
+                .sum();
+            if total_shown <= 1 {
+                break;
+            }
+            let tail_src_idx = result["discoverable_models"]
                 .as_array()
                 .and_then(|sources| {
                     sources
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, s)| {
-                            let len = s["models"].as_array().map_or(0, Vec::len);
-                            (len > 1).then_some((len, i))
-                        })
-                        .max()
-                        .map(|(_, i)| i)
+                        .rev()
+                        .find(|(_, s)| s["models"].as_array().is_some_and(|m| !m.is_empty()))
+                        .map(|(i, _)| i)
                 });
-            let Some(idx) = largest else {
+            let Some(idx) = tail_src_idx else {
                 break;
             };
             if let Some(src) = result["discoverable_models"]
@@ -1757,13 +1820,29 @@ fn budget_models_response(
                 .and_then(|arr| arr.get_mut(idx))
             {
                 if let Some(models) = src["models"].as_array_mut() {
-                    let drop_n = (models.len() / 2).max(1);
-                    let keep = models.len().saturating_sub(drop_n).max(1);
-                    let dropped = models.len().saturating_sub(keep);
+                    let max_can_drop = total_shown.saturating_sub(1);
+                    let drop_n = (models.len() / 2)
+                        .max(1)
+                        .min(models.len())
+                        .min(max_can_drop);
+                    let keep = models.len().saturating_sub(drop_n);
                     models.truncate(keep);
                     let prev_omitted = src["omitted_models"].as_u64().unwrap_or(0);
-                    src["omitted_models"] = json!(prev_omitted + dropped as u64);
+                    src["omitted_models"] = json!(prev_omitted + drop_n as u64);
                 }
+            }
+        }
+        // 1b. Trim inline profile_references if still over budget (preserving profile_references_total).
+        if result.to_string().len() > MAX_PAYLOAD_BYTES && result["profile_references"].is_array() {
+            while result.to_string().len() > MAX_PAYLOAD_BYTES {
+                let can_pop = result["profile_references"]
+                    .as_array()
+                    .is_some_and(|a| a.len() > 1);
+                if !can_pop {
+                    break;
+                }
+                result["profile_references"].as_array_mut().unwrap().pop();
+                result["profile_references_truncated"] = json!(true);
             }
         }
         // 2. Next trim appointments_in_use if still over budget.

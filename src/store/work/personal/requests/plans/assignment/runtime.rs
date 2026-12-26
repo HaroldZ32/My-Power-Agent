@@ -227,8 +227,7 @@ fn resolve_model_on_source(
         if entry["harness"].as_str() != Some(harness) {
             continue;
         }
-        let entry_acc = entry["alias"].as_str().unwrap_or("host login");
-        if people::fold(entry_acc) != people::fold(account) && &entry["source_ref"] != source_ref {
+        if &entry["source_ref"] != source_ref {
             continue;
         }
         if let Some(err) = entry["error"].as_str() {
@@ -664,7 +663,35 @@ pub(super) fn preview(
                             choices,
                         );
                     }
-                    let s = matched_sources[0];
+                    let selected_src = if let Some(cur_match) = matched_sources
+                        .iter()
+                        .copied()
+                        .find(|s| s["source_ref"] == current["source_ref"])
+                    {
+                        cur_match
+                    } else {
+                        let distinct_ids: BTreeSet<&str> = matched_sources
+                            .iter()
+                            .filter_map(|s| s["source_ref"]["source_id"].as_str())
+                            .collect();
+                        if distinct_ids.len() > 1 {
+                            return clarify(
+                                "Multiple accounts share that alias; choose a specific profile · 存在同名账号来源，请选择具体模型实例",
+                                available_account_choices_for_harness(
+                                    &catalog,
+                                    env,
+                                    &target_harness,
+                                    snapshot,
+                                ),
+                            );
+                        }
+                        matched_sources
+                            .iter()
+                            .copied()
+                            .max_by_key(|s| s["source_ref"]["revision"].as_i64().unwrap_or(0))
+                            .unwrap_or(matched_sources[0])
+                    };
+                    let s = selected_src;
                     if snapshot && target_harness == "agy" && s["source_ref"]["kind"] == "agy-oauth"
                     {
                         return Ok(Preview::Unavailable("scene_unsupported"));
@@ -753,12 +780,22 @@ pub(super) fn preview(
             FieldSpec::Unspecified => base_model.clone(),
             FieldSpec::ResetDefault => None,
             FieldSpec::Explicit(raw_q) => {
+                let wanted_eff_for_saved = match effort_spec {
+                    FieldSpec::ResetDefault => None,
+                    FieldSpec::Explicit(eff) => Some(eff),
+                    FieldSpec::Unspecified => base_effort.as_deref(),
+                };
                 let exact_saved_on_same_source = entries(&catalog["profiles"]).iter().any(|v| {
                     v["disabled"] != true
                         && v["harness"].as_str() == Some(target_harness.as_str())
                         && v["source_ref"] == target_source_ref
                         && v["model"].as_str() == Some(raw_q)
+                        && (wanted_eff_for_saved.is_none()
+                            || v["effort"].as_str() == wanted_eff_for_saved)
                 });
+                let unchanged_base_with_effort = base_model.as_deref() == Some(raw_q)
+                    && (wanted_eff_for_saved.is_none()
+                        || wanted_eff_for_saved == base_effort.as_deref());
                 let approved_on_executing = if executing_without_disc
                     && is_installed(env, &target_harness)
                     && source_still_available(env, &target_harness, &target_source_ref)
@@ -774,7 +811,7 @@ pub(super) fn preview(
                 } else {
                     None
                 };
-                if base_model.as_deref() == Some(raw_q) || exact_saved_on_same_source {
+                if unchanged_base_with_effort || exact_saved_on_same_source {
                     Some(raw_q.to_owned())
                 } else if let Some(approved_sel) = approved_on_executing {
                     Some(approved_sel)

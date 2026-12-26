@@ -1369,30 +1369,30 @@ impl Call<'_> {
             candidates.sort_by_key(|p| p["availability"] != "idle");
             let cand_rev = sha256_hex(
                 &json!([
-                    "cand_v1",
+                    "cand_v2",
                     project,
                     resource["instance"],
-                    &availability["observation"],
+                    board.version,
                     &candidates
                 ])
                 .to_string(),
             );
             let team_rev = sha256_hex(
                 &json!([
-                    "team_v1",
+                    "team_v2",
                     project,
                     resource["instance"],
-                    &availability["observation"],
+                    board.version,
                     &already_on_team
                 ])
                 .to_string(),
             );
             let inelig_rev = sha256_hex(
                 &json!([
-                    "inelig_v1",
+                    "inelig_v2",
                     project,
                     resource["instance"],
-                    &availability["observation"],
+                    board.version,
                     &ineligible
                 ])
                 .to_string(),

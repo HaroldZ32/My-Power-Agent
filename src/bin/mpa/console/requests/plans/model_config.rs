@@ -103,6 +103,14 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                         .map(view::visible)
                         .unwrap_or_else(|| tr("default", "默认").into()),
                 ));
+            } else if e["target"]["project"].is_string() {
+                lines.push(format!(
+                    "  → {}",
+                    tr(
+                        "Fallback to organization or host default",
+                        "恢复组织全局或宿主默认继承"
+                    )
+                ));
             } else {
                 lines.push(format!(
                     "  → {}",
@@ -243,13 +251,28 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         )
         .into(),
     );
-    lines.push(
+    let t = &e["target"];
+    lines.push(if t["automatic"] == true {
+        tr(
+            "Existing scheduling may run paid work",
+            "已有自动调度可能触发付费运行",
+        )
+        .into()
+    } else if t["grant"].is_object() {
+        format!(
+            "{} {} · {} {}",
+            tr("Existing goal grant", "已有单目标授权"),
+            label(&t["grant"]["goal"]),
+            tr("remaining runs", "剩余运行次数"),
+            t["grant"]["remaining"]
+        )
+    } else {
         tr(
             "No new execution grant · 0 runs",
             "不新增执行授权 · 0 次工程运行",
         )
-        .into(),
-    );
+        .into()
+    });
 }
 
 pub(super) fn receipt(v: &Value) -> String {

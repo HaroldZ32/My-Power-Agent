@@ -495,8 +495,10 @@ impl ControlPlaneHandle {
         let version = status["version"].as_i64();
         let turn_key = context["personal_turn"].clone();
         let turn_attempt = context["personal_attempt"].clone();
+        let preserve_turn_seat =
+            role == ServiceRole::Secretary && context["preserve_original_turn_seat"] == true;
         let resolve_role = || async {
-            if role == ServiceRole::Personal {
+            if role == ServiceRole::Personal || preserve_turn_seat {
                 let mut req = json!({"action":"personal.live","request_id":turn_key});
                 if turn_attempt.is_number() {
                     req["attempt"] = turn_attempt.clone();
@@ -599,6 +601,7 @@ impl ControlPlaneHandle {
         let mut wire_context = context.clone();
         if let Some(obj) = wire_context.as_object_mut() {
             obj.remove("personal_attempt");
+            obj.remove("preserve_original_turn_seat");
         }
         let spec=SessionSpec{
             session_id:sid.clone(),role:HostRole::Captain,subagent_role:None,model:profile.model,effort:config.effort.clone(),
@@ -703,7 +706,7 @@ impl ControlPlaneHandle {
             }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
-            if opened.is_ok() || probe.is_some_and(|p| p.observed()) {
+            if !preserve_turn_seat && (opened.is_ok() || probe.is_some_and(|p| p.observed())) {
                 let _ = self
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,

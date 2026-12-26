@@ -41,17 +41,32 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     plans::initialize(db)
 }
 
-pub(super) fn session(db: &Connection, identity: &str, model: &Value) -> Result<String> {
+pub(super) fn session_with_seat(
+    db: &Connection,
+    identity: &str,
+    model: &Value,
+    seat: &Seat,
+) -> Result<String> {
     let fp = field(model, "fingerprint")?;
-    if let Some(id) = db
+    if let Some((id, saved_fp)) = db
         .query_row(
-            "SELECT session FROM chat_sessions WHERE identity=? AND fingerprint=?",
-            params![identity, fp],
-            |r| r.get::<_, String>(0),
+            "SELECT session, fingerprint FROM chat_sessions WHERE identity=?",
+            [identity],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()?
     {
-        return Ok(id);
+        if saved_fp == fp {
+            return Ok(id);
+        }
+        if profile::legacy_secretary_fingerprint(model, seat).as_deref() == Some(saved_fp.as_str())
+        {
+            db.execute(
+                "UPDATE chat_sessions SET fingerprint=?1 WHERE identity=?2",
+                params![fp, identity],
+            )?;
+            return Ok(id);
+        }
     }
     revoke_identity(db, identity)?;
     let id = mint_random_hex(16)?;
@@ -62,13 +77,58 @@ pub(super) fn session(db: &Connection, identity: &str, model: &Value) -> Result<
     Ok(id)
 }
 
-pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
-    let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE identity=? AND session=? AND fingerprint=?)",
-        params![field(&turn["to"],"identity")?,field(turn,"session")?,field(&turn["model"],"fingerprint")?],|r|r.get(0))?;
-    if !valid {
-        return conflict("chat_session_revoked");
+pub(super) fn turn_approved_own_secretary_switch(db: &Connection, turn: &Value) -> Result<bool> {
+    let Some(turn_id) = turn["request_id"].as_str() else {
+        return Ok(false);
+    };
+    if !database::has_table(db, "chat_requests")? {
+        return Ok(false);
     }
-    Ok(())
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM chat_requests
+           WHERE turn=?1 AND kind='plan' AND state='done'
+             AND body->'effect'->>'kind'='model_config'
+             AND body->'effect'->>'action'='service_set'
+             AND body->'effect'->>'service_role'='secretary'
+         )",
+        [turn_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
+    let identity = field(&turn["to"], "identity")?;
+    let want_sess = field(turn, "session")?;
+    let turn_fp = field(&turn["model"], "fingerprint")?;
+    let Some(saved_fp): Option<String> = db
+        .query_row(
+            "SELECT fingerprint FROM chat_sessions WHERE identity=?1 AND session=?2",
+            params![identity, want_sess],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return conflict("chat_session_revoked");
+    };
+    if saved_fp == turn_fp {
+        return Ok(());
+    }
+    if turn["model"]["origin"] == "secretary" {
+        let addr: address::Address = serde_json::from_value(turn["to"].clone())
+            .map_err(|_| Error::Request("invalid_contact".into()))?;
+        if let Ok((selected, seat)) = profile::selected(db, &addr) {
+            if selected["fingerprint"].as_str() == Some(saved_fp.as_str())
+                && profile::fingerprint_matches(&selected, &seat, turn_fp)
+            {
+                return Ok(());
+            }
+        }
+        if turn_approved_own_secretary_switch(db, turn)? {
+            return Ok(());
+        }
+    }
+    conflict("chat_session_revoked")
 }
 
 fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {

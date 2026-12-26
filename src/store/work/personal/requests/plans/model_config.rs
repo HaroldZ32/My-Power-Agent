@@ -129,19 +129,44 @@ fn resolve_source_by_alias(
             s["alias"].as_str().unwrap_or(acc).to_owned(),
         ))),
         [] => Ok(Err(Preview::Unavailable("model_source_unavailable"))),
-        _ => Ok(Err(clarify(
-            "Multiple matching accounts; choose exact account · 存在多个匹配账号，请选择具体账号",
-            matched
+        many => {
+            if let Some(fb) = fallback_source.filter(|v| !v.is_null()) {
+                if let Some(cur) = many.iter().copied().find(|s| &s["source_ref"] == fb) {
+                    return Ok(Ok((
+                        cur["source_ref"].clone(),
+                        cur["alias"].as_str().unwrap_or(acc).to_owned(),
+                    )));
+                }
+            }
+            let distinct_ids: BTreeSet<&str> = many
                 .iter()
-                .map(|s| {
-                    format!(
-                        "{} · {}",
-                        s["alias"].as_str().unwrap_or_default(),
-                        s["harness"].as_str().unwrap_or_default()
-                    )
-                })
-                .collect(),
-        )?)),
+                .filter_map(|s| s["source_ref"]["source_id"].as_str())
+                .collect();
+            if distinct_ids.len() == 1 {
+                let latest = many
+                    .iter()
+                    .copied()
+                    .max_by_key(|s| s["source_ref"]["revision"].as_i64().unwrap_or(0))
+                    .unwrap_or(many[0]);
+                return Ok(Ok((
+                    latest["source_ref"].clone(),
+                    latest["alias"].as_str().unwrap_or(acc).to_owned(),
+                )));
+            }
+            Ok(Err(clarify(
+                "Multiple matching accounts; choose exact account · 存在多个匹配账号，请选择具体账号",
+                matched
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{} · {}",
+                            s["alias"].as_str().unwrap_or_default(),
+                            s["harness"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect(),
+            )?))
+        }
     }
 }
 
@@ -186,8 +211,7 @@ fn verify_or_match_model(
         if entry["harness"].as_str() != Some(harness) {
             continue;
         }
-        let entry_acc = entry["alias"].as_str().unwrap_or("host login");
-        if people::fold(entry_acc) != people::fold(account) && &entry["source_ref"] != source_ref {
+        if &entry["source_ref"] != source_ref {
             continue;
         }
         if let Some(err) = entry["error"].as_str() {
@@ -1476,6 +1500,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         (Value::Null, "host login".to_owned(), false)
                     };
 
+                    let mut disc_cap: Option<Value> = None;
                     let next_m: Option<String> = if flag(a, "reset_model")? {
                         None
                     } else if let Some(raw_m) = a
@@ -1511,7 +1536,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 role,
                                 "service",
                             )? {
-                                Ok((sel, _)) => Some(sel),
+                                Ok((sel, cap)) => {
+                                    disc_cap = Some(cap);
+                                    Some(sel)
+                                }
                                 Err(stop) => return Ok(stop),
                             }
                         }
@@ -1520,6 +1548,30 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     } else {
                         None
                     };
+
+                    if disc_cap.is_none()
+                        && !executing_without_disc
+                        && !flag(a, "reset_effort")?
+                        && a.get("effort")
+                            .filter(|v| !v.is_null())
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| people::fold(s.trim()) != "default")
+                    {
+                        if let Some(ref cur_m) = next_m {
+                            match verify_or_match_model(
+                                env,
+                                &h,
+                                &target_account,
+                                &target_source_ref,
+                                cur_m,
+                                role,
+                                "service",
+                            )? {
+                                Ok((_, cap)) => disc_cap = Some(cap),
+                                Err(stop) => return Ok(stop),
+                            }
+                        }
+                    }
 
                     let next_eff: Option<String> = if flag(a, "reset_effort")? {
                         None
@@ -1536,12 +1588,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             if models::effort(&h, next_m.as_deref(), &json!(e_str)).is_err() {
                                 return Ok(Preview::Unavailable("effort_unsupported"));
                             }
+                            if let Some(ref cap) = disc_cap {
+                                if check_effort(&h, Some(e_str), cap) == EffortCheck::Unsupported {
+                                    return Ok(Preview::Unavailable("effort_unsupported"));
+                                }
+                            }
                             Some(e_str.to_owned())
                         }
                     } else if let Some(old_e) = old_seat["effort"].as_str() {
-                        if next_m.is_some()
-                            && models::effort(&h, next_m.as_deref(), &json!(old_e)).is_ok()
-                        {
+                        let enc_ok = next_m.is_some()
+                            && models::effort(&h, next_m.as_deref(), &json!(old_e)).is_ok();
+                        let disc_ok = disc_cap.as_ref().is_none_or(|cap| {
+                            check_effort(&h, Some(old_e), cap) != EffortCheck::Unsupported
+                        });
+                        if enc_ok && disc_ok {
                             Some(old_e.to_owned())
                         } else {
                             return Ok(Preview::Unavailable("reselect_effort"));

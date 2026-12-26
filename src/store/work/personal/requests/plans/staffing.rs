@@ -1125,6 +1125,16 @@ fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Op
     let rem_names = raw.names[take_names..].to_vec();
     let (batch_positions, rem_positions) = if raw.positions.is_empty() {
         (Vec::new(), Vec::new())
+    } else if raw.mode == "mixed" {
+        let total_people = raw.people.len().min(raw.positions.len());
+        let transfer_pos = &raw.positions[..total_people];
+        let hire_pos = &raw.positions[total_people..];
+        let take_hire_pos = hire_slots.min(hire_pos.len());
+        let mut bp = transfer_pos[..take_people.min(transfer_pos.len())].to_vec();
+        bp.extend_from_slice(&hire_pos[..take_hire_pos]);
+        let mut rp = transfer_pos[take_people.min(transfer_pos.len())..].to_vec();
+        rp.extend_from_slice(&hire_pos[take_hire_pos..]);
+        (bp, rp)
     } else {
         (raw.positions[..n].to_vec(), raw.positions[n..].to_vec())
     };
@@ -1162,6 +1172,7 @@ fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Op
             "project": raw.project,
             "count": rem_count,
             "people": rem_people,
+            "exclude": raw.exclude.clone(),
             "names": rem_names,
             "positions": rem_positions,
             "position": raw.position,
@@ -1170,6 +1181,7 @@ fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Op
             "model": raw.model,
             "effort": raw.effort,
             "account": raw.account,
+            "candidate_ref": raw.candidate_ref.clone(),
             "group": raw.group,
         }
     });
@@ -1195,6 +1207,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         if let Some(imp_proj) = call.turn["continuation"]["result"]["project"].as_str() {
             raw_input.project = Some(imp_proj.to_owned());
         }
+    }
+    if raw_input.choice_list_version.is_some()
+        && raw_input.candidate_ref.is_none()
+        && !raw_input.choose_model
+    {
+        return invalid("candidate_ref_required_for_choice_list_version");
     }
     let requested_total = raw_input.count()?;
     let (input, n, mut batch_split) = split_staffing_batch(raw_input, requested_total);

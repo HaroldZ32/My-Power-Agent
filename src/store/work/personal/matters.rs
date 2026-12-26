@@ -1650,9 +1650,9 @@ fn active_choice_list_options(
     if !database::has_table(db, "chat_requests")? || want_lv.trim().is_empty() {
         return Ok(None);
     }
-    let Some((q_id, q_state, q_expires, q_body_raw)) = db
+    let Some((q_id, q_state, q_expires, q_body_raw, q_decision_raw)) = db
         .query_row(
-            "SELECT id, state, expires_ms, body
+            "SELECT id, state, expires_ms, body, decision
              FROM chat_requests
              WHERE identity=?1 AND session=?2 AND kind='question'
                AND body->>'tool'=?3
@@ -1666,6 +1666,7 @@ fn active_choice_list_options(
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -1704,26 +1705,41 @@ fn active_choice_list_options(
         return Ok(None);
     }
     let q_body: Value = decode(q_body_raw)?;
-    if let Some(opts) = q_body["choice_options"].as_array() {
-        return Ok(Some(opts.clone()));
-    }
-    if database::has_table(db, "chat_open_matters")? {
-        if let Some(matter) = db
-            .query_row(
-                &format!(
-                    "{SELECT_MATTER} WHERE request_id=?1 AND state IN ('open','waiting_decision') LIMIT 1"
-                ),
-                [&q_id],
-                row_to_json,
-            )
-            .optional()?
-        {
-            if let Some(opts) = matter["option_order"].as_array() {
-                return Ok(Some(opts.clone()));
+    let full_opts = if let Some(opts) = q_body["choice_options"].as_array() {
+        Some(opts.clone())
+    } else if database::has_table(db, "chat_open_matters")? {
+        db.query_row(
+            &format!(
+                "{SELECT_MATTER} WHERE request_id=?1 AND state IN ('open','waiting_decision') LIMIT 1"
+            ),
+            [&q_id],
+            row_to_json,
+        )
+        .optional()?
+        .and_then(|matter| matter["option_order"].as_array().cloned())
+    } else {
+        None
+    };
+    let Some(opts) = full_opts else {
+        return Ok(None);
+    };
+    if q_state == "answered" {
+        if let Some(raw_dec) = q_decision_raw {
+            let dec: Value = decode(raw_dec)?;
+            if let Some(picked_indices) = dec["choices"].as_array().filter(|a| !a.is_empty()) {
+                let mut picked_opts = Vec::new();
+                for idx_val in picked_indices {
+                    if let Some(idx) = idx_val.as_u64() {
+                        if let Some(opt) = opts.get(idx.saturating_sub(1) as usize) {
+                            picked_opts.push(opt.clone());
+                        }
+                    }
+                }
+                return Ok(Some(picked_opts));
             }
         }
     }
-    Ok(None)
+    Ok(Some(opts))
 }
 
 pub(super) fn pending_draft_request_id(

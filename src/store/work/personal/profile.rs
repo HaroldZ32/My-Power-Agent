@@ -68,6 +68,23 @@ pub(in crate::store::work) fn selected(
     Ok((view, seat))
 }
 
+pub(in crate::store::work) fn legacy_secretary_fingerprint(
+    selected: &Value,
+    seat: &Seat,
+) -> Option<String> {
+    (selected["origin"] == "secretary")
+        .then(|| sha256_hex(&json!([selected["version"], seat]).to_string()))
+}
+
+pub(in crate::store::work) fn fingerprint_matches(
+    selected: &Value,
+    seat: &Seat,
+    candidate_fp: &str,
+) -> bool {
+    selected["fingerprint"].as_str() == Some(candidate_fp)
+        || legacy_secretary_fingerprint(selected, seat).as_deref() == Some(candidate_fp)
+}
+
 pub(super) fn describe(db: &Connection, address: &address::Address) -> Result<Value> {
     if address.id == secretary_id(db)? {
         return match roles::service_seat(db, "secretary") {
