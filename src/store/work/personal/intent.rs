@@ -1315,7 +1315,8 @@ mod tests {
     fn bounded_read_only_investigations_do_not_authorize_other_work() {
         let mut turn = json!({"prompt":"先查哪种输入会失败，别改代码，最多三次。"});
         let args = json!({"action":"create","dispatch":"run","max_calls":3});
-        let check = |t, a| check_turn_allows_tool_proposal(t, "chat_goal", a, Some("demo"));
+        let check =
+            |t: &Value, a: &Value| check_turn_allows_tool_proposal(t, "chat_goal", a, Some("demo"));
         assert_eq!(check(&turn, &args), None);
         assert!(check_turn_allows_tool_proposal(&turn, "chat_staffing", &args, None).is_some());
         for (field, value) in [
