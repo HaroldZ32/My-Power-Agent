@@ -843,6 +843,27 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "remind",
             ],
         ),
+        "chat_governance" => has_any(
+            clause,
+            &[
+                "关系",
+                "授权",
+                "撤权",
+                "问题",
+                "知识",
+                "发布",
+                "审核",
+                "归档",
+                "relation",
+                "grant",
+                "revoke",
+                "issue",
+                "knowledge",
+                "publish",
+                "review",
+                "archive",
+            ],
+        ),
         "chat_group" => has_any(
             clause,
             &[
@@ -1042,6 +1063,9 @@ pub(super) fn check_turn_allows_tool_proposal(
         "recipient",
         "meeting",
         "delivery",
+        "provider",
+        "relation",
+        "id",
     ] {
         if let Some(val) = args[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !candidate_targets.contains(&val) {
@@ -1104,6 +1128,14 @@ pub(super) fn check_turn_allows_tool_proposal(
     }
     let holds_run = turn_holds_execution(turn);
     if holds_run {
+        if tool == "chat_governance"
+            && matches!(
+                args["action"].as_str(),
+                Some("issue_authorize" | "issue_bind" | "issue_verify" | "issue_deliver")
+            )
+        {
+            return Some(TurnDisposition::ExplicitHold);
+        }
         if tool == "chat_message" && (args["immediate"] == true || args["audience"] == "project") {
             return Some(TurnDisposition::ExplicitHold);
         }

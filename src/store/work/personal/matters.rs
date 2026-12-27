@@ -60,6 +60,7 @@ fn kind_from_tool(tool: &str) -> &'static str {
         "chat_staffing" => "staffing",
         "chat_assignment" => "assignment",
         "chat_person" => "person",
+        "chat_governance" => "governance",
         "chat_group" => "group_plan",
         "chat_briefing" => "briefing",
         "chat_model_config" => "model_config",

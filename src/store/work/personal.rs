@@ -1284,6 +1284,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    mod governance;
     use super::*;
     mod briefing_tests;
 

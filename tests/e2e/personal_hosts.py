@@ -19,6 +19,7 @@ PERSONAL_TOOLS = (
     "chat_assignment",
     "chat_person",
     "chat_briefing",
+    "chat_governance",
     "chat_group",
     "chat_model_config",
     "chat_import",

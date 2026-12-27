@@ -1346,6 +1346,9 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "profile",
             "turn",
             "target_revision",
+            "object_id",
+            "knowledge_state",
+            "relation",
             "group",
         ],
         "chat_staffing" => &[
@@ -1430,6 +1433,9 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "order_id",
             "briefing_id",
             "version",
+        ],
+        "chat_governance" => &[
+            "action", "project", "provider", "relation", "id", "round", "serial", "revision",
         ],
         "chat_group" => &[
             "action",
@@ -1907,6 +1913,13 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         let call = call()?;
         call.can_read(&r["resource"])?;
         secretary::briefing::verify_chat_scope(db, &turn["continuation"])?;
+        if r["resource"]["view"]
+            .as_str()
+            .is_some_and(lookup::governance::supports)
+            && !lookup::fresh_for_turn(db, &r["resource"], &turn["continuation"], None)?
+        {
+            return conflict("project_facts_changed");
+        }
         if r["resource"]["view"] == "coordination" {
             let current = director::coordination::owner::snapshot(db)?;
             if turn["continuation"]["version"] != sha256_hex(&current["conflicts"].to_string()) {
