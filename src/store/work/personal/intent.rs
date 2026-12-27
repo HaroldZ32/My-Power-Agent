@@ -445,6 +445,21 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
     has_any(clause, POS_ZH) || has_any(clause, POS_EN)
 }
 
+// A request to reduce the user's repetitive input does not retract a
+// separate project brief. Match a complete clause so an actual stop, edit
+// or condition cannot disappear along with a preference.
+fn asks_for_less_input(clause: &str) -> bool {
+    let clause = clause.trim_end_matches(['啊', '呀', '吧']);
+    let clause = clause.strip_prefix("请").unwrap_or(clause);
+    let clause = clause.strip_prefix("尽量").unwrap_or(clause);
+    ["别让我", "不要让我", "不用让我"].iter().any(|prefix| {
+        matches!(
+            clause.strip_prefix(prefix),
+            Some("来回操作" | "反复操作" | "重复操作" | "多次操作")
+        )
+    })
+}
+
 pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
@@ -455,7 +470,31 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
     let (outer, quoted) = split_quoted_spans(trimmed);
     let outer_lower = outer.to_lowercase();
-    let clauses = split_clauses(&outer_lower);
+    let mut clauses = split_clauses(&outer_lower);
+    let project_request = clauses.iter().any(|c| {
+        let subject = c.strip_prefix("请").unwrap_or(c);
+        let subject = subject
+            .strip_prefix("帮我")
+            .or_else(|| subject.strip_prefix("让他"))
+            .or_else(|| subject.strip_prefix("让她"))
+            .unwrap_or(subject);
+        let verb = subject.strip_prefix("从零").unwrap_or(subject);
+        !clause_has_explicit_hold(c)
+            && ["建个", "建一个", "做个", "做一个"]
+                .iter()
+                .any(|v| verb.starts_with(v))
+            && (verb.ends_with("项目") || verb.ends_with("工程"))
+    });
+    if project_request
+        && quoted.is_empty()
+        && !has_any(
+            &outer_lower,
+            &["如果", "假设", "假如", "要是", "万一", "的话"],
+        )
+        && !outer_lower.contains(['?', '？'])
+    {
+        clauses.retain(|c| !asks_for_less_input(c));
+    }
     let mut signals = Vec::new();
 
     let has_strict_readonly_meta = clauses.iter().any(|c| clause_has_strict_readonly_meta(c));
@@ -1404,6 +1443,36 @@ mod tests {
         ] {
             turn["prompt"] = json!(text);
             assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn project_brief_distinguishes_operator_effort_from_a_stop() {
+        for text in [
+            "帮我拉个总经理，让他从零建个五子棋项目，细节你们定，尽量别让我来回操作。",
+            "请帮我做一个棋盘工程，不要让我重复操作。",
+            "不用让我反复操作，让她从零建一个看板项目。",
+        ] {
+            assert_eq!(
+                classify_utterance(text).disposition,
+                TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
+        }
+        for text in [
+            "别让我来回操作",
+            "查一下项目进度，别让我来回操作",
+            "帮我建个棋盘项目，先不要操作",
+            "帮我建个棋盘项目，先别办，尽量别让我来回操作",
+            "帮我建个棋盘项目，尽量别让我来回操作也别招人",
+            "只是讨论让他建个棋盘项目，尽量别让我来回操作",
+            "如果建个棋盘项目，尽量别让我来回操作",
+        ] {
+            assert_ne!(
+                classify_utterance(text).disposition,
+                TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
         }
     }
 
