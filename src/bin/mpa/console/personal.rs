@@ -45,7 +45,7 @@ pub(super) struct Thread {
     pub unavailable: String,
     pub turns: Vec<Value>,
     pub live: String,
-    pub scroll: u16,
+    pub reading: reading::Viewport,
     pub next: Option<i64>,
     pub pending: Vec<Value>,
     pub other_pending: Vec<Value>,
@@ -99,7 +99,7 @@ impl Thread {
             *draft = self.drafts.remove(next).unwrap_or_default();
         }
         self.live.clear();
-        self.scroll = 0;
+        self.reading = reading::Viewport::default();
         self.binding = None;
         self.set_page(page, false);
     }
@@ -133,21 +133,25 @@ impl Thread {
     }
 
     fn set_page(&mut self, page: &Value, older: bool) {
-        let mut turns = items(&page["items"]).to_vec();
-        if older && self.peer["address"] == page["peer"]["address"] {
-            turns.append(&mut self.turns);
-        } else if self.active().is_some_and(|key| {
-            !turns
-                .iter()
-                .any(|v| v["request_id"] == key && v["status"] == "generating")
-        }) {
+        let same_peer = self.peer["address"] == page["peer"]["address"];
+        if !same_peer {
+            self.reading = reading::Viewport::default();
             self.live.clear();
         }
-        self.turns = turns;
+        if !older
+            && self.active().is_some_and(|key| {
+                !items(&page["items"])
+                    .iter()
+                    .any(|v| v["request_id"] == key && v["status"] == "generating")
+            })
+        {
+            self.live.clear();
+        }
+        self.reading
+            .merge_page(&mut self.turns, &mut self.next, page, older && same_peer);
         if self.active().is_none() {
             self.live.clear();
         }
-        self.next = page["next"].as_i64();
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
         self.budget = page["budget"].clone();
@@ -183,7 +187,7 @@ impl Thread {
                 .collect();
             self.hidden.insert(id, (last, pending));
         }
-        self.scroll = 0;
+        self.reading.follow();
     }
 }
 
@@ -209,7 +213,12 @@ impl App {
             };
             req["before"] = json!(before);
         }
-        let page = client.secretary(req).await?;
+        let mut page = client.secretary(req).await?;
+        if !older && page["peer"]["address"] == self.personal.peer["address"] {
+            self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
+                client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
+            }).await?;
+        }
         self.personal.set_page(&page, older);
         if self.personal.panel.as_ref().is_some_and(|panel| {
             panel.request["native"] == true
@@ -684,27 +693,85 @@ impl App {
                 }
                 self.personal.retry.remove(&id);
                 self.composer.draft.sent(Action::Write, value);
-                self.personal.scroll = 0;
+                self.personal.reading.follow();
             }
         }
         self.load_personal(&client, op == Operation::Older).await
     }
 
-    pub(super) fn send_personal(&mut self, value: String) -> Option<(Op, String)> {
+    pub(super) fn personal_block(&self, op: Operation) -> Option<&'static str> {
+        let capability = match op {
+            Operation::Send => "personal.chat.v1",
+            Operation::Contacts | Operation::Profiles | Operation::Defaults => {
+                "personal.contacts.v1"
+            }
+            Operation::Pending | Operation::Revoke => "personal.requests.v1",
+            Operation::Records => "personal.evidence.v1",
+            Operation::Budget => "personal.budget.v1",
+            _ => return None,
+        };
         if self.composer.disconnected || self.room.status.is_null() {
-            self.notice = tr(
+            Some(tr(
                 "Offline · Ctrl+R reconnect · draft kept",
                 "已离线 · Ctrl+R 重连 · 原稿已保留",
-            )
-            .into();
-        } else if !self.capability("personal.chat.v1") {
-            self.notice = tr(
+            ))
+        } else if !self.capability(capability) {
+            Some(tr(
                 "Upgrade daemon for private chat · draft kept",
                 "请升级守护进程以使用私聊 · 原稿已保留",
-            )
-            .into();
-        } else if !self.personal.model.is_object() {
-            if self.personal.unavailable == "chat_profile_not_configured"
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn send_block(&self) -> Option<String> {
+        if let Some(reason) = self.personal_block(Operation::Send) {
+            return Some(reason.into());
+        }
+        if !self.personal.model.is_object() {
+            return Some(match self.personal.unavailable.as_str() {
+                "service_host_not_configured" => tr(
+                    "Choose a secretary model in Settings · draft kept",
+                    "请在配置中选择秘书模型 · 原稿已保留",
+                )
+                .into(),
+                "chat_profile_not_configured" => tr(
+                    "/profile Choose a chat model · draft kept",
+                    "/profile 选择个人对话模型 · 原稿已保留",
+                )
+                .into(),
+                reason => format!(
+                    "{} · {}",
+                    tr("Model offline · draft kept", "模型不可用 · 原稿已保留"),
+                    reason
+                ),
+            });
+        }
+        if self.personal.budget["remaining"] == 0
+            && !self
+                .personal
+                .retry
+                .get(self.personal.identity())
+                .is_some_and(|v| v["text"] == self.composer.draft.editor.text.trim())
+        {
+            return Some(
+                tr(
+                    "Turn limit reached · /budget · draft kept",
+                    "对话轮次已用完 · /budget · 原稿已保留",
+                )
+                .into(),
+            );
+        }
+        None
+    }
+
+    pub(super) fn send_personal(&mut self, value: String) -> Option<(Op, String)> {
+        if let Some(reason) = self.send_block() {
+            if !self.personal.model.is_object()
+                && self.personal.unavailable == "chat_profile_not_configured"
+                && self.personal_block(Operation::Send).is_none()
+                && self.personal_block(Operation::Profiles).is_none()
                 && self
                     .personal
                     .guided
@@ -712,34 +779,9 @@ impl App {
             {
                 return Some((Op::Personal(Operation::Profiles), String::new()));
             }
-            self.notice = if self.personal.unavailable == "service_host_not_configured" {
-                tr(
-                    "Choose a secretary model in Settings · draft kept",
-                    "请在配置中选择秘书模型 · 原稿已保留",
-                )
-                .into()
-            } else {
-                format!(
-                    "{} · {}",
-                    tr("Model offline · draft kept", "模型不可用 · 原稿已保留"),
-                    self.personal.unavailable
-                )
-            };
-        } else if self.personal.budget["remaining"] == 0
-            && !self
-                .personal
-                .retry
-                .get(self.personal.identity())
-                .is_some_and(|v| v["text"] == value)
-        {
-            self.notice = tr(
-                "Turn limit reached · /budget · draft kept",
-                "对话轮次已用完 · /budget · 原稿已保留",
-            )
-            .into();
-        } else {
-            return Some((Op::Personal(Operation::Send), value));
+            self.notice = reason;
+            return None;
         }
-        None
+        Some((Op::Personal(Operation::Send), value))
     }
 }

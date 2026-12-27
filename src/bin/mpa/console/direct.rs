@@ -24,7 +24,7 @@ pub(super) struct Mailbox {
     pub stream: Option<ProjectEventStream>,
     peer: Value,
     pub messages: Vec<Value>,
-    pub scroll: u16,
+    pub reading: reading::Viewport,
     drafts: BTreeMap<String, Draft>,
     retry: BTreeMap<String, Value>,
     policy: Option<Value>,
@@ -56,7 +56,7 @@ impl Mailbox {
         *draft = self.drafts.remove(&self.key()).unwrap_or_default();
         self.messages.clear();
         self.before = None;
-        self.scroll = 0;
+        self.reading = reading::Viewport::default();
         self.policy = None;
     }
 }
@@ -73,9 +73,10 @@ impl App {
                 return Some((Op::Refresh, String::new()));
             }
             Char('d') if ctrl => Operation::Contacts,
-            Char('r') if ctrl => {
-                self.direct.scroll = 0;
-                Operation::Update
+            Char('r') if ctrl => Operation::Update,
+            Char('k') if ctrl => {
+                self.search(false);
+                return None;
             }
             Char('a') if ctrl => Operation::Ack,
             Char('f') if ctrl => Operation::Inquiry,
@@ -95,15 +96,14 @@ impl App {
                 return None;
             }
             PageUp => {
-                self.direct.scroll = self.direct.scroll.saturating_add(6);
-                if self.direct.before.is_some() {
+                if self.direct.reading.page_up() && self.direct.before.is_some() {
                     Operation::Older
                 } else {
                     return None;
                 }
             }
             PageDown => {
-                self.direct.scroll = self.direct.scroll.saturating_sub(6);
+                self.direct.reading.page_down();
                 return None;
             }
             Up | Down => {
@@ -291,7 +291,7 @@ impl App {
                 }
                 self.direct.retry.remove(&key);
                 self.composer.draft.sent(Action::Write, &body);
-                self.direct.scroll = 0;
+                self.direct.reading.follow();
                 self.notice = tr("Delivered", "已投递").into();
             }
         }
@@ -305,13 +305,22 @@ impl App {
         } else {
             i64::MAX
         };
-        let page=client.direct_messages(json!({"action":"list","with":self.direct.peer["address"]["identity"],"before":before,"limit":25})).await?;
-        self.direct.before = page["next"].as_i64();
-        let mut messages = items(&page["items"]).to_vec();
-        if older {
-            messages.append(&mut self.direct.messages);
+        let fetch = |before| {
+            client.direct_messages(json!({"action":"list","with":self.direct.peer["address"]["identity"],"before":before,"limit":25}))
+        };
+        let mut page = fetch(before).await?;
+        if !older {
+            self.direct
+                .reading
+                .fill_gap(&self.direct.messages, &mut page, fetch)
+                .await?;
         }
-        self.direct.messages = messages;
+        self.direct.reading.merge_page(
+            &mut self.direct.messages,
+            &mut self.direct.before,
+            &page,
+            older,
+        );
         Ok(())
     }
 }

@@ -16,6 +16,7 @@ mod personal;
 mod pointer;
 mod promotion;
 mod proposals;
+mod reading;
 mod requests;
 mod scope;
 mod staffing;
@@ -456,6 +457,12 @@ impl App {
     }
 
     fn begin(&mut self, op: Op) -> Option<(Op, String)> {
+        if let Op::Personal(action) = op {
+            if let Some(reason) = self.personal_block(action) {
+                self.notice = reason.into();
+                return None;
+            }
+        }
         match op {
             Op::Talk(Action::Meeting(m)) if m.form() => self.begin_meeting_form(m),
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
@@ -1264,7 +1271,13 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 || matches!(op, Op::Interpret(_))
                 || op == Op::Dialogue
                 || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
-            if op != Op::Personal(personal::Operation::Update) {
+            // Paging uses the last painted anchor. Render once the older
+            // rows are present, so a loading frame cannot eat the movement.
+            if !matches!(
+                op,
+                Op::Personal(personal::Operation::Update | personal::Operation::Older)
+                    | Op::Direct(direct::Operation::Older)
+            ) {
                 app.notice = if model {
                     tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
                 } else {

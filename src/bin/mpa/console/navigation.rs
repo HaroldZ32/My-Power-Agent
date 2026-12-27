@@ -245,13 +245,32 @@ impl App {
         } else if !self.editing() {
             tr("↑↓ Select · Enter Actions · PgUp/PgDn Read\nI Write · P Projects · / Jump · R Refresh · L Language · Q Quit",
                 "↑↓ 选择 · 回车查看操作 · PgUp/PgDn 阅读\nI 输入 · P 项目 · / 跳转 · R 刷新 · L 语言 · Q 退出")
+        } else if self.direct.open() {
+            tr("Enter Review · Ctrl+N New line · PgUp/PgDn Read\nCtrl+K Search actions and fold long messages\nCtrl+D Switch · Ctrl+A Mark read · Ctrl+R Refresh\nCtrl+W Idle replies · Ctrl+F Inquiry · Ctrl+X Revoke\nEsc Return",
+               "Enter 复核 · Ctrl+N 换行 · PgUp/PgDn 阅读\nCtrl+K 搜索操作、折叠长消息\nCtrl+D 切换 · Ctrl+A 已读 · Ctrl+R 刷新\nCtrl+W 空闲回复 · Ctrl+F 代问 · Ctrl+X 撤销\nEsc 返回")
         } else if self.personal_home() {
-            tr("Enter Send · Ctrl+N New line · ↑↓ History\nCtrl+D Switch · Ctrl+L Clear · /history Restore\n/ Commands · /project Shared view · /work Overview\nEsc Interrupt or browse · Ctrl+R Reconnect\nTab / Shift+Tab Pages · Ctrl+C Quit",
-                "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\nCtrl+D 切换对话 · Ctrl+L 清屏 · /history 恢复\n/ 命令 · /project 共享视图 · /work 工作看板\nEsc 中断或浏览 · Ctrl+R 重连\nTab / Shift+Tab 切页 · Ctrl+C 退出")
+            tr("Enter Send · Ctrl+N New line · ↑↓ History\nPgUp/PgDn Read · Ctrl+F or /fold Collapse or expand a message, log or receipt\nCtrl+D Switch · Ctrl+O Pending · Ctrl+L Clear · /history Restore\n/ Commands · Ctrl+K Search with a draft · /project Shared view · /work Overview\nEsc Interrupt or browse · Ctrl+R Reconnect\nTab / Shift+Tab Pages · Ctrl+C Quit",
+                "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\nPgUp/PgDn 阅读 · Ctrl+F 或 /fold 分别折叠和展开消息、工具日志、回执\nCtrl+D 切换对话 · Ctrl+O 待办 · Ctrl+L 清屏 · /history 恢复\n/ 命令 · Ctrl+K 保留草稿并搜索 · /project 共享视图 · /work 工作看板\nEsc 中断或浏览 · Ctrl+R 重连\nTab / Shift+Tab 切页 · Ctrl+C 退出")
         } else {
-            tr("Enter Send · Ctrl+N New line · ↑↓ History\n/staff Add people · / Commands · @ Mention · Ctrl+P Projects\nCtrl+G Goals · Ctrl+O Related work · /theme Colors · /work Overview\nEsc Browse · I Write · Ctrl+R Refresh\nTab / Shift+Tab Pages · Ctrl+C Quit\nIn browse mode use ↑↓ and Enter, PgUp/PgDn to read, L for 中文.\nOpen a project for tasks and team. /ask requests separate permission for a model call.",
-               "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\n/staff 增员 · / 命令 · @ 选人 · Ctrl+P 项目\nCtrl+G 目标 · Ctrl+O 关联工作 · /theme 主题 · /work 工作看板\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")
+            tr("Enter Send · Ctrl+N New line · ↑↓ History\nPgUp/PgDn Read · Ctrl+F or /fold Collapse or expand · Ctrl+K Search\n/staff Add people · / Commands · @ Mention · Ctrl+P Projects\nCtrl+G Goals · Ctrl+O Related work · /theme Colors · /work Overview\nEsc Browse · I Write · Ctrl+R Refresh\nTab / Shift+Tab Pages · Ctrl+C Quit\nIn browse mode use ↑↓ and Enter, PgUp/PgDn to read, L for 中文.\nOpen a project for tasks and team. /ask requests separate permission for a model call.",
+               "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\nPgUp/PgDn 阅读 · Ctrl+F 或 /fold 展开和折叠 · Ctrl+K 搜索\n/staff 增员 · / 命令 · @ 选人 · Ctrl+P 项目\nCtrl+G 目标 · Ctrl+O 关联工作 · /theme 主题 · /work 工作看板\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")
         };
-        self.dialog = Some(Dialog::Notice(help.into()));
+        let mut help = help.to_owned();
+        if self.editing() && self.personal_home() {
+            if self.composer.draft.action() == Action::Write {
+                if let Some(reason) = self.send_block() {
+                    help.push_str(&format!("\nEnter · {reason}"));
+                }
+            }
+            for (key, action) in [
+                ("Ctrl+D", personal::Operation::Contacts),
+                ("Ctrl+O", personal::Operation::Pending),
+            ] {
+                if let Some(reason) = self.personal_block(action) {
+                    help.push_str(&format!("\n{key} · {reason}"));
+                }
+            }
+        }
+        self.dialog = Some(Dialog::Notice(help));
     }
 }
