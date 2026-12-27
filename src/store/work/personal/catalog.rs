@@ -204,6 +204,30 @@ pub fn personal_chat_tools(
                 false,
             ));
             available.push(mcp_tool(
+                "chat_group",
+                "Propose a reviewable project collaboration group plan (O29–O30). Actions: create (creates a named group in project with optional seated members and optional contact who must be a member), rename (renames an existing live group by group_id or name), archive (archives a live group, clearing its active membership and contact while keeping historical audit records), members (updates a live group's member roster via full members list or incremental add_members/remove_members, plus optional contact or clear_contact=true), move (transfers a seated member from live from_group into live group), assign (assigns an open work order to primary group or 'ungrouped' plus optional live collaborators without duplicate groups). Duplicate group names are disambiguated by (project instance, group_id). Group plans never grant project roles or trigger paid work runs. Zero writes before local human approval.",
+                &["action"],
+                json!({
+                    "action":{
+                        "type":"string",
+                        "enum":["create","rename","archive","members","move","assign"]
+                    },
+                    "project":{"type":"string","maxLength":256},
+                    "group":{"type":"string","maxLength":160,"description":"Target group_id (G-...) or group name (for assign, 'ungrouped' is also allowed)."},
+                    "from_group":{"type":"string","maxLength":160,"description":"Source live group_id (G-...) or group name for action=move."},
+                    "name":{"type":"string","maxLength":64,"description":"Group name for action=create or action=rename."},
+                    "members":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128},"description":"Full list of seated project members for action=create or action=members."},
+                    "add_members":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128},"description":"Incremental seated members to add for action=members (do not combine with members)."},
+                    "remove_members":{"type":"array","maxItems":64,"items":{"type":"string","maxLength":128},"description":"Incremental seated members to remove for action=members (do not combine with members)."},
+                    "member":{"type":"string","maxLength":128,"description":"Seated project member to transfer for action=move."},
+                    "contact":{"type":"string","maxLength":128,"description":"Optional group contact (must be a member of the resulting group; pass 'none' or clear_contact=true to clear)."},
+                    "clear_contact":{"type":"boolean","description":"Clear the group's contact on action=members."},
+                    "order":{"type":"string","maxLength":256,"description":"Open work order ID or title for action=assign."},
+                    "collaborators":{"type":"array","maxItems":32,"items":{"type":"string","maxLength":160},"description":"Optional collaborating live group IDs or names for action=assign (must be distinct from primary group)."}
+                }),
+                false,
+            ));
+            available.push(mcp_tool(
                 "chat_model_config",
                 "Propose independent maintenance of visible model settings (O32–O34): shared model_profiles (profile_create / Save-As via base_profile, profile_edit creating revision+1 while keeping pinned seats on old revisions, profile_enable, profile_disable, profile_delete blocked when references exist), organization/project model_defaults (default_set, default_clear), seat runtime cleanup (runtime_clean with clean_mode=forget_preference|cancel_pending|reset_inherit without touching shared profiles), personal/organization chat bindings (chat_bind, chat_unbind; secretary excluded), and service role settings (service_set for secretary/manager model on next_session and/or timezone). Enforces O34 field boundaries: never accepts or exposes raw source_ref IDs, paths, API keys, or OAuth tokens; refusal leaves zero residual profiles.",
                 &["action"],
@@ -550,6 +574,11 @@ pub fn personal_chat_tools(
             "maxLength": 128,
             "description": "Optional exact order_id on progress or attention view to inspect single-order detail (scope, acceptance, queue_position, parent, open_children, dependent_orders, blockers, and cancellability)."
         },
+        "group": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Optional group_id (G-...) or group name on groups view to inspect full group detail (members, contact, and paginated owned & collaborating orders via cursor), or return candidate group_ids when duplicate names exist."
+        },
         "cursor": {
             "type": "object",
             "additionalProperties": false,
@@ -609,6 +638,7 @@ pub fn personal_chat_tools(
 pub(super) enum PlanTool {
     Assignment,
     Person,
+    Group,
     ModelConfig,
     Import,
     Project,
@@ -626,6 +656,7 @@ impl PlanTool {
         Some(match name {
             "chat_assignment" => Self::Assignment,
             "chat_person" => Self::Person,
+            "chat_group" => Self::Group,
             "chat_model_config" => Self::ModelConfig,
             "chat_import" => Self::Import,
             "chat_project" => Self::Project,
@@ -1436,18 +1467,22 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         work_action: None,
         director_proposal: None,
         actor: ActorScope::User0,
-        entrypoints: &["POST /api/v1/secretary action=groups.preview|groups.apply"],
+        entrypoints: &["POST /api/v1/secretary action=groups.preview|groups.apply", "chat_group"],
         object: "work_group",
         queryable_fields: &["group_id", "name", "version", "members", "contact", "orders"],
-        parameters: &["action", "project", "group", "from_group", "name", "members", "contact", "order", "collaborators"],
+        parameters: &["action", "project", "group", "from_group", "name", "members", "add_members", "remove_members", "member", "contact", "clear_contact", "order", "collaborators"],
         constraints: "all 6 plans (create, rename, archive, members, move, assign) verify group version, appointment tokens, and contact membership",
         permission: "local user plan approval",
         preview_fn: "plans::group::preview",
         execute_fn: "groups::handle(groups.apply)",
         receipt: "work_group_receipts + chat_requests.receipt",
-        home_route: HomeRoute::Planned { milestone: "M68-E3", planned_tool: "chat_group" },
-        positive_case: "E3 previews and applies all 6 group plans",
-        negative_case: "E3 rejects non-member contact or stale seat appointment",
+        home_route: HomeRoute::Connected {
+            tool: "chat_group",
+            selector_field: Some("action"),
+            selector_values: &["create", "rename", "archive", "members", "move", "assign"],
+        },
+        positive_case: "tests/e2e/group_plans_chat.py (previews and applies all 6 group plans with member movement, contact, and linked order verification)",
+        negative_case: "tests/e2e/group_plans_chat.py (rejects non-member contact, duplicate order groups, and stale seat appointment / group version drift)",
     },
 
     // --- IV. User-Configurable Settings (O31-O34) ---

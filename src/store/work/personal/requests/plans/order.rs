@@ -39,7 +39,7 @@ pub(in crate::store::work::personal) fn order_cancel_blocker(
     None
 }
 
-fn parse_order_ordinal(raw: &str) -> Option<usize> {
+pub(super) fn parse_order_ordinal(raw: &str) -> Option<usize> {
     let trimmed = raw.trim();
     if let Some(ord) = crate::store::work::personal::parse_display_ordinal(trimmed) {
         return Some(ord);
@@ -103,7 +103,7 @@ fn superseded_clear_queue_observed(
     })))
 }
 
-fn load_recent_observed_orders(
+pub(super) fn load_recent_observed_orders(
     db: &Connection,
     turn: &Value,
     project: &str,

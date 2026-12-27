@@ -4,6 +4,7 @@ use super::*;
 mod assignment;
 mod delivery;
 mod goal;
+mod group;
 mod inquiry;
 mod meeting;
 mod model_config;
@@ -192,6 +193,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
         "delivery" => delivery::review(e, lines),
         "goal" => goal::review(e, lines),
+        "group_plan" => group::review(e, lines),
         "order" => order::review(e, lines),
         "person" => person::review(e, lines),
         "project" => project::review(e, lines),
@@ -367,6 +369,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
         match text(&item["kind"]) {
             "delivery" | "delivery_pending" => lines.push(delivery::receipt(item)),
             "goal" => lines.push(goal::receipt(item)),
+            "group_plan" => lines.push(group::receipt(item)),
             "order" => lines.push(order::receipt(item)),
             "person" => lines.push(person::receipt(item)),
             "project" => lines.push(project::receipt(item)),

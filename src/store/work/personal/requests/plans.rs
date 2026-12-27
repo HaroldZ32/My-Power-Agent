@@ -4,6 +4,7 @@ use super::*;
 mod assignment;
 mod coordination;
 mod goal;
+mod group;
 mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
@@ -94,6 +95,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     match plan_tool {
         PlanTool::Assignment => assignment::preview(call, env, previous),
         PlanTool::Person => person::preview(call, env, previous),
+        PlanTool::Group => group::preview(call, env, previous),
         PlanTool::Import => intake::preview(call, env),
         PlanTool::Project => project::preview(call, env, previous),
         PlanTool::Goal => goal::preview(call, env),
@@ -132,6 +134,24 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     }
     if effect["delegation"]["delegation_id"].is_string() {
         immutable_targets.push(json!({"delegation_id": effect["delegation"]["delegation_id"]}));
+    }
+    if effect["group"]["group_id"].is_string() {
+        immutable_targets.push(json!({"group_id": effect["group"]["group_id"]}));
+    }
+    if effect["from_group"]["group_id"].is_string() {
+        immutable_targets.push(json!({"from_group_id": effect["from_group"]["group_id"]}));
+    }
+    for cg in entries(&effect["collaborators"]) {
+        if cg["group_id"].is_string() {
+            immutable_targets.push(json!({"collaborator_group_id": cg["group_id"]}));
+        }
+    }
+    for ap in entries(&effect["affected_people"]) {
+        immutable_targets.push(json!({
+            "person_id": ap["id"],
+            "identity": ap["identity"],
+            "appointment": ap["appointment"],
+        }));
     }
     if effect["shortage"]["need_id"].is_string() {
         immutable_targets.push(json!({"need_id": effect["shortage"]["need_id"]}));
@@ -298,6 +318,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             effect["staffing_review_id"].clone(),
         );
     }
+    if !effect["group_version"].is_null() {
+        pre_versions.insert("group_version".into(), effect["group_version"].clone());
+    }
+    if !effect["group_review_id"].is_null() {
+        pre_versions.insert("group_review_id".into(), effect["group_review_id"].clone());
+    }
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
@@ -346,7 +372,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             }
             _ => false,
         }
-    } else if matches!(ek, "project" | "person")
+    } else if matches!(ek, "project" | "person" | "group_plan")
         || (ek == "assignment"
             && matches!(
                 ea,
@@ -388,6 +414,10 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "delegation",
         "shortage",
         "planned_transfers",
+        "raw_plan",
+        "group",
+        "from_group",
+        "collaborators",
     ] {
         if !effect[k].is_null() {
             changed_fields.insert(k.into(), effect[k].clone());
@@ -2064,21 +2094,82 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                         .find_map(|c| c["board_version"].as_u64())
                 })
                 .or_else(|| {
-                    (!is_goal)
+                    (!is_goal && e["kind"] != "group_plan")
                         .then(|| receipt["result"]["version"].as_u64())
                         .flatten()
                 })
                 .or_else(|| {
-                    (!is_goal)
+                    (!is_goal && e["kind"] != "group_plan")
                         .then(|| {
                             completed.iter().rev().find_map(|c| {
-                                (c["kind"] != "group")
+                                (!matches!(c["kind"].as_str(), Some("group" | "group_plan")))
                                     .then(|| c["version"].as_u64())
                                     .flatten()
                             })
                         })
                         .flatten()
                 });
+            if e["kind"] == "group_plan" {
+                if let Ok(live_groups) = groups::query(
+                    db,
+                    &json!({
+                        "action": "groups.list",
+                        "project": proj,
+                        "instance": uid,
+                    }),
+                ) {
+                    details.insert(
+                        "current_group_version".into(),
+                        live_groups["version"].clone(),
+                    );
+                    if let Some(rec_gv) = receipt["result"]["group_version"].as_i64() {
+                        details.insert("recorded_group_version".into(), json!(rec_gv));
+                        if live_groups["version"].as_i64() != Some(rec_gv) {
+                            changed = true;
+                            reasons.push("group_version_advanced");
+                        }
+                    }
+                    if let Some(gid) = receipt["result"]["group_id"]
+                        .as_str()
+                        .filter(|g| *g != "ungrouped")
+                    {
+                        if let Some(live_g) = entries(&live_groups["groups"])
+                            .iter()
+                            .find(|g| g["group_id"].as_str() == Some(gid))
+                        {
+                            let expect_archived = e["action"] == "archive";
+                            if (live_g["archived"] == true) != expect_archived {
+                                changed = true;
+                                reasons.push("group_archive_state_changed");
+                            }
+                            if !expect_archived {
+                                let live_raw_name = live_g["name"].as_str().unwrap_or_default();
+                                if let Some(rec_dig) =
+                                    receipt["result"]["group_name_digest"].as_str()
+                                {
+                                    if sha256_hex(live_raw_name) != rec_dig {
+                                        changed = true;
+                                        reasons.push("group_name_changed");
+                                    }
+                                } else if let Some(rec_nm) =
+                                    receipt["result"]["group_name"].as_str()
+                                {
+                                    let live_safe: String = prompt_text(live_raw_name)
+                                        .unwrap_or_else(|_| "[withheld]".into())
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(120)
+                                        .collect();
+                                    if live_safe != rec_nm {
+                                        changed = true;
+                                        reasons.push("group_name_changed");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(rec_v) = recorded_board_ver {
                 details.insert("recorded_board_version".into(), json!(rec_v));
                 if board.version != rec_v {
@@ -2641,6 +2732,7 @@ pub(in crate::store::work) fn perform(
             assignment::apply(tx, &r, req)?
         }
         crate::store::work::personal::catalog::PlanTool::Person => person::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Group => group::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Import => intake::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Project => project::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Goal => goal::apply(tx, &r, req)?,

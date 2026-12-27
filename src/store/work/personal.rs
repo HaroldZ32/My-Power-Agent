@@ -13510,4 +13510,1640 @@ mod tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn m68_e3_group_plans_duplicate_names_appointments_and_drift() {
+        let mut s = store();
+        let page = list(&s.db, &json!({})).unwrap();
+        let to = page["peer"]["address"].clone();
+        let fp = page["model"]["fingerprint"].clone();
+        let actor = to["id"].clone();
+        let platform = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovered": [],
+            "resident_runtime": {}
+        });
+        let open_turn = |db: &Connection, tid: &str, text: &str| {
+            begin(
+                db,
+                &json!({
+                    "action": "personal.send",
+                    "text": text,
+                    "request_id": tid,
+                    "to": to,
+                    "fingerprint": fp
+                }),
+            )
+            .unwrap();
+            launch(db, tid).unwrap();
+        };
+
+        let v0 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": v0,
+                "request_id": "e3-prof",
+                "profile_id": "pi-eng",
+                "name": "Pi Eng",
+                "harness": "pi",
+                "model": "fixture/eng"
+            }),
+        )
+        .unwrap();
+
+        for (id, nm) in [
+            ("7401", "Lead Lin"),
+            ("7402", "Dev Zhou"),
+            ("7403", "Dev Chen"),
+            ("7404", "Outside Wu"),
+            ("7405", "Staff Sun"),
+        ] {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: nm.into(),
+                token_hash: sha256_hex(&format!("tok-{id}")),
+                credentials_path: format!("/private/secret/creds-{id}.json"),
+            })
+            .unwrap();
+        }
+        s.execute_control(ControlCommand::CreateProject {
+            name: "alpha".into(),
+            location: "/private/repo/alpha".into(),
+            hub_git_path: "/private/hub/alpha.git".into(),
+        })
+        .unwrap();
+        let work_write = |st: &mut Store, proj: &str, mut r: Value| -> Value {
+            let p = Store::query_project(&st.db, proj).unwrap().unwrap();
+            r["version"] = json!(Board::load(&st.db, &p).unwrap().version);
+            r["request_id"] = json!(mint_random_hex(8).unwrap());
+            st.work_control(WorkCommand::User {
+                project: proj.into(),
+                request: r,
+            })
+            .unwrap()
+            .value
+        };
+        work_write(&mut s, "alpha", json!({"action": "enable"}));
+        for id in ["7401", "7402", "7403"] {
+            work_write(
+                &mut s,
+                "alpha",
+                json!({"action": "join", "agent": id, "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+            );
+        }
+        work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "leader", "agent": "7401"}),
+        );
+        let ord1 = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "Gateway Parser", "scope": "src", "acceptance": "tests"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let approve_and_perform = |st: &mut Store, turn_id: &str, req_id: &str| -> Value {
+            finish(
+                &st.db,
+                &json!({"request_id": turn_id, "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                &st.db,
+                &json!({"action": "personal.decide", "id": req_id, "revision": 1, "decision": "approve"}),
+            )
+            .unwrap();
+            let tx = st.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": req_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+
+        // 1. Negative checks on `create`: non-member contact & non-seated person!
+        open_turn(
+            &s.db,
+            "e3-bad-contact",
+            "建组 Backend，成员 Dev Zhou，联络人 Dev Chen",
+        );
+        let bad_c = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-bad-contact",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "Backend",
+                    "members": ["Dev Zhou"],
+                    "contact": "Dev Chen"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_c["state"], "unavailable");
+        assert_eq!(bad_c["reason"], "group_contact_must_be_a_member");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-bad-contact", "attempt": 1, "answer": "bad contact"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-outside", "建组 Backend，成员 Outside Wu");
+        let out_p = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-outside",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "Backend",
+                    "members": ["Outside Wu"]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(out_p["state"], "unavailable");
+        assert_eq!(out_p["reason"], "person_not_in_project");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-outside", "attempt": 1, "answer": "not seated"}),
+        )
+        .unwrap();
+
+        // 2. Create TWO groups sharing the name `"Review"` (`g1_id` and `g2_id`) to test duplicate-name disambiguation!
+        open_turn(
+            &s.db,
+            "e3-c1",
+            "在 alpha 新建小组 Review，成员 Lead Lin 和 Dev Zhou，联络人 Dev Zhou",
+        );
+        let c1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-c1",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "Review",
+                    "members": ["Lead Lin", "Dev Zhou"],
+                    "contact": "Dev Zhou"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(c1["state"], "waiting");
+        let c1_req_id = c1["request"].as_str().unwrap().to_owned();
+        let c1_done = approve_and_perform(&mut s, "e3-c1", &c1_req_id);
+        assert_eq!(c1_done["state"], "done");
+        let g1_id = c1_done["result"]["group_id"].as_str().unwrap().to_owned();
+        assert!(g1_id.starts_with("G-"));
+        assert_eq!(
+            requests::plans::live_receipt_drift_by_id(&s.db, &c1_req_id).unwrap()["changed"],
+            false
+        );
+
+        open_turn(
+            &s.db,
+            "e3-c2",
+            "在 alpha 再建一个小组也叫 Review，成员 Dev Chen",
+        );
+        let c2 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-c2",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "Review",
+                    "members": ["Dev Chen"]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(c2["state"], "waiting");
+        let c2_req_id = c2["request"].as_str().unwrap().to_owned();
+        let c2_done = approve_and_perform(&mut s, "e3-c2", &c2_req_id);
+        assert_eq!(c2_done["state"], "done");
+        let g2_id = c2_done["result"]["group_id"].as_str().unwrap().to_owned();
+        assert_ne!(g1_id, g2_id);
+
+        // Creating `g2_id` advanced `group_version`, so `c1_req_id` receipt reports `group_version_advanced`!
+        assert_eq!(
+            requests::plans::live_receipt_drift_by_id(&s.db, &c1_req_id).unwrap()["changed"],
+            true
+        );
+
+        // 3. Duplicate-name disambiguation in `chat_group`, `chat_staffing`, and `chat_lookup(view="groups", group="Review")`!
+        open_turn(&s.db, "e3-ambig-ren", "把 Review 组改名为 Review Core");
+        let amb_ren = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-ambig-ren",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {"action": "rename", "project": "alpha", "group": "Review", "name": "Review Core"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(amb_ren["state"], "waiting");
+        let amb_q = requests::get(&s.db, amb_ren["request"].as_str().unwrap()).unwrap();
+        assert_eq!(amb_q["kind"], "question");
+        assert!(amb_q["choices"].to_string().contains(&g1_id));
+        assert!(amb_q["choices"].to_string().contains(&g2_id));
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-ambig-ren", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "e3-ambig-staff",
+            "把 Staff Sun 调进 alpha 的 Review 组",
+        );
+        let amb_st = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-ambig-staff",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_staffing",
+                "args": {"mode": "transfer", "project": "alpha", "people": ["Staff Sun"], "group": "Review"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(amb_st["state"], "waiting");
+        let amb_st_q = requests::get(&s.db, amb_st["request"].as_str().unwrap()).unwrap();
+        assert_eq!(amb_st_q["kind"], "question");
+        assert!(amb_st_q["choices"].to_string().contains(&g1_id));
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-ambig-staff", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Grant session read permission on `groups` for `alpha`, then verify `group="Review"` returns `ambiguous_group`
+        // while `group=g1_id` returns exact `groups.detail`!
+        open_turn(&s.db, "e3-g-read", "查看 alpha 的 Review 组详情");
+        let gr_wait = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-g-read",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": "Review"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(gr_wait["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-g-read", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let gr_ans = requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": gr_wait["request"], "revision": 1, "decision": "session"}),
+        )
+        .unwrap();
+        assert_eq!(gr_ans["resume"]["continuation"]["found"], false);
+        assert_eq!(
+            gr_ans["resume"]["continuation"]["reason"],
+            "ambiguous_group"
+        );
+        assert_eq!(
+            gr_ans["resume"]["continuation"]["candidates"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        launch(&s.db, "e3-g-read").unwrap();
+        let gr_exact = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-g-read",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g1_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(gr_exact["found"], true);
+        assert_eq!(gr_exact["group"]["contact"], "7402");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-g-read", "attempt": 2, "answer": "found g1"}),
+        )
+        .unwrap();
+
+        // 4. `rename` by exact `g1_id`, `move` Dev Zhou (who is `g1_id`'s contact!) from `g1_id` -> `g2_id`,
+        //    `members` incremental update on `g1_id`, `assign` order `ord1` to `g1_id` + collaborator `g2_id`
+        //    (blocking duplicate collaborator), and `archive` `g2_id`!
+        open_turn(&s.db, "e3-ren1", "把第一个 Review 组改名为 Core Engine");
+        let ren1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-ren1",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {"action": "rename", "project": "alpha", "group": g1_id, "name": "Core Engine"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let ren1_done = approve_and_perform(&mut s, "e3-ren1", ren1["request"].as_str().unwrap());
+        assert_eq!(ren1_done["state"], "done");
+        assert_eq!(ren1_done["result"]["group_name"], "Core Engine");
+
+        open_turn(
+            &s.db,
+            "e3-move1",
+            "把 Dev Zhou 从 Core Engine 调到 Review 组",
+        );
+        let mv1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-move1",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "move",
+                    "project": "alpha",
+                    "from_group": g1_id,
+                    "group": g2_id,
+                    "member": "Dev Zhou"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let mv1_req = requests::get(&s.db, mv1["request"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            mv1_req["effect"]["contact_summary"]["source_contact_cleared"],
+            true
+        );
+        let mv1_done = approve_and_perform(&mut s, "e3-move1", mv1["request"].as_str().unwrap());
+        assert_eq!(mv1_done["state"], "done");
+
+        // Duplicate group in `assign` (`collaborators` containing primary group) is blocked!
+        open_turn(
+            &s.db,
+            "e3-dup-assign",
+            "把工单归给 Core Engine 并把 Core Engine 也列为协作组",
+        );
+        let dup_asg = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-dup-assign",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "assign",
+                    "project": "alpha",
+                    "order": ord1,
+                    "group": g1_id,
+                    "collaborators": [g1_id]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(dup_asg["state"], "unavailable");
+        assert_eq!(dup_asg["reason"], "duplicate_order_group");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-dup-assign", "attempt": 1, "answer": "dup"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "e3-assign1",
+            "把 Gateway Parser 归给 Core Engine，协作组 Review",
+        );
+        let asg1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-assign1",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "assign",
+                    "project": "alpha",
+                    "order": "Gateway Parser",
+                    "group": "Core Engine",
+                    "collaborators": [g2_id]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let asg1_done =
+            approve_and_perform(&mut s, "e3-assign1", asg1["request"].as_str().unwrap());
+        assert_eq!(asg1_done["state"], "done");
+        assert_eq!(asg1_done["result"]["order_id"], ord1);
+
+        // Seat appointment drift: propose `members` adding Dev Zhou back to `Core Engine`,
+        // then make Dev Zhou leave & rejoin `alpha` externally (new appointment token!) -> `perform` replaces with v2!
+        open_turn(
+            &s.db,
+            "e3-mem-drift",
+            "把 Dev Zhou 加回 Core Engine 并设为联络人",
+        );
+        let mem1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-mem-drift",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "members",
+                    "project": "alpha",
+                    "group": "Core Engine",
+                    "add_members": ["Dev Zhou"],
+                    "contact": "Dev Zhou"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-mem-drift", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let mem1_id = mem1["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": mem1_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        work_write(&mut s, "alpha", json!({"action": "leave", "agent": "7402"}));
+        work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "join", "agent": "7402", "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+        );
+        let mem_replaced = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": mem1_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(mem_replaced["state"], "replaced");
+        let mem2_id = mem_replaced["replacement"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": mem2_id, "revision": 2, "decision": "approve"}),
+        )
+        .unwrap();
+        let mem2_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": mem2_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(mem2_done["state"], "done");
+        assert_eq!(mem2_done["result"]["contact"], "7402");
+
+        // Archive `g2_id` and verify archiving an already-archived group returns `inactive_group`!
+        open_turn(&s.db, "e3-arch", "归档 Review 小组");
+        let arch1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-arch",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {"action": "archive", "project": "alpha", "group": g2_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let arch1_done = approve_and_perform(&mut s, "e3-arch", arch1["request"].as_str().unwrap());
+        assert_eq!(arch1_done["state"], "done");
+
+        open_turn(&s.db, "e3-arch-again", "再次归档 Review 小组");
+        let arch2 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-arch-again",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {"action": "archive", "project": "alpha", "group": g2_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(arch2["state"], "unavailable");
+        assert_eq!(arch2["reason"], "inactive_group");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-arch-again", "attempt": 1, "answer": "archived"}),
+        )
+        .unwrap();
+
+        // 5. Group-detail order pagination (>48 owned & 80 collaborating orders):
+        //    create a collaborator host group `g3_id`, assign 59 extra owned orders to `g1_id`
+        //    (total 60 owned) and 80 orders to `g3_id` with `g1_id` as collaborator (total 80 collaborating),
+        //    then drain `chat_lookup(view="groups", project="alpha", group=g1_id, cursor=...)` across all pages!
+        let alpha_uid = knowledge::uid(&s.db, "alpha").unwrap();
+        let g3_prev = groups::query(
+            &s.db,
+            &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+        )
+        .unwrap();
+        let g3_plan =
+            json!({"kind": "create", "name": "Host Squad", "members": [], "contact": Value::Null});
+        let g3_rev = groups::preview(
+            &s.db,
+            &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": g3_prev["version"], "plan": g3_plan}),
+        )
+        .unwrap()["review_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let g3_id = {
+            let tx = s.db.transaction().unwrap();
+            let out = groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": g3_prev["version"],
+                    "plan": g3_plan,
+                    "review_id": g3_rev,
+                    "request_id": "e3-seed-g3"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["group_id"].as_str().unwrap().to_owned()
+        };
+
+        let mut expected_owned = BTreeSet::from([ord1.clone()]);
+        for idx in 1..60 {
+            let oid = work_write(
+                &mut s,
+                "alpha",
+                json!({
+                    "action": "create",
+                    "outcome": format!("Owned Order {idx:02}"),
+                    "scope": "src/core",
+                    "acceptance": "pass"
+                }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            expected_owned.insert(oid.clone());
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan =
+                json!({"kind": "assign", "group_id": g1_id, "order_id": oid, "collaborators": []});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-own-{idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let mut expected_collab = BTreeSet::new();
+        for idx in 0..80 {
+            let oid = work_write(
+                &mut s,
+                "alpha",
+                json!({
+                    "action": "create",
+                    "outcome": format!("Collab Order {idx:02}"),
+                    "scope": "src/collab",
+                    "acceptance": "pass"
+                }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            expected_collab.insert(oid.clone());
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "assign", "group_id": g3_id, "order_id": oid, "collaborators": [g1_id]});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-col-{idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        open_turn(
+            &s.db,
+            "e3-detail-pages",
+            "分页读取 Core Engine 组全部主责与协作工单",
+        );
+        let mut seen_owned = Vec::new();
+        let mut seen_collab = Vec::new();
+        let mut cur: Option<Value> = None;
+        let mut saved_first_cursor: Option<Value> = None;
+        let mut pages_read = 0usize;
+        loop {
+            let mut args = json!({"view": "groups", "project": "alpha", "group": g1_id});
+            if let Some(c) = &cur {
+                args["cursor"] = c.clone();
+            }
+            let pg = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e3-detail-pages",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": args,
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            pages_read += 1;
+            assert_eq!(pg["found"], true);
+            assert_eq!(pg["orders_total"], 60);
+            assert_eq!(pg["collaborating_total"], 80);
+            assert_eq!(pg["total"], 140);
+            if pages_read == 1 {
+                assert_eq!(pg["truncated"], true);
+                assert_eq!(pg["orders_truncated"], true);
+                assert_eq!(pg["collaborating_truncated"], true);
+                saved_first_cursor = pg.get("cursor").cloned();
+            }
+            for o in pg["orders"].as_array().unwrap() {
+                seen_owned.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            for o in pg["collaborating"].as_array().unwrap() {
+                seen_collab.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            if pg["cursor"].is_object() {
+                cur = Some(pg["cursor"].clone());
+            } else {
+                assert_eq!(pg["truncated"], false);
+                assert_eq!(pg["orders_truncated"], false);
+                assert_eq!(pg["collaborating_truncated"], false);
+                break;
+            }
+        }
+        assert!(pages_read >= 5);
+        assert_eq!(seen_owned.len(), 60);
+        assert_eq!(seen_collab.len(), 80);
+        assert_eq!(
+            seen_owned.into_iter().collect::<BTreeSet<_>>(),
+            expected_owned
+        );
+        assert_eq!(
+            seen_collab.into_iter().collect::<BTreeSet<_>>(),
+            expected_collab
+        );
+
+        // Mutating an order invalidates the saved group-detail cursor (`chat_page_changed`)!
+        work_write(&mut s, "alpha", json!({"action": "hold", "id": ord1}));
+        let stale_err = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-detail-pages",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {
+                    "view": "groups",
+                    "project": "alpha",
+                    "group": g1_id,
+                    "cursor": saved_first_cursor.unwrap()
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.code(), "chat_page_changed");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-detail-pages", "attempt": 1, "answer": "all 140 paged"}),
+        )
+        .unwrap();
+
+        // 6. Regression for Copilot review findings:
+        //    (a) Exact order title referencing another order ID (`"Follow up <ord1>"`) selects that exact order
+        //        rather than `<ord1>`, and >24 matching orders paginate via `clarify` instead of truncating at 24.
+        //    (b) Approval revalidation pins target `group_id` even if the group is renamed and another group takes its old name.
+        //    (c) Valid path-like group name `"/core"` does not trigger false-positive `group_name_changed` on immediate receipt recheck.
+        let follow_ord = work_write(
+            &mut s,
+            "alpha",
+            json!({
+                "action": "create",
+                "outcome": format!("Follow up {ord1}"),
+                "scope": "src/follow",
+                "acceptance": "pass"
+            }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        open_turn(&s.db, "e3-exact-title", "把 Follow up 工单归给 Host Squad");
+        let ex_asg = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-exact-title",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "assign",
+                    "project": "alpha",
+                    "order": format!("Follow up {ord1}"),
+                    "group": "Host Squad"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let ex_req = requests::get(&s.db, ex_asg["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ex_req["effect"]["work_order"]["id"], follow_ord);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-exact-title", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // >24 substring matches ("Collab Order" matches 80 orders!) -> paginated clarification card with >24 total candidates!
+        open_turn(&s.db, "e3-many-orders", "把 Collab Order 归给 Core Engine");
+        let many_ord = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-many-orders",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "assign",
+                    "project": "alpha",
+                    "order": "Collab Order",
+                    "group": "Core Engine"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(many_ord["state"], "waiting");
+        let many_q = requests::get(&s.db, many_ord["request"].as_str().unwrap()).unwrap();
+        assert_eq!(many_q["kind"], "question");
+        assert_eq!(many_q["paged_total"], 80);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-many-orders", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Pinned group_id across external rename swap + `/core` receipt recheck:
+        open_turn(&s.db, "e3-pin-swap", "把 Host Squad 加进 Lead Lin");
+        let pin1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-pin-swap",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "members",
+                    "project": "alpha",
+                    "group": "Host Squad",
+                    "add_members": ["Lead Lin"]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-pin-swap", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let pin1_id = pin1["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": pin1_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        // Externally rename `g3_id` ("Host Squad") -> "/core", and rename `g1_id` ("Core Engine") -> "Host Squad"!
+        for (target_gid, new_nm, rkey) in [
+            (g3_id.as_str(), "/core", "e3-ext-ren-g3"),
+            (g1_id.as_str(), "Host Squad", "e3-ext-ren-g1"),
+        ] {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "rename", "group_id": target_gid, "name": new_nm});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": rkey
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let pin_replaced = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": pin1_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(pin_replaced["state"], "replaced");
+        let pin2_id = pin_replaced["replacement"].as_str().unwrap().to_owned();
+        let pin2_req = requests::get(&s.db, &pin2_id).unwrap();
+        // MUST still target `g3_id` (now named `/core`), NEVER `g1_id` ("Host Squad")!
+        assert_eq!(pin2_req["effect"]["group"]["group_id"], g3_id);
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": pin2_id, "revision": 2, "decision": "approve"}),
+        )
+        .unwrap();
+        let pin2_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": pin2_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(pin2_done["state"], "done");
+        assert_eq!(pin2_done["result"]["group_id"], g3_id);
+
+        // Immediate receipt recheck on `/core` must report `changed == false` (no false `group_name_changed`)!
+        open_turn(&s.db, "e3-slash-recheck", "核对刚才 /core 组的回执");
+        let slash_st = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-slash-recheck",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_follow",
+                "args": {"action": "status", "request": pin2_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(slash_st["live_status"]["changed"], false);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-slash-recheck", "attempt": 1, "answer": "clean"}),
+        )
+        .unwrap();
+
+        // 7. Regression for follow-up Codex review findings:
+        //    (a) Editing a pending `chat_group` plan to replace `members` / `contact` / `group` resolves the
+        //        revised arguments rather than reusing old pinned identities/IDs from the superseded card.
+        //    (b) `chat_lookup(view="groups", group=...)` on a group with 64 members across 32 overlapping
+        //        groups + 140 orders stays strictly under the 24 KiB `tool_result_too_large` limit and
+        //        paginates `members`, `orders`, and `collaborating` cleanly via `cursor`.
+        open_turn(&s.db, "e3-edit-members", "新建 EditSquad 组，成员 Dev Zhou");
+        let ed1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-edit-members",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "EditSquad",
+                    "members": ["Dev Zhou"],
+                    "contact": "Dev Zhou"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-edit-members", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let ed1_id = ed1["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({
+                "action": "personal.decide",
+                "id": ed1_id,
+                "revision": 1,
+                "decision": "edit",
+                "text": "成员和联络人改成 Dev Chen"
+            }),
+        )
+        .unwrap();
+        launch(&s.db, "e3-edit-members").unwrap();
+        let ed2 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-edit-members",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "EditSquad",
+                    "members": ["Dev Chen"],
+                    "contact": "Dev Chen"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let ed2_req = requests::get(&s.db, ed2["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ed2_req["revision"], 2);
+        assert_eq!(ed2_req["effect"]["raw_plan"]["contact"], "7403");
+        assert_eq!(
+            ed2_req["effect"]["raw_plan"]["members"][0]["agent_id"],
+            "7403"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-edit-members", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Seed 64 members across 32 groups (including `g1_id`, which also has 60 owned + 80 collaborating orders!)
+        let mut all_64_ids = vec!["7401".to_owned(), "7402".to_owned(), "7403".to_owned()];
+        for idx in 0..61 {
+            let aid = format!("76{idx:02}");
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: aid.clone(),
+                name: format!("ScaleMember{idx:02}"),
+                token_hash: sha256_hex(&format!("tok-{aid}")),
+                credentials_path: format!("/private/secret/creds-{aid}.json"),
+            })
+            .unwrap();
+            work_write(
+                &mut s,
+                "alpha",
+                json!({"action": "join", "agent": aid, "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+            );
+            all_64_ids.push(aid);
+        }
+        assert_eq!(all_64_ids.len(), 64);
+
+        let build_assigns = |db: &Connection| -> Vec<Value> {
+            let gl = groups::query(
+                db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let rmap: BTreeMap<String, Value> = gl["roster"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| (m["agent_id"].as_str().unwrap().to_owned(), m.clone()))
+                .collect();
+            all_64_ids
+                .iter()
+                .map(|aid| {
+                    let m = &rmap[aid];
+                    json!({
+                        "agent_id": m["agent_id"],
+                        "identity": m["identity"],
+                        "appointment": m["appointment"],
+                    })
+                })
+                .collect()
+        };
+        let assigns_64 = build_assigns(&s.db);
+
+        // Put all 64 members in `g1_id` AND in 31 extra groups (32 overlapping groups total per member!)
+        {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "members", "group_id": g1_id, "members": assigns_64, "contact": "7401"});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": "e3-scale-g1-64"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for g_idx in 0..31 {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({
+                "kind": "create",
+                "name": format!("Overlap-Group-{g_idx:02}-LongLabel"),
+                "members": assigns_64,
+                "contact": "7401"
+            });
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-scale-ov-{g_idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        open_turn(
+            &s.db,
+            "e3-scale-64x32",
+            "读取 64 人 × 32 组 × 140 单的小组详情",
+        );
+        let mut seen_64_members = Vec::new();
+        let mut seen_60_orders = Vec::new();
+        let mut seen_80_collab = Vec::new();
+        let mut cur_scale: Option<Value> = None;
+        loop {
+            let mut args = json!({"view": "groups", "project": "alpha", "group": g1_id});
+            if let Some(c) = &cur_scale {
+                args["cursor"] = c.clone();
+            }
+            let pg = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e3-scale-64x32",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": args,
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            assert!(pg.to_string().len() < 24_576);
+            assert_eq!(pg["members_total"], 64);
+            assert_eq!(pg["orders_total"], 60);
+            assert_eq!(pg["collaborating_total"], 80);
+            for m in pg["members"].as_array().unwrap() {
+                assert!(m["groups_total"].as_u64().unwrap() >= 32);
+                assert_eq!(m["groups_truncated"], true);
+                seen_64_members.push(m["agent_id"].as_str().unwrap().to_owned());
+            }
+            for o in pg["orders"].as_array().unwrap() {
+                seen_60_orders.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            for o in pg["collaborating"].as_array().unwrap() {
+                seen_80_collab.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            if pg["cursor"].is_object() {
+                cur_scale = Some(pg["cursor"].clone());
+            } else {
+                assert_eq!(pg["truncated"], false);
+                assert_eq!(pg["members_truncated"], false);
+                assert_eq!(pg["orders_truncated"], false);
+                assert_eq!(pg["collaborating_truncated"], false);
+                break;
+            }
+        }
+        assert_eq!(seen_64_members.len(), 64);
+        assert_eq!(
+            seen_64_members.into_iter().collect::<BTreeSet<_>>(),
+            all_64_ids.into_iter().collect::<BTreeSet<_>>()
+        );
+        assert_eq!(seen_60_orders.len(), 60);
+        assert_eq!(seen_80_collab.len(), 80);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-scale-64x32", "attempt": 1, "answer": "64x32x140 paged"}),
+        )
+        .unwrap();
+
+        // 8. 128 same-name groups sharing a 64-character name: `chat_lookup(view="groups", group=...)`
+        //    paginates `ambiguous_group` `candidates` cleanly within the 24 KiB budget!
+        let dup_64_name = "D".repeat(64);
+        let mut expected_dup_128 = BTreeSet::new();
+        for d_idx in 0..128 {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({
+                "kind": "create",
+                "name": dup_64_name,
+                "members": [],
+                "contact": Value::Null
+            });
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            let out = groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-dup128-{d_idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            expected_dup_128.insert(out.value["group_id"].as_str().unwrap().to_owned());
+        }
+
+        open_turn(&s.db, "e3-ambig-128", "查看 128 个同名小组候选");
+        let mut seen_dup_128 = Vec::new();
+        let mut cur_dup: Option<Value> = None;
+        let mut ambig_pages = 0usize;
+        loop {
+            let mut args = json!({"view": "groups", "project": "alpha", "group": dup_64_name});
+            if let Some(c) = &cur_dup {
+                args["cursor"] = c.clone();
+            }
+            let pg = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e3-ambig-128",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": args,
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            ambig_pages += 1;
+            assert!(pg.to_string().len() < 24_576);
+            assert_eq!(pg["found"], false);
+            assert_eq!(pg["reason"], "ambiguous_group");
+            assert_eq!(pg["total"], 128);
+            for c in pg["candidates"].as_array().unwrap() {
+                seen_dup_128.push(c["group_id"].as_str().unwrap().to_owned());
+            }
+            if pg["cursor"].is_object() {
+                assert_eq!(pg["truncated"], true);
+                cur_dup = Some(pg["cursor"].clone());
+            } else {
+                assert_eq!(pg["truncated"], false);
+                break;
+            }
+        }
+        assert!(ambig_pages >= 11);
+        assert_eq!(seen_dup_128.len(), 128);
+        assert_eq!(
+            seen_dup_128.into_iter().collect::<BTreeSet<_>>(),
+            expected_dup_128
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-ambig-128", "attempt": 1, "answer": "128 candidates paged"}),
+        )
+        .unwrap();
+
+        // 9. Displayed-person reference tracking from `chat_lookup(view="groups", group=...)`:
+        //    Seed an older `people` lookup turn displaying `Lead Lin` first and `Dev Zhou` second,
+        //    then run a `groups` detail lookup displaying `Dev Chen #7403` first and `ScaleMember00 #7600` second,
+        //    and verify `"第二个人"` in a follow-up `chat_group` call resolves to `ScaleMember00` (`7600`)!
+        open_turn(&s.db, "e3-old-people", "先看一下人员目录");
+        requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-old-people",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "people", "people": ["7401", "7402"]},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({
+                "request_id": "e3-old-people",
+                "attempt": 1,
+                "answer": "1. Lead Lin #7401\n2. Dev Zhou #7402"
+            }),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-grp-members-disp", "查看 Host Squad 组现在的成员");
+        let gd_disp = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-grp-members-disp",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g1_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(gd_disp["found"], true);
+        finish(
+            &s.db,
+            &json!({
+                "request_id": "e3-grp-members-disp",
+                "attempt": 1,
+                "answer": "该组当前展示的前两位成员：\n1. Dev Chen #7403\n2. ScaleMember00 #7600"
+            }),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-ord-follow", "把刚才第二个人设为该组联络人");
+        let ord_follow = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-ord-follow",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "members",
+                    "project": "alpha",
+                    "group": g1_id,
+                    "contact": "第二个人"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(ord_follow["state"], "waiting");
+        let ord_follow_req = requests::get(&s.db, ord_follow["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ord_follow_req["effect"]["raw_plan"]["contact"], "7600");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-ord-follow", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // 10. Displayed group-detail orders enter `observed_orders`:
+        //     - Grant session read permission on `progress` and display a single-page filtered progress result (`ord1`).
+        //     - Then inspect `g1_id` (which has BOTH owned & collaborating orders + pagination -> `ordinal_ambiguous == true`)
+        //       and verify a follow-up `chat_order(action="hold", order="second")` clarifies rather than falling back to an older list!
+        //     - Then create a clean group `g_clean` with exactly 2 owned orders (`ord_x1`, `ord_x2`) and 0 collaborating orders,
+        //       inspect `g_clean` via `chat_lookup(view="groups", group=g_clean)`, and verify `chat_order(action="release"|"hold", order="second")`
+        //       targets the exact second order shown in `g_clean`!
+        let ord_x1 = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "UniqueProgressAlpha", "scope": "src", "acceptance": "pass"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ord_x2 = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "UniqueProgressBeta", "scope": "src", "acceptance": "pass"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        open_turn(&s.db, "e3-prog-seed", "先看 UniqueProgress 工单列表");
+        let prog_wait = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-prog-seed",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "progress", "project": "alpha", "query": "UniqueProgress"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(prog_wait["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-prog-seed", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": prog_wait["request"], "revision": 1, "decision": "session"}),
+        )
+        .unwrap();
+        launch(&s.db, "e3-prog-seed").unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-prog-seed", "attempt": 2, "answer": "shown UniqueProgress 2 orders"}),
+        )
+        .unwrap();
+
+        // Multi-section / paginated group detail (`g1_id`) marks `ordinal_ambiguous == true`,
+        // preventing `chat_order(order="second")` from silently targeting `ord_x2` from `e3-prog-seed`!
+        open_turn(&s.db, "e3-grp-ambig-ord", "查看 Host Squad 组的工单");
+        requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-grp-ambig-ord",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g1_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-grp-ambig-ord", "attempt": 1, "answer": "shown g1 multi-section orders"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-hold-after-ambig", "暂挂刚才第二张工单");
+        let hold_ambig = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-hold-after-ambig",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_order",
+                "args": {"action": "hold", "project": "alpha", "order": "second"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(hold_ambig["state"], "waiting");
+        let hold_ambig_q = requests::get(&s.db, hold_ambig["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hold_ambig_q["kind"], "question");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-hold-after-ambig", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Single-section, single-page group detail (`g_clean` owning `[follow_ord, ord_x1]` in reverse vs `[ord_x1, ord_x2]`):
+        let g_clean = {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "create", "name": "CleanOrdinalGroup", "members": [], "contact": Value::Null});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            let out = groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": "e3-create-clean-ord-grp"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["group_id"].as_str().unwrap().to_owned()
+        };
+        for (idx, oid) in [&follow_ord, &ord_x1].iter().enumerate() {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "assign", "group_id": g_clean, "order_id": oid, "collaborators": []});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-clean-asg-{idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        open_turn(
+            &s.db,
+            "e3-clean-grp-read",
+            "查看 CleanOrdinalGroup 组的工单",
+        );
+        let cg_res = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-clean-grp-read",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g_clean},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let expected_second_in_clean = cg_res["orders"][1]["order_id"].as_str().unwrap().to_owned();
+        assert_ne!(expected_second_in_clean, ord_x2);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-clean-grp-read", "attempt": 1, "answer": "shown 2 clean group orders"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-hold-clean-second", "暂挂刚才小组里的第二张工单");
+        let hold_clean = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-hold-clean-second",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_order",
+                "args": {"action": "hold", "project": "alpha", "order": "second"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(hold_clean["state"], "waiting");
+        let hold_clean_req = requests::get(&s.db, hold_clean["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hold_clean_req["kind"], "plan");
+        assert_eq!(
+            hold_clean_req["effect"]["work_order"]["id"],
+            expected_second_in_clean
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-hold-clean-second", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+    }
 }
