@@ -4,10 +4,11 @@
 
 ## 开发和验证路径
 
-- 原日常流程对开发分支推送、PR 和合入 develop 分别触发双平台检查。现在同一轮开发只在 PR 上跑 Linux，lint 和 test 同时开始，后续提交会取消同一 PR 的过时运行。不同分支和 PR 各自独立。以一次推送、一次 PR、一次合入为例，平台任务从 6 个减到 2 个，macOS 从 3 个减到 0 个。这个例子统计触发路径，GitHub 实际排队和耗时尚未实测。
+- 原日常流程对开发分支推送、PR 和合入 develop 分别触发双平台检查。现在同一轮开发只在 PR 上跑 Linux，后续提交会取消同一 PR 的过时运行。不同分支和 PR 各自独立。以一次推送、一次 PR、一次合入为例，平台任务从 6 个减到 2 个，macOS 从 3 个减到 0 个。[PR #238 首轮 CI](https://github.com/HaroldZ32/My-Power-Agent/actions/runs/52109888181) 实测两个 Linux 作业相隔 1 秒启动，lint 耗时 1 分 17 秒，test 耗时 8 分 37 秒。未分配 macOS 执行器。
 - [日常 CI](../.github/workflows/ci.yml) 缓存依赖并以 release 配置、优化级别 0 跑测试。正式发布工作流未改动。[候选发布](../.github/workflows/release-pr.yml) 仅为 release 分支到 main 的 PR 分配 Mac。热修复跳过该作业。仓库保护规则未改。详见[开发流程](github.md)。
 - E5、E6、E7 以及 F2、F3、F4 分别在独立工作树并行开发。合并后交叉复核共享的动作清单、授权、聊天续答、备份恢复和终端交互。并行场景分别使用一次性身份、状态和回环服务。会话内部的审批、凭据签发、交付等步骤保留顺序。
-- `cargo fmt --all --check`、`cargo clippy --locked --release --all-targets -- -D warnings`、`cargo build --locked --release --bins` 和 `cargo test --locked --release` 通过。完整优化版与日常优化级别 0 各通过 1,136 项，忽略 1 项。需显式启用的宿主档位测试已在四宿主组单跑。判分 3 组、并行器 2 组和无模型首页冒烟通过。Linux 外的系统、GitHub 托管执行器、实际外部发布均未验证。
+- `cargo fmt --all --check`、`cargo clippy --locked --release --all-targets -- -D warnings`、`cargo build --locked --release --bins` 和 `cargo test --locked --release` 通过。提交 `f373f77` 的完整优化版与日常优化级别 0 各通过 1,136 项，忽略 1 项。需显式启用的宿主档位测试已在四宿主组单跑。并行器 2 组和无模型首页冒烟通过。Linux 外的系统、实际合并队列和外部发布均未验证。
+- PR 复核新增跨项目占用回归，覆盖运行开始、改派、结束和删除，同时检查无关项目缓存和热页读取上限。判分 5 组通过，新增中英文否定执行和否定人数用例。离线复核下方 6 份已保存的答复与待批状态，未增加模型调用。
 
 <a id="matrix"></a>
 ## 验收矩阵
