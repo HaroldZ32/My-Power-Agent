@@ -621,6 +621,7 @@ impl ControlPlaneHandle {
         };
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
+        let manager_review = context["reviewed_manager_request"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
         {
@@ -683,6 +684,15 @@ impl ControlPlaneHandle {
                     .await?;
                 if active["visible"] != true {
                     return Err(invalid("secretary_turn_expired"));
+                }
+            }
+            if role == ServiceRole::Manager && manager_review.is_string() {
+                let checked = self
+                    .secretary_store(json!({"action":"personal.perform","id":manager_review,
+                    "phase":"manager_check","platform":self.plan_platform().await}))
+                    .await?;
+                if checked["valid"] != true {
+                    return Err(invalid("manager_request_expired"));
                 }
             }
             if let Some(context) = staffing {

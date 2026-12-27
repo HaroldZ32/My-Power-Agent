@@ -190,6 +190,136 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 }
 
 fn effects(e: &Value, lines: &mut Vec<String>) {
+    let manager = &e["manager"];
+    if e["action"] == "consult_manager" {
+        let profile = &manager["profile"];
+        lines.push(format!(
+            "{} #{} · {} · {} / {} · {}",
+            tr("Consult manager", "请总经理拟方案"),
+            label(&manager["agent"]),
+            label(&e["target"]["project"]),
+            label(&profile["harness"]),
+            label(&profile["profile_id"]),
+            label(&manager["account"])
+        ));
+        lines.push(
+            tr(
+                "One paid call · unknown price · no work starts. Review the result separately.",
+                "总经理调用 1 次 · 金额未知 · 不开工，收到建议后另行核对",
+            )
+            .into(),
+        );
+        lines.push(tr("Data sent to the manager", "发给总经理的内容").into());
+        let c = &e["context"];
+        let intent = match text(&c["task"]) {
+            "staffing" => format!(
+                "{} {} · {}",
+                tr("Team size", "新增人数"),
+                c["count"],
+                if c["needs_leader"] == true {
+                    tr("Leader needed", "需指定负责人")
+                } else {
+                    tr("Keep leader", "保留现任负责人")
+                }
+            ),
+            "order" => tr("Assign project work", "安排项目工单").into(),
+            _ => tr("Organize a project goal", "协调项目目标").into(),
+        };
+        lines.push(format!(
+            "{intent} · {}",
+            tr(
+                "Your original request above and these project records",
+                "上方原话和以下项目资料"
+            )
+        ));
+        for row in items(&c["members"]) {
+            let role = if row["role"] == "leader" {
+                tr("Leader", "负责人")
+            } else {
+                tr("Member", "成员")
+            };
+            lines.push(format!(
+                "{role}  {} #{}  {}",
+                label(&row["name"]),
+                label(&row["id"]),
+                label(&row["position"])
+            ));
+        }
+        for row in items(&c["candidates"]) {
+            lines.push(format!(
+                "{}  {} #{} · {} · {} {} · {} {}",
+                tr("Candidate", "候选人"),
+                label(&row["name"]),
+                label(&row["id"]),
+                label(&row["availability"]),
+                tr("Queued", "排队"),
+                row["queued"],
+                tr("Waiting", "等待"),
+                row["waiting"]
+            ));
+        }
+        for row in items(&c["orders"]) {
+            lines.push(format!(
+                "{} #{} · {}",
+                label(&row["id"]),
+                label(&row["owner"]),
+                label(&row["outcome"])
+            ));
+        }
+        return;
+    }
+    if e["action"] == "confirm_secretary" {
+        lines.push(format!(
+            "{} · {}",
+            tr(
+                "Use the secretary for this suggestion instead of the manager?",
+                "这一次指定秘书提建议，跳过总经理？"
+            ),
+            label(&e["target"]["project"])
+        ));
+        lines.push(
+            tr(
+                "Only for this request. Review the proposed changes separately.",
+                "仅限本次，尚未派单或招人，具体方案另行核对。",
+            )
+            .into(),
+        );
+        return;
+    }
+    if let Some(source) = e["coordination"]["source"].as_str() {
+        lines.push(if source == "manager" {
+            format!(
+                "{} #{}",
+                tr("Manager proposal", "总经理建议"),
+                label(&e["coordination"]["binding"]["manager"]["agent"])
+            )
+        } else {
+            tr(
+                "Secretary suggestion requested by you",
+                "按你的指定由秘书提名",
+            )
+            .to_owned()
+        });
+    }
+    let rec = &e["coordination"]["recommendation"];
+    if rec.is_object() {
+        lines.push(format!(
+            "{} · {}",
+            label(&rec["reason"]),
+            label(&rec["impact"])
+        ));
+        lines.push(format!(
+            "{} {} · {} {}",
+            tr("Alternatives", "备选"),
+            items(&rec["alternatives"])
+                .iter()
+                .map(label)
+                .collect::<Vec<_>>()
+                .join(", "),
+            tr("Vacancies to hire", "待新招"),
+            rec["openings"]
+        ));
+    }
     match text(&e["kind"]) {
         "briefing" => briefing::review(e, lines),
         "inquiry" => inquiry::review(e, lines),
@@ -252,7 +382,7 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
-    if r["previous_effect"].is_object() {
+    if r["previous_effect"].is_object() && !r["effect"]["coordination"].is_object() {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
     }
     if r["drift_diff"]["has_drift"] == true {
