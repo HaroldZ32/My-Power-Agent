@@ -22,6 +22,8 @@
 | `develop` | Integration branch for reviewed daily changes | Receive PRs after CI |
 | `main` | Release baseline | Receive `release/vX.Y.Z` and `hotfix/<slug>` PRs after CI |
 
+Run independent development tasks in parallel from a common `develop` commit. Use a separate branch and Git worktree per task, with independent build directories and disposable test state. Open independent PRs without waiting for unrelated CI runs. Sequence dependent changes and verify their combined result before merging. See [daily checks](docs/github.md#日常检查与并行开发).
+
 Use kebab-case slugs and conventional commit subjects such as `feat(mcp): expose meeting tools`. Keep changes reviewable. When preparing a release, align the Cargo package, lockfile, and plugin manifest versions on `release/vX.Y.Z`, merge into `main`, create the annotated release tag from the merged `main` commit, and merge back into `develop`. GitHub Actions prepares a draft release for review.
 
 ## Channel invariants

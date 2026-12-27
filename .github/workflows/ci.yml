@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, verify]
+        task: [lint, test]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,6 +43,7 @@ jobs:
         run: |
           cargo +stable fmt --all --check
           python3 -B tests/e2e/dialogue_grading_test.py
+          python3 -B tests/e2e/parallel_fixtures_test.py
       - name: Cache Cargo dependencies
         id: cache
         uses: actions/cache@v4
@@ -57,15 +58,26 @@ jobs:
         if: matrix.task == 'lint'
         run: cargo +stable clippy --locked --release --all-targets -- -D warnings
       - name: Test Rust, including home, tool contracts, scope and receipts
-        if: matrix.task == 'verify'
+        if: matrix.task == 'test'
         env:
           AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel
         run: cargo +stable test --locked --release
       - name: Smoke-test default home with disposable state
-        if: matrix.task == 'verify'
+        if: matrix.task == 'test'
         run: |
           command -v tmux || sudo apt-get install -y tmux
           python3 -B tests/e2e/home_chat.py --offline
       - name: Keep only dependency artifacts in the cache
         if: steps.cache.outputs.cache-hit != 'true'
         run: cargo +stable clean --release --package agent-channel
+
+  # Preserve the existing main protection context for both parallel jobs.
+  # Development PRs do not need an additional runner to aggregate checks.
+  verify:
+    name: verify (ubuntu-latest)
+    if: always() && (github.base_ref == 'main' || github.event_name == 'merge_group')
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "${{ needs.check.result }}" = success

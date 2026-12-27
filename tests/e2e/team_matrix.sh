@@ -10,7 +10,7 @@ export AGENT_CHANNEL_BIN="$MPA_E2E_BIN_DIR/agent-channel"
 usage() {
   echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades|dialogue]"
   echo "MPA_E2E_JOBS=1..16 limits parallel checks. MPA_E2E_REPORT saves a new JSON report."
-  echo "See docs/acceptance-m43-m49.zh-CN.md for the Linux clients and old releases."
+  echo "See docs/acceptance-m64-m70.zh-CN.md for the Linux clients and old releases."
 }
 
 suite="${1:-all}"
@@ -84,6 +84,8 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
+  # Start the slow timeout scenario early so other journeys can overlap it.
+  run_fixture secretary_understanding --stall
   for scenario in first_project repair_recovery secretary_composer secretary_paraphrases \
       secretary_recheck work_links secretary_drafts secretary_multi_drafts secretary_project_dialogue \
       secretary_dialogue secretary_inquiry briefing_presence briefing_followups \
@@ -97,7 +99,6 @@ if [[ "$suite" == journeys || "$suite" == all ]]; then
       discovery_fallbacks secretary_cards staffing_recommendations meeting_clients; do
     run_fixture "$scenario"
   done
-  run_fixture secretary_understanding --stall
 fi
 
 if [[ "$suite" == hosts || "$suite" == all ]]; then
