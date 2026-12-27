@@ -288,7 +288,8 @@ def stop_publication(lab, api, publication, scenario, actions, pause):
     posts = api.posts
     scenario.write_text(pause)
     with ThreadPoolExecutor(max_workers=1) as worker:
-        approval = worker.submit(lab.api, "secretary", decision="approve", **request)
+        approval = worker.submit(lab.api, "secretary", decision="approve",
+                                 review_id=publication["review_id"], **request)
         try:
             lab.until(lambda: dict(hit=actions().count(barrier) > before), lambda r: r["hit"], timeout=12)
             active, = orders(lab)

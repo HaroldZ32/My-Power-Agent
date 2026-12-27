@@ -225,6 +225,9 @@ impl Panel {
 
     fn send(&self, choice: &str) -> (Op, String) {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
+        if choice == "approve" && self.request["envelope"].is_object() {
+            req["review_id"] = self.request["review_id"].clone();
+        }
         if choice == "edit" {
             req["text"] = json!(self.custom.as_ref().map(|e| e.text.trim()))
         }

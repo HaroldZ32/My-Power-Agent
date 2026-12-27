@@ -904,6 +904,19 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
+    // The public channel always supplies this field (null for legacy clients).
+    // Keep decision identity stable for replay of already completed requests.
+    let mut decision;
+    let review = req
+        .get("review_id")
+        .filter(|_| req["decision"] == "approve");
+    let req = if review.is_some() {
+        decision = req.clone();
+        decision.as_object_mut().unwrap().remove("review_id");
+        &decision
+    } else {
+        req
+    };
     let id = field(req, "id")?;
     let action = field(req, "decision")?;
     if action == "edit" {
@@ -919,6 +932,23 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let request = get(db, id)?;
     if request["revision"] != req["revision"] {
         return conflict("stale_chat_request");
+    }
+    if let Some(presented) = review {
+        if request["kind"] != "plan" {
+            return invalid("invalid_plan_review");
+        }
+        if presented.is_string() && presented != &request["review_id"] {
+            return conflict("stale_review");
+        }
+        if request["envelope"].is_object()
+            && matches!(
+                request["state"].as_str(),
+                Some("pending" | "deferred" | "executing")
+            )
+            && !presented.is_string()
+        {
+            return conflict("upgrade_client_to_review_plan");
+        }
     }
     if request["native"] == true {
         return native::decide(db, &request, req);

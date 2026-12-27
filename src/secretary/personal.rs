@@ -34,6 +34,13 @@ impl ControlPlaneHandle {
                 Ok(reply)
             }
             Some("personal.decide") => {
+                // Old clients only send id + revision, even when their UI
+                // cannot render the effect. Check the presented review in
+                // the same transaction as the approval.
+                let mut req = req;
+                if req["decision"] == "approve" && req.get("review_id").is_none() {
+                    req["review_id"] = Value::Null;
+                }
                 if matches!(
                     req["decision"].as_str(),
                     Some("answer" | "once" | "session" | "edit")
