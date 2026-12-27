@@ -85,7 +85,7 @@ fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
   for scenario in first_project repair_recovery secretary_composer secretary_paraphrases \
-      secretary_recheck work_links secretary_drafts secretary_project_dialogue \
+      secretary_recheck work_links secretary_drafts secretary_multi_drafts secretary_project_dialogue \
       secretary_dialogue secretary_inquiry briefing_presence briefing_followups \
       manager_coordination manager_delegation local_execution goal_grants cross_project \
       delegated_staffing workbench_journeys work_groups intake_drafts keyboard_review \
