@@ -670,39 +670,14 @@ fn build_batch_with_parent_closure(b: &Board, eligible_indices: &[usize]) -> (Ve
     (batch, remaining)
 }
 
-/// Only the operator's recorded choice on this turn can supply the two
-/// scope flags. Free-form text, older questions and other instances fail closed.
-pub(super) fn answered_clear_scope(call: &Call<'_>, id: &str, uid: &str) -> bool {
-    let Ok(request) = get(call.db, id) else {
+pub(super) fn matches_clear_scope(request: &Value, args: &Value) -> bool {
+    let Some(index) = super::scope_answer_index(request, "chat_order", "clear_queue", args) else {
         return false;
     };
-    request["turn"] == call.key()
-        && request["session"] == call.session()
-        && request["resource"]["topic_instance"] == uid
-        && request["resource"]["topic_project"] == call.args["project"]
-        && matches_clear_scope(&request, call.args)
-}
-
-fn matches_clear_scope(request: &Value, args: &Value) -> bool {
-    let decision = &request["decision"];
-    if request["kind"] != "question"
-        || request["tool"] != "chat_order"
-        || request["state"] != "answered"
-        || request["input"]["action"] != "clear_queue"
-        || request["input"]["project"] != args["project"]
-        || request["input"]["orders"] != args["orders"]
-        || decision["decision"] != "answer"
-        || !decision["text"].is_null()
-    {
+    if request["input"]["orders"] != args["orders"] {
         return false;
     }
-    let [index] = entries(&decision["choices"]) else {
-        return false;
-    };
-    let Some(index) = index.as_u64().and_then(|n| n.checked_sub(1)) else {
-        return false;
-    };
-    let Some(flags) = entries(&request["clear_scopes"]).get(index as usize) else {
+    let Some(flags) = entries(&request["clear_scopes"]).get(index) else {
         return false;
     };
     ["include_held", "include_awaiting_approval"]
