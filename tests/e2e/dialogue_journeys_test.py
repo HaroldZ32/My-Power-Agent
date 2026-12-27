@@ -1,9 +1,10 @@
 """Offline checks for the V16 pre-approval guard. No CLI launches."""
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from dialogue_journeys import approved_scope
+from dialogue_journeys import approved_scope, artifact_state
 
 AGENTS = ["1234", "1235", "1236"]
 
@@ -47,8 +48,28 @@ class Guard(unittest.TestCase):
         self.req["effect"]["target"]["leader"] = AGENTS[0]
         self.verify("hire2", "chat_staffing", dict(mode="hire", people=people, create=2, transfer=0, runs=0),
                     [dict(runs=1), dict(transfer=1), dict(people=[people[0]] * 2),
+                     dict(target=dict(self.req["effect"]["target"], group={"name": "unrequested"})),
                      dict(people=[people[0], dict(people[1], id=AGENTS[1])]),
                      dict(people=[people[0], dict(people[1], role="leader")])])
+
+    def test_replay_requires_the_original_unchanged_file(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "app.tar"
+            path.write_bytes(b"abc")
+            original = artifact_state(path)
+            self.assertEqual(original, artifact_state(path))
+            path.write_bytes(b"def")
+            self.assertNotEqual(original, artifact_state(path))
+            copy = path.with_suffix(".new")
+            copy.write_bytes(b"abc")
+            copy.replace(path)
+            self.assertNotEqual(original, artifact_state(path))
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                artifact_state(path)
+            path.symlink_to(__file__)
+            with self.assertRaises(AssertionError):
+                artifact_state(path)
 
     def test_no_account_or_model_change(self):
         change = dict(field="effort", after="high")
