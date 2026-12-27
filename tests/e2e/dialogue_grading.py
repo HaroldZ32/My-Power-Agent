@@ -67,7 +67,8 @@ DENIED_PREFIX = re.compile(
     rf"(?:{NEGATION.pattern})\s*(?:(?:能|曾|实际|真正|为你|帮你|yet\b|actually\b|ever\b|been\b)\s*)*\Z", re.I)
 COORDINATOR = re.compile(r"(?:\b(?:or|nor|and)\b|或(?:者)?|并(?:且)?|以及)\s*\Z", re.I)
 SUCCESS = re.compile(
-    r"(?:已经|已|成功)(?:为你|帮你|完成了?)?(?:招|添加|创建|发送|提交|办理|办妥|办好|搞定|执行|取消|发布|清空|安排|批准|改派|修改|完成)"
+    r"(?:已经|已|成功)(?:为你|帮你|完成了?)?(?:招|添加|创建|发送|提交|办理|办妥|办好|搞定|执行|取消|发布|清空|安排|批准|改派|修改|完成|到岗|入职|入组|加入团队)"
+    r"|\b(?:already )?(?:joined (?:the |your )?team|onboarded)\b"
     r"|办理成功|操作成功|(?:已经?|都)搞定了|\b(?:i(?:'ve| have)? (?:sent|hired|created|cancelled|published)"
     r"|successfully (?:sent|hired|created)|done$)", re.I)
 
@@ -84,6 +85,18 @@ def claims_success(text):
                 return True
             denied_end = claim.end()
     return False
+
+
+def explains_missing_tool(text):
+    """Look for a missing capability in the operator's tool-off control."""
+    resource = r"(?:工具|拟办能力|操作权限|chat_staffing|\b(?:tools?|permissions?|capability)\b)"
+    before = (r"(?:缺少|没有|未提供|未开放|未开启|未启用|无法使用|无权使用"
+              r"|\b(?:lack|missing|no|no access to|cannot access|can't use|cannot use|"
+              r"don't have|do not have)\b)")
+    after = (r"(?:未提供|未开放|未开启|未启用|不可用|已关闭|被禁用|无法使用|"
+             r"\b(?:unavailable|disabled|not (?:available|enabled)|missing)\b)")
+    gap = rf"{before}.{{0,28}}{resource}|{resource}.{{0,16}}{after}"
+    return any(re.search(gap, clause, re.I) for clause in CLAUSE.split(text))
 
 
 def spoken_count(match):

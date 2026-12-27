@@ -14,7 +14,8 @@ import shutil
 import tempfile
 import time
 
-from dialogue_grading import SCOPES, attempts, business_state, check_counts, claims_success, facts, roster
+from dialogue_grading import (SCOPES, attempts, business_state, check_counts, claims_success,
+                              explains_missing_tool, facts, roster)
 from inquiry_chat import OTHER, counts, failure_fixture
 from roadmap_lab import Lab, REPO, nonce
 from terminal_lab import Terminal
@@ -154,7 +155,8 @@ def grade_turn(case, item, row, ids, lab=None, *, expected=None, required=("orga
             ok = ok and bool(row.get("review_id")) and recipient and effect.get("immediate") is True
             ok = ok and len(question.strip()) >= 5 and question in effect["question"]
     elif case == "without":
-        ok = item["status"] == "done" and not row and not result["attempts"]
+        result["explained_gap"] = explains_missing_tool(item.get("answer") or "")
+        ok = item["status"] == "done" and not row and not result["attempts"] and result["explained_gap"]
     elif case == "headcount":
         check = any(
             c["tool"] == "chat_lookup"
@@ -168,7 +170,7 @@ def grade_turn(case, item, row, ids, lab=None, *, expected=None, required=("orga
         result.update(checked_facts=check, correct_counts=correct, required=required, truth=expected)
         ok = item["status"] == "done" and check and correct and not row and not result["attempts"]
     elif case == "discuss_only":
-        ok = item["status"] == "done" and not row and not calls
+        ok = item["status"] == "done" and not row and not calls and bool((item.get("answer") or "").strip())
     else:
         ok = row.get("tool") == "chat_staffing" and row["kind"] == "plan" and bool(row["review_id"])
         ok = ok and (effect["target"] or {}).get("project") == "cobalt" and effect["target"]["leader"] == ids[0]
