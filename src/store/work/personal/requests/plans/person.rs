@@ -300,6 +300,20 @@ fn resolve_hire_runtime(
         } else {
             "host login".to_owned()
         };
+        if let Some(want_acc) = opt_trimmed(a, "account", "invalid_account")? {
+            if people::fold(want_acc) != people::fold(&account) {
+                return Ok(Err(Preview::Unavailable(
+                    "profile_override_requires_profile_edit",
+                )));
+            }
+        }
+        if m != chosen["model"].as_str().map(str::to_owned) {
+            if let Some(ref ce) = eff {
+                if m.is_none() || models::effort(&h, m.as_deref(), &json!(ce)).is_err() {
+                    return Ok(Err(Preview::Unavailable("reselect_effort")));
+                }
+            }
+        }
         let seat_pref = if m == chosen["model"].as_str().map(str::to_owned)
             && eff == chosen["effort"].as_str().map(str::to_owned)
         {
@@ -1064,9 +1078,52 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         [] => return Ok(Preview::Unavailable("profile_not_found")),
                         _ => return Ok(Preview::Unavailable("ambiguous_model_profile")),
                     };
+                    let prof_h = field(chosen, "harness")?;
                     if let Some(wh) = opt_trimmed(a, "harness", "invalid_harness")? {
-                        if Some(wh) != chosen["harness"].as_str() {
+                        if wh != prof_h {
                             return Ok(Preview::Unavailable("profile_harness_mismatch"));
+                        }
+                    }
+                    let prof_acc = if chosen.get("source_ref").is_some_and(|v| !v.is_null()) {
+                        staffing::alias(env, chosen).unwrap_or("unavailable")
+                    } else {
+                        "host login"
+                    };
+                    if let Some(want_acc) = opt_trimmed(a, "account", "invalid_account")? {
+                        if people::fold(want_acc) != people::fold(prof_acc) {
+                            return Ok(Preview::Unavailable(
+                                "profile_override_requires_profile_edit",
+                            ));
+                        }
+                    }
+                    let prof_m = chosen["model"].as_str().map(str::to_owned);
+                    if let Some(raw_m) = opt_trimmed(a, "model", "invalid_model")? {
+                        let want_m =
+                            if matches!(people::fold(raw_m).as_str(), "default" | "host_default") {
+                                None
+                            } else {
+                                models::model(&json!({"model": raw_m}))?
+                            };
+                        if want_m != prof_m {
+                            return Ok(Preview::Unavailable(
+                                "profile_override_requires_profile_edit",
+                            ));
+                        }
+                    }
+                    let prof_e = chosen["effort"].as_str().map(str::to_owned);
+                    if let Some(raw_e) = opt_trimmed(a, "effort", "invalid_effort")? {
+                        let want_e = if people::fold(raw_e) == "default" {
+                            None
+                        } else {
+                            match models::effort(prof_h, prof_m.as_deref(), &json!(raw_e)) {
+                                Ok(eo) => eo,
+                                Err(_) => return Ok(Preview::Unavailable("effort_unsupported")),
+                            }
+                        };
+                        if want_e != prof_e {
+                            return Ok(Preview::Unavailable(
+                                "profile_override_requires_profile_edit",
+                            ));
                         }
                     }
                     json!({
@@ -1075,6 +1132,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         "revision": chosen["revision"],
                     })
                 } else if inherit {
+                    if reset_m
+                        || reset_e
+                        || opt_trimmed(a, "model", "invalid_model")?.is_some()
+                        || opt_trimmed(a, "effort", "invalid_effort")?.is_some()
+                        || opt_trimmed(a, "account", "invalid_account")?.is_some()
+                    {
+                        return invalid("ambiguous_model_setting");
+                    }
                     let h = opt_trimmed(a, "harness", "invalid_harness")?
                         .or_else(|| old_seat["harness"].as_str())
                         .ok_or_else(|| Error::Request("invalid_harness".into()))?;

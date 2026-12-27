@@ -13449,5 +13449,65 @@ mod tests {
         assert_eq!(ok_req["effect"]["resident"]["account"], "team-acc");
         assert_eq!(ok_req["effect"]["resident"]["effort"], "low");
         assert_eq!(ok_req["effect"]["resident"]["profile_id"], "pi-acc");
+
+        // 8. `resident_switch` with `profile` + mismatched `effort`/`model`/`account` blocks explicitly
+        //    instead of silently discarding the requested override, while matching overrides succeed!
+        open_turn(
+            &s.db,
+            "def-sw-prof-bad",
+            "把 Res Worker 切到 pi-eng 但要求低强度",
+        );
+        let sw_prof_bad = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-sw-prof-bad",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_switch",
+                    "person": "Res Worker",
+                    "profile": "pi-eng",
+                    "effort": "low"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(sw_prof_bad["state"], "unavailable");
+        assert_eq!(
+            sw_prof_bad["reason"],
+            "profile_override_requires_profile_edit"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "def-sw-prof-bad", "attempt": 1, "answer": "mismatch"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "def-sw-prof-ok", "把 Res Worker 切到 pi-eng 高强度");
+        let sw_prof_ok = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "def-sw-prof-ok",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_person",
+                "args": {
+                    "action": "resident_switch",
+                    "person": "Res Worker",
+                    "profile": "pi-eng",
+                    "effort": "high"
+                },
+                "platform": plat_acc
+            }),
+        )
+        .unwrap();
+        assert_eq!(sw_prof_ok["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "def-sw-prof-ok", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
     }
 }
