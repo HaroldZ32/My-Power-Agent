@@ -14854,5 +14854,83 @@ mod tests {
             &json!({"request_id": "e3-ambig-128", "attempt": 1, "answer": "128 candidates paged"}),
         )
         .unwrap();
+
+        // 9. Displayed-person reference tracking from `chat_lookup(view="groups", group=...)`:
+        //    Seed an older `people` lookup turn displaying `Lead Lin` first and `Dev Zhou` second,
+        //    then run a `groups` detail lookup displaying `Dev Chen #7403` first and `ScaleMember00 #7600` second,
+        //    and verify `"第二个人"` in a follow-up `chat_group` call resolves to `ScaleMember00` (`7600`)!
+        open_turn(&s.db, "e3-old-people", "先看一下人员目录");
+        requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-old-people",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "people", "people": ["7401", "7402"]},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({
+                "request_id": "e3-old-people",
+                "attempt": 1,
+                "answer": "1. Lead Lin #7401\n2. Dev Zhou #7402"
+            }),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-grp-members-disp", "查看 Host Squad 组现在的成员");
+        let gd_disp = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-grp-members-disp",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g1_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(gd_disp["found"], true);
+        finish(
+            &s.db,
+            &json!({
+                "request_id": "e3-grp-members-disp",
+                "attempt": 1,
+                "answer": "该组当前展示的前两位成员：\n1. Dev Chen #7403\n2. ScaleMember00 #7600"
+            }),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-ord-follow", "把刚才第二个人设为该组联络人");
+        let ord_follow = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-ord-follow",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "members",
+                    "project": "alpha",
+                    "group": g1_id,
+                    "contact": "第二个人"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(ord_follow["state"], "waiting");
+        let ord_follow_req = requests::get(&s.db, ord_follow["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ord_follow_req["effect"]["raw_plan"]["contact"], "7600");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-ord-follow", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
     }
 }

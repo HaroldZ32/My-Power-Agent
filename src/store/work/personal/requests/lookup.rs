@@ -4211,6 +4211,7 @@ pub(super) fn observed_people(
         "people"
             | "staff_config"
             | "residents"
+            | "groups"
             | "team_names"
             | "team_members"
             | "team_load"
@@ -4221,6 +4222,8 @@ pub(super) fn observed_people(
     }
     let list = if matches!(view, "people" | "staff_config" | "residents") {
         result["items"].as_array()
+    } else if view == "groups" {
+        result["members"].as_array()
     } else {
         result["people"].as_array()
     };
