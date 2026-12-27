@@ -117,8 +117,15 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--report", required=True, type=Path)
     p.add_argument("--jobs", default=4, type=int, choices=range(1, 9))
-    p.add_argument("--cases", choices=CASES + EXTRA_CASES, nargs="+", default=CASES)
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--cases", choices=CASES + EXTRA_CASES, nargs="+", default=CASES)
+    selection.add_argument("--full", action="store_true", help="also check communication and staffing parity")
     args = p.parse_args()
+    if args.full:
+        args.cases = CASES + EXTRA_CASES
+    for case in args.cases:
+        if not Path(__file__).with_name(case + ".py").is_file():
+            p.error(f"missing scenario: {case}.py")
     args.report.mkdir(mode=0o700, parents=True)
     binary = build()
     complete, failures = {}, []

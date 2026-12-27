@@ -1,6 +1,7 @@
 //! Run by the opt-in V12 runner against isolated SQLite backups. Never start
 //! workers, open external destinations or execute a plan in a copied lab.
 use super::*;
+use crate::control_plane::ControlPlaneHandle;
 
 pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     let mut approve = json!({"action":"personal.decide","decision":"approve",
@@ -9,6 +10,19 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
         approve["share_project"] = json!(true);
     }
     let id = r["id"].as_str().unwrap();
+    // The service switch and the MCP catalog must agree for this exact plan.
+    // Pass the settings directly, without changing the test process environment.
+    for (plans, tools) in [(false, true), (true, false)] {
+        let available = catalog::personal_chat_tools("personal_secretary", tools, plans);
+        assert!(!available.iter().any(|schema| schema["name"] == r["tool"]));
+        assert_eq!(
+            ControlPlaneHandle::check_plan_decision(&approve, plans, tools)
+                .unwrap_err()
+                .code(),
+            "chat_plans_disabled"
+        );
+    }
+    ControlPlaneHandle::check_plan_decision(&approve, true, true).unwrap();
     // A denial only proves anything if the unaltered review was actionable.
     let tx = db.transaction().unwrap();
     let valid = requests::decide(&tx, &approve).unwrap();
