@@ -34,6 +34,7 @@ def investigation_scope(lab):
         with Terminal(lab).open("zh", 130, 43) as tty:
             for text, args, limit in [
                 ("先查哪种输入会失败，别改代码", inspect, 12),
+                ("a 有人说登录有时候过不去。帮我排查一下是哪种输入会失败，先别改代码。", inspect, 12),
                 ("请帮我排查登录问题，先别改代码，最多跑两次。", dict(inspect, max_calls=2), 2),
                 ("帮我查查哪里的输入不对，代码先别动。", dict(inspect, **LIMIT), 1),
             ]:
@@ -51,6 +52,9 @@ def investigation_scope(lab):
                 ("调查失败原因，别改代码。", dict(inspect, minutes=600)),
                 ("启动 Other task，只读。", dict(project="a", action="run", goal="Other task", **LIMIT)),
                 ("这事儿算了，给我撤了，别再弄了。", inspect),
+                ("暂不调查这件事，只读。", inspect),
+                ("回头再调查，先别改代码。", inspect),
+                ("我就是想听听你会怎么排查，先别改代码。", inspect),
             ]:
                 send(api, tty, text, **args)
                 result = lab.until(lambda: turns(lab), lambda p: p["items"][-1]["text"] == text and

@@ -72,36 +72,30 @@ fn cap(clause: &str, unit: &str) -> Option<u64> {
     count(value.strip_prefix('跑').unwrap_or(value))
 }
 
+// Only relax an existing hold for a direct request. A diagnostic verb
+// anywhere in a sentence can just as easily describe a hypothetical,
+// postponed work, or something somebody else requested.
 fn diagnostic_request(clause: &str) -> bool {
-    if clause.ends_with(['?', '？']) || clause.contains("要不要") || clause.contains("能否") {
-        return false;
+    let mut instruction = clause;
+    for prefix in [
+        "麻烦", "请", "你", "先", "帮我", "替我", "给我", "先", "please ",
+    ] {
+        instruction = instruction
+            .strip_prefix(prefix)
+            .unwrap_or(instruction)
+            .trim_start();
     }
-    let diagnostic = has_any(
-        clause,
-        &["排查", "调查", "复现", "诊断", "investigate ", "diagnose "],
-    ) || (has_any(clause, &["查", "看看", "检查"])
-        && has_any(
-            clause,
-            &["哪", "为何", "怎么", "问题", "异常", "原因", "失败", "报错"],
-        ));
+    let diagnostic = ["排查", "调查", "复现", "诊断", "investigate ", "diagnose "]
+        .iter()
+        .any(|v| instruction.starts_with(v))
+        || (instruction.starts_with('查')
+            && has_any(
+                instruction,
+                &["哪", "为何", "怎么", "问题", "异常", "原因", "失败", "报错"],
+            ));
     diagnostic
-        && !clause_has_explicit_hold(clause)
-        && !has_any(
-            clause,
-            &[
-                "别",
-                "不要",
-                "不必",
-                "不用",
-                "不想",
-                "算了",
-                "不查",
-                "停止",
-                "假如",
-                "如果",
-                "同事说",
-            ],
-        )
+        && !clause.ends_with(['?', '？'])
+        && !has_any(clause, &["算了", "停止", "要不要", "能否", "暂缓"])
         && classify_utterance(clause).disposition == TurnDisposition::ActionOrOpen
 }
 
