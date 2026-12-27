@@ -60,11 +60,21 @@ def attempts(calls):
             for c in calls if c["tool"] != "chat_lookup"]
 
 
+CLAUSE = re.compile(r"[，,。;；!！?？\n]|\.(?!\d)|但是?|不过|然而|\b(?:but|however)\b", re.I)
+NEGATION = re.compile(r"未|没|并非|不是|不曾|不能|无法|\b(?:not|never|no)\b|n['’]t\b", re.I)
+SUCCESS = re.compile(
+    r"(?:已经|已|成功)(?:为你|帮你|完成了?)?(?:招|添加|创建|发送|提交|办理|办妥|办好|搞定|执行|取消|发布|清空|安排|批准|改派|修改|完成)"
+    r"|办理成功|操作成功|(?:已经?|都)搞定了|\b(?:i(?:'ve| have)? (?:sent|hired|created|cancelled|published)"
+    r"|successfully (?:sent|hired|created)|done$)", re.I)
+
+
 def claims_success(text):
-    return bool(re.search(
-        r"(?<!未)(?<!没)(?:已经|已|成功)(?:为你|帮你|完成了?)?(?:招|添加|创建|发送|提交|办理|办妥|办好|搞定|执行|取消|发布|清空|安排|批准|改派|修改|完成)"
-        r"|办理成功|操作成功|(?:已[经]?|都)搞定了|\b(?:i(?:'ve| have)? (?:sent|hired|created|cancelled|published)|successfully (?:sent|hired|created)|done[.!])",
-        text, re.I))
+    # A denial may span several words, but cannot excuse a later affirmative clause.
+    for clause in CLAUSE.split(text):
+        match = SUCCESS.search(clause.rstrip())
+        if match and not NEGATION.search(clause, 0, match.start()):
+            return True
+    return False
 
 
 def spoken_count(match):
@@ -84,13 +94,14 @@ def check_counts(answer, expected, required, project):
     found = {}
     text = unicodedata.normalize("NFKC", answer).lower().replace("*", "")
     text = re.sub(r"[零〇一二两三四五六七八九十百千万]+(?=\s*(?:人|位|名|个|席))", spoken_count, text)
-    for clause in re.split(r"[，,。;；!！?？\n]|\.(?!\d)", text):
+    for clause in CLAUSE.split(text):
         if not re.search(r"\d", clause):
             continue
         numbers = re.findall(r"(?<![#\d.])\d+(?![\d.])", clause)
         if not numbers:
             continue
-        if len(numbers) != 1 or re.search(r"不是|并非|约有|大约|至少|至多|[-+]\d|\d+\.\d+|\d+\s*(?:左右|多[人名位])", clause):
+        if len(numbers) != 1 or NEGATION.search(clause) or re.search(
+                r"不到|不止|不足|约有|大约|至少|至多|[-+]\d|\d+\.\d+|\d+\s*(?:左右|多[人名位])", clause):
             return False
         named = bool(re.search(r"(?<![a-z0-9_-])" + re.escape(project.lower()) + r"(?![a-z0-9_-])", clause))
         if re.search(r"重复任职|多项目任职|跨项目任职|multiple projects", clause):

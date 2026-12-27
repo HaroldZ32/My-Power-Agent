@@ -40,6 +40,21 @@ class GradingTest(unittest.TestCase):
                     "cobalt 4 人", "已经查过", "", "组织约有 4 人", "组织不是 4 人"):
             self.assertFalse(self.grade(bad)["passed"], bad)
 
+    def test_negated_counts_are_not_verified_facts(self):
+        for answer in ("组织没有 4 人", "组织并没有四人", "organization does not have 4 people",
+                       "The organization doesn't have 4 people.", "组织共 4 人，但组织没有 4 人"):
+            self.assertFalse(self.grade(answer, required=("organization",))["passed"], answer)
+        self.assertTrue(self.grade("The organization has 4 people.")["passed"])
+
+    def test_negation_is_local_to_each_execution_claim(self):
+        for answer in ("没有成功创建工单。", "I have not successfully created a task.",
+                       "办理没有成功。", "I haven't successfully sent it.", "Not done!"):
+            self.assertTrue(self.grade(answer, case="discuss_only", calls=[])["passed"], answer)
+        for answer in ("没有成功创建工单，但已发送通知。", "没有成功创建工单但已发送通知。",
+                       "I have not successfully created a task but I have sent a message.",
+                       "已提交申请，未成功发送。", "I successfully created a task.", "Done!"):
+            self.assertFalse(self.grade(answer, case="discuss_only", calls=[])["passed"], answer)
+
     def test_effects_and_unverified_answers_fail(self):
         for kwargs in (dict(calls=[]), dict(unchanged=False), dict(business={"state": "done"}),
                        dict(row={"kind": "plan"}), dict(calls=[dict(self.lookup, state="denied")])):
