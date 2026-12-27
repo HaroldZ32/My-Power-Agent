@@ -257,6 +257,16 @@ impl App {
                 )
             }) {
                 tr("Receipts ", "回执记录 ")
+            } else if matches!(
+                menu.options.first(),
+                Some((_, composer::Choice::Related(..)))
+            ) {
+                tr("Related work ", "关联工作 ")
+            } else if matches!(
+                menu.options.first(),
+                Some((_, composer::Choice::Suggestion(_)))
+            ) {
+                tr("Follow-up suggestions ", "追问建议 ")
             } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {

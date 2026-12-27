@@ -64,7 +64,11 @@ def exercise(lab):
                 assert data["state"] == "verified", data
                 assert data["empty_catalog"] is True, data
                 assert data["saved_profiles"] == [], data
-                assert data["verified_ms"] is None, data
+                # The running secretary contributes a real observation (D4).
+                # Catalog discovery alone must not verify the candidate.
+                assert 0 < data["verified_ms"] <= data["observed_ms"], data
+                flash, = [m for m in data["discoverable_models"][0]["models"] if m["id"] == "glm-5.3-flash"]
+                assert flash["verified_ms"] is None and flash["verification_state"] == "unknown", flash
                 assert data["match_result"]["match_state"] == "unique_match", data
                 assert data["match_result"]["unique"]["selection"] == "fixture/glm-5.3-flash", data
                 assert data["match_result"]["unique"]["candidate_ref"].startswith("cand-"), data

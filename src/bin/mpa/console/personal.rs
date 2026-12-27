@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Related,
+    Suggest,
     Pending,
     Decisions,
     Records,
@@ -440,6 +442,10 @@ impl App {
         };
         match op {
             Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::Related | Operation::Suggest => {
+                self.home_choices(op == Operation::Suggest);
+                return Ok(());
+            }
             Operation::Records | Operation::MoreRecords => {
                 if op == Operation::MoreRecords {
                     self.load_personal(&client, true).await?;

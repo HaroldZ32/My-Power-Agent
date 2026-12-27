@@ -4194,7 +4194,11 @@ pub(super) fn fresh_for_turn(
             let ver = if view == "people" {
                 people_directory_version(db, &roster_observation(&snap), &groups)?
             } else {
-                people_directory_version(db, snap["observation"].as_str().unwrap_or_default(), &groups)?
+                people_directory_version(
+                    db,
+                    snap["observation"].as_str().unwrap_or_default(),
+                    &groups,
+                )?
             };
             Ok(result["version"] == ver)
         }

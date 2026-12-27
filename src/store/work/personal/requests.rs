@@ -532,6 +532,8 @@ impl Call<'_> {
                             json!({
                                 "ordinal": idx + 1,
                                 "order_id": row["order_id"],
+                                "title": row["outcome"].as_str().or_else(|| row["title"].as_str())
+                                    .map(|s| s.chars().take(80).collect::<String>()),
                                 "version": row["version"],
                                 "state": row["state"],
                                 "phase": row["phase"],

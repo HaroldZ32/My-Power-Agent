@@ -73,6 +73,8 @@ impl Draft {
 pub(super) enum Choice {
     Contact(Value),
     Personal(personal::Operation, Value),
+    Related(Op, Value),
+    Suggestion(String),
     Mention(String),
     Perform(Op),
     Settings,
@@ -202,6 +204,10 @@ impl App {
             }
             add("project", Op::Talk(Action::Projects));
             if self.personal_home() {
+                if self.personal.secretary() && self.capability("work.links.v1") {
+                    add("links", Op::Personal(personal::Operation::Related));
+                    add("suggest", Op::Personal(personal::Operation::Suggest));
+                }
                 if self.capability("personal.requests.v1") {
                     add("pending", Op::Personal(personal::Operation::Pending));
                     if self.capability("work.overview.v1") {
@@ -314,6 +320,10 @@ impl App {
                         Choice::Personal(op, v) => return Some((Op::Personal(op), v.to_string())),
                         Choice::Contact(peer) => {
                             return Some((Op::Direct(direct::Operation::Open), peer.to_string()))
+                        }
+                        Choice::Related(op, target) => return Some((op, target.to_string())),
+                        Choice::Suggestion(value) => {
+                            self.composer.draft.editor.insert(&value);
                         }
                         Choice::Mention(id) => {
                             self.composer.draft.editor.insert(&format!("@{id} "))

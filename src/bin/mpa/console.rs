@@ -137,6 +137,8 @@ impl Op {
             Self::Personal(personal::Operation::Records) => {
                 tr("Read-only receipts", "查看原始回执")
             }
+            Self::Personal(personal::Operation::Related) => tr("Related work", "关联工作"),
+            Self::Personal(personal::Operation::Suggest) => tr("Follow-up suggestions", "追问建议"),
             Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
             Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
             Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
