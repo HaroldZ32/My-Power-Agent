@@ -14316,5 +14316,199 @@ mod tests {
             &json!({"request_id": "e3-detail-pages", "attempt": 1, "answer": "all 140 paged"}),
         )
         .unwrap();
+
+        // 6. Regression for Copilot review findings:
+        //    (a) Exact order title referencing another order ID (`"Follow up <ord1>"`) selects that exact order
+        //        rather than `<ord1>`, and >24 matching orders paginate via `clarify` instead of truncating at 24.
+        //    (b) Approval revalidation pins target `group_id` even if the group is renamed and another group takes its old name.
+        //    (c) Valid path-like group name `"/core"` does not trigger false-positive `group_name_changed` on immediate receipt recheck.
+        let follow_ord = work_write(
+            &mut s,
+            "alpha",
+            json!({
+                "action": "create",
+                "outcome": format!("Follow up {ord1}"),
+                "scope": "src/follow",
+                "acceptance": "pass"
+            }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        open_turn(&s.db, "e3-exact-title", "把 Follow up 工单归给 Host Squad");
+        let ex_asg = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-exact-title",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "assign",
+                    "project": "alpha",
+                    "order": format!("Follow up {ord1}"),
+                    "group": "Host Squad"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let ex_req = requests::get(&s.db, ex_asg["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ex_req["effect"]["work_order"]["id"], follow_ord);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-exact-title", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // >24 substring matches ("Collab Order" matches 80 orders!) -> paginated clarification card with >24 total candidates!
+        open_turn(&s.db, "e3-many-orders", "把 Collab Order 归给 Core Engine");
+        let many_ord = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-many-orders",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "assign",
+                    "project": "alpha",
+                    "order": "Collab Order",
+                    "group": "Core Engine"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(many_ord["state"], "waiting");
+        let many_q = requests::get(&s.db, many_ord["request"].as_str().unwrap()).unwrap();
+        assert_eq!(many_q["kind"], "question");
+        assert_eq!(many_q["paged_total"], 80);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-many-orders", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Pinned group_id across external rename swap + `/core` receipt recheck:
+        open_turn(&s.db, "e3-pin-swap", "把 Host Squad 加进 Lead Lin");
+        let pin1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-pin-swap",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "members",
+                    "project": "alpha",
+                    "group": "Host Squad",
+                    "add_members": ["Lead Lin"]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-pin-swap", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let pin1_id = pin1["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": pin1_id, "revision": 1, "decision": "approve"}),
+        )
+        .unwrap();
+        // Externally rename `g3_id` ("Host Squad") -> "/core", and rename `g1_id` ("Core Engine") -> "Host Squad"!
+        for (target_gid, new_nm, rkey) in [
+            (g3_id.as_str(), "/core", "e3-ext-ren-g3"),
+            (g1_id.as_str(), "Host Squad", "e3-ext-ren-g1"),
+        ] {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "rename", "group_id": target_gid, "name": new_nm});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": rkey
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let pin_replaced = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": pin1_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(pin_replaced["state"], "replaced");
+        let pin2_id = pin_replaced["replacement"].as_str().unwrap().to_owned();
+        let pin2_req = requests::get(&s.db, &pin2_id).unwrap();
+        // MUST still target `g3_id` (now named `/core`), NEVER `g1_id` ("Host Squad")!
+        assert_eq!(pin2_req["effect"]["group"]["group_id"], g3_id);
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": pin2_id, "revision": 2, "decision": "approve"}),
+        )
+        .unwrap();
+        let pin2_done = {
+            let tx = s.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": pin2_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+        assert_eq!(pin2_done["state"], "done");
+        assert_eq!(pin2_done["result"]["group_id"], g3_id);
+
+        // Immediate receipt recheck on `/core` must report `changed == false` (no false `group_name_changed`)!
+        open_turn(&s.db, "e3-slash-recheck", "核对刚才 /core 组的回执");
+        let slash_st = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-slash-recheck",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_follow",
+                "args": {"action": "status", "request": pin2_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(slash_st["live_status"]["changed"], false);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-slash-recheck", "attempt": 1, "answer": "clean"}),
+        )
+        .unwrap();
     }
 }

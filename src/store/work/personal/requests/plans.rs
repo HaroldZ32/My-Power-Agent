@@ -2143,8 +2143,24 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                                 reasons.push("group_archive_state_changed");
                             }
                             if !expect_archived {
-                                if let Some(rec_nm) = receipt["result"]["group_name"].as_str() {
-                                    if live_g["name"].as_str() != Some(rec_nm) {
+                                let live_raw_name = live_g["name"].as_str().unwrap_or_default();
+                                if let Some(rec_dig) =
+                                    receipt["result"]["group_name_digest"].as_str()
+                                {
+                                    if sha256_hex(live_raw_name) != rec_dig {
+                                        changed = true;
+                                        reasons.push("group_name_changed");
+                                    }
+                                } else if let Some(rec_nm) =
+                                    receipt["result"]["group_name"].as_str()
+                                {
+                                    let live_safe: String = prompt_text(live_raw_name)
+                                        .unwrap_or_else(|_| "[withheld]".into())
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(120)
+                                        .collect();
+                                    if live_safe != rec_nm {
                                         changed = true;
                                         reasons.push("group_name_changed");
                                     }
