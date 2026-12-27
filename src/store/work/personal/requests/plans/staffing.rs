@@ -42,15 +42,23 @@ fn valid_name(name: &str) -> bool {
 
 impl Input {
     fn manager_candidate(&self) -> bool {
+        // One seat can list several duties. Match a whole duty, never the
+        // "总经理" substring of a different job such as "总经理助理".
         self.position.iter().chain(&self.positions).any(|role| {
-            matches!(
-                people::fold(role).as_str(),
-                "总经理"
-                    | "总经理候选人"
-                    | "总经理候选"
-                    | "general manager"
-                    | "general manager candidate"
-            )
+            people::fold(role)
+                .replace("兼任", "兼")
+                .replace(" and ", "&")
+                .split(['、', ',', ';', '/', '|', '+', '&', '·', '兼', '(', ')'])
+                .any(|part| {
+                    matches!(
+                        part.trim(),
+                        "总经理"
+                            | "总经理候选人"
+                            | "总经理候选"
+                            | "general manager"
+                            | "general manager candidate"
+                    )
+                })
         })
     }
 
@@ -2089,7 +2097,10 @@ mod tests {
             }
             for args in [
                 json!({"mode":"hire","position":"总经理"}),
+                json!({"mode":"hire","leader":"first","position":"项目负责人、总经理候选人"}),
+                json!({"mode":"hire","leader":"first","positions":["总经理候选人兼项目负责人"]}),
                 json!({"mode":"hire","count":2,"positions":["Developer","General Manager"],"leader":"first"}),
+                json!({"mode":"hire","position":"Project lead and General Manager candidate"}),
             ] {
                 assert!(matches!(
                     check(args).unwrap(),
@@ -2106,14 +2117,20 @@ mod tests {
                 panic!("the ordinary leader question must still be available");
             };
             assert!(!ordinary["choices"].to_string().contains("不入项目"));
-            let Preview::Plan(team) = check(
-                json!({"mode":"hire","harness":"pi","position":"总经理助理","leader":"first"}),
-            )
-            .unwrap() else {
-                panic!("a requested team leader must still inherit the project");
-            };
-            assert_eq!(team["target"]["project"], "alpha");
-            assert_eq!(team["target"]["leader"], team["people"][0]["id"]);
+            for title in [
+                "总经理助理",
+                "副总经理兼项目负责人",
+                "项目负责人、总经理助理",
+            ] {
+                let Preview::Plan(team) =
+                    check(json!({"mode":"hire","harness":"pi","position":title,"leader":"first"}))
+                        .unwrap()
+                else {
+                    panic!("a requested team leader must still inherit the project");
+                };
+                assert_eq!(team["target"]["project"], "alpha");
+                assert_eq!(team["target"]["leader"], team["people"][0]["id"]);
+            }
         }
     }
 

@@ -27,8 +27,8 @@ def manager_candidate(lab):
                 assert "standalone=true" in str(messages)
                 api.corrected = True
                 return "chat_staffing", dict(candidate, standalone=True)
-            # Simulate a model accidentally inheriting the just-created project.
-            return "chat_staffing", candidate
+            # Reproduce the combined job title and accidental Leader appointment.
+            return "chat_staffing", dict(candidate, position="项目负责人、总经理候选人", leader="first")
         return proposed(api, messages, names)
 
     def replay(request, receipt):
