@@ -895,18 +895,58 @@ pub(in crate::store) fn verify_executing_chat_plan(
     Ok(())
 }
 
+pub(in crate::store) fn record_chat_plan_step(
+    tx: &Transaction<'_>,
+    req_id: &str,
+    step_name: &str,
+    body: &Value,
+) -> Result<()> {
+    if database::has_table(tx, "chat_plan_steps")? {
+        tx.execute(
+            "INSERT OR REPLACE INTO chat_plan_steps VALUES(?1,?2,?3,?4)",
+            params![req_id, step_name, body.to_string(), now_ms()],
+        )?;
+    }
+    Ok(())
+}
+
+pub(in crate::store) fn read_chat_plan_step(
+    conn: &Connection,
+    req_id: &str,
+    step_name: &str,
+) -> Result<Option<Value>> {
+    if !database::has_table(conn, "chat_plan_steps")? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT body FROM chat_plan_steps WHERE request=?1 AND step=?2",
+        params![req_id, step_name],
+        |r| stored_json(r.get(0)?),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(in crate::store) fn delete_chat_plan_step(
+    tx: &Transaction<'_>,
+    req_id: &str,
+    step_name: &str,
+) -> Result<()> {
+    if database::has_table(tx, "chat_plan_steps")? {
+        tx.execute(
+            "DELETE FROM chat_plan_steps WHERE request=?1 AND step=?2",
+            params![req_id, step_name],
+        )?;
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn record_project_plan_step(
     tx: &Transaction<'_>,
     req_id: &str,
     body: &Value,
 ) -> Result<()> {
-    if database::has_table(tx, "chat_plan_steps")? {
-        tx.execute(
-            "INSERT OR REPLACE INTO chat_plan_steps VALUES(?1,'project',?2,?3)",
-            params![req_id, body.to_string(), now_ms()],
-        )?;
-    }
-    Ok(())
+    record_chat_plan_step(tx, req_id, "project", body)
 }
 
 pub(in crate::store) fn invalidate_deleted_project_records(

@@ -411,6 +411,10 @@ impl ControlPlaneHandle {
             .join(crate::orchestrator::exec::EXEC_SOCK_FILE)
     }
 
+    pub(crate) fn roster(&self) -> &Roster {
+        &self.roster
+    }
+
     pub fn event_bus(&self) -> &EventBus {
         &self.event_bus
     }
@@ -425,6 +429,13 @@ impl ControlPlaneHandle {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ProjectEvent> {
         self.event_bus.subscribe()
+    }
+
+    pub(crate) async fn send_control_for_secretary(
+        &self,
+        cmd: ControlCommand,
+    ) -> Result<Value, ControlError> {
+        self.send_control(cmd).await
     }
 
     async fn send_control(&self, cmd: ControlCommand) -> Result<Value, ControlError> {
@@ -1001,6 +1012,18 @@ impl ControlPlaneHandle {
         agent_id: &str,
     ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.set_leader_locked(project_name, agent_id, None, None, None)
+            .await
+    }
+
+    pub(crate) async fn set_leader_locked(
+        &self,
+        project_name: &str,
+        agent_id: &str,
+        expected_instance: Option<&str>,
+        expected_leader: Option<Option<String>>,
+        chat_request_id: Option<&str>,
+    ) -> Result<ProjectRecord, ControlError> {
         let before = self.get_project(project_name).await?;
         let hooks = self.orchestrator.hooks();
         let changing = before.leader_id.as_deref() != Some(agent_id);
@@ -1016,9 +1039,12 @@ impl ControlPlaneHandle {
                 .await
                 .map_err(ControlError::Internal)?;
         let result = self
-            .send_control(ControlCommand::SetProjectLeader {
+            .send_control(ControlCommand::SetProjectLeaderChecked {
                 project_name: project_name.to_owned(),
                 agent_id: agent_id.to_owned(),
+                expected_instance: expected_instance.map(str::to_owned),
+                expected_leader,
+                chat_request_id: chat_request_id.map(str::to_owned),
             })
             .await;
         if result.is_ok() {
@@ -1211,6 +1237,7 @@ impl ControlPlaneHandle {
         restored_leader_id: Option<String>,
         workspace_path: &Path,
         remove_workspace: bool,
+        chat_request_id: Option<&str>,
     ) {
         let _ = self.revoke_session_nonces(agent_id).await;
         let _ = self
@@ -1218,6 +1245,7 @@ impl ControlPlaneHandle {
                 agent_id: agent_id.to_owned(),
                 project_name: project_name.to_owned(),
                 restored_leader_id,
+                chat_request_id: chat_request_id.map(str::to_owned),
             })
             .await;
         if remove_workspace && workspace_path.exists() {
@@ -1227,14 +1255,69 @@ impl ControlPlaneHandle {
 
     pub async fn hire_agent(&self, req: HireAgentRequest) -> Result<HireAgentResult, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.hire_agent_locked(req, None, None, None, None, None)
+            .await
+    }
+
+    pub(crate) async fn hire_agent_locked(
+        &self,
+        req: HireAgentRequest,
+        seat_preference: Option<Value>,
+        expected_instance: Option<&str>,
+        expected_status: Option<&str>,
+        expected_members_count: Option<usize>,
+        chat_request_id: Option<&str>,
+    ) -> Result<HireAgentResult, ControlError> {
         validate_ai_agent_id(&req.agent_id)?;
         validate_project_name(&req.project_name)?;
 
+        let mut resuming_committed_hire = false;
+        if let Some(req_id) = chat_request_id {
+            let done_step = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person".into(),
+                    write: None,
+                    delete: false,
+                })
+                .await?;
+            if done_step["step"].is_object() {
+                let live_agent = self.get_agent(&req.agent_id).await?;
+                let ws_path = live_agent
+                    .workspace_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                let br_name = live_agent.branch_name.clone().unwrap_or_default();
+                let mem_ctx = self.memory.on_agent_hire(&req.agent_id).await?;
+                return Ok(HireAgentResult {
+                    agent: live_agent,
+                    session_nonce: String::new(),
+                    workspace_path: ws_path,
+                    branch_name: br_name,
+                    memory_context: mem_ctx,
+                });
+            }
+            let db_step = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person_hire_db".into(),
+                    write: None,
+                    delete: false,
+                })
+                .await?;
+            if db_step["step"].is_object() {
+                resuming_committed_hire = true;
+            }
+        }
+
         let agent = self.get_agent(&req.agent_id).await?;
         if let Some(ref existing_proj) = agent.project_name {
-            return Err(ControlError::Conflict(format!(
-                "agent_already_hired:{existing_proj}"
-            )));
+            if !(resuming_committed_hire && existing_proj == &req.project_name) {
+                return Err(ControlError::Conflict(format!(
+                    "agent_already_hired:{existing_proj}"
+                )));
+            }
         }
         let proj = self.get_project(&req.project_name).await?;
         if proj.snapshot_id.is_some() {
@@ -1245,15 +1328,35 @@ impl ControlPlaneHandle {
         if proj.status == "deleted" || proj.status == "aborted" {
             return Err(ControlError::Conflict("project_not_hireable".into()));
         }
-        if req.is_leader && proj.leader_id.is_some() {
-            return Err(ControlError::Conflict("project_already_has_leader".into()));
+        if !resuming_committed_hire {
+            if let Some(want_st) = expected_status {
+                if proj.status != want_st {
+                    return Err(ControlError::Conflict("project_status_changed".into()));
+                }
+            }
+            if let Some(want_cnt) = expected_members_count {
+                if proj.members.len() != want_cnt {
+                    return Err(ControlError::Conflict("project_members_changed".into()));
+                }
+            }
+            if req.is_leader && proj.leader_id.is_some() {
+                return Err(ControlError::Conflict("project_already_has_leader".into()));
+            }
         }
-        self.work(crate::store::WorkCommand::CheckResident {
-            agent: req.agent_id.clone(),
-            project: req.project_name.clone(),
-        })
+        self.send_control(ControlCommand::Work(
+            crate::store::WorkCommand::CheckResident {
+                agent: req.agent_id.clone(),
+                project: req.project_name.clone(),
+            },
+        ))
         .await?;
-        let restored_leader_id = proj.leader_id.clone();
+        let restored_leader_id = if resuming_committed_hire && req.is_leader {
+            None
+        } else {
+            proj.leader_id.clone()
+        };
+        let hired_role = req.role.clone();
+        let hired_is_leader = req.is_leader;
 
         let workspace_path = self
             .orchestrator
@@ -1262,21 +1365,30 @@ impl ControlPlaneHandle {
             .map_err(ControlError::Invalid)?;
         let ws_existed_before = workspace_path.exists();
         let branch_name = ManagedPaths::agent_branch_name(&req.agent_id);
-        clone_agent_workspace(Path::new(&proj.hub_git_path), &workspace_path, &branch_name)
-            .map_err(ControlError::Internal)?;
+        if !resuming_committed_hire || !workspace_path.exists() {
+            clone_agent_workspace(Path::new(&proj.hub_git_path), &workspace_path, &branch_name)
+                .map_err(ControlError::Internal)?;
+        }
 
         let _hired_val = match self
-            .send_control(ControlCommand::HireAgent {
-                agent_id: req.agent_id.clone(),
-                project_name: req.project_name.clone(),
-                harness: req.harness.as_str().to_owned(),
-                is_leader: req.is_leader,
-                role: req.role.clone(),
-                model: req.model.clone(),
-                sub_model: req.sub_model.clone(),
-                workspace_path: workspace_path.display().to_string(),
-                branch_name: branch_name.clone(),
-            })
+            .send_control(ControlCommand::HireAgentChecked(Box::new(
+                crate::store::HireAgentCheckedArgs {
+                    agent_id: req.agent_id.clone(),
+                    project_name: req.project_name.clone(),
+                    harness: req.harness.as_str().to_owned(),
+                    is_leader: req.is_leader,
+                    role: req.role.clone(),
+                    model: req.model.clone(),
+                    sub_model: req.sub_model.clone(),
+                    seat_preference,
+                    workspace_path: workspace_path.display().to_string(),
+                    branch_name: branch_name.clone(),
+                    expected_instance: expected_instance.map(str::to_owned),
+                    expected_status: expected_status.map(str::to_owned),
+                    expected_members_count,
+                    chat_request_id: chat_request_id.map(str::to_owned),
+                },
+            )))
             .await
         {
             Ok(v) => v,
@@ -1306,6 +1418,7 @@ impl ControlPlaneHandle {
                     restored_leader_id,
                     &workspace_path,
                     !ws_existed_before,
+                    chat_request_id,
                 )
                 .await;
                 return Err(err);
@@ -1318,6 +1431,7 @@ impl ControlPlaneHandle {
                 restored_leader_id,
                 &workspace_path,
                 !ws_existed_before,
+                chat_request_id,
             )
             .await;
             return Err(ControlError::Internal(
@@ -1334,6 +1448,7 @@ impl ControlPlaneHandle {
                     restored_leader_id,
                     &workspace_path,
                     !ws_existed_before,
+                    chat_request_id,
                 )
                 .await;
                 return Err(err.into());
@@ -1369,6 +1484,7 @@ impl ControlPlaneHandle {
                 restored_leader_id,
                 &workspace_path,
                 !ws_existed_before,
+                chat_request_id,
             )
             .await;
             return Err(err);
@@ -1400,6 +1516,7 @@ impl ControlPlaneHandle {
                         restored_leader_id,
                         &workspace_path,
                         !ws_existed_before,
+                        chat_request_id,
                     )
                     .await;
                     return Err(err);
@@ -1408,6 +1525,33 @@ impl ControlPlaneHandle {
         } else {
             self.get_agent(&req.agent_id).await?
         };
+
+        if let Some(req_id) = chat_request_id {
+            let step_val = json!({
+                "kind": "person",
+                "action": "resident_hire",
+                "agent": final_agent.id,
+                "identity": final_agent.identity,
+                "name": final_agent.display_name,
+                "project": req.project_name,
+                "instance": expected_instance,
+                "role": hired_role,
+                "is_leader": hired_is_leader,
+                "harness": final_agent.harness,
+                "model": final_agent.model,
+                "sub_model": final_agent.sub_model,
+                "status": final_agent.lifecycle_status,
+                "host_running": self.orchestrator.hooks().is_host_running(&req.agent_id),
+            });
+            let _ = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person".into(),
+                    write: Some(step_val),
+                    delete: false,
+                })
+                .await?;
+        }
 
         Ok(HireAgentResult {
             agent: final_agent,
@@ -1559,6 +1703,15 @@ impl ControlPlaneHandle {
         force: bool,
     ) -> Result<FireAgentResult, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.fire_agent_locked(agent_id, force, None).await
+    }
+
+    pub(crate) async fn fire_agent_locked(
+        &self,
+        agent_id: &str,
+        force: bool,
+        checked: Option<(&str, &str, &str)>,
+    ) -> Result<FireAgentResult, ControlError> {
         validate_ai_agent_id(agent_id)?;
 
         let guard_val = self
@@ -1571,6 +1724,20 @@ impl ControlPlaneHandle {
         let Some(project_name) = guard.project_name.clone() else {
             return Err(ControlError::Conflict("agent_not_hired".into()));
         };
+        if let Some((want_proj, want_uid, _)) = checked {
+            if project_name != want_proj {
+                return Err(ControlError::Conflict("agent_project_changed".into()));
+            }
+            let board = self
+                .send_control(ControlCommand::Work(crate::store::WorkCommand::User {
+                    project: project_name.clone(),
+                    request: json!({"action": "list"}),
+                }))
+                .await?;
+            if board["instance"].as_str() != Some(want_uid) {
+                return Err(ControlError::Conflict("stale_project_instance".into()));
+            }
+        }
         if !guard.busy_reasons.is_empty() {
             return Err(ControlError::Conflict(format!(
                 "agent_busy:{}",
@@ -1602,8 +1769,12 @@ impl ControlPlaneHandle {
         let fire_summary = self.memory.on_agent_fire(agent_id).await?;
 
         let fired_val = self
-            .send_control(ControlCommand::FireAgent {
+            .send_control(ControlCommand::FireAgentChecked {
                 id: agent_id.to_owned(),
+                expected_project: checked.map(|(p, _, _)| p.to_owned()),
+                expected_instance: checked.map(|(_, u, _)| u.to_owned()),
+                force,
+                chat_request_id: checked.map(|(_, _, r)| r.to_owned()),
             })
             .await?;
         let agent: AgentRecord = serde_json::from_value(fired_val["agent"].clone())
@@ -1617,24 +1788,84 @@ impl ControlPlaneHandle {
         })
     }
 
+    pub async fn stop_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.stop_agent_locked(agent_id, None).await
+    }
+
+    pub(crate) async fn stop_agent_locked(
+        &self,
+        agent_id: &str,
+        checked: Option<(&str, &str, &str)>,
+    ) -> Result<AgentRecord, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let existing = self.get_agent(agent_id).await?;
+        let Some(project_name) = existing.project_name.clone() else {
+            return Err(ControlError::Conflict("agent_not_hired".into()));
+        };
+        let proj = self.get_project(&project_name).await?;
+        if proj.status == "deleted" {
+            return Err(ControlError::Conflict("project_deleted".into()));
+        }
+        if let Some((want_proj, want_uid, _)) = checked {
+            if project_name != want_proj {
+                return Err(ControlError::Conflict("agent_project_changed".into()));
+            }
+            let board = self
+                .send_control(ControlCommand::Work(crate::store::WorkCommand::User {
+                    project: project_name.clone(),
+                    request: json!({"action": "list"}),
+                }))
+                .await?;
+            if board["instance"].as_str() != Some(want_uid) {
+                return Err(ControlError::Conflict("stale_project_instance".into()));
+            }
+        }
+        let _ = self.revoke_session_nonces(agent_id).await?;
+        self.orchestrator
+            .hooks()
+            .on_agent_stopped(agent_id, &project_name)
+            .await
+            .map_err(ControlError::Internal)?;
+        let stopped_val = self
+            .send_control(ControlCommand::StopAgentChecked {
+                id: agent_id.to_owned(),
+                expected_project: checked.map(|(p, _, _)| p.to_owned()),
+                expected_instance: checked.map(|(_, u, _)| u.to_owned()),
+                chat_request_id: checked.map(|(_, _, r)| r.to_owned()),
+            })
+            .await?;
+        serde_json::from_value(stopped_val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
     pub async fn kill_agent(
         &self,
         agent_id: &str,
         confirm_id: &str,
     ) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.kill_agent_locked(agent_id, confirm_id, None).await
+    }
+
+    pub(crate) async fn kill_agent_locked(
+        &self,
+        agent_id: &str,
+        confirm_id: &str,
+        checked: Option<(&str, i64, &str)>,
+    ) -> Result<Value, ControlError> {
         validate_ai_agent_id(agent_id)?;
         if agent_id != confirm_id {
             return Err(ControlError::Invalid("confirm_id_mismatch".into()));
         }
 
-        let agent = self.get_agent(agent_id).await?;
-        let creds_path = agent.credentials_path.clone();
-
         let killed = self
-            .send_control(ControlCommand::KillAgent {
+            .send_control(ControlCommand::KillAgentChecked {
                 id: agent_id.to_owned(),
                 confirm_id: confirm_id.to_owned(),
+                expected_identity: checked.map(|(ident, _, _)| ident.to_owned()),
+                expected_revision: checked.map(|(_, rev, _)| rev),
+                chat_request_id: checked.map(|(_, _, req_id)| req_id.to_owned()),
             })
             .await?;
 
@@ -1644,9 +1875,30 @@ impl ControlPlaneHandle {
         if let Ok(mut guard) = self.events.write() {
             guard.remove(agent_id);
         }
-        let _ = fs::remove_file(creds_path);
+        if let Some(creds_path) = killed["credentials_path"].as_str() {
+            let _ = fs::remove_file(creds_path);
+        }
 
         let purged = self.memory.purge_agent_memory(agent_id).await?;
+        if let Some((want_ident, _, req_id)) = checked {
+            let step_val = json!({
+                "kind": "person",
+                "action": "resident_kill",
+                "agent": agent_id,
+                "identity": killed["identity"].as_str().unwrap_or(want_ident),
+                "name": killed["name"],
+                "status": "killed",
+                "killed": killed["killed"] == true,
+            });
+            let _ = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person".into(),
+                    write: Some(step_val),
+                    delete: false,
+                })
+                .await?;
+        }
         Ok(json!({
             "killed": killed["killed"],
             "agent_id": agent_id,
@@ -1656,8 +1908,17 @@ impl ControlPlaneHandle {
 
     pub async fn restart_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.restart_agent_locked(agent_id, None).await
+    }
+
+    pub(crate) async fn restart_agent_locked(
+        &self,
+        agent_id: &str,
+        checked: Option<(&str, &str, &str, &Value)>,
+    ) -> Result<AgentRecord, ControlError> {
         validate_ai_agent_id(agent_id)?;
         let existing = self.get_agent(agent_id).await?;
+        let mut target_paused = false;
         if let Some(ref proj_name) = existing.project_name {
             let proj = self.get_project(proj_name).await?;
             if proj.status == "deleted" {
@@ -1666,6 +1927,92 @@ impl ControlPlaneHandle {
             if proj.status == "aborted" {
                 return Err(ControlError::Conflict("project_aborted".into()));
             }
+            target_paused = proj.status == "paused";
+            if let Some((want_proj, want_uid, _, _)) = checked {
+                if proj_name != want_proj {
+                    return Err(ControlError::Conflict("agent_project_changed".into()));
+                }
+                let board = self
+                    .send_control(ControlCommand::Work(crate::store::WorkCommand::User {
+                        project: proj_name.clone(),
+                        request: json!({"action": "list"}),
+                    }))
+                    .await?;
+                if board["instance"].as_str() != Some(want_uid) {
+                    return Err(ControlError::Conflict("stale_project_instance".into()));
+                }
+            }
+        } else if checked.is_some() {
+            return Err(ControlError::Conflict("agent_not_hired".into()));
+        }
+        if let Some((want_proj, want_uid, req_id, before_status)) = checked {
+            let done_step = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person".into(),
+                    write: None,
+                    delete: false,
+                })
+                .await?;
+            if done_step["step"].is_object() {
+                return Ok(existing);
+            }
+            let started_step = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person_restart_started".into(),
+                    write: None,
+                    delete: false,
+                })
+                .await?;
+            if let Some(started) = started_step["step"].as_object() {
+                let prev_ms = started
+                    .get("before_updated_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let prev_st = started
+                    .get("before_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if self.orchestrator.hooks().is_host_running(agent_id)
+                    || existing.updated_ms > prev_ms
+                    || existing.lifecycle_status != prev_st
+                {
+                    let step_val = json!({
+                        "kind": "person",
+                        "action": "resident_restart",
+                        "agent": existing.id,
+                        "identity": existing.identity,
+                        "name": existing.display_name,
+                        "project": want_proj,
+                        "instance": want_uid,
+                        "before_status": before_status,
+                        "status": existing.lifecycle_status,
+                        "host_running": self.orchestrator.hooks().is_host_running(agent_id),
+                    });
+                    let _ = self
+                        .send_control(ControlCommand::ChatPlanStep {
+                            request_id: req_id.to_owned(),
+                            step: "person".into(),
+                            write: Some(step_val),
+                            delete: false,
+                        })
+                        .await?;
+                    return Ok(existing);
+                }
+            } else {
+                let _ = self
+                    .send_control(ControlCommand::ChatPlanStep {
+                        request_id: req_id.to_owned(),
+                        step: "person_restart_started".into(),
+                        write: Some(json!({
+                            "before_updated_ms": existing.updated_ms,
+                            "before_status": existing.lifecycle_status,
+                        })),
+                        delete: false,
+                    })
+                    .await?;
+            }
         }
         let _ = self.revoke_session_nonces(agent_id).await?;
         self.orchestrator
@@ -1673,7 +2020,48 @@ impl ControlPlaneHandle {
             .on_agent_restarted(agent_id)
             .await
             .map_err(ControlError::Internal)?;
-        self.get_agent(agent_id).await
+        let mut updated = self.get_agent(agent_id).await?;
+        if existing.project_name.is_some()
+            && !self.orchestrator.hooks().is_host_running(agent_id)
+            && matches!(
+                updated.lifecycle_status.as_str(),
+                "stopped" | "degraded" | "failed"
+            )
+        {
+            let offline_status = if target_paused { "paused" } else { "idle" };
+            updated = self
+                .update_agent_runtime(
+                    agent_id,
+                    Some(offline_status),
+                    Some(None),
+                    Some(None),
+                    Some(None),
+                )
+                .await?;
+        }
+        if let Some((want_proj, want_uid, req_id, before_status)) = checked {
+            let step_val = json!({
+                "kind": "person",
+                "action": "resident_restart",
+                "agent": updated.id,
+                "identity": updated.identity,
+                "name": updated.display_name,
+                "project": want_proj,
+                "instance": want_uid,
+                "before_status": before_status,
+                "status": updated.lifecycle_status,
+                "host_running": self.orchestrator.hooks().is_host_running(agent_id),
+            });
+            let _ = self
+                .send_control(ControlCommand::ChatPlanStep {
+                    request_id: req_id.to_owned(),
+                    step: "person".into(),
+                    write: Some(step_val),
+                    delete: false,
+                })
+                .await?;
+        }
+        Ok(updated)
     }
 
     pub async fn agent_logs(

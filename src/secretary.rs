@@ -4,6 +4,7 @@ mod continuity;
 mod conversation;
 mod drafts;
 pub(crate) mod intent;
+mod person;
 mod personal;
 mod project;
 pub mod proposal;

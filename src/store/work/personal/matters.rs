@@ -59,6 +59,7 @@ fn kind_from_tool(tool: &str) -> &'static str {
     match tool {
         "chat_staffing" => "staffing",
         "chat_assignment" => "assignment",
+        "chat_person" => "person",
         "chat_model_config" => "model_config",
         "chat_import" => "intake",
         "chat_project" => "project",

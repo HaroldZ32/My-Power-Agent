@@ -772,10 +772,23 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "模型",
                 "负责人",
                 "总经理",
+                "委托",
+                "增员委托",
+                "移交",
                 "assign",
                 "leader",
+                "manager",
+                "delegate",
                 "model",
                 "runtime",
+            ],
+        ),
+        "chat_person" => has_any(
+            clause,
+            &[
+                "改名", "名字", "退出", "离开", "离组", "常驻", "聘用", "解聘", "停止", "重启",
+                "销毁", "换岗", "rename", "leave", "resident", "spawn", "hire", "fire", "stop",
+                "restart", "kill", "switch",
             ],
         ),
         "chat_model_config" => has_any(

@@ -133,7 +133,7 @@ R01 与 R12 实测影响未批事项、面板或关联编号，没有观察到�
 每个领域按[逐项对照表](secretary-actions-m64-m70.zh-CN.md)拆提交。每项至少跑一次成功、一次拒绝或改口、一次目标变化与一次回执重查。保留原入口的用途限制和异常处理。
 
 - [x] **E1　项目生命周期。** 接入[项目接口](../src/admin.rs#L392)的普通创建、目录导入、暂停、恢复、中止、删除、分支应用及用户可执行的 Git 操作。先核对实际工程类型、工作区、运行与交付影响。区分中止项目、停止授权和停止进程。项目删除、同名重建必须使所有旧对象引用失效。（见 [`project.rs`](../src/store/work/personal/requests/plans/project.rs) 与 [`tests/e2e/project_lifecycle_chat.py`](../tests/e2e/project_lifecycle_chat.py)）
-- [ ] **E2　人员与常驻进程。** 接入[人员改名](../src/store/people.rs#L232)、离开工程、[负责人移交](../src/store/work/leadership.rs)、总经理任免、常驻人员启动、换岗、解聘、停止和重启。展示角色、任职、身份影响、子单改派、其他项目占用与费用。不得将解聘等同于终止进程或删除历史。
+- [x] **E2　人员与常驻进程。** 接入[人员改名](../src/store/people.rs#L232)、离开工程、[负责人移交](../src/store/work/leadership.rs)、总经理任免、常驻人员启动、换岗、解聘、停止和重启。展示角色、任职、身份影响、子单改派、其他项目占用与费用。不得将解聘等同于终止进程或删除历史。（见 [`person.rs`](../src/store/work/personal/requests/plans/person.rs)、[`assignment.rs`](../src/store/work/personal/requests/plans/assignment.rs) 与 [`tests/e2e/people_residents_chat.py`](../tests/e2e/people_residents_chat.py)）
 - [ ] **E3　小组管理。** 复用[小组提案](../src/store/work/groups/write.rs)的创建、改名、归档、成员调整、移动、工单归组。展示成员去向、联络人资格和关联工单，按组与任职版本重验。保留原有小组查询和增员到组。
 - [ ] **E4　消息、问题和会议。** 区分核实后代问负责人、用户指定收件人的代拟发送、回答工单、回答项目问题与会议决定。按可见权限核对收件人、正文、共享受众和付费回复。补 [会议](../src/store/work/meetings/api.rs)重试、恢复、重开和接管。冻结参会人，原问题修订变化后不能套用旧答复。送达、收到回复和业务办结分别报告。
 - [ ] **E5　跟踪与简报。** 在已有读取上补[跟踪与简报规则](../src/store/work/secretary/briefing.rs)的查看、增改、取消和生效范围。区分私聊未结事项、共享跟踪、未读标记和业务状态。私聊原话未经用户明确选择不得转发到项目。

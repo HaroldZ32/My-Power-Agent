@@ -13,6 +13,9 @@ fn name(action: &Value) -> &'static str {
         "leader" => tr("Project lead", "项目负责人"),
         "appoint" => tr("Appoint manager", "任命总经理"),
         "dismiss" => tr("Dismiss manager", "解除总经理"),
+        "staffing_delegate" => tr("Grant staffing delegation", "授予项目常设增员委托"),
+        "staffing_delegate_stop" => tr("Revoke staffing delegation", "停止项目常设增员委托"),
+        "shortage_decline" => tr("Decline staffing request", "驳回项目增员请求"),
         _ => tr("Runtime change", "切换任职模型"),
     }
 }
@@ -92,7 +95,81 @@ fn seat(v: &Value, account: &Value) -> String {
 
 pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     let t = &e["target"];
+    let act = text(&e["action"]);
     lines.push(format!("{}  {}", name(&e["action"]), label(&t["project"])));
+    if act == "staffing_delegate" {
+        let d = &e["delegation"];
+        lines.push(format!(
+            "  {} {} (epoch v{}) · {} {}",
+            tr("Manager", "总经理"),
+            person(&e["person"]),
+            d["epoch"],
+            tr("until", "截至"),
+            conversation::time_label(d["deadline_ms"].as_i64().unwrap_or_default())
+        ));
+        let roles_str = items(&d["roles"])
+            .iter()
+            .map(label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "  {} {roles_str} · {} {} · {} {}",
+            tr("Roles", "允许岗位"),
+            tr("People limit", "人数上限"),
+            d["max_people"],
+            tr("Manager calls", "调用预算"),
+            d["max_calls"]
+        ));
+        for p in items(&e["people"]) {
+            lines.push(format!(
+                "  {} {}",
+                tr("Candidate pool", "候选池"),
+                person(p)
+            ));
+        }
+        lines.push(
+            tr(
+                "  Standing mandate may charge manager calls when leader requests staffing",
+                "  负责人提出缺人请求时可能自动触发总经理计费评估",
+            )
+            .into(),
+        );
+        return;
+    }
+    if act == "staffing_delegate_stop" {
+        let d = &e["delegation"];
+        lines.push(format!(
+            "  {} {} · {} {} · {} {} / {} {}",
+            tr("Delegation", "委托编号"),
+            label(&d["delegation_id"]),
+            tr("Manager", "总经理"),
+            person(&e["person"]),
+            tr("used people", "已补人数"),
+            d["people_used"],
+            tr("calls", "已调用"),
+            d["calls_used"]
+        ));
+        lines.push(
+            tr(
+                "  Revokes active mandate and returns pending shortage checks to manual review",
+                "  立即收回增员委托，在途裁决转为人工审核",
+            )
+            .into(),
+        );
+        return;
+    }
+    if act == "shortage_decline" {
+        let sh = &e["shortage"];
+        lines.push(format!(
+            "  {} {} · {} {} ×{}",
+            tr("Shortage need", "缺人请求"),
+            label(&sh["need_id"]),
+            tr("Role", "岗位"),
+            label(&sh["role"]),
+            sh["remaining"]
+        ));
+        return;
+    }
     if e["action"] != "runtime" {
         lines.push(format!(
             "{} → {}",
@@ -121,20 +198,46 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         return;
     }
     if e["action"] == "leader" {
-        lines.push(format!(
-            "{} {} · {} {}",
-            tr("Open goals", "未结目标"),
-            e["roots"],
-            tr("Handover required", "需交接子任务"),
-            items(&e["handover"]).len()
-        ));
-        for task in items(&e["handover"]) {
+        if e["resident_mode"] == true {
+            lines.push(
+                tr(
+                    "  Resident project leader handover · restarts resident host sessions with updated role permissions",
+                    "  常驻工程负责人切换 · 将按新角色权限重启常驻宿主会话",
+                )
+                .into(),
+            );
+        } else {
             lines.push(format!(
-                "  {} · {} · {}",
-                label(&task["id"]),
-                label(&task["state"]),
-                label(&task["action"])
-            ))
+                "{} {} · {} {}",
+                tr("Open goals", "未结目标"),
+                e["roots"],
+                tr("Handover required", "需交接子任务"),
+                items(&e["handover"]).len()
+            ));
+            for trf in items(&e["planned_transfers"]) {
+                lines.push(format!(
+                    "  {} {} ({}) → {}",
+                    tr("Transfer subtask", "同步改派子单"),
+                    label(&trf["id"]),
+                    label(&trf["state"]),
+                    person(&trf["to"])
+                ));
+            }
+            let shown_handover = if e["remaining_handover"].is_array()
+                && !items(&e["planned_transfers"]).is_empty()
+            {
+                items(&e["remaining_handover"])
+            } else {
+                items(&e["handover"])
+            };
+            for task in shown_handover {
+                lines.push(format!(
+                    "  {} · {} · {}",
+                    label(&task["id"]),
+                    label(&task["state"]),
+                    label(&task["action"])
+                ))
+            }
         }
     } else {
         for profile in items(&e["create"]) {
@@ -259,7 +362,40 @@ pub(super) fn receipt(v: &Value) -> String {
     if v["action"] == "dismiss" {
         return format!("{action} · v{}", v["epoch"]);
     }
+    if v["action"] == "staffing_delegate" {
+        return format!(
+            "{action} {} · {} · {} {} / {} {}",
+            label(&v["project"]),
+            label(&v["delegation_id"]),
+            tr("max people", "人数上限"),
+            v["max_people"],
+            tr("calls", "调用"),
+            v["max_calls"]
+        );
+    }
+    if v["action"] == "staffing_delegate_stop" {
+        return format!(
+            "{action} {} · {} ({})",
+            label(&v["project"]),
+            label(&v["delegation_id"]),
+            label(&v["delegation_state"])
+        );
+    }
+    if v["action"] == "shortage_decline" {
+        return format!(
+            "{action} {} · {}",
+            label(&v["project"]),
+            label(&v["need_id"])
+        );
+    }
     let mut result = format!("{action} {} #{}", label(&v["project"]), label(&v["agent"]));
+    if v["transferred_subtasks"].as_u64().unwrap_or(0) > 0 {
+        result.push_str(&format!(
+            " · {} {}",
+            tr("transferred subtasks", "已改派子单"),
+            v["transferred_subtasks"]
+        ));
+    }
     if let Some(end) = v["expires_ms"].as_i64() {
         result.push_str(&format!(
             " · {} {}",

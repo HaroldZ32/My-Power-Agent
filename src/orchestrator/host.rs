@@ -3851,6 +3851,31 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         })
     }
 
+    fn on_agent_stopped<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.watchdog.deregister_agent(agent_id);
+            self.subagents.cancel_for_agent(agent_id);
+            let (cap, sub) = self.registry.remove_slot(agent_id);
+            if let Some(h) = cap {
+                let _ = h.stop_host().await;
+            }
+            if let Some(h) = sub {
+                let _ = h.stop_host().await;
+            }
+            self.cleanup_agent_subagents_and_exec(agent_id, "agent stopped")
+                .await;
+            self.logs.append_line(
+                agent_id,
+                &format!("stopped agent {agent_id} on project {project_name}"),
+            );
+            Ok(())
+        })
+    }
+
     fn on_agent_restarted<'a>(&'a self, agent_id: &'a str) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.logs
@@ -3894,8 +3919,10 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                 .unwrap_or(HarnessKind::Pi);
             let candidate = self.registry.create_host(harness, HostRole::Captain);
             if self.registry.is_host_mode_off() || !candidate.capabilities().implemented {
-                let was_degraded_or_failed =
-                    matches!(agent.lifecycle_status.as_str(), "degraded" | "failed");
+                let was_degraded_or_failed = matches!(
+                    agent.lifecycle_status.as_str(),
+                    "degraded" | "failed" | "stopped"
+                );
                 if was_degraded_or_failed
                     || agent.pid.is_some()
                     || agent.subagent_pid.is_some()

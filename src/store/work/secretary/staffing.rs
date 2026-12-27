@@ -47,7 +47,7 @@ fn rows(v: &Value) -> &[Value] {
 }
 
 struct Review<'a> {
-    tx: &'a Transaction<'a>,
+    tx: &'a Connection,
     p: &'a ProjectRecord,
     uid: &'a str,
     installed: &'a [&'a str],
@@ -86,7 +86,7 @@ fn template(service: &Service) -> Vec<Value> {
 
 impl<'a> Review<'a> {
     fn load(
-        tx: &'a Transaction<'a>,
+        tx: &'a Connection,
         p: &'a ProjectRecord,
         uid: &'a str,
         service: &'a Service,
@@ -363,6 +363,143 @@ fn record(tx: &Transaction<'_>, uid: &str, input: &Value, body: &Value) -> Resul
     Ok(())
 }
 
+pub(in crate::store::work) fn preview_or_query_conn(db: &Connection, r: &Value) -> Result<Value> {
+    let service = Service::load(db)?;
+    preview_or_query_with_service(db, &service, r)
+}
+
+pub(in crate::store::work::secretary) fn preview_or_query_with_service(
+    db: &Connection,
+    service: &Service,
+    r: &Value,
+) -> Result<Value> {
+    let input = &r["input"];
+    fields(
+        input,
+        &[
+            "action",
+            "step",
+            "project",
+            "expected_instance",
+            "request_id",
+            "review_id",
+            "plan",
+            "draft_id",
+            "revision",
+            "offset",
+        ],
+    )?;
+    let step = field(input, "step")?;
+    if !matches!(step, "preview" | "delegations" | "list" | "recommend") {
+        return invalid("invalid_staffing_step");
+    }
+    let project = field(input, "project")?;
+    let p = Store::query_project(db, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let uid = knowledge::uid(db, project)?;
+    if input["expected_instance"] != uid {
+        return conflict("stale_project_instance");
+    }
+    if step != "delegations" && input.get("offset").is_some() {
+        return invalid("invalid_staffing_fields");
+    }
+    if step == "delegations" {
+        return delegate::ledger(db, &p, &uid, service, input);
+    }
+    let stopping = step == "preview" && input["plan"]["kind"] == "delegate.stop";
+    if !stopping && !available(&p) {
+        return conflict("staffing_requires_active_on_demand_project");
+    }
+    let mut b = Board::load(db, &p)?;
+    let installed = rows(&r["installed"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let review = Review::load(db, &p, &uid, service, &installed)?;
+    let linked = intake_link::read(db, input, &p, &uid, service)?;
+    if step == "recommend" {
+        if linked.is_some() && input["plan"].get("need_id").is_some() {
+            return invalid("invalid_staffing_need_plan");
+        }
+        return review.recommend(&b, &input["plan"]);
+    }
+    if step == "list" {
+        let mut list = review.list(&b)?;
+        if let Some(d) = &linked {
+            list["expected_version"] = d["expected_version"].clone();
+        }
+        return Ok(list);
+    }
+    let plan = &input["plan"];
+    let kind = field(plan, "kind")?;
+    let need = if plan.get("need_id").is_some() {
+        if !matches!(kind, "team" | "decline") || linked.is_some() || plan.get("leader").is_some() {
+            return invalid("invalid_staffing_need_plan");
+        }
+        let current = shortages::review(db, &b, &uid, field(plan, "need_id")?)?;
+        if kind == "team" && review.closing()? {
+            return Ok(
+                json!({"status":"closing","kind":"team","need":current,"instance":uid,"version":b.version}),
+            );
+        }
+        Some(current)
+    } else {
+        None
+    };
+    let mut effect = match kind {
+        "decline" if need.is_some() => {
+            fields(plan, &["kind", "need_id"])?;
+            json!({"kind":"decline","leader":b.leader,"may_start":b.automatic})
+        }
+        "people" => batch::preview(db, &uid, plan)?,
+        "person" => {
+            fields(plan, &["kind", "agent", "name"])?;
+            let id = field(plan, "agent")?;
+            let name = field(plan, "name")?.trim();
+            Store::check_new_agent(db, id, name)?;
+            if name.chars().any(char::is_control) {
+                return invalid("invalid_agent_name");
+            }
+            json!({"kind":"person","agent":id,"name":name,"on_team":false})
+        }
+        "delegate" | "delegate.stop" if linked.is_none() => review.delegation(&b, plan)?,
+        "manager_scope" => review.extend_scope(plan)?,
+        "advice" => review.advice(&b, plan)?,
+        "team" if plan.get("advice_id").is_some() => review.adopt(&mut b, plan)?,
+        "team" => review.team(&mut b, plan)?,
+        "goal" => review.goal(&b, plan)?,
+        _ => return invalid("unknown_staffing_plan"),
+    };
+    if let Some(need) = need {
+        let remaining = need["remaining"].as_u64().unwrap_or_default() as usize;
+        let added = rows(&effect["added"]).len();
+        if added > remaining {
+            return invalid("too_many_staffing_additions");
+        }
+        effect["remaining_after"] = json!(remaining - added);
+        if let Some(active) = grants::Gate::load(db, project, &b)?
+            .summary()
+            .filter(|g| g["goal"] == need["goal"])
+        {
+            effect["goal_execution"] = active;
+            effect["may_start"] = json!(true);
+        }
+        effect["need"] = need;
+    }
+    effect["project"] = json!(project);
+    effect["instance"] = json!(uid);
+    effect["version"] = json!(b.version);
+    effect["automatic"] = json!(b.automatic);
+    effect["snapshot_id"] = json!(p.snapshot_id);
+    effect["policy_version"] = json!(service.version);
+    if let Some(d) = linked {
+        intake_link::bind(&d, plan, &mut effect)?;
+    }
+    let digest = sha256_hex(&json!([plan, effect]).to_string());
+    effect["review_id"] = json!(digest);
+    Ok(effect)
+}
+
 pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlOutcome> {
     let input = &r["input"];
     if input["action"] == "draft" {
@@ -549,7 +686,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return Ok(ControlOutcome::plain(json!(agent)));
     }
     if matches!(kind, "manager_scope" | "advice") {
-        return review.consult(input, effect);
+        return review.consult(tx, input, effect);
     }
     if effect["need"].is_object() {
         shortages::settle(tx, project, &mut b, &mut effect)?;

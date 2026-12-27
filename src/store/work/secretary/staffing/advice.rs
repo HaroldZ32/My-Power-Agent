@@ -129,17 +129,22 @@ impl Review<'_> {
         )
     }
 
-    pub(super) fn consult(&self, input: &Value, mut effect: Value) -> Result<ControlOutcome> {
+    pub(super) fn consult(
+        &self,
+        tx: &Transaction<'_>,
+        input: &Value,
+        mut effect: Value,
+    ) -> Result<ControlOutcome> {
         if effect["kind"] == "manager_scope" {
             let agent = field(&effect, "agent")?;
             if effect["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
-                || Store::query_agent(self.tx, agent)?.is_none()
+                || Store::query_agent(tx, agent)?.is_none()
             {
                 return conflict("manager_not_authorized");
             }
-            let mut out = director::replace_appointment(self.tx, Some(agent), &effect["policy"])?;
+            let mut out = director::replace_appointment(tx, Some(agent), &effect["policy"])?;
             effect["epoch"] = out.value["epoch"].clone();
-            record(self.tx, self.uid, input, &effect)?;
+            record(tx, self.uid, input, &effect)?;
             out.value = effect;
             return Ok(out);
         }
@@ -147,7 +152,7 @@ impl Review<'_> {
         // carries dispatch. A reconnect may inspect but never resubmit it.
         effect["status"] = json!("unknown");
         effect["next"] = json!("choose");
-        record(self.tx, self.uid, input, &effect)?;
+        record(tx, self.uid, input, &effect)?;
         effect["dispatch"] = effect["context"].clone();
         Ok(ControlOutcome::plain(effect))
     }

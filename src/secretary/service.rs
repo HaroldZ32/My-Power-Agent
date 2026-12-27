@@ -280,7 +280,7 @@ impl ControlPlaneHandle {
                     && scope.role == ServiceRole::Secretary
                     && matches!(
                         args.get("view").and_then(Value::as_str),
-                        Some("models" | "people" | "staff_config" | "candidates")
+                        Some("models" | "people" | "staff_config" | "candidates" | "residents")
                     ));
             let platform = if needs_platform {
                 self.plan_platform().await
