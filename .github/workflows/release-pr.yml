@@ -1,0 +1,31 @@
+name: Release candidate
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    # Queued commits need the check name too. Only the release PR runs macOS.
+    name: verify (macos-latest)
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked --release --all-targets -- -D warnings
+      - run: cargo +stable test --locked --release
+        env:
+          TMPDIR: /private/tmp
+          AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel

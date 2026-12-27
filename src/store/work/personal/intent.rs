@@ -5,6 +5,7 @@
 //! from actionable user delegations. Operates strictly on the authenticated
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
+pub(super) mod investigation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnDisposition {
@@ -44,6 +45,8 @@ impl TurnIntent {
         json!({
             "mode": self.disposition.as_str(),
             "blocks_write": self.disposition.blocks_write_proposal(),
+            "may_propose_read_only_investigation": self.disposition == TurnDisposition::ExplicitHold
+                && investigation::permits_review(raw_text),
             "signals": self.signals,
             "source": source,
             "raw_length": raw_text.chars().count(),
@@ -131,7 +134,8 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
     ];
     const ZH_MUTATION_VERBS: &[&str] = &[
         "办", "动", "改", "建", "招", "聘", "删", "取消", "清空", "执行", "提交", "操作", "发",
-        "下单", "立项", "处理", "调整", "变更", "派", "创建", "新增",
+        "下单", "立项", "处理", "调整", "变更", "派", "创建", "新增", "排查", "调查", "诊断",
+        "复现",
     ];
     for p in ZH_NEG_PREFIXES {
         if let Some(pos) = clause.find(p) {
@@ -203,6 +207,12 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
 }
 
 fn clause_has_turn_retraction(clause: &str) -> bool {
+    if matches!(
+        clause,
+        "算了" | "我收回" | "撤回刚才的话" | "别再弄了" | "啥也别办了"
+    ) {
+        return true;
+    }
     if !clause_has_explicit_hold(clause) {
         return false;
     }
@@ -826,6 +836,44 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "restart", "kill", "switch",
             ],
         ),
+        "chat_briefing" => has_any(
+            clause,
+            &[
+                "简报",
+                "日报",
+                "订阅",
+                "提醒",
+                "跟踪",
+                "跟进",
+                "盯",
+                "briefing",
+                "daily",
+                "subscribe",
+                "track",
+                "remind",
+            ],
+        ),
+        "chat_governance" => has_any(
+            clause,
+            &[
+                "关系",
+                "授权",
+                "撤权",
+                "问题",
+                "知识",
+                "发布",
+                "审核",
+                "归档",
+                "relation",
+                "grant",
+                "revoke",
+                "issue",
+                "knowledge",
+                "publish",
+                "review",
+                "archive",
+            ],
+        ),
         "chat_group" => has_any(
             clause,
             &[
@@ -976,13 +1024,35 @@ pub(super) fn check_turn_allows_tool_proposal(
     args: &Value,
     resolved_project: Option<&str>,
 ) -> Option<TurnDisposition> {
-    if let Some(disp) = check_turn_allows_write_proposal(turn) {
-        return Some(disp);
-    }
     let raw = turn["prompt"]
         .as_str()
         .or_else(|| turn["text"].as_str())
         .unwrap_or_default();
+    // Positive verbs such as "create" cannot override a file restriction.
+    // Evaluate it independently of the general discussion/hold classification.
+    let restricted = matches!(tool, "chat_goal" | "chat_order") && investigation::read_only(turn);
+    if restricted
+        && (args
+            .get("write_paths")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            || (tool == "chat_goal"
+                && (args["action"] == "run" || args["dispatch"] == "run")
+                && investigation::exceeds_limits(turn, args)))
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
+    if let Some(disp) = check_turn_allows_write_proposal(turn) {
+        if disp != TurnDisposition::ExplicitHold
+            || tool != "chat_goal"
+            || !restricted
+            || args["action"] != "create"
+            || args["dispatch"] != "run"
+            || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "verified")
+            || !investigation::permits_review(raw)
+        {
+            return Some(disp);
+        }
+    }
     let (outer, _) = split_quoted_spans(raw);
     let lower = outer.to_lowercase();
 
@@ -1017,7 +1087,18 @@ pub(super) fn check_turn_allows_tool_proposal(
             }
         }
     }
-    for key in ["person", "owner", "goal", "order", "recipient", "meeting"] {
+    for key in [
+        "person",
+        "owner",
+        "goal",
+        "order",
+        "recipient",
+        "meeting",
+        "delivery",
+        "provider",
+        "relation",
+        "id",
+    ] {
         if let Some(val) = args[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !candidate_targets.contains(&val) {
                 candidate_targets.push(val);
@@ -1048,7 +1129,8 @@ pub(super) fn check_turn_allows_tool_proposal(
     let holds_publish = (text_holds_publish(&lower) && !overrides_publish_hold)
         || cont_lower.as_deref().is_some_and(text_holds_publish);
     if holds_publish
-        && ((tool == "chat_delivery" && args["action"] == "publish")
+        && ((tool == "chat_delivery"
+            && matches!(args["action"].as_str(), Some("publish" | "retry")))
             || (tool == "chat_goal" && args["action"] == "publish")
             || (tool == "chat_order" && args["action"] == "publish"))
     {
@@ -1078,6 +1160,14 @@ pub(super) fn check_turn_allows_tool_proposal(
     }
     let holds_run = turn_holds_execution(turn);
     if holds_run {
+        if tool == "chat_governance"
+            && matches!(
+                args["action"].as_str(),
+                Some("issue_authorize" | "issue_bind" | "issue_verify" | "issue_deliver")
+            )
+        {
+            return Some(TurnDisposition::ExplicitHold);
+        }
         if tool == "chat_message" && (args["immediate"] == true || args["audience"] == "project") {
             return Some(TurnDisposition::ExplicitHold);
         }
@@ -1189,6 +1279,94 @@ pub(super) fn check_turn_allows_write_proposal(turn: &Value) -> Option<TurnDispo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_goal_review_obeys_user_limits_and_survives_a_read_decision() {
+        let review = json!({"action":"create","dispatch":"run"});
+        let check = |turn: &Value, args: &Value| {
+            check_turn_allows_tool_proposal(turn, "chat_goal", args, Some("demo"))
+        };
+        for prompt in [
+            "先查哪种输入会失败，别改代码",
+            "帮我查查哪里的输入不对，代码先别动。",
+            "登录又出问题了。请排查原因，先不要修改代码。",
+        ] {
+            let mut turn = json!({"prompt":prompt});
+            assert_eq!(check(&turn, &review), None, "{prompt}");
+            turn["decision_id"] = json!("read");
+            turn["continuation"] = json!({"state":"verified"});
+            assert_eq!(check(&turn, &review), None);
+            turn["continuation"] = json!({"state":"answered","text":"算了"});
+            assert_eq!(check(&turn, &review), Some(TurnDisposition::ExplicitHold));
+        }
+        let turn = json!({"prompt":"请帮我排查登录问题，先别改代码，最多跑两次，十分钟以内。"});
+        let mut limited = json!({"action":"create","dispatch":"run","max_calls":2,"minutes":10});
+        assert_eq!(check(&turn, &limited), None);
+        assert!(check(&turn, &review).is_some());
+        limited["minutes"] = json!(11);
+        assert!(check(&turn, &limited).is_some());
+        for prompt in [
+            "这事儿算了，给我撤了，别再弄了。",
+            "先查异常，别改代码，最多半次。",
+            "先查异常，别改代码，先别开工。",
+            "同事说「帮我排查登录问题」，别改代码。",
+            "如果要查失败原因，别改代码。",
+            "先不排查了，别改代码。",
+            "无需调查失败原因，别改代码。",
+            "暂不调查这件事，只读。",
+            "回头再调查，先别改代码。",
+            "这不是要你排查，别改代码。",
+            "我就是想听听你会怎么排查，先别改代码。",
+        ] {
+            assert!(
+                check(&json!({"prompt":prompt}), &review).is_some(),
+                "{prompt}"
+            );
+        }
+        for tool in ["chat_goal", "chat_order"] {
+            let writes = json!({"action":"create","write_paths":["src"]});
+            for prompt in [
+                "创建登录排查工单，别改代码。",
+                "帮我查一下登录失败的原因，只读。",
+            ] {
+                assert!(check_turn_allows_tool_proposal(
+                    &json!({"prompt":prompt}),
+                    tool,
+                    &writes,
+                    Some("demo")
+                )
+                .is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_read_only_investigations_do_not_authorize_other_work() {
+        let mut turn = json!({"prompt":"先查哪种输入会失败，别改代码，最多三次。"});
+        let args = json!({"action":"create","dispatch":"run","max_calls":3});
+        let check =
+            |t: &Value, a: &Value| check_turn_allows_tool_proposal(t, "chat_goal", a, Some("demo"));
+        assert_eq!(check(&turn, &args), None);
+        assert!(check_turn_allows_tool_proposal(&turn, "chat_staffing", &args, None).is_some());
+        for (field, value) in [
+            ("write_paths", json!(["src"])),
+            ("meetings", json!(true)),
+            ("max_calls", json!(4)),
+            ("max_calls", Value::Null),
+        ] {
+            let mut changed = args.clone();
+            changed[field] = value;
+            assert!(check(&turn, &changed).is_some(), "{changed}");
+        }
+        for text in [
+            "先查哪种输入会失败，别改代码，最多三次，先别办",
+            "先查日志，别改代码",
+            "只是讨论，先查日志，别改代码，最多3次",
+        ] {
+            turn["prompt"] = json!(text);
+            assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
 
     #[test]
     fn structural_intent_distinguishes_discussion_quotes_hypotheticals_holds_and_actions() {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M43–M56. All model requests in this matrix use disposable loopback fixtures.
+# M43–M70. All model requests in this matrix use disposable loopback fixtures.
 # The separate live_team.py exercise requires explicit login and quota consent.
 set -euo pipefail
 unset PYTHONOPTIMIZE MPA_TEST_FIXTURE
@@ -9,7 +9,8 @@ export AGENT_CHANNEL_BIN="$MPA_E2E_BIN_DIR/agent-channel"
 
 usage() {
   echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades|dialogue]"
-  echo "See docs/acceptance-m43-m49.zh-CN.md for the Linux clients and old releases."
+  echo "MPA_E2E_JOBS=1..16 limits parallel checks. MPA_E2E_REPORT saves a new JSON report."
+  echo "See docs/acceptance-m64-m70.zh-CN.md for the Linux clients and old releases."
 }
 
 suite="${1:-all}"
@@ -26,23 +27,36 @@ if [[ "$suite" == upgrades || "$suite" == all ]]; then
   : "${OLD040:?set OLD040 to the extracted v0.4.0 directory}"
   : "${OLD050:?set OLD050 to the extracted v0.5.0 directory}"
   : "${OLD060:?set OLD060 to the extracted v0.6.0 directory}"
+  : "${OLD070:?set OLD070 to the extracted v0.7.0 directory}"
 fi
 if [[ ! -x "$AGENT_CHANNEL_BIN" ]]; then
   echo "Build the release binaries first with cargo build --locked --release --bins" >&2
   exit 1
 fi
 
-passed=0
 run_fixture() {
-  local name=$1
-  shift
-  echo "Running $name $*"
-  python3 -B "tests/e2e/$name.py" "$@"
-  passed=$((passed+1))
+  # Length followed by NUL-delimited argv. Preserve spaces in package paths.
+  printf '%s\0' "$#" "$@"
 }
 
+queue_scenarios() {
 if [[ "$suite" == dialogue || "$suite" == all ]]; then
+  run_fixture baseline_r01_r12 --mode strict
+  run_fixture dialogue_grading_test
+  run_fixture repeat_read_chat
+  run_fixture intent_references_matters_chat
+  run_fixture order_cancel_chat
+  run_fixture queue_clear_chat
+  run_fixture order_scheduling_chat
+  run_fixture models_staffing_chat
+  run_fixture project_lifecycle_chat
+  run_fixture people_residents_chat
+  run_fixture group_plans_chat
+  run_fixture messages_meetings_chat
+  run_fixture briefing_rules_chat
+  run_fixture governance_chat
   run_fixture home_chat
+  run_fixture home_parity_chat
   run_fixture chat_budget
   run_fixture chat_receipts
   run_fixture personal_chat
@@ -70,8 +84,10 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
+  # Start the slow timeout scenario early so other journeys can overlap it.
+  run_fixture secretary_understanding --stall
   for scenario in first_project repair_recovery secretary_composer secretary_paraphrases \
-      secretary_recheck work_links secretary_drafts secretary_project_dialogue \
+      secretary_recheck work_links secretary_drafts secretary_multi_drafts secretary_project_dialogue \
       secretary_dialogue secretary_inquiry briefing_presence briefing_followups \
       manager_coordination manager_delegation local_execution goal_grants cross_project \
       delegated_staffing workbench_journeys work_groups intake_drafts keyboard_review \
@@ -83,7 +99,6 @@ if [[ "$suite" == journeys || "$suite" == all ]]; then
       discovery_fallbacks secretary_cards staffing_recommendations meeting_clients; do
     run_fixture "$scenario"
   done
-  run_fixture secretary_understanding --stall
 fi
 
 if [[ "$suite" == hosts || "$suite" == all ]]; then
@@ -96,17 +111,13 @@ if [[ "$suite" == hosts || "$suite" == all ]]; then
     for tool in team direct run scope interactive question context; do
       run_fixture "${tool}_tool_profiles" "$host"
     done
-    echo "Running real_subagent_effort with $host"
-    # libtest also exits successfully for zero matches. Count only a real pass.
-    MPA_TEST_HOST="$host" cargo test --locked --release --test host_effort \
-      -- --ignored --exact real_subagent_effort --nocapture | \
-      awk '{print} /^test result: ok\. 1 passed;/ {ok=1} END {exit !ok}'
-    passed=$((passed+1))
+    run_fixture real_subagent_effort "$host"
   done
   run_fixture agy_loopback
 fi
 
 if [[ "$suite" == upgrades || "$suite" == all ]]; then
+  run_fixture team_070_upgrade --legacy-bin-dir "$OLD070"
   run_fixture team_060_upgrade --legacy-bin-dir "$OLD060"
   run_fixture team_050_upgrade --legacy-bin-dir "$OLD040"
   run_fixture team_050_upgrade --legacy-bin-dir "$OLD050" --version 0.5.0
@@ -121,4 +132,6 @@ if [[ "$suite" == upgrades || "$suite" == all ]]; then
   run_fixture offline_backup --bin-dir "$MPA_E2E_BIN_DIR"
   run_fixture handover --bin-dir "$MPA_E2E_BIN_DIR"
 fi
-echo "Passed $passed checks ($suite)"
+}
+
+queue_scenarios | python3 -B tests/e2e/parallel_fixtures.py "$suite"

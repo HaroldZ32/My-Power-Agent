@@ -532,6 +532,8 @@ impl Call<'_> {
                             json!({
                                 "ordinal": idx + 1,
                                 "order_id": row["order_id"],
+                                "title": row["outcome"].as_str().or_else(|| row["title"].as_str())
+                                    .map(|s| s.chars().take(80).collect::<String>()),
                                 "version": row["version"],
                                 "state": row["state"],
                                 "phase": row["phase"],
@@ -904,10 +906,28 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
+    // The public channel always supplies this field (null for legacy clients).
+    // Keep decision identity stable for replay of already completed requests.
+    let mut decision;
+    let review = req
+        .get("review_id")
+        .filter(|_| req["decision"] == "approve");
+    let req = if review.is_some() {
+        decision = req.clone();
+        decision.as_object_mut().unwrap().remove("review_id");
+        &decision
+    } else {
+        req
+    };
     let id = field(req, "id")?;
     let action = field(req, "decision")?;
     if action == "edit" {
         models::check_fields(req, &["action", "id", "revision", "decision", "text"])?;
+    } else if action == "approve" && req.get("share_project").is_some() {
+        models::check_fields(
+            req,
+            &["action", "id", "revision", "decision", "share_project"],
+        )?;
     } else if action == "answer" {
         models::check_fields(
             req,
@@ -917,8 +937,34 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         models::check_fields(req, &["action", "id", "revision", "decision"])?;
     }
     let request = get(db, id)?;
+    if action == "approve"
+        && request["effect"]["share_project"] == true
+        && req["share_project"] != true
+    {
+        return conflict("explicit_project_share_required");
+    }
+    if req.get("share_project").is_some() && request["effect"]["share_project"] != true {
+        return invalid("unexpected_project_share");
+    }
     if request["revision"] != req["revision"] {
         return conflict("stale_chat_request");
+    }
+    if let Some(presented) = review {
+        if request["kind"] != "plan" {
+            return invalid("invalid_plan_review");
+        }
+        if presented.is_string() && presented != &request["review_id"] {
+            return conflict("stale_review");
+        }
+        if request["envelope"].is_object()
+            && matches!(
+                request["state"].as_str(),
+                Some("pending" | "deferred" | "executing")
+            )
+            && !presented.is_string()
+        {
+            return conflict("upgrade_client_to_review_plan");
+        }
     }
     if request["native"] == true {
         return native::decide(db, &request, req);
@@ -1302,6 +1348,9 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "profile",
             "turn",
             "target_revision",
+            "object_id",
+            "knowledge_state",
+            "relation",
             "group",
         ],
         "chat_staffing" => &[
@@ -1371,6 +1420,24 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "reset_effort",
             "force",
             "confirm_delete_history",
+        ],
+        "chat_briefing" => &[
+            "action",
+            "project",
+            "enabled",
+            "kind",
+            "minute",
+            "timezone",
+            "matter_id",
+            "revision",
+            "due_ms",
+            "clear_due",
+            "order_id",
+            "briefing_id",
+            "version",
+        ],
+        "chat_governance" => &[
+            "action", "project", "provider", "relation", "id", "round", "serial", "revision",
         ],
         "chat_group" => &[
             "action",
@@ -1473,7 +1540,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[
-            "action", "project", "method", "goal", "delivery", "base", "branch",
+            "action", "project", "method", "goal", "delivery", "base", "branch", "person",
         ],
         "chat_inquiry" => &["project", "immediate"],
         "chat_message" => &[
@@ -1848,6 +1915,13 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         let call = call()?;
         call.can_read(&r["resource"])?;
         secretary::briefing::verify_chat_scope(db, &turn["continuation"])?;
+        if r["resource"]["view"]
+            .as_str()
+            .is_some_and(|v| v == "tracking" || lookup::governance::supports(v))
+            && !lookup::fresh_for_turn(db, &r["resource"], &turn["continuation"], None)?
+        {
+            return conflict("project_facts_changed");
+        }
         if r["resource"]["view"] == "coordination" {
             let current = director::coordination::owner::snapshot(db)?;
             if turn["continuation"]["version"] != sha256_hex(&current["conflicts"].to_string()) {

@@ -55,7 +55,9 @@ def exercise(lab, language, dimensions):
             assert b["version"] == before["version"] + 1
             assert b["seats"]["8621"] == before["seats"]["8621"]
             assert all(b["seats"][a]["profile_id"] == "daily" for a in ("8622", "8623"))
-            child.send("qq")
+            child.send("q")
+            expect("Refreshed", "已刷新")
+            child.send("q")
             child.expect(pexpect.EOF)
             print(language, f"{dimensions[1]}x{dimensions[0]}", "daily@1, cancel then apply 2/3, v",
                   b["version"])

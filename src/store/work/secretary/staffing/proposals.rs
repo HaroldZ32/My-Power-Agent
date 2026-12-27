@@ -1,9 +1,10 @@
-//! One active local proposal per owner and project incarnation. The admin
+//! One focused local proposal and independent parked drafts per owner and project. The admin
 //! transport authenticates the human ("0"). Devices cannot invoke this API.
 //! An edit creates no seat, grant, identity or work order. Business changes
 //! and their draft receipts share the original staffing transaction.
 use super::*;
 use crate::secretary::proposal::{self, Intent, Turn};
+mod deferred;
 mod differences;
 mod interpret;
 mod resolve;
@@ -11,7 +12,7 @@ mod settings;
 
 pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "secretary_drafts")? {
-        return Ok(());
+        return deferred::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -28,6 +29,7 @@ pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::R
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
         [database::PROPOSAL_WRITER; 2],
     )?;
+    deferred::initialize(&tx)?;
     tx.commit()
 }
 
@@ -400,6 +402,15 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let mut allowed = vec!["action", "project", "expected_instance", "step"];
     match step {
         "current" => {}
+        "list" => allowed.push("offset"),
+        "defer" => allowed.extend(["request_id", "draft_id", "revision"]),
+        "select" => allowed.extend([
+            "request_id",
+            "draft_id",
+            "revision",
+            "selected_id",
+            "selected_revision",
+        ]),
         "receipt" | "interrupt" | "recover_interpretation" => allowed.push("request_id"),
         "interpret" => allowed.extend([
             "request_id",
@@ -409,7 +420,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "expected_policy_version",
             "permit",
         ]),
-        "edit" => allowed.extend(["request_id", "draft_id", "revision", "text"]),
+        "edit" | "new" => allowed.extend(["request_id", "draft_id", "revision", "text"]),
         "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
         _ => return invalid("invalid_draft_step"),
     }
@@ -422,6 +433,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return conflict("stale_project_instance");
     }
     let mut d = load(tx, &uid)?;
+    if step == "list" {
+        return Ok(ControlOutcome::plain(deferred::list(tx, &uid, input, &d)?));
+    }
     if step == "current" {
         return Ok(ControlOutcome::plain(public(&d)));
     }
@@ -509,11 +523,34 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         }
         return apply(tx, service, r, &uid, d);
     }
-    let raw = field(input, "text")?.trim();
+    if step == "defer" {
+        deferred::park(tx, &uid, &d)?;
+        let result = json!({"status":"deferred","instance":uid,"project":project,
+            "draft_id":d["draft_id"],"revision":d["revision"]});
+        record_reply(tx, &uid, input, &result)?;
+        return Ok(ControlOutcome::plain(result));
+    }
+    let previous_focus = matches!(step, "new" | "select").then(|| d.take());
+    if step == "select" {
+        d = deferred::selected(tx, &uid, input)?;
+    }
+    let continuing = active(&d);
+    let raw = if step == "select" {
+        "refresh"
+    } else {
+        field(input, "text")?.trim()
+    };
     if raw.len() > 4096 || raw.is_empty() {
         return invalid("invalid_utterance");
     }
-    let turn = interpreted.unwrap_or_else(|| proposal::parse(raw, continuing));
+    let turn = if step == "select" {
+        Turn::Refresh
+    } else {
+        interpreted.unwrap_or_else(|| proposal::parse(raw, continuing))
+    };
+    if step == "new" && !matches!(turn, Turn::Edit(_)) {
+        return invalid("invalid_new_draft");
+    }
     if turn == Turn::Review {
         return Ok(ControlOutcome::plain(public(&d)));
     }
@@ -535,7 +572,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "revision":0,"original":raw,"steps":[]});
     }
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
-    d["last"] = json!(raw);
+    if step != "select" {
+        d["last"] = json!(raw);
+    }
     if step == "interpret" {
         d["origin"] = json!("interpreted");
     }
@@ -563,6 +602,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         if let Some(old) = previous {
             review.explain_changes(&old, &mut d);
         }
+    }
+    if let Some(current) = previous_focus {
+        deferred::activate(tx, &uid, input, &current)?;
     }
     Ok(ControlOutcome::plain(save(tx, &uid, &d, input)?))
 }

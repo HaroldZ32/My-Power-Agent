@@ -514,9 +514,20 @@ impl App {
                     break;
                 }
                 let send = target == Target::Send;
+                let blocked = match target {
+                    Target::Contact => self.personal_block(personal::Operation::Contacts).is_some(),
+                    Target::Pending => self.personal_block(personal::Operation::Pending).is_some(),
+                    Target::Records => self.personal_block(personal::Operation::Records).is_some(),
+                    Target::Send if self.composer.draft.action() == Action::Write => {
+                        self.send_block().is_some()
+                    }
+                    _ => false,
+                };
                 self.pointer.add(Rect::new(start, context.y, n, 1), target);
                 start += n;
-                labels.push(if send {
+                labels.push(if blocked {
+                    label.fg(MUTED)
+                } else if send {
                     label.fg(INK).bg(ACCENT).bold()
                 } else {
                     label.fg(ACCENT)
@@ -607,10 +618,7 @@ impl App {
                         "   ↑↓ 选择   PgUp/PgDn 阅读",
                     )
                 } else if self.personal_home() && self.editing() {
-                    tr(
-                        "   Ctrl+D Switch    / Commands",
-                        "   Ctrl+D 切换对话    / 命令",
-                    )
+                    tr("   ? Help    Ctrl+F Fold", "   ? 帮助    Ctrl+F 折叠")
                 } else if self.editing() {
                     tr(
                         "   Ctrl+P Projects   / Commands   @ Member",

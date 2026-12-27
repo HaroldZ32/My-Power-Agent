@@ -52,7 +52,10 @@ def check_receipt(lab, external):
         tty.project_view()
         tty.type("/staff")
         tty.keys("Enter")
-        tty.wait("Project team · studio" if external else "项目组队 · studio")
+        # The panel title appears before the candidate list has loaded.
+        tty.wait("Project team · studio" if external else "项目组队 · studio",
+                 also=("@8913", "m Member" if external else "m 成员"),
+                 absent=("Working…", "处理中…"))
         tty.keys("m")
         tty.wait("Choose a model" if external else "选择模型")
         tty.keys("Enter")

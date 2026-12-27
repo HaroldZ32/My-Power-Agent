@@ -1,38 +1,83 @@
 name: CI
 
 on:
-  push:
-    branches: ['main', 'develop', 'feature/**', 'fix/**', 'hotfix/**', 'release/**']
   pull_request:
     branches: ['main', 'develop', 'release/**']
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Keep the release profile's cfg, overflow and assertion settings. Only the
+# daily jobs skip optimization. Release packages use the original profile.
+env:
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
+
 jobs:
-  verify:
-    name: verify (${{ matrix.os }})
+  check:
+    name: ${{ matrix.task }} (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        task: [lint, test]
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Check formatting
-        run: cargo +stable fmt --all --check
-      - name: Lint
+        with:
+          persist-credentials: false
+      - name: Select Rust and identify the toolchain
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          echo "version=$(rustc +stable -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Check formatting and offline dialogue grading
+        if: matrix.task == 'lint'
+        run: |
+          cargo +stable fmt --all --check
+          python3 -B tests/e2e/dialogue_grading_test.py
+          python3 -B tests/e2e/parallel_fixtures_test.py
+      - name: Cache Cargo dependencies
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ matrix.task }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+      - name: Clippy
+        if: matrix.task == 'lint'
         run: cargo +stable clippy --locked --release --all-targets -- -D warnings
-      - name: Test channel and MCP
+      - name: Test Rust, including home, tool contracts, scope and receipts
+        if: matrix.task == 'test'
         env:
-          # Keep test socket paths within macOS sockaddr_un limits.
-          TMPDIR: ${{ runner.os == 'macOS' && '/private/tmp' || '/tmp' }}
-          # Cargo 1.100 can run integration tests outside target/release/deps.
           AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel
         run: cargo +stable test --locked --release
+      - name: Smoke-test default home with disposable state
+        if: matrix.task == 'test'
+        run: |
+          command -v tmux || sudo apt-get install -y tmux
+          python3 -B tests/e2e/home_chat.py --offline
+      - name: Keep only dependency artifacts in the cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo +stable clean --release --package agent-channel
+
+  # Preserve the existing main protection context for both parallel jobs.
+  # Development PRs do not need an additional runner to aggregate checks.
+  verify:
+    name: verify (ubuntu-latest)
+    if: always() && (github.base_ref == 'main' || github.event_name == 'merge_group')
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "${{ needs.check.result }}" = success

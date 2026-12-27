@@ -91,7 +91,7 @@ def exercise(lab):
                 tty.keys("Escape")
                 tty.wait("#manager")
                 tty.keys("q")
-                tty.wait("Profiles and batch changes")
+                tty.wait("Profiles and batch changes", absent=("Working…",))
                 tty.keys("Home", "Down", "Enter")
                 tty.wait("Choose model")
                 tty.keys("Down", "Down", "Down", "Down", "Enter")

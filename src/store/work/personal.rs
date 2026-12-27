@@ -3,6 +3,8 @@
 use super::*;
 use rusqlite::Transaction;
 mod budget;
+const DEFAULT_GOAL_CALLS: u64 = 12;
+const DEFAULT_GOAL_MINUTES: u64 = 60;
 pub(in crate::store) mod catalog;
 mod intent;
 mod matters;
@@ -1284,7 +1286,9 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    mod governance;
     use super::*;
+    mod briefing_tests;
 
     fn store() -> Store {
         let mut db = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();

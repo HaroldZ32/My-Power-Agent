@@ -7,7 +7,7 @@ import tempfile
 
 from harness_profiles import endpoint
 from personal_tools import Chat, model_input, say, turns
-from roadmap_lab import Lab, nonce
+from roadmap_lab import BINS, Lab, nonce
 from terminal_lab import Terminal
 
 
@@ -27,7 +27,7 @@ def write_pi_source(folder, api, model_ids):
     cfg.chmod(0o600)
 
 
-def setup_empty_catalog(lab, stack, script, model_ids=("glm-5.3-flash", "glm-5.3", "glm-5.4")):
+def setup_empty_catalog(lab, stack, script, model_ids=("glm-5.3-flash", "glm-5.3", "glm-5.4"), *, bins=BINS):
     tool = shutil.which("pi")
     assert tool, "pi binary required"
     lab.env["MPA_PI_BIN"] = tool
@@ -41,7 +41,7 @@ def setup_empty_catalog(lab, stack, script, model_ids=("glm-5.3-flash", "glm-5.3
     lab.env["MPA_PI_SOURCE_AGENT_DIR"] = str(ambient)
     ref = lab.cli("mpa", "models", "source", "import", "pi", "desk", str(folder))["source_ref"]
     lab.refs["desk"] = ref
-    api.process = stack.enter_context(lab.serve())
+    api.process = stack.enter_context(lab.serve(bins))
     # Configure secretary directly via service.apply WITHOUT creating any profile or default!
     status = lab.api("models", action="service.list")
     req = dict(version=status["version"], changes=[dict(
@@ -64,7 +64,11 @@ def exercise(lab):
                 assert data["state"] == "verified", data
                 assert data["empty_catalog"] is True, data
                 assert data["saved_profiles"] == [], data
-                assert data["verified_ms"] is None, data
+                # The running secretary contributes a real observation (D4).
+                # Catalog discovery alone must not verify the candidate.
+                assert 0 < data["verified_ms"] <= data["observed_ms"], data
+                flash, = [m for m in data["discoverable_models"][0]["models"] if m["id"] == "glm-5.3-flash"]
+                assert flash["verified_ms"] is None and flash["verification_state"] == "unknown", flash
                 assert data["match_result"]["match_state"] == "unique_match", data
                 assert data["match_result"]["unique"]["selection"] == "fixture/glm-5.3-flash", data
                 assert data["match_result"]["unique"]["candidate_ref"].startswith("cand-"), data

@@ -79,7 +79,7 @@ pub(super) fn approval(o: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remaining_actions(o: &Value) -> Value {
+pub(in crate::store::work) fn remaining_actions(o: &Value) -> Value {
     if o["method"] == "github" && o["step"] == "open_pr" {
         json!(["open_pr"])
     } else {

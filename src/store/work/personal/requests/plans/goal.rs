@@ -6,13 +6,13 @@ use super::*;
 fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
     let a = call.args;
     let count = integer(
-        a.get("max_calls").or(Some(&json!(12))),
+        a.get("max_calls").or(Some(&json!(DEFAULT_GOAL_CALLS))),
         1,
         1024,
         "invalid_grant_budget",
     )?;
     let minutes = integer(
-        a.get("minutes").or(Some(&json!(60))),
+        a.get("minutes").or(Some(&json!(DEFAULT_GOAL_MINUTES))),
         1,
         525600,
         "invalid_grant_deadline",
@@ -242,6 +242,15 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
                 b.apply(&p, "0", &input)?;
             }
         }
+    }
+    if matches!(dispatch, "run" | "queue")
+        && intent::investigation::read_only(call.turn)
+        && (b.automatic
+            || (op == "run" && !result["write_paths"].as_array().is_some_and(Vec::is_empty)))
+    {
+        return Ok(Preview::BlockedByIntent(
+            intent::TurnDisposition::ExplicitHold,
+        ));
     }
     let goal = field(&result, "id")?.to_owned();
     let mut grant = Value::Null;

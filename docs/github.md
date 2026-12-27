@@ -11,7 +11,17 @@
 | `develop` | 日常集成分支，汇总已审阅并通过 CI 的功能与修复 |
 | `main` | 正式发布分支，作为 `vX.Y.Z` 发布标签的基线 |
 
-CI 检查 Linux 和 macOS 上的格式、Clippy 和端到端测试。PR 模板要求填写变更、验证和兼容性记录。分支前缀用于实际任务分支。
+## 日常检查与并行开发
+
+- 日常 CI 在针对 `develop`、`release/**`、`main` 的 PR、合并队列、手动运行和 `main` 推送时触发。开发分支推送及合入 `develop` 后不再重复构建。同一 PR 更新会取消过期运行，不同 PR 可以同时验证。
+- Linux 的 `lint` 与 `test` 并行运行。前者检查格式、离线判分和 Clippy，后者执行完整 Rust 测试和离线首页冒烟。合入 `main` 的 PR 和合并队列使用 `verify (ubuntu-latest)` 汇总两项结果。按工具链、任务和依赖版本分别缓存 Cargo 依赖。日常 CI 将 release 优化级别调为 0，本地合入前按 [AGENT.md](../AGENT.md#verification) 执行原始优化配置验证。
+- macOS 只用于 `release/**` 到 `main` 的候选发布检查及正式 Release 工作流。`main` 的现有 `verify (macos-latest)` 检查名保留。热修复和合并队列将该检查标记为跳过，不分配 macOS 执行器。合并队列按提交 SHA 隔离并发组。发布包仍使用完整优化。
+- 互不依赖的功能从同一 `develop` 提交分别创建分支及工作树，例如 `git worktree add -b feature/home-a ../mpa-home-a develop`。每棵工作树使用自己的默认 `target` 与临时状态。不要在任务之间共享写入中的构建目录或凭据。并行提交 PR，接口有依赖时先合入公共接口，在最新集成结果上重新验证。
+- 回环矩阵支持 `MPA_E2E_JOBS=4 bash tests/e2e/team_matrix.sh dialogue`。默认最多并行四个独立场景，设为 1 可逐个复查。每个场景内部保留原有时序。设置 `MPA_E2E_REPORT` 指定未使用的 JSON 文件路径可保存各项首跑退出码与耗时。任何一项失败都会令整批失败。真实付费模型独立验收不进入此队列。
+
+PR 模板要求填写变更、验证和兼容性记录。分支前缀用于实际任务分支。
+
+## 发布
 
 发布时在 `release/vX.Y.Z` 分支同步 `Cargo.toml`、`Cargo.lock`、`plugins/codex/.codex-plugin/plugin.json`、`plugins/agy/plugin.json` 和 `plugins/pi/package.json` 的版本。同步核对 `plugins/pi/extensions/agent-channel.js` 中读取包信息失败时使用的备用版本。合并发布 PR 到 `main` 后，从对应的 `main` 提交创建并推送带注释的 `vX.Y.Z` 标签，再将发布提交回合并到 `develop`。Release 工作流会验证标签及版本，构建 Linux 和 macOS 的二进制与插件配置包，生成 SHA-256 校验文件并创建 GitHub Release 草稿。审阅草稿后再发布。
 

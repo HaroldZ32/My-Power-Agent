@@ -2,6 +2,7 @@
 //! into a prompt just because a conversation began.
 use super::*;
 
+pub(super) mod governance;
 pub(in crate::store::work::personal) mod models_view;
 
 /// Shared read-only organization, directory, appointment-config and
@@ -167,10 +168,18 @@ impl Call<'_> {
                 "profile",
                 "turn",
                 "target_revision",
+                "object_id",
+                "knowledge_state",
+                "relation",
                 "group",
             ],
         )?;
         let topic = field(self.args, "view")?;
+        governance::validate(self.args, topic)?;
+        let governed = governance::supports(topic);
+        if governed && !self.secretary() {
+            return invalid("outside_appointment");
+        }
         let global = matches!(topic, "people" | "projects" | "coordination" | "history");
         let staff_config = topic == "staff_config";
         let residents_view = topic == "residents";
@@ -181,6 +190,7 @@ impl Call<'_> {
             topic,
             "candidates"
                 | "briefing"
+                | "tracking"
                 | "meetings"
                 | "coordination"
                 | "deliveries"
@@ -197,6 +207,7 @@ impl Call<'_> {
             return invalid("outside_appointment");
         }
         if !global
+            && !governed
             && !staff_config
             && !residents_view
             && !models_view
@@ -218,6 +229,7 @@ impl Call<'_> {
                     | "versions"
                     | "git_operations"
                     | "briefing"
+                    | "tracking"
                     | "decisions"
                     | "groups"
             )
@@ -243,7 +255,10 @@ impl Call<'_> {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("query").is_some_and(|v| !v.is_null())
-            && !(models_view || history_view || progress_or_attention)
+            && !(models_view
+                || history_view
+                || progress_or_attention
+                || topic == "project_knowledge")
         {
             return invalid("invalid_chat_view_filter");
         }
@@ -466,6 +481,9 @@ impl Call<'_> {
                 }
             }
             if perm.is_none() && !(self.secretary() && secretary_direct_view(topic)) {
+                if governed {
+                    return self.ask("permission", &resource, governance::permission(self.args)?);
+                }
                 return self.ask(
                     "permission",
                     &resource,
@@ -988,11 +1006,7 @@ impl Call<'_> {
             "people" => {
                 let snap = availability::snapshot(self.db, &json!({}), None)?;
                 let groups = availability::group_memberships(self.db)?;
-                let ver = people_directory_version(
-                    self.db,
-                    snap["observation"].as_str().unwrap_or_default(),
-                    &groups,
-                )?;
+                let ver = people_directory_version(self.db, &roster_observation(&snap), &groups)?;
                 let all_people = snap["people"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -1412,8 +1426,22 @@ impl Call<'_> {
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(self.db, &p)?;
+        if topic == "tracking" {
+            let mut page = tracking(
+                self.db,
+                project,
+                field(resource, "instance")?,
+                &self.args["cursor"],
+            )?;
+            page["version"] = json!(board.version);
+            page["project_status"] = json!(p.status);
+            return Ok(page);
+        }
         if topic == "reports" {
             return self.reports(resource, &board);
+        }
+        if governance::supports(topic) {
+            return governance::read(self, &p, &board, resource);
         }
         if topic == "grants" {
             let uid = field(resource, "instance")?;
@@ -1933,6 +1961,7 @@ impl Call<'_> {
                     .collect::<String>());
             }
             page["topic"] = json!("briefing");
+            page["acknowledgement"] = json!("No read marker changed. Ctrl+B on the local terminal marks the full briefing read after its final page.");
             return Ok(page);
         }
         if topic == "candidates" {
@@ -4073,6 +4102,33 @@ fn select_people_rows<'a>(
     Ok((selected, unresolved, ref_diffs))
 }
 
+// Resuming the same personal turn starts a fresh secretary process. Its
+// run id and timestamp alone do not change who is on the team. Retain all
+// configuration, availability and model observation changes, and use the full
+// fingerprint for staff_config, which explicitly asks for runtime evidence.
+fn roster_observation(snapshot: &Value) -> String {
+    let mut people = snapshot["people"].clone();
+    for person in people.as_array_mut().into_iter().flatten() {
+        let mut secretary = false;
+        for seat in person["appointments"].as_array_mut().into_iter().flatten() {
+            if seat["mode"] == "service" && seat["role"] == "secretary" {
+                secretary = true;
+                if let Some(runtime) = seat["runtime"].as_object_mut() {
+                    runtime.remove("observed_run");
+                    runtime.remove("observed_ms");
+                }
+            }
+        }
+        if secretary {
+            // This derived hash includes the two volatile fields above.
+            if let Some(review) = person["review"].as_object_mut() {
+                review.remove("observation");
+            }
+        }
+    }
+    sha256_hex(&people.to_string())
+}
+
 fn people_directory_version(
     db: &Connection,
     snap_obs: &str,
@@ -4138,11 +4194,15 @@ pub(super) fn fresh_for_turn(
             }
             let snap = availability::snapshot(db, &json!({}), None)?;
             let groups = availability::group_memberships(db)?;
-            let ver = people_directory_version(
-                db,
-                snap["observation"].as_str().unwrap_or_default(),
-                &groups,
-            )?;
+            let ver = if view == "people" {
+                people_directory_version(db, &roster_observation(&snap), &groups)?
+            } else {
+                people_directory_version(
+                    db,
+                    snap["observation"].as_str().unwrap_or_default(),
+                    &groups,
+                )?
+            };
             Ok(result["version"] == ver)
         }
         // Models and residents combine DB records with live host/process state, so always re-read fresh across rounds.
@@ -4162,7 +4222,8 @@ pub(super) fn fresh_for_turn(
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
         "deliveries" | "grants" | "delegations" | "versions" | "git_operations" | "meetings"
-        | "decisions" | "groups" | "reports" => {
+        | "decisions" | "groups" | "reports" | "tracking" | "relations" | "issues"
+        | "issue_history" | "project_knowledge" => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
             else {
@@ -4179,6 +4240,13 @@ pub(super) fn fresh_for_turn(
             };
             let board = Board::load(db, &p)?;
             let current = match view {
+                "tracking" => {
+                    if result["version"] != board.version || result["project_status"] != p.status {
+                        return Ok(false);
+                    }
+                    tracking_version(db, name, uid)?.0
+                }
+                v if governance::supports(v) => governance::fingerprint(db, uid, board.version)?,
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
                 "grants" => grants_fingerprint(db, uid, board.version, board.automatic)?,
                 "delegations" => delegations_fingerprint(db, uid, board.version)?,
@@ -4373,4 +4441,78 @@ fn page_size_with_revision(
         result["cursor"] = json!({"revision":revision,"offset":end})
     }
     Ok(())
+}
+
+// Only shared tracking, never private chat_open_matters, inquiry texts,
+// meeting decisions, pending delegated steps or a message/receipt body.
+pub(super) const TRACKING_SCOPE: &str = "m.uid=?1 AND m.id NOT GLOB 'IQ-*' AND m.id NOT GLOB 'RM-*'
+    AND NOT EXISTS (SELECT 1 FROM secretary_requests r WHERE r.op=m.op AND json_array_length(r.body,'$.pending')>0)";
+
+fn tracking_version(db: &Connection, project: &str, uid: &str) -> Result<(String, Value)> {
+    let settings = secretary::briefing::chat_settings(db, project)?;
+    let subscriptions = secretary::briefing::chat_subscriptions(db, project)?;
+    // Event handling can update state or a reminder without changing its user revision.
+    let (total, signature):(i64,String) = db.query_row(
+        &format!("SELECT count(*),json_group_array(json_array(id,revision,state,updated_ms,reminded,since_event) ORDER BY id) FROM secretary_matters m WHERE {TRACKING_SCOPE}"),
+        [uid], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let data = json!({"topic":"tracking","project":project,"instance":uid,
+        "settings":settings,"subscriptions":subscriptions,"total":total,
+        "scope":"project_shared","business_and_read_markers_unchanged":true});
+    Ok((
+        sha256_hex(&json!(["tracking", data, signature]).to_string()),
+        data,
+    ))
+}
+
+fn tracking(db: &Connection, project: &str, uid: &str, cursor: &Value) -> Result<Value> {
+    let (revision, mut page) = tracking_version(db, project, uid)?;
+    let total = page["total"].as_i64().unwrap_or_default();
+    let offset = if cursor.is_null() {
+        0
+    } else {
+        models::check_fields(cursor, &["revision", "offset"])?;
+        if cursor["revision"] != revision {
+            return conflict("chat_page_changed");
+        }
+        integer(cursor.get("offset"), 1, total - 1, "invalid_cursor")?
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,revision,goal,state,next_action,due_ms,timezone,reminded,order_id,waiting_for,updated_ms
+         FROM secretary_matters m WHERE {TRACKING_SCOPE}
+         ORDER BY state IN ('done','cancelled'),due_ms IS NULL,due_ms,updated_ms DESC,id LIMIT 12 OFFSET ?2"
+    ))?;
+    let short = |s: String| {
+        prompt_text(&s)
+            .unwrap_or_else(|_| "[withheld]".into())
+            .chars()
+            .filter(|c| !people::unsafe_char(*c))
+            .take(96)
+            .collect::<String>()
+    };
+    let rows = stmt.query_map(params![uid,offset],|r|Ok(json!({
+        "matter_id":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,
+        "text":short(r.get(2)?),"state":r.get::<_,String>(3)?,
+        "next":short(r.get(4)?),"due_ms":r.get::<_,Option<i64>>(5)?,"timezone":r.get::<_,String>(6)?,
+        "reminded":r.get::<_,Option<i64>>(7)?.is_some(),"order_id":r.get::<_,Option<String>>(8)?,
+        "waiting_for":r.get::<_,Option<String>>(9)?,"updated_ms":r.get::<_,i64>(10)?
+    })))?;
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let item = row?;
+        bytes += item.to_string().len();
+        if bytes > 11_500 && !items.is_empty() {
+            break;
+        }
+        items.push(item);
+    }
+    let next = offset + items.len() as i64;
+    page["shown"] = json!(items.len());
+    page["items"] = json!(items);
+    page["truncated"] = json!(next < total);
+    page["data_version"] = json!(revision);
+    if next < total {
+        page["cursor"] = json!({"revision":revision,"offset":next});
+    }
+    Ok(page)
 }

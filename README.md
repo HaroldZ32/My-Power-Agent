@@ -232,6 +232,8 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 | Keys | Action |
 | --- | --- |
 | Enter / Ctrl+N | Send to the current person / insert a newline. Bracketed paste never submits |
+| `/links`, `/suggest` | Open verified work from the secretary conversation and return with Esc. A suggestion fills the editor. Edit it and press Enter to send |
+| PgUp / PgDn, Ctrl+F | Read older messages and fold individual long messages, tool logs or receipts. In direct messages use Ctrl+K and search for `fold` |
 | Ctrl+D / Esc | Switch conversations / return to the secretary from an idle contact. Each person has a separate draft |
 | Ctrl+O / `/pending` | Reopen a question, a request for permission or a proposed change. Choose with the mouse or a number and confirm with Enter. Esc defers |
 | Ctrl+L / `/history` | Hide earlier messages in this conversation / bring them back. Pending requests remain available |
@@ -302,6 +304,8 @@ Open your project. In Conversation, use `/stop` and confirm if auto-run is on. C
 | **Failed** | Inspect the error, client login, and workspace before choosing **Retry task**. |
 
 Answers, change requests, and retries requeue the task automatically. If auto-run is enabled, work may resume right away; if off, review the whole queue before re-enabling it.
+
+The secretary can propose shared tracking, briefing rules, project access changes, knowledge publication and delivery recovery. Review the audience, affected versions and delivery receipts before approving. In a legacy project conversation, you can defer one staffing draft and start another. See the [secretary guide](docs/secretary.zh-CN.md).
 
 ### Inbox, Secretary & Team
 

@@ -74,7 +74,7 @@ def pages(tty, theme, pane_env=()):
         tty.keys("Down")
         check_styles(tty, theme, selected="› @8794", body="@8793")
         tty.keys("Escape")
-        tty.wait("Conversation")
+        tty.wait("Local workbench", absent=("Working…",))
         tty.type("/model")
         tty.keys("Enter")
         check_styles(tty, theme, selected="› [ ] #8791", body="[ ] #8792")
@@ -83,7 +83,7 @@ def pages(tty, theme, pane_env=()):
         tty.keys("Escape")
         tty.wait("Enter Edit", also=("#8791", "#8792"))
         tty.keys("Escape")
-        tty.wait("Conversation")
+        tty.wait("Local workbench", absent=("Working…",))
         tty.type("/meeting")
         tty.keys("Enter")
         # The meeting list uses an accent and a bold marker on the page background.

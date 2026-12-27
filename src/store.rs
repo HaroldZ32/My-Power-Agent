@@ -1098,6 +1098,7 @@ impl Store {
         work::initialize_presence(&mut db)?;
         work::initialize_manager_reviews(&mut db)?;
         work::personal::initialize(&mut db)?;
+        work::initialize_overview(&db)?;
         Ok(Self {
             db,
             capacity,

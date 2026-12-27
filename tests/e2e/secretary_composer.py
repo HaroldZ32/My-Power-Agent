@@ -117,7 +117,7 @@ def run(lab):
                 tty.keys("Enter")
                 tty.wait("Choose action")
                 tty.keys("Enter")
-                tty.wait("local draft")
+                tty.wait("local draft", absent=("Choose action", "Working…"))
                 tty.keys("C-p")
                 tty.wait("Choose action")
                 tty.keys("Down", "Enter")

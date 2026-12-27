@@ -289,6 +289,7 @@ impl Report {
             ("person_signatures", "person_signatures", "SELECT count(*) FROM person_signatures"),
             ("staffing_delegations","staffing_delegations","SELECT count(*) FROM staffing_delegations"),
             ("secretary_drafts","secretary_drafts","SELECT count(*) FROM secretary_drafts"),
+            ("secretary_deferred_drafts","secretary_deferred_drafts","SELECT count(*) FROM secretary_deferred_drafts"),
             ("secretary_draft_receipts","secretary_draft_receipts","SELECT count(*) FROM secretary_draft_receipts"),
             ("work_groups","work_groups","SELECT count(*) FROM work_groups"),
             ("work_group_members","work_group_members","SELECT count(*) FROM work_group_members"),

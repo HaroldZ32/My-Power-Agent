@@ -35,6 +35,18 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             "Cancel unissued steps. Already issued work cannot be undone.",
             "取消尚未发出的步骤。已发出的操作不可撤回。",
         ),
+        "revoke" => tr(
+            "Revoke the grant for unissued steps. Issued work still needs reconciliation.",
+            "撤销未发出步骤的授权。已发出的操作仍需核对。",
+        ),
+        "reassign" => tr(
+            "Change executor and clear the previous grant. Publishing requires new approval.",
+            "改派执行人并清除原授权。再次发布需重新批准。",
+        ),
+        "retry" => tr(
+            "Retry the failed step now under its existing grant. No extension.",
+            "立即重试已确认失败的步骤。沿用原授权，不延期。",
+        ),
         "reconcile" => tr(
             "Check the missing receipt once. No retry or new write.",
             "只核验一次未知结果，不重新发出。",
@@ -64,7 +76,41 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             label(&o["baseline"]["commit"])
         ));
     }
-    if e["action"] == "publish" {
+    if e["action"] == "reassign" {
+        lines.push(format!(
+            "{}  #{} → {} #{} · {} #{}",
+            tr("Executor", "执行人"),
+            label(&o["executor"]),
+            label(&e["person"]["name"]),
+            label(&e["after"]["executor"]),
+            tr("Leader", "负责人"),
+            label(&e["after"]["leader"]),
+        ));
+        if e["reference_diff"].is_object() {
+            lines.push(
+                tr(
+                    "Check changed name or appointment.",
+                    "姓名或任职有变化，请重新核对。",
+                )
+                .into(),
+            );
+        }
+    }
+    if e["action"] == "retry" {
+        lines.push(format!(
+            "{} {} · {} {} · {} {}",
+            tr("Attempt", "已尝试"),
+            o["attempt"],
+            tr("Previous failure", "上次失败"),
+            label(&o["reason"]),
+            tr("Grant expires", "授权截止"),
+            o["expires_ms"]
+                .as_i64()
+                .map(conversation::time_label)
+                .unwrap_or_default()
+        ));
+    }
+    if matches!(text(&e["action"]), "publish" | "retry") {
         lines.push(format!(
             "{}  {}",
             tr("Approved actions", "本次动作"),
@@ -75,7 +121,12 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 .join(" + ")
         ));
     }
-    if o["method"] == "github" && !matches!(text(&e["action"]), "cancel" | "prepare" | "revise") {
+    if o["method"] == "github"
+        && matches!(
+            text(&e["action"]),
+            "inspect" | "publish" | "retry" | "reconcile"
+        )
+    {
         lines.push(tr("GitHub · access this repository with the configured adapter. Remote costs unknown.",
             "GitHub · 使用已配置账号核实此仓库，外部费用未知。").into());
     }
@@ -97,6 +148,33 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             )
             .into(),
         );
+        if o["pushed_commit"].is_string() {
+            lines.push(format!(
+                "{}  {}",
+                tr("Push receipt", "推送回执"),
+                label(&o["pushed_commit"])
+            ));
+        }
+    }
+    if matches!(text(&o["state"]), "ISSUED" | "UNCERTAIN") {
+        lines.push(
+            tr(
+                "Already issued. Reconcile this delivery ID at the destination before retrying.",
+                "已发出，结果待核对。请用此交付单号核对目标回执，禁止重发。",
+            )
+            .into(),
+        );
+    } else if e["after"].is_object() {
+        lines.push(format!(
+            "{} → {} · {}",
+            label(&o["state"]),
+            label(&e["after"]["state"]),
+            if o["issued"] == true {
+                tr("Previous step issued", "当前步骤曾发出")
+            } else {
+                tr("Current step not issued", "当前步骤尚未发出")
+            }
+        ));
     }
     lines.push(
         tr(
@@ -163,6 +241,13 @@ pub(super) fn receipt(item: &Value) -> String {
             "已确认失败，重试前请核对。",
         ),
         "SUCCEEDED" => tr("Delivery confirmed", "交付已确认"),
+        "REVOKED" => tr(
+            "Grant revoked. Issued work remains.",
+            "已撤权，保留已发出的操作。",
+        ),
+        "WAITING_APPROVAL" if item["action"] == "reassign" => {
+            tr("Reassigned. Awaiting new approval.", "已改派，待重新批准。")
+        }
         "WAITING_APPROVAL" => tr("Registered. Awaiting approval.", "仅登记，待批准。"),
         "CANCELLED" => tr("Cancelled", "已取消"),
         "NOT_ISSUED" => tr(
@@ -178,6 +263,13 @@ pub(super) fn receipt(item: &Value) -> String {
             label(&item["delivery"]),
             item["revision"],
             place(&item["destination"])
+        ));
+    }
+    if item["action"] == "reassign" && item["executor"].is_string() {
+        summary.push_str(&format!(
+            " · {} #{}",
+            tr("Executor", "执行人"),
+            label(&item["executor"])
         ));
     }
     for v in [
