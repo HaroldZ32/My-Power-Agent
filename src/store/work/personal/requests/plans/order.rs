@@ -342,6 +342,17 @@ fn parse_optional_note(a: &Value) -> Result<Option<String>> {
     }
 }
 
+pub(super) fn assignment_target(
+    call: &Call<'_>,
+    project: &str,
+    uid: &str,
+    board: &Board,
+    p: &ProjectRecord,
+) -> PlanCheck<usize> {
+    let live = load_live_run_orders(call.db, project)?;
+    controls::select_assignment_target(call, project, uid, board, p, &live)
+}
+
 fn load_live_run_orders(db: &Connection, project: &str) -> Result<BTreeSet<String>> {
     let mut st = db
         .prepare("SELECT DISTINCT order_id FROM work_runs WHERE project=?1 AND ended_ms IS NULL")?;

@@ -232,6 +232,13 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
                 "上方原话和以下项目资料"
             )
         ));
+        if c["change"].is_string() {
+            lines.push(format!(
+                "{} · {}",
+                tr("Your amendment", "你的修改"),
+                label(&c["change"])
+            ));
+        }
         for row in items(&c["members"]) {
             let role = if row["role"] == "leader" {
                 tr("Leader", "负责人")
@@ -258,13 +265,28 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
                 row["waiting"]
             ));
         }
-        for row in items(&c["orders"]) {
+        let selected = &c["selected_order"];
+        if selected.is_object() {
             lines.push(format!(
-                "{} #{} · {}",
-                label(&row["id"]),
-                label(&row["owner"]),
-                label(&row["outcome"])
+                "{} · {} #{} · {} · {}",
+                tr("Selected order", "选定工单"),
+                label(&selected["id"]),
+                label(&selected["owner"]),
+                label(&selected["state"]),
+                label(&selected["outcome"])
             ));
+            lines.push(format!(
+                "{} · {}",
+                label(&selected["scope"]),
+                label(&selected["acceptance"])
+            ));
+            for path in items(&selected["write_paths"]) {
+                lines.push(format!(
+                    "{} · {}",
+                    tr("Write scope", "写入范围"),
+                    label(path)
+                ));
+            }
         }
         return;
     }

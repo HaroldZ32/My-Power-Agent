@@ -4,7 +4,8 @@ from pathlib import Path
 import json
 import tempfile
 
-from personal_tools import setup, turns
+from model_discovery_chat import setup_empty_catalog
+from personal_tools import model_input, say, setup, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
@@ -19,6 +20,13 @@ def initial(lab, stack):
         prompt = json.dumps(request["messages"], ensure_ascii=False)
         assert "SECRETARY-INVENTED" not in prompt
         assert "other-project-SECRET" not in prompt
+        if getattr(api, "replay", None):
+            gate = api.replay
+            assert "优先测试换色" in prompt
+            reply = lab.api("secretary", action="personal.decide", id=gate["id"],
+                            revision=gate["revision"], review_id=gate["review_id"], decision="approve")
+            assert reply["state"] == "executing" and reply["replay"]
+            api.replay = None
         return api.advice
 
     manager = lab.account(stack, "director", MANAGER, "pi")
@@ -61,12 +69,21 @@ def run(lab):
         manager, api = initial(lab, stack)
         with Terminal(lab).open("zh", 144, 48) as tty:
             api.tool = "chat_goal"
-            send(api, tty, "帮咱把 a 的棋盘整出来，先排个任务。", project="a", action="create",
+            send(api, tty, "给 a 登记一个草稿目标，先别开工。", project="a", action="create", dispatch="register",
                  outcome="SECRETARY-INVENTED", scope="SECRETARY-INVENTED", acceptance="x", verification="y")
             draft = pending(lab, tty)
             assert draft["effect"]["action"] == "consult_manager"
             assert not lab.board()["orders"] and not manager.posts
-            second = proceed(lab, tty, draft, "请总经理拟方案")
+            assert draft["envelope"]["cost_bound"]["paid_runs"]
+            tty.keys("2", "Enter")
+            tty.paste("优先测试换色")
+            tty.keys("Enter")
+            tty.wait("你的修改", also=("优先测试换色",), timeout=35)
+            amended, = turns(lab)["pending"]
+            assert amended["effect"]["context"]["change"] == "优先测试换色"
+            manager.replay = amended
+            second = proceed(lab, tty, amended, "请总经理拟方案")
+            assert manager.replay is None and not second["envelope"]["cost_bound"]["paid_runs"]
             tty.wait("总经理建议", also=(SPEC["outcome"],))
             assert manager.checked == 1 and not lab.board()["orders"]
             approved = approve(lab, api, tty, second)
@@ -102,6 +119,9 @@ def run(lab):
             tty.wait("已拒绝")
             assert len(lab.board()["seats"]) == 3
             print("User-directed exception still requires a separate staffing decision", flush=True)
+            assert approved["result"]["state"] == "DRAFT"
+            # Separate setup for child selection. The draft itself was never runnable.
+            lab.write("a", action="publish", id=approved["result"]["goal"])
             manager.advice = dict(owner=MEMBER, outcome="Check both colors", scope="Board",
                                   acceptance="Repeat after switching colors")
             api.tool = "chat_order"
@@ -109,6 +129,10 @@ def run(lab):
                  parent=approved["result"]["goal"], owner="SECRETARY-INVENTED",
                  outcome="SECRETARY-INVENTED", scope="secretary scope", acceptance="secretary acceptance")
             gate = pending(lab, tty)
+            parent = gate["effect"]["context"]["selected_order"]
+            assert parent["id"] == approved["result"]["goal"]
+            assert parent["acceptance"] == lab.board()["orders"][0]["acceptance"]
+            assert SPEC["acceptance"] in parent["acceptance"]
             second = proceed(lab, tty, gate, "请总经理拟方案")
             tty.wait("总经理建议", also=("Check both colors",))
             assert second["input"]["owner"] == MEMBER and manager.checked == 3
@@ -119,6 +143,57 @@ def run(lab):
             print("Dismissal between proposal and approval invalidates the allocation", flush=True)
 
 
+def choose_runtime(lab):
+    chosen = {}
+
+    def script(api, messages, names):
+        cont = model_input(messages).get("continuation") or {}
+        if cont.get("state") == "done":
+            return "HIRE-VERIFIED"
+        args = dict(mode="hire", project="a", count=1, harness="pi", account="desk")
+        if cont.get("selected_option"):
+            opt = cont["selected_option"]
+            chosen["model"] = opt["selection"]
+            return "chat_staffing", dict(**args, candidate_ref=opt["candidate_ref"],
+                                         choice_list_version=cont["list_version"])
+        return "chat_staffing", dict(**args, choose_model=True)
+
+    with ExitStack() as stack:
+        manager = lab.account(stack, "director", MANAGER, "pi")
+        manager.workflow = lambda *_: dict(positions=["Independent QA"], people=[], alternatives=[],
+                                          reason="Separate roles", impact="One new hire")
+        setup_empty_catalog(lab, stack, script)
+        lab.profile("director")
+        lab.service("manager", "director")
+        lab.new_project("a")
+        lab.spawn(MANAGER)
+        lab.spawn(LEADER)
+        lab.write("a", action="join", agent=LEADER, harness="pi")
+        lab.write("a", action="leader", agent=LEADER)
+        lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"],
+                level=1, expires_ms=4102444800000)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            say(tty, "给 a 招个人，模型我来选")
+            tty.wait("请选择模型", timeout=35)
+            assert not manager.checked
+            tty.keys("2", "Enter")
+            tty.wait("请总经理拟方案", timeout=35)
+            gate, = turns(lab)["pending"]
+            assert not manager.checked and gate["input"]["candidate_ref"]
+            second = proceed(lab, tty, gate, "请总经理拟方案")
+            tty.wait("总经理建议", also=("Independent QA",))
+            assert manager.checked == 1
+            assert second["effect"]["create_profiles"][0]["model"] == chosen["model"]
+            assert len(lab.board()["seats"]) == len(lab.api("models", action="list")["profiles"]) == 1
+            tty.keys("1", "Enter")
+            tty.wait("HIRE-VERIFIED", timeout=35)
+            assert len(lab.board()["seats"]) == len(lab.api("models", action="list")["profiles"]) == 2
+            assert manager.checked == 1
+            print("Model choice before manager dispatch; reviewed runtime preserved", flush=True)
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-manager-model-") as home:
+        choose_runtime(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-handoff-") as home:
         run(Lab(Path(home)))

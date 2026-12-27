@@ -297,6 +297,124 @@ fn order_brief(
     })
 }
 
+// Resolve the same order for the consultation and the final approval.
+pub(in crate::store::work::personal::requests::plans) fn select_assignment_target(
+    call: &Call<'_>,
+    project: &str,
+    uid: &str,
+    b: &Board,
+    p: &ProjectRecord,
+    live_runs: &BTreeSet<String>,
+) -> PlanCheck<usize> {
+    let a = call.args;
+    if a["action"] == "create" {
+        let raw_parent = a
+            .get("parent")
+            .filter(|v| !v.is_null())
+            .map(|_| field(a, "parent"))
+            .transpose()?
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let parent_idx = if let Some(sel) = raw_parent {
+            let open_indices: Vec<usize> = b
+                .orders
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| {
+                    (!matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")).then_some(i)
+                })
+                .collect();
+            match resolve_selector(call, project, uid, b, &open_indices, sel)? {
+                Ok(i) => i,
+                Err(pr) => return Ok(Err(pr)),
+            }
+        } else {
+            let unlocked_roots: Vec<usize> = b
+                .orders
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| {
+                    (o.parent.is_none()
+                        && matches!(o.state.as_str(), "READY" | "WAITING" | "RUNNING")
+                        && !o.meeting_first
+                        && o.meeting_waits.is_empty()
+                        && b.blockers(o, p).is_empty())
+                    .then_some(i)
+                })
+                .collect();
+            match unlocked_roots.as_slice() {
+                [] => return Ok(Err(Preview::Unavailable("no_eligible_parent_goal"))),
+                [only] => *only,
+                many => {
+                    return Ok(Err(clarify_open_orders(
+                        b,
+                        many,
+                        "Which root goal is the parent for this subtask? · 请选择所属根目标",
+                    )?))
+                }
+            }
+        };
+
+        let parent_order = &b.orders[parent_idx];
+        if parent_order.parent.is_some() {
+            return Ok(Err(Preview::Unavailable("parent_must_be_root_goal")));
+        }
+        if parent_order.meeting_first || !parent_order.meeting_waits.is_empty() {
+            return Ok(Err(Preview::Unavailable("meeting_required")));
+        }
+        if !matches!(parent_order.state.as_str(), "READY" | "WAITING" | "RUNNING") {
+            return Ok(Err(Preview::Unavailable("inactive_parent")));
+        }
+        if !b.blockers(parent_order, p).is_empty() {
+            return Ok(Err(Preview::Unavailable("parent_order_locked")));
+        }
+
+        Ok(Ok(parent_idx))
+    } else {
+        let idx = match select_filtered_order(
+            call,
+            project,
+            uid,
+            b,
+            |_, o| {
+                o.parent.is_some()
+                    && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+                    && !o.has_bound_verifier()
+                    && !(o.state == "RUNNING" && o.owner_verified)
+                    && o.run.is_none()
+                    && !live_runs.contains(&o.id)
+            },
+            "no_reassignable_subtasks",
+            "Which child subtask to reassign? · 请选择要改派的子单",
+        )? {
+            Ok(i) => i,
+            Err(pr) => return Ok(Err(pr)),
+        };
+        let o = &b.orders[idx];
+        if o.parent.is_none() {
+            return Ok(Err(Preview::Unavailable(
+                "cannot_reassign_root_goal_use_leader",
+            )));
+        }
+        if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
+            return Ok(Err(Preview::Unavailable("closed_work_order")));
+        }
+        // Explicitly surface `reissue_verification_required` on bound verification subtasks (O18).
+        if o.has_bound_verifier() {
+            return Ok(Err(Preview::Unavailable("reissue_verification_required")));
+        }
+        if (o.state == "RUNNING" && o.owner_verified)
+            || o.run.is_some()
+            || live_runs.contains(&o.id)
+        {
+            return Ok(Err(Preview::Unavailable("active_work_run")));
+        }
+
+        Ok(Ok(idx))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn preview(
     call: &Call<'_>,
@@ -330,67 +448,12 @@ pub(super) fn preview(
             let scope = field(a, "scope")?;
             let acceptance = field(a, "acceptance")?;
 
-            let raw_parent = a
-                .get("parent")
-                .filter(|v| !v.is_null())
-                .map(|_| field(a, "parent"))
-                .transpose()?
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
             let parent_idx =
-                if let Some(sel) = raw_parent {
-                    let open_indices: Vec<usize> = b
-                        .orders
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, o)| {
-                            (!matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")).then_some(i)
-                        })
-                        .collect();
-                    match resolve_selector(call, &project, &uid, &b, &open_indices, sel)? {
-                        Ok(i) => i,
-                        Err(pr) => return Ok(pr),
-                    }
-                } else {
-                    let unlocked_roots: Vec<usize> = b
-                        .orders
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, o)| {
-                            (o.parent.is_none()
-                                && matches!(o.state.as_str(), "READY" | "WAITING" | "RUNNING")
-                                && !o.meeting_first
-                                && o.meeting_waits.is_empty()
-                                && b.blockers(o, &p).is_empty())
-                            .then_some(i)
-                        })
-                        .collect();
-                    match unlocked_roots.as_slice() {
-                        [] => return Ok(Preview::Unavailable("no_eligible_parent_goal")),
-                        [only] => *only,
-                        many => return clarify_open_orders(
-                            &b,
-                            many,
-                            "Which root goal is the parent for this subtask? · 请选择所属根目标",
-                        ),
-                    }
+                match select_assignment_target(call, &project, &uid, &b, &p, &live_runs)? {
+                    Ok(idx) => idx,
+                    Err(need) => return Ok(need),
                 };
-
             let parent_order = &b.orders[parent_idx];
-            if parent_order.parent.is_some() {
-                return Ok(Preview::Unavailable("parent_must_be_root_goal"));
-            }
-            if parent_order.meeting_first || !parent_order.meeting_waits.is_empty() {
-                return Ok(Preview::Unavailable("meeting_required"));
-            }
-            if !matches!(parent_order.state.as_str(), "READY" | "WAITING" | "RUNNING") {
-                return Ok(Preview::Unavailable("inactive_parent"));
-            }
-            if !b.blockers(parent_order, &p).is_empty() {
-                return Ok(Preview::Unavailable("parent_order_locked"));
-            }
-
             let raw_owner = a
                 .get("owner")
                 .filter(|v| !v.is_null())
@@ -1490,43 +1553,11 @@ pub(super) fn preview(
         }
 
         "reassign" => {
-            let idx = match select_filtered_order(
-                call,
-                &project,
-                &uid,
-                &b,
-                |_, o| {
-                    o.parent.is_some()
-                        && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                        && !o.has_bound_verifier()
-                        && !(o.state == "RUNNING" && o.owner_verified)
-                        && o.run.is_none()
-                        && !live_runs.contains(&o.id)
-                },
-                "no_reassignable_subtasks",
-                "Which child subtask to reassign? · 请选择要改派的子单",
-            )? {
-                Ok(i) => i,
-                Err(pr) => return Ok(pr),
+            let idx = match select_assignment_target(call, &project, &uid, &b, &p, &live_runs)? {
+                Ok(idx) => idx,
+                Err(need) => return Ok(need),
             };
             let o = &b.orders[idx];
-            if o.parent.is_none() {
-                return Ok(Preview::Unavailable("cannot_reassign_root_goal_use_leader"));
-            }
-            if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
-                return Ok(Preview::Unavailable("closed_work_order"));
-            }
-            // Explicitly surface `reissue_verification_required` on bound verification subtasks (O18).
-            if o.has_bound_verifier() {
-                return Ok(Preview::Unavailable("reissue_verification_required"));
-            }
-            if (o.state == "RUNNING" && o.owner_verified)
-                || o.run.is_some()
-                || live_runs.contains(&o.id)
-            {
-                return Ok(Preview::Unavailable("active_work_run"));
-            }
-
             let raw_owner = a
                 .get("owner")
                 .filter(|v| !v.is_null())

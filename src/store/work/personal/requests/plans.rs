@@ -763,7 +763,8 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         Preview::Plan(effect) => {
             if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
                 let env_check = plan_envelope(call, &effect);
-                let enables_execution = env_check["cost_bound"]["paid_runs"] == true
+                let enables_execution = (!manager::gate(&effect)
+                    && env_check["cost_bound"]["paid_runs"] == true)
                     || (effect["kind"] == "order"
                         && effect["action"] == "accept"
                         && (effect["impact"]["wakes_parent"] == true

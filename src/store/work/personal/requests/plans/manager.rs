@@ -136,6 +136,30 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     if c.tool == "chat_goal" && b.leader.is_none() {
         return Ok(Preview::Unavailable("appoint_project_leader_first"));
     }
+    // Resolve the user's runtime choice before spending a manager turn.
+    // This preview is read-only. Its people and positions are discarded.
+    if c.tool == "chat_staffing"
+        && prior["state"] != "executing"
+        && (args["choose_model"] == true
+            || args["candidate_ref"].is_string()
+            || args["model"].is_string()
+            || args["choice_list_version"].is_string())
+    {
+        let mut probe = args.clone();
+        probe["project"] = json!(name);
+        if b.leader.is_none() && probe["leader"].is_null() {
+            probe["leader"] = json!("first");
+        }
+        let selection = Call {
+            args: &probe,
+            id: c.id.clone(),
+            ..*c
+        };
+        match staffing::preview(&selection, env, &Value::Null)? {
+            Preview::Plan(_) => (),
+            need => return Ok(need),
+        }
+    }
     let target = json!({"project":name,"instance":uid,"version":b.version});
     let user = field(c.turn, "text")?;
     let bypass = if applying {
@@ -204,6 +228,9 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     };
     let mut context = json!({"author":m["agent"],"epoch":m["epoch"],"project":name,
         "members":members,"user":user,"task":kind,"operation":args["action"]});
+    if let Some(change) = c.turn["continuation"]["change"].as_str() {
+        context["change"] = json!(change);
+    }
     if kind == "staffing" && !bypass {
         let n = args["count"]
             .as_u64()
@@ -221,13 +248,14 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         context["needs_leader"] = json!(b.leader.is_none());
     }
     if kind == "order" && !bypass {
-        context["orders"] = json!(b
-            .orders
-            .iter()
-            .filter(|o| !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED"))
-            .take(32)
-            .map(|o| json!({"id":o.id,"owner":o.owner,"outcome":o.outcome}))
-            .collect::<Vec<_>>());
+        let idx = match order::assignment_target(&clean, &name, &uid, &b, &p)? {
+            Ok(idx) => idx,
+            Err(need) => return Ok(need),
+        };
+        let o = &b.orders[idx];
+        context["selected_order"] = json!({"id":o.id,"owner":o.owner,"parent":o.parent,
+            "version":o.version,"state":o.state,"outcome":o.outcome,"scope":o.scope,
+            "acceptance":o.acceptance,"write_paths":o.write_paths});
     }
     Ok(Preview::Plan(
         json!({"kind":kind,"action":action,"target":target,"manager":manager,
@@ -250,9 +278,25 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
         .as_object_mut()
         .ok_or_else(|| Error::Request("invalid_plan".into()))?;
     map.remove("secretary_selection");
+    // The gate has checked and consumed this version of the choice list.
+    // Revalidate its bound candidate against the live host, not the closed list.
+    if e["kind"] == "staffing" && map.contains_key("candidate_ref") {
+        map.remove("choice_list_version");
+    }
     map.insert("project".into(), e["target"]["project"].clone());
     if e["action"] == "confirm_secretary" {
         return Ok(a);
+    }
+    if e["kind"] == "order" {
+        let selector = if raw["action"] == "create" {
+            "parent"
+        } else {
+            "order"
+        };
+        map.insert(
+            selector.into(),
+            e["context"]["selected_order"]["id"].clone(),
+        );
     }
     let allowed: &[&str] = match e["kind"].as_str() {
         Some("staffing") => &["positions", "people", "alternatives", "reason", "impact"],
@@ -347,7 +391,9 @@ pub(super) fn advance(
         }
         if req.get("manager_reply").is_none() {
             if reserved {
-                return conflict("manager_already_dispatched");
+                let mut receipt = r["receipt"].clone();
+                receipt["replay"] = json!(true);
+                return Ok(ControlOutcome::plain(receipt));
             }
             register(
                 tx,
@@ -382,6 +428,9 @@ pub(super) fn advance(
     let mut plan = match ordinary(&next, &req["platform"], &Value::Null, capacity)? {
         Preview::Plan(effect) => effect,
         Preview::Unavailable(reason) => return conflict(reason),
+        Preview::Discover(plan) => {
+            return Ok(ControlOutcome::plain(json!({"model_discovery":plan})))
+        }
         _ => return conflict("review_project_inputs_first"),
     };
     if plan["target"]["instance"] != e["target"]["instance"]
