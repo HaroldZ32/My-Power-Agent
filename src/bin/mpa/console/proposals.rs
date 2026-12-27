@@ -1,6 +1,7 @@
 //! The proposal stays in the composer. Ctrl+Y focuses one immutable review.
 //! Neither pasting a confirmation nor pressing Enter commits a proposal.
 use super::*;
+mod drafts;
 type Dispatch = Option<(Op, String)>;
 
 fn person_label(v: &Value) -> String {
@@ -157,6 +158,10 @@ impl App {
         )
     }
 
+    pub(super) fn draft_control(&self, raw: &str) -> bool {
+        !self.project.is_empty() && drafts::matches(raw)
+    }
+
     pub(super) fn proposal_route(&self, raw: &str) -> bool {
         // Keep the explicit intake-linked wizard and its scoped receipts.
         if self.linked_intake().is_some() && staffing::recommend_hint(raw) {
@@ -205,6 +210,11 @@ impl App {
     }
 
     pub(super) fn review_proposal(&mut self) -> Dispatch {
+        if self.data["local_answer"]["status"] == "drafts" {
+            // The visible rows are choices, never an approval of a hidden draft.
+            self.data["local_answer"] = Value::Null;
+            return None;
+        }
         let d = &self.data["proposal"];
         if d["status"] == "review" && d["review_id"].is_string() {
             self.dialog = Some(Dialog::Confirm(Op::ApplyProposal, self.proposal_text(d)));
@@ -472,6 +482,9 @@ impl App {
 
     pub(super) fn proposal_summary(&self) -> Option<String> {
         let answer = &self.data["local_answer"];
+        if answer["status"] == "drafts" {
+            return Some(drafts::display(answer));
+        }
         if answer["reason"] == "work" {
             return Some(answers::summary(answer));
         }
@@ -531,6 +544,12 @@ impl App {
         if self.capability("work.links.v1") && d["instance"].is_string() {
             summary.push_str(tr("\nCtrl+O Open related work", "\nCtrl+O 打开关联工作"));
         }
+        if self.capability("secretary.drafts.multiple.v1") && self.proposal_active() {
+            summary.push_str(tr(
+                "\ndefer draft · list drafts · new draft …",
+                "\n暂缓草案 · 列出草案 · 另起草案 …",
+            ));
+        }
         Some(summary)
     }
 
@@ -559,10 +578,11 @@ impl App {
                 request["step"] = json!("apply");
                 request["review_id"] = current["review_id"].clone();
             } else {
-                request["step"] = json!("edit");
-                request["text"] = json!(raw);
+                drafts::request(self, &raw, &mut request)?;
             }
-            self.composer.pending_proposal = Some(request.clone());
+            if request["step"] != "list" {
+                self.composer.pending_proposal = Some(request.clone());
+            }
         }
         let response = client.secretary(request.clone()).await;
         let d = match response {
@@ -576,6 +596,7 @@ impl App {
                     ).into());
                 }
                 if recovering
+                    || e.contains("resume_partial_staffing_first")
                     || e.contains("conflicting_request")
                     || e.contains("no_previous_edit")
                     || e.contains("choose_current_candidate")
@@ -605,7 +626,14 @@ impl App {
         if !recovering && op == Op::Proposal && d["reason"] != "not_understood" {
             self.composer.draft.sent(Action::Write, &raw);
         }
-        if d["status"] == "answer" {
+        if d["status"] == "deferred" {
+            self.data["proposal"] = Value::Null;
+            self.data["local_answer"] = Value::Null;
+            self.data["local_answer"] = client
+                .secretary(json!({"action":"draft","step":"list",
+                "expected_instance":request["expected_instance"],"project":self.project}))
+                .await?;
+        } else if d["status"] == "answer" || d["status"] == "drafts" {
             self.data["local_answer"] = d;
         } else {
             self.data["local_answer"] = Value::Null;

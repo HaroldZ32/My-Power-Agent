@@ -113,6 +113,16 @@ impl Facts {
                 source[section] = Value::Object(projected);
             }
         }
+        // Writer 54 accepts the extra table but its restore tool rejects
+        // unknown tables in records or counts. Project non-empty ledgers in
+        // their own section. A v0.7 source without one keeps its exact manifest.
+        let count = source["counts"]
+            .as_object_mut()
+            .and_then(|counts| counts.remove("secretary_deferred_drafts"))
+            .ok_or("backup_missing_counts")?;
+        if count != 0 {
+            source["optional_draft_counts"] = json!({"secretary_deferred_drafts":count});
+        }
         Ok(source)
     }
 

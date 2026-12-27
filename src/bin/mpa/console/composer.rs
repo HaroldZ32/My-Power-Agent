@@ -444,6 +444,9 @@ impl App {
                     return self.send_personal(value);
                 }
                 if action == Action::Write {
+                    if self.draft_control(&value) {
+                        return self.start_proposal(value);
+                    }
                     if coordination::command(&value) {
                         return Some((Op::Coordination, value));
                     }

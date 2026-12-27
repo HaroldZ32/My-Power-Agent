@@ -363,6 +363,17 @@ impl Database {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
             }
+            // Writer 54 may predate the optional, independent draft table.
+            if has_table(db, "secretary_deferred_drafts")? && (
+                min_writer < PROPOSAL_WRITER
+                || db.prepare("SELECT uid,owner,id,revision,body,updated_ms FROM secretary_deferred_drafts LIMIT 0").is_err()
+                || !db.query_row(
+                    "SELECT coalesce((SELECT group_concat(name,',' ORDER BY pk) FROM pragma_table_info('secretary_deferred_drafts') WHERE pk > 0),'')='uid,owner,id'
+                    AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='secretary_deferred_drafts')",
+                    [],|r|r.get::<_,bool>(0))?
+            ) {
+                return Err(incompatible("invalid secretary_deferred_drafts ledger"));
+            }
             if min_writer >= CHAT_MATTER_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('chat_open_matters') WHERE name='chat_open_matter_owner')
                  AND EXISTS(SELECT 1 FROM pragma_index_list('chat_open_matters') WHERE origin='u')
