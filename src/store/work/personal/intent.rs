@@ -1006,6 +1006,67 @@ pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bo
         || cont_lower.as_deref().is_some_and(text_holds_run)
 }
 
+// A prohibition on editing can qualify an explicitly budgeted investigation.
+// Keep all other proposals (including unbounded reads) under the original hold.
+fn bounded_investigation(turn: &Value, tool: &str, args: &Value) -> bool {
+    if tool != "chat_goal"
+        || args["action"] != "create"
+        || args["dispatch"] != "run"
+        || args
+            .get("write_paths")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || args["meetings"] == true
+        || turn["decision_id"].is_string()
+    {
+        return false;
+    }
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    let (outer, quoted) = split_quoted_spans(raw);
+    let mut investigate = false;
+    let mut no_changes = false;
+    let mut bound = None;
+    for clause in split_clauses(&outer) {
+        if matches!(
+            clause.as_str(),
+            "别改代码" | "不要改代码" | "不要修改代码" | "别改文件" | "不修改代码"
+        ) {
+            no_changes = true;
+        } else if let Some(count) = clause
+            .strip_prefix("最多")
+            .and_then(|s| s.strip_suffix('次'))
+        {
+            if bound.is_some() {
+                return false;
+            }
+            bound = count.trim().parse::<u64>().ok().or_else(|| {
+                "一二三四五六七八九十"
+                    .chars()
+                    .position(|c| count == c.to_string())
+                    .map(|i| i as u64 + 1)
+            });
+        } else if !investigate
+            && ["先查", "请查", "排查", "帮我排查", "先排查"]
+                .iter()
+                .any(|p| clause.starts_with(p))
+            && !clause_has_explicit_hold(&clause)
+            && classify_utterance(&clause).disposition == TurnDisposition::ActionOrOpen
+        {
+            investigate = true;
+        } else {
+            return false;
+        }
+    }
+    quoted.is_empty()
+        && investigate
+        && no_changes
+        && bound
+            .zip(args["max_calls"].as_u64())
+            .is_some_and(|(cap, calls)| calls > 0 && calls <= cap)
+}
+
 /// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
 /// persistent pending plan/clarification cards or open matters for `(tool, args)`.
 pub(super) fn check_turn_allows_tool_proposal(
@@ -1015,7 +1076,9 @@ pub(super) fn check_turn_allows_tool_proposal(
     resolved_project: Option<&str>,
 ) -> Option<TurnDisposition> {
     if let Some(disp) = check_turn_allows_write_proposal(turn) {
-        return Some(disp);
+        if disp != TurnDisposition::ExplicitHold || !bounded_investigation(turn, tool, args) {
+            return Some(disp);
+        }
     }
     let raw = turn["prompt"]
         .as_str()
@@ -1247,6 +1310,33 @@ pub(super) fn check_turn_allows_write_proposal(turn: &Value) -> Option<TurnDispo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_read_only_investigations_do_not_authorize_other_work() {
+        let mut turn = json!({"prompt":"先查哪种输入会失败，别改代码，最多三次。"});
+        let args = json!({"action":"create","dispatch":"run","max_calls":3});
+        let check = |t, a| check_turn_allows_tool_proposal(t, "chat_goal", a, Some("demo"));
+        assert_eq!(check(&turn, &args), None);
+        assert!(check_turn_allows_tool_proposal(&turn, "chat_staffing", &args, None).is_some());
+        for (field, value) in [
+            ("write_paths", json!(["src"])),
+            ("meetings", json!(true)),
+            ("max_calls", json!(4)),
+            ("max_calls", Value::Null),
+        ] {
+            let mut changed = args.clone();
+            changed[field] = value;
+            assert!(check(&turn, &changed).is_some(), "{changed}");
+        }
+        for text in [
+            "先查哪种输入会失败，别改代码，最多三次，先别办",
+            "先查日志，别改代码",
+            "只是讨论，先查日志，别改代码，最多3次",
+        ] {
+            turn["prompt"] = json!(text);
+            assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
 
     #[test]
     fn structural_intent_distinguishes_discussion_quotes_hypotheticals_holds_and_actions() {
