@@ -14091,5 +14091,230 @@ mod tests {
             &json!({"request_id": "e3-arch-again", "attempt": 1, "answer": "archived"}),
         )
         .unwrap();
+
+        // 5. Group-detail order pagination (>48 owned & 80 collaborating orders):
+        //    create a collaborator host group `g3_id`, assign 59 extra owned orders to `g1_id`
+        //    (total 60 owned) and 80 orders to `g3_id` with `g1_id` as collaborator (total 80 collaborating),
+        //    then drain `chat_lookup(view="groups", project="alpha", group=g1_id, cursor=...)` across all pages!
+        let alpha_uid = knowledge::uid(&s.db, "alpha").unwrap();
+        let g3_prev = groups::query(
+            &s.db,
+            &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+        )
+        .unwrap();
+        let g3_plan =
+            json!({"kind": "create", "name": "Host Squad", "members": [], "contact": Value::Null});
+        let g3_rev = groups::preview(
+            &s.db,
+            &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": g3_prev["version"], "plan": g3_plan}),
+        )
+        .unwrap()["review_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let g3_id = {
+            let tx = s.db.transaction().unwrap();
+            let out = groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": g3_prev["version"],
+                    "plan": g3_plan,
+                    "review_id": g3_rev,
+                    "request_id": "e3-seed-g3"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["group_id"].as_str().unwrap().to_owned()
+        };
+
+        let mut expected_owned = BTreeSet::from([ord1.clone()]);
+        for idx in 1..60 {
+            let oid = work_write(
+                &mut s,
+                "alpha",
+                json!({
+                    "action": "create",
+                    "outcome": format!("Owned Order {idx:02}"),
+                    "scope": "src/core",
+                    "acceptance": "pass"
+                }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            expected_owned.insert(oid.clone());
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan =
+                json!({"kind": "assign", "group_id": g1_id, "order_id": oid, "collaborators": []});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-own-{idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        let mut expected_collab = BTreeSet::new();
+        for idx in 0..80 {
+            let oid = work_write(
+                &mut s,
+                "alpha",
+                json!({
+                    "action": "create",
+                    "outcome": format!("Collab Order {idx:02}"),
+                    "scope": "src/collab",
+                    "acceptance": "pass"
+                }),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            expected_collab.insert(oid.clone());
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "assign", "group_id": g3_id, "order_id": oid, "collaborators": [g1_id]});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-col-{idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        open_turn(
+            &s.db,
+            "e3-detail-pages",
+            "分页读取 Core Engine 组全部主责与协作工单",
+        );
+        let mut seen_owned = Vec::new();
+        let mut seen_collab = Vec::new();
+        let mut cur: Option<Value> = None;
+        let mut saved_first_cursor: Option<Value> = None;
+        let mut pages_read = 0usize;
+        loop {
+            let mut args = json!({"view": "groups", "project": "alpha", "group": g1_id});
+            if let Some(c) = &cur {
+                args["cursor"] = c.clone();
+            }
+            let pg = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e3-detail-pages",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": args,
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            pages_read += 1;
+            assert_eq!(pg["found"], true);
+            assert_eq!(pg["orders_total"], 60);
+            assert_eq!(pg["collaborating_total"], 80);
+            assert_eq!(pg["total"], 140);
+            if pages_read == 1 {
+                assert_eq!(pg["truncated"], true);
+                assert_eq!(pg["orders_truncated"], true);
+                assert_eq!(pg["collaborating_truncated"], true);
+                saved_first_cursor = pg.get("cursor").cloned();
+            }
+            for o in pg["orders"].as_array().unwrap() {
+                seen_owned.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            for o in pg["collaborating"].as_array().unwrap() {
+                seen_collab.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            if pg["cursor"].is_object() {
+                cur = Some(pg["cursor"].clone());
+            } else {
+                assert_eq!(pg["truncated"], false);
+                assert_eq!(pg["orders_truncated"], false);
+                assert_eq!(pg["collaborating_truncated"], false);
+                break;
+            }
+        }
+        assert!(pages_read >= 5);
+        assert_eq!(seen_owned.len(), 60);
+        assert_eq!(seen_collab.len(), 80);
+        assert_eq!(
+            seen_owned.into_iter().collect::<BTreeSet<_>>(),
+            expected_owned
+        );
+        assert_eq!(
+            seen_collab.into_iter().collect::<BTreeSet<_>>(),
+            expected_collab
+        );
+
+        // Mutating an order invalidates the saved group-detail cursor (`chat_page_changed`)!
+        work_write(&mut s, "alpha", json!({"action": "hold", "id": ord1}));
+        let stale_err = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-detail-pages",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {
+                    "view": "groups",
+                    "project": "alpha",
+                    "group": g1_id,
+                    "cursor": saved_first_cursor.unwrap()
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(stale_err.code(), "chat_page_changed");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-detail-pages", "attempt": 1, "answer": "all 140 paged"}),
+        )
+        .unwrap();
     }
 }

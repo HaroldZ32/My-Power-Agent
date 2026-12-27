@@ -146,6 +146,18 @@ def verify_group_plans_disambiguation_and_pagination():
                     obs["staff_resp"] = tmsgs[-1]
                     return say(api, "E3-STAFF-CHECKED")
 
+                if api.step == "lookup_group_detail_pages":
+                    if not tmsgs and not cont:
+                        obs["detail_pages"] = []
+                        return "chat_lookup", dict(**api.lookup_args)
+                    res = tmsgs[-1] if tmsgs else cont
+                    obs["detail_pages"].append(res)
+                    if res.get("cursor"):
+                        args = dict(**api.lookup_args)
+                        args["cursor"] = res["cursor"]
+                        return "chat_lookup", args
+                    return say(api, "E3-GROUP-DETAIL-PAGED")
+
                 if api.step == "lookup_groups":
                     if not tmsgs and not cont:
                         return "chat_lookup", dict(**api.lookup_args)
@@ -520,6 +532,70 @@ def verify_group_plans_disambiguation_and_pagination():
                 }
                 assert g1_id in seen_gids and g2_id in seen_gids
                 assert len(seen_gids) >= 14, seen_gids
+
+                # 9. `O29`: Group-detail order pagination (>48 collaborating orders on `g1_id`):
+                host_sq = next(
+                    row["group_id"]
+                    for row in groups_list()["groups"]
+                    if row["name"] == "Squad-00"
+                )
+                seeded_collab = set()
+                for idx in range(52):
+                    oid = lab.write(
+                        "alpha",
+                        action="create",
+                        outcome=f"Collab-Task-{idx:02d}",
+                        scope="src/collab",
+                        acceptance="verified",
+                    )["id"]
+                    seeded_collab.add(oid)
+                    cur_gl = groups_list()
+                    a_plan = {
+                        "kind": "assign",
+                        "group_id": host_sq,
+                        "order_id": oid,
+                        "collaborators": [g1_id],
+                    }
+                    pv = lab.api(
+                        "secretary",
+                        action="groups.preview",
+                        project="alpha",
+                        instance=alpha_uid,
+                        version=cur_gl["version"],
+                        plan=a_plan,
+                    )
+                    lab.api(
+                        "secretary",
+                        action="groups.apply",
+                        project="alpha",
+                        instance=alpha_uid,
+                        version=cur_gl["version"],
+                        plan=a_plan,
+                        review_id=pv["review_id"],
+                        request_id=f"seed-col-{idx}",
+                    )
+
+                api.step = "lookup_group_detail_pages"
+                api.lookup_args = dict(view="groups", project="alpha", group=g1_id)
+                ask_done(
+                    lab,
+                    api,
+                    tty,
+                    "分页查看 Core Gateway 组的全部主责与协作工单。",
+                    "E3-DETAIL-PAGED",
+                )
+                assert len(obs["detail_pages"]) >= 3
+                assert obs["detail_pages"][0]["truncated"] is True
+                assert obs["detail_pages"][0]["collaborating_truncated"] is True
+                assert obs["detail_pages"][-1]["truncated"] is False
+                assert obs["detail_pages"][-1]["collaborating_truncated"] is False
+                collected_collab = [
+                    o["order_id"]
+                    for pg in obs["detail_pages"]
+                    for o in pg["collaborating"]
+                ]
+                assert len(collected_collab) == obs["detail_pages"][0]["collaborating_total"]
+                assert seeded_collab.issubset(set(collected_collab))
 
 
 if __name__ == "__main__":

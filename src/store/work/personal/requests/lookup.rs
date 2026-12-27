@@ -263,11 +263,8 @@ impl Call<'_> {
                 return invalid("invalid_chat_view_filter");
             }
             if g_arg.as_str().is_none_or(|s| {
-                s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+                s.trim().is_empty() || s.chars().count() > 256 || s.chars().any(people::unsafe_char)
             }) {
-                return invalid("invalid_chat_view_filter");
-            }
-            if !self.args["cursor"].is_null() {
                 return invalid("invalid_chat_view_filter");
             }
         }
@@ -718,6 +715,17 @@ impl Call<'_> {
                 "truncated",
                 "truncation_reason",
                 "cursor",
+                "group_id",
+                "orders_total",
+                "orders_offset",
+                "orders_shown",
+                "orders_truncated",
+                "orders_cursor",
+                "collaborating_total",
+                "collaborating_offset",
+                "collaborating_shown",
+                "collaborating_truncated",
+                "collaborating_cursor",
             ] {
                 if !orig_result[meta_key].is_null() {
                     stub[meta_key] = orig_result[meta_key].clone();
@@ -2181,6 +2189,9 @@ impl Call<'_> {
                             [one] => one["group_id"].as_str().map(str::to_owned),
                             [] => None,
                             many => {
+                                if !self.args["cursor"].is_null() {
+                                    return invalid("invalid_cursor");
+                                }
                                 let candidates: Vec<Value> = many
                                     .iter()
                                     .map(|g| {
@@ -2220,6 +2231,9 @@ impl Call<'_> {
                     };
 
                 let Some(gid) = chosen_gid else {
+                    if !self.args["cursor"].is_null() {
+                        return invalid("invalid_cursor");
+                    }
                     return Ok(json!({
                         "project": project,
                         "instance": uid,
@@ -2250,7 +2264,6 @@ impl Call<'_> {
                     arr.as_array()
                         .into_iter()
                         .flatten()
-                        .take(48)
                         .map(|o| {
                             json!({
                                 "order_id": o["order_id"],
@@ -2266,6 +2279,117 @@ impl Call<'_> {
                         })
                         .collect()
                 };
+                let all_orders = sanitize_orders(&det["orders"]);
+                let all_collab = sanitize_orders(&det["collaborating"]);
+                let orders_rev = sha256_hex(
+                    &json!([
+                        "group_orders_v1",
+                        project,
+                        uid,
+                        &gid,
+                        &data_ver,
+                        &all_orders
+                    ])
+                    .to_string(),
+                );
+                let collab_rev = sha256_hex(
+                    &json!([
+                        "group_collab_v1",
+                        project,
+                        uid,
+                        &gid,
+                        &data_ver,
+                        &all_collab
+                    ])
+                    .to_string(),
+                );
+                let mut orders_offset = 0usize;
+                let mut collab_offset = 0usize;
+                let mut active_section = "initial";
+                if !self.args["cursor"].is_null() {
+                    models::check_fields(&self.args["cursor"], &["revision", "offset"])?;
+                    let rev_tok = field(&self.args["cursor"], "revision")?;
+                    if let Some(rest) = rev_tok.strip_prefix("collab:") {
+                        if rest != collab_rev {
+                            return conflict("chat_page_changed");
+                        }
+                        if all_collab.is_empty() {
+                            return invalid("invalid_cursor");
+                        }
+                        collab_offset = integer(
+                            self.args["cursor"].get("offset"),
+                            1,
+                            all_collab.len() as i64,
+                            "invalid_cursor",
+                        )? as usize;
+                        orders_offset = all_orders.len();
+                        active_section = "collab";
+                    } else {
+                        let raw_rev = rev_tok.strip_prefix("orders:").unwrap_or(rev_tok);
+                        if raw_rev != orders_rev {
+                            return conflict("chat_page_changed");
+                        }
+                        if all_orders.is_empty() {
+                            return invalid("invalid_cursor");
+                        }
+                        orders_offset = integer(
+                            self.args["cursor"].get("offset"),
+                            1,
+                            all_orders.len() as i64,
+                            "invalid_cursor",
+                        )? as usize;
+                        active_section = "orders";
+                    }
+                }
+                let slice_section = |rows: &[Value],
+                                     off: usize,
+                                     limit: usize,
+                                     max_bytes: usize|
+                 -> (Vec<Value>, usize) {
+                    if off >= rows.len() {
+                        return (Vec::new(), rows.len());
+                    }
+                    let max_e = (off + limit).min(rows.len());
+                    let mut out = Vec::new();
+                    let mut used = 0usize;
+                    let mut end = off;
+                    for item in &rows[off..max_e] {
+                        let sz = item.to_string().len() + 2;
+                        if !out.is_empty() && used + sz > max_bytes {
+                            break;
+                        }
+                        used += sz;
+                        end += 1;
+                        out.push(item.clone());
+                    }
+                    (out, end)
+                };
+                let orders_total = all_orders.len();
+                let collab_total = all_collab.len();
+                let (orders_page, orders_end) =
+                    slice_section(&all_orders, orders_offset, 24, 6_144);
+                let (collab_page, collab_end, collab_reported_offset) = match active_section {
+                    "initial" => {
+                        let (pg, end) = slice_section(&all_collab, 0, 24, 6_144);
+                        (pg, end, 0usize)
+                    }
+                    "orders" => {
+                        // Call 1 (`initial`) already delivered the first slice of `collaborating`.
+                        // Do not re-emit those items while draining `orders`, and resume
+                        // `collaborating` at `first_collab_end` once `orders` finishes.
+                        let (_, first_collab_end) = slice_section(&all_collab, 0, 24, 6_144);
+                        (Vec::new(), first_collab_end, first_collab_end)
+                    }
+                    _ => {
+                        let (pg, end) = slice_section(&all_collab, collab_offset, 24, 6_144);
+                        (pg, end, collab_offset)
+                    }
+                };
+                let orders_shown = orders_page.len();
+                let collab_shown = collab_page.len();
+                let orders_more = orders_end < orders_total;
+                let collab_more = collab_end < collab_total;
+
                 let members_list: Vec<Value> = det["members"]
                     .as_array()
                     .into_iter()
@@ -2284,7 +2408,7 @@ impl Call<'_> {
                     .collect();
                 let grp_sum = &det["group"];
                 let cid = grp_sum["contact"].as_str();
-                return Ok(json!({
+                let mut result = json!({
                     "project": project,
                     "instance": uid,
                     "project_status": p.status,
@@ -2307,14 +2431,39 @@ impl Call<'_> {
                         "decisions": grp_sum["decisions"],
                     },
                     "members": members_list,
-                    "orders": sanitize_orders(&det["orders"]),
-                    "collaborating": sanitize_orders(&det["collaborating"]),
+                    "orders": orders_page,
+                    "orders_total": orders_total,
+                    "orders_offset": orders_offset,
+                    "orders_shown": orders_shown,
+                    "orders_truncated": orders_more,
+                    "collaborating": collab_page,
+                    "collaborating_total": collab_total,
+                    "collaborating_offset": collab_reported_offset,
+                    "collaborating_shown": collab_shown,
+                    "collaborating_truncated": collab_more,
                     "membership_history_count": det["membership_history"].as_array().map_or(0, Vec::len),
                     "order_history_count": det["order_history"].as_array().map_or(0, Vec::len),
-                    "total": 1,
-                    "shown": 1,
-                    "truncated": false,
-                }));
+                    "total": orders_total + collab_total,
+                    "shown": orders_shown + collab_shown,
+                });
+                if orders_more {
+                    let c =
+                        json!({"revision": format!("orders:{orders_rev}"), "offset": orders_end});
+                    result["orders_cursor"] = c.clone();
+                    if active_section != "collab" {
+                        result["cursor"] = c;
+                    }
+                }
+                if collab_more {
+                    let c =
+                        json!({"revision": format!("collab:{collab_rev}"), "offset": collab_end});
+                    result["collaborating_cursor"] = c.clone();
+                    if !result["cursor"].is_object() {
+                        result["cursor"] = c;
+                    }
+                }
+                result["truncated"] = json!(result["cursor"].is_object());
+                return Ok(result);
             }
 
             let mut lines = Vec::new();

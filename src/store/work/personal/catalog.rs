@@ -576,8 +576,8 @@ pub fn personal_chat_tools(
         },
         "group": {
             "type": "string",
-            "maxLength": 128,
-            "description": "Optional group_id (G-...) or group name on groups view to inspect full group detail (members, contact, owned & collaborating orders), or return candidate group_ids when duplicate names exist."
+            "maxLength": 256,
+            "description": "Optional group_id (G-...) or group name on groups view to inspect full group detail (members, contact, and paginated owned & collaborating orders via cursor), or return candidate group_ids when duplicate names exist."
         },
         "cursor": {
             "type": "object",
