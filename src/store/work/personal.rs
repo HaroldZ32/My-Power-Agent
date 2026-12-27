@@ -14763,5 +14763,96 @@ mod tests {
             &json!({"request_id": "e3-scale-64x32", "attempt": 1, "answer": "64x32x140 paged"}),
         )
         .unwrap();
+
+        // 8. 128 same-name groups sharing a 64-character name: `chat_lookup(view="groups", group=...)`
+        //    paginates `ambiguous_group` `candidates` cleanly within the 24 KiB budget!
+        let dup_64_name = "D".repeat(64);
+        let mut expected_dup_128 = BTreeSet::new();
+        for d_idx in 0..128 {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({
+                "kind": "create",
+                "name": dup_64_name,
+                "members": [],
+                "contact": Value::Null
+            });
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            let out = groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-dup128-{d_idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            expected_dup_128.insert(out.value["group_id"].as_str().unwrap().to_owned());
+        }
+
+        open_turn(&s.db, "e3-ambig-128", "查看 128 个同名小组候选");
+        let mut seen_dup_128 = Vec::new();
+        let mut cur_dup: Option<Value> = None;
+        let mut ambig_pages = 0usize;
+        loop {
+            let mut args = json!({"view": "groups", "project": "alpha", "group": dup_64_name});
+            if let Some(c) = &cur_dup {
+                args["cursor"] = c.clone();
+            }
+            let pg = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e3-ambig-128",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": args,
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            ambig_pages += 1;
+            assert!(pg.to_string().len() < 24_576);
+            assert_eq!(pg["found"], false);
+            assert_eq!(pg["reason"], "ambiguous_group");
+            assert_eq!(pg["total"], 128);
+            for c in pg["candidates"].as_array().unwrap() {
+                seen_dup_128.push(c["group_id"].as_str().unwrap().to_owned());
+            }
+            if pg["cursor"].is_object() {
+                assert_eq!(pg["truncated"], true);
+                cur_dup = Some(pg["cursor"].clone());
+            } else {
+                assert_eq!(pg["truncated"], false);
+                break;
+            }
+        }
+        assert!(ambig_pages >= 11);
+        assert_eq!(seen_dup_128.len(), 128);
+        assert_eq!(
+            seen_dup_128.into_iter().collect::<BTreeSet<_>>(),
+            expected_dup_128
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-ambig-128", "attempt": 1, "answer": "128 candidates paged"}),
+        )
+        .unwrap();
     }
 }

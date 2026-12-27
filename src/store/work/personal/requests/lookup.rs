@@ -715,6 +715,9 @@ impl Call<'_> {
                 "truncated",
                 "truncation_reason",
                 "cursor",
+                "found",
+                "reason",
+                "query",
                 "group_id",
                 "members_total",
                 "members_offset",
@@ -2194,9 +2197,6 @@ impl Call<'_> {
                             [one] => one["group_id"].as_str().map(str::to_owned),
                             [] => None,
                             many => {
-                                if !self.args["cursor"].is_null() {
-                                    return invalid("invalid_cursor");
-                                }
                                 let candidates: Vec<Value> = many
                                     .iter()
                                     .map(|g| {
@@ -2215,7 +2215,19 @@ impl Call<'_> {
                                         })
                                     })
                                     .collect();
-                                return Ok(json!({
+                                let total_cands = candidates.len();
+                                let cand_rev = sha256_hex(
+                                    &json!([
+                                        "group_ambig_v1",
+                                        project,
+                                        uid,
+                                        &want_fold,
+                                        &data_ver,
+                                        &candidates
+                                    ])
+                                    .to_string(),
+                                );
+                                let mut ambig_res = json!({
                                     "project": project,
                                     "instance": uid,
                                     "project_status": p.status,
@@ -2227,10 +2239,20 @@ impl Call<'_> {
                                     "reason": "ambiguous_group",
                                     "query": want,
                                     "candidates": candidates,
-                                    "total": candidates.len(),
-                                    "shown": candidates.len(),
-                                    "truncated": false,
-                                }));
+                                    "total": total_cands,
+                                });
+                                page_size_with_revision(
+                                    &mut ambig_res,
+                                    "candidates",
+                                    &self.args["cursor"],
+                                    12,
+                                    cand_rev,
+                                )?;
+                                let shown_cands =
+                                    ambig_res["candidates"].as_array().map_or(0, Vec::len);
+                                ambig_res["shown"] = json!(shown_cands);
+                                ambig_res["truncated"] = json!(ambig_res["cursor"].is_object());
+                                return Ok(ambig_res);
                             }
                         }
                     };
