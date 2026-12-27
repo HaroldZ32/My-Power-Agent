@@ -351,6 +351,7 @@ pub fn personal_chat_tools(
                     },
                     "project":{"type":"string","maxLength":256},
                     "source":{"type":"integer","minimum":1,"maximum":32,"description":"Optional 1-based user-supplied [local source] index for action=create on a local Git checkout; omit to create a managed empty project workspace."},
+                    "versioned":{"type":"boolean","description":"For action=create from scratch, use true when the user wants a local package, directory or formal delivery. Creates an empty snapshot baseline, without any source or snapshot flag. After independent checks and user acceptance, use chat_delivery for the approved revision with a reviewed local destination (a new path under home by default). An ordinary empty Git hub cannot use that export."},
                     "snapshot":{"type":"boolean","description":"For action=create with a user [local source] only: initialize/commit uncommitted source tree before cloning hub."},
                     "force":{"type":"boolean","description":"For action=delete: explicitly confirm deleting a project that has an enabled work board or active members."},
                     "branch":{"type":"string","maxLength":256,"description":"Hub source branch name for action=git_apply."},

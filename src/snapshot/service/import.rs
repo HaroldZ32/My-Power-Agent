@@ -178,6 +178,50 @@ pub(super) async fn verify_restore(archive: Archive, dir: PathBuf) -> Result<()>
     .await
 }
 
+impl ControlPlaneHandle {
+    /// Only a reviewed home-screen plan can create a baseline without a source.
+    /// Use the standard reservation, read-back, restore and publication pipeline.
+    pub(crate) async fn create_empty_snapshot_locked(
+        &self,
+        project: &str,
+        review: &str,
+    ) -> Result<Value> {
+        let _writer = self.snapshot_lock.write().await;
+        let location = self
+            .orchestrator()
+            .paths
+            .project_workspace_root(project)
+            .map_err(Error::Invalid)?
+            .join("origin");
+        let scan = Scan::default();
+        let root = scan.archive.root().map_err(io_err)?;
+        // The managed location is a reservation only. Never scan or create it.
+        let empty = Preview {
+            source: External {
+                kind: "managed_empty".into(),
+                path: location.to_str().ok_or_else(invalid)?.into(),
+                version: root.clone(),
+                identity: review.to_owned(),
+            },
+            scan,
+            root: Some(root),
+            working_changes: vec![],
+            working_issues: vec![],
+        };
+        let digest = empty.digest(project).ok_or_else(invalid)?;
+        create(
+            self,
+            project,
+            location,
+            None,
+            digest,
+            format!("internal:secretary:empty:{review}"),
+            Some(empty),
+        )
+        .await
+    }
+}
+
 async fn create(
     cp: &ControlPlaneHandle,
     project: &str,
@@ -185,6 +229,7 @@ async fn create(
     commit: Option<String>,
     digest: String,
     key: String,
+    empty: Option<Preview>,
 ) -> Result<Value> {
     if !tree::is_hex(&digest, 64) {
         return Err(invalid());
@@ -219,7 +264,10 @@ async fn create(
         }
         Some(snap)
     };
-    let selected = preview(cp, &location, commit.as_deref()).await?;
+    let selected = match empty {
+        Some(empty) => empty,
+        None => preview(cp, &location, commit.as_deref()).await?,
+    };
     if selected.digest(project).as_deref() != Some(&digest) {
         return Err(Error::Conflict("snapshot_preview_changed".into()));
     }
@@ -286,7 +334,7 @@ pub(super) async fn run(cp: &ControlPlaneHandle, project: &str, request: Value) 
             commit,
             digest,
             request_id,
-        } => create(cp, project, location, commit, digest, request_id).await,
+        } => create(cp, project, location, commit, digest, request_id, None).await,
         Create::PendingImports => step(cp, project, Import::Pending).await,
         Create::CancelImport { id } => step(cp, project, Import::Cancel { id }).await,
     }

@@ -95,6 +95,27 @@ fn existing(db: &Connection, project: &str, key: &str, input: &str) -> Result<Va
     }
 }
 
+// A pending private snapshot is not a project. At publication recheck its
+// original approval and persist the chat receipt in the same transaction.
+fn empty_plan(tx: &rusqlite::Transaction<'_>, project: &str, request: &str) -> Result<Value> {
+    personal::verify_executing_chat_plan(tx, request)?;
+    let plan: String = tx.query_row(
+        "SELECT body FROM chat_requests WHERE id=?1",
+        [request],
+        |r| r.get(0),
+    )?;
+    let plan: Value = decode(plan)?;
+    let effect = &plan["effect"];
+    if plan["tool"] != "chat_project"
+        || effect["action"] != "create"
+        || effect["project"] != project
+        || effect["workspace_mode"] != "managed_snapshot"
+    {
+        return conflict("project_plan_changed");
+    }
+    Ok(effect["pending_staffing"].clone())
+}
+
 pub(super) fn execute(
     db: &mut Connection,
     project: &str,
@@ -119,6 +140,9 @@ pub(super) fn execute(
             let Some(source) = snapshot.source.external.as_ref() else {
                 return invalid("missing_snapshot_source");
             };
+            if source.kind == "managed_empty" {
+                empty_plan(&tx, project, &source.identity)?;
+            }
             let location = source.path.clone();
             project_imports::available(&tx, project, &location)?;
             snapshot.id = mint_random_hex(16)?;
@@ -170,11 +194,22 @@ pub(super) fn execute(
                 "INSERT INTO snapshot_projects VALUES(?1,?2,?2,1,?3)",
                 params![uid, id, data],
             )?;
-            Board {
+            let mut board = Board {
                 enabled: true,
                 ..Board::default()
+            };
+            board.save(&tx, project)?;
+            if snap["source"]["external"]["kind"] == "managed_empty" {
+                let request = field(&snap["source"]["external"], "identity")?;
+                let staffing = empty_plan(&tx, project, request)?;
+                let mut step = json!({"kind":"project","action":"create","project":project,
+                    "instance":uid,"status":"active","workspace_mode":"managed_snapshot",
+                    "automatic":false,"board_version":board.version});
+                if staffing.is_object() {
+                    step["pending_staffing"] = staffing;
+                }
+                personal::record_project_plan_step(&tx, request, &step)?;
             }
-            .save(&tx, project)?;
             let response = json!({"state":"created","project":project,"uid":uid,"snapshot":snap,"operation_id":id});
             tx.execute(
                 "UPDATE snapshot_imports SET state='created',response=? WHERE id=?",

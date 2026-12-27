@@ -187,6 +187,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             "project",
             "source",
             "snapshot",
+            "versioned",
             "force",
             "branch",
             "target_ref",
@@ -199,6 +200,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     )?;
     let action = field(a, "action")?;
     let db = call.db;
+    if action != "create" && !a["versioned"].is_null() {
+        return invalid("unexpected_project_create_field");
+    }
 
     match action {
         "create" => {
@@ -219,11 +223,15 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 models::check_fields(st, STAFFING_FIELDS)?;
             }
             let snapshot = flag(a, "snapshot")?;
+            let versioned = flag(a, "versioned")?;
             let has_source_arg = a.get("source").is_some_and(|v| !v.is_null());
             let user_paths = super::intake::sources(call)?;
             let use_local_source =
                 has_source_arg || (!user_paths.is_empty() && a.get("project").is_none());
 
+            if versioned && (use_local_source || snapshot) {
+                return invalid("versioned_empty_requires_no_source");
+            }
             if use_local_source {
                 if user_paths.len() > 1 && !has_source_arg {
                     let choices: Vec<String> = user_paths
@@ -334,11 +342,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 let mut plan_obj = json!({
                     "kind": "project",
                     "action": "create",
-                    "workspace_mode": "managed_empty",
+                    "workspace_mode": if versioned { "managed_snapshot" } else { "managed_empty" },
                     "project": proj_name,
                     "snapshot": false,
                     "source_summary": {
-                        "managed_origin": true,
+                        "managed_origin": !versioned,
                         "writes_source": false,
                     },
                     "auto_run": false,
