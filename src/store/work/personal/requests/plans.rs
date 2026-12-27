@@ -11,6 +11,7 @@ mod group;
 mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
+mod manager;
 mod meeting;
 pub(in crate::store::work) mod message;
 mod model_config;
@@ -89,6 +90,10 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
 }
 
 fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
+    manager::preview(call, env, previous, capacity)
+}
+
+fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
     use crate::store::work::personal::catalog::PlanTool;
     if !call.secretary() {
         return invalid("secretary_required");
@@ -373,6 +378,8 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         );
     }
     let audience = match (ek, ea) {
+        (_, Some("consult_manager")) => "manager",
+        (_, Some("confirm_secretary")) => "local_control_plane",
         ("delivery", Some("publish" | "inspect" | "retry" | "reconcile")) => "external_destination",
         ("briefing", _) if effect["audience"] == "project_shared" => "project_shared",
         ("governance", _) if effect["counterpart"].is_object() => "cross_project",
@@ -382,7 +389,9 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
         _ => "local_control_plane",
     };
-    let paid_runs = if ek == "governance" {
+    let paid_runs = if manager::gate(effect) {
+        ea == Some("consult_manager")
+    } else if ek == "governance" {
         effect["execution_impact"]["may_trigger_paid_runs"] == true
     } else if ek == "order" {
         let scheduling_live = effect["target"]["automatic"] == true
@@ -2861,6 +2870,23 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
     if r["state"] != "executing" {
         return Ok(r["receipt"].clone());
     }
+    // A failed advisory call cannot be retried as a project write. A stale
+    // assignment that has not issued anything has no partial work to resume.
+    if manager::gate(&r["effect"])
+        || (r["effect"]["coordination"].is_object() && summary(db, field(&r, "id")?)?.is_empty())
+    {
+        let out = publish(
+            db,
+            &r,
+            json!({"state":"obsolete","reason":req["reason"],
+            "result":{"kind":r["effect"]["kind"],"action":r["effect"]["action"],
+            "status":"INVALIDATED","confirmed":false}}),
+        )?;
+        matters::sync_decision(db, &r, "obsolete", &out)?;
+        db.execute("UPDATE personal_turns SET status='interrupted',body=json_set(json_remove(body,'$.waiting'),'$.reason',?) WHERE request_id=? AND body->>'waiting'=?",
+            params![req["reason"].as_str(),field(&r,"turn")?,field(&r,"id")?])?;
+        return Ok(out);
+    }
     let out = publish(db, &r, json!({"state":"executing","reason":req["reason"]}))?;
     matters::sync_decision(db, &r, "executing", &out)?;
     Ok(out)
@@ -3103,6 +3129,12 @@ pub(in crate::store::work) fn perform(
     };
     let fresh_envelope = plan_envelope(&call, &effect);
     let envelope_changed = r["envelope"].is_object() && fresh_envelope != r["envelope"];
+    if manager::gate(&r["effect"]) {
+        if effect != r["effect"] || envelope_changed {
+            return conflict("manager_context_changed");
+        }
+        return manager::advance(tx, &call, &r, req, capacity);
+    }
     if effect != r["effect"] || envelope_changed {
         if issuing {
             return conflict("plan_conditions_changed");
