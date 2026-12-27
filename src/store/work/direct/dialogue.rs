@@ -41,6 +41,10 @@ pub(in crate::store::work) fn inquiry_scope(db: &Connection, r: &Value) -> Resul
     bind(db, r, true)
 }
 
+pub(in crate::store::work) fn message_reply_scope(db: &Connection, r: &Value) -> Result<Value> {
+    bind(db, r, true)
+}
+
 fn bind(db: &Connection, r: &Value, chat: bool) -> Result<Value> {
     let to = address_at(db, r, "to")?;
     let from = address_at(db, r, "from")?;
@@ -51,7 +55,11 @@ fn bind(db: &Connection, r: &Value, chat: bool) -> Result<Value> {
         return invalid("invalid_dialogue_parties");
     }
     let id = &to.id;
-    if (chat && (from.role != "secretary" || to.role != "person"))
+    let is_sec_chat = chat && from.role == "secretary";
+    let is_human_chat = chat && from.id == "0" && from.role == "human";
+    if (chat && !is_sec_chat && !is_human_chat)
+        || (is_sec_chat && to.role != "person")
+        || (is_human_chat && !matches!(to.role.as_str(), "person" | "leader" | "manager"))
         || (from.role == "secretary"
             && !chat
             && (to.role != "person"
@@ -75,7 +83,7 @@ fn bind(db: &Connection, r: &Value, chat: bool) -> Result<Value> {
             .filter(|p| p.status == "active")
             .ok_or_else(|| Error::NotFound("dialogue_seat_unavailable".into()))?;
         let board = Board::load(db, &p)?;
-        if chat && !board.leader(id) {
+        if (is_sec_chat || to.role == "leader") && !board.leader(id) {
             return conflict("stale_leader");
         }
         let seat = board

@@ -248,9 +248,10 @@ impl Meeting {
         for c in &self.cells {
             let result = if c.role == "manager" {
                 roles::service_seat(db, "manager").map(|(_, s)| s)
-            } else {
-                let seat = b.seats[&c.agent].clone();
+            } else if let Some(seat) = b.seats.get(&c.agent).cloned() {
                 seat.available(db).map(|_| seat)
+            } else {
+                Err(Error::NotFound("seat_removed".into()))
             };
             let mut entry = describe(&c.agent, &c.role, result)?;
             entry["appointment"] = json!(c.appointment);
@@ -350,8 +351,16 @@ impl Meeting {
         b: &mut Board,
         r: &Value,
         reason: &str,
+        installed: Option<&[&str]>,
     ) -> Result<Value> {
-        if self.redirect.is_some() || self.phase == Closed || self.minutes.is_some() {
+        if self.redirect.is_some()
+            || self.phase == Closed
+            || self.minutes.is_some()
+            || matches!(
+                self.cancelled_for.as_deref(),
+                Some("goal_cancelled" | "project_deleted")
+            )
+        {
             return conflict("meeting_closed");
         }
         let current = b.leader.as_deref().unwrap_or_default();
@@ -380,7 +389,7 @@ impl Meeting {
         let mut next = Self::new(db, p, b, "0", &spec, Some(self))?;
         // Reconciliation must not retire the old invitation or change locks
         // until the replacement has an executable roster.
-        if next.preview(db, b, None)?["can_open"] != true {
+        if next.preview(db, b, installed)?["can_open"] != true {
             return conflict("meeting_participant_unavailable");
         }
         if reason != "reopened_by_user" {
@@ -482,7 +491,7 @@ pub(in crate::store::work) fn reconcile(
                     names.insert(leader.clone());
                 }
                 if names.len() >= 2 {
-                    match m.reopen(db, p, b, &json!({"participants":names}), reason) {
+                    match m.reopen(db, p, b, &json!({"participants":names}), reason, None) {
                         Ok(_) => {
                             changed = true;
                             continue;

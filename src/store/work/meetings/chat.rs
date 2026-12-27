@@ -2,15 +2,117 @@
 //! authority, question and transition checks as the project meeting form.
 use super::*;
 
+#[cfg(test)]
 pub(in crate::store::work) fn active_questions(db: &Connection, uid: &str) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare("SELECT body FROM requirement_meetings WHERE uid=? AND phase NOT IN ('CLOSED','CANCELLED') ORDER BY created_ms,id")?;
+    Ok(inspectable_meetings(db, uid)?
+        .into_iter()
+        .filter(|m| m["terminal"] != true)
+        .collect())
+}
+
+pub(in crate::store::work) fn inspectable_meetings(
+    db: &Connection,
+    uid: &str,
+) -> Result<Vec<Value>> {
+    if !database::has_table(db, "requirement_meetings")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT body FROM requirement_meetings
+         WHERE uid=?1 AND phase <> 'CLOSED'
+         ORDER BY created_ms, id",
+    )?;
     let mut rows = stmt.query([uid])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let m: Meeting = decode(row.get(0)?)?;
-        out.push(json!({"id":m.id,"goal":m.goal,"revision":m.revision,"topic":m.topic,"phase":m.phase,"question":m.question}));
+        if m.phase == Cancelled && !m.is_reopenable_cancelled() {
+            continue;
+        }
+        let failed_runs: Vec<Value> = m
+            .cells
+            .iter()
+            .filter_map(|c| {
+                c.failed
+                    .as_ref()
+                    .map(|run| json!({"agent": c.agent, "role": c.role, "run": run}))
+            })
+            .collect();
+        out.push(json!({
+            "id": m.id,
+            "goal": m.goal,
+            "revision": m.revision,
+            "meeting_revision": m.revision,
+            "round": m.round,
+            "topic": m.topic,
+            "phase": m.phase,
+            "terminal": m.terminal(),
+            "reopenable": !m.terminal() || m.is_reopenable_cancelled(),
+            "question": m.question,
+            "stopped": m.stopped,
+            "cancelled_for": m.cancelled_for,
+            "failed_runs": failed_runs,
+            "calls": m.calls,
+            "max_calls": m.policy.max_calls,
+            "round_seconds": m.policy.round_seconds,
+            "max_rounds": m.policy.max_rounds,
+            "timeout_seconds": m.policy.timeout_seconds,
+            "next": m.next_step(),
+            "next_responsible": m.responsible_actor(),
+        }));
     }
     Ok(out)
+}
+
+pub(in crate::store::work) fn current_policy(db: &Connection, uid: &str) -> Result<Value> {
+    Ok(json!(Policy::get(db, uid)?))
+}
+
+pub(in crate::store::work) fn meeting_summary(
+    db: &Connection,
+    uid: &str,
+    id: &str,
+) -> Result<Option<Value>> {
+    if !database::has_table(db, "requirement_meetings")? {
+        return Ok(None);
+    }
+    match Meeting::load(db, uid, id) {
+        Ok(m) => Ok(Some(json!({
+            "meeting_id": m.id,
+            "phase": m.phase,
+            "meeting_revision": m.revision,
+            "question_id": m.question.question_id,
+            "question_revision": m.question.revision,
+            "stopped": m.stopped,
+            "cancelled_for": m.cancelled_for,
+            "redirect": m.redirect,
+            "minutes": m.minutes,
+            "next": m.next_step(),
+            "next_responsible": m.responsible_actor(),
+        }))),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn eligible_state_code(op: &str) -> &'static str {
+    match op {
+        "meeting.open" => "open_root_goal_with_2_plus_seats",
+        "meeting.amend" => "open_non_terminal_meeting_matching_question_revision",
+        "meeting.decide" => "open_meeting_with_invited_unanswered_question",
+        "meeting.cancel" => "open_non_terminal_meeting",
+        "meeting.retry" => {
+            "preparing_exchange_or_review_with_failed_cell_or_round_stop_under_max_calls"
+        }
+        "meeting.resume" => {
+            "preparing_or_exchange_before_round_deadline_with_restored_participant_runtimes"
+        }
+        "meeting.reopen" => "open_or_unresolved_cancelled_meeting_replacing_frozen_roster",
+        "meeting.takeover" => "open_stopped_or_unresolved_cancelled_meeting_without_final_minutes",
+        "meeting.speak" => "open_non_terminal_meeting_matching_question_revision",
+        "meeting.policy" => "active_or_paused_work_project",
+        _ => "active_work_project",
+    }
 }
 
 pub(in crate::store::work) fn review(
@@ -21,35 +123,108 @@ pub(in crate::store::work) fn review(
     installed: &[&str],
 ) -> Result<Value> {
     let op = field(input, "action")?.to_owned();
+    let uid = field(input, "expected_instance")?;
+    if op == "meeting.policy" {
+        let prior = Policy::get(db, uid)?;
+        let next: Policy = decode(input["policy"].to_string())?;
+        next.validate()?;
+        return Ok(json!({
+            "action": op,
+            "prior_policy": prior,
+            "policy": next,
+            "eligible": false,
+            "automatic": b.automatic,
+            "eligible_state": eligible_state_code(&op),
+            "after_phase": Value::Null,
+            "after_next": "applies_to_subsequent_meetings",
+            "next_responsible": {
+                "role": "user",
+                "agents": ["0"],
+                "step": "applies_to_subsequent_meetings",
+            },
+        }));
+    }
+
     let open = op == "meeting.open";
     let mut m = if open {
         Meeting::new(db, p, b, "0", input, None)?
     } else {
-        Meeting::load(
-            db,
-            field(input, "expected_instance")?,
-            field(input, "meeting_id")?,
-        )?
+        Meeting::load(db, uid, field(input, "meeting_id")?)?
     };
-    if !open && (m.terminal() || !m.targets_match(b) || !m.valid_authority(db, b)?) {
-        return conflict("meeting_changed");
+
+    if !open {
+        let allows_unresolved_cancelled =
+            matches!(op.as_str(), "meeting.reopen" | "meeting.takeover");
+        if allows_unresolved_cancelled {
+            if m.phase == Closed || (m.phase == Cancelled && !m.is_reopenable_cancelled()) {
+                return conflict("meeting_closed");
+            }
+        } else if m.terminal() {
+            return conflict("meeting_closed");
+        }
+        if !m.terminal() && (!m.targets_match(b) || !m.valid_authority(db, b)?) {
+            return conflict("meeting_changed");
+        }
     }
+
     let mut review = m.preview(db, b, Some(installed))?;
+    if op == "meeting.resume" && review["can_open"] != true {
+        return conflict("meeting_participant_unavailable");
+    }
     review["names"] = json!(m.display_names);
     let gate = grants::Gate::load(db, &p.name, b)?;
     review["eligible"] = json!(gate.meeting(b, &m.goal, m.targets.keys()));
     review["grant"] = json!(gate.summary());
     review["automatic"] = json!(b.automatic);
+    review["eligible_state"] = json!(eligible_state_code(&op));
+
     if open {
+        review["after_phase"] = json!(m.phase);
+        review["after_next"] = json!(m.next_step());
+        review["next_responsible"] = m.responsible_actor();
         input["preview"] = review["preview"].clone();
     } else {
-        review["prior"] =
-            json!({"id":m.id,"revision":m.revision,"question":m.question,"phase":m.phase});
+        let prior_failures: Vec<Value> = m
+            .cells
+            .iter()
+            .filter_map(|c| {
+                c.failed
+                    .as_ref()
+                    .map(|run| json!({"agent": c.agent, "role": c.role, "run": run}))
+            })
+            .collect();
+        review["prior"] = json!({
+            "id": m.id,
+            "revision": m.revision,
+            "question": m.question,
+            "phase": m.phase,
+            "round": m.round,
+            "stopped": m.stopped,
+            "cancelled_for": m.cancelled_for,
+            "calls": m.calls,
+            "failures": prior_failures,
+        });
         // The caller runs the original edit under a rollback-only savepoint.
         // Only the final meeting request may publish an invitation or decision.
-        let result = m.edit(db, p, b, input, "0", &op)?;
+        let result = m.edit(db, p, b, input, "0", Some(installed))?;
         if op == "meeting.decide" {
             review["selection"] = result["selection"].clone();
+        }
+        if op == "meeting.reopen" {
+            let next = Meeting::load(db, uid, field(&result, "meeting_id")?)?;
+            let mut rep = next.preview(db, b, Some(installed))?;
+            if rep["can_open"] != true {
+                return conflict("meeting_participant_unavailable");
+            }
+            rep["names"] = json!(next.display_names);
+            review["replacement"] = rep;
+            review["after_phase"] = json!(next.phase);
+            review["after_next"] = json!(next.next_step());
+            review["next_responsible"] = next.responsible_actor();
+        } else {
+            review["after_phase"] = json!(m.phase);
+            review["after_next"] = json!(m.next_step());
+            review["next_responsible"] = m.responsible_actor();
         }
     }
     Ok(review)

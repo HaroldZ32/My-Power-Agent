@@ -248,15 +248,17 @@ impl Meeting {
             "policy":self.policy,"deadline_ms":self.deadline_ms,"created_ms":self.created_ms,"updated_ms":self.updated_ms,
             "next":self.next_step(),"cancelled_for":self.cancelled_for,"draft_ready":self.draft.is_some()})
     }
-    fn next_step(&self) -> &'static str {
-        if self.phase == Cancelled
+    pub(super) fn is_reopenable_cancelled(&self) -> bool {
+        self.phase == Cancelled
             && self.redirect.is_none()
             && self.minutes.is_none()
             && !matches!(
                 self.cancelled_for.as_deref(),
                 Some("goal_cancelled" | "project_deleted")
             )
-        {
+    }
+    fn next_step(&self) -> &'static str {
+        if self.is_reopenable_cancelled() {
             return "reopen_or_resolve";
         }
         if self.terminal() {
@@ -273,6 +275,96 @@ impl Meeting {
             WaitingUser => "decision",
             Finalizing => "archive",
             _ => "done",
+        }
+    }
+    pub(super) fn responsible_actor(&self) -> Value {
+        if self.phase == Closed {
+            return json!({
+                "role": "leader",
+                "agents": [&self.leader],
+                "step": "goal_queue_resumes",
+            });
+        }
+        if self.phase == Cancelled {
+            if self.redirect.is_some() {
+                return json!({
+                    "role": "replacement_meeting",
+                    "agents": [],
+                    "step": "replaced",
+                });
+            }
+            if !self.is_reopenable_cancelled() {
+                return json!({
+                    "role": "none",
+                    "agents": [],
+                    "step": "archive",
+                });
+            }
+            return json!({
+                "role": "user_or_leader",
+                "agents": ["0", &self.leader],
+                "step": "reopen_or_resolve",
+            });
+        }
+        if self.stopped.is_some() || self.cells.iter().any(|c| c.failed.is_some()) {
+            return json!({
+                "role": "user",
+                "agents": ["0"],
+                "step": "retry_takeover_or_cancel",
+            });
+        }
+        match self.phase {
+            Preparing => {
+                let waiting: Vec<&str> = self
+                    .cells
+                    .iter()
+                    .filter(|c| c.ready.is_none())
+                    .map(|c| c.agent.as_str())
+                    .collect();
+                json!({
+                    "role": "participants",
+                    "agents": waiting,
+                    "step": "ready",
+                })
+            }
+            Exchange => {
+                let waiting: Vec<&str> = self
+                    .cells
+                    .iter()
+                    .filter(|c| c.opinion.is_none())
+                    .map(|c| c.agent.as_str())
+                    .collect();
+                json!({
+                    "role": "participants",
+                    "agents": waiting,
+                    "step": "opinion",
+                })
+            }
+            Review if self.draft.is_none() => json!({
+                "role": "secretary",
+                "agents": ["secretary"],
+                "step": "summary",
+            }),
+            Review => json!({
+                "role": "leader",
+                "agents": [&self.leader],
+                "step": "leader_review",
+            }),
+            WaitingUser => json!({
+                "role": "user",
+                "agents": ["0"],
+                "step": "decision",
+            }),
+            Finalizing => json!({
+                "role": "secretary",
+                "agents": ["secretary"],
+                "step": "archive",
+            }),
+            _ => json!({
+                "role": "none",
+                "agents": [],
+                "step": "done",
+            }),
         }
     }
 }

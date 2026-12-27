@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn unread(db: &Connection, identity: &str) -> Result<i64> {
+pub(in crate::store::work) fn unread(db: &Connection, identity: &str) -> Result<i64> {
     Ok(db.query_row(
         "SELECT count(*) FROM direct_parties WHERE identity=? AND recipient=1 AND read_ms IS NULL",
         [identity],
@@ -10,7 +10,11 @@ pub(super) fn unread(db: &Connection, identity: &str) -> Result<i64> {
 
 // References are live, narrowly scoped projections. Never copy the source
 // into the envelope, even when the sender and recipient work together.
-pub(super) fn reference(db: &Connection, actor: &str, source: &Value) -> Result<Option<Value>> {
+pub(in crate::store::work) fn reference(
+    db: &Connection,
+    actor: &str,
+    source: &Value,
+) -> Result<Option<Value>> {
     let name = field(source, "project")?;
     let id = field(source, "order_id")?;
     validate_project_name(name)?;

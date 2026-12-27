@@ -5,6 +5,7 @@ use super::*;
 use address::{Address, Contact};
 pub(in crate::store) mod dialogue;
 mod read;
+pub(in crate::store::work) use read::{reference as check_reference, unread as unread_count};
 
 pub(in crate::store) fn remind(db: &Connection, actor: &str, value: &mut Value) -> Result<()> {
     if !value.is_object() {
@@ -292,6 +293,10 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
                 agent_id: None,
                 payload: json!({}),
             });
+        } else {
+            // Stamp one-shot `chat_message` (`from = human:0`) reply completion without
+            // reading/forwarding private DM text or clearing user-0's unread marker.
+            personal::message::note_direct_reply(db, key, at)?;
         }
     }
     Ok(outcome)

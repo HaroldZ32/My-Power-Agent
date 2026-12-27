@@ -1853,23 +1853,67 @@ impl Call<'_> {
         }
         if topic == "meetings" {
             let uid = field(resource, "instance")?;
-            let mut items = meetings::chat::active_questions(self.db, uid)?;
-            for row in &mut items {
+            let raw_items = meetings::chat::inspectable_meetings(self.db, uid)?;
+            let mut items = Vec::with_capacity(raw_items.len());
+            for row in &raw_items {
                 let q = &row["question"];
                 let safe = |s: &Value, n: usize| {
                     prompt_text(s.as_str().unwrap_or_default())
                         .unwrap_or_else(|_| "[withheld]".into())
                         .chars()
+                        .filter(|c| !c.is_control())
                         .take(n)
                         .collect::<String>()
                 };
-                *row = json!({"id":row["id"],"title":safe(&row["topic"],96),"phase":row["phase"],"goal":row["goal"],
-                    "question":safe(&q["text"],256),"revision":q["revision"],"impact":safe(&q["impact"],160),
-                    "options":q["options"].as_array().into_iter().flatten().map(|o|safe(o,96)).collect::<Vec<_>>(),
-                    "awaiting_answer":q["invitation"].is_number() && q["decision"].is_null()});
+                let all_failures = row["failed_runs"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let shown_failures: Vec<Value> = all_failures.iter().take(16).cloned().collect();
+                items.push(json!({
+                    "id": row["id"],
+                    "title": safe(&row["topic"], 96),
+                    "phase": row["phase"],
+                    "goal": row["goal"],
+                    "meeting_revision": row["meeting_revision"],
+                    "round": row["round"],
+                    "question_id": q["question_id"],
+                    "question": safe(&q["text"], 256),
+                    "revision": q["revision"],
+                    "impact": safe(&q["impact"], 160),
+                    "options": q["options"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|o| safe(o, 96))
+                        .collect::<Vec<_>>(),
+                    "awaiting_answer": q["invitation"].is_number() && q["decision"].is_null(),
+                    "stopped": row["stopped"],
+                    "cancelled_for": row["cancelled_for"],
+                    "failed_runs": shown_failures,
+                    "failed_runs_total": all_failures.len(),
+                    "calls": row["calls"],
+                    "max_calls": row["max_calls"],
+                    "next": row["next"],
+                    "reopenable": row["reopenable"],
+                    "next_responsible": row["next_responsible"],
+                }));
             }
-            let mut result = json!({"project":project,"version":board.version,"items":items,"total":items.len()});
+            let policy = meetings::chat::current_policy(self.db, uid)?;
+            let mut result = json!({
+                "project": project,
+                "instance": uid,
+                "project_status": p.status,
+                "version": board.version,
+                "topic": "meetings",
+                "policy": policy,
+                "items": items,
+                "total": items.len(),
+            });
             page_size(&mut result, "items", &self.args["cursor"], 3)?;
+            let shown = result["items"].as_array().map_or(0, Vec::len);
+            result["shown"] = json!(shown);
+            result["truncated"] = json!(result["cursor"].is_object());
             result["data_version"] = json!(meetings_fingerprint(
                 self.db,
                 uid,
@@ -3427,7 +3471,17 @@ fn meetings_fingerprint(
     } else {
         Vec::new()
     };
-    Ok(sha256_hex(&json!([board_ver, status, rows]).to_string()))
+    let policy_raw: Option<String> = if database::has_table(db, "meeting_policy")? {
+        db.query_row("SELECT body FROM meeting_policy WHERE uid=?1", [uid], |r| {
+            r.get(0)
+        })
+        .optional()?
+    } else {
+        None
+    };
+    Ok(sha256_hex(
+        &json!([board_ver, status, rows, policy_raw]).to_string(),
+    ))
 }
 
 fn groups_fingerprint(

@@ -268,8 +268,9 @@ impl Meeting {
         b: &mut Board,
         r: &Value,
         actor: &str,
-        op: &str,
+        installed: Option<&[&str]>,
     ) -> Result<Value> {
+        let op = field(r, "action")?;
         if !self.terminal() && (!self.targets_match(b) || !self.valid_authority(db, b)?) {
             return conflict("meeting_changed");
         }
@@ -309,9 +310,15 @@ impl Meeting {
                 self.unresolved(db, b)?;
                 return Ok(self.card());
             }
-            "meeting.reopen" => return self.reopen(db, p, b, r, "reopened_by_user"),
+            "meeting.reopen" => return self.reopen(db, p, b, r, "reopened_by_user", installed),
             "meeting.takeover" => {
-                if self.redirect.is_some() || self.minutes.is_some() {
+                if self.redirect.is_some()
+                    || self.minutes.is_some()
+                    || matches!(
+                        self.cancelled_for.as_deref(),
+                        Some("goal_cancelled" | "project_deleted")
+                    )
+                {
                     return conflict("meeting_closed");
                 }
                 let review = json!({"conclusion":label(r,"conclusion",2048)?,"basis":label(r,"basis",2048)?,
@@ -436,7 +443,7 @@ pub(in crate::store::work) fn request(
                 return conflict("meeting_participant_unavailable");
             }
             let previous = m.revision;
-            let value = m.edit(tx, p, b, r, actor, op)?;
+            let value = m.edit(tx, p, b, r, actor, installed)?;
             update = previous != m.revision;
             value
         }

@@ -389,6 +389,17 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
         "问问负责人",
         "问负责人",
         "代问",
+        "发私信",
+        "发消息",
+        "发条消息",
+        "发个消息",
+        "转告",
+        "通知",
+        "捎句话",
+        "重开",
+        "接管",
+        "恢复会议",
+        "会议策略",
     ];
     const POS_EN: &[&str] = &[
         "go ahead",
@@ -402,6 +413,13 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
         "rework ",
         "import ",
         "open a meeting",
+        "reopen ",
+        "take over",
+        "takeover",
+        "resume ",
+        "send a message",
+        "message ",
+        "dm ",
         "execute ",
         "switch to ",
         "change to ",
@@ -680,6 +698,23 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
+fn text_holds_paid_reply(lower: &str) -> bool {
+    has_any(
+        lower,
+        &[
+            "仅投递",
+            "只投递",
+            "不要付费回复",
+            "别开付费回复",
+            "不授权回复",
+            "不用立即回复",
+            "delivery only",
+            "no paid reply",
+            "without paid reply",
+        ],
+    )
+}
+
 fn clause_has_target_negation(clause: &str) -> bool {
     clause_has_explicit_hold(clause)
         || has_any(
@@ -837,8 +872,19 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
             clause,
             &["交付", "发布", "推送", "deliver", "publish", "push"],
         ),
-        "chat_meeting" => has_any(clause, &["开会", "会议", "meeting"]),
+        "chat_meeting" => has_any(
+            clause,
+            &[
+                "开会", "会议", "重开", "接管", "议题", "meeting", "reopen", "takeover",
+            ],
+        ),
         "chat_inquiry" => has_any(clause, &["问", "代问", "inquir", "ask"]),
+        "chat_message" => has_any(
+            clause,
+            &[
+                "发", "私信", "消息", "通知", "转告", "频道", "message", "dm", "send", "notify",
+            ],
+        ),
         _ => true,
     }
 }
@@ -962,7 +1008,7 @@ pub(super) fn check_turn_allows_tool_proposal(
             candidate_targets.push(ap);
         }
     }
-    for key in ["projects", "people"] {
+    for key in ["projects", "people", "to", "participants"] {
         for item in args[key].as_array().into_iter().flatten() {
             if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 if !candidate_targets.contains(&s) {
@@ -971,7 +1017,7 @@ pub(super) fn check_turn_allows_tool_proposal(
             }
         }
     }
-    for key in ["person", "owner", "goal", "order"] {
+    for key in ["person", "owner", "goal", "order", "recipient", "meeting"] {
         if let Some(val) = args[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !candidate_targets.contains(&val) {
                 candidate_targets.push(val);
@@ -1008,8 +1054,33 @@ pub(super) fn check_turn_allows_tool_proposal(
     {
         return Some(TurnDisposition::ExplicitHold);
     }
+    let overrides_paid_reply_hold = cont_lower.as_deref().is_some_and(|c| {
+        !text_holds_paid_reply(c)
+            && has_any(
+                c,
+                &[
+                    "开启付费回复",
+                    "允许付费回复",
+                    "需要立即回复",
+                    "授权回复",
+                    "allow paid reply",
+                    "immediate reply",
+                ],
+            )
+    });
+    let holds_paid_reply = (text_holds_paid_reply(&lower) && !overrides_paid_reply_hold)
+        || cont_lower.as_deref().is_some_and(text_holds_paid_reply);
+    if holds_paid_reply
+        && matches!(tool, "chat_message" | "chat_inquiry")
+        && args["immediate"] == true
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
     let holds_run = turn_holds_execution(turn);
     if holds_run {
+        if tool == "chat_message" && (args["immediate"] == true || args["audience"] == "project") {
+            return Some(TurnDisposition::ExplicitHold);
+        }
         if tool == "chat_goal" {
             let action = args["action"].as_str().unwrap_or_default();
             let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
