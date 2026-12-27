@@ -732,10 +732,21 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)
     {
         if disp != intent::TurnDisposition::ExplicitHold
-            || !intent::scoped::permits_review(call.turn, call.tool, call.args, project, |name| {
-                matches!(matters::match_live_project(call.db, name),
+            || !intent::scoped::permits_review(
+                call.turn,
+                call.tool,
+                call.args,
+                project,
+                |name| {
+                    matches!(matters::match_live_project(call.db, name),
                     Ok(matters::LiveProjectMatch::Exact(found, _)) if found.to_lowercase() == name)
-            })
+                },
+                |id| {
+                    resolved_topic
+                        .as_ref()
+                        .is_some_and(|(_, uid)| order::answered_clear_scope(call, id, uid))
+                },
+            )
         {
             return record_intent_block(call, resolved_topic, disp);
         }

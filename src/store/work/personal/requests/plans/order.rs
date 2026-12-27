@@ -670,6 +670,50 @@ fn build_batch_with_parent_closure(b: &Board, eligible_indices: &[usize]) -> (Ve
     (batch, remaining)
 }
 
+/// Only the operator's recorded choice on this turn can supply the two
+/// scope flags. Free-form text, older questions and other instances fail closed.
+pub(super) fn answered_clear_scope(call: &Call<'_>, id: &str, uid: &str) -> bool {
+    let Ok(request) = get(call.db, id) else {
+        return false;
+    };
+    request["turn"] == call.key()
+        && request["session"] == call.session()
+        && request["resource"]["topic_instance"] == uid
+        && request["resource"]["topic_project"] == call.args["project"]
+        && matches_clear_scope(&request, call.args)
+}
+
+fn matches_clear_scope(request: &Value, args: &Value) -> bool {
+    let decision = &request["decision"];
+    if request["kind"] != "question"
+        || request["tool"] != "chat_order"
+        || request["state"] != "answered"
+        || request["input"]["action"] != "clear_queue"
+        || request["input"]["project"] != args["project"]
+        || request["input"]["orders"] != args["orders"]
+        || decision["decision"] != "answer"
+        || !decision["text"].is_null()
+    {
+        return false;
+    }
+    let [index] = entries(&decision["choices"]) else {
+        return false;
+    };
+    let Some(index) = index.as_u64().and_then(|n| n.checked_sub(1)) else {
+        return false;
+    };
+    let Some(flags) = entries(&request["clear_scopes"]).get(index as usize) else {
+        return false;
+    };
+    ["include_held", "include_awaiting_approval"]
+        .iter()
+        .all(|&key| {
+            let actual = &args[key];
+            (actual.is_null() && flags[key] == false)
+                || (actual.is_boolean() && actual == &flags[key])
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview_clear_queue(
     call: &Call<'_>,
@@ -883,10 +927,21 @@ fn preview_clear_queue(
                         ),
                     ],
                 };
-                return clarify(
+                let mut question = super::super::build_paged_question(
                     "Queued orders include held or awaiting-release items; choose clearing scope · 排队工单含暂挂或待放行项，请选择清理范围",
                     choices,
+                    None, 0, true,
+                )?;
+                // Same order as the single-choice labels above. Persist the
+                // scope independently from the translated presentation.
+                question["clear_scopes"] = Value::Array(
+                    [(false, false), (true, false), (false, true), (true, true)]
+                        .into_iter()
+                        .filter(|(h, a)| (!h || held_ready > 0) && (!a || approval_ready > 0))
+                        .map(|(h, a)| json!({"include_held":h, "include_awaiting_approval":a}))
+                        .collect(),
                 );
+                return Ok(Preview::Clarify(question));
             }
         }
 
@@ -1317,4 +1372,48 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         "version": b.version,
     });
     Ok(out)
+}
+
+#[cfg(test)]
+mod scope_answer_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_queue_choice_can_resume_a_scoped_review() {
+        let question = json!({
+            "kind":"question", "tool":"chat_order", "state":"answered",
+            "input":{"action":"clear_queue","project":"north"},
+            "decision":{"decision":"answer","choices":[2]},
+            "clear_scopes":[
+                {"include_held":false,"include_awaiting_approval":false},
+                {"include_held":true,"include_awaiting_approval":false}
+            ]
+        });
+        let args = json!({"action":"clear_queue","project":"north","include_held":true});
+        assert!(matches_clear_scope(&question, &args));
+        for (key, value) in [
+            ("project", json!("south")),
+            ("orders", json!(["other"])),
+            ("include_held", json!(false)),
+            ("include_awaiting_approval", json!(true)),
+        ] {
+            let mut other = args.clone();
+            other[key] = value;
+            assert!(!matches_clear_scope(&question, &other));
+        }
+        for decision in [
+            json!({"decision":"answer","text":"撤回"}),
+            json!({"decision":"answer","choices":[2],"text":"算了"}),
+            json!({"decision":"answer","choices":[0]}),
+            json!({"decision":"answer","choices":[1,2]}),
+            json!({"decision":"edit","choices":[2]}),
+        ] {
+            let mut other = question.clone();
+            other["decision"] = decision;
+            assert!(!matches_clear_scope(&other, &args));
+        }
+        let mut unrelated = question;
+        unrelated.as_object_mut().unwrap().remove("clear_scopes");
+        assert!(!matches_clear_scope(&unrelated, &args));
+    }
 }
