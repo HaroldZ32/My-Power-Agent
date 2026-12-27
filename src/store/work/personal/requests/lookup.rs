@@ -2,6 +2,7 @@
 //! into a prompt just because a conversation began.
 use super::*;
 
+pub(super) mod governance;
 pub(in crate::store::work::personal) mod models_view;
 
 /// Shared read-only organization, directory, appointment-config and
@@ -167,10 +168,18 @@ impl Call<'_> {
                 "profile",
                 "turn",
                 "target_revision",
+                "object_id",
+                "knowledge_state",
+                "relation",
                 "group",
             ],
         )?;
         let topic = field(self.args, "view")?;
+        governance::validate(self.args, topic)?;
+        let governed = governance::supports(topic);
+        if governed && !self.secretary() {
+            return invalid("outside_appointment");
+        }
         let global = matches!(topic, "people" | "projects" | "coordination" | "history");
         let staff_config = topic == "staff_config";
         let residents_view = topic == "residents";
@@ -197,6 +206,7 @@ impl Call<'_> {
             return invalid("outside_appointment");
         }
         if !global
+            && !governed
             && !staff_config
             && !residents_view
             && !models_view
@@ -243,7 +253,10 @@ impl Call<'_> {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("query").is_some_and(|v| !v.is_null())
-            && !(models_view || history_view || progress_or_attention)
+            && !(models_view
+                || history_view
+                || progress_or_attention
+                || topic == "project_knowledge")
         {
             return invalid("invalid_chat_view_filter");
         }
@@ -469,8 +482,8 @@ impl Call<'_> {
                 return self.ask(
                     "permission",
                     &resource,
-                    json!({"session_allowed":!matches!(topic,"coordination"|"reports"),"minutes":15,
-                    "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else {24},"runs":0}),
+                    json!({"session_allowed":!governed && !matches!(topic,"coordination"|"reports"),"minutes":15,
+                    "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else if governed {6} else {24},"runs":0}),
                 );
             }
         }
@@ -1414,6 +1427,9 @@ impl Call<'_> {
         let board = Board::load(self.db, &p)?;
         if topic == "reports" {
             return self.reports(resource, &board);
+        }
+        if governance::supports(topic) {
+            return governance::read(self, &p, &board, resource);
         }
         if topic == "grants" {
             let uid = field(resource, "instance")?;
@@ -4162,7 +4178,8 @@ pub(super) fn fresh_for_turn(
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
         "deliveries" | "grants" | "delegations" | "versions" | "git_operations" | "meetings"
-        | "decisions" | "groups" | "reports" => {
+        | "decisions" | "groups" | "reports" | "relations" | "issues" | "issue_history"
+        | "project_knowledge" => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
             else {
@@ -4179,6 +4196,7 @@ pub(super) fn fresh_for_turn(
             };
             let board = Board::load(db, &p)?;
             let current = match view {
+                v if governance::supports(v) => governance::fingerprint(db, uid, board.version)?,
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
                 "grants" => grants_fingerprint(db, uid, board.version, board.automatic)?,
                 "delegations" => delegations_fingerprint(db, uid, board.version)?,

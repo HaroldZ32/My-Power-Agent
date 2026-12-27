@@ -13,7 +13,7 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS issue_audit ON issue_events(issue,seq);")
 }
 
-fn load(db: &Connection, id: &str, scope: &str) -> Result<Value> {
+pub(super) fn load(db: &Connection, id: &str, scope: &str) -> Result<Value> {
     db.query_row(
         "SELECT body FROM project_issues WHERE id=?1 AND ?2 IN(caller,provider)",
         params![id, scope],
@@ -46,7 +46,7 @@ fn authorized(db: &Connection, v: &Value) -> Result<Value> {
     }
     Ok(link)
 }
-fn project_view(db: &Connection, scope: &str, mut v: Value) -> Result<Value> {
+pub(super) fn project_view(db: &Connection, scope: &str, mut v: Value) -> Result<Value> {
     let caller = v["from"] == scope;
     let live = authorized(db, &v);
     if live.is_err() || caller && !relation::enabled(&live?, "receipt") {

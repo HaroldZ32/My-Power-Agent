@@ -1,0 +1,108 @@
+//! Only the plan's bound fields are rendered. A review can never construct a
+//! different work request from the translated operation title.
+use super::*;
+
+fn action(v: &Value) -> &str {
+    match text(v) {
+        "relation_grant" => tr("Grant project access", "授权项目关系"),
+        "relation_revoke" => tr("Revoke project access", "收回项目关系"),
+        "relation_publish" => tr("Publish selected fields", "对关联工程发布选定字段"),
+        "issue_report" => tr("Report cross-project issue", "报告跨项目问题"),
+        "issue_authorize" => tr("Authorize a new repair goal", "授权创建修复目标"),
+        "issue_triage" => tr("Triage issue", "受理问题"),
+        "issue_bind" => tr("Bind repair goal", "绑定修复目标"),
+        "issue_deliver" => tr("Deliver repair evidence", "提交修复版本与证据"),
+        "issue_verify" => tr("Bind independent verification", "绑定独立验证工单"),
+        "issue_resolve" => tr("Resolve and unlock", "解决问题并解除关联阻塞"),
+        "issue_reopen" => tr("Reopen issue", "重开问题"),
+        "issue_dispute" => tr("Dispute issue", "提出争议"),
+        "issue_cancel" => tr("Cancel issue, keep locks", "取消问题，保留关联阻塞"),
+        "issue_risk" => tr("Accept risk and unlock", "接受风险并解除关联阻塞"),
+        "kb_seed" => tr("Publish project knowledge", "发布项目知识"),
+        "kb_reindex" => tr("Rebuild project index", "重建项目知识索引"),
+        "kb_approve" => tr("Approve project knowledge", "通过项目知识审核"),
+        "kb_return" => tr("Return to author", "退回作者"),
+        "kb_flag" => tr("Flag for review", "标记待复核"),
+        "kb_archive" => tr("Archive project knowledge", "归档项目知识"),
+        _ => text(v),
+    }
+}
+
+fn fields(lines: &mut Vec<String>, value: &Value) {
+    for (key, field) in value.as_object().into_iter().flatten() {
+        if field.is_null() || matches!(key.as_str(), "action" | "from" | "to") {
+            continue;
+        }
+        let val = field
+            .as_str()
+            .map(view::visible)
+            .unwrap_or_else(|| view::visible(&field.to_string()));
+        lines.push(format!("  {key}  {val}"));
+    }
+}
+
+pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
+    lines.push(format!(
+        "{} · {}",
+        action(&e["action"]),
+        tr("Local user 0 only", "仅限本机 0 号确认")
+    ));
+    for (k, kind) in [
+        ("target", tr("Acting project", "办理工程")),
+        ("counterpart", tr("Other project", "关联工程")),
+    ] {
+        let t = &e[k];
+        if t.is_object() {
+            lines.push(format!(
+                "{kind}  {} · v{} · {} · {}",
+                label(&t["project"]),
+                t["version"],
+                label(&t["status"]),
+                label(&t["instance"])
+            ));
+        }
+    }
+    if e["relation"].is_object() {
+        lines.push(tr("Current access", "当前授权范围").into());
+        fields(lines, &e["relation"]);
+    }
+    if e["execution_impact"]["may_trigger_paid_runs"] == true {
+        lines.push(
+            tr(
+                "Current scheduling may start paid runs. Cost unknown.",
+                "已有调度可能触发付费运行，费用未知。",
+            )
+            .into(),
+        );
+    } else {
+        lines.push(tr("No new execution grant", "不新增运行授权").into());
+    }
+    lines.push(format!(
+        "{}  {} → {}",
+        tr("State", "状态"),
+        label(&e["before"]["state"]),
+        label(&e["expected"]["state"])
+    ));
+    fields(lines, &e["input"]);
+    if e["review"].as_object().is_some_and(|v| !v.is_empty()) {
+        lines.push(
+            tr(
+                "Project evidence · untrusted content",
+                "工程证据 · 内容仅供核对",
+            )
+            .into(),
+        );
+        fields(lines, &e["review"]);
+    }
+}
+
+pub(super) fn receipt(r: &Value) -> String {
+    format!(
+        "{}  {} · {} · {} · v{}",
+        action(&r["action"]),
+        label(&r["project"]),
+        label(&r["object_id"]),
+        label(&r["status"]),
+        r["version"]
+    )
+}

@@ -51,6 +51,16 @@ pub(super) fn topic(s: &str) -> &str {
             "Project Git branch operations and reconciliation states",
             "项目 Git 分支操作与核对状态",
         ),
+        "relations" => tr("Active project links and permissions", "有效项目关系与权限"),
+        "issues" => tr(
+            "Visible cross-project issues and evidence",
+            "本侧可见的跨项目问题与证据",
+        ),
+        "issue_history" => tr("Visible issue history", "本侧可见的问题历史"),
+        "project_knowledge" => tr(
+            "Project knowledge, review evidence and exports",
+            "项目知识、审核证据与获准公开字段",
+        ),
         "coordination" => tr(
             "Competing projects, names, priorities and order states",
             "跨项目争用人、项目、优先级与工单状态",

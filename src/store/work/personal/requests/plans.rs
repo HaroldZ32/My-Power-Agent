@@ -4,6 +4,7 @@ use super::*;
 mod assignment;
 mod coordination;
 mod goal;
+mod governance;
 mod group;
 mod handover;
 pub(in crate::store::work) mod inquiry;
@@ -96,6 +97,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Res
     match plan_tool {
         PlanTool::Assignment => assignment::preview(call, env, previous),
         PlanTool::Person => person::preview(call, env, previous),
+        PlanTool::Governance => governance::preview(call, previous),
         PlanTool::Group => group::preview(call, env, previous),
         PlanTool::Import => intake::preview(call, env),
         PlanTool::Project => project::preview(call, env, previous),
@@ -351,14 +353,26 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         pre_versions.insert("group_review_id".into(), effect["group_review_id"].clone());
     }
 
+    if ek == "governance" {
+        immutable_targets.push(json!({"counterpart":effect["counterpart"]["instance"],"object_id":effect["input"]["id"],"relation":effect["relation"]["id"]}));
+        pre_versions.insert("governance".into(), effect["before"].clone());
+        pre_versions.insert(
+            "counterpart_version".into(),
+            effect["counterpart"]["version"].clone(),
+        );
+    }
     let audience = match (ek, ea) {
+        ("governance", _) if effect["counterpart"].is_object() => "cross_project",
+        ("governance", _) => "project_shared",
         ("delivery", Some("publish" | "inspect")) => "external_destination",
         ("message", _) if effect["audience"] == "direct" => "direct_private",
         ("message", _) => "project_shared",
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
         _ => "local_control_plane",
     };
-    let paid_runs = if ek == "order" {
+    let paid_runs = if ek == "governance" {
+        effect["execution_impact"]["may_trigger_paid_runs"] == true
+    } else if ek == "order" {
         let scheduling_live = effect["target"]["automatic"] == true
             || effect["impact"]["active_goal_grant"].is_object();
         let clear_wakes_granted_parent = effect["impact"]["wakes_granted_parent"] == true;
@@ -1756,6 +1770,10 @@ fn build_receipt_summary(
     }
 
     let mut before = serde_json::Map::new();
+    if e["kind"] == "governance" {
+        target.insert("object_id".into(), result_val["object_id"].clone());
+        before.insert("object".into(), e["before"].clone());
+    }
     if !e["target"]["version"].is_null() {
         before.insert("version".into(), e["target"]["version"].clone());
     }
@@ -1869,6 +1887,8 @@ fn build_receipt_summary(
         "switch_result",
         "delegation_id",
         "delegation_state",
+        "serial",
+        "round",
         "need_id",
         "transferred_subtasks",
     ] {
@@ -1934,6 +1954,10 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
     let mut reasons: Vec<&'static str> = Vec::new();
     let mut details = serde_json::Map::new();
 
+    if e["kind"] == "governance" && r["state"] == "done" {
+        governance::drift(db, e, &receipt["result"], &mut reasons, &mut details)?;
+        changed = !reasons.is_empty();
+    }
     if let (Some(proj), Some(uid)) = (proj_opt, uid_opt) {
         details.insert("project".into(), json!(proj));
         if e["kind"] == "project" && e["action"] == "delete" && r["state"] == "done" {
@@ -2879,6 +2903,18 @@ pub(in crate::store::work) fn perform(
             complete(tx, &r, &mut out, req["resume"] == true)?;
             return Ok(out);
         }
+        Preview::Unavailable(reason) if call.tool == "chat_governance" && !issuing => {
+            let result = publish(
+                tx,
+                &r,
+                json!({"state":"obsolete","reason":reason,
+                "result":{"kind":"governance","action":r["effect"]["action"],"status":"INVALIDATED","confirmed":false}}),
+            )?;
+            matters::sync_decision(tx, &r, "obsolete", &result)?;
+            tx.execute("UPDATE personal_turns SET status='interrupted', body=json_set(json_remove(body,'$.waiting'),'$.reason',?) WHERE request_id=?",
+                params![reason,field(&r,"turn")?])?;
+            return Ok(ControlOutcome::plain(result));
+        }
         Preview::Unavailable(reason) if call.tool == "chat_order" && !issuing => {
             let drift_diff = order::compute_drift_diff(&r["effect"], &Value::Null);
             let planned = r["effect"]["scope"]["planned_count"]
@@ -2992,6 +3028,9 @@ pub(in crate::store::work) fn perform(
             assignment::apply(tx, &r, req)?
         }
         crate::store::work::personal::catalog::PlanTool::Person => person::apply(tx, &r, req)?,
+        crate::store::work::personal::catalog::PlanTool::Governance => {
+            governance::apply(tx, &r, req)?
+        }
         crate::store::work::personal::catalog::PlanTool::Group => group::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Import => intake::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Project => project::apply(tx, &r, req)?,
