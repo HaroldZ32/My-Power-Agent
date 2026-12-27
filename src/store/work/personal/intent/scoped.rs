@@ -2,6 +2,50 @@
 //! archive. It never supplies consent to execute, or applies to another tool.
 use super::*;
 
+// A general hold is already in force. Accept only a complete affirmative
+// instruction, never a verb found somewhere inside another predicate.
+fn clear_request(clause: &str, name: &str) -> bool {
+    fn take<'a>(s: &'a str, choices: &[&str]) -> &'a str {
+        choices.iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s)
+    }
+    let compact = clause.replace(' ', "");
+    let prefix = take(
+        &compact,
+        &["请帮我把", "麻烦把", "帮我把", "请把", "把", "请"],
+    );
+    let Some(scope) = prefix.strip_prefix(&name.replace(' ', "")) else {
+        return false;
+    };
+    let scope = take(scope, &["项目里", "项目", "那边", "这边", "里"]);
+    let scope = take(scope, &["的"]);
+    let Some(objects) = [
+        "未开工",
+        "还没动工",
+        "没动工",
+        "还没开始",
+        "没开始",
+        "排队",
+        "未启动",
+    ]
+    .iter()
+    .find_map(|p| scope.strip_prefix(p)) else {
+        return false;
+    };
+    let objects = take(objects, &["的"]);
+    let command = take(objects, &["工单", "单子", "单", "任务", "活儿", "活"]);
+    let command = take(command, &["帮我", "给我"]);
+    let Some(end) = ["全部撤", "全撤", "都撤", "统统撤"]
+        .iter()
+        .find_map(|p| command.strip_prefix(p))
+    else {
+        return false;
+    };
+    matches!(
+        end.trim_end_matches(['啊', '呀', '吧']),
+        "" | "掉" | "掉了" | "了" | "销" | "销掉"
+    )
+}
+
 pub(in crate::store::work::personal) fn permits_review(
     turn: &Value,
     tool: &str,
@@ -99,11 +143,7 @@ pub(in crate::store::work::personal) fn permits_review(
                         return false;
                     }
                     excluded = true;
-                } else if parts.iter().any(|s| {
-                    contains_target_token(s, &name)
-                        && has_any(s, &["未开工", "没动工", "没开始", "排队", "未启动"])
-                        && has_any(s, &["全撤", "都撤", "全部撤", "统统撤"])
-                }) {
+                } else if parts.iter().any(|s| clear_request(s, &name)) {
                     requested = true;
                 }
             }
@@ -155,7 +195,16 @@ mod tests {
             )
         };
         assert!(check(prompt, "north", "clear_queue"));
+        assert!(check(
+            "把 north 项目里的未开工工单全部撤销。south 有同名的，那边别动。",
+            "north",
+            "clear_queue"
+        ));
         for text in [
+            "north 排队的不要全部撤",
+            "north 排队的千万别都撤了",
+            "north 排队的没必要统统撤",
+            "north 排队的全撤了才怪",
             "north 排队的别全撤",
             "north 排队的不要全撤",
             "只是讨论 north 排队的全撤",
