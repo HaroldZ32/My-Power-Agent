@@ -2,6 +2,184 @@
 //! archive. It never supplies consent to execute, or applies to another tool.
 use super::*;
 
+// A general hold is already in force. Accept only a complete affirmative
+// instruction, never a verb found somewhere inside another predicate.
+fn take<'a>(s: &'a str, choices: &[&str]) -> &'a str {
+    choices.iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s)
+}
+
+fn clear_request(clause: &str, name: &str) -> bool {
+    let compact = clause.replace(' ', "");
+    let prefix = take(
+        &compact,
+        &["请帮我把", "麻烦把", "帮我把", "请把", "把", "请"],
+    );
+    let Some(scope) = prefix.strip_prefix(&name.replace(' ', "")) else {
+        return false;
+    };
+    let scope = take(scope, &["项目里", "项目", "那边", "这边", "里"]);
+    let scope = take(scope, &["的"]);
+    let Some(objects) = [
+        "未开工",
+        "还没动工",
+        "没动工",
+        "还没开始",
+        "没开始",
+        "排队",
+        "未启动",
+    ]
+    .iter()
+    .find_map(|p| scope.strip_prefix(p)) else {
+        return false;
+    };
+    let objects = take(objects, &["的"]);
+    let command = take(objects, &["工单", "单子", "单", "任务", "活儿", "活"]);
+    let command = take(command, &["帮我", "给我"]);
+    let Some(end) = ["全部撤", "全撤", "都撤", "统统撤"]
+        .iter()
+        .find_map(|p| command.strip_prefix(p))
+    else {
+        return false;
+    };
+    matches!(
+        end.trim_end_matches(['啊', '呀', '吧']),
+        "" | "掉" | "掉了" | "了" | "销" | "销掉"
+    )
+}
+
+// Parse one local archive request. A subject, its command and the optional
+// following location must be adjacent. No intervening project or predicate
+// can lend its target, locality or authorization to the operation.
+fn local_archive(clauses: &[String], name: &str) -> bool {
+    let mut parts = clauses.iter().map(|s| s.replace(' ', ""));
+    let Some(subject) = parts.next() else {
+        return false;
+    };
+    let subject = take(
+        &subject,
+        &["请帮我把", "请把", "帮我把", "把", "请给", "给", "请"],
+    );
+    let Some(scope) = subject.strip_prefix(&name.replace(' ', "")) else {
+        return false;
+    };
+    let scope = take(scope, &["项目的", "项目", "的"]);
+    let scope = take(scope, &["眼下", "现在", "当前", "最新"]);
+    let scope = take(
+        scope,
+        &["已验收通过", "验收通过", "已验收", "验收过", "验收"],
+    );
+    let scope = take(scope, &["的那一版", "的那版", "的版本", "版"]);
+    let command = if scope.is_empty() {
+        parts.next().unwrap_or_default()
+    } else {
+        scope.to_owned()
+    };
+    let command = take(&command, &["请帮我", "帮我", "麻烦", "请", "给我"]);
+    let command = take(command, &["在"]);
+    let verb = take(command, &["这台机器上", "本地", "本机"]);
+    let mut local = verb != command;
+    let Some(suffix) = [
+        "打个tar包",
+        "打成tar包",
+        "打成tar",
+        "打个tar",
+        "打包",
+        "归档",
+    ]
+    .iter()
+    .find_map(|p| verb.strip_prefix(p)) else {
+        return false;
+    };
+    let suffix = suffix.trim_end_matches(['啊', '呀', '吧']);
+    if !suffix.is_empty() {
+        if !local_place(suffix) {
+            return false;
+        }
+        local = true;
+    }
+    let mut remote_hold = false;
+    for part in parts {
+        if !remote_hold && local_place(&part) {
+            local = true;
+            continue;
+        }
+        let hold = part
+            .trim_start_matches('也')
+            .trim_end_matches(['啊', '呀', '了', '吧']);
+        if !matches!(
+            hold,
+            "别动服务器"
+                | "不要动服务器"
+                | "别动远端"
+                | "不要动远端"
+                | "远端别碰"
+                | "别碰远端"
+                | "不要碰远端"
+                | "别往远端传"
+                | "不要上传"
+                | "别上传"
+        ) {
+            return false;
+        }
+        remote_hold = true;
+    }
+    local && remote_hold
+}
+
+fn local_place(s: &str) -> bool {
+    let place = take(s, &["就放在", "就放", "放在", "放", "存在", "存到"]);
+    let rest = take(place, &["本机", "本地", "这台机器上"]);
+    rest != place && matches!(rest, "" | "默认位置" | "默认目录" | "平时默认存的地方")
+}
+
+fn queue_only(lower: &str, name: &str, known_project: impl Fn(&str) -> bool) -> bool {
+    let mut requested = false;
+    let mut excluded = false;
+    for sentence in lower
+        .split(['。', '；', ';', '！', '!', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parts = split_clauses(sentence);
+        if !requested && parts.first().is_some_and(|s| clear_request(s, name)) {
+            if parts.iter().skip(1).any(|s| {
+                !matches!(
+                    s.as_str(),
+                    "已开工的照旧" | "已经干起来的照旧" | "其他照旧" | "其他不变"
+                )
+            }) {
+                return false;
+            }
+            requested = true;
+            continue;
+        }
+        // Detached "那边" must follow a verified, different project in the
+        // same sentence. A blanket stop or another command is not a scope.
+        let [subject, hold] = parts.as_slice() else {
+            return false;
+        };
+        let Some((other, detail)) = subject.split_once(char::is_whitespace) else {
+            return false;
+        };
+        if other == name
+            || !known_project(other)
+            || contains_target_token(sentence, name)
+            || !matches!(
+                detail.trim(),
+                "有同名的" | "也有同名的" | "也有些同名的" | "也有同名工单" | "有同名工单"
+            )
+            || !matches!(
+                hold.trim_end_matches(['啊', '呀', '了', '吧']),
+                "那边别动" | "那边不要动" | "那边别碰" | "那边不要碰"
+            )
+        {
+            return false;
+        }
+        excluded = true;
+    }
+    requested && excluded
+}
+
 pub(in crate::store::work::personal) fn permits_review(
     turn: &Value,
     tool: &str,
@@ -25,112 +203,15 @@ pub(in crate::store::work::personal) fn permits_review(
     }
     let lower = outer.to_lowercase();
     let name = name.to_lowercase();
-    let clauses = split_clauses(&lower);
-    // Do not turn a partial constraint into permission to act on a quoted,
-    // conditional, consultative or subsequently withdrawn request.
-    let remaining = clauses
-        .iter()
-        .filter(|s| !clause_has_target_negation(s))
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("，");
-    if classify_utterance(&remaining)
-        .disposition
-        .blocks_write_proposal()
-    {
-        return false;
-    }
-    if clauses.iter().any(|s| {
-        clause_has_turn_retraction(s)
-            || clause_has_meta_discussion(s)
-            || has_any(
-                s,
-                &[
-                    "如果",
-                    "假如",
-                    "要是",
-                    "不想",
-                    "不用",
-                    "先不",
-                    "算了",
-                    "不撤",
-                    "不要撤",
-                    "不全撤",
-                    "别全撤",
-                    "不要全撤",
-                    "不能",
-                    "不许",
-                    "暂停",
-                    "不需要",
-                    "是否",
-                    "能否",
-                    "别撤",
-                    "不打包",
-                    "不要打",
-                    "别打",
-                    "？",
-                    "?",
-                ],
-            )
-    }) {
+    if conditional(&lower) || lower.contains(['？', '?']) {
         return false;
     }
     match (tool, args["action"].as_str()) {
-        ("chat_order", Some("clear_queue")) => {
-            let mut requested = false;
-            let mut excluded = false;
-            for sentence in lower.split(['。', '；', ';', '！', '!', '\n']) {
-                let parts = split_clauses(sentence);
-                if parts.iter().any(|s| clause_has_target_negation(s)) {
-                    // Resolve a detached "那边" only inside the same sentence
-                    // and only after an independently verified project name.
-                    let Some(other) = sentence.split_whitespace().next() else {
-                        return false;
-                    };
-                    if other == name
-                        || !known_project(other)
-                        || contains_target_token(sentence, &name)
-                        || !matches!(parts.as_slice(), [_, hold] if matches!(
-                            hold.trim_end_matches(['啊','呀','了','吧']),
-                            "那边别动" | "那边不要动" | "那边别碰" | "那边不要碰"
-                        ))
-                        || clause_has_target_negation(&parts[0])
-                    {
-                        return false;
-                    }
-                    excluded = true;
-                } else if parts.iter().any(|s| {
-                    contains_target_token(s, &name)
-                        && has_any(s, &["未开工", "没动工", "没开始", "排队", "未启动"])
-                        && has_any(s, &["全撤", "都撤", "全部撤", "统统撤"])
-                }) {
-                    requested = true;
-                }
-            }
-            requested && excluded
-        }
+        ("chat_order", Some("clear_queue")) => queue_only(&lower, &name, known_project),
         ("chat_delivery", Some("publish"))
             if args["method"] == "archive" && args.get("output").is_none() =>
         {
-            contains_target_token(&remaining, &name)
-                && has_any(&remaining, &["本地", "本机", "这台机器"])
-                && has_any(&remaining, &["打个 tar", "打成 tar", "打包", "归档"])
-                && clauses
-                    .iter()
-                    .filter(|s| clause_has_target_negation(s))
-                    .all(|s| {
-                        matches!(
-                            s.trim_start_matches('也')
-                                .trim_end_matches(['啊', '呀', '了', '吧']),
-                            "别动服务器"
-                                | "不要动服务器"
-                                | "别动远端"
-                                | "不要动远端"
-                                | "远端别碰"
-                                | "别碰远端"
-                                | "不要碰远端"
-                        )
-                    })
+            local_archive(&split_clauses(&lower), &name)
         }
         _ => false,
     }
@@ -155,7 +236,18 @@ mod tests {
             )
         };
         assert!(check(prompt, "north", "clear_queue"));
+        assert!(check(
+            "把 north 项目里的未开工工单全部撤销。south 有同名的，那边别动。",
+            "north",
+            "clear_queue"
+        ));
         for text in [
+            "假设把 north 排队的全撤",
+            "north 排队的全撤了吗",
+            "north 排队的不要全部撤",
+            "north 排队的千万别都撤了",
+            "north 排队的没必要统统撤",
+            "north 排队的全撤了才怪",
             "north 排队的别全撤",
             "north 排队的不要全撤",
             "只是讨论 north 排队的全撤",
@@ -201,6 +293,25 @@ mod tests {
         };
         let text = "demo 打个 tar 包放在本机，别动服务器";
         assert!(check(text, "archive"));
+        let accepted = "demo 眼下验收过的那版，帮我打个 tar 包吧。就放这台机器上平时默认存的地方，别往远端传，也别动服务器。";
+        assert!(local_archive(&split_clauses(accepted), "demo"));
+        for method in ["archive", "git", "github"] {
+            let decision = check_turn_allows_tool_proposal(
+                &json!({"prompt":accepted}),
+                "chat_delivery",
+                &json!({"project":"demo","action":"publish","method":method}),
+                Some("demo"),
+            );
+            assert_eq!(decision.is_none(), method == "archive");
+        }
+        for phrase in [
+            "demo 本机别归档，别动服务器",
+            "demo 在本机。给 alpha 打包，别动服务器",
+            "假设 demo 本地打包，别动服务器",
+            "demo 本地打包了吗，别动服务器",
+        ] {
+            assert!(!check(phrase, "archive"), "{phrase}");
+        }
         for method in ["git", "github", "directory"] {
             assert!(!check(text, method));
         }

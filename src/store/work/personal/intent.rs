@@ -586,24 +586,7 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
 
     // 4. Hypothetical / counterfactual / cost-impact inquiry without an imperative execution clause.
-    let has_conditional = has_any(
-        &outer_lower,
-        &[
-            "如果",
-            "假如",
-            "假设",
-            "要是",
-            "万一",
-            "倘若",
-            "假定",
-            "if we ",
-            "if i ",
-            "what if ",
-            "suppose ",
-            "assuming ",
-            "hypothetically",
-        ],
-    );
+    let has_conditional = conditional(&outer_lower);
     let is_question_or_eval = trimmed.ends_with(['?', '？'])
         || has_any(
             &outer_lower,
@@ -673,6 +656,27 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
         disposition: TurnDisposition::ActionOrOpen,
         signals,
     }
+}
+
+fn conditional(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "如果",
+            "假如",
+            "假设",
+            "要是",
+            "万一",
+            "倘若",
+            "假定",
+            "if we ",
+            "if i ",
+            "what if ",
+            "suppose ",
+            "assuming ",
+            "hypothetically",
+        ],
+    )
 }
 
 fn text_holds_publish(lower: &str) -> bool {
@@ -1129,6 +1133,33 @@ pub(super) fn check_turn_allows_tool_proposal(
     });
     let holds_publish = (text_holds_publish(&lower) && !overrides_publish_hold)
         || cont_lower.as_deref().is_some_and(text_holds_publish);
+    // A reference to an accepted version can itself contain an action word.
+    // Keep an explicit local-only restriction independent of that classification.
+    if tool == "chat_delivery"
+        && args["action"] == "publish"
+        && matches!(args["method"].as_str(), Some("git" | "github"))
+        && std::iter::once(lower.as_str())
+            .chain(cont_lower.as_deref())
+            .any(|s| {
+                has_any(
+                    s,
+                    &[
+                        "别动服务器",
+                        "不要动服务器",
+                        "别动远端",
+                        "不要动远端",
+                        "远端别碰",
+                        "别碰远端",
+                        "不要碰远端",
+                        "别往远端传",
+                        "不要上传",
+                        "别上传",
+                    ],
+                )
+            })
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
     if holds_publish
         && ((tool == "chat_delivery"
             && matches!(args["action"].as_str(), Some("publish" | "retry")))
