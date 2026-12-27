@@ -1824,7 +1824,11 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 "source": source,
                 "state": "done",
                 "request": result["request"],
-                "reusable": true,
+                "completed_action": result["completed_action"],
+                "confirmed": result["confirmed"],
+                "created": result["result"]["created"].as_u64(),
+                "joined": result["result"]["joined"].as_u64(),
+                "reusable": result["confirmed"] == true,
             });
             checked.push(item.clone());
             evidence.push(item);
