@@ -149,6 +149,55 @@ fn store(db: &Connection, uid: &str, doc: &Value) -> Result<()> {
     )?;
     Ok(())
 }
+// Preview and publication must select the same contracts. A new revision of
+// the same document supersedes its predecessor before this rule runs.
+const CONTRACT_CHANGE: &str = "uid=?1 AND state='ACTIVE' AND json_extract(doc,'$.entry.kind')='contract'
+    AND json_extract(doc,'$.entry.title')=?2 AND json_extract(doc,'$.entry.applies_to') IS NOT ?3
+    AND EXISTS(SELECT 1 FROM json_each(doc,'$.entry.modules') a JOIN json_each(?4) b ON a.value=b.value)";
+
+pub(super) fn publication_changes(
+    db: &Connection,
+    uid: &str,
+    id: Option<&str>,
+    entry: &Value,
+) -> Result<Vec<Value>> {
+    if id.is_none() && entry["kind"] != "contract" {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,revision,state,
+           (SELECT count(*) FROM project_links l JOIN project_exports x ON x.link=l.id
+             WHERE l.provider=k.uid AND l.expires>?7 AND x.entry=k.id AND x.revision=k.revision
+             AND k.state='ACTIVE')
+         FROM project_knowledge k WHERE (uid=?1 AND id=?5 AND state IN ('ACTIVE','NEEDS_REVIEW'))
+           OR (?6='contract' AND {CONTRACT_CHANGE}) ORDER BY id,revision"
+    ))?;
+    let rows = stmt.query_map(
+        params![
+            uid,
+            entry["title"].as_str(),
+            entry["applies_to"].as_str(),
+            entry["modules"].to_string(),
+            id,
+            entry["kind"].as_str(),
+            now_ms()
+        ],
+        |row| {
+            let key: String = row.get(0)?;
+            let next = if Some(key.as_str()) == id {
+                "SUPERSEDED"
+            } else {
+                "NEEDS_REVIEW"
+            };
+            Ok(
+                json!({"id":key,"revision":row.get::<_,i64>(1)?,"from":row.get::<_,String>(2)?,
+            "to":next,"exports_unavailable":row.get::<_,i64>(3)?}),
+            )
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn publish(db: &Connection, uid: &str, doc: &mut Value, actor: &str) -> Result<()> {
     let old:Option<Value>=db.query_row("SELECT doc FROM project_knowledge WHERE uid=? AND id=? AND state IN ('ACTIVE','NEEDS_REVIEW')",
         params![uid,doc["id"].as_str()],|r|stored_json(r.get(0)?)).optional()?;
@@ -162,10 +211,8 @@ fn publish(db: &Connection, uid: &str, doc: &mut Value, actor: &str) -> Result<(
         return conflict("stale_knowledge_revision");
     }
     if doc["entry"]["kind"] == "contract" {
-        db.execute("UPDATE project_knowledge SET state='NEEDS_REVIEW',doc=json_set(doc,'$.state','NEEDS_REVIEW','$.reason','contract_version_changed')
-            WHERE uid=? AND state='ACTIVE' AND json_extract(doc,'$.entry.kind')='contract'
-            AND json_extract(doc,'$.entry.title')=? AND json_extract(doc,'$.entry.applies_to') IS NOT ?
-            AND EXISTS(SELECT 1 FROM json_each(doc,'$.entry.modules') a JOIN json_each(?) b ON a.value=b.value)",
+        db.execute(&format!("UPDATE project_knowledge SET state='NEEDS_REVIEW',doc=json_set(doc,'$.state','NEEDS_REVIEW','$.reason','contract_version_changed')
+            WHERE {CONTRACT_CHANGE}"),
             params![uid,doc["entry"]["title"].as_str(),doc["entry"]["applies_to"].as_str(),doc["entry"]["modules"].to_string()])?;
     }
     doc["state"] = json!("ACTIVE");

@@ -84,6 +84,26 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         label(&e["expected"]["state"])
     ));
     fields(lines, &e["input"]);
+    if let Some(changes) = e["publication_changes"].as_array() {
+        lines.push(
+            tr(
+                "Other revisions affected by publication",
+                "发布将影响以下知识版本",
+            )
+            .into(),
+        );
+        for change in changes {
+            lines.push(format!(
+                "  {} v{} · {} → {} · {} {}",
+                label(&change["id"]),
+                change["revision"],
+                label(&change["from"]),
+                label(&change["to"]),
+                tr("Exports that become unavailable", "将失效的跨项目导出数"),
+                change["exports_unavailable"]
+            ));
+        }
+    }
     if e["review"].as_object().is_some_and(|v| !v.is_empty()) {
         lines.push(
             tr(

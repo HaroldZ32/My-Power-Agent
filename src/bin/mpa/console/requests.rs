@@ -161,6 +161,57 @@ pub(super) fn title(r: &Value) -> String {
     }
 }
 
+fn read_scope(r: &Value) -> String {
+    let name = text(&r["resource"]["view"]);
+    let filters = &r["read_filters"];
+    let mut lines = vec![topic(name).to_owned()];
+    if name == "project_knowledge" && filters.is_object() {
+        if let Some(link) = filters["relation"].as_str() {
+            lines.push(format!(
+                "{} {}",
+                tr("Published fields through relation", "仅限关系已发布字段"),
+                view::visible(link)
+            ));
+        } else if filters["object_id"].is_string() {
+            lines.push(
+                tr(
+                    "Local revision history, including drafts",
+                    "本项目全部版本历史，含草稿",
+                )
+                .into(),
+            );
+        } else {
+            lines.push(format!(
+                "{} {}",
+                tr("Local knowledge state", "本项目知识状态"),
+                view::visible(filters["knowledge_state"].as_str().unwrap_or("ACTIVE"))
+            ));
+        }
+    }
+    for (key, title) in [
+        ("object_id", tr("Object", "对象")),
+        ("query", tr("Search", "检索")),
+    ] {
+        if let Some(value) = filters[key].as_str() {
+            lines.push(format!("{title}  {}", view::visible(value)));
+        }
+    }
+    let limit = match name {
+        "coordination" => tr("This read only · up to 24 orders across projects. No writes, contact or runs.",
+            "仅本次 · 跨项目读取最多 24 项，不写入、不联系成员、不开工。").to_owned(),
+        "reports" => tr("This read only. Up to 3 shared reports, 768 characters each. Excludes private chats. No writes or runs.",
+            "仅本次 · 最多 3 份共享工单报告，每份最多 768 字。私聊不在范围内，不写入、不开工。").to_owned(),
+        _ if r["session_allowed"] == false => crate::language::msg!(
+            "One read only. Up to {} rows. No writes or runs.", "仅本次读取，最多 {} 条。无写入或工程运行。", r["max_items"]),
+        _ if r["max_items"] == 3 => tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
+            "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。").to_owned(),
+        _ => tr("For this question only. Up to 24 rows per read. No writes or runs. /revoke ends session access.",
+            "供回答当前问题，每次最多 24 条。无写入或工程运行。/revoke 撤销会话许可。").to_owned(),
+    };
+    lines.push(limit);
+    lines.join("\n")
+}
+
 impl Panel {
     pub fn new(request: Value) -> Self {
         Self {
@@ -488,27 +539,14 @@ impl Panel {
             plans::review(r)
         } else if self.permission() {
             format!(
-                "{}  {}\n{} · {} · {}\n{}\n{cost}",
+                "{}  {}\n{} · {} · {}\n{cost}",
                 view::visible(text(&r["resource"]["project"])),
-                topic(text(&r["resource"]["view"])),
+                read_scope(r),
                 text(&r["tool"]),
                 text(&r["model"]["harness"]),
                 r["model"]["model"]
                     .as_str()
                     .unwrap_or(tr("default", "默认")),
-                if r["resource"]["view"] == "coordination" {
-                    tr("This read only · up to 24 orders across projects. No writes, contact or runs.",
-                   "仅本次 · 跨项目读取最多 24 项，不写入、不联系成员、不开工。")
-                } else if r["resource"]["view"] == "reports" {
-                    tr("This read only. Up to 3 shared reports, 768 characters each. Excludes private chats. No writes or runs.",
-                       "仅本次 · 最多 3 份共享工单报告，每份最多 768 字。私聊不在范围内，不写入、不开工。")
-                } else if r["max_items"] == 3 {
-                    tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
-                "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。")
-                } else {
-                    tr("For this question only. Up to 24 rows per read. No writes or runs. /revoke ends session access.",
-                "供回答当前问题，每次最多 24 条。无写入或工程运行。/revoke 撤销会话许可。")
-                }
             )
         } else {
             format!(
@@ -610,4 +648,23 @@ impl Panel {
         }
         f.render_widget(Line::from(label).fg(GOLD), footer);
     }
+}
+
+#[test]
+fn governance_permission_discloses_one_read_and_exact_knowledge_scope() {
+    let mut req = json!({"resource":{"view":"project_knowledge"},"max_items":6,
+        "session_allowed":false,"read_filters":{"relation":"R-link","object_id":"K-id","query":"gate"}});
+    let export = read_scope(&req);
+    for part in ["6", "R-link", "K-id", "gate"] {
+        assert!(export.contains(part));
+    }
+    assert!(!export.contains("/revoke"));
+    assert!(!export.contains("24"));
+    req["read_filters"] = json!({"object_id":"K-id"});
+    let history = read_scope(&req);
+    assert!(history.contains("drafts") || history.contains("草稿"));
+    req["read_filters"] = json!({"knowledge_state":"PENDING"});
+    assert!(read_scope(&req).contains("PENDING"));
+    req["read_filters"] = json!({});
+    assert!(read_scope(&req).contains("ACTIVE"));
 }
