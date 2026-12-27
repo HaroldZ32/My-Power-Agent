@@ -37,13 +37,18 @@ python3 -B tests/e2e/communication_parity.py
 
 ## O44–O46　问题、许可、跟进和对话边界
 
-另运行[对话控制脚本](../tests/e2e/chat_control_parity.py)。沿用以上本机回环环境，按组复跑使用以下命令。也可省略组名顺序运行全部组。
+另运行[对话控制脚本](../tests/e2e/chat_control_parity.py)。沿用以上本机回环环境，省略组名顺序运行以下四组。
 
 ```bash
 python3 -B tests/e2e/chat_control_parity.py questions
 python3 -B tests/e2e/chat_control_parity.py follow
 python3 -B tests/e2e/chat_control_parity.py history
 python3 -B tests/e2e/chat_control_parity.py intent
+```
+
+另有一组依赖[讨论意图修复 #241](https://github.com/HaroldZ32/My-Power-Agent/pull/241)，需在包含该修复的版本上单独执行。基础版本会生成待批卡，触发断言。
+
+```bash
 python3 -B tests/e2e/chat_control_parity.py discussion
 ```
 
