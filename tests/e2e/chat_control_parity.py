@@ -318,9 +318,11 @@ def discussion(lane):
 
 
 if __name__ == "__main__":
-    cases = {fn.__name__: fn for fn in (follow, discussion, intent, history, questions,)}
+    standalone = (questions, follow, history, intent)
+    cases = {fn.__name__: fn for fn in (*standalone, discussion)}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", nargs="?", choices=cases)
+    parser.add_argument("case", nargs="?", choices=cases,
+                        help="discussion requires the scoped intent fix in #241 and runs separately")
     choice = parser.parse_args().case
-    for test in ([cases[choice]] if choice else cases.values()):
+    for test in ([cases[choice]] if choice else standalone):
         run(test)

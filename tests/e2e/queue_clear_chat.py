@@ -624,7 +624,7 @@ def run_datasets_4_5_and_rows_4_5_6_7():
 
                 # Propose clearing alpha mixed queue -> first asks scope clarification (held + awaiting release)!
                 obs["mode"] = "propose_alpha_mixed"
-                say(tty, "把 alpha 排队的工单清空")
+                say(tty, "把 alpha 排队的工单全部撤销。beta 有同名的工单，那边别动。")
                 tty.wait("排队工单含暂挂或待放行项", also=("仅清空普通排队工单",), timeout=25)
                 tty.keys("1", "Enter")
                 tty.wait(

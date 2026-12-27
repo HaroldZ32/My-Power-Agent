@@ -209,12 +209,21 @@ pub(in crate::store::work::personal) fn permits_review(
     args: &Value,
     project: Option<&str>,
     known_project: impl Fn(&str) -> bool,
+    answered_scope: impl Fn(&str) -> bool,
 ) -> bool {
     let Some(name) = project else { return false };
-    if args["project"] != name
-        || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "verified")
-    {
+    if args["project"] != name {
         return false;
+    }
+    if let Some(id) = turn["decision_id"].as_str() {
+        match turn["continuation"]["state"].as_str() {
+            Some("verified") => {}
+            Some("answered")
+                if tool == "chat_order"
+                    && args["action"] == "clear_queue"
+                    && answered_scope(id) => {}
+            _ => return false,
+        }
     }
     let raw = turn["prompt"]
         .as_str()
@@ -256,6 +265,7 @@ mod tests {
                 &json!({"project":project,"action":action}),
                 Some(project),
                 |n| matches!(n, "north" | "south"),
+                |_| false,
             )
         };
         assert!(check(prompt, "north", "clear_queue"));
@@ -335,6 +345,7 @@ mod tests {
                 "chat_delivery",
                 &json!({"project":"demo","action":"publish","method":method}),
                 Some("demo"),
+                |_| false,
                 |_| false,
             )
         };

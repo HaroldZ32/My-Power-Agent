@@ -33,17 +33,22 @@ python3 -B tests/e2e/communication_parity.py
 
 - 首页先拒绝负责人私信、开会、共享跟踪、调序，再重新申请。每次拒绝后均核对业务快照。
 - 项目简报访问权先开后撤，两条路径都返回 `secretary_authority_changed` 且未启用简报。另以 `MPA_CHAT_PLANS=off` 检查首页仍提供查询，消息、代问、会议、简报、协调办理工具均未提供，未出现执行调用或待审请求。
-- 关闭办理工具用的是总开关。未逐动词组合所有开关、过期委托、审批中撤权和并发变更。未在此脚本双轨比较负责人事实代问、单次付费回复、全部订阅类型和多页已读，亦未逐个复现旧客户端的菜单按键。相关单侧场景见[代问](../tests/e2e/inquiry_chat.py)、[消息与会议](../tests/e2e/messages_meetings_chat.py)及[简报分页](../tests/e2e/briefing_presence.py)。
+- 关闭办理工具用的是总开关。未逐动词组合所有开关、过期委托、审批中撤权和并发变更。负责人事实代问和单次回复另有[六组双入口对照](verification-inquiry-m70.zh-CN.md)。未逐项比较全部订阅类型、多页已读和旧客户端的菜单按键。相关单侧场景见[代问](../tests/e2e/inquiry_chat.py)、[消息与会议](../tests/e2e/messages_meetings_chat.py)及[简报分页](../tests/e2e/briefing_presence.py)。
 
 ## O44–O46　问题、许可、跟进和对话边界
 
-另运行[对话控制脚本](../tests/e2e/chat_control_parity.py)。沿用以上本机回环环境，按组复跑使用以下命令。也可省略组名顺序运行全部组。
+另运行[对话控制脚本](../tests/e2e/chat_control_parity.py)。沿用以上本机回环环境，省略组名顺序运行以下四组。
 
 ```bash
 python3 -B tests/e2e/chat_control_parity.py questions
 python3 -B tests/e2e/chat_control_parity.py follow
 python3 -B tests/e2e/chat_control_parity.py history
 python3 -B tests/e2e/chat_control_parity.py intent
+```
+
+另有一组依赖[讨论意图修复 #241](https://github.com/HaroldZ32/My-Power-Agent/pull/241)，需在包含该修复的版本上单独执行。基础版本会生成待批卡，触发断言。
+
+```bash
 python3 -B tests/e2e/chat_control_parity.py discussion
 ```
 

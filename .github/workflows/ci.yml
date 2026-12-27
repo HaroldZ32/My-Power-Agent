@@ -33,19 +33,36 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Identify docs and new standalone checks
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B .github/ci_scope.py >> "$GITHUB_OUTPUT"
+      - name: Check documentation and Python syntax
+        if: matrix.task == 'lint' && steps.scope.outputs.light == 'true'
+        run: |
+          git diff --check HEAD^1 HEAD
+          python3 -m compileall -q tests/e2e
+      - name: Verify workflow scope and offline tests
+        if: matrix.task == 'test'
+        run: |
+          python3 -B .github/ci_scope_test.py
+          python3 -B -m unittest discover -s tests/e2e -p '*_test.py'
       - name: Select Rust and identify the toolchain
         id: rust
+        if: steps.scope.outputs.light != 'true'
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           echo "version=$(rustc +stable -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
-      - name: Check formatting and offline dialogue grading
-        if: matrix.task == 'lint'
+      - name: Check formatting
+        if: matrix.task == 'lint' && steps.scope.outputs.light != 'true'
         run: |
           cargo +stable fmt --all --check
-          python3 -B tests/e2e/dialogue_grading_test.py
-          python3 -B tests/e2e/parallel_fixtures_test.py
       - name: Cache Cargo dependencies
         id: cache
+        if: steps.scope.outputs.light != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -55,20 +72,20 @@ jobs:
             target/release
           key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ matrix.task }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
       - name: Clippy
-        if: matrix.task == 'lint'
+        if: matrix.task == 'lint' && steps.scope.outputs.light != 'true'
         run: cargo +stable clippy --locked --release --all-targets -- -D warnings
       - name: Test Rust, including home, tool contracts, scope and receipts
-        if: matrix.task == 'test'
+        if: matrix.task == 'test' && steps.scope.outputs.light != 'true'
         env:
           AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel
         run: cargo +stable test --locked --release
       - name: Smoke-test default home with disposable state
-        if: matrix.task == 'test'
+        if: matrix.task == 'test' && steps.scope.outputs.light != 'true'
         run: |
           command -v tmux || sudo apt-get install -y tmux
           python3 -B tests/e2e/home_chat.py --offline
       - name: Keep only dependency artifacts in the cache
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.scope.outputs.light != 'true' && steps.cache.outputs.cache-hit != 'true'
         run: cargo +stable clean --release --package agent-channel
 
   # Preserve the existing main protection context for both parallel jobs.
