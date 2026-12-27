@@ -338,6 +338,50 @@ fn clause_has_meta_discussion(clause: &str) -> bool {
     has_any(clause, META_ZH) || has_any(clause, META_EN)
 }
 
+// This exception requires an unqualified project brief. An individual
+// question or condition is enough to retain the hold, even if it precedes
+// the effort preference and has no final question mark.
+fn qualifies_project_request(clause: &str) -> bool {
+    conditional(clause)
+        || has_evaluation(clause)
+        || asks_for_opinion(clause)
+        || has_deliberative_terms(clause)
+        || clause.contains(['?', '？'])
+        || clause.ends_with('吗')
+        || has_any(
+            clause,
+            &[
+                "的话",
+                "是否",
+                "能不能",
+                "可不可以",
+                "行不行",
+                "is it possible",
+                "is this possible",
+                "can we ",
+                "could we ",
+            ],
+        )
+        || clause
+            .split_ascii_whitespace()
+            .any(|word| matches!(word, "if" | "unless"))
+}
+
+// A request to reduce the user's repetitive input does not retract a
+// separate project brief. Match a complete clause so an actual stop, edit
+// or condition cannot disappear along with a preference.
+fn asks_for_less_input(clause: &str) -> bool {
+    let clause = clause.trim_end_matches(['啊', '呀', '吧']);
+    let clause = clause.strip_prefix("请").unwrap_or(clause);
+    let clause = clause.strip_prefix("尽量").unwrap_or(clause);
+    ["别让我", "不要让我", "不用让我"].iter().any(|prefix| {
+        matches!(
+            clause.strip_prefix(prefix),
+            Some("来回操作" | "反复操作" | "重复操作" | "多次操作")
+        )
+    })
+}
+
 fn clause_has_positive_delegation(clause: &str) -> bool {
     if clause_has_explicit_hold(clause) || clause_has_meta_discussion(clause) {
         return false;
@@ -490,50 +534,6 @@ fn has_deliberative_terms(text: &str) -> bool {
             "do we need to",
         ],
     )
-}
-
-// This exception requires an unqualified project brief. An individual
-// question or condition is enough to retain the hold, even if it precedes
-// the effort preference and has no final question mark.
-fn qualifies_project_request(clause: &str) -> bool {
-    conditional(clause)
-        || has_evaluation(clause)
-        || asks_for_opinion(clause)
-        || has_deliberative_terms(clause)
-        || clause.contains(['?', '？'])
-        || clause.ends_with('吗')
-        || has_any(
-            clause,
-            &[
-                "的话",
-                "是否",
-                "能不能",
-                "可不可以",
-                "行不行",
-                "is it possible",
-                "is this possible",
-                "can we ",
-                "could we ",
-            ],
-        )
-        || clause
-            .split_ascii_whitespace()
-            .any(|word| matches!(word, "if" | "unless"))
-}
-
-// A request to reduce the user's repetitive input does not retract a
-// separate project brief. Match a complete clause so an actual stop, edit
-// or condition cannot disappear along with a preference.
-fn asks_for_less_input(clause: &str) -> bool {
-    let clause = clause.trim_end_matches(['啊', '呀', '吧']);
-    let clause = clause.strip_prefix("请").unwrap_or(clause);
-    let clause = clause.strip_prefix("尽量").unwrap_or(clause);
-    ["别让我", "不要让我", "不用让我"].iter().any(|prefix| {
-        matches!(
-            clause.strip_prefix(prefix),
-            Some("来回操作" | "反复操作" | "重复操作" | "多次操作")
-        )
-    })
 }
 
 pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
