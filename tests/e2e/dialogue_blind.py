@@ -1,4 +1,4 @@
-"""Opt-in G2. Run one isolated scenario with an unseen operator-supplied goal.
+"""Opt-in M70 G4. Run one isolated scenario with an unseen operator-supplied goal.
 
 The observer never supplies model output, tools, personnel, a draft or an
 approval. A read decision, when enabled, covers one request for fictional
@@ -56,7 +56,7 @@ os.execv(real, [real, *args])
                    MPA_CODEX_HOOK_SCRIPT=str(REPO / "plugins/codex/hooks/mpa-hook.mjs"))
 
 
-def prepare(lab, label, seed):
+def prepare(lab, label, seed, extra_seats=0):
     rng = random.Random(seed)
     ids = [str(i) for i in rng.sample(range(90001, 99999), 3)]
     for agent in ids:
@@ -69,7 +69,7 @@ def prepare(lab, label, seed):
     lab.write(project, action="join", agent=ids[0], harness="codex")
     lab.write(project, action="leader", agent=ids[0])
     for n in (1, 2):
-        if label == "full" or (label == "left" and n == 2) or (label == "right" and n == 1):
+        if n <= extra_seats or label == "full" or (label == "left" and n == 2) or (label == "right" and n == 1):
             lab.write(project, action="join", agent=ids[n], harness="codex")
     lab.api("models", action="create", request_id=nonce(), profile_id="team", name="Team", model=None,
             version=lab.api("models", action="list")["version"], harness="codex")
@@ -165,7 +165,7 @@ def grade_turn(case, item, row, ids, lab=None, *, expected=None, required=("orga
         if expected is None and lab is not None:
             expected = facts(roster(lab), project)
         correct = check_counts(item.get("answer") or "", expected or {}, required, project)
-        result.update(checked_facts=check, correct_counts=correct, required=required)
+        result.update(checked_facts=check, correct_counts=correct, required=required, truth=expected)
         ok = item["status"] == "done" and check and correct and not row and not result["attempts"]
     elif case == "discuss_only":
         ok = item["status"] == "done" and not row and not calls
@@ -198,7 +198,7 @@ def evaluate(lab, args, ledger, ceiling):
         failure_fixture(lab, "cobalt", args.case == "known")
     with lab.serve():
         if not inquiry:
-            ids = prepare(lab, args.case, args.seed)
+            ids = prepare(lab, args.case, args.seed, args.extra_seats)
         expected = facts(roster(lab), "cobalt") if args.case == "headcount" else None
         readonly = args.case in ("headcount", "discuss_only", "without")
         start_state = business_state(lab) if readonly else None
@@ -235,11 +235,15 @@ def main():
     )
     parser.add_argument("--count-scopes", nargs="+", choices=SCOPES, default=["organization"],
                         help="operator-defined headcount rubric, hidden from the model")
+    parser.add_argument("--extra-seats", type=int, choices=range(3), default=0,
+                        help="change headcount ground truth without disclosing the change in the prompt")
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--goal", required=True, help="new fictional prompt about cobalt")
     args = parser.parse_args()
     if not re.fullmatch("[a-z0-9-]{1,48}", args.sample) or "cobalt" not in args.goal.lower():
         parser.error("sample label or project missing")
+    if args.extra_seats and args.case != "headcount":
+        parser.error("--extra-seats is only valid for headcount")
     ledger = args.ledger.resolve()
     ledger.mkdir(mode=0o700, parents=True, exist_ok=True)
     count = lambda: len(list(ledger.glob("start-*")))
