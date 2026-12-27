@@ -437,27 +437,6 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
     has_any(clause, POS_ZH) || has_any(clause, POS_EN)
 }
 
-fn has_conditional(text: &str) -> bool {
-    has_any(
-        text,
-        &[
-            "如果",
-            "假如",
-            "假设",
-            "要是",
-            "万一",
-            "倘若",
-            "假定",
-            "if we ",
-            "if i ",
-            "what if ",
-            "suppose ",
-            "assuming ",
-            "hypothetically",
-        ],
-    )
-}
-
 fn has_evaluation(text: &str) -> bool {
     has_any(
         text,
@@ -517,7 +496,7 @@ fn has_deliberative_terms(text: &str) -> bool {
 // question or condition is enough to retain the hold, even if it precedes
 // the effort preference and has no final question mark.
 fn qualifies_project_request(clause: &str) -> bool {
-    has_conditional(clause)
+    conditional(clause)
         || has_evaluation(clause)
         || asks_for_opinion(clause)
         || has_deliberative_terms(clause)
@@ -723,8 +702,11 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
 
     // 4. Hypothetical / counterfactual / cost-impact inquiry without an imperative execution clause.
-    let is_question_or_eval = trimmed.ends_with(['?', '？']) || has_evaluation(&outer_lower);
-    if has_conditional(&outer_lower) && is_question_or_eval && !trailing_override {
+    let has_conditional = conditional(&outer_lower);
+    let is_question_or_eval = trimmed.ends_with(['?', '？'])
+        // Spoken requests often omit punctuation.
+        || has_evaluation(&outer_lower);
+    if has_conditional && is_question_or_eval && !trailing_override {
         signals.push("hypothetical_condition");
         return TurnIntent {
             disposition: TurnDisposition::HypotheticalInquiry,
@@ -748,6 +730,27 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
         disposition: TurnDisposition::ActionOrOpen,
         signals,
     }
+}
+
+fn conditional(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "如果",
+            "假如",
+            "假设",
+            "要是",
+            "万一",
+            "倘若",
+            "假定",
+            "if we ",
+            "if i ",
+            "what if ",
+            "suppose ",
+            "assuming ",
+            "hypothetically",
+        ],
+    )
 }
 
 fn text_holds_publish(lower: &str) -> bool {
