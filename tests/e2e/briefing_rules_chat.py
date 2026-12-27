@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 
 from group_plans_chat import parse_tool_msgs
-from personal_tools import model_input, say, setup, turns
+from personal_tools import model_input, setup, turns
 from plan_lab import approve, proposed, send
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
@@ -70,7 +70,7 @@ def exercise(lab):
             assert api.result["items"][0]["matter_id"] == matter and api.result["total"] == 1
             assert api.result["subscriptions"][0]["minute"] == 480
             req = plan("将 alpha 的发票跟踪修改为报销", action="revise", matter_id=matter, text="报销")
-            secretary("revise", project="alpha", request_id=nonce(), matter_id=matter, revision=1, text="税票")
+            secretary("revise", request_id=nonce(), matter_id=matter, revision=1, text="税票")
             tty.keys("1", "Enter")
             tty.wait("旧版已失效", also=("税票",), timeout=30)
             replacement, = turns(lab)["pending"]

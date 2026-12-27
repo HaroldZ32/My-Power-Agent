@@ -1400,14 +1400,6 @@ impl Call<'_> {
     }
 
     fn project(&self, resource: &Value, topic: &str, _platform: &Value) -> Result<Value> {
-        if topic == "tracking" {
-            return tracking(
-                self.db,
-                field(resource, "project")?,
-                field(resource, "instance")?,
-                &self.args["cursor"],
-            );
-        }
         if topic == "decisions" && self.secretary() {
             let mut page =
                 secretary::answers::decision_page(self.db, resource, &self.args["cursor"])?;
@@ -1431,6 +1423,17 @@ impl Call<'_> {
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(self.db, &p)?;
+        if topic == "tracking" {
+            let mut page = tracking(
+                self.db,
+                project,
+                field(resource, "instance")?,
+                &self.args["cursor"],
+            )?;
+            page["version"] = json!(board.version);
+            page["project_status"] = json!(p.status);
+            return Ok(page);
+        }
         if topic == "reports" {
             return self.reports(resource, &board);
         }
