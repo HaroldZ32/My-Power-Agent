@@ -9,6 +9,20 @@ pub(super) fn enabled(name: &str) -> bool {
 }
 
 impl ControlPlaneHandle {
+    // Recheck existing reviews even if the tool was offered before a restart.
+    pub(crate) fn check_plan_decision(
+        req: &Value,
+        plans_enabled: bool,
+        tools_enabled: bool,
+    ) -> Result<(), ControlError> {
+        if matches!(req["decision"].as_str(), Some("approve" | "edit"))
+            && (!plans_enabled || !tools_enabled)
+        {
+            return Err(invalid("chat_plans_disabled"));
+        }
+        Ok(())
+    }
+
     pub(super) async fn personal_request(&self, req: Value) -> Result<Value, ControlError> {
         match req["action"].as_str() {
             Some("personal.list") => {
@@ -51,11 +65,11 @@ impl ControlPlaneHandle {
                 {
                     return Err(invalid("chat_resume_disabled"));
                 }
-                if matches!(req["decision"].as_str(), Some("approve" | "edit"))
-                    && (!enabled("MPA_CHAT_PLANS") || !enabled("MPA_CHAT_TOOLS"))
-                {
-                    return Err(invalid("chat_plans_disabled"));
-                }
+                Self::check_plan_decision(
+                    &req,
+                    enabled("MPA_CHAT_PLANS"),
+                    enabled("MPA_CHAT_TOOLS"),
+                )?;
                 let mut reply = if req["decision"] == "cancel" {
                     // Let an external step publish its durable receipt before
                     // treating a stop request as cancellation of future work.
