@@ -445,6 +445,61 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
     has_any(clause, POS_ZH) || has_any(clause, POS_EN)
 }
 
+fn has_evaluation(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "会怎样",
+            "会怎么样",
+            "怎么样",
+            "如何",
+            "成本",
+            "多少钱",
+            "费用",
+            "什么影响",
+            "有何影响",
+            "有什么风险",
+            "可行吗",
+            "合适吗",
+            "够吗",
+            "够不够",
+            "what would happen",
+            "how much",
+            "what impact",
+            "would that",
+            "cost",
+            "feasible",
+        ],
+    )
+}
+
+fn asks_for_opinion(text: &str) -> bool {
+    has_any(
+        text,
+        &["你觉得", "你怎么看", "有什么建议", "what do you think"],
+    )
+}
+
+fn has_deliberative_terms(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "要不要",
+            "该不该",
+            "是不是该",
+            "是否应该",
+            "好不好",
+            "有没有必要",
+            "值不值得",
+            "should we ",
+            "should i ",
+            "would you recommend",
+            "is it worth",
+            "do we need to",
+        ],
+    )
+}
+
 pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
@@ -595,31 +650,8 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     // 4. Hypothetical / counterfactual / cost-impact inquiry without an imperative execution clause.
     let has_conditional = conditional(&outer_lower);
     let is_question_or_eval = trimmed.ends_with(['?', '？'])
-        || has_any(
-            &outer_lower,
-            &[
-                "会怎样",
-                "会怎么样",
-                "怎么样",
-                "如何",
-                "成本",
-                "多少钱",
-                "费用",
-                "什么影响",
-                "有何影响",
-                "有什么风险",
-                "可行吗",
-                "合适吗",
-                "够吗",
-                "够不够",
-                "what would happen",
-                "how much",
-                "what impact",
-                "would that",
-                "cost",
-                "feasible",
-            ],
-        );
+        // Spoken requests often omit punctuation.
+        || has_evaluation(&outer_lower);
     if has_conditional && is_question_or_eval && !trailing_override {
         signals.push("hypothetical_condition");
         return TurnIntent {
@@ -630,27 +662,8 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
 
     // 5. Non-committal consultation ("要不要加一个人？", "是不是该取消？", "你觉得该不该换模型？").
     let has_deliberative_question = (trimmed.ends_with(['?', '？'])
-        || has_any(
-            &outer_lower,
-            &["你觉得", "你怎么看", "有什么建议", "what do you think"],
-        ))
-        && has_any(
-            &outer_lower,
-            &[
-                "要不要",
-                "该不该",
-                "是不是该",
-                "是否应该",
-                "好不好",
-                "有没有必要",
-                "值不值得",
-                "should we ",
-                "should i ",
-                "would you recommend",
-                "is it worth",
-                "do we need to",
-            ],
-        );
+        || asks_for_opinion(&outer_lower))
+        && has_deliberative_terms(&outer_lower);
     if has_deliberative_question && !trailing_override {
         signals.push("deliberative_consultation");
         return TurnIntent {
