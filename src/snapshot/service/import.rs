@@ -215,7 +215,7 @@ impl ControlPlaneHandle {
             location,
             None,
             digest,
-            format!("internal:secretary:empty:{review}"),
+            crate::snapshot::empty_import_key(review),
             Some(empty),
         )
         .await

@@ -9,7 +9,12 @@ fn choices(question: &str, options: Vec<String>) -> Result<Option<Preview>> {
     Ok(Some(q))
 }
 
-fn local(call: &Call<'_>, target: &Value, input: &mut Value) -> Result<Option<Preview>> {
+fn local(
+    call: &Call<'_>,
+    env: &Value,
+    target: &Value,
+    input: &mut Value,
+) -> Result<Option<Preview>> {
     let paths = intake::sources(call)?;
     if paths.len() > 1 && call.args.get("output").is_none() {
         return choices("Which output? · 请选择写入位置", paths);
@@ -30,7 +35,8 @@ fn local(call: &Call<'_>, target: &Value, input: &mut Value) -> Result<Option<Pr
                 "SELECT EXISTS(SELECT 1 FROM snapshot_mappings WHERE uid=? AND id=? AND kind='managed_empty')",
                 params![field(target,"instance")?,field(&baseline,"snapshot_id")?],|r|r.get(0))?;
             if empty {
-                destination_parent = std::env::var_os("HOME")
+                destination_parent = env["canonical_home"]
+                    .as_str()
                     .map(std::path::PathBuf::from)
                     .filter(|p| p.is_absolute());
             }
@@ -152,7 +158,7 @@ pub(super) fn derive(
     git: bool,
 ) -> Result<Option<Preview>> {
     if !git {
-        return local(call, target, input);
+        return local(call, env, target, input);
     }
     let uid = field(target, "instance")?;
     let method = field(input, "method")?;

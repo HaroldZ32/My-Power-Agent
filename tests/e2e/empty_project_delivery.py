@@ -1,5 +1,6 @@
 """Empty home project to a reviewed local export. Pi and tmux, no external providers."""
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
+import sqlite3
 from pathlib import Path
 import tempfile
 
@@ -12,7 +13,43 @@ from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 
+def publication_fault(lab, cancel):
+    with ExitStack() as stack:
+        api = setup(lab, stack, proposed)
+        api.tool = "chat_project"
+        with Terminal(lab).open("zh", 145, 52) as tty:
+            send(api, tty, "从零建一个可交到本机的 my-app。", project=PROJECT,
+                 action="create", versioned=True)
+            req = pending(lab, tty)
+            decision = dict(action="personal.decide", id=req["id"], revision=req["revision"],
+                            review_id=req["review_id"], decision="approve")
+            with closing(sqlite3.connect(lab.root / "state" / "mailbox.sqlite3", isolation_level=None)) as db:
+                db.execute("""CREATE TRIGGER fail_once BEFORE INSERT ON snapshots
+                              BEGIN SELECT RAISE(ABORT, 'test publication failure'); END""")
+                failed = lab.api("secretary", **decision)
+                assert failed["state"] == "executing" and failed.get("reason"), failed
+                db.execute("DROP TRIGGER fail_once")
+                assert not lab.cli("mpa_project", "--json", "list")["projects"]
+                uid, = db.execute("SELECT uid FROM snapshot_imports WHERE state='pending'").fetchone()
+                if cancel:
+                    lab.api("secretary", action="personal.decide", id=req["id"], revision=req["revision"],
+                            decision="cancel")
+                    assert db.execute("SELECT state FROM snapshot_imports WHERE uid=?", (uid,)).fetchone() == ("cancelled",)
+                    assert not lab.cli("mpa_project", "--json", "list")["projects"]
+                    print("PASS cancellation releases the incomplete import", flush=True)
+                    return
+                done = lab.api("secretary", **decision)
+                assert done["state"] == "done" and done["result"]["instance"] == uid, done
+                assert lab.board(PROJECT)["instance"] == uid
+                assert db.execute("SELECT uid,state FROM snapshot_imports").fetchall() == [(uid, "created")]
+                print("PASS approved retry reuses the pending instance", flush=True)
+
+
 def exercise(lab):
+    # Test a symlinked HOME while keeping the reviewed destination canonical.
+    alias = lab.home / "linked-home"
+    alias.symlink_to(lab.home, target_is_directory=True)
+    lab.env["HOME"] = str(alias)
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         api = setup(lab, stack, proposed)
@@ -80,5 +117,8 @@ def exercise(lab):
 
 
 if __name__ == "__main__":
+    for withdraw in (False, True):
+        with tempfile.TemporaryDirectory(prefix="mpa-empty-retry-") as home:
+            publication_fault(Lab(Path(home)), withdraw)
     with tempfile.TemporaryDirectory(prefix="mpa-empty-delivery-") as home:
         exercise(Lab(Path(home)))

@@ -324,7 +324,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     .ok_or_else(|| Error::Request("missing_project_name".into()))?
                     .to_owned();
                 validate_project_name(&proj_name)?;
-                project_imports::available(db, &proj_name, "")?;
+                // Only an approved retry can reclaim its exact private reservation.
+                let retry = (versioned
+                    && prior["state"] == "executing"
+                    && prior["effect"]["project"] == proj_name
+                    && prior["effect"]["workspace_mode"] == "managed_snapshot")
+                    .then(|| field(prior, "id").map(crate::snapshot::empty_import_key))
+                    .transpose()?;
+                project_imports::available_except_snapshot(db, &proj_name, "", retry.as_deref())?;
                 let inspect_req = json!({
                     "operation": "project_create_check",
                     "project": proj_name,
