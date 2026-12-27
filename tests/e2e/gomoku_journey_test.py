@@ -205,6 +205,43 @@ class RecorderTest(unittest.TestCase):
             with self.assertRaises(UnicodeDecodeError):
                 journey.report_counts(report)
 
+    def test_text_requires_visible_empty_editor_on_only_pending_card(self):
+        for kind, title, label in (("plan", "方案核对", "修改"), ("question", "提问", "自填")):
+            tty = Mock()
+            request = dict(kind=kind, revision=3)
+            screen = f"╭ {title} · test #1 · v3 ─╮\n│{label} ›       │\n│Enter 提交   Esc 返回  │"
+            for view in ("", screen.replace("v3", "v4"), screen.replace("提交", "确定"),
+                         screen.replace("› ", "› pending"), screen.replace("›", "x")):
+                tty.run.return_value = view
+                self.assertFalse(journey.submit_card_text(tty, [request], "1"))
+            tty.run.return_value = screen
+            self.assertFalse(journey.submit_card_text(tty, [request, request], "1"))
+            self.assertFalse(journey.submit_card_text(tty, [request], "1\n"))
+            tty.paste.assert_not_called()
+            tty.keys.assert_not_called()
+            self.assertTrue(journey.submit_card_text(tty, [request], "修改一下"))
+            tty.paste.assert_called_once_with("修改一下")
+            tty.keys.assert_called_once_with("Enter")
+
+    def test_card_text_is_recorded_against_review_not_as_a_followup(self):
+        commands = io.StringIO("say 不应该发出\nanswer 新的建议\nquit\n")
+        card = dict(kind="plan", tool="chat_goal", id="r", revision=2, state="pending")
+        page = dict(items=[], pending=[card])
+        events = []
+        tty = Mock()
+        with patch.object(journey, "turns", return_value=page), patch.object(sys, "stdin", commands), \
+                patch.object(journey, "snapshot", return_value={"boards": {}}), \
+                patch.object(journey.select, "select", return_value=([commands], [], [])), \
+                patch.object(journey, "submit_card_text", return_value=True) as editor, \
+                patch.object(journey.time, "monotonic", return_value=1), redirect_stdout(io.StringIO()):
+            journey.watch(Mock(), tty, None, lambda kind, **kw: events.append(dict(kind=kind, **kw)), 5)
+        editor.assert_called_once_with(tty, [card], "新的建议")
+        tty.say.assert_not_called()
+        self.assertEqual(events[-1]["labels"][0]["id"], "r")
+        self.assertEqual(events[-1]["card_text"], "新的建议")
+        summary = journey.summarize(events, [])
+        self.assertEqual((summary["follow_ups"], summary["user_actions"]), (0, 1))
+
     def test_background_progress_preserves_card_context_without_saving_screen_or_answer(self):
         lab, tty = Mock(), Mock()
         board = dict(instance="uid", version=2, running=1, orders=[])

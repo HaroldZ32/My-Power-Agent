@@ -5,7 +5,7 @@ the real home screen before sending any keystrokes. The separate operator log
 counts every follow-up, choice, permission and approval, including refusals.
 
 Use status during a run or --report-only --report DIR from a second terminal.
-Keep DIR private. It contains follow-up text, card labels and disposable IDs.
+Keep DIR private. It contains follow-up and card text, card labels and disposable IDs.
 Only --live can start the client. A start limit bounds launches, not cost.
 """
 import argparse
@@ -318,6 +318,31 @@ def record_screen(tty):
     return "\n".join(x.rstrip() for x in tty.run("capture-pane", "-p").splitlines() if x.strip())
 
 
+def submit_card_text(tty, pending, text):
+    # The lab opens the Chinese console. A pending request can be deferred,
+    # or still be showing the option list. Never type into either state.
+    if len(pending) != 1 or not text.strip() or not text.isprintable():
+        return False
+    card, = pending
+    label = {"plan": "修改", "question": "自填"}.get(card["kind"])
+    if not label:
+        return False
+    title = "方案核对" if card["kind"] == "plan" else ("宿主提问" if card.get("native") else "提问")
+    prefix = f"│{label} › "
+    footer = "│Enter 提交   Esc 返回"
+    header = f"╭ {title} · "
+    revision = f" · v{card['revision']} "
+    lines = record_screen(tty).splitlines()
+    if not (any(header in line and revision in line for line in lines)
+            and any(prefix in line and not line.split(prefix, 1)[1].split("│", 1)[0].strip() for line in lines)
+            and any(footer in line for line in lines)):
+        return False
+    tty.paste(text)
+    tty.wait(prefix + text[:16], also=(header, revision, footer), timeout=3)
+    tty.keys("Enter")
+    return True
+
+
 def card_labels(pending):
     # Keep the labels in display order. Cursor/focus may differ from the
     # pending list, so a keystroke is not itself a recorded decision.
@@ -382,6 +407,12 @@ def watch(lab, tty, report, emit, deadline):
         elif cmd.startswith("say ") and not pending:
             tty.say(cmd[4:])
             emit("follow_up", text=cmd[4:], keys=["Enter"])
+        elif cmd.startswith("answer "):
+            if submit_card_text(tty, pending, cmd[7:]):
+                emit("interaction", keys=["Enter"], cards=view["cards"], labels=view["labels"],
+                     card_text=cmd[7:])
+            else:
+                print("Open an empty card editor first. Use show to check the active request.", flush=True)
         elif cmd.startswith("keys "):
             keys = cmd.split()[1:]
             if not all(k in {*"123456789", "Up", "Down", "Enter", "Escape", "C-o", "x", "n"} for k in keys):
@@ -390,7 +421,7 @@ def watch(lab, tty, report, emit, deadline):
             tty.keys(*keys)
             emit("interaction", keys=keys, cards=view["cards"], labels=view["labels"])
         else:
-            print("show, card, status, keys <keys>, say <text>, quit", flush=True)
+            print("show, card, status, keys <keys>, answer <text>, say <text>, quit", flush=True)
 
 
 def run(lab, args):
