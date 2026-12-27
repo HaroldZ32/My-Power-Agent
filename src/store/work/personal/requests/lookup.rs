@@ -716,6 +716,11 @@ impl Call<'_> {
                 "truncation_reason",
                 "cursor",
                 "group_id",
+                "members_total",
+                "members_offset",
+                "members_shown",
+                "members_truncated",
+                "members_cursor",
                 "orders_total",
                 "orders_offset",
                 "orders_shown",
@@ -2279,8 +2284,42 @@ impl Call<'_> {
                         })
                         .collect()
                 };
+                let all_members: Vec<Value> = det["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| {
+                        let m_groups = m["groups"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default();
+                        let shown_m_groups: Vec<Value> = m_groups.iter().take(8).cloned().collect();
+                        json!({
+                            "agent_id": m["agent_id"],
+                            "identity": m["identity"],
+                            "name": clean(&m["display_name"]),
+                            "role": m["role"],
+                            "mode": m["mode"],
+                            "groups": shown_m_groups,
+                            "groups_total": m_groups.len(),
+                            "groups_truncated": m_groups.len() > shown_m_groups.len(),
+                            "joined_ms": m["joined_ms"],
+                        })
+                    })
+                    .collect();
                 let all_orders = sanitize_orders(&det["orders"]);
                 let all_collab = sanitize_orders(&det["collaborating"]);
+                let members_rev = sha256_hex(
+                    &json!([
+                        "group_members_v1",
+                        project,
+                        uid,
+                        &gid,
+                        &data_ver,
+                        &all_members
+                    ])
+                    .to_string(),
+                );
                 let orders_rev = sha256_hex(
                     &json!([
                         "group_orders_v1",
@@ -2303,13 +2342,28 @@ impl Call<'_> {
                     ])
                     .to_string(),
                 );
+                let mut members_offset = 0usize;
                 let mut orders_offset = 0usize;
                 let mut collab_offset = 0usize;
                 let mut active_section = "initial";
                 if !self.args["cursor"].is_null() {
                     models::check_fields(&self.args["cursor"], &["revision", "offset"])?;
                     let rev_tok = field(&self.args["cursor"], "revision")?;
-                    if let Some(rest) = rev_tok.strip_prefix("collab:") {
+                    if let Some(rest) = rev_tok.strip_prefix("members:") {
+                        if rest != members_rev {
+                            return conflict("chat_page_changed");
+                        }
+                        if all_members.is_empty() {
+                            return invalid("invalid_cursor");
+                        }
+                        members_offset = integer(
+                            self.args["cursor"].get("offset"),
+                            1,
+                            all_members.len() as i64,
+                            "invalid_cursor",
+                        )? as usize;
+                        active_section = "members";
+                    } else if let Some(rest) = rev_tok.strip_prefix("collab:") {
                         if rest != collab_rev {
                             return conflict("chat_page_changed");
                         }
@@ -2322,6 +2376,7 @@ impl Call<'_> {
                             all_collab.len() as i64,
                             "invalid_cursor",
                         )? as usize;
+                        members_offset = all_members.len();
                         orders_offset = all_orders.len();
                         active_section = "collab";
                     } else {
@@ -2338,6 +2393,7 @@ impl Call<'_> {
                             all_orders.len() as i64,
                             "invalid_cursor",
                         )? as usize;
+                        members_offset = all_members.len();
                         active_section = "orders";
                     }
                 }
@@ -2364,20 +2420,42 @@ impl Call<'_> {
                     }
                     (out, end)
                 };
+                let members_total = all_members.len();
                 let orders_total = all_orders.len();
                 let collab_total = all_collab.len();
-                let (orders_page, orders_end) =
-                    slice_section(&all_orders, orders_offset, 24, 6_144);
-                let (collab_page, collab_end, collab_reported_offset) = match active_section {
+                let (members_page, members_end, members_reported_offset) = match active_section {
                     "initial" => {
-                        let (pg, end) = slice_section(&all_collab, 0, 24, 6_144);
+                        let (pg, end) = slice_section(&all_members, 0, 24, 4_096);
                         (pg, end, 0usize)
                     }
+                    "members" => {
+                        let (pg, end) = slice_section(&all_members, members_offset, 24, 6_144);
+                        (pg, end, members_offset)
+                    }
+                    _ => (Vec::new(), members_total, members_total),
+                };
+                let (orders_page, orders_end, orders_reported_offset) = match active_section {
+                    "initial" => {
+                        let (pg, end) = slice_section(&all_orders, 0, 24, 4_096);
+                        (pg, end, 0usize)
+                    }
+                    "members" => {
+                        let (_, first_orders_end) = slice_section(&all_orders, 0, 24, 4_096);
+                        (Vec::new(), first_orders_end, first_orders_end)
+                    }
                     "orders" => {
-                        // Call 1 (`initial`) already delivered the first slice of `collaborating`.
-                        // Do not re-emit those items while draining `orders`, and resume
-                        // `collaborating` at `first_collab_end` once `orders` finishes.
-                        let (_, first_collab_end) = slice_section(&all_collab, 0, 24, 6_144);
+                        let (pg, end) = slice_section(&all_orders, orders_offset, 24, 6_144);
+                        (pg, end, orders_offset)
+                    }
+                    _ => (Vec::new(), orders_total, orders_total),
+                };
+                let (collab_page, collab_end, collab_reported_offset) = match active_section {
+                    "initial" => {
+                        let (pg, end) = slice_section(&all_collab, 0, 24, 4_096);
+                        (pg, end, 0usize)
+                    }
+                    "members" | "orders" => {
+                        let (_, first_collab_end) = slice_section(&all_collab, 0, 24, 4_096);
                         (Vec::new(), first_collab_end, first_collab_end)
                     }
                     _ => {
@@ -2385,27 +2463,13 @@ impl Call<'_> {
                         (pg, end, collab_offset)
                     }
                 };
+                let members_shown = members_page.len();
                 let orders_shown = orders_page.len();
                 let collab_shown = collab_page.len();
+                let members_more = members_end < members_total;
                 let orders_more = orders_end < orders_total;
                 let collab_more = collab_end < collab_total;
 
-                let members_list: Vec<Value> = det["members"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|m| {
-                        json!({
-                            "agent_id": m["agent_id"],
-                            "identity": m["identity"],
-                            "name": clean(&m["display_name"]),
-                            "role": m["role"],
-                            "mode": m["mode"],
-                            "groups": m["groups"],
-                            "joined_ms": m["joined_ms"],
-                        })
-                    })
-                    .collect();
                 let grp_sum = &det["group"];
                 let cid = grp_sum["contact"].as_str();
                 let mut result = json!({
@@ -2430,10 +2494,14 @@ impl Call<'_> {
                         "blocked": grp_sum["blocked"],
                         "decisions": grp_sum["decisions"],
                     },
-                    "members": members_list,
+                    "members": members_page,
+                    "members_total": members_total,
+                    "members_offset": members_reported_offset,
+                    "members_shown": members_shown,
+                    "members_truncated": members_more,
                     "orders": orders_page,
                     "orders_total": orders_total,
-                    "orders_offset": orders_offset,
+                    "orders_offset": orders_reported_offset,
                     "orders_shown": orders_shown,
                     "orders_truncated": orders_more,
                     "collaborating": collab_page,
@@ -2446,11 +2514,18 @@ impl Call<'_> {
                     "total": orders_total + collab_total,
                     "shown": orders_shown + collab_shown,
                 });
+                if members_more {
+                    let c = json!({"revision": format!("members:{members_rev}"), "offset": members_end});
+                    result["members_cursor"] = c.clone();
+                    if matches!(active_section, "initial" | "members") {
+                        result["cursor"] = c;
+                    }
+                }
                 if orders_more {
                     let c =
                         json!({"revision": format!("orders:{orders_rev}"), "offset": orders_end});
                     result["orders_cursor"] = c.clone();
-                    if active_section != "collab" {
+                    if !result["cursor"].is_object() && active_section != "collab" {
                         result["cursor"] = c;
                     }
                 }

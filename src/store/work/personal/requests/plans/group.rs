@@ -444,12 +444,26 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
     let a = call.args;
     models::check_fields(a, ALLOWED_FIELDS)?;
     let action = field(a, "action")?;
+    let is_executing = prior["state"] == "executing" && prior["decision"]["decision"] == "approve";
     let prior_effect = prior["id"]
         .as_str()
         .map(|_| &prior["effect"])
         .filter(|e| e["kind"] == "group_plan");
+    let prior_input = &prior["input"];
+    let same_arg = |key: &str| -> bool { is_executing || a.get(key) == prior_input.get(key) };
+    let lookup_pinned_list_entry =
+        |input_key: &str, pin_key: &str, raw_item: &str| -> Option<String> {
+            let pe = prior_effect?;
+            let old_inputs = prior_input[input_key].as_array()?;
+            let old_pins = pe["pinned"][pin_key].as_array()?;
+            old_inputs.iter().zip(old_pins.iter()).find_map(|(oi, op)| {
+                (oi.as_str() == Some(raw_item))
+                    .then(|| op.as_str().map(str::to_owned))
+                    .flatten()
+            })
+        };
 
-    let target = if let Some(pe) = prior_effect {
+    let target = if let Some(pe) = prior_effect.filter(|_| same_arg("project")) {
         let p_proj = field(&pe["target"], "project")?;
         let p_uid = field(&pe["target"], "instance")?;
         if lookup::project_ref(db, p_proj, p_uid).is_err() {
@@ -529,22 +543,17 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let mut resolved_members = Vec::new();
             let mut pinned_member_idents = Vec::new();
             let mut seen = BTreeSet::new();
-            let prior_member_idents: Option<Vec<&str>> = prior_effect
-                .and_then(|pe| pe["pinned"]["members"].as_array())
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect());
             if let Some(m_val) = a.get("members").filter(|v| !v.is_null()) {
                 let arr = m_val
                     .as_array()
                     .filter(|l| l.len() <= 64)
                     .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                for (idx, item) in arr.iter().enumerate() {
+                for item in arr {
                     let raw_item = item
                         .as_str()
                         .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                    let sel = prior_member_idents
-                        .as_ref()
-                        .and_then(|p| p.get(idx).copied())
-                        .unwrap_or(raw_item);
+                    let pinned_ident = lookup_pinned_list_entry("members", "members", raw_item);
+                    let sel = pinned_ident.as_deref().unwrap_or(raw_item);
                     let m = match resolve_seated_member(
                         call,
                         &proj_name,
@@ -572,6 +581,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                     None
                 } else {
                     let eff_c_sel = prior_effect
+                        .filter(|_| same_arg("contact"))
                         .and_then(|pe| pe["pinned"]["contact"].as_str())
                         .unwrap_or(c_sel);
                     let cm = match resolve_seated_member(
@@ -660,6 +670,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                 return Ok(Preview::Unavailable("invalid_group_name"));
             }
             let eff_g_sel = prior_effect
+                .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(g_sel);
             let grp = match resolve_live_group(
@@ -723,6 +734,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let g_sel = opt_trimmed(a, "group", "missing_group")?
                 .ok_or_else(|| Error::Request("missing_group".into()))?;
             let eff_g_sel = prior_effect
+                .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(g_sel);
             let grp = match resolve_live_group(
@@ -811,6 +823,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let g_sel = opt_trimmed(a, "group", "missing_group")?
                 .ok_or_else(|| Error::Request("missing_group".into()))?;
             let eff_g_sel = prior_effect
+                .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(g_sel);
             let grp = match resolve_live_group(
@@ -843,28 +856,17 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let mut pinned_full = Vec::new();
             let mut pinned_rem = Vec::new();
             let mut pinned_add = Vec::new();
-            let prior_full: Option<Vec<&str>> = prior_effect
-                .and_then(|pe| pe["pinned"]["members"].as_array())
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect());
-            let prior_rem: Option<Vec<&str>> = prior_effect
-                .and_then(|pe| pe["pinned"]["remove_members"].as_array())
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect());
-            let prior_add: Option<Vec<&str>> = prior_effect
-                .and_then(|pe| pe["pinned"]["add_members"].as_array())
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect());
             if has_full {
                 let arr = a["members"]
                     .as_array()
                     .filter(|l| l.len() <= 64)
                     .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                for (idx, item) in arr.iter().enumerate() {
+                for item in arr {
                     let raw_item = item
                         .as_str()
                         .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                    let sel = prior_full
-                        .as_ref()
-                        .and_then(|p| p.get(idx).copied())
-                        .unwrap_or(raw_item);
+                    let pinned_ident = lookup_pinned_list_entry("members", "members", raw_item);
+                    let sel = pinned_ident.as_deref().unwrap_or(raw_item);
                     let m = match resolve_seated_member(
                         call,
                         &proj_name,
@@ -896,14 +898,13 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                         .filter(|l| !l.is_empty() && l.len() <= 64)
                         .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
                     let mut rem_set = BTreeSet::new();
-                    for (idx, item) in arr.iter().enumerate() {
+                    for item in arr {
                         let raw_item = item
                             .as_str()
                             .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                        let sel = prior_rem
-                            .as_ref()
-                            .and_then(|p| p.get(idx).copied())
-                            .unwrap_or(raw_item);
+                        let pinned_ident =
+                            lookup_pinned_list_entry("remove_members", "remove_members", raw_item);
+                        let sel = pinned_ident.as_deref().unwrap_or(raw_item);
                         let m = match resolve_seated_member(
                             call,
                             &proj_name,
@@ -932,14 +933,13 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                         .as_array()
                         .filter(|l| !l.is_empty() && l.len() <= 64)
                         .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                    for (idx, item) in arr.iter().enumerate() {
+                    for item in arr {
                         let raw_item = item
                             .as_str()
                             .ok_or_else(|| Error::Request("invalid_group_members".into()))?;
-                        let sel = prior_add
-                            .as_ref()
-                            .and_then(|p| p.get(idx).copied())
-                            .unwrap_or(raw_item);
+                        let pinned_ident =
+                            lookup_pinned_list_entry("add_members", "add_members", raw_item);
+                        let sel = pinned_ident.as_deref().unwrap_or(raw_item);
                         let m = match resolve_seated_member(
                             call,
                             &proj_name,
@@ -972,6 +972,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                     None
                 } else {
                     let eff_c_sel = prior_effect
+                        .filter(|_| same_arg("contact"))
                         .and_then(|pe| pe["pinned"]["contact"].as_str())
                         .unwrap_or(c_sel);
                     let cm = match resolve_seated_member(
@@ -1077,12 +1078,15 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let mem_sel = opt_trimmed(a, "member", "missing_member")?
                 .ok_or_else(|| Error::Request("missing_member".into()))?;
             let eff_from_sel = prior_effect
+                .filter(|_| same_arg("from_group") && same_arg("action"))
                 .and_then(|pe| pe["from_group"]["group_id"].as_str())
                 .unwrap_or(from_sel);
             let eff_to_sel = prior_effect
+                .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(to_sel);
             let eff_mem_sel = prior_effect
+                .filter(|_| same_arg("member") && same_arg("action"))
                 .and_then(|pe| pe["moved_member"]["identity"].as_str())
                 .unwrap_or(mem_sel);
             let from_grp = match resolve_live_group(
@@ -1175,9 +1179,11 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let g_sel = opt_trimmed(a, "group", "missing_group")?
                 .ok_or_else(|| Error::Request("missing_group".into()))?;
             let eff_ord_sel = prior_effect
+                .filter(|_| same_arg("order") && same_arg("action"))
                 .and_then(|pe| pe["work_order"]["id"].as_str())
                 .unwrap_or(ord_sel);
             let eff_g_sel = prior_effect
+                .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(g_sel);
             let ord = match resolve_target_order(&b, eff_ord_sel)? {
@@ -1201,21 +1207,34 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
             let mut collab_gids: Vec<String> = Vec::new();
             let mut collab_meta: Vec<Value> = Vec::new();
             let mut seen_groups: BTreeSet<String> = BTreeSet::from([primary_gid.clone()]);
-            let prior_collabs: Option<Vec<&str>> = prior_effect
-                .and_then(|pe| pe["raw_plan"]["collaborators"].as_array())
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+            let prior_collab_pairs: Option<Vec<(&str, &str)>> =
+                prior_effect.filter(|_| same_arg("action")).and_then(|pe| {
+                    let old_in = prior_input["collaborators"].as_array()?;
+                    let old_gids = pe["raw_plan"]["collaborators"].as_array()?;
+                    Some(
+                        old_in
+                            .iter()
+                            .zip(old_gids.iter())
+                            .filter_map(|(oi, og)| Some((oi.as_str()?, og.as_str()?)))
+                            .collect(),
+                    )
+                });
             if let Some(c_val) = a.get("collaborators").filter(|v| !v.is_null()) {
                 let arr = c_val
                     .as_array()
                     .filter(|l| l.len() <= 32)
                     .ok_or_else(|| Error::Request("invalid_collaborators".into()))?;
-                for (idx, item) in arr.iter().enumerate() {
+                for item in arr {
                     let raw_c_sel = item
                         .as_str()
                         .ok_or_else(|| Error::Request("invalid_collaborators".into()))?;
-                    let c_sel = prior_collabs
+                    let c_sel = prior_collab_pairs
                         .as_ref()
-                        .and_then(|p| p.get(idx).copied())
+                        .and_then(|pairs| {
+                            pairs
+                                .iter()
+                                .find_map(|(oi, og)| (*oi == raw_c_sel).then_some(*og))
+                        })
                         .unwrap_or(raw_c_sel);
                     let cg = match resolve_live_group(
                         &all_groups,

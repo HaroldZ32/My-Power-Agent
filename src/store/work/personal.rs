@@ -14510,5 +14510,258 @@ mod tests {
             &json!({"request_id": "e3-slash-recheck", "attempt": 1, "answer": "clean"}),
         )
         .unwrap();
+
+        // 7. Regression for follow-up Codex review findings:
+        //    (a) Editing a pending `chat_group` plan to replace `members` / `contact` / `group` resolves the
+        //        revised arguments rather than reusing old pinned identities/IDs from the superseded card.
+        //    (b) `chat_lookup(view="groups", group=...)` on a group with 64 members across 32 overlapping
+        //        groups + 140 orders stays strictly under the 24 KiB `tool_result_too_large` limit and
+        //        paginates `members`, `orders`, and `collaborating` cleanly via `cursor`.
+        open_turn(&s.db, "e3-edit-members", "新建 EditSquad 组，成员 Dev Zhou");
+        let ed1 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-edit-members",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "EditSquad",
+                    "members": ["Dev Zhou"],
+                    "contact": "Dev Zhou"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-edit-members", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let ed1_id = ed1["request"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({
+                "action": "personal.decide",
+                "id": ed1_id,
+                "revision": 1,
+                "decision": "edit",
+                "text": "成员和联络人改成 Dev Chen"
+            }),
+        )
+        .unwrap();
+        launch(&s.db, "e3-edit-members").unwrap();
+        let ed2 = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-edit-members",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_group",
+                "args": {
+                    "action": "create",
+                    "project": "alpha",
+                    "name": "EditSquad",
+                    "members": ["Dev Chen"],
+                    "contact": "Dev Chen"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let ed2_req = requests::get(&s.db, ed2["request"].as_str().unwrap()).unwrap();
+        assert_eq!(ed2_req["revision"], 2);
+        assert_eq!(ed2_req["effect"]["raw_plan"]["contact"], "7403");
+        assert_eq!(
+            ed2_req["effect"]["raw_plan"]["members"][0]["agent_id"],
+            "7403"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-edit-members", "attempt": 2, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Seed 64 members across 32 groups (including `g1_id`, which also has 60 owned + 80 collaborating orders!)
+        let mut all_64_ids = vec!["7401".to_owned(), "7402".to_owned(), "7403".to_owned()];
+        for idx in 0..61 {
+            let aid = format!("76{idx:02}");
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: aid.clone(),
+                name: format!("ScaleMember{idx:02}"),
+                token_hash: sha256_hex(&format!("tok-{aid}")),
+                credentials_path: format!("/private/secret/creds-{aid}.json"),
+            })
+            .unwrap();
+            work_write(
+                &mut s,
+                "alpha",
+                json!({"action": "join", "agent": aid, "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+            );
+            all_64_ids.push(aid);
+        }
+        assert_eq!(all_64_ids.len(), 64);
+
+        let build_assigns = |db: &Connection| -> Vec<Value> {
+            let gl = groups::query(
+                db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let rmap: BTreeMap<String, Value> = gl["roster"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| (m["agent_id"].as_str().unwrap().to_owned(), m.clone()))
+                .collect();
+            all_64_ids
+                .iter()
+                .map(|aid| {
+                    let m = &rmap[aid];
+                    json!({
+                        "agent_id": m["agent_id"],
+                        "identity": m["identity"],
+                        "appointment": m["appointment"],
+                    })
+                })
+                .collect()
+        };
+        let assigns_64 = build_assigns(&s.db);
+
+        // Put all 64 members in `g1_id` AND in 31 extra groups (32 overlapping groups total per member!)
+        {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "members", "group_id": g1_id, "members": assigns_64, "contact": "7401"});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": "e3-scale-g1-64"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        for g_idx in 0..31 {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({
+                "kind": "create",
+                "name": format!("Overlap-Group-{g_idx:02}-LongLabel"),
+                "members": assigns_64,
+                "contact": "7401"
+            });
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-scale-ov-{g_idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        open_turn(
+            &s.db,
+            "e3-scale-64x32",
+            "读取 64 人 × 32 组 × 140 单的小组详情",
+        );
+        let mut seen_64_members = Vec::new();
+        let mut seen_60_orders = Vec::new();
+        let mut seen_80_collab = Vec::new();
+        let mut cur_scale: Option<Value> = None;
+        loop {
+            let mut args = json!({"view": "groups", "project": "alpha", "group": g1_id});
+            if let Some(c) = &cur_scale {
+                args["cursor"] = c.clone();
+            }
+            let pg = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e3-scale-64x32",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_lookup",
+                    "args": args,
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            assert!(pg.to_string().len() < 24_576);
+            assert_eq!(pg["members_total"], 64);
+            assert_eq!(pg["orders_total"], 60);
+            assert_eq!(pg["collaborating_total"], 80);
+            for m in pg["members"].as_array().unwrap() {
+                assert!(m["groups_total"].as_u64().unwrap() >= 32);
+                assert_eq!(m["groups_truncated"], true);
+                seen_64_members.push(m["agent_id"].as_str().unwrap().to_owned());
+            }
+            for o in pg["orders"].as_array().unwrap() {
+                seen_60_orders.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            for o in pg["collaborating"].as_array().unwrap() {
+                seen_80_collab.push(o["order_id"].as_str().unwrap().to_owned());
+            }
+            if pg["cursor"].is_object() {
+                cur_scale = Some(pg["cursor"].clone());
+            } else {
+                assert_eq!(pg["truncated"], false);
+                assert_eq!(pg["members_truncated"], false);
+                assert_eq!(pg["orders_truncated"], false);
+                assert_eq!(pg["collaborating_truncated"], false);
+                break;
+            }
+        }
+        assert_eq!(seen_64_members.len(), 64);
+        assert_eq!(
+            seen_64_members.into_iter().collect::<BTreeSet<_>>(),
+            all_64_ids.into_iter().collect::<BTreeSet<_>>()
+        );
+        assert_eq!(seen_60_orders.len(), 60);
+        assert_eq!(seen_80_collab.len(), 80);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-scale-64x32", "attempt": 1, "answer": "64x32x140 paged"}),
+        )
+        .unwrap();
     }
 }
