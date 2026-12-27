@@ -3,9 +3,8 @@ consolidated profile+person+seat review, refusal zero-write, crash recovery, and
 import contextlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
-import time
-from concurrent.futures import ThreadPoolExecutor
 
 from model_discovery_chat import setup_empty_catalog
 from personal_tools import model_input, say, turns
@@ -156,24 +155,42 @@ def exercise_crash_after_profile_and_credential(lab):
             new_id = draft["effect"]["people"][0]["id"]
             cred_path = lab.root / "state" / "credentials" / f"agent-{new_id}.json"
 
-            def kill_mid_apply():
-                end = time.monotonic() + 20
-                while time.monotonic() < end:
-                    if cred_path.exists():
-                        api.process.kill()
-                        return cred_path.stat().st_ino
-                raise AssertionError("credential not written before timeout")
+            # Seeing the hard link does not stop the next transaction. On a
+            # busy machine the daemon can commit the join and return "done"
+            # before a credential observer gets scheduled to send SIGKILL.
+            # Fail only the team step on this disposable database, so rollback
+            # holds the exact partial state regardless of scheduler latency.
+            db_path = lab.root / "state" / "mailbox.sqlite3"
+            with contextlib.closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+                db.execute("""
+                    CREATE TRIGGER m61_interrupt_join BEFORE INSERT ON chat_plan_steps
+                    WHEN NEW.step = 'team'
+                    BEGIN SELECT RAISE(ABORT, 'm61_interrupt_join'); END
+                """)
+                try:
+                    tty.keys("1", "Enter")
+                    partial = lab.until(
+                        lambda: lab.api("secretary", action="personal.request", id=draft["id"]),
+                        lambda r: r["state"] == "done" or (r.get("receipt") or {}).get("reason"),
+                        timeout=20,
+                    )
+                    assert partial["state"] == "executing", partial["state"]
+                    receipt = partial["receipt"]
+                    assert receipt["unified_state"] == "partially_completed"
+                    assert receipt["reason"] == "internal_error", receipt["reason"]
+                    assert [s["kind"] for s in receipt["completed"]] == ["profile", "created"]
+                    assert receipt["completed"][1]["id"] == new_id
+                    inode = cred_path.stat().st_ino
+                    api.process.kill()
+                    api.process.wait(timeout=10)
+                finally:
+                    db.execute("DROP TRIGGER m61_interrupt_join")
 
-            with ThreadPoolExecutor(1) as pool:
-                crash = pool.submit(kill_mid_apply)
-                tty.keys("1", "Enter")
-                inode = crash.result()
-                api.process.wait(timeout=10)
-
-        # Restart: profile & agent were committed before team join; resume via Ctrl+O finishes cleanly with 0 duplicates!
+        # Resume the original partial request with Ctrl+O after restart.
         with lab.serve():
-            row, = turns(lab)["pending"]
-            assert row["id"] == draft["id"] and row["state"] == "executing"
+            pending = [(r["id"], r["state"]) for r in turns(lab)["pending"]]
+            assert pending == [(draft["id"], "executing")], pending
+            assert cred_path.stat().st_ino == inode
             assert len(lab.api("models", action="list")["profiles"]) == 1
             assert set(lab.board("alpha")["seats"]) == {LEAD}
             with Terminal(lab).open("zh", 120, 38) as tty:
@@ -183,7 +200,11 @@ def exercise_crash_after_profile_and_credential(lab):
                 tty.wait("CRASH-RECOVERED-OK", also=("平台回执", "已入组"), absent=("正在回复",), timeout=45)
             assert cred_path.stat().st_ino == inode
             assert len(lab.api("models", action="list")["profiles"]) == 1
-            assert len(lab.board("alpha")["seats"]) == 2
+            assert set(lab.board("alpha")["seats"]) == {LEAD, new_id}
+            assert not turns(lab)["pending"]
+            final = lab.api("secretary", action="personal.request", id=draft["id"])
+            assert final["state"] == "done"
+            assert [s["kind"] for s in final["receipt"]["completed"]] == ["profile", "created", "joined"]
             assert len(cred_files(lab)) == len(before_creds) + 1
             print("M61 V9 crash recovery after profile+credential creation OK (1 profile, 1 agent, 1 seat)")
 
