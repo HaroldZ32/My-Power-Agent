@@ -297,7 +297,7 @@ impl ControlPlaneHandle {
                     .as_str()
                     .ok_or_else(|| invalid("invalid_project"))?;
                 let stopped = self
-                    .stop_agent_locked(agent_id, Some((project, expected_instance, req_id)))
+                    .stop_agent_locked(agent_id, Some((project, expected_instance)), Some(req_id))
                     .await?;
                 json!({
                     "kind": "person",
