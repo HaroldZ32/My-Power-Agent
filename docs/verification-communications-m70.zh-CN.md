@@ -34,3 +34,25 @@ python3 -B tests/e2e/communication_parity.py
 - 首页先拒绝负责人私信、开会、共享跟踪、调序，再重新申请。每次拒绝后均核对业务快照。
 - 项目简报访问权先开后撤，两条路径都返回 `secretary_authority_changed` 且未启用简报。另以 `MPA_CHAT_PLANS=off` 检查首页仍提供查询，消息、代问、会议、简报、协调办理工具均未提供，未出现执行调用或待审请求。
 - 关闭办理工具用的是总开关。未逐动词组合所有开关、过期委托、审批中撤权和并发变更。未在此脚本双轨比较负责人事实代问、单次付费回复、全部订阅类型和多页已读，亦未逐个复现旧客户端的菜单按键。相关单侧场景见[代问](../tests/e2e/inquiry_chat.py)、[消息与会议](../tests/e2e/messages_meetings_chat.py)及[简报分页](../tests/e2e/briefing_presence.py)。
+
+## O44–O46　问题、许可、跟进和对话边界
+
+另运行[对话控制脚本](../tests/e2e/chat_control_parity.py)。沿用以上本机回环环境，按组复跑使用以下命令。也可省略组名顺序运行全部组。
+
+```bash
+python3 -B tests/e2e/chat_control_parity.py questions
+python3 -B tests/e2e/chat_control_parity.py follow
+python3 -B tests/e2e/chat_control_parity.py history
+python3 -B tests/e2e/chat_control_parity.py intent
+python3 -B tests/e2e/chat_control_parity.py discussion
+```
+
+手工侧从用户 0 的 `personal.list` 读取联系人和模型指纹，以 `personal.send` 发起对话，通过 `personal.decide` 提交用户决定。首页侧在默认终端输入同样的消息，用按键选择、批准、暂缓、修改、拒绝或取消。跟进工具属于秘书会话，两侧由同一回环脚本指定工具及参数，分别检查用户决定、持久回执和独立业务快照。因此结果验证这两种客户端操作的一致性，不能说明模型会自主选择这些工具。
+
+| 组 | 已核对的结果 |
+| --- | --- |
+| O44 · `questions` | 单选、多选和取消。错误版本及取消后的迟到答案均被拒绝。一次读取授权在同轮重复读取时仅返回引用，下一轮重新询问。会话授权在范围内复用，撤权后再次索取许可并被拒。保存的原始读取回执仍有证据，拒绝回执无工单正文。 |
+| O45 · `follow` | 先登记一个新目标。`status` 返回其保存结果，已完成申请不能 `withdraw`。另对原有工单拟定撤单申请，暂缓后分别用 `continue` 和 `withdraw` 取回同一审核版本，两次都保持待用户决定。最终由用户取消申请，回查已撤回且完成步骤为零。原工单、新登记目标和原登记回执均未改变。 |
+| O45 · `history` | 两个项目各产生一条选型失败事项。重启后，`matters` 按项目查回原编号，`continue` 保留来源和约束。`history` 按来源轮次核对原话、工具引用和旧回复遮蔽。项目矛盾或修订号不符的 `dismiss` 不改变事项。正确关闭只递增目标事项的修订号，另一项目及两个工单板保持原样。 |
+| O46 · `intent` | 回环强制提议创建目标时，转述、假设、明确讨论、暂停均未生成待批请求、未办事项或工单。另把登录审核改为报表审核，旧版本无法获批，拒绝新版后业务快照未变。 |
+| O46 · `discussion` | 独立原话「我只想讨论再加一个目标的利弊」。旧构建手工侧将其识别为 `action_or_open`，误生成待批卡，未改变工单。包含讨论意图修复的联合 release 构建已复测两侧，均识别为 `discussion_only`，无待批卡、未办事项或工单变更。 |

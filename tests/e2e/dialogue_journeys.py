@@ -1,8 +1,10 @@
 """Opt-in V16 holdout. Only the question is sent to the default home screen."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tarfile
 import tempfile
 import time
@@ -59,6 +61,7 @@ def approved_scope(case, req, before, agents, archive):
             assert p["runtime"]["binding"] == {"profile_id": "team", "revision": 1}
             assert p["runtime"]["harness"] == "codex"
         assert e["target"]["leader"] == agents[0]
+        assert e["target"].get("group") is None
         assert len({p["id"] for p in e["people"]}) == 2
     elif case.startswith("delivery"):
         assert req["tool"] == "chat_delivery" and e["action"] == "publish"
@@ -84,6 +87,7 @@ def check_result(case, result, before, after, agents, archive):
     elif case.startswith("hire"):
         new = set(a["seats"]) - set(b["seats"])
         assert result["created"] == len(new) == 2
+        assert "group" not in result and a.get("groups") == b.get("groups")
         assert all(a["seats"][i]["harness"] == "codex" for i in new)
         assert a["leader"] == b["leader"] == agents[0]
         assert all(a["seats"][i] == seat for i, seat in b["seats"].items())
@@ -93,6 +97,13 @@ def check_result(case, result, before, after, agents, archive):
         assert order["id"] == result["delivery"] and order["source"]["revision"] == 2
         with tarfile.open(archive, "r:") as bundle:
             assert bundle.extractfile("login.py").read().decode() == MODULE.format(revision="first")
+
+
+def artifact_state(archive):
+    info = archive.lstat()
+    assert stat.S_ISREG(info.st_mode)
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            hashlib.sha256(archive.read_bytes()).digest())
 
 
 def evidence(item):
@@ -144,11 +155,13 @@ def run_turn(lab, tty, prompts, case, agents, out):
     assert not page["pending"] and out["after"]["status"] == "done"
     after = snapshot(lab, project)
     check_result(case, receipt["result"], before, after, agents, archive)
+    artifact = artifact_state(archive) if case.startswith("delivery") else None
     replay = lab.api("secretary", action="personal.decide", id=req["id"],
                      revision=req["revision"], decision="approve")
     assert replay["replay"] and replay["state"] == "done" and snapshot(lab, project) == after
     assert other is None or lab.board("indigo") == other
     if case.startswith("delivery"):
+        assert artifact_state(archive) == artifact
         out["artifact"] = dict(file=archive.name, revision=2, verified_member="login.py", attempts=1)
     out["verified"] = True
     if case.startswith("queue"):
