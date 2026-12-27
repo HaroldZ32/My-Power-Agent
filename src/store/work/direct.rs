@@ -296,7 +296,7 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
         } else {
             // Stamp one-shot `chat_message` (`from = human:0`) reply completion without
             // reading/forwarding private DM text or clearing user-0's unread marker.
-            personal::message::note_direct_reply(db, key, at)?;
+            personal::message::note_direct_reply(db, key, &body, &outcome.value, at)?;
         }
     }
     Ok(outcome)

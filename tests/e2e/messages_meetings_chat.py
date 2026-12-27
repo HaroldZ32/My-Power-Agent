@@ -331,16 +331,18 @@ def verify_messages_order_questions_and_meetings():
                     lambda c: c == 1,
                     timeout=35,
                 )
+                def inquiry_answered_ms():
+                    with database(lab) as db:
+                        row = db.execute(
+                            "SELECT answered_ms FROM chat_inquiries WHERE request=?",
+                            (req_dm["id"],),
+                        ).fetchone()
+                        return row[0] if row else None
+
+                lab.until(inquiry_answered_ms, lambda v: v is not None, timeout=30)
                 with database(lab) as db:
                     env_cnt = db.execute("SELECT count(*) FROM direct_envelopes").fetchone()[0]
                     pol_cnt = db.execute("SELECT count(*) FROM direct_permissions").fetchone()[0]
-                    lab.until(
-                        lambda: sqlite3.connect(lab.root / "state/mailbox.sqlite3")
-                        .execute("SELECT answered_ms FROM chat_inquiries WHERE request=?", (req_dm["id"],))
-                        .fetchone()[0],
-                        lambda v: v is not None,
-                        timeout=30,
-                    )
                 assert env_cnt == 2 and pol_cnt == 0
                 assert PRIVATE_DM_REPLY not in json.dumps(turns(lab), ensure_ascii=False)
                 # User 0's own `/dm` inbox has the private reply unread!

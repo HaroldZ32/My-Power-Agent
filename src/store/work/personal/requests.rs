@@ -701,12 +701,12 @@ impl Call<'_> {
         }
     }
 
-    fn run(&self, platform: &Value) -> Result<Value> {
+    fn run(&self, platform: &Value, capacity: i64) -> Result<Value> {
         use super::catalog::PersonalTool;
         match PersonalTool::parse(self.tool) {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
-            Some(PersonalTool::Plan(_)) => plans::propose(self, platform),
+            Some(PersonalTool::Plan(_)) => plans::propose(self, platform, capacity),
             Some(PersonalTool::Follow) => plans::follow(self),
             None => invalid("tool_not_available"),
         }
@@ -714,6 +714,15 @@ impl Call<'_> {
 }
 
 pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
+    let cap = req["platform"]["mailbox_capacity"].as_i64().unwrap_or(256);
+    tool_with_capacity(db, req, cap)
+}
+
+pub(in crate::store::work) fn tool_with_capacity(
+    db: &Connection,
+    req: &Value,
+    capacity: i64,
+) -> Result<Value> {
     let turn = receipt(db, field(req, "request_id")?)?;
     current(db, &turn)?;
     if turn["status"] != "generating"
@@ -750,7 +759,7 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
     if tool == "chat_lookup" && req["native_grant"].is_object() {
         return native::read_once(&call, &req["native_grant"], &req["platform"]);
     }
-    call.run(&req["platform"])
+    call.run(&req["platform"], capacity)
 }
 
 /// Local history is independent of new model access. Resolve the caller's

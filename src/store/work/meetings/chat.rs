@@ -222,6 +222,18 @@ pub(in crate::store::work) fn review(
             review["after_next"] = json!(next.next_step());
             review["next_responsible"] = next.responsible_actor();
         } else {
+            if op == "meeting.takeover" {
+                let releases_runnable = p.status == "active"
+                    && m.targets.keys().any(|id| {
+                        b.orders.iter().any(|o| {
+                            &o.id == id
+                                && o.state == "READY"
+                                && b.blockers(o, p).is_empty()
+                                && gate.order(b, o)
+                        })
+                    });
+                review["eligible"] = json!(releases_runnable);
+            }
             review["after_phase"] = json!(m.phase);
             review["after_next"] = json!(m.next_step());
             review["next_responsible"] = m.responsible_actor();

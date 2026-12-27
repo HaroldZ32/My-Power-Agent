@@ -50,7 +50,7 @@ fn validate_message_text(a: &Value) -> Result<String> {
         || trimmed.chars().count() > 2048
         || raw
             .chars()
-            .any(|c| people::unsafe_char(c) || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+            .any(|c| !matches!(c, '\n' | '\r' | '\t') && (people::unsafe_char(c) || c.is_control()))
     {
         return invalid("invalid_message_text");
     }
@@ -225,9 +225,15 @@ fn resolve_order_for_reference<'a>(
     }
 }
 
-pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Preview> {
+pub(super) fn preview(
+    call: &Call<'_>,
+    env: &Value,
+    prior: &Value,
+    capacity: i64,
+) -> Result<Preview> {
     let db = call.db;
     let a = call.args;
+    let cap = capacity.max(1);
     models::check_fields(a, ALLOWED_FIELDS)?;
     let text = validate_message_text(a)?;
     let audience = opt_trimmed(a, "audience", "invalid_message_audience")?.unwrap_or("direct");
@@ -283,8 +289,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         let leader_id = p.leader_id.as_deref().unwrap_or_default();
         let leader_contact = address::person(db, leader_id)?;
         let full: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND read_ms IS NULL LIMIT 1 OFFSET 63)",
-            [leader_id],
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND read_ms IS NULL LIMIT 1 OFFSET ?2)",
+            params![leader_id, cap - 1],
             |r| r.get(0),
         )?;
         if full {
@@ -590,7 +596,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
 
     for c in &contacts {
-        if direct::unread_count(db, &c.address.identity)? >= 64 {
+        if direct::unread_count(db, &c.address.identity)? >= cap {
             return Ok(Preview::Unavailable("direct_mailbox_full"));
         }
     }
@@ -627,7 +633,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         });
     }
 
-    let mut reply_scope = Value::Null;
+    let reply_scope;
     let mut account = Value::Null;
     let mut deadline = 0i64;
     if immediate {
@@ -691,6 +697,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             Err(e) => return Err(e),
         };
+        let seat_harness = field(&reply_scope["seat"], "harness")?;
+        let installed = entries(&env["installed"]);
+        if !installed.iter().any(|h| h.as_str() == Some(seat_harness)) {
+            return Ok(Preview::Unavailable("recipient_harness_unavailable"));
+        }
         account = json!(staffing::alias(env, &reply_scope["seat"]));
         if account.is_null() {
             return Ok(Preview::Unavailable("recipient_account_unavailable"));
@@ -702,6 +713,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         if deadline <= now_ms() {
             return Ok(Preview::Unavailable("reply_window_expired"));
         }
+    } else {
+        reply_scope = json!({
+            "from": sender.address,
+            "recipients": contacts
+                .iter()
+                .map(|c| c.address.identity.clone())
+                .collect::<Vec<_>>(),
+        });
     }
 
     let recipients_meta: Vec<Value> = contacts
@@ -819,20 +838,26 @@ pub(super) fn apply(
     }
     let mut delivery = direct::exchange(tx, &from, capacity, &send_req)?;
     let v = &delivery.value;
-    if e["immediate"] == true {
-        tx.execute(
-            "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
-             VALUES(?,?,?,?,?,?)",
-            params![
-                v["seq"].as_i64(),
-                id,
-                field(r, "session")?,
-                field(v, "message_id")?,
-                e["scope"].to_string(),
-                e["deadline_ms"].as_i64(),
-            ],
-        )?;
-    }
+    // Register both immediate (`deadline > 0`) and delivery-only (`deadline == 0`)
+    // envelopes in `chat_inquiries` so delivery-only messages never consume or
+    // trigger a standing `/dm` auto-reply policy (`direct_permissions`).
+    let inquiry_deadline = if e["immediate"] == true {
+        e["deadline_ms"].as_i64().unwrap_or(0)
+    } else {
+        0
+    };
+    tx.execute(
+        "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
+         VALUES(?,?,?,?,?,?)",
+        params![
+            v["seq"].as_i64(),
+            id,
+            field(r, "session")?,
+            field(v, "message_id")?,
+            e["scope"].to_string(),
+            inquiry_deadline,
+        ],
+    )?;
     let first_rec = &e["recipients"][0];
     let step_val = json!({
         "kind": "message",
@@ -868,18 +893,53 @@ pub(super) fn apply(
 pub(in crate::store::work) fn note_direct_reply(
     db: &Connection,
     reply_to_msg_id: &str,
+    body: &Value,
+    delivery: &Value,
     at_ms: i64,
 ) -> Result<()> {
     if !database::has_table(db, "chat_inquiries")? {
         return Ok(());
     }
+    let row = db
+        .query_row(
+            "SELECT i.scope, d.thread_id
+             FROM chat_inquiries i
+             JOIN chat_requests q ON q.id = i.request
+             JOIN direct_envelopes d ON d.seq = i.seq
+             WHERE i.message = ?1 AND i.answered_ms IS NULL AND q.body->>'tool' = 'chat_message'",
+            [reply_to_msg_id],
+            |r| Ok((stored_json(r.get(0)?)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((scope, thread_id)) = row else {
+        return Ok(());
+    };
+    let sender_ident = body["from"]["address"]["identity"]
+        .as_str()
+        .unwrap_or_default();
+    let orig_from_ident = scope["from"]["identity"].as_str().unwrap_or_default();
+    if sender_ident.is_empty() || sender_ident == orig_from_ident {
+        return Ok(());
+    }
+    let author_matches = if let Some(single_to) = scope["to"]["identity"].as_str() {
+        sender_ident == single_to
+    } else {
+        entries(&scope["recipients"])
+            .iter()
+            .any(|v| v.as_str() == Some(sender_ident))
+    };
+    let to_matches = body["to"].as_array().is_some_and(|arr| {
+        !arr.is_empty()
+            && arr
+                .iter()
+                .any(|item| item["address"]["identity"].as_str() == Some(orig_from_ident))
+    });
+    if delivery["thread_id"].as_str() != Some(thread_id.as_str()) || !author_matches || !to_matches
+    {
+        return Ok(());
+    }
     db.execute(
-        "UPDATE chat_inquiries SET answered_ms=?2
-         WHERE message=?1 AND answered_ms IS NULL
-           AND EXISTS(
-               SELECT 1 FROM chat_requests q
-               WHERE q.id = chat_inquiries.request AND q.body->>'tool' = 'chat_message'
-           )",
+        "UPDATE chat_inquiries SET answered_ms=?2 WHERE message=?1 AND answered_ms IS NULL",
         params![reply_to_msg_id, at_ms],
     )?;
     Ok(())

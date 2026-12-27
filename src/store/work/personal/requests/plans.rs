@@ -85,7 +85,7 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
     super::build_paged_question(question, choices, None, 0, true).map(Preview::Clarify)
 }
 
-fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
+fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
     use crate::store::work::personal::catalog::PlanTool;
     if !call.secretary() {
         return invalid("secretary_required");
@@ -101,7 +101,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         PlanTool::Project => project::preview(call, env, previous),
         PlanTool::Goal => goal::preview(call, env),
         PlanTool::Inquiry => inquiry::preview(call, env),
-        PlanTool::Message => message::preview(call, env, previous),
+        PlanTool::Message => message::preview(call, env, previous, capacity),
         PlanTool::Meeting => meeting::preview(call, env, previous),
         PlanTool::Coordination => coordination::preview(call, env, previous),
         PlanTool::Delivery => handover::preview(call, env, previous),
@@ -409,8 +409,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     {
         effect["execution_impact"]["may_trigger_paid_runs"] == true
     } else if ek == "meeting" {
-        !matches!(ea, Some("cancel" | "policy" | "takeover"))
-            && (effect["review"]["eligible"] == true || effect["review"]["automatic"] == true)
+        !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true
     } else if ek == "goal"
         && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
     {
@@ -698,7 +697,7 @@ fn record_intent_block(
     )
 }
 
-pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
+pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Value> {
     let resolved_topic = effective_plan_topic(call);
     if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
         call.turn,
@@ -724,7 +723,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
                 .unwrap_or(Value::Null)
         }
     };
-    match preview(call, env, &prior)? {
+    match preview(call, env, &prior, capacity)? {
         Preview::Plan(effect) => {
             if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
                 let env_check = plan_envelope(call, &effect);
@@ -2534,18 +2533,36 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                 )
                 .unwrap_or((0, None));
             if step_rec["immediate"] == true && database::has_table(db, "chat_inquiries")? {
-                if let Some((ans_ms, dl_ms)) = db
+                if let Some((inq_seq, ans_ms, dl_ms)) = db
                     .query_row(
-                        "SELECT answered_ms, deadline FROM chat_inquiries WHERE request=?1",
+                        "SELECT seq, answered_ms, deadline FROM chat_inquiries WHERE request=?1",
                         [field(r, "id")?],
-                        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        },
                     )
                     .optional()?
                 {
-                    details.insert("reply_grant_used".into(), json!(ans_ms.is_some()));
+                    let turn_attempted: bool = if database::has_table(db, "direct_turns")? {
+                        db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE seq=?1 AND version=0)",
+                            [inq_seq],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let grant_used = ans_ms.is_some() || turn_attempted;
+                    details.insert("reply_grant_used".into(), json!(grant_used));
+                    details.insert("reply_attempt_recorded".into(), json!(turn_attempted));
                     details.insert(
                         "reply_grant_expired".into(),
-                        json!(ans_ms.is_none() && dl_ms <= now_ms()),
+                        json!(!grant_used && dl_ms <= now_ms()),
                     );
                 }
             }
@@ -2849,7 +2866,7 @@ pub(in crate::store::work) fn perform(
         }
         return Ok(result);
     }
-    let effect = match preview(&call, &req["platform"], &r)? {
+    let effect = match preview(&call, &req["platform"], &r, capacity)? {
         Preview::Plan(e) => e,
         Preview::Inspect(request) => {
             return Ok(ControlOutcome::plain(json!({"local_inspection":request})))

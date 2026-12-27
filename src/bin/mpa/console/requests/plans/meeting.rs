@@ -390,7 +390,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         tr("Round limit", "每轮时限"),
         pol["round_seconds"]
     ));
-    if v["eligible"] == true && !matches!(op, "cancel" | "takeover") {
+    if v["eligible"] == true && op != "cancel" {
         lines.push(
             tr(
                 "Current authorization may incur charges · price unknown",

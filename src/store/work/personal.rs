@@ -13,6 +13,7 @@ pub(in crate::store) use requests::plans::project::{
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::{inquiry, message, perform};
+pub(super) use requests::tool_with_capacity;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
@@ -15541,6 +15542,207 @@ mod tests {
                 .unwrap();
         assert_eq!(standing_policies, 0);
 
+        // User `"0"` sending a follow-up DM with `reply_to` MUST NOT consume or stamp `answered_ms`
+        // on the recipient's one-shot reply grant before `7501` actually replies!
+        let lead_addr = address::person(&s.db, "7501").unwrap().address;
+        s.direct_messages(
+            "0",
+            &json!({
+                "action": "send",
+                "to": [lead_addr],
+                "reply_to": dm_msg_id,
+                "text": "补充说明：重点看过期逻辑",
+                "request_id": "followup-user0"
+            }),
+        )
+        .unwrap();
+        let ans_after_self_followup: Option<i64> =
+            s.db.query_row(
+                "SELECT answered_ms FROM chat_inquiries WHERE message=?1",
+                [&dm_msg_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ans_after_self_followup, None,
+            "user-0 follow-up DM must not prematurely complete recipient reply grant"
+        );
+
+        // Configured mailbox capacity regression: `s` has `capacity = 16`, so 16 unread DMs on `7503`
+        // must reject preview via `s.secretary("personal.tool")`, whereas a Store with `capacity = 80`
+        // must accept previews above 64 unread DMs!
+        {
+            let chen_addr = address::person(&s.db, "7503").unwrap().address;
+            for idx in 0..16 {
+                s.direct_messages(
+                    "0",
+                    &json!({
+                        "action": "send",
+                        "to": [chen_addr],
+                        "text": format!("fill-{idx}"),
+                        "request_id": format!("fill-chen-{idx}")
+                    }),
+                )
+                .unwrap();
+            }
+            open_turn(&s.db, "e4-cap-16", "给 Dev Chen 发私信");
+            let cap16_res = s
+                .secretary(&json!({
+                    "action": "personal.tool",
+                    "request_id": "e4-cap-16",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {"project": "alpha", "recipient": "Dev Chen", "text": "over-16"},
+                    "platform": platform
+                }))
+                .unwrap()
+                .value;
+            assert_eq!(cap16_res["state"], "unavailable");
+            assert_eq!(cap16_res["reason"], "direct_mailbox_full");
+            let cap80_res = requests::tool_with_capacity(
+                &s.db,
+                &json!({
+                    "action": "personal.tool",
+                    "request_id": "e4-cap-16",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {"project": "alpha", "recipient": "Dev Chen", "text": "under-80"},
+                    "platform": platform
+                }),
+                80,
+            )
+            .unwrap();
+            assert_eq!(cap80_res["state"], "waiting");
+            finish(
+                &s.db,
+                &json!({"request_id": "e4-cap-16", "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                &s.db,
+                &json!({"action": "personal.decide", "id": cap80_res["request"], "revision": 1, "decision": "deny"}),
+            )
+            .unwrap();
+        }
+
+        // Multiline message text (`\n`, `\t`), uninstalled recipient harness guard on `immediate=true`,
+        // delivery-only (`immediate=false`) blocking standing `/dm` auto-reply policies, and `direct_turns`
+        // attempt consumption tracking in `live_receipt_drift`:
+        {
+            open_turn(
+                &s.db,
+                "e4-no-harness",
+                "给 Dev Zhou 发多行私信并允许一次回复",
+            );
+            let no_h = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e4-no-harness",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {
+                        "project": "alpha",
+                        "recipient": "Dev Zhou",
+                        "text": "第一行说明\n第二行检查项\tOK",
+                        "immediate": true
+                    },
+                    "platform": {"installed": [], "sources": []}
+                }),
+            )
+            .unwrap();
+            assert_eq!(no_h["state"], "unavailable");
+            assert_eq!(no_h["reason"], "recipient_harness_unavailable");
+
+            // Delivery-only multiline message (`immediate: false`) succeeds and inserts `chat_inquiries(deadline=0)`
+            // so even an active standing `direct_permissions` policy cannot schedule a paid reply!
+            let zhou_contact = address::person(&s.db, "7502").unwrap();
+            let pol_prev = s
+                .direct_messages(
+                    "0",
+                    &json!({
+                        "action": "policy.preview",
+                        "to": zhou_contact.address,
+                        "from": address::person(&s.db, "0").unwrap().address,
+                        "project": "alpha"
+                    }),
+                )
+                .unwrap()
+                .value;
+            s.direct_messages(
+                "0",
+                &json!({
+                    "action": "policy.set",
+                    "to": zhou_contact.address,
+                    "from": address::person(&s.db, "0").unwrap().address,
+                    "project": "alpha",
+                    "scope": pol_prev["scope"],
+                    "version": pol_prev["version"],
+                    "budget": 3,
+                    "seconds": 600,
+                    "request_id": "e4-zhou-standing-pol"
+                }),
+            )
+            .unwrap();
+
+            // Claim `7501`'s authorized one-shot reply run in `direct_turns` BEFORE `7501` sends any reply:
+            // `live_receipt_drift` must report `reply_grant_used == true` and `reply_attempt_recorded == true`
+            // while `reply_received == false`!
+            let claimed_7501 = direct::dialogue::next(&s.db, None).unwrap();
+            assert_eq!(claimed_7501["owner"], "7501");
+            let pre_reply_drift =
+                requests::plans::live_receipt_drift_by_id(&s.db, &plan_lin_fresh).unwrap();
+            assert_eq!(pre_reply_drift["reply_grant_used"], true);
+            assert_eq!(pre_reply_drift["reply_attempt_recorded"], true);
+            assert_eq!(pre_reply_drift["reply_received"], false);
+            s.db.execute(
+                "UPDATE direct_turns SET status='done' WHERE id=?1",
+                [claimed_7501["run"].as_str().unwrap()],
+            )
+            .unwrap();
+
+            let deliv_only_plan = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e4-no-harness",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {
+                        "project": "alpha",
+                        "recipient": "Dev Zhou",
+                        "text": "第一行说明\n第二行检查项\tOK",
+                        "immediate": false
+                    },
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            assert_eq!(deliv_only_plan["state"], "waiting");
+            let deliv_only_id = deliv_only_plan["request"].as_str().unwrap().to_owned();
+            let deliv_only_rec = approve_and_perform(&mut s, "e4-no-harness", &deliv_only_id, 1);
+            assert_eq!(deliv_only_rec["state"], "done");
+            // Scheduler MUST NOT claim this delivery-only message under the standing policy!
+            let scheduled = direct::dialogue::next(&s.db, None).unwrap();
+            assert!(
+                scheduled.is_null(),
+                "delivery-only chat_message must never consume standing direct_permissions: {scheduled}"
+            );
+            let cur_pol_ver = pol_prev["version"].as_i64().unwrap() + 1;
+            s.direct_messages(
+                "0",
+                &json!({
+                    "action": "policy.revoke",
+                    "to": zhou_contact.address,
+                    "version": cur_pol_ver,
+                    "request_id": "e4-zhou-standing-revoke"
+                }),
+            )
+            .unwrap();
+        }
+
         // Recipient `7501` reads & replies with private DM text `"PRIVATE-DM-SECRET-7501"`:
         s.direct_messages(
             "7501",
@@ -15923,9 +16125,10 @@ mod tests {
         let speak_rec = approve_and_perform(&mut s, "e4-mtg-speak", &speak_req_id, 1);
         assert_eq!(speak_rec["result"]["meeting"], mtg_2);
 
-        // Propose `takeover` on `mtg_2`, then concurrently `amend` `mtg_2`'s question before approval:
-        // approving the stale `takeover` MUST NOT overwrite the amended question (`state == "replaced"`),
-        // and approving the fresh replacement `takeover` closes `mtg_2` with manual minutes and releases `root_goal`!
+        // Propose `takeover` on `mtg_2` while `automatic` is temporarily enabled so releasing `root_goal`
+        // reports `eligible == true` and `cost_bound.paid_runs == true`, then concurrently `amend` `mtg_2`'s
+        // question before approval so the stale `takeover` is replaced (`state == "replaced"`):
+        work_write(&mut s, "alpha", json!({"action": "automatic", "on": true}));
         open_turn(
             &s.db,
             "e4-mtg-takeover",
@@ -15952,6 +16155,10 @@ mod tests {
         .unwrap();
         assert_eq!(take_plan["state"], "waiting");
         let take_req_1 = take_plan["request"].as_str().unwrap().to_owned();
+        let take_req_1_doc = requests::get(&s.db, &take_req_1).unwrap();
+        assert_eq!(take_req_1_doc["effect"]["review"]["eligible"], true);
+        assert_eq!(take_req_1_doc["envelope"]["cost_bound"]["paid_runs"], true);
+        work_write(&mut s, "alpha", json!({"action": "automatic", "on": false}));
 
         // Concurrently amend `mtg_2`'s question via user-0 work API:
         let mtg_2_before = meetings::chat::inspectable_meetings(&s.db, &alpha_uid)
