@@ -2,7 +2,7 @@
 //! workers, open external destinations or execute a plan in a copied lab.
 use super::*;
 
-fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
+pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     let mut approve = json!({"action":"personal.decide","decision":"approve",
         "id":r["id"],"revision":r["revision"],"review_id":r["review_id"]});
     if r["effect"]["share_project"] == true {

@@ -345,6 +345,10 @@ fn paired(s: &mut Store, manual: &str, args: Value, expected: &str) -> Value {
     assert_eq!(Board::load(&s.db, &p).unwrap().version, version);
     let denied = pending(s, args.clone());
     assert_eq!(denied["effect"]["target"]["project"], project);
+    assert_eq!(
+        super::action_matrix::check_pending(&mut s.db, &denied),
+        "review"
+    );
     assert_eq!(decide(s, &denied, "deny")["state"], "denied");
     assert_eq!(Board::load(&s.db, &p).unwrap().version, version);
     let result = approve(s, args.clone());

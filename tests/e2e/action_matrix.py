@@ -27,6 +27,7 @@ CASES = ("publish_goal_parity", "order_scheduling_chat", "order_cancel_chat", "q
          "governance_chat", "hiring_chat", "assignment_chat", "intake_chat",
          "inquiry_chat", "meeting_chat", "coordination_chat",
          "delivery_chat", "empty_catalog_hiring")
+EXTRA_CASES = ("communication_parity", "staffing_delegation_parity")
 TEST = "store::work::personal::tests::action_matrix::snapshot_review"
 
 
@@ -95,8 +96,12 @@ def scenario(case, binary, report):
 
 def run(case, binary, folder):
     with (folder / (case + ".log")).open("w") as log:
-        result = subprocess.run([sys.executable, __file__, "--child", case, binary, str(folder / case)],
-                                cwd=REPO, stdout=log, stderr=subprocess.STDOUT, timeout=1200)
+        try:
+            result = subprocess.run([sys.executable, __file__, "--child", case, binary, str(folder / case)],
+                                    cwd=REPO, stdout=log, stderr=subprocess.STDOUT, timeout=1200)
+        except subprocess.TimeoutExpired as exc:
+            print(f"FAIL {case}: timed out after {exc.timeout}s", file=log)
+            return 124
     return result.returncode
 
 
@@ -105,14 +110,14 @@ def main():
         raise SystemExit("enable assertions")
     if sys.argv[1:2] == ["--child"]:
         _, _, case, binary, report = sys.argv
-        if case not in CASES:
+        if case not in CASES + EXTRA_CASES:
             raise SystemExit("not a loopback scenario")
         scenario(case, binary, Path(report))
         return
     p = argparse.ArgumentParser()
     p.add_argument("--report", required=True, type=Path)
     p.add_argument("--jobs", default=4, type=int, choices=range(1, 9))
-    p.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
+    p.add_argument("--cases", choices=CASES + EXTRA_CASES, nargs="+", default=CASES)
     args = p.parse_args()
     args.report.mkdir(mode=0o700, parents=True)
     binary = build()
