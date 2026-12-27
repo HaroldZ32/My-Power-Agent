@@ -218,10 +218,7 @@ pub(in crate::store::work::personal) fn permits_review(
     if let Some(id) = turn["decision_id"].as_str() {
         match turn["continuation"]["state"].as_str() {
             Some("verified") => {}
-            Some("answered")
-                if tool == "chat_order"
-                    && args["action"] == "clear_queue"
-                    && answered_scope(id) => {}
+            Some("answered") if answered_scope(id) => {}
             _ => return false,
         }
     }
