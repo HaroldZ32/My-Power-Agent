@@ -167,6 +167,7 @@ impl Call<'_> {
                 "profile",
                 "turn",
                 "target_revision",
+                "group",
             ],
         )?;
         let topic = field(self.args, "view")?;
@@ -256,6 +257,19 @@ impl Call<'_> {
             && topic != "versions"
         {
             return invalid("invalid_chat_view_filter");
+        }
+        if let Some(g_arg) = self.args.get("group").filter(|v| !v.is_null()) {
+            if topic != "groups" {
+                return invalid("invalid_chat_view_filter");
+            }
+            if g_arg.as_str().is_none_or(|s| {
+                s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+            }) {
+                return invalid("invalid_chat_view_filter");
+            }
+            if !self.args["cursor"].is_null() {
+                return invalid("invalid_chat_view_filter");
+            }
         }
         if self.args.get("order_id").is_some_and(|v| !v.is_null()) && !progress_or_attention {
             return invalid("invalid_chat_view_filter");
@@ -2073,40 +2087,287 @@ impl Call<'_> {
                     .take(96)
                     .collect()
             };
+            let roster_names: BTreeMap<String, String> = page["roster"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| {
+                    Some((
+                        m["agent_id"].as_str()?.to_owned(),
+                        clean(&m["display_name"]),
+                    ))
+                })
+                .collect();
+            let all_groups = page["groups"].as_array().cloned().unwrap_or_default();
+            let mut live_name_counts: BTreeMap<String, usize> = BTreeMap::new();
+            for item in &all_groups {
+                if item["archived"] != true {
+                    if let Some(nm) = item["name"].as_str() {
+                        *live_name_counts.entry(people::fold(nm)).or_insert(0) += 1;
+                    }
+                }
+            }
+            let data_ver = groups_fingerprint(self.db, project, uid, &board, &p.status)?;
+
+            if let Some(want_raw) = self
+                .args
+                .get("group")
+                .filter(|v| !v.is_null())
+                .and_then(Value::as_str)
+            {
+                let want = want_raw.trim();
+                let want_fold = people::fold(want);
+                let looks_gid = |s: &str| {
+                    s.strip_prefix("G-").is_some_and(|hex| {
+                        hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                };
+                let has_exact_name = all_groups.iter().any(|g| {
+                    g["name"]
+                        .as_str()
+                        .is_some_and(|n| people::fold(n) == want_fold)
+                });
+                let embedded_gid = (!has_exact_name)
+                    .then(|| {
+                        want.split(|c: char| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，'
+                                )
+                        })
+                        .map(str::trim)
+                        .find(|tok| {
+                            looks_gid(tok)
+                                && all_groups
+                                    .iter()
+                                    .any(|g| g["group_id"].as_str() == Some(*tok))
+                        })
+                    })
+                    .flatten();
+                let chosen_gid: Option<String> =
+                    if matches!(want_fold.as_str(), "ungrouped" | "未分组") {
+                        Some("ungrouped".to_owned())
+                    } else if all_groups
+                        .iter()
+                        .any(|g| g["group_id"].as_str() == Some(want))
+                    {
+                        Some(want.to_owned())
+                    } else if let Some(tok_id) = embedded_gid {
+                        Some(tok_id.to_owned())
+                    } else {
+                        let live_hits: Vec<&Value> = all_groups
+                            .iter()
+                            .filter(|g| {
+                                g["archived"] != true
+                                    && g["name"]
+                                        .as_str()
+                                        .is_some_and(|n| people::fold(n) == want_fold)
+                            })
+                            .collect();
+                        let hits: Vec<&Value> = if !live_hits.is_empty() {
+                            live_hits
+                        } else {
+                            all_groups
+                                .iter()
+                                .filter(|g| {
+                                    g["name"]
+                                        .as_str()
+                                        .is_some_and(|n| people::fold(n) == want_fold)
+                                })
+                                .collect()
+                        };
+                        match hits.as_slice() {
+                            [one] => one["group_id"].as_str().map(str::to_owned),
+                            [] => None,
+                            many => {
+                                let candidates: Vec<Value> = many
+                                    .iter()
+                                    .map(|g| {
+                                        let cid = g["contact"].as_str();
+                                        json!({
+                                            "group_id": g["group_id"],
+                                            "name": clean(&g["name"]),
+                                            "version": g["version"],
+                                            "members": g["members"],
+                                            "contact": g["contact"],
+                                            "contact_name": cid.and_then(|id| roster_names.get(id)),
+                                            "orders": g["orders"],
+                                            "blocked": g["blocked"],
+                                            "decisions": g["decisions"],
+                                            "archived": g["archived"],
+                                        })
+                                    })
+                                    .collect();
+                                return Ok(json!({
+                                    "project": project,
+                                    "instance": uid,
+                                    "project_status": p.status,
+                                    "version": board.version,
+                                    "group_version": page["version"],
+                                    "data_version": data_ver,
+                                    "topic": "groups",
+                                    "found": false,
+                                    "reason": "ambiguous_group",
+                                    "query": want,
+                                    "candidates": candidates,
+                                    "total": candidates.len(),
+                                    "shown": candidates.len(),
+                                    "truncated": false,
+                                }));
+                            }
+                        }
+                    };
+
+                let Some(gid) = chosen_gid else {
+                    return Ok(json!({
+                        "project": project,
+                        "instance": uid,
+                        "project_status": p.status,
+                        "version": board.version,
+                        "group_version": page["version"],
+                        "data_version": data_ver,
+                        "topic": "groups",
+                        "found": false,
+                        "reason": "group_not_found",
+                        "query": want,
+                        "total": 0,
+                        "shown": 0,
+                        "truncated": false,
+                    }));
+                };
+
+                let det = groups::query(
+                    self.db,
+                    &json!({
+                        "action": "groups.detail",
+                        "project": project,
+                        "instance": uid,
+                        "group_id": gid,
+                    }),
+                )?;
+                let sanitize_orders = |arr: &Value| -> Vec<Value> {
+                    arr.as_array()
+                        .into_iter()
+                        .flatten()
+                        .take(48)
+                        .map(|o| {
+                            json!({
+                                "order_id": o["order_id"],
+                                "outcome": clean(&o["outcome"]),
+                                "state": o["state"],
+                                "phase": o["phase"],
+                                "owner": if o["owner_verified"] == true { o["owner"].clone() } else { Value::Null },
+                                "group_id": o["group_id"],
+                                "collaborators": o["collaborators"],
+                                "blocked": o["blocked"],
+                                "decision": o["decision"],
+                            })
+                        })
+                        .collect()
+                };
+                let members_list: Vec<Value> = det["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| {
+                        json!({
+                            "agent_id": m["agent_id"],
+                            "identity": m["identity"],
+                            "name": clean(&m["display_name"]),
+                            "role": m["role"],
+                            "mode": m["mode"],
+                            "groups": m["groups"],
+                            "joined_ms": m["joined_ms"],
+                        })
+                    })
+                    .collect();
+                let grp_sum = &det["group"];
+                let cid = grp_sum["contact"].as_str();
+                return Ok(json!({
+                    "project": project,
+                    "instance": uid,
+                    "project_status": p.status,
+                    "version": board.version,
+                    "group_version": det["version"],
+                    "data_version": data_ver,
+                    "topic": "groups",
+                    "found": true,
+                    "group_id": gid,
+                    "group": {
+                        "group_id": grp_sum["group_id"],
+                        "name": clean(&grp_sum["name"]),
+                        "version": grp_sum["version"],
+                        "archived": grp_sum["archived"],
+                        "contact": grp_sum["contact"],
+                        "contact_name": cid.and_then(|id| roster_names.get(id)),
+                        "members": grp_sum["members"],
+                        "orders": grp_sum["orders"],
+                        "blocked": grp_sum["blocked"],
+                        "decisions": grp_sum["decisions"],
+                    },
+                    "members": members_list,
+                    "orders": sanitize_orders(&det["orders"]),
+                    "collaborating": sanitize_orders(&det["collaborating"]),
+                    "membership_history_count": det["membership_history"].as_array().map_or(0, Vec::len),
+                    "order_history_count": det["order_history"].as_array().map_or(0, Vec::len),
+                    "total": 1,
+                    "shown": 1,
+                    "truncated": false,
+                }));
+            }
+
             let mut lines = Vec::new();
-            for item in page["groups"].as_array().into_iter().flatten() {
+            for item in &all_groups {
                 if let Some(gid) = item["group_id"].as_str() {
+                    let cid = item["contact"].as_str();
+                    let is_dup = item["archived"] != true
+                        && item["name"].as_str().is_some_and(|n| {
+                            live_name_counts.get(&people::fold(n)).copied().unwrap_or(0) > 1
+                        });
                     lines.push(json!({
                         "kind": "group",
                         "group_id": gid,
                         "title": clean(&item["name"]),
+                        "version": item["version"],
+                        "members": item["members"],
+                        "contact": item["contact"],
+                        "contact_name": cid.and_then(|id| roster_names.get(id)),
                         "orders": item["orders"],
                         "blocked": item["blocked"],
                         "decisions": item["decisions"],
                         "archived": item["archived"],
+                        "duplicate_name": is_dup,
                     }));
                 }
             }
-            if page["ungrouped"].is_object() && page["ungrouped"]["orders"] != 0 {
+            if page["ungrouped"].is_object()
+                && (page["ungrouped"]["orders"] != 0 || page["ungrouped"]["members"] != 0)
+            {
                 let u = &page["ungrouped"];
                 lines.push(json!({
                     "kind": "group",
                     "group_id": "ungrouped",
                     "title": clean(&u["name"]),
+                    "version": u["version"],
+                    "members": u["members"],
+                    "contact": Value::Null,
+                    "contact_name": Value::Null,
                     "orders": u["orders"],
                     "blocked": u["blocked"],
                     "decisions": u["decisions"],
                     "archived": u["archived"],
+                    "duplicate_name": false,
                 }));
             }
-            let data_ver = groups_fingerprint(self.db, project, uid, &board, &p.status)?;
-            let cursor_rev = sha256_hex(&json!(["groups_v1", project, uid, &data_ver]).to_string());
+            let cursor_rev = sha256_hex(&json!(["groups_v2", project, uid, &data_ver]).to_string());
             let total = lines.len();
             let mut result = json!({
                 "project": project,
                 "instance": uid,
                 "project_status": p.status,
                 "version": board.version,
+                "group_version": page["version"],
                 "data_version": data_ver,
                 "topic": "groups",
                 "total": total,

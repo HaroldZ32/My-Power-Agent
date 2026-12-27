@@ -61,7 +61,6 @@ impl Input {
                 .chain(&self.exclude)
                 .chain(self.position.iter())
                 .chain(&self.positions)
-                .chain(self.group.iter())
                 .chain(self.leader.iter())
                 .chain(self.account.iter())
                 .chain(self.candidate_ref.iter())
@@ -72,7 +71,12 @@ impl Input {
                 .candidate_ref
                 .as_deref()
                 .is_some_and(|r| !r.starts_with("cand-"))
-            || self.group.as_ref().is_some_and(|s| s.chars().count() > 64)
+            || self.group.as_ref().is_some_and(|s| {
+                s.trim().is_empty()
+                    || s != s.trim()
+                    || s.chars().count() > 256
+                    || s.chars().any(people::unsafe_char)
+            })
             || self
                 .harness
                 .as_ref()
@@ -498,24 +502,98 @@ fn choose_existing(
     Ok(Ok((picked, ref_diffs)))
 }
 
-fn group(db: &Connection, project: &Value, name: &str) -> Result<Value> {
+fn group(
+    db: &Connection,
+    project: &Value,
+    raw_name: &str,
+) -> Result<std::result::Result<Value, Preview>> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return invalid("invalid_group_name");
+    }
     let state = groups::query(
         db,
         &json!({"action":"groups.list","project":project["project"],"instance":project["instance"]}),
     )?;
-    let rows: Vec<_> = entries(&state["groups"])
+    let all = entries(&state["groups"]);
+    let looks_gid = |s: &str| {
+        s.strip_prefix("G-")
+            .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let folded = people::fold(trimmed);
+    let has_exact_live_name = all.iter().any(|v| {
+        v["archived"] == false
+            && v["name"]
+                .as_str()
+                .is_some_and(|s| people::fold(s) == folded)
+    });
+    let exact_id = if all.iter().any(|g| g["group_id"].as_str() == Some(trimmed)) {
+        Some(trimmed)
+    } else if !has_exact_live_name {
+        trimmed
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
+            })
+            .map(str::trim)
+            .find(|tok| looks_gid(tok) && all.iter().any(|g| g["group_id"].as_str() == Some(*tok)))
+    } else {
+        None
+    };
+    if let Some(gid) = exact_id {
+        let found = all
+            .iter()
+            .find(|g| g["group_id"].as_str() == Some(gid))
+            .ok_or_else(|| Error::NotFound("group_not_found".into()))?;
+        if found["archived"] == true {
+            return Ok(Err(Preview::Unavailable("inactive_group")));
+        }
+        return Ok(Ok(json!({
+            "name": found["name"],
+            "id": found["group_id"],
+            "version": state["version"],
+        })));
+    }
+    if looks_gid(trimmed) {
+        return Ok(Err(Preview::Unavailable("group_not_found")));
+    }
+    if trimmed.chars().count() > 64 {
+        return invalid("invalid_staffing_constraints");
+    }
+    let rows: Vec<_> = all
         .iter()
         .filter(|v| {
             v["archived"] == false
                 && v["name"]
                     .as_str()
-                    .is_some_and(|s| people::fold(s) == people::fold(name))
+                    .is_some_and(|s| people::fold(s) == people::fold(trimmed))
         })
         .collect();
     if rows.len() > 1 {
-        return conflict("ambiguous_group");
+        let choices = rows
+            .iter()
+            .map(|g| {
+                format!(
+                    "{} · {} ({} members, {} orders · {} 人 / {} 单)",
+                    g["group_id"].as_str().unwrap_or_default(),
+                    g["name"].as_str().unwrap_or_default(),
+                    g["members"].as_u64().unwrap_or(0),
+                    g["orders"].as_u64().unwrap_or(0),
+                    g["members"].as_u64().unwrap_or(0),
+                    g["orders"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        return Ok(Err(clarify(
+            "Which group? · 存在同名小组，请选择要加入的小组",
+            choices,
+        )?));
     }
-    Ok(json!({"name":name,"id":rows.first().map(|g|&g["group_id"]),"version":state["version"]}))
+    Ok(Ok(json!({
+        "name": rows.first().and_then(|g| g["name"].as_str()).unwrap_or(trimmed),
+        "id": rows.first().map(|g| &g["group_id"]),
+        "version": state["version"],
+    })))
 }
 
 fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, Preview>> {
@@ -630,7 +708,10 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         target["appoint"] = json!(existing);
     }
     if let Some(name) = input.group.as_deref() {
-        target["group"] = group(db, &target, name)?
+        target["group"] = match group(db, &target, name)? {
+            Ok(g) => g,
+            Err(stop) => return Ok(Err(stop)),
+        };
     }
     Ok(Ok(target))
 }

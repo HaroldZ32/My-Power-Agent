@@ -18,6 +18,7 @@ PERSONAL_TOOLS = (
     "chat_question",
     "chat_assignment",
     "chat_person",
+    "chat_group",
     "chat_model_config",
     "chat_import",
     "chat_project",
