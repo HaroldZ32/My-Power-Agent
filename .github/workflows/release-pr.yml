@@ -1,0 +1,30 @@
+name: Release candidate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    # main requires this check. Only release candidates need a macOS runner.
+    name: verify (macos-latest)
+    if: startsWith(github.head_ref, 'release/')
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked --release --all-targets -- -D warnings
+      - run: cargo +stable test --locked --release
+        env:
+          TMPDIR: /private/tmp
+          AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel

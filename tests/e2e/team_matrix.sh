@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M43–M56. All model requests in this matrix use disposable loopback fixtures.
+# M43–M70. All model requests in this matrix use disposable loopback fixtures.
 # The separate live_team.py exercise requires explicit login and quota consent.
 set -euo pipefail
 unset PYTHONOPTIMIZE MPA_TEST_FIXTURE
@@ -9,6 +9,7 @@ export AGENT_CHANNEL_BIN="$MPA_E2E_BIN_DIR/agent-channel"
 
 usage() {
   echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades|dialogue]"
+  echo "MPA_E2E_JOBS=1..16 limits parallel checks. MPA_E2E_REPORT saves a new JSON report."
   echo "See docs/acceptance-m43-m49.zh-CN.md for the Linux clients and old releases."
 }
 
@@ -32,16 +33,25 @@ if [[ ! -x "$AGENT_CHANNEL_BIN" ]]; then
   exit 1
 fi
 
-passed=0
 run_fixture() {
-  local name=$1
-  shift
-  echo "Running $name $*"
-  python3 -B "tests/e2e/$name.py" "$@"
-  passed=$((passed+1))
+  # Length followed by NUL-delimited argv. Preserve spaces in package paths.
+  printf '%s\0' "$#" "$@"
 }
 
+queue_scenarios() {
 if [[ "$suite" == dialogue || "$suite" == all ]]; then
+  run_fixture baseline_r01_r12 --mode strict
+  run_fixture dialogue_grading_test
+  run_fixture repeat_read_chat
+  run_fixture intent_references_matters_chat
+  run_fixture order_cancel_chat
+  run_fixture queue_clear_chat
+  run_fixture order_scheduling_chat
+  run_fixture models_staffing_chat
+  run_fixture project_lifecycle_chat
+  run_fixture people_residents_chat
+  run_fixture group_plans_chat
+  run_fixture messages_meetings_chat
   run_fixture home_chat
   run_fixture chat_budget
   run_fixture chat_receipts
@@ -96,12 +106,7 @@ if [[ "$suite" == hosts || "$suite" == all ]]; then
     for tool in team direct run scope interactive question context; do
       run_fixture "${tool}_tool_profiles" "$host"
     done
-    echo "Running real_subagent_effort with $host"
-    # libtest also exits successfully for zero matches. Count only a real pass.
-    MPA_TEST_HOST="$host" cargo test --locked --release --test host_effort \
-      -- --ignored --exact real_subagent_effort --nocapture | \
-      awk '{print} /^test result: ok\. 1 passed;/ {ok=1} END {exit !ok}'
-    passed=$((passed+1))
+    run_fixture real_subagent_effort "$host"
   done
   run_fixture agy_loopback
 fi
@@ -121,4 +126,6 @@ if [[ "$suite" == upgrades || "$suite" == all ]]; then
   run_fixture offline_backup --bin-dir "$MPA_E2E_BIN_DIR"
   run_fixture handover --bin-dir "$MPA_E2E_BIN_DIR"
 fi
-echo "Passed $passed checks ($suite)"
+}
+
+queue_scenarios | python3 -B tests/e2e/parallel_fixtures.py "$suite"

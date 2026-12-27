@@ -125,8 +125,14 @@ def interrupt(lab):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--baseline", action="store_true")
+    mode.add_argument("--offline", action="store_true", help="smoke-test the default home without a host")
     args = parser.parse_args()
+    if args.offline:
+        with tempfile.TemporaryDirectory(prefix="v1-") as directory:
+            missing_model(Lab(Path(directory)))
+        raise SystemExit(0)
     if not args.baseline:
         for case in (missing_model, interrupt):
             with tempfile.TemporaryDirectory(prefix="v1-") as directory:
