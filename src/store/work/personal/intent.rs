@@ -940,16 +940,32 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
 // A reviewed step cannot turn a human's explicit one-step limit into an
 // open-ended delegation. Do not infer an operation list from a vocabulary:
 // a single instruction can require several dependent reviews.
-pub(super) fn explicitly_single_step(turn: &Value) -> bool {
+pub(super) fn explicitly_limited_scope(turn: &Value) -> bool {
     let raw = turn["prompt"]
         .as_str()
         .or_else(|| turn["text"].as_str())
         .unwrap_or_default();
     let (outer, _) = split_quoted_spans(raw);
     let clauses = split_clauses(&outer);
-    let mut candidates = clauses
-        .iter()
-        .filter(|c| !clause_has_target_negation(c) && !clause_has_meta_discussion(c));
+    // A preservation clause narrows scope, it does not delegate a second action.
+    let mut candidates = clauses.iter().filter(|c| {
+        !clause_has_target_negation(c)
+            && !clause_has_meta_discussion(c)
+            && !has_any(
+                c,
+                &["不变", "照旧", "原样", "维持现状", "保持现状", "不调整"],
+            )
+            && !has_any(
+                c,
+                &[
+                    "unchanged",
+                    "as is",
+                    "as-is",
+                    "nothing else",
+                    "keep the rest",
+                ],
+            )
+    });
     let Some(first) = candidates.next() else {
         return false;
     };
@@ -969,6 +985,30 @@ pub(super) fn explicitly_single_step(turn: &Value) -> bool {
             first,
             &["然后", "接着", "再", "并", "同时", " and ", " then "],
         )
+}
+
+pub(super) fn names_project(turn: &Value, name: &str) -> bool {
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    split_clauses(&split_quoted_spans(raw).0)
+        .iter()
+        .any(|clause| !clause_has_target_negation(clause) && contains_target_token(clause, name))
+}
+
+pub(super) fn requests_leadership(turn: &Value) -> bool {
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    split_clauses(&split_quoted_spans(raw).0)
+        .iter()
+        .any(|clause| {
+            !clause_has_target_negation(clause)
+                && (has_any(clause, &["负责人", "带队", "牵头", "接手", "领队", "接管"])
+                    || has_any(clause, &["leader", "lead ", "head of", "in charge"]))
+        })
 }
 
 fn target_is_negated_in_clauses(
@@ -1316,19 +1356,26 @@ mod tests {
 
     #[test]
     fn a_single_step_limit_is_not_an_operation_vocabulary() {
-        assert!(explicitly_single_step(
+        assert!(explicitly_limited_scope(
             &json!({"prompt":"只把负责人换成小李，先别招人。",
             "continuation":{"result":{"advice":"组建团队"}}, "history":["任命总经理"]})
         ));
-        assert!(explicitly_single_step(
+        assert!(explicitly_limited_scope(
             &json!({"prompt":"Only change the leader. “Hire a team”"})
         ));
+        for text in [
+            "只把项目的负责人换成她，其他保持不变。",
+            "仅做这项调整，其余照旧。",
+            "Just change the leader, keep the rest unchanged.",
+        ] {
+            assert!(explicitly_limited_scope(&json!({"prompt":text})));
+        }
         for text in [
             "请让她当总经理，权限只给建议，再由她负责交付。",
             "先安排人手，之后的安排交给他们商量。",
             "Only change the lead and then transfer Alice.",
         ] {
-            assert!(!explicitly_single_step(&json!({"prompt":text})));
+            assert!(!explicitly_limited_scope(&json!({"prompt":text})));
         }
     }
 

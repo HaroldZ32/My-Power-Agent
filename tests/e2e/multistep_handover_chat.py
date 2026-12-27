@@ -3,7 +3,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 
-from assignment_chat import LEAD, DEV, TWIN, seats
+from assignment_chat import LEAD, DEV, TWIN, OTHER, seats
 from goal_chat import REPORT
 from personal_tools import model_input, setup, turns
 from roadmap_lab import Lab
@@ -20,6 +20,24 @@ STEPS = [
 HIRES = [
     ("chat_staffing", dict(mode="hire", count=1, profile="engineering")),
     ("chat_staffing", dict(mode="hire", count=1, profile="engineering", project="a")),
+]
+REPEAT_HIRE = [HIRES[1], HIRES[1]]
+TRANSFER_TWICE = [("chat_staffing", dict(mode="transfer", count=1, profile="engineering", project="a"))] * 2
+NEW_LEADER = [
+    ("chat_staffing", dict(mode="hire", names=["Nina"], profile="engineering", project="a")),
+    ("chat_assignment", dict(action="leader", project="a", person="Nina")),
+]
+TWO_PROJECTS = [STEPS[0], ("chat_assignment", dict(action="leader", project="b", person=DEV))]
+BATCHES = [("chat_staffing", dict(mode="hire", count=n, profile="engineering", project="a")) for n in (20, 4)]
+RENEWAL = [
+    ("chat_assignment", dict(action="appoint", person=TWIN, projects=["a"], until="2098-07-01", level=1)),
+    ("chat_project", dict(action="create", project="b")),
+    ("chat_assignment", dict(action="appoint", person=TWIN, projects=["a", "b"])),
+    ("chat_assignment", dict(action="appoint", person=TWIN, until="2098-08-01")),
+    ("chat_assignment", dict(action="appoint", person=TWIN, level=2)),
+    # Different selector and explicit inherited fields resolve to the same policy.
+    ("chat_assignment", dict(action="appoint", person="Seat8953", level=2, projects=["b", "a"],
+                             until="2098-08-01")),
 ]
 TASK = ("把 a 的负责人交给 Seat8952，原负责人 Seat8951 退出 a，再把 Seat8953 调入 a 用 engineering，"
         "给 a 建个登录失败测试的目标草稿。最后让 Seat8951 当总经理管 a，"
@@ -38,7 +56,7 @@ def script(api, messages, names):
     actions = [item["completed_action"] for item in done]
     expected = [args.get("action", args.get("mode")) for _, args in api.steps]
     assert actions == expected[:len(done)], (actions, expected)
-    if actions == ["hire", "hire"]:
+    if actions == ["hire", "hire"] and api.steps == HIRES:
         assert done[0]["created"] == 1 and done[0]["joined"] == 0
         assert current["result"]["created"] == 1 and current["result"]["joined"] == 1
     errors = [msg["content"] for msg in messages if msg["role"] == "tool"]
@@ -60,6 +78,13 @@ def drive(lab, steps, task, guard="", deny=False):
         lab.profile("engineering")
         seats(lab)
         lab.spawn(TWIN)
+        if steps == TRANSFER_TWICE:
+            lab.spawn(OTHER)
+        elif steps == TWO_PROJECTS:
+            lab.new_project("b")
+            for agent in [LEAD, DEV]:
+                lab.write("b", action="join", agent=agent, harness="pi", profile_id="engineering", revision=1)
+            lab.write("b", action="leader", agent=LEAD)
         with Terminal(lab).open("zh", 134, 44) as tty:
             tty.paste(task)
             tty.keys("Enter")
@@ -85,12 +110,26 @@ def drive(lab, steps, task, guard="", deny=False):
                     assert turns(lab)["pending"][0]["id"] == req["id"]
                 board = lab.board()
                 approved = [r["input"].get("action", r["input"].get("mode")) for r in reviews]
-                assert len(board["orders"]) == approved.count("create")
+                assert len(board["orders"]) == sum(r["tool"] == "chat_goal" for r in reviews)
                 assert board["leader"] == (DEV if "leader" in approved else LEAD)
                 assert (LEAD in board["seats"]) == ("leave" not in approved)
-                assert (TWIN in board["seats"]) == ("transfer" in approved)
+                joined = {person["id"] for r in reviews if r["tool"] == "chat_staffing"
+                          and (r["effect"].get("target") or {}).get("project") == "a"
+                          for person in r["effect"]["people"]}
+                assert set(board["seats"]) == joined | ({DEV} if "leave" in approved else {LEAD, DEV})
+                if steps == TWO_PROJECTS:
+                    assert lab.board("b")["leader"] == LEAD
                 manager = lab.api("director", action="manager")
-                assert (manager["agent"] == LEAD if "appoint" in approved else not manager["agent"])
+                appointments = [r["effect"] for r in reviews if r["input"].get("action") == "appoint"]
+                if appointments:
+                    assert manager["agent"] == appointments[-1]["person"]["id"]
+                    assert manager["policy"] == appointments[-1]["policy"]
+                else:
+                    assert not manager["agent"]
+                if steps == RENEWAL and index == 3:
+                    assert set(manager["policy"]["projects"]) == {"a"}
+                    assert req["effect"]["policy"]["projects"] == {
+                        name: lab.board(name)["instance"] for name in ["a", "b"]}
                 if deny and index == len(steps):
                     tty.keys("n")
                     tty.wait("已拒绝")
@@ -105,7 +144,27 @@ def drive(lab, steps, task, guard="", deny=False):
                 item = lab.api("secretary", action="personal.request", id=req["id"])
                 assert item["state"] == "done" and item["receipt"]["confirmed"]
             assert api.posts == len(steps) + 1
-            if steps == HIRES:
+            if steps == REPEAT_HIRE:
+                assert len(lab.board()["seats"]) == 3
+            elif steps == TRANSFER_TWICE:
+                assert set(lab.board()["seats"]) == {LEAD, DEV, TWIN, OTHER}
+                assert reviews[0]["effect"]["people"][0]["identity"] != reviews[1]["effect"]["people"][0]["identity"]
+            elif steps == NEW_LEADER:
+                hired = reviews[0]["effect"]["people"][0]
+                assert lab.board()["leader"] == hired["id"]
+                assert reviews[1]["effect"]["person"]["identity"] == hired["reference"]
+            elif steps == TWO_PROJECTS:
+                assert lab.board()["leader"] == lab.board("b")["leader"] == DEV
+            elif steps == BATCHES:
+                assert [r["effect"]["create"] for r in reviews] == [16, 4]
+                assert len(lab.board()["seats"]) == 22 and lab.board()["leader"] == LEAD
+            elif steps == RENEWAL:
+                manager = lab.api("director", action="manager")
+                assert manager["agent"] == TWIN and manager["epoch"] == 4
+                assert manager["policy"] == reviews[-1]["effect"]["policy"]
+                assert manager["policy"]["level"] == 2 and set(manager["policy"]["projects"]) == {"a", "b"}
+                assert manager["policy"]["expires_ms"] > reviews[0]["effect"]["policy"]["expires_ms"]
+            elif steps == HIRES:
                 manager, developer = (req["effect"]["people"][0]["id"] for req in reviews)
                 assert manager != developer and set(lab.board()["seats"]) == {LEAD, DEV, developer}
             elif any(r["tool"] == "chat_goal" for r in reviews):
@@ -117,6 +176,14 @@ def drive(lab, steps, task, guard="", deny=False):
 
 def main():
     for args in [
+        (REPEAT_HIRE, "给 a 新聘一位同事。", "already_completed"),
+        (NEW_LEADER, "只把 a 的负责人换成一位新招的同事 Nina。"),
+        (BATCHES, "Just hire 20 people for a"),
+        (TWO_PROJECTS, "只把 a 和 b 的负责人换成 Seat8952。"),
+        (TRANSFER_TWICE, "给 a 先调一名闲人，办好后再调第二位。"),
+        ([STEPS[0], STEPS[2]], "只把 a 的负责人换成 Seat8952，其他保持不变。", "blocked_by_turn_intent"),
+        (RENEWAL, "先让 Seat8953 当总经理管 a，只给建议，任期到 2098 年 7 月 1 日。然后建项目 b，"
+         "把 b 也交给他管，任期再延长一个月，最后权限升到可排队。", "already_completed"),
         (STEPS, TASK),
         (STEPS[:2], TASK, "", True),
         (HIRES, "先帮我单独招个新人准备管事，再给项目 a 招一个开发，都用 engineering。"),
