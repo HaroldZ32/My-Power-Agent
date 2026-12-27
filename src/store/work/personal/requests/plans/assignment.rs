@@ -979,11 +979,9 @@ fn preview_staffing_delegation(
                     "staffing_requires_active_on_demand_project",
                 ));
             }
-            let needs = shortages::list(db, &uid)?;
-            let open_needs: Vec<&Value> = needs
-                .iter()
-                .filter(|n| matches!(n["state"].as_str(), Some("open" | "pending") | None))
-                .collect();
+            // list returns the project's open and partially filled needs. The
+            // public record uses id, while the action and staffing plan use need_id.
+            let open_needs = shortages::list(db, &uid)?;
             let chosen_need = if let Some(want_id) = a
                 .get("need_id")
                 .filter(|v| !v.is_null())
@@ -993,8 +991,7 @@ fn preview_staffing_delegation(
                 let trimmed = want_id.trim();
                 match open_needs
                     .iter()
-                    .copied()
-                    .find(|n| n["need_id"].as_str() == Some(trimmed))
+                    .find(|n| n["id"].as_str() == Some(trimmed))
                 {
                     Some(n) => n,
                     None => return Ok(Preview::Unavailable("no_open_staffing_shortage")),
@@ -1002,7 +999,7 @@ fn preview_staffing_delegation(
             } else {
                 match open_needs.as_slice() {
                     [] => return Ok(Preview::Unavailable("no_open_staffing_shortage")),
-                    [one] => *one,
+                    [one] => one,
                     many => {
                         return clarify(
                             "Which staffing request? · 请选择要驳回的增员请求",
@@ -1010,7 +1007,7 @@ fn preview_staffing_delegation(
                                 .map(|n| {
                                     format!(
                                         "{} · {} ×{}",
-                                        n["need_id"].as_str().unwrap_or_default(),
+                                        n["id"].as_str().unwrap_or_default(),
                                         n["role"].as_str().unwrap_or("member"),
                                         n["remaining"].as_u64().unwrap_or(1)
                                     )
@@ -1020,7 +1017,7 @@ fn preview_staffing_delegation(
                     }
                 }
             };
-            let need_id = field(chosen_need, "need_id")?.to_owned();
+            let need_id = field(chosen_need, "id")?.to_owned();
             let plan = json!({
                 "kind": "decline",
                 "need_id": need_id,

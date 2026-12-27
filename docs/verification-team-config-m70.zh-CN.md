@@ -1,6 +1,6 @@
 # V12 人员、组队和配置的双入口复验
 
-2026-12-27，Linux x86_64，Pi 1.10.0，基于 `3c00363` 和本机停止接口 `fe48877`。[测试脚本](../tests/e2e/team_config_parity.py)按[动作目录](../src/store/work/personal/catalog.rs)的工具和动词计数。O24–O34 合计 34 项写入、1 项受限读取。O31 两个目录条目指向同一个 `runtime`，只计一次。
+2026-12-27，Linux x86_64，Pi 1.10.0，基于 `3c00363` 和本机停止接口 `fe48877`。[测试脚本](../tests/e2e/team_config_parity.py)按[动作目录](../src/store/work/personal/catalog.rs)的工具和动词计数。O24–O34 合计 34 项写入、1 项受限读取。O31 两个目录条目指向同一个 `runtime`，只计一次。[O48 补充脚本](../tests/e2e/staffing_delegation_parity.py)再验 3 项写入。两份脚本合计 38 个不同动作。
 
 每组创建两个相互独立的临时工作区，分别用 0 号用户本机管理 API、默认首页和真实 Pi 传输办理。两份初始业务数据按同一配方创建。每一步开始和完成后都对照业务版本、对象、配置、受影响人及回执。对两边新建的人和小组，先分别核实本地身份和编号，再按夹具内唯一名称比对。运行时生成的编号、时间戳和配置指纹允许不同。
 
@@ -17,6 +17,15 @@
 | O31–32 | `chat_assignment.runtime`、`chat_model_config.runtime_clean` | 只改 Seat9012 的思考强度至 high，保留型号、账号和其他席位。再用 `reset_inherit` 重置为宿主默认 |
 | O33 | `chat_model_config` 的 `profile_create`、`profile_edit`、`profile_disable`、`profile_enable`、`profile_delete` | 新建 shared，升级型号，停用、启用、删除。核对目录版本、实例修订和引用数。改型号后已绑定的个人聊天仍使用第 1 版 |
 | O34 | 同一工具的 `default_set`、`default_clear`、`chat_bind`、`chat_unbind`、`service_set` | 设定、清除 Pi 全局默认，绑定、解绑 Seat9012 的个人聊天，更换总经理服务型号。核对实际生效版本及下次会话生效边界 |
+| O48 | `chat_assignment` 的 `staffing_delegate`、`staffing_delegate_stop`、`shortage_decline` | 授权总经理 Seat9013 只可调入候选 Seat9014，限测试岗、一人、两次调用，随后撤销。用实际缺员申请验证整单驳回、已补一人后仅驳回余下一人的申请 |
+
+## O48 缺员申请回归
+
+在 `cfd2764` 复现过首页无法驳回申请。看板显示 `open`，提交正确编号却得到 `no_open_staffing_shortage`。看板返回 `id`，首页错误地读取了 `need_id`，还二次过滤掉 `partial`。修复后使用工程内仍待处理的申请列表，保留工具对外参数 `need_id`。
+
+- 授权和撤销都按本工程的委托编号核对历史、负责人、候选身份、模型版本、期限、额度与用量，确认未调用总经理或自动补人。
+- 两端由 Pi 负责人各自提出两名测试人员的需求。第一组指定本地申请编号驳回，第二组预先补一人后驳回唯一的剩余申请。两组先试另一份临时工程的真实编号，确认不会误选。核对申请版本、成员和凭据、工单从 `LOCKED` 变为 `READY`，以及未触碰其他工程。重新启动调度后负责人收到 `declined`，只再调用一次即进入 `SUBMITTED`。
+- 新申请和部分补齐的申请并存时，首页必须显示两个真实编号供人选择。撤销会话后两份申请都保留。此项是首页歧义验证，未另计为写入。
 
 ## 权限与重复提交
 
@@ -36,7 +45,9 @@
 
 首次合跑通过 35/35。加入缺工具声明核查后重跑通过 33/35，解聘时两条自动整理的记忆返回顺序不同，最后的销毁未运行。两侧三条记忆的内容和数量均相同，现按内容排序后逐项比较，保留重复条目并单独检查原始历史。最终并行复测通过 35/35。
 
-本项使用脚本安排模型动作，缺工具时的文字也由回环服务给出。未评估实模自主选择或陌生用户独立完成率。每个动词选一条具体业务路径，未穷举选项组合，例如 O32 只测重置继承，O34 只改总经理服务。手工对照使用本机管理 API，未逐项操作兼容界面的表单。
+O48 授权、停止、指定编号驳回、部分补齐后驳回 4/4 双轨通过，多申请澄清 1/1 通过。首次观察部分补齐时，夹具误把候选人的角色固定为未入组。修正后明确核对只有 Seat9014 从 `agent` 变为 `member`。
+
+本项使用脚本安排模型动作，缺工具时的文字也由回环服务给出。未评估实模自主选择或陌生用户独立完成率。各动词选取具体业务路径，未穷举选项组合，例如 O32 只测重置继承，O34 只改总经理服务。手工对照使用本机管理 API，未逐项操作兼容界面的表单。
 
 复测需要 Linux、Pi、tmux、Git、Python 3 和 Rust。脚本使用至多三组并行，单组内保持操作顺序。此次独立构建使用 release 配置、优化级别 0。
 
@@ -45,4 +56,5 @@ cargo build --locked --release --bins
 export MPA_E2E_BIN_DIR="$PWD/target/release"
 export AGENT_CHANNEL_BIN="$MPA_E2E_BIN_DIR/agent-channel"
 python3 -B tests/e2e/team_config_parity.py
+python3 -B tests/e2e/staffing_delegation_parity.py
 ```
