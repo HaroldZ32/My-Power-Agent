@@ -5,16 +5,18 @@ login, or non-fixture database path is accepted by this runner.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 from roadmap_lab import Lab, REPO
@@ -94,15 +96,73 @@ def scenario(case, binary, report):
     report.write_text(json.dumps(sorted(distinct, key=str)))
 
 
-def run(case, binary, folder):
+def tmux(root, *args):
+    # Terminal.open uses a detached server. Never fall back to the user's
+    # default tmux server, even if a fixture has already removed its socket.
+    output = []
+    for path in root.rglob("terminal.sock"):
+        with suppress(OSError, subprocess.TimeoutExpired):
+            if path.is_symlink() or not path.is_socket():
+                continue
+            result = subprocess.run(["tmux", "-S", str(path), *args], capture_output=True, timeout=2)
+            output.extend(result.stdout.split())
+    return output
+
+
+def signal_sessions(sessions, sig):
+    # Hosts launched with process_group(0) still belong to the case session.
+    # Check membership at delivery time instead of matching command names.
+    try:
+        pids = subprocess.check_output(["ps", "-A", "-o", "pid="], timeout=3).split()
+    except (OSError, subprocess.SubprocessError):
+        for sid in sessions:
+            with suppress(ProcessLookupError):
+                os.killpg(sid, sig)
+        return
+    for raw in pids:
+        with suppress(ProcessLookupError, PermissionError, ValueError):
+            pid = int(raw)
+            if pid > 0 and os.getsid(pid) in sessions:
+                os.kill(pid, sig)
+
+
+def stop_case(child, root, grace):
+    # The server and each pane start separate sessions. Remember their leaders
+    # before a Python finally block can unlink the sockets.
+    sessions = {child.pid}
+    for raw in tmux(root, "list-panes", "-a", "-F", "#{pid} #{pane_pid}"):
+        with suppress(ProcessLookupError, ValueError):
+            pid = int(raw)
+            if pid > 0 and os.getsid(pid) == pid:
+                sessions.add(pid)
+    child.send_signal(signal.SIGINT)  # unwind Terminal.open and Lab.serve first
+    with suppress(subprocess.TimeoutExpired):
+        child.wait(timeout=grace)
+    tmux(root, "kill-server")
+    signal_sessions(sessions, signal.SIGTERM)
+    time.sleep(.5)
+    signal_sessions(sessions, signal.SIGKILL)
+    child.wait(timeout=5)
+
+
+def run(case, binary, folder, *, timeout=1200, grace=35):
     with (folder / (case + ".log")).open("w") as log:
         try:
-            result = subprocess.run([sys.executable, __file__, "--child", case, binary, str(folder / case)],
-                                    cwd=REPO, stdout=log, stderr=subprocess.STDOUT, timeout=1200)
-        except subprocess.TimeoutExpired as exc:
-            print(f"FAIL {case}: timed out after {exc.timeout}s", file=log)
-            return 124
-    return result.returncode
+            # Short paths leave room for the fixtures' nested Unix sockets.
+            with tempfile.TemporaryDirectory(prefix="v12-", dir="/tmp") as tmp:
+                env = dict(os.environ, TMPDIR=tmp, MPA_E2E_TMPDIR=tmp)
+                child = subprocess.Popen([sys.executable, "-B", __file__, "--child", case,
+                                          binary, str(folder / case)], cwd=REPO, env=env,
+                                         start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    return child.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL {case}: timed out after {timeout}s", file=log, flush=True)
+                    stop_case(child, Path(tmp), grace)
+                    return 124
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"FAIL {case}: {exc}", file=log)
+            return 1
 
 
 def main():
@@ -112,6 +172,7 @@ def main():
         _, _, case, binary, report = sys.argv
         if case not in CASES + EXTRA_CASES:
             raise SystemExit("not a loopback scenario")
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         scenario(case, binary, Path(report))
         return
     p = argparse.ArgumentParser()
@@ -126,6 +187,10 @@ def main():
     for case in args.cases:
         if not Path(__file__).with_name(case + ".py").is_file():
             p.error(f"missing scenario: {case}.py")
+    collect(args)
+
+
+def collect(args):
     args.report.mkdir(mode=0o700, parents=True)
     binary = build()
     complete, failures = {}, []

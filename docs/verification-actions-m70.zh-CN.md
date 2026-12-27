@@ -27,7 +27,10 @@
 ```sh
 cargo build --locked --release --bins
 cargo test --locked --release --lib governance::v12_
+python3 -B tests/e2e/action_matrix_timeout.py
 python3 -B tests/e2e/action_matrix.py --report target/v12-first --jobs 4
 ```
+
+[超时回归](../tests/e2e/action_matrix_timeout.py) 单独运行，需要 Python 3.11 以上、tmux 和上述发行构建，无需模型。三个并发场景各有独立的临时目录、进程会话、守护进程和终端。前两个场景故意超时，一个执行正常清理，另一个忽略中断和终止信号，并启动独立进程组。执行器先中断场景，再清理其私有终端和残留进程。回归还把第三个场景的终端套接字链接进超时目录，检查第三个场景仍可操作。预期输出含两项 `FAIL`、一项 `PASS`，最后的 `OK` 表示进程退出、临时目录清理和汇总报告均符合预期。
 
 同时包含[通信](https://github.com/HaroldZ32/My-Power-Agent/pull/243)及[增员委托](https://github.com/HaroldZ32/My-Power-Agent/pull/247)脚本时，增加 `--full` 运行 22 组，命令会提前检查依赖。单组超时记为失败，其他结果仍写入 `summary.json`。只查个别场景可增加 `--cases publish_goal_parity governance_chat`。常规 CI 跳过需要外部数据库副本的测试，由执行器为每个副本显式调用。
