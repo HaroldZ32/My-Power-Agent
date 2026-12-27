@@ -129,7 +129,49 @@ fn local_archive(clauses: &[String], name: &str) -> bool {
 fn local_place(s: &str) -> bool {
     let place = take(s, &["就放在", "就放", "放在", "放", "存在", "存到"]);
     let rest = take(place, &["本机", "本地", "这台机器上"]);
-    rest != place && matches!(rest, "" | "默认位置" | "默认目录" | "平时默认存的地方")
+    if rest == place || rest.is_empty() {
+        return rest != place;
+    }
+    let Some(location) = take(rest, &["平时", "通常"]).strip_prefix("默认") else {
+        return false;
+    };
+    matches!(
+        take(location, &["存放的", "保存的", "存的"]),
+        "位置" | "目录" | "地方"
+    )
+}
+
+fn unchanged(clause: &str) -> bool {
+    let subject = take(clause, &["已经", "已"]);
+    let scope = take(subject, &["开工的", "动工的", "开始的", "干起来的", "其他"]);
+    scope != subject && matches!(scope, "照旧" | "不变" | "保持不变")
+}
+
+fn excluded_project(parts: &[String]) -> Option<&str> {
+    let (subject, hold) = match parts {
+        [subject, hold] => (subject.as_str(), hold.strip_prefix("那边")?),
+        [single] => single.split_once("那边")?,
+        _ => return None,
+    };
+    let hold = hold.trim().trim_end_matches(['啊', '呀', '了', '吧']);
+    if !matches!(hold, "别动" | "不要动" | "别碰" | "不要碰") {
+        return None;
+    }
+    // Only a reference to duplicate names can separate the project from
+    // its hold. Never ignore a free-form clause that might retract consent.
+    let subject = subject.trim();
+    let Some((other, detail)) = subject.split_once(char::is_whitespace) else {
+        return Some(subject);
+    };
+    let detail = take(detail.trim(), &["那边"]);
+    let detail = take(detail, &["也"]).strip_prefix('有')?;
+    let detail = take(detail, &["一些", "些", "几张", "几条"]);
+    let detail = detail.strip_prefix("同名")?;
+    matches!(
+        detail,
+        "的" | "工单" | "的工单" | "的单子" | "任务" | "的任务"
+    )
+    .then_some(other)
 }
 
 fn queue_only(lower: &str, name: &str, known_project: impl Fn(&str) -> bool) -> bool {
@@ -142,12 +184,7 @@ fn queue_only(lower: &str, name: &str, known_project: impl Fn(&str) -> bool) -> 
     {
         let parts = split_clauses(sentence);
         if !requested && parts.first().is_some_and(|s| clear_request(s, name)) {
-            if parts.iter().skip(1).any(|s| {
-                !matches!(
-                    s.as_str(),
-                    "已开工的照旧" | "已经干起来的照旧" | "其他照旧" | "其他不变"
-                )
-            }) {
+            if !parts.iter().skip(1).all(|s| unchanged(s)) {
                 return false;
             }
             requested = true;
@@ -155,24 +192,10 @@ fn queue_only(lower: &str, name: &str, known_project: impl Fn(&str) -> bool) -> 
         }
         // Detached "那边" must follow a verified, different project in the
         // same sentence. A blanket stop or another command is not a scope.
-        let [subject, hold] = parts.as_slice() else {
+        let Some(other) = excluded_project(&parts) else {
             return false;
         };
-        let Some((other, detail)) = subject.split_once(char::is_whitespace) else {
-            return false;
-        };
-        if other == name
-            || !known_project(other)
-            || contains_target_token(sentence, name)
-            || !matches!(
-                detail.trim(),
-                "有同名的" | "也有同名的" | "也有些同名的" | "也有同名工单" | "有同名工单"
-            )
-            || !matches!(
-                hold.trim_end_matches(['啊', '呀', '了', '吧']),
-                "那边别动" | "那边不要动" | "那边别碰" | "那边不要碰"
-            )
-        {
+        if other == name || !known_project(other) || contains_target_token(sentence, name) {
             return false;
         }
         excluded = true;
@@ -236,6 +259,15 @@ mod tests {
             )
         };
         assert!(check(prompt, "north", "clear_queue"));
+        for exclusion in [
+            "south 那边别动",
+            "south 那边也有几张同名的工单，那边不要碰",
+            "south 有同名任务，那边别动",
+        ] {
+            let prompt = format!("north 没开始的任务都撤掉，已经动工的保持不变。{exclusion}。");
+            assert!(check(&prompt, "north", "clear_queue"), "{prompt}");
+            assert!(!check(&prompt, "south", "clear_queue"));
+        }
         assert!(check(
             "把 north 项目里的未开工工单全部撤销。south 有同名的，那边别动。",
             "north",
@@ -261,6 +293,17 @@ mod tests {
         }
         assert!(!check(prompt, "south", "clear_queue"));
         assert!(!check(prompt, "north", "cancel"));
+        for prompt in ["north 排队的别全撤", "不要清队列", "那边别碰"] {
+            assert_eq!(
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":prompt}),
+                    "chat_order",
+                    &json!({"project":"north","action":"clear_queue"}),
+                    Some("north")
+                ),
+                Some(TurnDisposition::ExplicitHold)
+            );
+        }
         for phrase in [
             "south 那边同名，那边别动。先别办",
             "north 也有，那边别动",
@@ -268,6 +311,10 @@ mod tests {
             "先别动",
             "south 有几单，先别撤",
             "south 没排队。那边别动",
+            "south 有同名的，north 那边别动",
+            "south 有同名的也先别办，那边别动",
+            "unknown 那边别动",
+            "north 那边别动",
         ] {
             assert!(
                 !check(

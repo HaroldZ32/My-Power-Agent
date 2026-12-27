@@ -1810,31 +1810,28 @@ impl ControlPlaneHandle {
             return Err(ControlError::Invalid("confirm_id_mismatch".into()));
         }
         let _guard = self.lifecycle_lock.lock().await;
-        let agent = self.get_agent(agent_id).await?;
-        let hooks = self.orchestrator.hooks();
-        let pid = hooks
-            .captain_host_pid(agent_id)
-            .map(i64::from)
-            .or(agent.pid);
-        if !hooks.is_host_running(agent_id)
-            || agent.identity != request.expected_identity
-            || agent.lifecycle_status != request.expected_status
-            || agent.host_session_id.as_deref() != Some(&request.expected_host_session_id)
-            || pid != Some(request.expected_pid)
-        {
-            return Err(ControlError::Conflict("resident_target_changed".into()));
-        }
+        let review = self
+            .orchestrator
+            .hooks()
+            .review_host_stop(
+                agent_id,
+                &request.expected_project,
+                &request.expected_host_session_id,
+                request.expected_pid,
+            )
+            .ok_or_else(|| ControlError::Conflict("resident_target_changed".into()))?;
         self.stop_agent_locked(
             agent_id,
             Some((&request.expected_project, &request.expected_instance)),
             None,
+            Some((&request, review)),
         )
         .await
     }
 
     pub async fn stop_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
-        self.stop_agent_locked(agent_id, None, None).await
+        self.stop_agent_locked(agent_id, None, None, None).await
     }
 
     pub(crate) async fn stop_agent_locked(
@@ -1842,6 +1839,7 @@ impl ControlPlaneHandle {
         agent_id: &str,
         checked: Option<(&str, &str)>,
         chat_request_id: Option<&str>,
+        review: Option<(&StopAgentRequest, crate::orchestrator::ReviewedHostStop)>,
     ) -> Result<AgentRecord, ControlError> {
         validate_ai_agent_id(agent_id)?;
         let existing = self.get_agent(agent_id).await?;
@@ -1866,12 +1864,30 @@ impl ControlPlaneHandle {
                 return Err(ControlError::Conflict("stale_project_instance".into()));
             }
         }
-        let _ = self.revoke_session_nonces(agent_id).await?;
-        self.orchestrator
-            .hooks()
-            .on_agent_stopped(agent_id, &project_name)
-            .await
-            .map_err(ControlError::Internal)?;
+        let hooks = self.orchestrator.hooks();
+        if let Some((request, review)) = review {
+            let current = self.get_agent(agent_id).await?;
+            if current.identity != request.expected_identity
+                || current.project_name.as_deref() != Some(&request.expected_project)
+                || current.lifecycle_status != request.expected_status
+                || current.host_session_id.as_deref() != Some(&request.expected_host_session_id)
+            {
+                return Err(ControlError::Conflict("resident_target_changed".into()));
+            }
+            let cleanup = hooks
+                .detach_reviewed_stop(agent_id, &project_name, review)
+                .ok_or_else(|| ControlError::Conflict("resident_target_changed".into()))?;
+            // Never leave detached hosts running if the store is unavailable.
+            let revoke = self.revoke_session_nonces(agent_id).await;
+            cleanup.await.map_err(ControlError::Internal)?;
+            revoke?;
+        } else {
+            self.revoke_session_nonces(agent_id).await?;
+            hooks
+                .on_agent_stopped(agent_id, &project_name)
+                .await
+                .map_err(ControlError::Internal)?;
+        }
         let stopped_val = self
             .send_control(ControlCommand::StopAgentChecked {
                 id: agent_id.to_owned(),
