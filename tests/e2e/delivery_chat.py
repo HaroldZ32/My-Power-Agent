@@ -112,6 +112,8 @@ def local(lab, api, tty):
     receipt = approve(lab, api, tty, req)
     result = receipt["result"]
     assert result["status"] == "SUCCEEDED" and result["method"] == "archive", result
+    assert result["archive_file"] == archive.name and result["full_path_in_local_receipt"] is True
+    assert str(lab.home) not in str(result)
     order, = orders(lab)
     assert order["id"] == result["delivery"] and order["source"]["revision"] == 2
     assert order["state"] == "SUCCEEDED" and order["attempt"] == 1

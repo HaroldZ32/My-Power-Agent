@@ -725,14 +725,20 @@ fn record_intent_block(
 }
 
 pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Value> {
+    use crate::store::work::personal::intent;
     let resolved_topic = effective_plan_topic(call);
-    if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
-        call.turn,
-        call.tool,
-        call.args,
-        resolved_topic.as_ref().map(|(p, _)| p.as_str()),
-    ) {
-        return record_intent_block(call, resolved_topic, disp);
+    let project = resolved_topic.as_ref().map(|(p, _)| p.as_str());
+    if let Some(disp) =
+        intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)
+    {
+        if disp != intent::TurnDisposition::ExplicitHold
+            || !intent::scoped::permits_review(call.turn, call.tool, call.args, project, |name| {
+                matches!(matters::match_live_project(call.db, name),
+                    Ok(matters::LiveProjectMatch::Exact(found, _)) if found.to_lowercase() == name)
+            })
+        {
+            return record_intent_block(call, resolved_topic, disp);
+        }
     }
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,

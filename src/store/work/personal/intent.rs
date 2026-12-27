@@ -6,6 +6,7 @@
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
 pub(super) mod investigation;
+pub(super) mod scoped;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnDisposition {
