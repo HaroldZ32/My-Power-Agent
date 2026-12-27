@@ -255,6 +255,10 @@ fn clause_has_turn_retraction(clause: &str) -> bool {
 fn clause_has_strict_readonly_meta(clause: &str) -> bool {
     const STRICT_ZH: &[&str] = &[
         "只是讨论",
+        "只想讨论",
+        "只想聊聊",
+        "只想了解",
+        "只想评估",
         "仅讨论",
         "纯讨论",
         "只是聊聊",
@@ -301,42 +305,18 @@ fn clause_has_meta_discussion(clause: &str) -> bool {
     // Meta-framing indicating the user is only discussing/consulting, not delegating writes.
     // Note: intentionally excludes "先问问负责人" / "问一下负责人" (which delegates chat_inquiry).
     const META_ZH: &[&str] = &[
-        "只是讨论",
-        "仅讨论",
-        "纯讨论",
         "先讨论",
         "讨论一下",
         "探讨一下",
-        "只是聊聊",
-        "随便聊聊",
         "先聊聊",
-        "光聊聊",
-        "只是问问",
-        "随便问问",
-        "光问问",
-        "仅咨询",
-        "只是咨询",
         "先咨询",
-        "只是了解",
         "先了解",
-        "只是评估",
         "先评估一下",
         "做个测算",
         "算一下账",
     ];
-    const META_EN: &[&str] = &[
-        "just discussing",
-        "for discussion",
-        "discussion only",
-        "let's discuss",
-        "only asking",
-        "just asking",
-        "just curious",
-        "just wondering",
-        "brainstorming",
-        "evaluating options",
-    ];
-    has_any(clause, META_ZH) || has_any(clause, META_EN)
+    const META_EN: &[&str] = &["let's discuss", "brainstorming", "evaluating options"];
+    clause_has_strict_readonly_meta(clause) || has_any(clause, META_ZH) || has_any(clause, META_EN)
 }
 
 fn clause_has_positive_delegation(clause: &str) -> bool {
@@ -1409,6 +1389,14 @@ mod tests {
                 TurnDisposition::DiscussionOnly,
             ),
             ("只是讨论开会的成本。", TurnDisposition::DiscussionOnly),
+            (
+                "我只想讨论再加一个目标的利弊",
+                TurnDisposition::DiscussionOnly,
+            ),
+            (
+                "再招两个人，我只想了解会多花多少钱",
+                TurnDisposition::DiscussionOnly,
+            ),
             ("先讨论一下开会的成本。", TurnDisposition::DiscussionOnly),
             (
                 "开个会的事，我只是讨论一下",
