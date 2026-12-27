@@ -3,6 +3,8 @@
 use super::*;
 use rusqlite::Transaction;
 mod budget;
+const DEFAULT_GOAL_CALLS: u64 = 12;
+const DEFAULT_GOAL_MINUTES: u64 = 60;
 pub(in crate::store) mod catalog;
 mod intent;
 mod matters;

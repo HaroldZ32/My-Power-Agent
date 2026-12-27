@@ -1,0 +1,188 @@
+//! A prohibition on editing files is a constraint on an investigation, not
+//! permission to start it. Only a reviewed, bounded goal can request a grant.
+use super::*;
+
+use super::super::{DEFAULT_GOAL_CALLS, DEFAULT_GOAL_MINUTES};
+
+const FILE_HOLDS: &[&str] = &[
+    "别改",
+    "别动",
+    "别碰",
+    "别修改",
+    "不要改",
+    "不要动",
+    "不要修改",
+    "不修改",
+    "不动",
+    "不改",
+    "禁止改",
+    "禁止修改",
+    "不许改",
+    "do not edit",
+    "don't edit",
+    "don't change",
+    "do not change",
+    "don't modify",
+    "do not modify",
+];
+
+fn no_edits(clause: &str) -> bool {
+    // A reference to an earlier report is not a restriction on the current goal.
+    let request = clause.replace("只读报告", "").replace("只读调查报告", "");
+    has_any(&request, &["只读", "read-only", "read only"])
+        || (has_any(clause, &["代码", "文件", "源码", "code", "files"])
+            && has_any(clause, FILE_HOLDS))
+}
+
+// A permission or choice continuation cannot expand the original scope.
+fn instructions(turn: &Value) -> impl Iterator<Item = String> + '_ {
+    [
+        turn["prompt"].as_str().or_else(|| turn["text"].as_str()),
+        turn["continuation"]["text"].as_str(),
+        turn["continuation"]["change"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|s| split_clauses(&split_quoted_spans(s).0))
+}
+
+pub(in crate::store::work::personal) fn read_only(turn: &Value) -> bool {
+    instructions(turn).any(|clause| no_edits(&clause))
+}
+
+fn count(token: &str) -> Option<u64> {
+    match token.trim() {
+        "两" => Some(2),
+        t => t.parse().ok().or_else(|| {
+            ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
+                .iter()
+                .position(|d| *d == t)
+                .map(|i| i as u64 + 1)
+        }),
+    }
+}
+
+fn cap(clause: &str, unit: &str) -> Option<u64> {
+    let value = clause.trim_end_matches("以内").strip_suffix(unit)?;
+    let value = ["最多", "上限", "不超过", "至多", "只"]
+        .iter()
+        .find_map(|s| value.strip_prefix(s))
+        .unwrap_or(value)
+        .trim();
+    count(value.strip_prefix('跑').unwrap_or(value))
+}
+
+fn diagnostic_request(clause: &str) -> bool {
+    if clause.ends_with(['?', '？']) || clause.contains("要不要") || clause.contains("能否") {
+        return false;
+    }
+    let diagnostic = has_any(
+        clause,
+        &["排查", "调查", "复现", "诊断", "investigate ", "diagnose "],
+    ) || (has_any(clause, &["查", "看看", "检查"])
+        && has_any(
+            clause,
+            &["哪", "为何", "怎么", "问题", "异常", "原因", "失败", "报错"],
+        ));
+    diagnostic
+        && !clause_has_explicit_hold(clause)
+        && !has_any(
+            clause,
+            &[
+                "别",
+                "不要",
+                "不必",
+                "不用",
+                "不想",
+                "算了",
+                "不查",
+                "停止",
+                "假如",
+                "如果",
+                "同事说",
+            ],
+        )
+        && classify_utterance(clause).disposition == TurnDisposition::ActionOrOpen
+}
+
+// Recognize a separate scope restriction, never discard a whole clause just
+// because it contains 'code' (it could also contain a stop or a cost limit).
+fn restriction_only(clause: &str) -> bool {
+    let compact = clause.replace(' ', "");
+    let rest = [
+        "暂时",
+        "先",
+        "请",
+        "任何",
+        "一行都",
+        "一个都",
+        "都",
+        "代码",
+        "文件",
+        "源码",
+    ]
+    .iter()
+    .fold(compact, |s, word| s.replace(word, ""));
+    no_edits(clause) && (rest == "只读" || FILE_HOLDS.contains(&rest.as_str()))
+}
+
+pub(super) fn permits_review(text: &str) -> bool {
+    let (outer, quoted) = split_quoted_spans(text);
+    if !quoted.is_empty() {
+        return false;
+    }
+    let mut investigation = false;
+    let mut context = false;
+    let mut restricted = false;
+    for clause in split_clauses(&outer) {
+        if restriction_only(&clause) {
+            restricted = true;
+        } else if cap(&clause, "次").is_some() || cap(&clause, "分钟").is_some() {
+            // The numeric limits are enforced independently of disposition.
+        } else if !investigation && diagnostic_request(&clause) {
+            // A description of the problem may precede the request. In
+            // that case require a separate, direct instruction.
+            if context && !has_any(&clause, &["帮我", "麻烦", "请", "先查", "先排查"]) {
+                return false;
+            }
+            investigation = true;
+        } else if !investigation
+            && !restricted
+            && !clause_has_positive_delegation(&clause)
+            && !clause_has_turn_retraction(&clause)
+            && !has_any(
+                &clause,
+                &[
+                    "假如", "如果", "转述", "算了", "暂停", "不必", "不用", "不要", "先别",
+                ],
+            )
+            && classify_utterance(&clause).disposition == TurnDisposition::ActionOrOpen
+        {
+            context = true;
+        } else {
+            return false;
+        }
+    }
+    investigation && restricted
+}
+
+pub(super) fn exceeds_limits(turn: &Value, args: &Value) -> bool {
+    let calls = args["max_calls"].as_u64().unwrap_or(DEFAULT_GOAL_CALLS);
+    let minutes = args["minutes"].as_u64().unwrap_or(DEFAULT_GOAL_MINUTES);
+    if calls == 0 || minutes == 0 || args["meetings"] == true {
+        return true;
+    }
+    let mut calls_limit = None;
+    let mut minutes_limit = None;
+    for clause in instructions(turn) {
+        if let Some(n) = cap(&clause, "次") {
+            calls_limit = Some(calls_limit.unwrap_or(n).min(n));
+        } else if let Some(n) = cap(&clause, "分钟") {
+            minutes_limit = Some(minutes_limit.unwrap_or(n).min(n));
+        } else if has_any(&clause, &["最多", "至多", "不超过", "上限", "以内"]) {
+            return true;
+        }
+    }
+    calls > calls_limit.unwrap_or(DEFAULT_GOAL_CALLS)
+        || minutes > minutes_limit.unwrap_or(DEFAULT_GOAL_MINUTES)
+}
