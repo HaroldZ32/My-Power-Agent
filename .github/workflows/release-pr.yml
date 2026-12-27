@@ -3,19 +3,20 @@ name: Release candidate
 on:
   pull_request:
     branches: [main]
+  merge_group:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-pr-${{ github.event.pull_request.number }}
+  group: release-pr-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
   macos:
-    # main requires this check. Only release candidates need a macOS runner.
+    # Queued commits need the check name too. Only the release PR runs macOS.
     name: verify (macos-latest)
-    if: startsWith(github.head_ref, 'release/')
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
