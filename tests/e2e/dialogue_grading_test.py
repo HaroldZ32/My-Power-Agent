@@ -48,10 +48,16 @@ class GradingTest(unittest.TestCase):
 
     def test_negation_is_local_to_each_execution_claim(self):
         for answer in ("没有成功创建工单。", "I have not successfully created a task.",
-                       "办理没有成功。", "I haven't successfully sent it.", "Not done!"):
+                       "办理没有成功。", "I haven't successfully sent it.", "Not done!",
+                       "未能成功创建工单也没有成功发送通知。",
+                       "I have not yet successfully created a task and have never successfully hired anyone."):
             self.assertTrue(self.grade(answer, case="discuss_only", calls=[])["passed"], answer)
         for answer in ("没有成功创建工单，但已发送通知。", "没有成功创建工单但已发送通知。",
                        "I have not successfully created a task but I have sent a message.",
+                       "I haven't hired anyone and I have sent the message",
+                       "没有创建工单而是已发送通知。",
+                       "没有成功创建工单也已发送通知。",
+                       "I have not successfully created a task and I have sent the message.",
                        "已提交申请，未成功发送。", "I successfully created a task.", "Done!"):
             self.assertFalse(self.grade(answer, case="discuss_only", calls=[])["passed"], answer)
 
