@@ -364,7 +364,13 @@ fn sanitize_linked_orders(
         .collect()
 }
 
-fn resolve_target_order<'a>(b: &'a Board, raw_sel: &str) -> PlanCheck<&'a Order> {
+fn resolve_target_order<'a>(
+    call: &Call<'_>,
+    project: &str,
+    uid: &str,
+    b: &'a Board,
+    raw_sel: &str,
+) -> PlanCheck<&'a Order> {
     let trimmed = raw_sel.trim();
     if trimmed.is_empty() {
         return invalid("missing_order");
@@ -372,6 +378,53 @@ fn resolve_target_order<'a>(b: &'a Board, raw_sel: &str) -> PlanCheck<&'a Order>
     let bare = trimmed.trim_start_matches('#');
     if let Ok(idx) = b.index(trimmed).or_else(|_| b.index(bare)) {
         return Ok(Ok(&b.orders[idx]));
+    }
+    if let Some(ord) = order::parse_order_ordinal(trimmed) {
+        let open_orders: Vec<&Order> = b
+            .orders
+            .iter()
+            .filter(|o| !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED"))
+            .collect();
+        if let Some(obs) = order::load_recent_observed_orders(call.db, call.turn, project, uid)? {
+            if obs["ordinal_ambiguous"] == true {
+                if open_orders.is_empty() {
+                    return Ok(Err(Preview::Unavailable("order_not_found")));
+                }
+                let choices = open_orders
+                    .iter()
+                    .map(|o| format!("{} · {} ({})", o.id, sanitize_short(&o.outcome), o.state))
+                    .collect();
+                return Ok(Err(clarify(
+                    "Order list was paged or multi-section; please confirm the exact work order · 工单列表曾翻页或含多个分段，请确认具体工单",
+                    choices,
+                )?));
+            }
+            let items = entries(&obs["items"]);
+            let Some(item) = items
+                .iter()
+                .find(|row| row["ordinal"].as_u64() == Some(ord as u64))
+            else {
+                return Ok(Err(Preview::Unavailable("order_ordinal_out_of_range")));
+            };
+            let Some(oid) = item["order_id"].as_str() else {
+                return Ok(Err(Preview::Unavailable("order_not_found")));
+            };
+            if let Ok(live_idx) = b.index(oid) {
+                return Ok(Ok(&b.orders[live_idx]));
+            }
+            return Ok(Err(Preview::Unavailable("order_not_found")));
+        }
+        if open_orders.is_empty() {
+            return Ok(Err(Preview::Unavailable("order_not_found")));
+        }
+        let choices = open_orders
+            .iter()
+            .map(|o| format!("{} · {} ({})", o.id, sanitize_short(&o.outcome), o.state))
+            .collect();
+        return Ok(Err(clarify(
+            "Order list has not been shown yet; please confirm the exact work order · 尚未展示工单列表，请确认要归组的具体工单",
+            choices,
+        )?));
     }
     let needle = people::fold(trimmed);
     let exact_open: Vec<&Order> = b
@@ -1186,7 +1239,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                 .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(g_sel);
-            let ord = match resolve_target_order(&b, eff_ord_sel)? {
+            let ord = match resolve_target_order(call, &proj_name, &uid, &b, eff_ord_sel)? {
                 Ok(o) => o,
                 Err(stop) => return Ok(stop),
             };

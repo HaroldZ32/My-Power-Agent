@@ -443,20 +443,75 @@ impl Call<'_> {
                     params![json!(existing).to_string(), self.key()],
                 )?;
             }
-            if matches!(resource["view"].as_str(), Some("progress" | "attention"))
-                && result["orders"].is_array()
-            {
+            let is_progress_orders =
+                matches!(resource["view"].as_str(), Some("progress" | "attention"))
+                    && result["orders"].is_array();
+            let is_group_detail_orders = resource["view"].as_str() == Some("groups")
+                && result["found"] == true
+                && (result["orders_total"].as_u64().unwrap_or(0) > 0
+                    || result["collaborating_total"].as_u64().unwrap_or(0) > 0
+                    || result["orders"].as_array().is_some_and(|a| !a.is_empty())
+                    || result["collaborating"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty()));
+            if is_progress_orders || is_group_detail_orders {
                 if let (Some(proj), Some(inst)) =
                     (result["project"].as_str(), result["instance"].as_str())
                 {
                     let view_topic = resource["view"].as_str().unwrap_or("progress");
-                    let filt = result["filter"].as_str().unwrap_or("all");
-                    let offset = result["offset"].as_u64().unwrap_or(0);
-                    let query_digest = self
-                        .args
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .map(|q| sha256_hex(&people::fold(q)));
+                    let (filt, offset, query_digest, raw_rows, section_ambiguous) =
+                        if is_group_detail_orders {
+                            let o_arr = result["orders"]
+                                .as_array()
+                                .map(Vec::as_slice)
+                                .unwrap_or_default();
+                            let c_arr = result["collaborating"]
+                                .as_array()
+                                .map(Vec::as_slice)
+                                .unwrap_or_default();
+                            let o_tot = result["orders_total"]
+                                .as_u64()
+                                .unwrap_or(o_arr.len() as u64);
+                            let c_tot = result["collaborating_total"]
+                                .as_u64()
+                                .unwrap_or(c_arr.len() as u64);
+                            let o_off = result["orders_offset"].as_u64().unwrap_or(0);
+                            let c_off = result["collaborating_offset"].as_u64().unwrap_or(0);
+                            let multi_or_paged = (o_tot > 0 && c_tot > 0)
+                                || o_off > 0
+                                || c_off > 0
+                                || result["orders_truncated"] == true
+                                || result["collaborating_truncated"] == true
+                                || result["truncated"] == true;
+                            let single_rows = if o_tot > 0 && c_tot == 0 {
+                                o_arr
+                            } else if o_tot == 0 && c_tot > 0 {
+                                c_arr
+                            } else {
+                                o_arr
+                            };
+                            (
+                                result["group_id"].as_str().unwrap_or("group"),
+                                o_off.max(c_off),
+                                None,
+                                single_rows,
+                                multi_or_paged,
+                            )
+                        } else {
+                            (
+                                result["filter"].as_str().unwrap_or("all"),
+                                result["offset"].as_u64().unwrap_or(0),
+                                self.args
+                                    .get("query")
+                                    .and_then(Value::as_str)
+                                    .map(|q| sha256_hex(&people::fold(q))),
+                                result["orders"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or_default(),
+                                false,
+                            )
+                        };
                     let mut existing: Vec<Value> = self
                         .db
                         .query_row(
@@ -470,10 +525,8 @@ impl Call<'_> {
                         .iter()
                         .find(|e| e["project"] == proj && e["instance"] == inst)
                         .cloned();
-                    let items: Vec<Value> = result["orders"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    let items: Vec<Value> = raw_rows
+                        .iter()
                         .enumerate()
                         .map(|(idx, row)| {
                             json!({
@@ -490,7 +543,8 @@ impl Call<'_> {
                         .iter()
                         .filter_map(|i| i["order_id"].as_str())
                         .collect();
-                    let ambiguous = offset > 0
+                    let ambiguous = section_ambiguous
+                        || offset > 0
                         || prior.as_ref().is_some_and(|prev| {
                             let prev_ids: Vec<&str> = prev["items"]
                                 .as_array()

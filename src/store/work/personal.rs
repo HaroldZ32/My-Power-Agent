@@ -14932,5 +14932,218 @@ mod tests {
             &json!({"request_id": "e3-ord-follow", "attempt": 1, "reason": "service_interrupted"}),
         )
         .unwrap();
+
+        // 10. Displayed group-detail orders enter `observed_orders`:
+        //     - Grant session read permission on `progress` and display a single-page filtered progress result (`ord1`).
+        //     - Then inspect `g1_id` (which has BOTH owned & collaborating orders + pagination -> `ordinal_ambiguous == true`)
+        //       and verify a follow-up `chat_order(action="hold", order="second")` clarifies rather than falling back to an older list!
+        //     - Then create a clean group `g_clean` with exactly 2 owned orders (`ord_x1`, `ord_x2`) and 0 collaborating orders,
+        //       inspect `g_clean` via `chat_lookup(view="groups", group=g_clean)`, and verify `chat_order(action="release"|"hold", order="second")`
+        //       targets the exact second order shown in `g_clean`!
+        let ord_x1 = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "UniqueProgressAlpha", "scope": "src", "acceptance": "pass"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let ord_x2 = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "UniqueProgressBeta", "scope": "src", "acceptance": "pass"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        open_turn(&s.db, "e3-prog-seed", "先看 UniqueProgress 工单列表");
+        let prog_wait = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-prog-seed",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "progress", "project": "alpha", "query": "UniqueProgress"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(prog_wait["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-prog-seed", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": prog_wait["request"], "revision": 1, "decision": "session"}),
+        )
+        .unwrap();
+        launch(&s.db, "e3-prog-seed").unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-prog-seed", "attempt": 2, "answer": "shown UniqueProgress 2 orders"}),
+        )
+        .unwrap();
+
+        // Multi-section / paginated group detail (`g1_id`) marks `ordinal_ambiguous == true`,
+        // preventing `chat_order(order="second")` from silently targeting `ord_x2` from `e3-prog-seed`!
+        open_turn(&s.db, "e3-grp-ambig-ord", "查看 Host Squad 组的工单");
+        requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-grp-ambig-ord",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g1_id},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-grp-ambig-ord", "attempt": 1, "answer": "shown g1 multi-section orders"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-hold-after-ambig", "暂挂刚才第二张工单");
+        let hold_ambig = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-hold-after-ambig",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_order",
+                "args": {"action": "hold", "project": "alpha", "order": "second"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(hold_ambig["state"], "waiting");
+        let hold_ambig_q = requests::get(&s.db, hold_ambig["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hold_ambig_q["kind"], "question");
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-hold-after-ambig", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+
+        // Single-section, single-page group detail (`g_clean` owning `[follow_ord, ord_x1]` in reverse vs `[ord_x1, ord_x2]`):
+        let g_clean = {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "create", "name": "CleanOrdinalGroup", "members": [], "contact": Value::Null});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            let out = groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": "e3-create-clean-ord-grp"
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value["group_id"].as_str().unwrap().to_owned()
+        };
+        for (idx, oid) in [&follow_ord, &ord_x1].iter().enumerate() {
+            let gl = groups::query(
+                &s.db,
+                &json!({"action": "groups.list", "project": "alpha", "instance": alpha_uid}),
+            )
+            .unwrap();
+            let plan = json!({"kind": "assign", "group_id": g_clean, "order_id": oid, "collaborators": []});
+            let rvid = groups::preview(
+                &s.db,
+                &json!({"action": "groups.preview", "project": "alpha", "instance": alpha_uid, "version": gl["version"], "plan": plan}),
+            )
+            .unwrap()["review_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let tx = s.db.transaction().unwrap();
+            groups::handle(
+                &tx,
+                &json!({
+                    "action": "groups.apply",
+                    "project": "alpha",
+                    "instance": alpha_uid,
+                    "version": gl["version"],
+                    "plan": plan,
+                    "review_id": rvid,
+                    "request_id": format!("e3-clean-asg-{idx}")
+                }),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        open_turn(
+            &s.db,
+            "e3-clean-grp-read",
+            "查看 CleanOrdinalGroup 组的工单",
+        );
+        let cg_res = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-clean-grp-read",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "groups", "project": "alpha", "group": g_clean},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        let expected_second_in_clean = cg_res["orders"][1]["order_id"].as_str().unwrap().to_owned();
+        assert_ne!(expected_second_in_clean, ord_x2);
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-clean-grp-read", "attempt": 1, "answer": "shown 2 clean group orders"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e3-hold-clean-second", "暂挂刚才小组里的第二张工单");
+        let hold_clean = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e3-hold-clean-second",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_order",
+                "args": {"action": "hold", "project": "alpha", "order": "second"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(hold_clean["state"], "waiting");
+        let hold_clean_req = requests::get(&s.db, hold_clean["request"].as_str().unwrap()).unwrap();
+        assert_eq!(hold_clean_req["kind"], "plan");
+        assert_eq!(
+            hold_clean_req["effect"]["work_order"]["id"],
+            expected_second_in_clean
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e3-hold-clean-second", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
     }
 }
