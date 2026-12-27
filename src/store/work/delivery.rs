@@ -8,7 +8,7 @@ pub(super) mod handoff;
 mod ledger;
 pub(super) mod plan;
 mod steps;
-pub(super) use steps::{execute, next, recover};
+pub(super) use steps::{execute, next, recover, remaining_actions};
 
 pub(in crate::store) fn initialize_deliveries(db: &mut Connection) -> rusqlite::Result<()> {
     initialize_orders(db)?;

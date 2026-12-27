@@ -1473,7 +1473,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[
-            "action", "project", "method", "goal", "delivery", "base", "branch",
+            "action", "project", "method", "goal", "delivery", "base", "branch", "person",
         ],
         "chat_inquiry" => &["project", "immediate"],
         "chat_message" => &[

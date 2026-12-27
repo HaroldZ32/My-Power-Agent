@@ -352,7 +352,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     }
 
     let audience = match (ek, ea) {
-        ("delivery", Some("publish" | "inspect")) => "external_destination",
+        ("delivery", Some("publish" | "inspect" | "retry" | "reconcile")) => "external_destination",
         ("message", _) if effect["audience"] == "direct" => "direct_private",
         ("message", _) => "project_shared",
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
@@ -400,12 +400,14 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             }
             _ => false,
         }
-    } else if matches!(ek, "project" | "person" | "group_plan" | "message")
-        || (ek == "assignment"
-            && matches!(
-                ea,
-                Some("staffing_delegate" | "staffing_delegate_stop" | "shortage_decline")
-            ))
+    } else if matches!(
+        ek,
+        "project" | "person" | "group_plan" | "message" | "delivery"
+    ) || (ek == "assignment"
+        && matches!(
+            ea,
+            Some("staffing_delegate" | "staffing_delegate_stop" | "shortage_decline")
+        ))
     {
         effect["execution_impact"]["may_trigger_paid_runs"] == true
     } else if ek == "meeting" {
@@ -2309,6 +2311,18 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                     {
                         let live_st = live_d["state"].as_str().unwrap_or_default();
                         details.insert("current_delivery_state".into(), json!(live_st));
+                        details.insert(
+                            "current_delivery_executor".into(),
+                            live_d["executor"].clone(),
+                        );
+                        details.insert("current_delivery_serial".into(), live_d["serial"].clone());
+                        details.insert("current_delivery_step".into(), live_d["step"].clone());
+                        if receipt["result"]["serial"].is_number()
+                            && receipt["result"]["serial"] != live_d["serial"]
+                        {
+                            changed = true;
+                            reasons.push("delivery_serial_changed");
+                        }
                         if let Some(rec_st) = receipt["result"]["status"].as_str() {
                             if live_st != rec_st {
                                 changed = true;
@@ -2873,7 +2887,10 @@ pub(in crate::store::work) fn perform(
         }
         Preview::Unavailable(reason) if call.tool == "chat_delivery" && !issuing => {
             let mut out = ControlOutcome::plain(
-                json!({"kind":"delivery","status":"NOT_ISSUED","reason":reason}),
+                json!({"kind":"delivery","action":r["effect"]["action"],
+                    "project":r["effect"]["target"]["project"],"delivery":r["effect"]["order"]["id"],
+                    "revision":r["effect"]["order"]["source"]["revision"],"confirmed":false,
+                    "status":"NOT_ISSUED","reason":reason,"reconcile_required":reason=="reconcile_before_retry"}),
             );
             register(tx, id, "delivery", &out.value)?;
             complete(tx, &r, &mut out, req["resume"] == true)?;

@@ -3,13 +3,19 @@ use super::*;
 fn outcome(o: &Value, action: &Value) -> Value {
     let uncertain = matches!(o["state"].as_str(), Some("UNCERTAIN" | "ISSUED"));
     let confirmed = match action.as_str() {
-        Some("publish" | "reconcile") => o["state"] == "SUCCEEDED",
+        Some("publish" | "retry" | "reconcile") => o["state"] == "SUCCEEDED",
         _ => !uncertain && !matches!(o["state"].as_str(), Some("FAILED" | "NOT_ISSUED")),
     };
     let mut out = json!({
         "kind": "delivery",
         "project": o["project"],
         "delivery": o["id"],
+        "serial": o["serial"],
+        "attempt": o["attempt"],
+        "executor": o["executor"],
+        "leader": o["leader"],
+        "grant_revoked": o["revoked"].is_string(),
+        "issued": o["issued"].is_object(),
         "action": action,
         "revision": o["source"]["revision"],
         "method": o["method"],
@@ -90,7 +96,7 @@ pub(in super::super) fn apply(
             &json!({"action":"delivery.get","id":e["order"]["id"]}),
         )?)
     };
-    if matches!(op, "prepare" | "cancel" | "revise") {
+    if matches!(op, "prepare" | "cancel" | "revise" | "revoke" | "reassign") {
         out.value = recorded(tx, r, &out.value, outcome(&out.value, &e["action"]))?;
         return Ok(out);
     }
@@ -121,7 +127,7 @@ pub(in super::super) fn apply(
 // this approval, then use the current serial under the same transaction as
 // the chat receipt. A later approval may reuse the operation ID.
 fn can_stop(saved: &Value, order: &Value) -> bool {
-    saved["action"] == "publish"
+    matches!(saved["action"].as_str(), Some("publish" | "retry"))
         && saved["authorization"].is_string()
         && saved["authorization"] == order["authorization"]["id"]
         && order["cancel_requested"] != true
@@ -151,7 +157,7 @@ pub(in super::super) fn resume(
     let project = field(&saved, "project")?;
     let uid = field(&saved, "instance")?;
     lookup::project_ref(tx, project, uid)?;
-    let o = delivery::read(
+    let mut o = delivery::read(
         tx,
         uid,
         &json!({"action":"delivery.get","id":saved["delivery"]}),
@@ -160,7 +166,26 @@ pub(in super::super) fn resume(
         return conflict("delivery_changed");
     }
     let op = field(&saved, "action")?;
-    if cancel && can_stop(&saved, &o) {
+    // Technical retries reuse the operation AND grant. A late response or
+    // cancellation must never take credit for, or stop, a later retry.
+    let mut superseded = false;
+    if matches!(op, "publish" | "retry") && saved["serial"] != o["serial"] {
+        if let Some(before) = tx
+            .query_row(
+                "SELECT record FROM delivery_events WHERE uid=?1 AND id=?2 AND seq < (
+                SELECT seq FROM delivery_events WHERE uid=?1 AND id=?2
+                AND event IN ('retry','authorized','reassigned') AND record->>'$.serial'>?3
+                ORDER BY seq LIMIT 1) ORDER BY seq DESC LIMIT 1",
+                params![uid, field(&saved, "delivery")?, saved["serial"].as_i64()],
+                |row| stored_json(row.get(0)?),
+            )
+            .optional()?
+        {
+            superseded = true;
+            o = before;
+        }
+    }
+    if cancel && !superseded && can_stop(&saved, &o) {
         let p = Store::query_project(tx, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let mut stop = reference(&o, "delivery.cancel");
@@ -228,8 +253,9 @@ pub(in super::super) fn resume(
         }
         result["reason"] = inspected["result"]["unavailable"].clone();
     } else if active
+        && !superseded
         && req["dispatched"] != true
-        && ((op == "publish"
+        && ((matches!(op, "publish" | "retry")
             && o["state"] == "QUEUED"
             && o["authorization"]["id"] == saved["authorization"]
             && saved["serial"] == o["serial"])
@@ -252,9 +278,12 @@ mod tests {
     fn stopping_publication_only_revokes_its_own_live_grant() {
         let mut saved = json!({"authorization":"first","action":"publish","serial":3});
         let mut order = json!({"authorization":{"id":"first"},"serial":7});
-        for state in ["QUEUED", "PREPARING", "ISSUED", "UNCERTAIN", "FAILED"] {
-            order["state"] = json!(state);
-            assert!(can_stop(&saved, &order));
+        for action in ["publish", "retry"] {
+            saved["action"] = json!(action);
+            for state in ["QUEUED", "PREPARING", "ISSUED", "UNCERTAIN", "FAILED"] {
+                order["state"] = json!(state);
+                assert!(can_stop(&saved, &order));
+            }
         }
         for state in ["SUCCEEDED", "CANCELLED", "REVOKED", "DRIFTED"] {
             order["state"] = json!(state);
@@ -274,5 +303,31 @@ mod tests {
         saved["authorization"] = Value::Null;
         order["authorization"] = Value::Null;
         assert!(!can_stop(&saved, &order));
+    }
+
+    #[test]
+    fn recovery_never_reports_queueing_or_an_unknown_result_as_publication() {
+        let mut order = json!({"method":"github","step":"open_pr","pushed":{"commit":"retained"}});
+        assert_eq!(delivery::remaining_actions(&order), json!(["open_pr"]));
+        for state in [
+            "QUEUED",
+            "PREPARING",
+            "ISSUED",
+            "UNCERTAIN",
+            "FAILED",
+            "REVOKED",
+            "SUCCEEDED",
+        ] {
+            order["state"] = json!(state);
+            let result = outcome(&order, &json!("retry"));
+            assert_eq!(result["confirmed"], state == "SUCCEEDED");
+            assert_eq!(
+                result["reconcile_required"] == true,
+                matches!(state, "ISSUED" | "UNCERTAIN")
+            );
+            assert_eq!(result["pushed"], true);
+            assert_eq!(result["pr_opened"], false);
+            assert!(result.get("commit").is_none());
+        }
     }
 }

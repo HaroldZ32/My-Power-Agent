@@ -1017,7 +1017,15 @@ pub(super) fn check_turn_allows_tool_proposal(
             }
         }
     }
-    for key in ["person", "owner", "goal", "order", "recipient", "meeting"] {
+    for key in [
+        "person",
+        "owner",
+        "goal",
+        "order",
+        "recipient",
+        "meeting",
+        "delivery",
+    ] {
         if let Some(val) = args[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !candidate_targets.contains(&val) {
                 candidate_targets.push(val);
@@ -1048,7 +1056,8 @@ pub(super) fn check_turn_allows_tool_proposal(
     let holds_publish = (text_holds_publish(&lower) && !overrides_publish_hold)
         || cont_lower.as_deref().is_some_and(text_holds_publish);
     if holds_publish
-        && ((tool == "chat_delivery" && args["action"] == "publish")
+        && ((tool == "chat_delivery"
+            && matches!(args["action"].as_str(), Some("publish" | "retry")))
             || (tool == "chat_goal" && args["action"] == "publish")
             || (tool == "chat_order" && args["action"] == "publish"))
     {
