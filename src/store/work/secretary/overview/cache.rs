@@ -9,7 +9,11 @@ pub(in crate::store) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             uid TEXT PRIMARY KEY, project TEXT UNIQUE NOT NULL, version INTEGER NOT NULL,
             generation INTEGER NOT NULL, deadline INTEGER NOT NULL, body TEXT NOT NULL,
             sources TEXT NOT NULL, executor INTEGER NOT NULL,
-            CHECK(version=body->>'version' AND uid=body->>'instance')) WITHOUT ROWID;",
+            CHECK(version=body->>'version' AND uid=body->>'instance')) WITHOUT ROWID;
+         CREATE TEMP TABLE overview_ready_owners(
+            uid TEXT NOT NULL REFERENCES overview_cache(uid) ON DELETE CASCADE,
+            owner TEXT NOT NULL, PRIMARY KEY(uid,owner)) WITHOUT ROWID;
+         CREATE INDEX temp.overview_by_owner ON overview_ready_owners(owner);",
     )?;
     // A board write always invalidates even if a caller reuses its version.
     // Other projections (e.g. a session joining a Run) can change without
@@ -20,7 +24,10 @@ pub(in crate::store) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         ("project_members", "project=@.project_name"),
         ("work_boards", "project=@.project"),
         ("work_log", "project=@.project"),
-        ("work_runs", "project=@.project"),
+        // Activity::phase checks occupancy across projects. A reassignment
+        // affects both the former and the new owner of an active Run.
+        ("work_runs", "project=@.project OR (@.ended_ms IS NULL AND uid IN
+            (SELECT uid FROM overview_ready_owners WHERE owner=@.owner))"),
         ("run_environments", "project=(SELECT project FROM work_runs WHERE id=@.run)"),
         ("meeting_runs", "uid=@.uid"),
         ("human_questions", "project=@.project_name"),
@@ -76,7 +83,13 @@ fn installed(db: &Connection, source: &SourceRef) -> bool {
             .is_some_and(|p| source.installed(p))
 }
 
-fn rebuild(db: &Connection, row: &Row, pending: usize, latest: i64) -> Result<(Value, Value, i64)> {
+fn rebuild(
+    db: &Connection,
+    row: &Row,
+    pending: usize,
+    latest: i64,
+    dependencies: &mut Vec<Value>,
+) -> Result<(Value, Value, i64)> {
     let mut profiles = People::new();
     let mut deadline = i64::MAX;
     let mut sources = vec![];
@@ -85,6 +98,15 @@ fn rebuild(db: &Connection, row: &Row, pending: usize, latest: i64) -> Result<(V
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let observed_ms = now_ms();
         let board = Board::load(db, &p)?;
+        if board.enabled {
+            let owners = board
+                .orders
+                .iter()
+                .filter(|o| o.state == "READY")
+                .map(|o| &o.owner)
+                .collect::<BTreeSet<_>>();
+            dependencies.extend(owners.into_iter().map(|owner| json!([row.uid, owner])));
+        }
         for seat in board.seats.values() {
             if let Some(source) = &seat.source_ref {
                 let entry = (source.clone(), installed(db, source));
@@ -225,9 +247,11 @@ fn batch(
     if !missing.is_empty() {
         let stats = records::statistics(db, &missing)?;
         let mut updates = vec![];
+        let mut dependencies = vec![];
         for row in result.iter_mut().filter(|row| row.summary.is_none()) {
             let (pending, latest) = stats[&row.uid];
-            let (summary, sources, deadline) = rebuild(db, row, pending, latest)?;
+            let (summary, sources, deadline) =
+                rebuild(db, row, pending, latest, &mut dependencies)?;
             updates.push(json!([summary, sources, deadline]));
             row.summary = Some(summary);
         }
@@ -235,6 +259,13 @@ fn batch(
             SELECT value->>'$[0].instance',value->>'$[0].project',value->>'$[0].version',?2,
                    value->>2,value->0,value->1,?3 FROM json_each(?1)",
             params![json!(updates).to_string(),generation,executor])?;
+        if !dependencies.is_empty() {
+            db.execute(
+                "INSERT INTO temp.overview_ready_owners(uid,owner)
+                 SELECT value->>0,value->>1 FROM json_each(?1)",
+                [json!(dependencies).to_string()],
+            )?;
+        }
     }
     Ok((result, if scanned == limit { last } else { None }))
 }

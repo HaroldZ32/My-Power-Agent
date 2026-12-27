@@ -104,6 +104,55 @@ fn overview_hot_page_does_not_read_boards_or_grow_with_unopened_projects() {
 }
 
 #[test]
+fn overview_invalidates_ready_owners_across_projects() {
+    let mut s = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+    sample(&mut s, 4, 1);
+    s.db.execute_batch(
+        "UPDATE work_boards SET body=json_set(body,'$.enabled',json('true'),
+         '$.leader',project,'$.orders[0].approval',json('true'));",
+    )
+    .unwrap();
+    let warm = || {
+        let page = read(&s.db, &json!({"view":"projects","limit":4})).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 4);
+        for row in page["items"].as_array().unwrap() {
+            assert_eq!(*row, direct(&s.db, row["project"].as_str().unwrap()));
+        }
+    };
+    let cached = || {
+        s.db.prepare("SELECT project FROM temp.overview_cache ORDER BY project")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    warm();
+    s.db.execute_batch(
+        "INSERT INTO work_runs(id,project,owner,order_id,started_ms)
+         VALUES('r','proj-003','proj-000','O-0',1);",
+    )
+    .unwrap();
+    assert_eq!(cached(), ["proj-001", "proj-002"]);
+    warm();
+    s.db.execute_batch("UPDATE work_runs SET owner='proj-001' WHERE id='r';")
+        .unwrap();
+    assert_eq!(cached(), ["proj-002"]);
+    warm();
+    s.db.execute_batch("UPDATE work_runs SET ended_ms=2 WHERE id='r';")
+        .unwrap();
+    assert_eq!(cached(), ["proj-000", "proj-002"]);
+    warm();
+    s.db.execute_batch("UPDATE work_runs SET ended_ms=NULL WHERE id='r';")
+        .unwrap();
+    warm();
+    s.db.execute_batch("DELETE FROM work_runs WHERE id='r';")
+        .unwrap();
+    assert_eq!(cached(), ["proj-000", "proj-002"]);
+    warm();
+}
+
+#[test]
 fn overview_invalidation_survives_rollback_and_missed_or_out_of_order_events() {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("db");
