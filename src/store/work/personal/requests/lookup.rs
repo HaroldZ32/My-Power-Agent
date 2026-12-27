@@ -1003,11 +1003,7 @@ impl Call<'_> {
             "people" => {
                 let snap = availability::snapshot(self.db, &json!({}), None)?;
                 let groups = availability::group_memberships(self.db)?;
-                let ver = people_directory_version(
-                    self.db,
-                    snap["observation"].as_str().unwrap_or_default(),
-                    &groups,
-                )?;
+                let ver = people_directory_version(self.db, &roster_observation(&snap), &groups)?;
                 let all_people = snap["people"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -4100,6 +4096,33 @@ fn select_people_rows<'a>(
     Ok((selected, unresolved, ref_diffs))
 }
 
+// Resuming the same personal turn starts a fresh secretary process. Its
+// run id and timestamp alone do not change who is on the team. Retain all
+// configuration, availability and model observation changes, and use the full
+// fingerprint for staff_config, which explicitly asks for runtime evidence.
+fn roster_observation(snapshot: &Value) -> String {
+    let mut people = snapshot["people"].clone();
+    for person in people.as_array_mut().into_iter().flatten() {
+        let mut secretary = false;
+        for seat in person["appointments"].as_array_mut().into_iter().flatten() {
+            if seat["mode"] == "service" && seat["role"] == "secretary" {
+                secretary = true;
+                if let Some(runtime) = seat["runtime"].as_object_mut() {
+                    runtime.remove("observed_run");
+                    runtime.remove("observed_ms");
+                }
+            }
+        }
+        if secretary {
+            // This derived hash includes the two volatile fields above.
+            if let Some(review) = person["review"].as_object_mut() {
+                review.remove("observation");
+            }
+        }
+    }
+    sha256_hex(&people.to_string())
+}
+
 fn people_directory_version(
     db: &Connection,
     snap_obs: &str,
@@ -4165,11 +4188,11 @@ pub(super) fn fresh_for_turn(
             }
             let snap = availability::snapshot(db, &json!({}), None)?;
             let groups = availability::group_memberships(db)?;
-            let ver = people_directory_version(
-                db,
-                snap["observation"].as_str().unwrap_or_default(),
-                &groups,
-            )?;
+            let ver = if view == "people" {
+                people_directory_version(db, &roster_observation(&snap), &groups)?
+            } else {
+                people_directory_version(db, snap["observation"].as_str().unwrap_or_default(), &groups)?
+            };
             Ok(result["version"] == ver)
         }
         // Models and residents combine DB records with live host/process state, so always re-read fresh across rounds.

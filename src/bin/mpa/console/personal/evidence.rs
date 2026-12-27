@@ -171,6 +171,14 @@ fn explain(report: &Value) -> String {
         if let Some(n) = result["total"].as_u64() {
             lines.push(format!("{} {n}", tr("Total at the time", "当时共计")));
         }
+        // Show the recorded user-facing summary before hashes and raw fields
+        // on narrow screens. Never reload current project data here.
+        let mut fields = fields.iter().collect::<Vec<_>>();
+        fields.sort_by_key(|(key, _)| match key.as_str() {
+            "lines" => 0,
+            "orders" | "items" => 1,
+            _ => 2,
+        });
         for (key, value) in fields {
             if !matches!(
                 key.as_str(),
