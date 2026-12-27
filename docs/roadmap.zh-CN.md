@@ -16,7 +16,7 @@
 
 **M57–M63**　[联合验收记录](acceptance-m57-m63.zh-CN.md) · [秘书对话接续、人事查询与招聘实施计划](plan-m57-m63.zh-CN.md) · [首批演示](plan-m57-m63.zh-CN.md#start) · [权限边界](plan-m57-m63.zh-CN.md#access) · [验收矩阵](plan-m57-m63.zh-CN.md#verification)。
 
-**M64–M70**　[首页秘书修复计划](plan-m64-m70.zh-CN.md) · [用户操作对照](secretary-actions-m64-m70.zh-CN.md) · [联合验收与发布前待办](acceptance-m64-m70.zh-CN.md)。
+**M64–M70**　[首页秘书修复计划](plan-m64-m70.zh-CN.md) · [用户操作对照](secretary-actions-m64-m70.zh-CN.md) · [联合验收与发布前待办](acceptance-m64-m70.zh-CN.md) · [按 0.5–0.7 用户旅程复核](roadmap-audit-m64-m70.zh-CN.md)。
 
 **远期方向**　[通用项目、非代码成果与分布式执行节点](roadmap-long-term.zh-CN.md)。
 

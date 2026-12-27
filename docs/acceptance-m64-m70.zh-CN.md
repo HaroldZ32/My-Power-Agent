@@ -2,6 +2,8 @@
 
 2026-12-27，Linux x86_64。基于 `develop` 的 `a7f7171`，在本地集成分支 `feature/secretary-home-validation` 验证。[计划](plan-m64-m70.zh-CN.md) 共 38 项，按本轮确认的 G4 范围完成 37 项。G5 真人试用留到发版。[原始反例](baseline-m64.zh-CN.md)与[操作及配置边界](secretary-actions-m64-m70.zh-CN.md)保留。
 
+**路线图复核**　[用户原话、反例、四次自主调用和待验范围](roadmap-audit-m64-m70.zh-CN.md)。本页保留首轮记录。完整场景中包括兼容入口和脚本控制的模型动作，不能据此判断陌生用户独立完成率。
+
 ## 开发和验证路径
 
 - 原日常流程对开发分支推送、PR 和合入 develop 分别触发双平台检查。现在同一轮开发只在 PR 上跑 Linux，后续提交会取消同一 PR 的过时运行。不同分支和 PR 各自独立。以一次推送、一次 PR、一次合入为例，平台任务从 6 个减到 2 个，macOS 从 3 个减到 0 个。[PR #238 首轮 CI](https://github.com/HaroldZ32/My-Power-Agent/actions/runs/52109888181) 实测两个 Linux 作业相隔 1 秒启动，lint 耗时 1 分 17 秒，test 耗时 8 分 37 秒。未分配 macOS 执行器。
