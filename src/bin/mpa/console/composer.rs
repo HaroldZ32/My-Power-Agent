@@ -11,6 +11,7 @@ pub(super) struct Composer {
     saved: BTreeMap<(String, String), Draft>,
     pub browsing: bool,
     pub live: String,
+    pub reading: reading::Viewport,
     pub menu: Option<Search>,
     pub locating: bool,
     pub disconnected: bool,
@@ -76,6 +77,9 @@ pub(super) enum Choice {
     Mention(String),
     Perform(Op),
     Settings,
+    Help,
+    Fold(String),
+    NoFold,
 }
 
 pub(super) struct Search {
@@ -92,7 +96,13 @@ impl Search {
         let mut hits: Vec<_> = self
             .options
             .iter()
-            .filter(|(label, _)| label.to_lowercase().contains(&filter))
+            .filter(|(label, choice)| match filter.strip_prefix("fold ") {
+                Some(query) if !self.contacts && !self.mention => {
+                    matches!(choice, Choice::Fold(_) | Choice::NoFold)
+                        && label.to_lowercase().contains(query.trim())
+                }
+                _ => label.to_lowercase().contains(&filter),
+            })
             .collect();
         if !filter.is_empty() {
             hits.sort_by_key(|(label, _)| !label.trim_start_matches('/').starts_with(&filter));
@@ -117,11 +127,13 @@ impl App {
             text(&self.data["board"]["instance"]).to_owned(),
         );
         let next = (project.to_owned(), instance.to_owned());
-        self.composer.menu = None;
         self.composer.disconnected = false;
         if next == previous {
+            // Do not drop the command menu under a pending Enter on refresh.
             return;
         }
+        self.composer.menu = None;
+        self.composer.reading = reading::Viewport::default();
         self.clear_dialogue();
         self.nav.reset_conversation();
         self.composer.pending_proposal = None;
@@ -143,7 +155,7 @@ impl App {
         self.composer.draft = current;
     }
 
-    fn search(&mut self, mention: bool) {
+    pub(super) fn search(&mut self, mention: bool) {
         let mut options = Vec::new();
         if mention {
             let mut names = BTreeMap::new();
@@ -167,9 +179,38 @@ impl App {
             for (id, name) in names {
                 options.push((format!("@{id}  {name}"), Choice::Mention(id)));
             }
+        } else if self.direct.open() {
+            use direct::Operation::*;
+            for (alias, op, label) in [
+                (
+                    "switch",
+                    Contacts,
+                    tr("Ctrl+D Switch contact", "Ctrl+D 切换联系人"),
+                ),
+                ("read", Ack, tr("Ctrl+A Mark read", "Ctrl+A 标为已读")),
+                (
+                    "idle",
+                    Authorize,
+                    tr("Ctrl+W Idle replies", "Ctrl+W 空闲回复"),
+                ),
+                ("inquiry", Inquiry, tr("Ctrl+F Inquiry", "Ctrl+F 代问")),
+                ("revoke", Revoke, tr("Ctrl+X Revoke", "Ctrl+X 撤销")),
+                ("refresh", Update, tr("Ctrl+R Refresh", "Ctrl+R 刷新")),
+            ] {
+                options.push((
+                    format!("/{alias}  {label}"),
+                    Choice::Perform(Op::Direct(op)),
+                ));
+            }
         } else {
             let mut add = |alias: &str, op: Op| {
-                options.push((format!("/{alias}  {}", op.label()), Choice::Perform(op)))
+                let mut label = format!("/{alias}  {}", op.label());
+                if let Op::Personal(action) = op {
+                    if let Some(reason) = self.personal_block(action) {
+                        label.push_str(&format!(" · {reason}"));
+                    }
+                }
+                options.push((label, Choice::Perform(op)))
             };
             use conversation::Section;
             for (section, _) in &self.room.sections {
@@ -181,6 +222,7 @@ impl App {
                     Section::Orders => "tasks",
                     Section::Team => "team",
                     Section::Inbox => "inbox",
+                    Section::Help if self.personal_home() => continue,
                     Section::Help => "help",
                 };
                 add(alias, Op::Talk(Action::Jump(*section)));
@@ -202,23 +244,20 @@ impl App {
             }
             add("project", Op::Talk(Action::Projects));
             if self.personal_home() {
-                if self.capability("personal.requests.v1") {
-                    add("pending", Op::Personal(personal::Operation::Pending));
-                    if self.capability("work.overview.v1") {
-                        add("decisions", Op::Personal(personal::Operation::Decisions));
-                    }
-                    add("revoke", Op::Personal(personal::Operation::Revoke));
+                use personal::Operation::*;
+                for (alias, op) in [
+                    ("pending", Pending),
+                    ("revoke", Revoke),
+                    ("receipts", Records),
+                    ("budget", Budget),
+                    ("switch", Contacts),
+                    ("profile", Profiles),
+                    ("org-chat", Defaults),
+                ] {
+                    add(alias, Op::Personal(op));
                 }
-                if self.capability("personal.evidence.v1") {
-                    add("receipts", Op::Personal(personal::Operation::Records));
-                }
-                if self.capability("personal.budget.v1") {
-                    add("budget", Op::Personal(personal::Operation::Budget));
-                }
-                if self.capability("personal.contacts.v1") {
-                    add("switch", Op::Personal(personal::Operation::Contacts));
-                    add("profile", Op::Personal(personal::Operation::Profiles));
-                    add("org-chat", Op::Personal(personal::Operation::Defaults));
+                if self.capability("personal.requests.v1") && self.capability("work.overview.v1") {
+                    add("decisions", Op::Personal(Decisions));
                 }
                 add("desk", Op::Personal(personal::Operation::Workspace));
                 add("clear", Op::Personal(personal::Operation::Clear));
@@ -270,6 +309,30 @@ impl App {
                 Choice::Settings,
             ));
         }
+        if !mention {
+            if self.personal_home() || self.direct.open() {
+                options.push((
+                    format!("/help  {}", tr("Keyboard help", "键盘帮助")),
+                    Choice::Help,
+                ));
+            }
+            let reading = if self.direct.open() {
+                &self.direct.reading
+            } else if self.personal_home() {
+                &self.personal.reading
+            } else {
+                &self.composer.reading
+            };
+            if reading.choices.is_empty() {
+                options.push((
+                    format!("/fold  {}", tr("Nothing to fold", "暂无可折叠内容")),
+                    Choice::NoFold,
+                ));
+            }
+            for (label, id) in &reading.choices {
+                options.push((label.clone(), Choice::Fold(id.clone())));
+            }
+        }
         self.composer.menu = Some(Search {
             contacts: false,
             mention,
@@ -301,10 +364,18 @@ impl App {
             }
             Char(c) => menu.insert(&c.to_string()),
             Enter => {
-                if !menu.contacts && !menu.mention && menu.query.eq_ignore_ascii_case("delegate") {
+                if !self.direct.open()
+                    && !menu.contacts
+                    && !menu.mention
+                    && menu.query.eq_ignore_ascii_case("delegate")
+                {
                     return self.begin(Op::Delegations);
                 }
-                if !menu.contacts && !menu.mention && menu.query.eq_ignore_ascii_case("run") {
+                if !self.direct.open()
+                    && !menu.contacts
+                    && !menu.mention
+                    && menu.query.eq_ignore_ascii_case("run")
+                {
                     // Do not let substring search turn /run into /start
                     // against a daemon that only supports the whole queue.
                     return self.begin(Op::GoalGrant);
@@ -329,6 +400,15 @@ impl App {
                         }
                         Choice::Perform(op) => return self.begin(op),
                         Choice::Settings => self.switch(self::Tab::Settings),
+                        Choice::Help => self.page_help(),
+                        Choice::Fold(id) if self.direct.open() => self.direct.reading.toggle(id),
+                        Choice::Fold(id) if self.personal_home() => {
+                            self.personal.reading.toggle(id)
+                        }
+                        Choice::Fold(id) => self.composer.reading.toggle(id),
+                        Choice::NoFold => {
+                            self.notice = tr("Nothing to fold", "暂无可折叠内容").into()
+                        }
                     }
                     return None;
                 }
@@ -343,7 +423,6 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let home = self.personal_home();
-        let switch_person = home && self.capability("personal.contacts.v1");
         let draft = &mut self.composer.draft;
         match key.code {
             Esc if home && self.personal.active().is_some() => {
@@ -356,12 +435,15 @@ impl App {
                 return Some((Op::Personal(personal::Operation::Clear), String::new()))
             }
             PageUp if home => {
-                self.personal.scroll = self.personal.scroll.saturating_add(6);
-                if self.personal.next.is_some() {
+                if self.personal.reading.page_up() && self.personal.next.is_some() {
                     return Some((Op::Personal(personal::Operation::Older), String::new()));
                 }
             }
-            PageDown if home => self.personal.scroll = self.personal.scroll.saturating_sub(6),
+            PageDown if home => self.personal.reading.page_down(),
+            Char('f') if ctrl => {
+                self.search(false);
+                self.composer.menu.as_mut()?.insert("fold ");
+            }
             Esc if home && !self.personal.secretary() => {
                 return Some((Op::Personal(personal::Operation::Open), "null".into()))
             }
@@ -401,7 +483,7 @@ impl App {
             }
             Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
-            Char('d') if ctrl && switch_person => {
+            Char('d') if ctrl && home => {
                 return self.begin(Op::Personal(personal::Operation::Contacts))
             }
             Char('d') if ctrl => return self.begin(Op::Direct(direct::Operation::Contacts)),
@@ -420,10 +502,10 @@ impl App {
             Char('?') if draft.editor.text.is_empty() => self.page_help(),
             Char('/') if draft.editor.text.is_empty() => self.search(false),
             Up | Down => draft.recall(key.code == Up),
-            PageUp | PageDown => {
-                self.composer.browsing = true;
-                return self.key(key);
+            PageUp => {
+                self.composer.reading.page_up();
             }
+            PageDown => self.composer.reading.page_down(),
             Enter => {
                 let value = draft.editor.text.trim().to_owned();
                 if value.is_empty() {

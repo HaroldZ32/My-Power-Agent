@@ -18,6 +18,7 @@ pub(super) enum Target {
     History,
     Records,
     Send,
+    Commands,
     Toggle,
     Menu(usize, String),
     Close,
@@ -327,6 +328,7 @@ impl App {
         match z.target {
             Tab(tab) if self.tab != tab => return self.open_page(tab),
             Toggle => self.pointer.toggle = true,
+            Commands if self.editing() => self.search(false),
             Contact => return self.begin(Op::Personal(Operation::Contacts)),
             Clear => return Some((Op::Personal(Operation::Clear), String::new())),
             History => return Some((Op::Personal(Operation::Restore), String::new())),
