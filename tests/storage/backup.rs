@@ -65,6 +65,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
         50,
         51,
         52,
+        53,
         CURRENT_WRITER,
     ] {
         let f = Fixture::new();
@@ -78,6 +79,12 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
         assert_eq!(saved, verify(&f, &dest));
         assert_eq!(before, f.report("storage-check"));
         let mut expected = before["counts"].as_object().unwrap().clone();
+        // Even writer 54 releases predate deferred drafts. Expose the zero
+        // in preflight but keep both manifest count sections absent.
+        let key = "secretary_deferred_drafts";
+        assert_eq!(expected.remove(key), Some(Value::from(0)));
+        assert!(saved["source"]["counts"].get(key).is_none());
+        assert!(saved["source"].get("optional_draft_counts").is_none());
         for (since, name) in [
             (30, "person_profiles"),
             (30, "person_signatures"),
