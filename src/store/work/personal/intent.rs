@@ -826,6 +826,23 @@ fn negated_clause_matches_tool_domain(clause: &str, tool: &str) -> bool {
                 "restart", "kill", "switch",
             ],
         ),
+        "chat_briefing" => has_any(
+            clause,
+            &[
+                "简报",
+                "日报",
+                "订阅",
+                "提醒",
+                "跟踪",
+                "跟进",
+                "盯",
+                "briefing",
+                "daily",
+                "subscribe",
+                "track",
+                "remind",
+            ],
+        ),
         "chat_group" => has_any(
             clause,
             &[

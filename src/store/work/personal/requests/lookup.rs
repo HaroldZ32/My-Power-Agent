@@ -181,6 +181,7 @@ impl Call<'_> {
             topic,
             "candidates"
                 | "briefing"
+                | "tracking"
                 | "meetings"
                 | "coordination"
                 | "deliveries"
@@ -218,6 +219,7 @@ impl Call<'_> {
                     | "versions"
                     | "git_operations"
                     | "briefing"
+                    | "tracking"
                     | "decisions"
                     | "groups"
             )
@@ -1389,6 +1391,14 @@ impl Call<'_> {
     }
 
     fn project(&self, resource: &Value, topic: &str, _platform: &Value) -> Result<Value> {
+        if topic == "tracking" {
+            return tracking(
+                self.db,
+                field(resource, "project")?,
+                field(resource, "instance")?,
+                &self.args["cursor"],
+            );
+        }
         if topic == "decisions" && self.secretary() {
             let mut page =
                 secretary::answers::decision_page(self.db, resource, &self.args["cursor"])?;
@@ -1933,6 +1943,7 @@ impl Call<'_> {
                     .collect::<String>());
             }
             page["topic"] = json!("briefing");
+            page["acknowledgement"] = json!("No read marker changed. Ctrl+B on the local terminal marks the full briefing read after its final page.");
             return Ok(page);
         }
         if topic == "candidates" {
@@ -4162,7 +4173,7 @@ pub(super) fn fresh_for_turn(
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
         "deliveries" | "grants" | "delegations" | "versions" | "git_operations" | "meetings"
-        | "decisions" | "groups" | "reports" => {
+        | "decisions" | "groups" | "reports" | "tracking" => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
             else {
@@ -4170,6 +4181,9 @@ pub(super) fn fresh_for_turn(
             };
             if project_ref(db, name, uid).is_err() || !result["data_version"].is_string() {
                 return Ok(false);
+            }
+            if view == "tracking" {
+                return Ok(result["data_version"] == tracking_version(db, name, uid)?.0);
             }
             if view == "decisions" {
                 return Ok(result["data_version"] == decisions_fingerprint(db, name, uid)?);
@@ -4373,4 +4387,78 @@ fn page_size_with_revision(
         result["cursor"] = json!({"revision":revision,"offset":end})
     }
     Ok(())
+}
+
+// Only shared tracking, never private chat_open_matters, inquiry texts,
+// meeting decisions, pending delegated steps or a message/receipt body.
+pub(super) const TRACKING_SCOPE: &str = "m.uid=?1 AND m.id NOT GLOB 'IQ-*' AND m.id NOT GLOB 'RM-*'
+    AND NOT EXISTS (SELECT 1 FROM secretary_requests r WHERE r.op=m.op AND json_array_length(r.body,'$.pending')>0)";
+
+fn tracking_version(db: &Connection, project: &str, uid: &str) -> Result<(String, Value)> {
+    let settings = secretary::briefing::chat_settings(db, project)?;
+    let subscriptions = secretary::briefing::chat_subscriptions(db, project)?;
+    // Event handling can update state or a reminder without changing its user revision.
+    let (total, signature):(i64,String) = db.query_row(
+        &format!("SELECT count(*),json_group_array(json_array(id,revision,state,updated_ms,reminded,since_event) ORDER BY id) FROM secretary_matters m WHERE {TRACKING_SCOPE}"),
+        [uid], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let data = json!({"topic":"tracking","project":project,"instance":uid,
+        "settings":settings,"subscriptions":subscriptions,"total":total,
+        "scope":"project_shared","business_and_read_markers_unchanged":true});
+    Ok((
+        sha256_hex(&json!(["tracking", data, signature]).to_string()),
+        data,
+    ))
+}
+
+fn tracking(db: &Connection, project: &str, uid: &str, cursor: &Value) -> Result<Value> {
+    let (revision, mut page) = tracking_version(db, project, uid)?;
+    let total = page["total"].as_i64().unwrap_or_default();
+    let offset = if cursor.is_null() {
+        0
+    } else {
+        models::check_fields(cursor, &["revision", "offset"])?;
+        if cursor["revision"] != revision {
+            return conflict("chat_page_changed");
+        }
+        integer(cursor.get("offset"), 1, total - 1, "invalid_cursor")?
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT id,revision,goal,state,next_action,due_ms,timezone,reminded,order_id,waiting_for,updated_ms
+         FROM secretary_matters m WHERE {TRACKING_SCOPE}
+         ORDER BY state IN ('done','cancelled'),due_ms IS NULL,due_ms,updated_ms DESC,id LIMIT 12 OFFSET ?2"
+    ))?;
+    let short = |s: String| {
+        prompt_text(&s)
+            .unwrap_or_else(|_| "[withheld]".into())
+            .chars()
+            .filter(|c| !people::unsafe_char(*c))
+            .take(96)
+            .collect::<String>()
+    };
+    let rows = stmt.query_map(params![uid,offset],|r|Ok(json!({
+        "matter_id":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,
+        "text":short(r.get(2)?),"state":r.get::<_,String>(3)?,
+        "next":short(r.get(4)?),"due_ms":r.get::<_,Option<i64>>(5)?,"timezone":r.get::<_,String>(6)?,
+        "reminded":r.get::<_,Option<i64>>(7)?.is_some(),"order_id":r.get::<_,Option<String>>(8)?,
+        "waiting_for":r.get::<_,Option<String>>(9)?,"updated_ms":r.get::<_,i64>(10)?
+    })))?;
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let item = row?;
+        bytes += item.to_string().len();
+        if bytes > 11_500 && !items.is_empty() {
+            break;
+        }
+        items.push(item);
+    }
+    let next = offset + items.len() as i64;
+    page["shown"] = json!(items.len());
+    page["items"] = json!(items);
+    page["truncated"] = json!(next < total);
+    page["data_version"] = json!(revision);
+    if next < total {
+        page["cursor"] = json!({"revision":revision,"offset":next});
+    }
+    Ok(page)
 }

@@ -1285,6 +1285,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod briefing_tests;
 
     fn store() -> Store {
         let mut db = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();

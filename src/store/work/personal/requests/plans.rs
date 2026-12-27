@@ -2,6 +2,7 @@
 //! revision. Only internal control-plane messages can advance approved steps.
 use super::*;
 mod assignment;
+mod briefing;
 mod coordination;
 mod goal;
 mod group;
@@ -95,6 +96,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Res
     };
     match plan_tool {
         PlanTool::Assignment => assignment::preview(call, env, previous),
+        PlanTool::Briefing => briefing::preview(call, previous),
         PlanTool::Person => person::preview(call, env, previous),
         PlanTool::Group => group::preview(call, env, previous),
         PlanTool::Import => intake::preview(call, env),
@@ -303,6 +305,14 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     if !effect["service_version"].is_null() {
         pre_versions.insert("service_version".into(), effect["service_version"].clone());
     }
+    if ek == "briefing" {
+        for key in ["matter_id", "order_id", "briefing_id", "kind"] {
+            if effect["input"][key].is_string() {
+                immutable_targets.push(json!({(key):effect["input"][key]}));
+            }
+        }
+        pre_versions.insert("tracking".into(), effect["before_version_digest"].clone());
+    }
     if !effect["before_version"].is_null() {
         pre_versions.insert(
             "chat_profile_version".into(),
@@ -353,6 +363,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
+        ("briefing", _) if effect["audience"] == "project_shared" => "project_shared",
         ("message", _) if effect["audience"] == "direct" => "direct_private",
         ("message", _) => "project_shared",
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
@@ -1714,6 +1725,13 @@ fn build_receipt_summary(
     {
         target.insert("project".into(), json!(p));
     }
+    if e["kind"] == "briefing" {
+        for key in ["matter_id", "subscription", "briefing_id"] {
+            if !result_val[key].is_null() {
+                target.insert(key.into(), result_val[key].clone());
+            }
+        }
+    }
     if let Some(g) = result_val["goal"]
         .as_str()
         .or_else(|| {
@@ -2317,6 +2335,14 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                         }
                     }
                 }
+            }
+            if e["kind"] == "briefing" && r["state"] == "done" {
+                let live = briefing::current_state(db, proj, uid, &receipt["result"])?;
+                if live != receipt["result"]["after"] {
+                    changed = true;
+                    reasons.push("briefing_or_tracking_changed");
+                }
+                details.insert("current_tracking".into(), live);
             }
             if e["kind"] == "meeting" && r["state"] == "done" {
                 if e["action"] == "policy" {
@@ -2988,6 +3014,7 @@ pub(in crate::store::work) fn perform(
         return invalid("unsupported_plan");
     };
     let mut result = match plan_tool {
+        crate::store::work::personal::catalog::PlanTool::Briefing => briefing::apply(tx, &r)?,
         crate::store::work::personal::catalog::PlanTool::Assignment => {
             assignment::apply(tx, &r, req)?
         }
