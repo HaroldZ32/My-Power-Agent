@@ -49,8 +49,9 @@ mod snapshots;
 pub(super) use secretary::briefing::initialize as initialize_briefing;
 pub(super) use secretary::briefing::presence::initialize as initialize_presence;
 pub(super) use secretary::{
-    initialize_delegation, initialize_drafts, initialize_followups, initialize_proposals,
-    initialize_secretary, initialize_secretary_goals, initialize_staffing, secretary_id,
+    initialize_delegation, initialize_drafts, initialize_followups, initialize_overview,
+    initialize_proposals, initialize_secretary, initialize_secretary_goals, initialize_staffing,
+    secretary_id,
 };
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{

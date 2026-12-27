@@ -31,19 +31,29 @@ impl Activity {
         project: &str,
         b: &Board,
     ) -> Result<Self> {
-        let mut activity = Self::all_runs(db)?;
-        activity.execution = grants::Gate::load(db, project, b)?;
-        activity.scope = project.to_owned();
-        Ok(activity)
-    }
-
-    pub(super) fn all_runs(db: &Connection) -> Result<Self> {
-        let mut activity = Self::default();
-        let mut st = db.prepare(
+        let mut activity = Self {
+            execution: grants::Gate::load(db, project, b)?,
+            scope: project.to_owned(),
+            ..Default::default()
+        };
+        // Probe the active-owner index and the exact Run IDs. A busy owner
+        // can belong to another project, but unrelated Runs never contribute.
+        if b.orders.is_empty() {
+            return Ok(activity);
+        }
+        let owners = b.orders.iter().map(|o| &o.owner).collect::<BTreeSet<_>>();
+        let runs = b
+            .orders
+            .iter()
+            .filter_map(|o| o.run.as_ref())
+            .collect::<Vec<_>>();
+        let mut st = db.prepare_cached(
             "SELECT w.project,w.owner,w.id,w.result IS NOT NULL,e.session IS NOT NULL
-             FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id WHERE w.ended_ms IS NULL",
+             FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id WHERE w.rowid IN (
+               SELECT rowid FROM work_runs WHERE ended_ms IS NULL AND owner IN (SELECT value FROM json_each(?1))
+               UNION SELECT rowid FROM work_runs WHERE ended_ms IS NULL AND id IN (SELECT value FROM json_each(?2)))",
         )?;
-        let mut rows = st.query([])?;
+        let mut rows = st.query(params![json!(owners).to_string(), json!(runs).to_string()])?;
         while let Some(r) = rows.next()? {
             let owner: String = r.get(1)?;
             activity.occupied.insert(owner);

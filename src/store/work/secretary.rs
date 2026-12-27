@@ -10,6 +10,7 @@ pub(super) mod answers;
 mod cards;
 pub(super) mod inquiries;
 pub(in crate::store::work) mod overview;
+pub(in crate::store) use overview::initialize_overview;
 pub(in crate::store::work) use overview::{
     current_cards, order_activity, people as overview_people, People as OverviewPeople,
 };
