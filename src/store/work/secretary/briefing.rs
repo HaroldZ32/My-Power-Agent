@@ -325,3 +325,41 @@ pub(in crate::store::work) fn verify_chat_scope(db: &Connection, r: &Value) -> R
     }
     Ok(())
 }
+
+// Separate project-scoped configuration from the private terminal's inbox,
+// presence and delivery state. A disabled briefing can still have alerts.
+pub(in crate::store::work) fn chat_settings(db: &Connection, project: &str) -> Result<Value> {
+    settings(db, &Service::load(db)?, project)
+}
+
+pub(in crate::store::work) fn chat_subscriptions(db: &Connection, project: &str) -> Result<Value> {
+    let mut rows = events::subscriptions(db, &json!({"project":project}))?["subscriptions"].take();
+    for row in rows.as_array_mut().into_iter().flatten() {
+        // Never disclose gaps in the global event or notification logs.
+        if let Some(fields) = row.as_object_mut() {
+            fields.remove("after_seq");
+            fields.remove("notified_seq");
+        }
+    }
+    Ok(rows)
+}
+
+// Resolve a displayed order locally. Its global source sequence is never
+// supplied by, or sent back to, the model.
+pub(in crate::store::work) fn order_event(
+    db: &Connection,
+    uid: &str,
+    briefing: &str,
+    order: &str,
+) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT s.seq FROM briefing_entries e JOIN briefing_sources s USING(seq)
+         JOIN briefings b ON b.id=e.briefing
+         WHERE e.briefing=?1 AND s.uid=?2 AND s.kind='order' AND s.object=?3
+           AND s.created_ms>=?4 AND b.returned_ms>=?4",
+            params![briefing, uid, order, now_ms() - RETAIN_MS],
+            |row| row.get(0),
+        )
+        .optional()?)
+}

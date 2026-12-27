@@ -921,6 +921,11 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let action = field(req, "decision")?;
     if action == "edit" {
         models::check_fields(req, &["action", "id", "revision", "decision", "text"])?;
+    } else if action == "approve" && req.get("share_project").is_some() {
+        models::check_fields(
+            req,
+            &["action", "id", "revision", "decision", "share_project"],
+        )?;
     } else if action == "answer" {
         models::check_fields(
             req,
@@ -930,6 +935,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         models::check_fields(req, &["action", "id", "revision", "decision"])?;
     }
     let request = get(db, id)?;
+    if action == "approve"
+        && request["effect"]["share_project"] == true
+        && req["share_project"] != true
+    {
+        return conflict("explicit_project_share_required");
+    }
+    if req.get("share_project").is_some() && request["effect"]["share_project"] != true {
+        return invalid("unexpected_project_share");
+    }
     if request["revision"] != req["revision"] {
         return conflict("stale_chat_request");
     }
@@ -1401,6 +1415,21 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "reset_effort",
             "force",
             "confirm_delete_history",
+        ],
+        "chat_briefing" => &[
+            "action",
+            "project",
+            "enabled",
+            "kind",
+            "minute",
+            "timezone",
+            "matter_id",
+            "revision",
+            "due_ms",
+            "clear_due",
+            "order_id",
+            "briefing_id",
+            "version",
         ],
         "chat_group" => &[
             "action",

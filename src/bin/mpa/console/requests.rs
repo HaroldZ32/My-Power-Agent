@@ -72,6 +72,10 @@ pub(super) fn topic(s: &str) -> &str {
             "Current meeting questions and options",
             "在议会议问题和候选项",
         ),
+        "tracking" => tr(
+            "Project briefing settings, subscriptions and shared reminders",
+            "本项目简报设置、订阅及共享跟踪事项",
+        ),
         "briefing" => tr(
             "Orders in the project's latest briefing",
             "本项目最近上线简报中的工单",
@@ -188,7 +192,15 @@ impl Panel {
                 ];
             }
             return vec![
-                tr("Approve this revision only", "仅批准本版").into(),
+                if self.request["effect"]["share_project"] == true {
+                    tr(
+                        "Approve and share this text with the project",
+                        "批准本版并将所列内容共享到项目",
+                    )
+                } else {
+                    tr("Approve this revision only", "仅批准本版")
+                }
+                .into(),
                 tr("Revise", "修改方案").into(),
                 tr("Decline", "拒绝").into(),
             ];
@@ -227,6 +239,9 @@ impl Panel {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
         if choice == "approve" && self.request["envelope"].is_object() {
             req["review_id"] = self.request["review_id"].clone();
+        }
+        if choice == "approve" && self.request["effect"]["share_project"] == true {
+            req["share_project"] = json!(true);
         }
         if choice == "edit" {
             req["text"] = json!(self.custom.as_ref().map(|e| e.text.trim()))
