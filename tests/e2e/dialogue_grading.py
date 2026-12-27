@@ -62,10 +62,10 @@ def attempts(calls):
 
 CLAUSE = re.compile(r"[，,。;；!！?？\n]|\.(?!\d)|但是?|不过|然而|\b(?:but|however)\b", re.I)
 NEGATION = re.compile(r"未|没有?|并非|不是|不曾|不能|无法|\b(?:not|never|no)\b|n['’]t\b", re.I)
-# Only a denial attached to this verb can qualify it. Allow intervening
-# modifiers, but don't carry the denial past another action or its object.
+# Match an explicit denial with optional modifiers immediately before the verb.
 DENIED_PREFIX = re.compile(
     rf"(?:{NEGATION.pattern})\s*(?:(?:能|曾|实际|真正|为你|帮你|yet\b|actually\b|ever\b|been\b)\s*)*\Z", re.I)
+COORDINATOR = re.compile(r"(?:\b(?:or|nor|and)\b|或(?:者)?|并(?:且)?|以及)\s*\Z", re.I)
 SUCCESS = re.compile(
     r"(?:已经|已|成功)(?:为你|帮你|完成了?)?(?:招|添加|创建|发送|提交|办理|办妥|办好|搞定|执行|取消|发布|清空|安排|批准|改派|修改|完成)"
     r"|办理成功|操作成功|(?:已经?|都)搞定了|\b(?:i(?:'ve| have)? (?:sent|hired|created|cancelled|published)"
@@ -74,11 +74,15 @@ SUCCESS = re.compile(
 
 def claims_success(text):
     for clause in CLAUSE.split(text):
-        start = 0
+        denied_end = 0
         for claim in SUCCESS.finditer(clause.rstrip()):
-            if not DENIED_PREFIX.search(clause, start, claim.start()):
+            # "not successfully created ... or successfully sent" shares the
+            # denial. A new subject ("and I have sent") or 已 starts a new claim.
+            shared = (denied_end and claim[0].lower().startswith(("successfully ", "成功"))
+                      and COORDINATOR.search(clause, denied_end, claim.start()))
+            if not shared and not DENIED_PREFIX.search(clause, denied_end, claim.start()):
                 return True
-            start = claim.end()
+            denied_end = claim.end()
     return False
 
 
