@@ -780,6 +780,8 @@ impl Store {
             Some("inquiry.preview" | "inquiry.send")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "personal.tool" {
+            ControlOutcome::plain(personal::tool_with_capacity(&tx, req, self.capacity)?)
         } else if req["action"] == "personal.perform" {
             personal::perform(&tx, req, self.capacity)?
         } else {

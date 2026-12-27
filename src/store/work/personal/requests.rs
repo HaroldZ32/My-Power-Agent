@@ -701,12 +701,12 @@ impl Call<'_> {
         }
     }
 
-    fn run(&self, platform: &Value) -> Result<Value> {
+    fn run(&self, platform: &Value, capacity: i64) -> Result<Value> {
         use super::catalog::PersonalTool;
         match PersonalTool::parse(self.tool) {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
-            Some(PersonalTool::Plan(_)) => plans::propose(self, platform),
+            Some(PersonalTool::Plan(_)) => plans::propose(self, platform, capacity),
             Some(PersonalTool::Follow) => plans::follow(self),
             None => invalid("tool_not_available"),
         }
@@ -714,6 +714,15 @@ impl Call<'_> {
 }
 
 pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
+    let cap = req["platform"]["mailbox_capacity"].as_i64().unwrap_or(256);
+    tool_with_capacity(db, req, cap)
+}
+
+pub(in crate::store::work) fn tool_with_capacity(
+    db: &Connection,
+    req: &Value,
+    capacity: i64,
+) -> Result<Value> {
     let turn = receipt(db, field(req, "request_id")?)?;
     current(db, &turn)?;
     if turn["status"] != "generating"
@@ -750,7 +759,7 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
     if tool == "chat_lookup" && req["native_grant"].is_object() {
         return native::read_once(&call, &req["native_grant"], &req["platform"]);
     }
-    call.run(&req["platform"])
+    call.run(&req["platform"], capacity)
 }
 
 /// Local history is independent of new model access. Resolve the caller's
@@ -1448,12 +1457,34 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "integration_id",
             "technical_meeting",
         ],
-        "chat_meeting" => &["action", "project", "goal", "meeting", "choice"],
+        "chat_meeting" => &[
+            "action",
+            "project",
+            "goal",
+            "meeting",
+            "choice",
+            "run",
+            "speak_kind",
+            "enabled",
+            "max_rounds",
+            "round_seconds",
+            "max_calls",
+            "timeout_seconds",
+        ],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[
             "action", "project", "method", "goal", "delivery", "base", "branch",
         ],
         "chat_inquiry" => &["project", "immediate"],
+        "chat_message" => &[
+            "audience",
+            "project",
+            "recipient",
+            "to",
+            "recipient_role",
+            "order",
+            "immediate",
+        ],
         "chat_follow" => &[
             "action",
             "request",

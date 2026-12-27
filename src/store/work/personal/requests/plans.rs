@@ -9,6 +9,7 @@ mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
 mod meeting;
+pub(in crate::store::work) mod message;
 mod model_config;
 pub(in crate::store::work::personal) mod order;
 mod person;
@@ -84,7 +85,7 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
     super::build_paged_question(question, choices, None, 0, true).map(Preview::Clarify)
 }
 
-fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
+fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
     use crate::store::work::personal::catalog::PlanTool;
     if !call.secretary() {
         return invalid("secretary_required");
@@ -100,7 +101,8 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         PlanTool::Project => project::preview(call, env, previous),
         PlanTool::Goal => goal::preview(call, env),
         PlanTool::Inquiry => inquiry::preview(call, env),
-        PlanTool::Meeting => meeting::preview(call, env),
+        PlanTool::Message => message::preview(call, env, previous, capacity),
+        PlanTool::Meeting => meeting::preview(call, env, previous),
         PlanTool::Coordination => coordination::preview(call, env, previous),
         PlanTool::Delivery => handover::preview(call, env, previous),
         PlanTool::Order => order::preview(call, env, previous),
@@ -174,6 +176,24 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         if effect[k]["id"].is_string() {
             immutable_targets.push(json!({k: effect[k]["id"]}));
         }
+    }
+    if effect["kind"] == "meeting" && effect["input"]["goal"].is_string() {
+        immutable_targets.push(json!({"meeting_goal": effect["input"]["goal"]}));
+    }
+    for r in entries(&effect["recipients"]) {
+        if r["id"].is_string() || r["identity"].is_string() {
+            immutable_targets.push(json!({
+                "recipient_id": r["id"],
+                "recipient_identity": r["identity"],
+                "recipient_role": r["role"],
+            }));
+        }
+    }
+    if effect["order_reference"]["order_id"].is_string() {
+        immutable_targets.push(json!({
+            "referenced_order": effect["order_reference"]["order_id"],
+            "referenced_order_version": effect["order_reference"]["version"],
+        }));
     }
     if effect["grant"]["grant_id"].is_string() {
         immutable_targets.push(json!({"grant_id": effect["grant"]["grant_id"]}));
@@ -253,6 +273,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             effect["meeting"]["revision"].clone(),
         );
     }
+    if !effect["meeting"]["question_revision"].is_null() {
+        pre_versions.insert(
+            "meeting_question_revision".into(),
+            effect["meeting"]["question_revision"].clone(),
+        );
+    }
     if !effect["parent_order"]["version"].is_null() {
         pre_versions.insert(
             "parent_order_version".into(),
@@ -327,6 +353,8 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
 
     let audience = match (ek, ea) {
         ("delivery", Some("publish" | "inspect")) => "external_destination",
+        ("message", _) if effect["audience"] == "direct" => "direct_private",
+        ("message", _) => "project_shared",
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
         _ => "local_control_plane",
     };
@@ -372,7 +400,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             }
             _ => false,
         }
-    } else if matches!(ek, "project" | "person" | "group_plan")
+    } else if matches!(ek, "project" | "person" | "group_plan" | "message")
         || (ek == "assignment"
             && matches!(
                 ea,
@@ -380,6 +408,8 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             ))
     {
         effect["execution_impact"]["may_trigger_paid_runs"] == true
+    } else if ek == "meeting" {
+        !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true
     } else if ek == "goal"
         && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
     {
@@ -418,6 +448,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "group",
         "from_group",
         "collaborators",
+        "audience",
+        "recipients",
+        "text_digest",
+        "order_reference",
+        "immediate",
+        "input",
     ] {
         if !effect[k].is_null() {
             changed_fields.insert(k.into(), effect[k].clone());
@@ -612,6 +648,13 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
         PlanTool::ModelConfig if !matches!(call.args["action"].as_str(), Some("runtime_clean")) => {
             return None;
         }
+        PlanTool::Message
+            if call.args["audience"].as_str().unwrap_or("direct") == "direct"
+                && call.args["recipient_role"].as_str() != Some("leader")
+                && call.args.get("order").is_none_or(Value::is_null) =>
+        {
+            return None;
+        }
         _ => {}
     }
     let refs = call.targets().ok()?;
@@ -654,7 +697,7 @@ fn record_intent_block(
     )
 }
 
-pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
+pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Value> {
     let resolved_topic = effective_plan_topic(call);
     if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
         call.turn,
@@ -680,7 +723,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
                 .unwrap_or(Value::Null)
         }
     };
-    match preview(call, env, &prior)? {
+    match preview(call, env, &prior, capacity)? {
         Preview::Plan(effect) => {
             if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
                 let env_check = plan_envelope(call, &effect);
@@ -2275,6 +2318,70 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                     }
                 }
             }
+            if e["kind"] == "meeting" && r["state"] == "done" {
+                if e["action"] == "policy" {
+                    if let Ok(live_pol) = meetings::chat::current_policy(db, uid) {
+                        details.insert("current_meeting_policy".into(), live_pol.clone());
+                        if receipt["result"]["policy"].is_object()
+                            && live_pol != receipt["result"]["policy"]
+                        {
+                            changed = true;
+                            reasons.push("meeting_policy_changed");
+                        }
+                    }
+                } else if let Some(mid) = receipt["result"]["meeting"].as_str() {
+                    if let Ok(Some(live_m)) = meetings::chat::meeting_summary(db, uid, mid) {
+                        details.insert("current_meeting_phase".into(), live_m["phase"].clone());
+                        details.insert(
+                            "current_meeting_revision".into(),
+                            live_m["meeting_revision"].clone(),
+                        );
+                        details.insert(
+                            "current_question_revision".into(),
+                            live_m["question_revision"].clone(),
+                        );
+                        details.insert(
+                            "current_next_responsible".into(),
+                            live_m["next_responsible"].clone(),
+                        );
+                        if live_m["redirect"].is_string() {
+                            details.insert(
+                                "current_meeting_redirect".into(),
+                                live_m["redirect"].clone(),
+                            );
+                            changed = true;
+                            reasons.push("meeting_redirected");
+                        }
+                        if let Some(rec_ph) = receipt["result"]["phase"].as_str() {
+                            if live_m["phase"].as_str() != Some(rec_ph) {
+                                changed = true;
+                                reasons.push("meeting_phase_changed");
+                            }
+                        }
+                        if let Some(rec_qrev) = receipt["result"]["question_revision"].as_i64() {
+                            if live_m["question_revision"].as_i64() != Some(rec_qrev) {
+                                changed = true;
+                                reasons.push("meeting_question_amended");
+                            }
+                        }
+                        if let Some(rec_mrev) = receipt["result"]["meeting_revision"].as_i64() {
+                            if live_m["meeting_revision"].as_i64() != Some(rec_mrev) {
+                                changed = true;
+                                reasons.push("meeting_revision_advanced");
+                            }
+                        }
+                    }
+                }
+            }
+            if e["kind"] == "message" && e["order_reference"]["order_id"].is_string() {
+                if let Some(oid) = e["order_reference"]["order_id"].as_str() {
+                    if let Ok(idx) = board.index(oid) {
+                        let live_o = &board.orders[idx];
+                        details.insert("referenced_order_state".into(), json!(live_o.state));
+                        details.insert("referenced_order_version".into(), json!(live_o.version));
+                    }
+                }
+            }
         }
     } else if e["kind"] == "assignment"
         && matches!(e["action"].as_str(), Some("appoint" | "dismiss"))
@@ -2356,6 +2463,159 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
             } else if r["state"] == "done" {
                 changed = true;
                 reasons.push("agent_deleted");
+            }
+        }
+    }
+
+    if e["kind"] == "message" && r["state"] == "done" {
+        let step_rec = completed
+            .iter()
+            .find(|c| c["kind"] == "message")
+            .unwrap_or(&receipt["result"]);
+        if step_rec["audience"] == "project" {
+            let msg_id = step_rec["message_id"].as_i64();
+            let sub_id = step_rec["submission_id"].as_i64();
+            let recipients_read = match msg_id {
+                Some(mid) => db
+                    .query_row(
+                        "SELECT count(*) FROM messages WHERE id=?1 AND read_ms IS NOT NULL",
+                        [mid],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let (reply_count, latest_reply_ms): (i64, Option<i64>) = match sub_id {
+                Some(sid) => db
+                    .query_row(
+                        "SELECT count(*), max(created_ms) FROM submissions WHERE reply_to=?1 AND sender<>'0'",
+                        [sid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap_or((0, None)),
+                None => (0, None),
+            };
+            details.insert("audience".into(), json!("project"));
+            details.insert("delivery_state".into(), json!("delivered"));
+            details.insert("recipients_total".into(), json!(1));
+            details.insert("recipients_read".into(), json!(recipients_read));
+            details.insert("reply_received".into(), json!(reply_count > 0));
+            details.insert("reply_count".into(), json!(reply_count));
+            details.insert("latest_reply_ms".into(), json!(latest_reply_ms));
+            details.insert("business_resolved".into(), json!(false));
+            if recipients_read > 0 {
+                changed = true;
+                reasons.push("recipient_read_message");
+            }
+            if reply_count > 0 {
+                changed = true;
+                reasons.push("recipient_replied");
+            }
+        } else if database::has_table(db, "direct_envelopes")? {
+            let seq = step_rec["seq"].as_i64().unwrap_or(0);
+            let msg_id = step_rec["message_id"].as_str().unwrap_or_default();
+            let thread_id = step_rec["thread_id"].as_str().unwrap_or_default();
+            let (recipients_total, recipients_read): (i64, i64) = db
+                .query_row(
+                    "SELECT count(*), coalesce(sum(CASE WHEN read_ms IS NOT NULL THEN 1 ELSE 0 END), 0)
+                     FROM direct_parties WHERE seq=?1 AND recipient=1",
+                    [seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap_or((step_rec["recipients_count"].as_i64().unwrap_or(1), 0));
+            let (reply_count, latest_reply_ms): (i64, Option<i64>) = db
+                .query_row(
+                    "SELECT count(*), max(created_ms) FROM direct_envelopes
+                     WHERE (thread_id=?1 OR body->>'$.reply_to'=?2) AND seq>?3
+                       AND body->>'$.from.address.id'<>'0'",
+                    params![thread_id, msg_id, seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap_or((0, None));
+            if step_rec["immediate"] == true && database::has_table(db, "chat_inquiries")? {
+                if let Some((inq_seq, ans_ms, dl_ms)) = db
+                    .query_row(
+                        "SELECT seq, answered_ms, deadline FROM chat_inquiries WHERE request=?1",
+                        [field(r, "id")?],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                {
+                    let turn_attempted: bool = if database::has_table(db, "direct_turns")? {
+                        db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE seq=?1 AND version=0)",
+                            [inq_seq],
+                            |row| row.get(0),
+                        )
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let grant_used = ans_ms.is_some() || turn_attempted;
+                    details.insert("reply_grant_used".into(), json!(grant_used));
+                    details.insert("reply_attempt_recorded".into(), json!(turn_attempted));
+                    details.insert(
+                        "reply_grant_expired".into(),
+                        json!(!grant_used && dl_ms <= now_ms()),
+                    );
+                }
+            }
+            details.insert("audience".into(), json!("direct"));
+            details.insert("delivery_state".into(), json!("delivered"));
+            details.insert("recipients_total".into(), json!(recipients_total));
+            details.insert("recipients_read".into(), json!(recipients_read));
+            details.insert("reply_received".into(), json!(reply_count > 0));
+            details.insert("reply_count".into(), json!(reply_count));
+            details.insert("latest_reply_ms".into(), json!(latest_reply_ms));
+            details.insert("business_resolved".into(), json!(false));
+            if recipients_read > 0 {
+                changed = true;
+                reasons.push("recipient_read_message");
+            }
+            if reply_count > 0 {
+                changed = true;
+                reasons.push("recipient_replied");
+            }
+        }
+    } else if e["kind"] == "inquiry"
+        && r["state"] == "done"
+        && database::has_table(db, "chat_inquiries")?
+    {
+        if let Some((seq, ans_ms)) = db
+            .query_row(
+                "SELECT seq, answered_ms FROM chat_inquiries WHERE request=?1",
+                [field(r, "id")?],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?
+        {
+            let (recipients_total, recipients_read): (i64, i64) = db
+                .query_row(
+                    "SELECT count(*), coalesce(sum(CASE WHEN read_ms IS NOT NULL THEN 1 ELSE 0 END), 0)
+                     FROM direct_parties WHERE seq=?1 AND recipient=1",
+                    [seq],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap_or((1, 0));
+            details.insert("delivery_state".into(), json!("delivered"));
+            details.insert("recipients_total".into(), json!(recipients_total));
+            details.insert("recipients_read".into(), json!(recipients_read));
+            details.insert("reply_received".into(), json!(ans_ms.is_some()));
+            details.insert("latest_reply_ms".into(), json!(ans_ms));
+            details.insert("business_resolved".into(), json!(false));
+            if recipients_read > 0 {
+                changed = true;
+                reasons.push("recipient_read_message");
+            }
+            if ans_ms.is_some() {
+                changed = true;
+                reasons.push("recipient_replied");
             }
         }
     }
@@ -2606,7 +2866,7 @@ pub(in crate::store::work) fn perform(
         }
         return Ok(result);
     }
-    let effect = match preview(&call, &req["platform"], &r)? {
+    let effect = match preview(&call, &req["platform"], &r, capacity)? {
         Preview::Plan(e) => e,
         Preview::Inspect(request) => {
             return Ok(ControlOutcome::plain(json!({"local_inspection":request})))
@@ -2738,6 +2998,9 @@ pub(in crate::store::work) fn perform(
         crate::store::work::personal::catalog::PlanTool::Goal => goal::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Inquiry => {
             inquiry::apply(tx, &r, req, capacity)?
+        }
+        crate::store::work::personal::catalog::PlanTool::Message => {
+            message::apply(tx, &r, req, capacity)?
         }
         crate::store::work::personal::catalog::PlanTool::Meeting => meeting::apply(tx, &r, req)?,
         crate::store::work::personal::catalog::PlanTool::Coordination => {

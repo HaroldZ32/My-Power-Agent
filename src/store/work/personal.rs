@@ -12,7 +12,8 @@ pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
-pub(super) use requests::plans::{inquiry, perform};
+pub(super) use requests::plans::{inquiry, message, perform};
+pub(super) use requests::tool_with_capacity;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
@@ -15145,5 +15146,1074 @@ mod tests {
             &json!({"request_id": "e3-hold-clean-second", "attempt": 1, "reason": "service_interrupted"}),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn m68_e4_messages_order_questions_and_meeting_recovery() {
+        let mut s = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+        s.secretary(&json!({
+            "action": "profile",
+            "role": "secretary",
+            "profile": {"harness": "pi", "model": "fixture/sec"},
+            "version": 0
+        }))
+        .unwrap();
+        let page = list(&s.db, &json!({})).unwrap();
+        let actor = page["peer"]["address"]["id"].as_str().unwrap().to_owned();
+        let to = page["peer"]["address"].clone();
+        let fp = page["model"]["fingerprint"].clone();
+        let platform = json!({
+            "installed": ["pi"],
+            "sources": [{"harness": "pi", "kind": "host_login", "available": true}]
+        });
+
+        let open_turn = |db: &Connection, tid: &str, text: &str| {
+            begin(
+                db,
+                &json!({
+                    "action": "personal.send",
+                    "text": text,
+                    "request_id": tid,
+                    "to": to,
+                    "fingerprint": fp
+                }),
+            )
+            .unwrap();
+            launch(db, tid).unwrap();
+        };
+
+        let v0 = models::version(&s.db).unwrap();
+        models::write_model(
+            &s.db,
+            &json!({
+                "action": "create",
+                "version": v0,
+                "request_id": "e4-prof",
+                "profile_id": "pi-eng",
+                "name": "Pi Eng",
+                "harness": "pi",
+                "model": "fixture/eng"
+            }),
+        )
+        .unwrap();
+
+        for (id, nm) in [
+            ("7501", "Lead Lin"),
+            ("7502", "Dev Zhou"),
+            ("7503", "Dev Chen"),
+            ("7504", "Res Captain"),
+        ] {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: nm.into(),
+                token_hash: sha256_hex(&format!("tok-{id}")),
+                credentials_path: format!("/private/secret/creds-{id}.json"),
+            })
+            .unwrap();
+        }
+        s.execute_control(ControlCommand::CreateProject {
+            name: "alpha".into(),
+            location: "/private/repo/alpha".into(),
+            hub_git_path: "/private/hub/alpha.git".into(),
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::CreateProject {
+            name: "resproj".into(),
+            location: "/private/repo/resproj".into(),
+            hub_git_path: "/private/hub/resproj.git".into(),
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::HireAgent {
+            agent_id: "7504".into(),
+            project_name: "resproj".into(),
+            harness: "pi".into(),
+            is_leader: true,
+            role: "developer".into(),
+            model: Some("fixture/eng".into()),
+            sub_model: None,
+            workspace_path: "/private/repo/resproj".into(),
+            branch_name: "develop".into(),
+        })
+        .unwrap();
+
+        let work_write = |st: &mut Store, proj: &str, mut r: Value| -> Value {
+            let p = Store::query_project(&st.db, proj).unwrap().unwrap();
+            r["version"] = json!(Board::load(&st.db, &p).unwrap().version);
+            r["request_id"] = json!(mint_random_hex(8).unwrap());
+            st.work_control(WorkCommand::User {
+                project: proj.into(),
+                request: r,
+            })
+            .unwrap()
+            .value
+        };
+        work_write(&mut s, "alpha", json!({"action": "enable"}));
+        for id in ["7501", "7502", "7503"] {
+            work_write(
+                &mut s,
+                "alpha",
+                json!({"action": "join", "agent": id, "harness": "pi", "profile_id": "pi-eng", "revision": 1}),
+            );
+        }
+        work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "leader", "agent": "7501"}),
+        );
+        let root_goal = work_write(
+            &mut s,
+            "alpha",
+            json!({"action": "create", "outcome": "Auth Contract", "scope": "src", "acceptance": "tests", "write_paths": ["src/auth.rs"]}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let sub_ord = work_write(
+            &mut s,
+            "alpha",
+            json!({
+                "action": "create",
+                "parent": root_goal,
+                "owner": "7502",
+                "outcome": "Token Verifier",
+                "scope": "src",
+                "acceptance": "unit",
+                "write_paths": ["src/auth.rs"]
+            }),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let alpha_uid: String =
+            s.db.query_row(
+                "SELECT uid FROM project_instances WHERE project='alpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let approve_and_perform = |st: &mut Store,
+                                   turn_id: &str,
+                                   req_id: &str,
+                                   rev: i64|
+         -> Value {
+            let att = receipt(&st.db, turn_id).unwrap()["starts"]
+                .as_i64()
+                .unwrap_or(1);
+            finish(
+                &st.db,
+                &json!({"request_id": turn_id, "attempt": att, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                &st.db,
+                &json!({"action": "personal.decide", "id": req_id, "revision": rev, "decision": "approve"}),
+            )
+            .unwrap();
+            let tx = st.db.transaction().unwrap();
+            let out = requests::plans::perform(
+                &tx,
+                &json!({"id": req_id, "platform": platform, "resume": false}),
+                16,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            out.value
+        };
+
+        // 1. `chat_message` negative guards: self, own secretary, paid-reply hold, contrast negation!
+        open_turn(&s.db, "e4-msg-self", "发私信给 0 号");
+        let self_res = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-self",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {"recipient": "0", "text": "hello"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(self_res["state"], "unavailable");
+        assert_eq!(self_res["reason"], "duplicate_or_self_recipient");
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-msg-self", "attempt": 1, "answer": "blocked self"}),
+        )
+        .unwrap();
+
+        open_turn(&s.db, "e4-msg-sec", "发私信给秘书");
+        let sec_res = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-sec",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {"recipient": actor, "text": "hello"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(sec_res["state"], "unavailable");
+        assert_eq!(sec_res["reason"], "cannot_message_own_secretary");
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-msg-sec", "attempt": 1, "answer": "blocked own secretary"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "e4-msg-hold-paid",
+            "给 Dev Zhou 发私信提醒看单，仅投递，不要付费回复",
+        );
+        let paid_blocked = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-hold-paid",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {"project": "alpha", "recipient": "Dev Zhou", "text": "请留意工单", "immediate": true},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(paid_blocked["state"], "blocked_by_turn_intent");
+        let delivery_only_ok = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-hold-paid",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {"project": "alpha", "recipient": "Dev Zhou", "text": "请留意工单", "immediate": false},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(delivery_only_ok["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-msg-hold-paid", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": delivery_only_ok["request"], "revision": 1, "decision": "deny"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "e4-msg-contrast",
+            "不要发给 Dev Zhou，发私信给 Dev Chen 说今晚冻结合约",
+        );
+        let neg_zhou = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-contrast",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {"project": "alpha", "recipient": "Dev Zhou", "text": "今晚冻结合约"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(neg_zhou["state"], "blocked_by_turn_intent");
+
+        // Propose for Dev Chen, then test user `edit` changing recipient to `Lead Lin` (verifying conditional pinning)!
+        let plan_chen = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-contrast",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {
+                    "project": "alpha",
+                    "recipient": "Dev Chen",
+                    "order": sub_ord,
+                    "text": "请确认 Token Verifier 进度",
+                    "immediate": true
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(plan_chen["state"], "waiting");
+        let plan_chen_id = plan_chen["request"].as_str().unwrap().to_owned();
+        let chen_req = requests::get(&s.db, &plan_chen_id).unwrap();
+        assert_eq!(chen_req["effect"]["recipients"][0]["id"], "7503");
+
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-msg-contrast", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({
+                "action": "personal.decide",
+                "id": plan_chen_id,
+                "revision": 1,
+                "decision": "edit",
+                "text": "改发给 Lead Lin"
+            }),
+        )
+        .unwrap();
+        launch(&s.db, "e4-msg-contrast").unwrap();
+        let plan_lin = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-msg-contrast",
+                "actor": actor,
+                "attempt": 2,
+                "tool": "chat_message",
+                "args": {
+                    "project": "alpha",
+                    "recipient": "Lead Lin",
+                    "order": sub_ord,
+                    "text": "请确认 Token Verifier 进度",
+                    "immediate": true
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(plan_lin["state"], "waiting");
+        let plan_lin_id = plan_lin["request"].as_str().unwrap().to_owned();
+        let lin_req = requests::get(&s.db, &plan_lin_id).unwrap();
+        assert_eq!(lin_req["effect"]["recipients"][0]["id"], "7501");
+        assert_eq!(lin_req["replaces"], plan_chen_id);
+
+        // Put `sub_ord` into `WAITING` and insert a pending `human_questions` row BEFORE delivering the DM,
+        // proving DM delivery + DM reply NEVER marks WAITING orders or project questions answered!
+        {
+            let p = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+            let mut b = Board::load(&s.db, &p).unwrap();
+            let idx = b.index(&sub_ord).unwrap();
+            b.orders[idx].state = "WAITING".into();
+            b.orders[idx].note = "Use Ed25519 or HMAC?".into();
+            b.orders[idx].question_id = None;
+            b.orders[idx].version += 1;
+            b.orders[idx]
+                .attach_options(&json!({"options": ["Ed25519", "HMAC"], "multiple": false}))
+                .unwrap();
+            b.version += 1;
+            b.save(&s.db, "alpha").unwrap();
+            s.db.execute(
+                "INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,created_ms)
+                 VALUES('HQ-E4-1','alpha','7501','decision','Release v1 schema?',1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let stale_dm = approve_and_perform(&mut s, "e4-msg-contrast", &plan_lin_id, 2);
+        assert_eq!(stale_dm["state"], "replaced");
+        let plan_lin_fresh = stale_dm["replacement"].as_str().unwrap().to_owned();
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": plan_lin_fresh, "revision": 3, "decision": "approve"}),
+        )
+        .unwrap();
+        let tx = s.db.transaction().unwrap();
+        let dm_receipt = requests::plans::perform(
+            &tx,
+            &json!({"id": plan_lin_fresh, "platform": platform, "resume": false}),
+            16,
+        )
+        .unwrap()
+        .value;
+        tx.commit().unwrap();
+        assert_eq!(dm_receipt["state"], "done");
+        let dm_msg_id = dm_receipt["completed"][0]["message_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Zero standing `direct_permissions` rows created (`O49`)!
+        let standing_policies: i64 =
+            s.db.query_row("SELECT count(*) FROM direct_permissions", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(standing_policies, 0);
+
+        // User `"0"` sending a follow-up DM with `reply_to` MUST NOT consume or stamp `answered_ms`
+        // on the recipient's one-shot reply grant before `7501` actually replies!
+        let lead_addr = address::person(&s.db, "7501").unwrap().address;
+        s.direct_messages(
+            "0",
+            &json!({
+                "action": "send",
+                "to": [lead_addr],
+                "reply_to": dm_msg_id,
+                "text": "补充说明：重点看过期逻辑",
+                "request_id": "followup-user0"
+            }),
+        )
+        .unwrap();
+        let ans_after_self_followup: Option<i64> =
+            s.db.query_row(
+                "SELECT answered_ms FROM chat_inquiries WHERE message=?1",
+                [&dm_msg_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ans_after_self_followup, None,
+            "user-0 follow-up DM must not prematurely complete recipient reply grant"
+        );
+
+        // Configured mailbox capacity regression: `s` has `capacity = 16`, so 16 unread DMs on `7503`
+        // must reject preview via `s.secretary("personal.tool")`, whereas a Store with `capacity = 80`
+        // must accept previews above 64 unread DMs!
+        {
+            let chen_addr = address::person(&s.db, "7503").unwrap().address;
+            for idx in 0..16 {
+                s.direct_messages(
+                    "0",
+                    &json!({
+                        "action": "send",
+                        "to": [chen_addr],
+                        "text": format!("fill-{idx}"),
+                        "request_id": format!("fill-chen-{idx}")
+                    }),
+                )
+                .unwrap();
+            }
+            open_turn(&s.db, "e4-cap-16", "给 Dev Chen 发私信");
+            let cap16_res = s
+                .secretary(&json!({
+                    "action": "personal.tool",
+                    "request_id": "e4-cap-16",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {"project": "alpha", "recipient": "Dev Chen", "text": "over-16"},
+                    "platform": platform
+                }))
+                .unwrap()
+                .value;
+            assert_eq!(cap16_res["state"], "unavailable");
+            assert_eq!(cap16_res["reason"], "direct_mailbox_full");
+            let cap80_res = requests::tool_with_capacity(
+                &s.db,
+                &json!({
+                    "action": "personal.tool",
+                    "request_id": "e4-cap-16",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {"project": "alpha", "recipient": "Dev Chen", "text": "under-80"},
+                    "platform": platform
+                }),
+                80,
+            )
+            .unwrap();
+            assert_eq!(cap80_res["state"], "waiting");
+            finish(
+                &s.db,
+                &json!({"request_id": "e4-cap-16", "attempt": 1, "reason": "service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                &s.db,
+                &json!({"action": "personal.decide", "id": cap80_res["request"], "revision": 1, "decision": "deny"}),
+            )
+            .unwrap();
+        }
+
+        // Multiline message text (`\n`, `\t`), uninstalled recipient harness guard on `immediate=true`,
+        // delivery-only (`immediate=false`) blocking standing `/dm` auto-reply policies, and `direct_turns`
+        // attempt consumption tracking in `live_receipt_drift`:
+        {
+            open_turn(
+                &s.db,
+                "e4-no-harness",
+                "给 Dev Zhou 发多行私信并允许一次回复",
+            );
+            let no_h = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e4-no-harness",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {
+                        "project": "alpha",
+                        "recipient": "Dev Zhou",
+                        "text": "第一行说明\n第二行检查项\tOK",
+                        "immediate": true
+                    },
+                    "platform": {"installed": [], "sources": []}
+                }),
+            )
+            .unwrap();
+            assert_eq!(no_h["state"], "unavailable");
+            assert_eq!(no_h["reason"], "recipient_harness_unavailable");
+
+            // Delivery-only multiline message (`immediate: false`) succeeds and inserts `chat_inquiries(deadline=0)`
+            // so even an active standing `direct_permissions` policy cannot schedule a paid reply!
+            let zhou_contact = address::person(&s.db, "7502").unwrap();
+            let pol_prev = s
+                .direct_messages(
+                    "0",
+                    &json!({
+                        "action": "policy.preview",
+                        "to": zhou_contact.address,
+                        "from": address::person(&s.db, "0").unwrap().address,
+                        "project": "alpha"
+                    }),
+                )
+                .unwrap()
+                .value;
+            s.direct_messages(
+                "0",
+                &json!({
+                    "action": "policy.set",
+                    "to": zhou_contact.address,
+                    "from": address::person(&s.db, "0").unwrap().address,
+                    "project": "alpha",
+                    "scope": pol_prev["scope"],
+                    "version": pol_prev["version"],
+                    "budget": 3,
+                    "seconds": 600,
+                    "request_id": "e4-zhou-standing-pol"
+                }),
+            )
+            .unwrap();
+
+            // Claim `7501`'s authorized one-shot reply run in `direct_turns` BEFORE `7501` sends any reply:
+            // `live_receipt_drift` must report `reply_grant_used == true` and `reply_attempt_recorded == true`
+            // while `reply_received == false`!
+            let claimed_7501 = direct::dialogue::next(&s.db, None).unwrap();
+            assert_eq!(claimed_7501["owner"], "7501");
+            let pre_reply_drift =
+                requests::plans::live_receipt_drift_by_id(&s.db, &plan_lin_fresh).unwrap();
+            assert_eq!(pre_reply_drift["reply_grant_used"], true);
+            assert_eq!(pre_reply_drift["reply_attempt_recorded"], true);
+            assert_eq!(pre_reply_drift["reply_received"], false);
+            s.db.execute(
+                "UPDATE direct_turns SET status='done' WHERE id=?1",
+                [claimed_7501["run"].as_str().unwrap()],
+            )
+            .unwrap();
+
+            let deliv_only_plan = requests::tool(
+                &s.db,
+                &json!({
+                    "request_id": "e4-no-harness",
+                    "actor": actor,
+                    "attempt": 1,
+                    "tool": "chat_message",
+                    "args": {
+                        "project": "alpha",
+                        "recipient": "Dev Zhou",
+                        "text": "第一行说明\n第二行检查项\tOK",
+                        "immediate": false
+                    },
+                    "platform": platform
+                }),
+            )
+            .unwrap();
+            assert_eq!(deliv_only_plan["state"], "waiting");
+            let deliv_only_id = deliv_only_plan["request"].as_str().unwrap().to_owned();
+            let deliv_only_rec = approve_and_perform(&mut s, "e4-no-harness", &deliv_only_id, 1);
+            assert_eq!(deliv_only_rec["state"], "done");
+            // Scheduler MUST NOT claim this delivery-only message under the standing policy!
+            let scheduled = direct::dialogue::next(&s.db, None).unwrap();
+            assert!(
+                scheduled.is_null(),
+                "delivery-only chat_message must never consume standing direct_permissions: {scheduled}"
+            );
+            let cur_pol_ver = pol_prev["version"].as_i64().unwrap() + 1;
+            s.direct_messages(
+                "0",
+                &json!({
+                    "action": "policy.revoke",
+                    "to": zhou_contact.address,
+                    "version": cur_pol_ver,
+                    "request_id": "e4-zhou-standing-revoke"
+                }),
+            )
+            .unwrap();
+        }
+
+        // Recipient `7501` reads & replies with private DM text `"PRIVATE-DM-SECRET-7501"`:
+        s.direct_messages(
+            "7501",
+            &json!({"action": "ack", "message_id": dm_msg_id, "request_id": "ack-7501"}),
+        )
+        .unwrap();
+        let human0_addr = address::person(&s.db, "0").unwrap().address;
+        s.direct_messages(
+            "7501",
+            &json!({
+                "action": "send",
+                "to": [human0_addr],
+                "reply_to": dm_msg_id,
+                "text": "PRIVATE-DM-SECRET-7501",
+                "request_id": "reply-7501"
+            }),
+        )
+        .unwrap();
+
+        // Privacy invariant (`O49`): private 1-on-1 DM reply body NEVER enters `personal_turns`,
+        // user `"0"`'s unread count in `/dm` is 1, and `chat_follow(action="status")` reports
+        // `delivery_state`, `recipients_read`, `reply_received`, and `business_resolved: false` separately!
+        let turns_dump: Vec<String> = {
+            let mut st = s.db.prepare("SELECT body FROM personal_turns").unwrap();
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(std::result::Result::unwrap).collect()
+        };
+        assert!(
+            turns_dump
+                .iter()
+                .all(|b| !b.contains("PRIVATE-DM-SECRET-7501")),
+            "private 1-on-1 /dm reply body leaked into personal_turns"
+        );
+        let human0_unread = direct::unread_count(&s.db, &human0_addr.identity).unwrap();
+        assert_eq!(human0_unread, 1);
+
+        open_turn(&s.db, "e4-follow-dm", "查看刚才那条私信的状态");
+        let dm_status = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-follow-dm",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_follow",
+                "args": {"action": "status", "request": plan_lin_fresh},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert!(!dm_status.to_string().contains("PRIVATE-DM-SECRET-7501"));
+        assert_eq!(dm_status["live_status"]["delivery_state"], "delivered");
+        assert_eq!(dm_status["live_status"]["recipients_read"], 1);
+        assert_eq!(dm_status["live_status"]["reply_received"], true);
+        assert_eq!(dm_status["live_status"]["reply_count"], 1);
+        assert_eq!(dm_status["live_status"]["reply_grant_used"], true);
+        assert_eq!(dm_status["live_status"]["business_resolved"], false);
+        assert_eq!(
+            dm_status["live_status"]["referenced_order_state"],
+            "WAITING"
+        );
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-follow-dm", "attempt": 1, "answer": "delivered & replied, order still waiting"}),
+        )
+        .unwrap();
+
+        // Verify `sub_ord` is STILL `WAITING` and `HQ-E4-1` is STILL `pending`!
+        let p_check = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+        let b_check = Board::load(&s.db, &p_check).unwrap();
+        assert_eq!(
+            b_check.orders[b_check.index(&sub_ord).unwrap()].state,
+            "WAITING"
+        );
+        let hq_st: String =
+            s.db.query_row(
+                "SELECT status FROM human_questions WHERE id='HQ-E4-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hq_st, "pending");
+
+        // 2. Shared resident project channel message (`audience="project"`):
+        open_turn(
+            &s.db,
+            "e4-proj-msg",
+            "往 resproj 工程频道发条通知：今晚维护窗口",
+        );
+        let proj_msg_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-proj-msg",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_message",
+                "args": {"audience": "project", "project": "resproj", "text": "今晚维护窗口"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(proj_msg_plan["state"], "waiting");
+        let proj_msg_id = proj_msg_plan["request"].as_str().unwrap().to_owned();
+        let proj_msg_rec = approve_and_perform(&mut s, "e4-proj-msg", &proj_msg_id, 1);
+        assert_eq!(proj_msg_rec["state"], "done");
+        assert_eq!(proj_msg_rec["completed"][0]["audience"], "project");
+        assert_eq!(proj_msg_rec["completed"][0]["recipient"], "7504");
+
+        // 3. `chat_meeting` (`O36` & `O37`): policy, open, retry, resume, cancel -> seat leave -> reopen, stale takeover after amend, takeover!
+        open_turn(
+            &s.db,
+            "e4-mtg-policy",
+            "把 alpha 的会议策略改成最多 4 轮、上限 40 次调用",
+        );
+        let pol_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-policy",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {"action": "policy", "project": "alpha", "max_rounds": 4, "max_calls": 40},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(pol_plan["state"], "waiting");
+        let pol_req_id = pol_plan["request"].as_str().unwrap().to_owned();
+        let pol_rec = approve_and_perform(&mut s, "e4-mtg-policy", &pol_req_id, 1);
+        assert_eq!(pol_rec["result"]["policy"]["max_rounds"], 4);
+        assert_eq!(pol_rec["result"]["policy"]["max_calls"], 40);
+
+        // Unchanged policy returns `meeting_policy_unchanged`:
+        open_turn(&s.db, "e4-mtg-pol-same", "把 alpha 会议轮数设为 4");
+        let pol_same = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-pol-same",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {"action": "policy", "project": "alpha", "max_rounds": 4},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(pol_same["state"], "unavailable");
+        assert_eq!(pol_same["reason"], "meeting_policy_unchanged");
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-mtg-pol-same", "attempt": 1, "answer": "policy unchanged"}),
+        )
+        .unwrap();
+
+        // Open requirement meeting with frozen participants `[Lead Lin, Dev Zhou]`:
+        open_turn(
+            &s.db,
+            "e4-mtg-open",
+            "为 Auth Contract 发起会议讨论签名算法",
+        );
+        let open_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-open",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {
+                    "action": "open",
+                    "project": "alpha",
+                    "goal": "Auth Contract",
+                    "topic": "Signing Scheme",
+                    "question": "Ed25519 or ECDSA?",
+                    "impact": "Affects token wire format",
+                    "options": ["Ed25519", "ECDSA"],
+                    "participants": ["Lead Lin", "Dev Zhou"]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(open_plan["state"], "waiting");
+        let open_req_id = open_plan["request"].as_str().unwrap().to_owned();
+        let open_rec = approve_and_perform(&mut s, "e4-mtg-open", &open_req_id, 1);
+        let mtg_1 = open_rec["result"]["meeting"].as_str().unwrap().to_owned();
+        assert_eq!(open_rec["result"]["phase"], "PREPARING");
+        assert_eq!(
+            open_rec["result"]["next_responsible"]["role"],
+            "participants"
+        );
+
+        // `resume` when installed hosts lack `"pi"` -> `meeting_participant_unavailable`; when `"pi"` present -> succeeds!
+        open_turn(&s.db, "e4-mtg-resume", "恢复 alpha 的 Signing Scheme 会议");
+        let resume_no_host = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-resume",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {"action": "resume", "project": "alpha", "meeting": "Signing Scheme"},
+                "platform": {"installed": [], "sources": []}
+            }),
+        )
+        .unwrap();
+        assert_eq!(resume_no_host["state"], "unavailable");
+        assert_eq!(resume_no_host["reason"], "meeting_participant_unavailable");
+
+        let resume_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-resume",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {"action": "resume", "project": "alpha", "meeting": "Signing Scheme"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(resume_plan["state"], "waiting");
+        let resume_req_id = resume_plan["request"].as_str().unwrap().to_owned();
+        let resume_rec = approve_and_perform(&mut s, "e4-mtg-resume", &resume_req_id, 1);
+        assert_eq!(resume_rec["result"]["phase"], "PREPARING");
+
+        // Simulate a failed participant cell run `MR-FAIL-7502` on `mtg_1`, verify `chat_lookup(view="meetings")`
+        // exposes `failed_runs` & `policy` (without `"display_names"` or `"invitation"`), and test `retry` auto-selection!
+        {
+            let raw_m: String =
+                s.db.query_row(
+                    "SELECT body FROM requirement_meetings WHERE uid=?1 AND id=?2",
+                    params![alpha_uid, mtg_1],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut m_val: Value = serde_json::from_str(&raw_m).unwrap();
+            for cell in m_val["cells"].as_array_mut().unwrap() {
+                if cell["agent"] == "7502" {
+                    cell["failed"] = json!("MR-FAIL-7502");
+                }
+            }
+            s.db.execute(
+                "UPDATE requirement_meetings SET body=?1 WHERE uid=?2 AND id=?3",
+                params![m_val.to_string(), alpha_uid, mtg_1],
+            )
+            .unwrap();
+        }
+
+        open_turn(&s.db, "e4-mtg-lookup", "查看 alpha 的会议情况");
+        let look_wait = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-lookup",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_lookup",
+                "args": {"view": "meetings", "project": "alpha"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(look_wait["state"], "waiting");
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-mtg-lookup", "attempt": 1, "reason": "service_interrupted"}),
+        )
+        .unwrap();
+        let look_dec = requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": look_wait["request"], "revision": 1, "decision": "once"}),
+        )
+        .unwrap();
+        let look_cont = &look_dec["resume"]["continuation"];
+        let look_str = look_cont.to_string();
+        assert!(!look_str.contains("display_names") && !look_str.contains("invitation"));
+        assert_eq!(look_cont["policy"]["max_rounds"], 4);
+        assert_eq!(
+            look_cont["items"][0]["failed_runs"][0]["run"],
+            "MR-FAIL-7502"
+        );
+        launch(&s.db, "e4-mtg-lookup").unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id": "e4-mtg-lookup", "attempt": 2, "answer": "inspected failed run"}),
+        )
+        .unwrap();
+
+        open_turn(
+            &s.db,
+            "e4-mtg-retry",
+            "重试 Signing Scheme 会议里失败的参会运行",
+        );
+        let retry_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-retry",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {"action": "retry", "project": "alpha", "meeting": "Signing Scheme"},
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(retry_plan["state"], "waiting");
+        let retry_req_id = retry_plan["request"].as_str().unwrap().to_owned();
+        let retry_req = requests::get(&s.db, &retry_req_id).unwrap();
+        assert_eq!(retry_req["effect"]["input"]["run"], "MR-FAIL-7502");
+        let retry_rec = approve_and_perform(&mut s, "e4-mtg-retry", &retry_req_id, 1);
+        assert_eq!(retry_rec["result"]["phase"], "PREPARING");
+
+        // Cancel `sub_ord` first so `7502` has no open subtask, then have `7502` leave `alpha` (`appointment_changed` cancels `mtg_1` unresolved!),
+        // verifying `reopen` does NOT panic when `7502` is absent from `b.seats` and creates replacement `mtg_2` with `[7501, 7503]`!
+        work_write(&mut s, "alpha", json!({"action": "cancel", "id": sub_ord}));
+        work_write(&mut s, "alpha", json!({"action": "leave", "agent": "7502"}));
+        let mtg_1_after_leave = meetings::chat::meeting_summary(&s.db, &alpha_uid, &mtg_1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mtg_1_after_leave["phase"], "CANCELLED");
+
+        open_turn(
+            &s.db,
+            "e4-mtg-reopen",
+            "重开 Signing Scheme 会议，参会人改为 Lead Lin 和 Dev Chen",
+        );
+        let reopen_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-reopen",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {
+                    "action": "reopen",
+                    "project": "alpha",
+                    "meeting": "Signing Scheme",
+                    "participants": ["Lead Lin", "Dev Chen"]
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(reopen_plan["state"], "waiting");
+        let reopen_req_id = reopen_plan["request"].as_str().unwrap().to_owned();
+        let reopen_rec = approve_and_perform(&mut s, "e4-mtg-reopen", &reopen_req_id, 1);
+        let mtg_2 = reopen_rec["result"]["meeting"].as_str().unwrap().to_owned();
+        assert_ne!(mtg_2, mtg_1);
+        assert_eq!(reopen_rec["result"]["previous_meeting"], mtg_1);
+        assert_eq!(reopen_rec["result"]["phase"], "PREPARING");
+        let mtg_1_redirected = meetings::chat::meeting_summary(&s.db, &alpha_uid, &mtg_1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mtg_1_redirected["redirect"], mtg_2);
+
+        // `speak` in `mtg_2`:
+        open_turn(
+            &s.db,
+            "e4-mtg-speak",
+            "在 Signing Scheme 会议补充发言：优先考虑硬件密钥兼容",
+        );
+        let speak_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-speak",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {
+                    "action": "speak",
+                    "project": "alpha",
+                    "meeting": mtg_2,
+                    "text": "优先考虑硬件密钥兼容",
+                    "speak_kind": "comment"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(speak_plan["state"], "waiting");
+        let speak_req_id = speak_plan["request"].as_str().unwrap().to_owned();
+        let speak_rec = approve_and_perform(&mut s, "e4-mtg-speak", &speak_req_id, 1);
+        assert_eq!(speak_rec["result"]["meeting"], mtg_2);
+
+        // Propose `takeover` on `mtg_2` while `automatic` is temporarily enabled so releasing `root_goal`
+        // reports `eligible == true` and `cost_bound.paid_runs == true`, then concurrently `amend` `mtg_2`'s
+        // question before approval so the stale `takeover` is replaced (`state == "replaced"`):
+        work_write(&mut s, "alpha", json!({"action": "automatic", "on": true}));
+        open_turn(
+            &s.db,
+            "e4-mtg-takeover",
+            "直接接管并裁定 Signing Scheme 会议采用 Ed25519",
+        );
+        let take_plan = requests::tool(
+            &s.db,
+            &json!({
+                "request_id": "e4-mtg-takeover",
+                "actor": actor,
+                "attempt": 1,
+                "tool": "chat_meeting",
+                "args": {
+                    "action": "takeover",
+                    "project": "alpha",
+                    "meeting": mtg_2,
+                    "conclusion": "Adopt Ed25519",
+                    "basis": "Deterministic signatures and compact keys",
+                    "conditions": "Pin RFC 8032 test vectors"
+                },
+                "platform": platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(take_plan["state"], "waiting");
+        let take_req_1 = take_plan["request"].as_str().unwrap().to_owned();
+        let take_req_1_doc = requests::get(&s.db, &take_req_1).unwrap();
+        assert_eq!(take_req_1_doc["effect"]["review"]["eligible"], true);
+        assert_eq!(take_req_1_doc["envelope"]["cost_bound"]["paid_runs"], true);
+        work_write(&mut s, "alpha", json!({"action": "automatic", "on": false}));
+
+        // Concurrently amend `mtg_2`'s question via user-0 work API:
+        let mtg_2_before = meetings::chat::inspectable_meetings(&s.db, &alpha_uid)
+            .unwrap()
+            .into_iter()
+            .find(|m| m["id"] == mtg_2)
+            .unwrap();
+        work_write(
+            &mut s,
+            "alpha",
+            json!({
+                "action": "meeting.amend",
+                "expected_instance": alpha_uid,
+                "meeting_id": mtg_2,
+                "question_id": mtg_2_before["question"]["question_id"],
+                "revision": mtg_2_before["question"]["revision"],
+                "question": "Ed25519 or Passkey WebAuthn?",
+                "impact": "Hardware token compatibility",
+                "options": ["Ed25519", "WebAuthn"]
+            }),
+        );
+
+        let stale_take_out = approve_and_perform(&mut s, "e4-mtg-takeover", &take_req_1, 1);
+        assert_eq!(stale_take_out["state"], "replaced");
+        let take_req_2 = stale_take_out["replacement"].as_str().unwrap().to_owned();
+        // Meeting `mtg_2` was NOT closed by the stale approval!
+        let mtg_2_mid = meetings::chat::meeting_summary(&s.db, &alpha_uid, &mtg_2)
+            .unwrap()
+            .unwrap();
+        assert_ne!(mtg_2_mid["phase"], "CLOSED");
+        assert_eq!(mtg_2_mid["question_revision"], 2);
+
+        // Approve the refreshed replacement `takeover` (revision 2):
+        requests::decide(
+            &s.db,
+            &json!({"action": "personal.decide", "id": take_req_2, "revision": 2, "decision": "approve"}),
+        )
+        .unwrap();
+        let tx = s.db.transaction().unwrap();
+        let final_take = requests::plans::perform(
+            &tx,
+            &json!({"id": take_req_2, "platform": platform, "resume": false}),
+            16,
+        )
+        .unwrap()
+        .value;
+        tx.commit().unwrap();
+        assert_eq!(final_take["state"], "done");
+        assert_eq!(final_take["result"]["phase"], "CLOSED");
+        assert_eq!(final_take["result"]["next_responsible"]["role"], "leader");
+        let p_end = Store::query_project(&s.db, "alpha").unwrap().unwrap();
+        let b_end = Board::load(&s.db, &p_end).unwrap();
+        let root_end = &b_end.orders[b_end.index(&root_goal).unwrap()];
+        assert!(root_end.meeting_waits.is_empty());
+        assert_eq!(root_end.decisions.len(), 1);
+        assert_eq!(root_end.decisions[0]["conclusion"], "Adopt Ed25519");
     }
 }

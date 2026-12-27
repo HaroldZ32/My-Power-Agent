@@ -159,7 +159,7 @@ pub(in crate::store::work) fn respond(
 ) -> Result<bool> {
     let row=db.query_row("SELECT q.body->'effect',q.turn,d.thread_id FROM chat_inquiries i
         JOIN chat_sessions s ON s.session=i.session JOIN chat_requests q ON q.id=i.request AND q.session=i.session
-        JOIN direct_envelopes d ON d.seq=i.seq WHERE i.message=? AND i.answered_ms IS NULL",
+        JOIN direct_envelopes d ON d.seq=i.seq WHERE i.message=? AND i.answered_ms IS NULL AND q.body->>'tool'='chat_inquiry'",
         [key],|r| Ok((stored_json(r.get(0)?)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
     let Some((effect, turn, thread)) = row else {
         return Ok(false);

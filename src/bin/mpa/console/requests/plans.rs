@@ -7,6 +7,7 @@ mod goal;
 mod group;
 mod inquiry;
 mod meeting;
+mod message;
 mod model_config;
 mod order;
 mod person;
@@ -189,6 +190,7 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 fn effects(e: &Value, lines: &mut Vec<String>) {
     match text(&e["kind"]) {
         "inquiry" => inquiry::review(e, lines),
+        "message" => message::review(e, lines),
         "meeting" => meeting::review(e, lines),
         "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
         "delivery" => delivery::review(e, lines),
@@ -374,6 +376,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
             "person" => lines.push(person::receipt(item)),
             "project" => lines.push(project::receipt(item)),
             "inquiry" => lines.push(inquiry::receipt(item)),
+            "message" => lines.push(message::receipt(item)),
             "meeting" => lines.push(meeting::receipt(item)),
             "coordination" => lines.push(coordination::result(item)),
             "assignment" => lines.push(assignment::receipt(item)),

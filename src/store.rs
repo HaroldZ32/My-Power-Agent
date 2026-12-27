@@ -3708,101 +3708,17 @@ impl Store {
                 request_id,
                 payload,
             } => {
-                validate_project_name(&project_name)?;
-                if request_id.is_empty() || request_id.len() > 128 {
-                    return invalid("invalid_request_id");
-                }
-                let content = payload.to_string();
-                if content.len() > 32 * 1024 {
-                    return invalid("invalid_payload");
-                }
                 let tx = self.db.transaction()?;
-                let proj = Self::query_project(&tx, &project_name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                if proj.status == "deleted" {
-                    return conflict("project_deleted");
-                }
-                if proj.status == "aborted" {
-                    return conflict("project_aborted");
-                }
-                let Some(leader_id) = proj.leader_id.clone() else {
-                    return conflict("no_active_leader");
-                };
-                let prior = tx
-                    .query_row(
-                        "SELECT s.id, s.destination, s.payload, s.project_name,
-                                (SELECT m.id FROM messages m WHERE m.submission = s.id AND m.recipient = s.destination ORDER BY m.id LIMIT 1)
-                         FROM submissions s
-                         WHERE s.sender = '0' AND s.request_id = ?1",
-                        [&request_id],
-                        |r| {
-                            Ok((
-                                r.get::<_, i64>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                                r.get::<_, Option<i64>>(4)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                if let Some((sub_id, prev_dest, prev_payload, prev_proj, prev_msg_id)) = prior {
-                    if prev_proj.as_deref() != Some(project_name.as_str())
-                        || prev_dest != leader_id
-                        || prev_payload != content
-                    {
-                        return conflict("request_id_conflict");
-                    }
-                    return Ok(ControlOutcome::plain(json!({
-                        "submission_id": sub_id,
-                        "message_id": prev_msg_id,
-                        "sender": "0",
-                        "recipient": prev_dest,
-                        "project_name": project_name,
-                    })));
-                }
-                let full: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND read_ms IS NULL LIMIT 1 OFFSET ?2)",
-                    params![leader_id, self.capacity - 1],
-                    |r| r.get(0),
+                let out = Self::send_human_message_tx(
+                    &tx,
+                    self.capacity,
+                    &project_name,
+                    None,
+                    &request_id,
+                    &payload,
                 )?;
-                if full {
-                    return conflict(&format!("inbox_full:{leader_id}"));
-                }
-                let now = now_ms();
-                tx.execute(
-                    "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
-                     VALUES ('0', ?1, ?2, ?3, NULL, NULL, ?4, ?5)",
-                    params![request_id, leader_id, content, now, project_name],
-                )?;
-                let submission_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO messages(submission, recipient) VALUES (?1, ?2)",
-                    params![submission_id, leader_id],
-                )?;
-                let msg_id = tx.last_insert_rowid();
                 tx.commit()?;
-                Ok(ControlOutcome {
-                    value: json!({
-                        "submission_id": submission_id,
-                        "message_id": msg_id,
-                        "sender": "0",
-                        "recipient": leader_id,
-                        "project_name": project_name,
-                    }),
-                    wake: Some((Wake::Mail, vec![leader_id.clone()])),
-                    events: vec![StoreEvent {
-                        project_name,
-                        kind: "human_message".into(),
-                        agent_id: Some(leader_id),
-                        payload: json!({
-                            "submission_id": submission_id,
-                            "message_id": msg_id,
-                            "sender": "0",
-                            "payload": payload,
-                        }),
-                    }],
-                })
+                Ok(out)
             }
             ControlCommand::ListQuestions {
                 project_name,
@@ -4632,6 +4548,112 @@ impl Store {
                 Ok(ControlOutcome::plain(json!({"step": val})))
             }
         }
+    }
+
+    pub(in crate::store) fn send_human_message_tx(
+        tx: &rusqlite::Transaction<'_>,
+        capacity: i64,
+        project_name: &str,
+        expected_instance: Option<&str>,
+        request_id: &str,
+        payload: &Value,
+    ) -> Result<ControlOutcome> {
+        validate_project_name(project_name)?;
+        if request_id.is_empty() || request_id.len() > 128 {
+            return invalid("invalid_request_id");
+        }
+        let content = payload.to_string();
+        if content.len() > 32 * 1024 {
+            return invalid("invalid_payload");
+        }
+        let proj = Self::query_project(tx, project_name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        if proj.status == "deleted" {
+            return conflict("project_deleted");
+        }
+        if proj.status == "aborted" {
+            return conflict("project_aborted");
+        }
+        if let Some(want_uid) = expected_instance {
+            Self::require_current_project(tx, project_name, want_uid)?;
+        }
+        let Some(leader_id) = proj.leader_id.clone() else {
+            return conflict("no_active_leader");
+        };
+        let prior = tx
+            .query_row(
+                "SELECT s.id, s.destination, s.payload, s.project_name,
+                        (SELECT m.id FROM messages m WHERE m.submission = s.id AND m.recipient = s.destination ORDER BY m.id LIMIT 1)
+                 FROM submissions s
+                 WHERE s.sender = '0' AND s.request_id = ?1",
+                [request_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((sub_id, prev_dest, prev_payload, prev_proj, prev_msg_id)) = prior {
+            if prev_proj.as_deref() != Some(project_name)
+                || prev_dest != leader_id
+                || prev_payload != content
+            {
+                return conflict("request_id_conflict");
+            }
+            return Ok(ControlOutcome::plain(json!({
+                "submission_id": sub_id,
+                "message_id": prev_msg_id,
+                "sender": "0",
+                "recipient": prev_dest,
+                "project_name": project_name,
+            })));
+        }
+        let full: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND read_ms IS NULL LIMIT 1 OFFSET ?2)",
+            params![leader_id, capacity - 1],
+            |r| r.get(0),
+        )?;
+        if full {
+            return conflict(&format!("inbox_full:{leader_id}"));
+        }
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
+             VALUES ('0', ?1, ?2, ?3, NULL, NULL, ?4, ?5)",
+            params![request_id, leader_id, content, now, project_name],
+        )?;
+        let submission_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO messages(submission, recipient) VALUES (?1, ?2)",
+            params![submission_id, leader_id],
+        )?;
+        let msg_id = tx.last_insert_rowid();
+        Ok(ControlOutcome {
+            value: json!({
+                "submission_id": submission_id,
+                "message_id": msg_id,
+                "sender": "0",
+                "recipient": leader_id,
+                "project_name": project_name,
+            }),
+            wake: Some((Wake::Mail, vec![leader_id.clone()])),
+            events: vec![StoreEvent {
+                project_name: project_name.to_owned(),
+                kind: "human_message".into(),
+                agent_id: Some(leader_id),
+                payload: json!({
+                    "submission_id": submission_id,
+                    "message_id": msg_id,
+                    "sender": "0",
+                    "payload": payload,
+                }),
+            }],
+        })
     }
 
     fn query_agent(conn: &Connection, id: &str) -> Result<Option<AgentRecord>> {
