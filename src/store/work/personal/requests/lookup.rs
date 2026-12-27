@@ -481,11 +481,14 @@ impl Call<'_> {
                 }
             }
             if perm.is_none() && !(self.secretary() && secretary_direct_view(topic)) {
+                if governed {
+                    return self.ask("permission", &resource, governance::permission(self.args)?);
+                }
                 return self.ask(
                     "permission",
                     &resource,
-                    json!({"session_allowed":!governed && !matches!(topic,"coordination"|"reports"),"minutes":15,
-                    "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else if governed {6} else {24},"runs":0}),
+                    json!({"session_allowed":!matches!(topic,"coordination"|"reports"),"minutes":15,
+                    "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else {24},"runs":0}),
                 );
             }
         }
@@ -4194,7 +4197,11 @@ pub(super) fn fresh_for_turn(
             let ver = if view == "people" {
                 people_directory_version(db, &roster_observation(&snap), &groups)?
             } else {
-                people_directory_version(db, snap["observation"].as_str().unwrap_or_default(), &groups)?
+                people_directory_version(
+                    db,
+                    snap["observation"].as_str().unwrap_or_default(),
+                    &groups,
+                )?
             };
             Ok(result["version"] == ver)
         }
@@ -4225,9 +4232,6 @@ pub(super) fn fresh_for_turn(
             if project_ref(db, name, uid).is_err() || !result["data_version"].is_string() {
                 return Ok(false);
             }
-            if view == "tracking" {
-                return Ok(result["data_version"] == tracking_version(db, name, uid)?.0);
-            }
             if view == "decisions" {
                 return Ok(result["data_version"] == decisions_fingerprint(db, name, uid)?);
             }
@@ -4236,6 +4240,12 @@ pub(super) fn fresh_for_turn(
             };
             let board = Board::load(db, &p)?;
             let current = match view {
+                "tracking" => {
+                    if result["version"] != board.version || result["project_status"] != p.status {
+                        return Ok(false);
+                    }
+                    tracking_version(db, name, uid)?.0
+                }
                 v if governance::supports(v) => governance::fingerprint(db, uid, board.version)?,
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
                 "grants" => grants_fingerprint(db, uid, board.version, board.automatic)?,

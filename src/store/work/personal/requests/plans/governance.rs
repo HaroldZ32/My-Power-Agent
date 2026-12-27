@@ -121,6 +121,18 @@ fn local_text(v: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+fn checked_text(v: &Value) -> Result<Value> {
+    let text = local_text(v)?;
+    if &text != v
+        || text
+            .as_str()
+            .is_none_or(|s| s.chars().any(|c| c != '\n' && people::unsafe_char(c)))
+    {
+        return invalid("private_field");
+    }
+    Ok(text)
+}
+
 fn proposal(call: &Call<'_>) -> Result<Value> {
     let db = call.db;
     let a = call.args;
@@ -229,11 +241,20 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
                 if !matches!(k, "title" | "content" | "tests") {
                     return invalid("private_field");
                 }
-                let value = local_text(&doc["entry"][k])?;
-                if value != doc["entry"][k] {
-                    return invalid("private_field");
-                }
-                review[k] = value;
+                review[k] = checked_text(&doc["entry"][k])?;
+            }
+        } else if action == "kb_approve" {
+            // An approval publishes the entire entry, including its scope.
+            // Never sign off on a field hidden by local path redaction.
+            for (k, value) in doc["entry"]
+                .as_object()
+                .ok_or_else(|| Error::Request("invalid_knowledge_entry".into()))?
+            {
+                review[k] = if let Some(values) = value.as_array() {
+                    Value::Array(values.iter().map(checked_text).collect::<Result<_>>()?)
+                } else {
+                    checked_text(value)?
+                };
             }
         } else {
             for k in ["content", "basis", "tests", "applies_to"] {
@@ -281,11 +302,18 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
     if action == "issue_deliver" {
         review["release"] = preview["release"].clone();
     }
-    Ok(
-        json!({"kind":"governance","action":action,"target":target,"counterpart":counterpart,
+    let mut effect = json!({"kind":"governance","action":action,"target":target,"counterpart":counterpart,
         "relation":link,"before":before,"review":review,"input":cmd,"expected":expected,
-        "execution_impact":{"may_trigger_paid_runs":may_run,"new_execution_grant":false}}),
-    )
+        "execution_impact":{"may_trigger_paid_runs":may_run,"new_execution_grant":false}});
+    if matches!(action, "kb_seed" | "kb_approve") {
+        // The savepoint has rolled back. Only existing document revisions
+        // belong in the review, never the random ID of a new seed.
+        let changes = knowledge::publication_changes(db, uid, a["id"].as_str(), &preview["entry"])?;
+        if !changes.is_empty() {
+            effect["publication_changes"] = json!(changes);
+        }
+    }
+    Ok(effect)
 }
 
 pub(super) fn preview(call: &Call<'_>, prior: &Value) -> Result<Preview> {

@@ -68,6 +68,10 @@ fn lookup(s: &mut Store, args: Value) -> Value {
     let r = requests::get(&s.db, ticket["request"].as_str().unwrap()).unwrap();
     assert_eq!(r["kind"], "permission");
     assert_eq!(r["session_allowed"], false);
+    assert_eq!(r["max_items"], 6);
+    for k in ["object_id", "relation", "knowledge_state", "query"] {
+        assert_eq!(r["read_filters"][k], args[k]);
+    }
     assert_eq!(decide(s, &r, "once")["state"], "allowed_once");
     let t = launch(&s.db, &key).unwrap();
     finish(&s.db, &json!({"request_id":key,"answer":"checked"})).unwrap();
@@ -199,13 +203,89 @@ fn e6_knowledge_requires_active_export_and_rechecks_revision() {
 }
 
 #[test]
+fn e6_publication_review_lists_all_fields_and_lost_contract_exports() {
+    let mut s = fixture();
+    let uid = knowledge::uid(&s.db, "provider").unwrap();
+    let grant = approve(&mut s, grant_args());
+    let link = &grant["object_id"];
+    let mut entry = json!({"kind":"contract","title":"Gateway","modules":["gateway"],
+        "applies_to":"v1","content":"first edition","basis":"project evidence"});
+    let first = approve(
+        &mut s,
+        json!({"project":"provider","action":"kb_seed","entry":entry}),
+    );
+    let id = &first["object_id"];
+    approve(
+        &mut s,
+        json!({"project":"provider","action":"relation_publish","id":id,
+        "relation":link,"revision":1,"fields":["title"]}),
+    );
+    let exports =
+        json!({"view":"project_knowledge","project":"caller","relation":link,"query":"Gateway"});
+    let change =
+        json!({"id":id,"revision":1,"from":"ACTIVE","to":"NEEDS_REVIEW","exports_unavailable":1});
+    entry["applies_to"] = json!("v2");
+    entry["paths"] = json!(["src/lib.rs"]);
+    entry["source"] = json!("colleague review");
+    entry["alternatives"] = json!("other options");
+    let seed = pending(
+        &s,
+        json!({"project":"provider","action":"kb_seed","entry":entry}),
+    );
+    assert_eq!(seed["effect"]["publication_changes"], json!([change]));
+    decide(&mut s, &seed, "deny");
+    let revised = pending(
+        &s,
+        json!({"project":"provider","action":"kb_seed","entry":entry,
+        "id":id,"base":1}),
+    );
+    assert_eq!(
+        revised["effect"]["publication_changes"],
+        json!([{
+            "id":id,"revision":1,"from":"ACTIVE","to":"SUPERSEDED","exports_unavailable":1
+        }])
+    );
+    decide(&mut s, &revised, "deny");
+    let doc = json!({"id":"K-candidate","revision":1,"base":0,"state":"PENDING",
+        "author":"8382","entry":entry});
+    s.db.execute("INSERT INTO project_knowledge(uid,id,revision,state,author,doc) VALUES(?1,'K-candidate',1,'PENDING','8382',?2)",
+        params![uid,doc.to_string()]).unwrap();
+    let r = pending(
+        &s,
+        json!({"project":"provider","action":"kb_approve","id":"K-candidate",
+        "revision":1,"note":"approved"}),
+    );
+    for (k, v) in entry.as_object().unwrap() {
+        assert_eq!(r["effect"]["review"][k], *v);
+    }
+    assert_eq!(r["effect"]["publication_changes"], json!([change]));
+    assert_eq!(lookup(&mut s, exports.clone())["items"][0]["id"], *id);
+    let receipt = decide(&mut s, &r, "approve");
+    assert_eq!(receipt["result"]["status"], "ACTIVE");
+    assert!(!receipt.to_string().contains("colleague review"));
+    assert_eq!(lookup(&mut s, exports)["items"], json!([]));
+    let page = lookup(
+        &mut s,
+        json!({"view":"project_knowledge","project":"provider","object_id":id}),
+    );
+    assert_eq!(page["items"][0]["state"], "NEEDS_REVIEW");
+}
+
+#[test]
 fn e6_pending_review_rejects_unaccepted_evidence_and_forged_approval() {
     let mut s = fixture();
     let uid = knowledge::uid(&s.db, "provider").unwrap();
-    for (id, delivery) in [("K-pending", false), ("K-not-accepted", true)] {
-        let body = json!({"id":id,"revision":1,"base":0,"state":"PENDING","author":"8382",
+    for (id, delivery) in [
+        ("K-pending", false),
+        ("K-not-accepted", true),
+        ("K-private", false),
+    ] {
+        let mut body = json!({"id":id,"revision":1,"base":0,"state":"PENDING","author":"8382",
             "entry":{"title":"Review me","kind":"lesson","content":"entry","basis":"tests"},
             "origin":{"delivery":delivery,"order":"WO-missing","run":"unaccepted"}});
+        if id == "K-private" {
+            body["entry"]["source"] = json!("/unused/private-source");
+        }
         s.db.execute("INSERT INTO project_knowledge(uid,id,revision,state,author,doc) VALUES(?1,?2,1,'PENDING','8382',?3)",
             params![uid,id,body.to_string()]).unwrap();
     }
@@ -218,6 +298,11 @@ fn e6_pending_review_rejects_unaccepted_evidence_and_forged_approval() {
     begin(&s.db, &message(&s.db, turn)).unwrap();
     launch(&s.db, turn).unwrap();
     let mut request = json!({"request_id":turn,"actor":secretary_id(&s.db).unwrap(),"tool":"chat_governance","args":args});
+    request["args"]["id"] = json!("K-private");
+    assert_eq!(
+        requests::tool(&s.db, &request).unwrap_err().code(),
+        "private_field"
+    );
     request["args"]["id"] = json!("K-not-accepted");
     assert_eq!(
         requests::tool(&s.db, &request).unwrap_err().code(),

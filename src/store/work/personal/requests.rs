@@ -1915,7 +1915,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         secretary::briefing::verify_chat_scope(db, &turn["continuation"])?;
         if r["resource"]["view"]
             .as_str()
-            .is_some_and(lookup::governance::supports)
+            .is_some_and(|v| v == "tracking" || lookup::governance::supports(v))
             && !lookup::fresh_for_turn(db, &r["resource"], &turn["continuation"], None)?
         {
             return conflict("project_facts_changed");

@@ -64,9 +64,13 @@ pub(super) fn subscribe(tx: &Transaction<'_>, req: &Value, uid: &str, now: i64) 
     } else {
         None
     };
+    // Reaffirming a live alert must not skip events still queued for tick().
+    // A newly enabled alert starts at the current high-water mark.
     tx.execute("INSERT INTO secretary_subscriptions(uid,kind,enabled,after_seq,next_ms,minute,timezone)
         VALUES(?,?,?,?,?,?,?) ON CONFLICT(uid,kind) DO UPDATE SET enabled=excluded.enabled,
-        after_seq=excluded.after_seq,next_ms=excluded.next_ms,minute=excluded.minute,timezone=excluded.timezone",
+        after_seq=CASE WHEN secretary_subscriptions.enabled AND excluded.enabled AND excluded.kind!='daily'
+            THEN secretary_subscriptions.after_seq ELSE excluded.after_seq END,
+        next_ms=excluded.next_ms,minute=excluded.minute,timezone=excluded.timezone",
         params![uid,kind,enabled,latest(tx)?,next,minute,zone])?;
     Ok(json!({"kind":kind,"enabled":enabled,"next_ms":next,"timezone":zone,"minute":minute}))
 }

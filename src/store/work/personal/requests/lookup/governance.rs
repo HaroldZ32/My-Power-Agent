@@ -2,6 +2,8 @@
 //! evidence, knowledge index contents or third-party Memory are model inputs.
 use super::*;
 
+const PAGE_SIZE: usize = 6;
+
 pub(in crate::store::work::personal::requests) fn supports(topic: &str) -> bool {
     matches!(
         topic,
@@ -49,6 +51,21 @@ pub(super) fn validate(a: &Value, topic: &str) -> Result<()> {
         return invalid("invalid_chat_view_filter");
     }
     Ok(())
+}
+
+// Keep the reviewed filters local to this one permission request. Adding
+// them to the session scope would let a changed filter evade a prior denial.
+pub(super) fn permission(args: &Value) -> Result<Value> {
+    let mut filters = json!({});
+    for key in ["object_id", "relation", "knowledge_state", "query"] {
+        if let Some(value) = args[key].as_str() {
+            filters[key] = json!(prompt_text(value)?);
+        }
+    }
+    Ok(
+        json!({"session_allowed":false,"minutes":15,"purpose":"answer_current_question","operation":"read",
+        "max_items":PAGE_SIZE,"runs":0,"read_filters":filters}),
+    )
 }
 
 // Revocation, expiry and provider-side changes must invalidate a continuation
@@ -281,7 +298,7 @@ pub(super) fn read(
     }
     let mut count = 0;
     let mut bytes = 0;
-    for row in rows.iter().take(6) {
+    for row in rows.iter().take(PAGE_SIZE) {
         bytes += row.to_string().len();
         if count > 0 && bytes > 12_288 {
             break;

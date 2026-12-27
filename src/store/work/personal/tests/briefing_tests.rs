@@ -29,6 +29,106 @@ fn apply(s: &mut Store, key: &str, args: Value) -> Value {
 }
 
 #[test]
+fn approved_tracking_read_expires_when_only_the_reminder_changes() {
+    let mut s = store();
+    team(&mut s, "delta");
+    let tracked = apply(
+        &mut s,
+        "track",
+        json!({"action":"track","project":"delta","text":"follow up"}),
+    );
+    let key = "read-tracking";
+    let ticket = tool_request(
+        &s.db,
+        key,
+        "chat_lookup",
+        &json!({"view":"tracking","project":"delta"}),
+    );
+    requests::decide(
+        &s.db,
+        &json!({"action":"personal.decide","decision":"once",
+        "id":ticket["request"],"revision":ticket["revision"]}),
+    )
+    .unwrap();
+    let turn = receipt(&s.db, key).unwrap();
+    requests::check_continuation(&s.db, &turn).unwrap();
+    s.secretary(
+        &json!({"action":"cancel","project":"delta","request_id":"cancel-tracking",
+        "matter_id":tracked["matter_id"],"revision":1}),
+    )
+    .unwrap();
+    assert_eq!(
+        requests::check_continuation(&s.db, &turn)
+            .unwrap_err()
+            .code(),
+        "project_facts_changed"
+    );
+}
+
+#[test]
+fn tracking_session_does_not_reuse_a_different_board_version_or_status() {
+    let mut s = store();
+    team(&mut s, "delta");
+    let key = "session-tracking";
+    let ticket = tool_request(
+        &s.db,
+        key,
+        "chat_lookup",
+        &json!({"view":"tracking","project":"delta"}),
+    );
+    requests::decide(
+        &s.db,
+        &json!({"action":"personal.decide","decision":"session",
+        "id":ticket["request"],"revision":ticket["revision"]}),
+    )
+    .unwrap();
+    let turn = receipt(&s.db, key).unwrap();
+    let mut page = turn["continuation"].clone();
+    assert!(requests::lookup_reusable(&s.db, &turn, &page).unwrap());
+    page["version"] = json!(0);
+    assert!(!requests::lookup_reusable(&s.db, &turn, &page).unwrap());
+    page["version"] = turn["continuation"]["version"].clone();
+    page["project_status"] = json!("archived");
+    assert!(!requests::lookup_reusable(&s.db, &turn, &page).unwrap());
+}
+
+#[test]
+fn repeated_subscription_keeps_unprocessed_alerts_without_replaying_disabled_events() {
+    let mut s = store();
+    team(&mut s, "delta");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let alert = json!({"action":"subscribe","project":"delta","kind":"failed","enabled":true});
+    let enqueue = |s: &Store, id: &str| {
+        s.db.execute(
+            "INSERT INTO secretary_events(uid,project,kind,body) VALUES(?,'delta','failed',?)",
+            params![uid, json!({"order_id":id,"state":"FAILED"}).to_string()],
+        )
+        .unwrap();
+    };
+    apply(&mut s, "subscribe", alert.clone());
+    enqueue(&s, "first");
+    apply(&mut s, "repeat", alert.clone());
+    s.secretary(&json!({"action":"tick"})).unwrap();
+    let mut off = alert.clone();
+    off["enabled"] = json!(false);
+    apply(&mut s, "disable", off);
+    enqueue(&s, "while-disabled");
+    apply(&mut s, "enable", alert);
+    enqueue(&s, "last");
+    s.secretary(&json!({"action":"tick"})).unwrap();
+    s.secretary(&json!({"action":"tick"})).unwrap();
+    let notified: String =
+        s.db.query_row(
+            "SELECT group_concat(body->>'order_id',',' ORDER BY seq) FROM secretary_messages
+         WHERE uid=? AND origin='secretary' AND kind='failed'",
+            [&uid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(notified, "first,last");
+}
+
+#[test]
 fn briefing_guard_and_shared_tracking_lifecycle() {
     let mut s = store();
     team(&mut s, "delta");
