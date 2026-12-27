@@ -204,7 +204,10 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     print("Five Pi runs · plan, code, review, verify, submit", flush=True)
     tty.paste("还有哪些要我处理？")
     tty.keys("Enter")
-    tty.wait(GOAL)
+    # The full outcome can wrap after a double-width character. Still
+    # require every character in order on one screen before opening it.
+    frame = tty.wait("Ctrl+O Open related work", also=("Awaiting your review",))
+    assert GOAL in "".join(frame.splitlines()), frame
     tty.keys("C-o")
     tty.wait("Choose action")
     tty.paste(GOAL)
@@ -212,7 +215,9 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     tty.keys("Enter")
     tty.wait("Task details")
     tty.keys("End", "Enter")
-    tty.wait("You can accept")
+    # Both task detail and the action view carry this summary. Wait for
+    # the action view to take focus before opening the version review.
+    tty.wait("You can accept", also=("Enter Choose action",), absent=("Working…",))
     tty.keys("Enter")
     tty.wait("Approve project version")
     tty.keys("Enter")

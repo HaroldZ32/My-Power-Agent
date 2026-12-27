@@ -18,6 +18,7 @@ class Terminal:
     @contextlib.contextmanager
     def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None, bins=BINS,
              pane_env=()):
+        self.lang = lang
         self.run("new-session", "-d", "-x", str(width), "-y", str(height),
                  *(["env", *pane_env] if pane_env else []), str(bins / "mpa"), "--lang", lang,
                  *(["--legacy"] if legacy else []), *args)
@@ -37,6 +38,10 @@ class Terminal:
         """Choose the explicit compatibility view before a project-specific exercise."""
         self.type("/project")
         self.keys("Enter", *(["Down"] * (index + 1)), "Enter")
+        # The project switch is asynchronous. Keys entered while the previous
+        # view still owns focus must not act on the newly selected project.
+        self.wait("本机工作台" if self.lang == "zh" else "Local workbench",
+                  absent=("处理中…", "Working…"))
 
     def keys(self, *keys):
         self.run("send-keys", *keys)
