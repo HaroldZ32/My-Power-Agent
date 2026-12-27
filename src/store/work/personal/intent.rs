@@ -445,6 +445,90 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
     has_any(clause, POS_ZH) || has_any(clause, POS_EN)
 }
 
+fn has_evaluation(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "会怎样",
+            "会怎么样",
+            "怎么样",
+            "如何",
+            "成本",
+            "多少钱",
+            "费用",
+            "什么影响",
+            "有何影响",
+            "有什么风险",
+            "可行吗",
+            "合适吗",
+            "够吗",
+            "够不够",
+            "what would happen",
+            "how much",
+            "what impact",
+            "would that",
+            "cost",
+            "feasible",
+        ],
+    )
+}
+
+fn asks_for_opinion(text: &str) -> bool {
+    has_any(
+        text,
+        &["你觉得", "你怎么看", "有什么建议", "what do you think"],
+    )
+}
+
+fn has_deliberative_terms(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "要不要",
+            "该不该",
+            "是不是该",
+            "是否应该",
+            "好不好",
+            "有没有必要",
+            "值不值得",
+            "should we ",
+            "should i ",
+            "would you recommend",
+            "is it worth",
+            "do we need to",
+        ],
+    )
+}
+
+// This exception requires an unqualified project brief. An individual
+// question or condition is enough to retain the hold, even if it precedes
+// the effort preference and has no final question mark.
+fn qualifies_project_request(clause: &str) -> bool {
+    conditional(clause)
+        || has_evaluation(clause)
+        || asks_for_opinion(clause)
+        || has_deliberative_terms(clause)
+        || clause.contains(['?', '？'])
+        || clause.ends_with('吗')
+        || has_any(
+            clause,
+            &[
+                "的话",
+                "是否",
+                "能不能",
+                "可不可以",
+                "行不行",
+                "is it possible",
+                "is this possible",
+                "can we ",
+                "could we ",
+            ],
+        )
+        || clause
+            .split_ascii_whitespace()
+            .any(|word| matches!(word, "if" | "unless"))
+}
+
 // A request to reduce the user's repetitive input does not retract a
 // separate project brief. Match a complete clause so an actual stop, edit
 // or condition cannot disappear along with a preference.
@@ -485,13 +569,7 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
                 .any(|v| verb.starts_with(v))
             && (verb.ends_with("项目") || verb.ends_with("工程"))
     });
-    if project_request
-        && quoted.is_empty()
-        && !has_any(
-            &outer_lower,
-            &["如果", "假设", "假如", "要是", "万一", "的话"],
-        )
-        && !outer_lower.contains(['?', '？'])
+    if project_request && quoted.is_empty() && !clauses.iter().any(|c| qualifies_project_request(c))
     {
         clauses.retain(|c| !asks_for_less_input(c));
     }
@@ -632,34 +710,8 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
 
     // 4. Hypothetical / counterfactual / cost-impact inquiry without an imperative execution clause.
-    let has_conditional = conditional(&outer_lower);
-    let is_question_or_eval = trimmed.ends_with(['?', '？'])
-        || has_any(
-            &outer_lower,
-            &[
-                "会怎样",
-                "会怎么样",
-                "怎么样",
-                "如何",
-                "成本",
-                "多少钱",
-                "费用",
-                "什么影响",
-                "有何影响",
-                "有什么风险",
-                "可行吗",
-                "合适吗",
-                "够吗",
-                "够不够",
-                "what would happen",
-                "how much",
-                "what impact",
-                "would that",
-                "cost",
-                "feasible",
-            ],
-        );
-    if has_conditional && is_question_or_eval && !trailing_override {
+    let is_question_or_eval = trimmed.ends_with(['?', '？']) || has_evaluation(&outer_lower);
+    if conditional(&outer_lower) && is_question_or_eval && !trailing_override {
         signals.push("hypothetical_condition");
         return TurnIntent {
             disposition: TurnDisposition::HypotheticalInquiry,
@@ -669,27 +721,8 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
 
     // 5. Non-committal consultation ("要不要加一个人？", "是不是该取消？", "你觉得该不该换模型？").
     let has_deliberative_question = (trimmed.ends_with(['?', '？'])
-        || has_any(
-            &outer_lower,
-            &["你觉得", "你怎么看", "有什么建议", "what do you think"],
-        ))
-        && has_any(
-            &outer_lower,
-            &[
-                "要不要",
-                "该不该",
-                "是不是该",
-                "是否应该",
-                "好不好",
-                "有没有必要",
-                "值不值得",
-                "should we ",
-                "should i ",
-                "would you recommend",
-                "is it worth",
-                "do we need to",
-            ],
-        );
+        || asks_for_opinion(&outer_lower))
+        && has_deliberative_terms(&outer_lower);
     if has_deliberative_question && !trailing_override {
         signals.push("deliberative_consultation");
         return TurnIntent {
@@ -1449,6 +1482,11 @@ mod tests {
     #[test]
     fn project_brief_distinguishes_operator_effort_from_a_stop() {
         for text in [
+            concat!(
+                "帮我拉个总经理（manager），让他从零建个五子棋项目，组个团队把开发和独立测试安排好，",
+                "做成离线浏览器打开就能玩的人机对战，按完整连珠规则来，开局交换、黑棋禁手和假活三都得算对，",
+                "电脑要有点水平，别光顾着自己下连我的四都不堵，测好给我一个本机能玩的包，细节你们定，尽量别让我来回操作。"
+            ),
             "帮我拉个总经理，让他从零建个五子棋项目，细节你们定，尽量别让我来回操作。",
             "请帮我做一个棋盘工程，不要让我重复操作。",
             "不用让我反复操作，让她从零建一个看板项目。",
@@ -1458,6 +1496,7 @@ mod tests {
                 TurnDisposition::ActionOrOpen,
                 "{text}"
             );
+            assert_eq!(check_turn_allows_write_proposal(&json!({"text":text})), None, "{text}");
         }
         for text in [
             "别让我来回操作",
@@ -1471,6 +1510,39 @@ mod tests {
             assert_ne!(
                 classify_utterance(text).disposition,
                 TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_preference_does_not_remove_project_conditions() {
+        for text in [
+            "倘若预算够，帮我建个棋盘项目，尽量别让我来回操作。",
+            "假定预算够，请帮我做一个棋盘工程，不要让我重复操作。",
+            "预算够的话，做个棋盘项目，别让我来回操作。",
+            "Assuming we have time, 帮我建个棋盘项目，尽量别让我来回操作。",
+            "If the budget allows, 帮我建个棋盘项目，尽量别让我来回操作。",
+        ] {
+            assert!(
+                check_turn_allows_write_proposal(&json!({"text":text})).is_some(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_preference_does_not_remove_project_questions() {
+        for text in [
+            "做个五子棋项目，可行吗，尽量别让我来回操作。",
+            "做个五子棋项目，要不要，尽量别让我来回操作。",
+            "帮我做个棋盘项目，能不能做到，尽量别让我来回操作。",
+            "做个棋盘项目，is this feasible, 尽量别让我来回操作。",
+            "Should we do this, 做个棋盘项目，尽量别让我来回操作。",
+            "做个棋盘项目，可以吗？尽量别让我来回操作。",
+        ] {
+            assert!(
+                check_turn_allows_write_proposal(&json!({"text":text})).is_some(),
                 "{text}"
             );
         }
