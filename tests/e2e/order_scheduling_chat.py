@@ -153,13 +153,27 @@ def comparable(snapshot, ids):
                        questions=snapshot["questions"]))
 
 
+def check_answer_delivery(lab, project, board, reply):
+    # The work-board leader is an on-demand seat. Only a resident project
+    # leader takes precedence over the original asker in answer_question_tx.
+    with sqlite3.connect(lab.root / "state/mailbox.sqlite3") as db:
+        resident, asker = db.execute(
+            "SELECT p.leader_id,q.asked_by FROM projects p JOIN human_questions q "
+            "ON p.name=q.project_name WHERE p.name=? AND q.id=?",
+            (project, "HQ-LIVE-01")).fetchone()
+        recipients = db.execute("SELECT recipient FROM messages WHERE submission=?",
+                                (reply["submission_id"],)).fetchall()
+    assert board["leader"] == "8601" and resident is None and asker == "8602"
+    assert recipients == [(asker,)] and reply["delivered_to"] == asker and not reply.get("git_grant")
+
+
 def control(lab, project, args, board):
     """Apply the independent user-0 input, without reading a secretary plan."""
     action = args["action"]
     if action == "answer_question":
         reply = lab.request(f"projects/{project}/questions/{args['question_id']}/answer",
                             dict(answer=args["answer_text"], expected_instance=board["instance"]))
-        assert reply["delivered_to"] == "8602" and not reply.get("git_grant")
+        check_answer_delivery(lab, project, board, reply)
     elif action in ("grant.pause", "grant.stop"):
         req = dict(args, expected_instance=board["instance"])
         if action == "grant.pause":
@@ -305,7 +319,7 @@ def check_receipt(lab, plan, project, args, before, after):
     assert result["version"] == board["version"]
     if action == "answer_question":
         assert result["question_id"] == args["question_id"] and result["status"] == "answered"
-        assert result["delivered_to"] == "8602" and not result["git_grant"] and result["submission_id"]
+        check_answer_delivery(lab, project, board, result)
     elif action in ("grant.pause", "grant.stop"):
         if action == "grant.pause":
             assert result["goal"] == args["goal"] and result["grant_state"] == "paused_queue"
