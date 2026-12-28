@@ -221,6 +221,13 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
         let sent = step("manager_sent")?;
         let result = step("manager_result")?;
         if sent.is_some() {
+            if result.is_none() {
+                requests::plans::delegation::interrupt(
+                    db,
+                    r,
+                    requests::plans::delegation::Interruption::Unknown,
+                )?;
+            }
             // Preserve the original deadline across repeated restarts.
             let until = if p["wake"] == "manager" {
                 p["wait"]["check_ms"].as_i64().unwrap_or(now)
@@ -240,6 +247,11 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
             if d["operation"] != id || d["review_id"] != r["review_id"] {
                 return pause(db, r, "manager_result_unknown");
             }
+            requests::plans::delegation::interrupt(
+                db,
+                r,
+                requests::plans::delegation::Interruption::BeforeSend,
+            )?;
             db.execute(
                 "DELETE FROM chat_plan_steps WHERE request=? AND step='manager_dispatch'",
                 [id],

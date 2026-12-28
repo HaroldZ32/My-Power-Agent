@@ -6,7 +6,7 @@ use super::*;
 // A qualified, unambiguous initialism in the local user's message can
 // identify a delegated project (e.g. "ABC 工程" for Alpha-Beta-Console).
 // Never use a bare acronym, a model argument or a collision as authority.
-fn initials(name: &str) -> Option<String> {
+pub(super) fn initials(name: &str) -> Option<String> {
     if !name.is_ascii() {
         return None;
     }
@@ -18,14 +18,8 @@ fn initials(name: &str) -> Option<String> {
         .then(|| short.to_ascii_lowercase())
 }
 
-fn named_project(db: &Connection, turn: &Value, name: &str, policy: &Value) -> Result<bool> {
-    if intent::names_project(turn, name) {
-        return Ok(true);
-    }
-    let Some(short) = initials(name).filter(|_| policy["level"] == 2) else {
-        return Ok(false);
-    };
-    if ![
+pub(super) fn qualified(turn: &Value, short: &str) -> bool {
+    [
         format!("{short}工程"),
         format!("{short} 工程"),
         format!("{short}项目"),
@@ -35,7 +29,21 @@ fn named_project(db: &Connection, turn: &Value, name: &str, policy: &Value) -> R
     ]
     .iter()
     .any(|token| intent::names_project(turn, token))
-    {
+}
+
+pub(super) fn named_project(
+    db: &Connection,
+    turn: &Value,
+    name: &str,
+    policy: &Value,
+) -> Result<bool> {
+    if intent::names_project(turn, name) || delegation::chosen(db, turn, name)? {
+        return Ok(true);
+    }
+    let Some(short) = initials(name).filter(|_| policy["level"] == 2) else {
+        return Ok(false);
+    };
+    if !qualified(turn, &short) {
         return Ok(false);
     }
     let mut names = db.prepare("SELECT name FROM projects WHERE name!=?")?;
@@ -123,8 +131,10 @@ pub(in crate::store::work::personal) fn reserve(
     let mut other = db.prepare("SELECT name FROM projects WHERE name!=?")?;
     for row in other.query_map([name], |r| r.get::<_, String>(0))? {
         let other = row?;
-        if intent::contains_target_token(&brief, &other)
-            || initials(&other).is_some_and(|short| intent::contains_target_token(&brief, &short))
+        if (intent::contains_target_token(&brief, &other)
+            || initials(&other).is_some_and(|short| intent::contains_target_token(&brief, &short)))
+            && !delegation::joint_brief(db, e, policy, &other)?
+            && !(initials(&other) == initials(name) && delegation::chosen(db, turn, name)?)
         {
             return Ok(false);
         }
@@ -135,7 +145,7 @@ pub(in crate::store::work::personal) fn reserve(
     }
     // A changed proposal, host or tool is still the same local instruction.
     // A second consultation must go through the human review path.
-    if per_matter && db.query_row(
+    if per_matter && !e["dispatch_item"].is_object() && db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND decision->>'decision'='manager_advice')",
         [field(turn,"request_id")?],|r|r.get::<_,bool>(0))? {
         return Ok(false);
@@ -636,7 +646,7 @@ fn delegated(db: &Connection, call: &Call<'_>, r: &Value, plan: &Value) -> Resul
     let executed:bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND decision->>'decision'='manager_execute')",
         [call.key()], |row| row.get(0))?;
-    if executed {
+    if executed && !plan["dispatch_item"].is_object() {
         return Ok(false);
     }
     Ok(match kind {
@@ -694,15 +704,19 @@ pub(in crate::store::work::personal) fn receive(db: &Connection, req: &Value) ->
     {
         return conflict("invalid_manager_advice");
     }
+    let attempt = req["manager_attempt"].as_str().unwrap_or(id);
+    if sent["attempt"].as_str().unwrap_or(id) != attempt {
+        return conflict("stale_dispatch_attempt");
+    }
     proposed_args(&r["effect"], &r["input"], reply)?;
-    let result =
-        json!({"operation":id,"revision":r["revision"],"review_id":r["review_id"],"advice":reply});
+    let result = json!({"operation":id,"attempt":attempt,"revision":r["revision"],"review_id":r["review_id"],"advice":reply});
     if let Some(existing) = step(db, id, "manager_result")? {
         if result != existing {
             return conflict("conflicting_manager_receipt");
         }
         return Ok(json!({"replay":true}));
     }
+    delegation::received(db, &r, attempt, &result)?;
     register(db, id, "manager_result", &result)?;
     Ok(json!({"recorded":true,"turn":r["turn"]}))
 }
@@ -736,14 +750,23 @@ pub(super) fn advance(
             {
                 return conflict("manager_dispatch_missing");
             }
-            // One transaction records the last pre-send check and the
-            // automatic charge. Explicit approvals get the same send fence.
+            let attempt = req["manager_attempt"].as_str().unwrap_or(id);
+            if reservation
+                .as_ref()
+                .and_then(|x| x["attempt"].as_str())
+                .unwrap_or(id)
+                != attempt
+            {
+                return conflict("stale_dispatch_attempt");
+            }
+            // All routes share the same durable pre-send fence.
+            delegation::sent(tx, r, attempt)?;
             charge(tx, r)?;
             register(
                 tx,
                 id,
                 "manager_sent",
-                &json!({"kind":"manager_sent","operation":id,
+                &json!({"kind":"manager_sent","operation":id,"attempt":attempt,
                 "review_id":r["review_id"],"revision":r["revision"],"epoch":e["manager"]["epoch"]}),
             )?;
             tx.execute(
@@ -761,15 +784,16 @@ pub(super) fn advance(
                 receipt["replay"] = json!(true);
                 return Ok(ControlOutcome::plain(receipt));
             }
+            let attempt = delegation::reserve_manager(tx, r)?;
             register(
                 tx,
                 id,
                 "manager_dispatch",
                 &json!({"kind":"manager_dispatch","agent":e["manager"]["agent"],"epoch":e["manager"]["epoch"],
-                    "operation":id,"review_id":r["review_id"]}),
+                    "operation":id,"attempt":attempt,"review_id":r["review_id"]}),
             )?;
             return Ok(ControlOutcome::plain(
-                json!({"manager_job":{"context":e["context"],"version":e["manager"]["version"]}}),
+                json!({"manager_job":{"attempt":attempt,"context":e["context"],"version":e["manager"]["version"]}}),
             ));
         };
         if !reserved
@@ -781,6 +805,7 @@ pub(super) fn advance(
         {
             return conflict("manager_dispatch_missing");
         }
+        delegation::finish_manager(tx, r, &result)?;
         answer = result["advice"].clone();
     }
     let args = proposed_args(e, call.args, &answer)?;
@@ -833,6 +858,9 @@ pub(super) fn advance(
     if managed && e["kind"] == "staffing" {
         let r = &answer;
         plan["coordination"]["recommendation"] = json!({"reason":r["reason"],"impact":r["impact"],"alternatives":r["alternatives"],"openings":plan["create"]});
+    }
+    if e["dispatch_item"].is_object() {
+        plan["dispatch_item"] = e["dispatch_item"].clone();
     }
     let execute = delegated(tx, call, r, &plan)?;
     let mut done = ControlOutcome::plain(receipt);
