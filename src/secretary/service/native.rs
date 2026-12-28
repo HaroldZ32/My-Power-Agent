@@ -12,7 +12,7 @@ impl Services {
             s.context["personal_turn"] == delivery["turn"]
                 && delivery["agent"] == s.agent
                 && delivery["harness"] == s.harness.as_str()
-                && s.expires > Instant::now()
+                && s.expires() > Instant::now()
                 && s.stop.borrow().is_none()
                 && s.native.is_some()
         }) else {
@@ -63,7 +63,7 @@ impl ControlPlaneHandle {
                     continue;
                 };
                 let left = scope
-                    .expires
+                    .expires()
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64;
                 details["ttl_ms"] = json!(left.min(details["ttl_ms"].as_u64().unwrap_or(0)));

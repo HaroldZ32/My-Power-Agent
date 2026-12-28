@@ -703,7 +703,7 @@ impl Call<'_> {
             }
             repeat_count += 1;
         }
-        if repeat_count >= 5 {
+        if repeat_count >= 5 && !self.secretary() {
             self.db.execute(
                 "UPDATE personal_turns SET body=json_set(body,'$.loop_stop_reason','lookup_no_progress_loop') WHERE request_id=?1",
                 [self.key()],

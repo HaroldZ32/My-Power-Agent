@@ -1,7 +1,8 @@
 """Exercise the human, secretary and manager boundaries over real Pi transports."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 import json
+import sqlite3
 import tempfile
 import threading
 
@@ -385,7 +386,18 @@ def long_secretary_turn(lab):
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         views = [dict(project="a", view=v) for v in ("progress", "attention", "delegations", "reports")]
-        views += [dict(view="history", query=f"earlier-request-{n}") for n in range(21)]
+        # Give each lookup a real matching record. Varying the query on
+        # an empty result set is a stall, even when every input is unique.
+        identity = turns(lab)["peer"]["address"]["identity"]
+        db_path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(db_path, uri=True)) as db, db:
+            for n in range(21):
+                prompt = f"earlier-request-{n:02}"
+                db.execute("""INSERT INTO personal_turns
+                           (identity,request_id,digest,status,body,created_ms,updated_ms,seen_ms)
+                           VALUES(?,?,?,'done',?,?,?,?)""",
+                           (identity, nonce(), "fixture", json.dumps(dict(prompt=prompt, answer="ok")), n, n, n))
+                views.append(dict(view="history", query=prompt))
 
         def script(api, messages, names):
             if (model_input(messages).get("continuation") or {}).get("state") == "done":

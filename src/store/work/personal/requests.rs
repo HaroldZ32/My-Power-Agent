@@ -866,7 +866,7 @@ pub(in crate::store::work) fn tool_with_capacity(
     {
         return conflict("personal_turn_inactive");
     }
-    if turn["loop_stop_reason"].is_string() {
+    if turn["loop_stop_reason"].is_string() && turn["model"]["origin"] != "secretary" {
         return conflict("lookup_no_progress_loop");
     }
     let tool = field(req, "tool")?;
@@ -893,10 +893,27 @@ pub(in crate::store::work) fn tool_with_capacity(
         tool,
         id: mint_random_hex(16)?,
     };
-    if tool == "chat_lookup" && req["native_grant"].is_object() {
-        return native::read_once(&call, &req["native_grant"], &req["platform"]);
+    let mut result = if tool == "chat_lookup" && req["native_grant"].is_object() {
+        native::read_once(&call, &req["native_grant"], &req["platform"])?
+    } else {
+        call.run(&req["platform"], capacity)?
+    };
+    if call.secretary() && req["monitor"] == true && result["call_id"].is_string() {
+        // This envelope is consumed at the service boundary, never persisted
+        // as tool evidence or added to an authorization fingerprint.
+        let p = db
+            .query_row(
+                "SELECT body->'progress' FROM personal_turns WHERE request_id=?",
+                [call.key()],
+                |r| r.get::<_, Option<String>>(0),
+            )?
+            .map(stored_json)
+            .transpose()?
+            .unwrap_or_default();
+        result["_monitor"] = json!({"advanced":p["version"].is_number() && p["version"]!=turn["progress"]["version"],
+          "stage":p["stage"],"reference":p["reference"],"step":p["step"]});
     }
-    call.run(&req["platform"], capacity)
+    Ok(result)
 }
 
 /// Local history is independent of new model access. Resolve the caller's
