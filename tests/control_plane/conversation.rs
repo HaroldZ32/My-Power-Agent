@@ -70,6 +70,25 @@ async fn record(
         .unwrap()
 }
 
+fn appointment_confirmation(project: &str, pending: &Value) -> Value {
+    assert_eq!(pending["status"], "confirm");
+    assert_eq!(pending["personnel_changes"][0]["to"], "leader");
+    json!({"action":"confirm","project":project,"approve":true,
+        "operation_id":pending["operation_id"],"version":pending["version"]})
+}
+
+async fn approve_appointment(local: &AdminClient, project: &str, pending: &Value) -> Value {
+    let decision = appointment_confirmation(project, pending);
+    let (one, retry) = tokio::join!(
+        local.conversation(decision.clone()),
+        local.conversation(decision)
+    );
+    let one = one.unwrap();
+    assert_eq!(one, retry.unwrap());
+    assert_eq!(one["status"], "done");
+    one
+}
+
 #[tokio::test]
 async fn two_transports_share_history_decisions_and_revocation() {
     let ws = TempWorkspace::new("talk");
@@ -153,7 +172,11 @@ async fn two_transports_share_history_decisions_and_revocation() {
         )
         .await
         .unwrap();
-    assert_eq!(team["status"], "done");
+    let appointment = appointment_confirmation("app", &team);
+    assert!(phone.conversation(appointment.clone()).await.is_err());
+    let hired = approve_appointment(&local, "app", &team).await;
+    assert_eq!(hired["operation_id"], team["operation_id"]);
+    assert!(phone.conversation(appointment).await.is_err());
     assert_eq!(team["message_id"], team["cursor"]);
     let one = record(&mut stream).await.unwrap();
     assert_eq!(one.kind, "user");
@@ -228,7 +251,7 @@ async fn two_transports_share_history_decisions_and_revocation() {
             .iter()
             .filter(|m| m["kind"] == "decision")
             .count(),
-        1
+        2
     );
     drop(daemon);
     let daemon = start();
@@ -316,10 +339,11 @@ async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
         .secretary(json!({"action":"configure","version":0,"policy":policy}))
         .await
         .unwrap();
-    local
+    let proposed = local
         .conversation(json!({"action":"send","project":"p","text":"接管 p","request_id":"setup"}))
         .await
         .unwrap();
+    approve_appointment(&local, "p", &proposed).await;
     let pair = |label: &str| {
         local.conversation(json!({"action":"pair","project":"p","label":label,"permissions":["read","create","automatic"]}))
     };
@@ -451,12 +475,13 @@ async fn secretary_followup_device_needs_both_create_and_track() {
         .secretary(json!({"action":"configure","version":0,"policy":policy}))
         .await
         .unwrap();
-    local
+    let proposed = local
         .conversation(
             json!({"action":"send","project":"app","request_id":"setup","text":"接管 app"}),
         )
         .await
         .unwrap();
+    approve_appointment(&local, "app", &proposed).await;
     let req = json!({"action":"send","project":"app","request_id":"remote","text":"交办 补回归测试。明天早上告诉我进度。"});
     for (name, permissions) in [
         ("create", vec!["read", "create"]),
