@@ -27,7 +27,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         let seat = &e["scope"]["seat"];
         lines.push(format!(
             "{} · {} · {} · {}",
-            tr("Up to one paid reply", "最多一次付费回复"),
+            tr("Allow a reply to this message", "允许回复这条消息"),
             label(&seat["harness"]),
             label(&e["account"]),
             seat["model"]
@@ -35,23 +35,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 .map(view::visible)
                 .unwrap_or_else(|| tr("Default model", "默认模型").to_owned())
         ));
-        lines.push(format!(
-            "{} {} · {}",
-            tr("Valid until", "有效期至"),
-            conversation::time_label(e["deadline_ms"].as_i64().unwrap_or_default()),
-            tr(
-                "Price unknown · /revoke to cancel the reply",
-                "金额未知 · /revoke 可撤销回复许可"
-            )
-        ));
-    } else {
         lines.push(
             tr(
-                "Send only · no paid reply authorization",
-                "仅投递 · 不授权付费回复",
+                "Current session only · /revoke withdraws this permission",
+                "仅当前会话有效 · /revoke 可撤销回复许可",
             )
             .into(),
         );
+    } else {
+        lines.push(tr("Send only · no reply permission", "仅投递 · 不授权回复").into());
     }
     lines.push(
         tr(

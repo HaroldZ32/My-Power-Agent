@@ -1468,7 +1468,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
     plan_meta["linked_orders"] = json!(linked_orders);
     plan_meta["linked_orders_total"] = json!(entries(&preview_out["unfinished"]).len());
     plan_meta["execution_impact"] = json!({
-        "may_trigger_paid_runs": false,
+        "may_start_work": false,
     });
     if !ref_diffs.is_empty() {
         plan_meta["reference_diffs"] = json!(ref_diffs);

@@ -140,7 +140,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             lines.push(
                 tr(
                     "  Creates local private credential (mode 0600, hidden from model) · idle, 0 processes started",
-                    "  签发本机私密凭据（0600，不向模型暴露）· 初始空闲，不启动进程或付费运行",
+                    "  签发本机私密凭据（0600，不向模型暴露）· 初始空闲，不启动进程或任务",
                 )
                 .into(),
             );
@@ -172,10 +172,10 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                     label(&res["sub_model"])
                 ));
             }
-            lines.push(if e["execution_impact"]["may_trigger_paid_runs"] == true {
+            lines.push(if e["execution_impact"]["may_start_work"] == true {
                 tr(
-                    "  Clones managed Git branch and starts resident host process (charges may apply when active)",
-                    "  分配独立受管 Git 分支并启动常驻宿主进程（项目活动时可能产生计费调用）",
+                    "  Clones managed Git branch and starts resident host process",
+                    "  分配独立受管 Git 分支并启动常驻宿主进程",
                 )
                 .into()
             } else {
@@ -303,10 +303,10 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 tr("Exec jobs", "在途命令"),
                 imp["active_exec_jobs"]
             ));
-            lines.push(if e["execution_impact"]["may_trigger_paid_runs"] == true {
+            lines.push(if e["execution_impact"]["may_start_work"] == true {
                 tr(
-                    "  Rotates session nonce and restarts resident host process (charges may apply)",
-                    "  轮换会话令牌并重启常驻宿主进程（可能产生计费调用）",
+                    "  Rotates session nonce and restarts resident host process",
+                    "  轮换会话令牌并重启常驻宿主进程",
                 )
                 .into()
             } else {

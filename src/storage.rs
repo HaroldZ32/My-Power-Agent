@@ -300,6 +300,7 @@ impl Report {
             ("direct_receipts","direct_receipts","SELECT count(*) FROM direct_receipts"),
             ("direct_permissions","direct_permissions","SELECT count(*) FROM direct_permissions"),
             ("direct_turns","direct_turns","SELECT count(*) FROM direct_turns"),
+            ("direct_reply_scopes","direct_reply_scopes","SELECT count(*) FROM direct_reply_scopes"),
             ("work_interactions","work_interactions","SELECT count(*) FROM work_interactions"),
             ("work_captures","work_captures","SELECT count(*) FROM work_captures"),
             ("briefing_settings","briefing_settings","SELECT count(*) FROM briefing_settings"),

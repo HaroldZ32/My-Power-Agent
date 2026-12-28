@@ -304,7 +304,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
     }
     let mut effect = json!({"kind":"governance","action":action,"target":target,"counterpart":counterpart,
         "relation":link,"before":before,"review":review,"input":cmd,"expected":expected,
-        "execution_impact":{"may_trigger_paid_runs":may_run,"new_execution_grant":false}});
+        "execution_impact":{"may_start_work":may_run,"new_execution_grant":false}});
     if matches!(action, "kb_seed" | "kb_approve") {
         // The savepoint has rolled back. Only existing document revisions
         // belong in the review, never the random ID of a new seed.

@@ -9,7 +9,7 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     if r["effect"]["share_project"] == true {
         approve["share_project"] = json!(true);
     }
-    if r["envelope"]["cost_bound"]["advice_per_matter"] == true {
+    if r["effect"]["policy"]["advice_per_matter"] == true {
         approve["advice_per_matter"] = json!(true);
     }
     let id = r["id"].as_str().unwrap();
@@ -115,7 +115,7 @@ fn snapshot_review() {
                 // The canonical decision omits the presentation ID. A real
                 // replay presents the originally reviewed envelope again.
                 let mut decision = r["decision"].clone();
-                if r["envelope"]["cost_bound"]["advice_per_matter"] == true {
+                if r["effect"]["policy"]["advice_per_matter"] == true {
                     assert_eq!(decision["advice_per_matter"], true);
                     assert_eq!(
                         requests::decide(&tx, &decision).unwrap_err().code(),

@@ -393,8 +393,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     if v["eligible"] == true && op != "cancel" {
         lines.push(
             tr(
-                "Current authorization may incur charges · price unknown",
-                "已有授权可能触发付费运行 · 金额未知",
+                "Existing permissions may allow the meeting to start.",
+                "现有权限可能允许立即开会。",
             )
             .into(),
         );

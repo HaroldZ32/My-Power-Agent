@@ -1,4 +1,4 @@
-"""Bind price, staffing and meeting reviews to the exact relevant revisions."""
+"""Bind staffing and meeting reviews to the exact relevant revisions."""
 from pathlib import Path
 import tempfile
 
@@ -19,16 +19,12 @@ def exercise(lab):
                            name=name, model="fixture/bench", harness="pi", effort=effort,
                            version=lab.api("models", action="list")["version"], request_id=nonce(), **fields)
 
-        def budget(revision):
-            return dict(currency="CNY", max_per_call_micros=100, quotes=[
-                dict(profile_id="focused", revision=revision, micros_per_call=85)])
-
-        def recommend(rev):
+        def recommend():
             return lab.api("secretary", step="recommend",
-                           plan=dict(kind="recommend", members=1, harness="pi", budget=budget(rev)), **query)
+                           plan=dict(kind="recommend", members=1, harness="pi"), **query)
 
         def review(rev):
-            plan = recommend(rev)["suggestion"]
+            plan = recommend()["suggestion"]
             assert all(p["revision"] == rev for p in plan["add"])
             before = lab.api("secretary", **query, step="preview", plan=plan)
             return dict(query, step="apply", plan=plan, request_id=nonce(), review_id=before["review_id"])
@@ -36,7 +32,7 @@ def exercise(lab):
         choice("focused", "low")
         low = review(1)
         choice("focused", "high", 1)
-        assert recommend(1)["status"] == "waiting"
+        assert recommend()["status"] == "suggested"
         rejected = lab.request("secretary", low, code=409)
         assert rejected["error"] == "stale_staffing_review"
         assert not lab.board()["seats"]
@@ -58,7 +54,7 @@ def exercise(lab):
         fresh = lab.work(action="meeting.preview", expected_instance=query["expected_instance"], **spec)
         assert all(p["runtime"]["effort"] == "high" and p["catalog_revision"] == 3 for p in fresh["participants"])
         assert all(s["revision"] == 2 for s in lab.board()["seats"].values())
-    print("Scoped staffing, quote and meeting reviews expire. Existing bindings and replay remain stable.")
+    print("Scoped staffing and meeting reviews expire. Existing bindings and replay remain stable.")
 
 
 if __name__ == "__main__":

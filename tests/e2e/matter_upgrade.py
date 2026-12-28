@@ -74,12 +74,14 @@ def exercise(lab, old, stack):
     result = doctor(lab, "--restore", bundle, "--into", dest, "--digest", digest)
     assert result["phase"] == "isolated"
     restored = dest / "copy/state/mailbox.sqlite3"
-    assert writer(restored) == 56
+    assert writer(restored) == 57
     with readonly(restored) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         saved, = db.execute("SELECT policy FROM director_manager").fetchone()
         assert json.loads(saved)["advice_used"] == 1
         assert db.execute("SELECT COUNT(*) FROM chat_progress_facts").fetchone() == (0,)
+        assert db.execute("SELECT turns, started FROM chat_budgets").fetchone() == (6, 4)
+        assert db.execute("SELECT COUNT(*) FROM direct_reply_scopes").fetchone() == (0,)
         assert db.execute("SELECT state FROM chat_requests WHERE id=?", (request["id"],)).fetchone() == ("pending",)
     lab.roots(original)
     migration = lab.cli("agent-channel", "storage-migrate")
@@ -90,13 +92,13 @@ def exercise(lab, old, stack):
             current = turns(lab)
             held, = current["pending"]
             assert held["id"] == request["id"] and held["review_id"] == request["review_id"]
-            assert current["budget"] == prior["budget"]
+            assert "budget" not in current
             assert lab.api("director", action="manager")["policy"] == policy
             assert [t["status"] for t in current["items"]] == ["done", "interrupted", "waiting"]
             assert all("progress" not in t for t in current["items"])
             assert len(lab.board()["orders"]) == 1 and api.posts == before and manager.checked == 1
-    print("V6/V8 v0.7.1 writer 54 → 56, restore and two starts, same open review, cancellation,"
-          " one draft, advice 1/1, secretary budget 4/6, replays=0")
+    print("V6/V8 v0.7.1 writer 54 → 57, restore and two starts, same open review, cancellation,"
+          " one draft, advice 1/1, historical setting archived, replays=0")
 
 
 if __name__ == "__main__":

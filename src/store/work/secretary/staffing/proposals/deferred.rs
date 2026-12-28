@@ -188,7 +188,7 @@ mod tests {
         }
         store
             .db
-            .execute_batch("DROP TABLE secretary_deferred_drafts; DROP TABLE chat_progress_facts; UPDATE mpa_format SET min_writer=54")
+            .execute_batch("DROP TABLE direct_reply_scopes; DROP TABLE secretary_deferred_drafts; DROP TABLE chat_progress_facts; UPDATE mpa_format SET min_writer=54")
             .unwrap();
         assert_eq!(writer(&store), 54);
         let edit = json!({"step":"edit","text":"加一名工程成员和负责人，用 Codex","request_id":"original"});
