@@ -117,11 +117,11 @@ pub(super) fn fault(error: &str) -> AttemptFault {
 pub(super) fn evidence(name: &str, status: &str, observation: &str) -> Option<String> {
     if !matches!(status, "running" | "completed")
         || !matches!(
-            name,
+            super::host::normalize_tool_name(name).as_str(),
             "bash"
                 | "shell"
                 | "exec_command"
-                | "commandExecution"
+                | "commandexecution"
                 | "read"
                 | "read_file"
                 | "grep"
