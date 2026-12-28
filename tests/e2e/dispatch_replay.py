@@ -6,16 +6,16 @@ import sqlite3
 import threading
 
 from autonomy_lab import Gate, HostTrace
-from manager_handoff import initial, LEADER, MANAGER, MEMBER, PROJECT, SPEC
+from manager_handoff import initial, LEADER, MANAGER, MEMBER, PROJECT, SPEC, pause_claims
 from personal_tools import model_input, say, turns
 from roadmap_lab import nonce
 from terminal_lab import Terminal
 
 
-def read_rows(lab, sql):
+def read_rows(lab, sql, params=()):
     path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(path, uri=True)) as db:
-        return db.execute(sql).fetchall()
+        return db.execute(sql, params).fetchall()
 
 
 def independent_goals(lab):
@@ -37,7 +37,7 @@ def independent_goals(lab):
         if reply.get("state") == "done":
             state["orders"].append(reply["result"]["goal"])
             assert len(state["orders"]) < state["expected"], "unexpected dispatch summary"
-        return "chat_goal", dict(project=PROJECT, action="create", dispatch="queue",
+        return "chat_goal", dict(project=PROJECT, action="create",
                                  item=len(state["orders"]) + 1, work_kind="change", write_paths=["check.py"], **SPEC)
 
     with ExitStack() as stack:
@@ -97,20 +97,17 @@ def independent_goals(lab):
                                  text=text, to=page["peer"]["address"], fingerprint=page["model"]["fingerprint"])
                 assert replay["replay"] and replay["continuation"]["result"]["goal"] == orders[-1]["id"]
                 assert trace.accepted == total and api.posts == prior + expected
+        uid = lab.board(PROJECT)["instance"]
         slots = read_rows(lab, """SELECT i.slot, o.order_id FROM dispatch_items i
             JOIN order_dispatch o USING(uid,source,slot) JOIN dispatch_sources s ON i.source=s.id
-            ORDER BY s.created_ms,i.slot""")
-        assert slots == list(zip([0, 1, 0, 0], [o["id"] for o in orders]))
+            WHERE i.uid=? ORDER BY s.created_ms,i.slot""", (uid,))
+        assert slots == list(zip([0, 1, 0, 0], [o["id"] for o in orders])), slots
         assert read_rows(lab, """SELECT count(distinct s.request), count(distinct i.source)
                          FROM dispatch_items i JOIN dispatch_sources s ON i.source=s.id
-                         WHERE s.device='local'""") == [(3, 3)]
+                         WHERE i.uid=? AND s.device='local'""", (uid,)) == [(3, 3)]
         # A first submission cannot race the check for a separate
         # issuing-turn continuation above, even under immediate dispatch.
-        legacy_queue = orders[-1]["dispatch_intent"] == "queued"
-        if legacy_queue:
-            lab.write(PROJECT, action="automatic", on=True)
-        else:
-            assert orders[-1]["dispatch_intent"] == "execute"
+        assert all(o["dispatch_intent"] == "execute" for o in orders)
         assert gate.entered.wait(40)
         gate.release.set()
 
@@ -156,7 +153,7 @@ def independent_goals(lab):
         print("V02", dict(steps=slots, manager_events=trace.events(), reworked=revised["id"],
                           runs=[(o["delivery_run"], o["version"]) for o in (original, revised)]))
         print("AUTONOMY " + json.dumps(dict(
-            user_actions=4 + int(legacy_queue), model_requests=trace.posts + api.posts + worker.posts,
+            user_actions=4, model_requests=trace.posts + api.posts + worker.posts,
             dispatches=trace.accepted, approvals=approvals, roots=len(slots), runs=len(runs),
             notifications=len(notices), intervals=[[start * 1_000_000, end * 1_000_000] for _, start, end in runs])))
 
@@ -169,6 +166,7 @@ def device_races(lab):
             lab.spawn(agent)
             lab.write(action="join", agent=agent, harness="pi")
         lab.write(action="leader", agent=LEADER)
+        pause_claims(lab)
         uid = lab.board()["instance"]
         lab.api("secretary", action="access", project="a", enabled=True,
                 instance=uid, version=lab.api("secretary", action="status")["version"])
@@ -224,6 +222,7 @@ def device_races(lab):
         lab.request("conversation", req, token=phone["token"], code=401)
         lab.request("conversation", dict(req, request_id=nonce()), token=phone["token"], code=401)
         assert len(lab.board()["orders"]) == 3
+        assert lab.board()["stopped"] and read_rows(lab, "SELECT count(*) FROM work_runs") == [(0,)]
         lab.invoke("mpa_project", "delete", "--name", "a", "--force")
         (lab.home / "input-a").rename(lab.home / "prior-a")
         lab.new_project("a", {"check.txt": "replacement"})

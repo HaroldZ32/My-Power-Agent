@@ -33,7 +33,7 @@ print("SPAWN-CHECK-PASSED")
 MULTI = "给 MPA 项目派两项独立任务，分别检查 spawn.py 和 check.py，只读调查并各交一份报告。"
 HOLD = "请给 MPA 项目派个任务，改进 spawn.py。先排队别做。"
 SEATS = dict(lead=LEAD, implement=AUTHOR, verify=PEER)
-RESIDENT = "请给 My-Power-Agent 项目派一个只读任务，核对 README.md 并提交结果。"
+RESIDENT = "请给 My-Power-Agent 项目派一个只读任务，核对负责人的工程名和工作分支并提交结果。"
 
 
 def engineer(lab, gate, git):
@@ -61,7 +61,7 @@ def engineer(lab, gate, git):
             assert orders[0]["owner"] == LEAD and not orders[0].get("write_paths")
             if len(tools) == 1:
                 gate.hold()
-                return "read", dict(path="spawn.py")
+                return "project_candidate", dict(action="file", path="spawn.py")
             assert "def spawn()" in str(tools[-1])
             return dict(action="wait", note="implementation requested",
                         plan=dict(scope="spawn helper", write_paths=["spawn.py"],
@@ -121,11 +121,15 @@ def resident(lab, request, tools):
         return "project_plan", dict(action="work", request=dict(args, action="start"))
     if order["state"] == "RUNNING":
         (run,), = dbrows(lab, "SELECT run FROM order_attempts WHERE ended_ms IS NULL")
-        if "Isolated resident" not in str(tools):
+        if "branch_name" not in str(tools[-1]):
             assert run in str(tools[-1])
-            return "read", dict(path="README.md")
+            return "project_info", {}
+        assert PROJECT in str(tools[-1]) and LEAD in str(tools[-1])
+        branch = re.search(r'"branch_name"\s*:\s*"([^"]+)"', str(tools[-1]))
+        assert branch
+        evidence = f"RESIDENT-CHECK-PASSED {PROJECT} {branch.group(1)}"
         return "project_plan", dict(action="work", request=dict(args, action="submit", attempt=run,
-                                                              evidence="RESIDENT-CHECK-PASSED"))
+                                                              evidence=evidence))
     assert order["state"] == "SUBMITTED"
     return dict(status="done")
 
@@ -150,8 +154,8 @@ def team(lab, stack, mode, gate, legacy):
         assert data["user"] == assignment and not any(m["role"] == "tool" for m in messages)
         if mode == "resident":
             return "chat_goal", dict(action="create", project=PROJECT, work_kind="read_only",
-                                     outcome="Check README.md", scope="README.md",
-                                     acceptance="Report findings", verification="Read the file")
+                                     outcome="Check project name and branch", scope="Project metadata",
+                                     acceptance="Report project and branch", verification="Use project_info")
         if mode == "multi":
             if items:
                 assert data["continuation"]["state"] == "done"
@@ -169,7 +173,7 @@ def team(lab, stack, mode, gate, legacy):
     def advice(api, request, identity):
         prompt = json.dumps(request["messages"], ensure_ascii=False)
         assert assignment in prompt
-        outcome = "Check README.md" if mode == "resident" else GOAL
+        outcome = "Check project name and branch" if mode == "resident" else GOAL
         return dict(outcome="Inspect " + items[-1] if items else outcome, recipient=LEAD,
                     schedule="On hold" if mode == "hold" else "At next availability")
 
@@ -177,7 +181,7 @@ def team(lab, stack, mode, gate, legacy):
         assert mode == "multi" and api.owner == LEAD
         assert "mpa_git_sync" not in str(req["tools"])
         if len(tools) == 1:
-            return "read", dict(path="spawn.py" if "Inspect spawn.py" in str(req) else "check.py")
+            return "project_candidate", dict(action="file", path="spawn.py" if "Inspect spawn.py" in str(req) else "check.py")
         assert "spawn" in str(tools[-1])
         return dict(action="submit", evidence=f"CHECK-PASSED-{api.checked}")
 
@@ -222,7 +226,7 @@ def talk(lab, tty, text):
     tty.paste(text)
     tty.keys("Enter")
     page = lab.until(lambda: turns(lab), lambda page: any(
-        t.get("text") == text and t["status"] in ("done", "interrupted", "waiting")
+        t.get("text") == text and t["status"] in ("done", "interrupted")
         for t in page["items"]), timeout=70)
     turn, = [t for t in page["items"] if t.get("text") == text]
     assert turn["status"] == "done" and not page["pending"], (turn["status"], turn.get("reason"))
@@ -293,7 +297,9 @@ def run(mode, legacy=None):
             assert dbrows(lab, "SELECT count(*) FROM work_runs") == [(0,)]
             assert dbrows(lab, "SELECT count(*) FROM order_events WHERE kind='resident_inbox' AND state='claimed'") == [(1,)]
             order, = lab.board(PROJECT)["orders"]
-            assert order["result"] == "RESIDENT-CHECK-PASSED" and order["state"] == "SUBMITTED"
+            assert order["state"] == "SUBMITTED"
+            assert order["result"].startswith("RESIDENT-CHECK-PASSED " + PROJECT + " ")
+            assert order["result"] in cards[0]["answer"]
         assert len(runs) == (5 if parallel else notifications) and all(end and end > start for start, end in runs)
         assert desk.posts == n + int(parallel) + notifications
         assert not any(api.error for api in lab.apis.values())

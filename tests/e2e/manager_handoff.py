@@ -174,7 +174,7 @@ def recover_goal(lab):
         assert lab.api("models", action="list")["version"] == versions["version"]
         lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
                 level=2, expires_ms=4102444800000)
-        goal = dict(action="create", project="a", dispatch="queue", goal="Local date",
+        goal = dict(action="create", project="a", dispatch="execute", goal="Local date",
                     work_kind="change", write_paths=["src"], **SPEC)
         # Never let the manager choose permissions, even on a failed attempt.
         manager.advice = dict(SPEC, write_paths=["."])
@@ -481,7 +481,8 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN, registration=False):
     """
     from autonomy_lab import Gate, HostTrace
     ordinary = not (baseline or registration)
-    first = dict(project=PROJECT, action="create", dispatch="register" if registration else "queue",
+    first = dict(project=PROJECT, action="create",
+                 dispatch="register" if registration else "queue" if baseline else "execute",
                  goal="Spawn config", work_kind="change", write_paths=["src"], **SPEC)
     second = dict(reversed(list(dict(first, goal="Spawn harness selection",
                                      write_paths=["src", "tests", "docs"]).items())))
@@ -508,6 +509,8 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN, registration=False):
         lab.write(PROJECT, action="leader", agent=LEADER)
         lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=[PROJECT],
                 level=2, expires_ms=4102444800000, **(dict(advice_calls=4) if baseline else {}))
+        if ordinary:
+            pause_claims(lab, PROJECT)
         manager.advice = dict(SPEC, outcome="Spawn options", scope="src")
         api.script = script
         if ordinary:
@@ -554,8 +557,7 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN, registration=False):
                 runs, = db.execute("SELECT count(*) FROM work_runs").fetchone()
                 notifications, = db.execute("""SELECT count(*) FROM personal_turns
                                               WHERE body->>'source'='order_result'""").fetchone()
-                if first["dispatch"] in ("queue", "register"):
-                    assert runs == notifications == 0
+                assert runs == notifications == 0
                 if not baseline:
                     operations = db.execute("""SELECT id FROM chat_requests WHERE turn=?
                                             ORDER BY seq""", (turn["request_id"],)).fetchall()

@@ -91,7 +91,7 @@ def dispatch(lab, ctx):
         lab.api("secretary", action="personal.send", text=REQUEST, request_id=key,
                 to=page["peer"]["address"], fingerprint=page["model"]["fingerprint"])
         done = lab.until(lambda: lab.api("secretary", action="personal.receipt", request_id=key),
-                         lambda t: t["status"] in ("done", "waiting", "interrupted"), 60)
+                         lambda t: t["status"] in ("done", "interrupted"), 60)
         assert done["status"] == "done" and done["business"]["confirmed"], done.get("reason")
         order = done["business"]["result"]["goal"]
         assert dbrows(lab, """SELECT count(*) FROM chat_requests WHERE turn=?
