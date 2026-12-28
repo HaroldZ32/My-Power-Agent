@@ -251,6 +251,7 @@ impl Seat {
             }
             seat.effort.clone_from(&old.effort);
         }
+        models::check_effort_login(h, seat.effort.as_deref(), None)?;
         Ok(seat)
     }
 
@@ -260,6 +261,11 @@ impl Seat {
     }
 
     pub(super) fn available(&self, db: &Connection) -> Result<()> {
+        models::check_effort_login(
+            &self.harness,
+            self.effort.as_deref(),
+            self.source_ref.as_ref(),
+        )?;
         if self.source_ref.is_some() && self.profile.is_none() {
             return conflict("profile_binding_mismatch");
         }

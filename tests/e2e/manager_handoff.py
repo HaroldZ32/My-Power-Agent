@@ -144,6 +144,75 @@ def run(lab):
             print("Dismissal between proposal and approval invalidates the allocation", flush=True)
 
 
+def recover_goal(lab):
+    """Exercise the actual MCP bridge. Only the two model replies are scripted."""
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        # Native model names are opaque on the default login. A suffix alone
+        # cannot establish support for a separate reasoning level.
+        native = dict(harness="agy", model="gemini-4-carbon-high", effort="high")
+        config = lab.api("models", action="service.list")
+        versions = lab.api("models", action="list")
+        for request in (
+            dict(action="service.preview", changes=[dict(agent="manager", **native)],
+                 version=config["version"]),
+            dict(action="create", profile_id="bad-level", name="bad-level", request_id=nonce(),
+                 version=versions["version"], **native),
+        ):
+            failure = lab.request("models", request, code=400)
+            assert failure["error"] == "agy_effort_requires_gemini", failure["error"]
+        assert lab.api("models", action="service.list")["seats"] == config["seats"]
+        assert lab.api("models", action="list")["version"] == versions["version"]
+        lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
+                level=1, expires_ms=4102444800000, advice_calls=4)
+        goal = dict(action="create", project="a", dispatch="queue", goal="Local date",
+                    work_kind="change", write_paths=["src"], **SPEC)
+        # Never let the manager choose permissions, even on a failed attempt.
+        manager.advice = dict(SPEC, write_paths=["."])
+        api.tool = "chat_goal"
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            send(api, tty, "给 a 做个时钟，改动放在 src 里。", **goal)
+            page = lab.until(lambda: turns(lab), lambda p: p["items"] and
+                             p["items"][-1]["status"] == "interrupted", timeout=30)
+            assert page["items"][-1]["reason"] == "invalid_manager_advice", page["items"][-1].get("reason")
+            assert manager.checked == 1 and not lab.board()["orders"]
+            manager.advice = SPEC
+            seen = []
+
+            def follow(api, messages, names):
+                data = model_input(messages)
+                seen.append(data.get("prior_failure"))
+                calls = [m for m in messages if m["role"] == "tool"]
+                if not calls:
+                    return "chat_model_config", dict(action="service_set", service_role="manager",
+                                                     harness="pi", model="fixture/bench")
+                if len(calls) == 1:
+                    return "chat_goal", goal
+                return "EXPLAINED"
+
+            api.script = follow
+            say(tty, "？怎么失败了，什么情况")
+            tty.wait("EXPLAINED", timeout=30)
+            assert seen and all(f and f["reason"] == "invalid_manager_advice"
+                                and not f["project_action_executed"] for f in seen)
+            page = turns(lab)
+            assert [c["state"] for c in page["items"][-1]["calls"]] == ["blocked_by_turn_intent"] * 2
+            assert not page["pending"] and manager.checked == 1
+            assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
+            api.script = proposed
+            send(api, tty, "让 a 接着把时钟做完，改动范围仍是 src。", **goal)
+            tty.wait("仅排队", also=("/run", "src"), timeout=35)
+            plan = pending(lab, tty)
+            assert plan["effect"]["order"]["outcome"] == SPEC["outcome"]
+            assert not lab.board()["orders"] and manager.checked == 2
+            receipt = approve(lab, api, tty, plan)
+            assert receipt["result"]["queue_only"] and not receipt["result"]["read_only"]
+            order, = lab.board()["orders"]
+            assert order["write_paths"] == ["src"] and order["state"] == "READY"
+            assert not lab.board()["automatic"]
+            print("Failure explanation stayed read-only. Reviewed change queued exactly once.", flush=True)
+
+
 def choose_runtime(lab):
     chosen = {}
 
@@ -310,6 +379,8 @@ def stop_consultation(lab):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-recover-goal-") as home:
+        recover_goal(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-stop-manager-") as home:
         stop_consultation(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-allowance-") as home:

@@ -239,6 +239,7 @@ pub(super) fn sync_service(
             }
             remember(db, "", role, &resolved)?;
         } else {
+            seat.available(db)?;
             remember(db, "", role, &seat)?;
         }
     }
@@ -675,7 +676,13 @@ fn preview(
                     }
                     None => &Value::Null,
                 };
-                effect["sub_effort"] = json!(models::effort(&new.harness, model.as_str(), level)?);
+                let level = models::effort(&new.harness, model.as_str(), level)?;
+                models::check_effort_login(
+                    &new.harness,
+                    level.as_deref(),
+                    new.source_ref.as_ref(),
+                )?;
+                effect["sub_effort"] = json!(level);
                 effect["sub_model"] = model;
             }
             effect["new"] = json!(new);

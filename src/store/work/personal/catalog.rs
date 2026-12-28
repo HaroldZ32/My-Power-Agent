@@ -7,9 +7,15 @@ fn mcp_tool(
     name: &str,
     description: &str,
     required: &[&str],
-    properties: Value,
+    mut properties: Value,
     read_only: bool,
 ) -> Value {
+    if PlanTool::parse(name).is_some() || name == "chat_follow" {
+        properties["after_failure"] = json!({
+            "type":"string","enum":["explain","retry","change_settings","new_request"],
+            "description":"When prior_failure is present, interpret the CURRENT user message in context. Questions need only read tools and an explanation. For an explicit request to act, identify its purpose before proposing. A failure alone never requests settings changes or retries. This is not approval."
+        });
+    }
     json!({
         "name": name,
         "description": description,
@@ -388,13 +394,14 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_goal",
-                "Propose a checkable project goal or review a versioned result. A new goal needs outcome, minimum scope, concrete acceptance and how to verify it. Default writes are empty. List only necessary relative write_paths, and omit for read-only investigation. Dispatch register for a held draft, queue to register for normal scheduling, run for a goal-specific execution budget. Default run limit is 12 combined engineering runs and meeting calls over 60 minutes. Use the user's tighter bounds if given. For an existing goal use run, publish, accept or rework. Supply goal using a short title or reference if known, and a concrete review note for accept/rework. Use only for a direct request. Never claim a goal started from a queue receipt.",
+                "Propose a checkable project goal or review a versioned result. A new goal needs outcome, minimum scope, concrete acceptance and how to verify it. On create specify work_kind. For changes propose only the minimum relative write_paths for review. If scope is unknown, clarify or offer an investigation, never represent a read-only task as implementation. Use register for a held draft, queue for normal scheduling (does not start a stopped scheduler), run for requested execution with a bounded single-goal grant. Default run limit is 12 combined engineering runs and meeting calls over 60 minutes. Use the user's tighter bounds if given. For an existing goal use run, publish, accept or rework. Only for these existing goals, supply goal using a short title or reference if known, and a concrete review note for accept/rework. Use only for a direct request. Never claim a goal started from a queue receipt.",
                 &["action"],
                 json!({
                     "secretary_selection":{"type":"boolean","description":"Only if the human explicitly asks the secretary to select candidates or directly specifies the assignment, regardless of wording. This asks for separate human confirmation. Otherwise omit so the appointed manager proposes project staffing and work allocation. If manager service is unavailable, report it and offer to configure it, never silently bypass."},
                     "action":{"type":"string","enum":["create","run","publish","accept","rework"]},
                     "project":{"type":"string"},
-                    "goal":{"type":"string"},
+                    "goal":{"type":"string","description":"Selector for an existing goal. Omit on create and put the deliverable in outcome."},
+                    "work_kind":{"type":"string","enum":["change","read_only"],"description":"On create infer whether the requested deliverable needs file changes. For change include minimal write_paths. A read-only investigation cannot implement changes."},
                     "outcome":{"type":"string"},
                     "scope":{"type":"string"},
                     "acceptance":{"type":"string"},

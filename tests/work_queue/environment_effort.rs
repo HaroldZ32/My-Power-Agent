@@ -68,6 +68,7 @@ fn effort_requires_a_valid_native_selection_and_a_complete_binding() {
         json!({"harness":"codex","model":"sample","effort":true}),
         json!({"harness":"agy","model":"independent-low","effort":"low"}),
         json!({"harness":"agy","model":"gemini-3.1-pro-high","effort":"low"}),
+        json!({"harness":"agy","model":"gemini-4-carbon-high","effort":"high"}),
         json!({"harness":"pi","model":"fixture/dev:low","effort":"high"}),
         json!({"harness":"pi","inherit":true,"effort":"high"}),
     ] {

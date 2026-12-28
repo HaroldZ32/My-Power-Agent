@@ -739,7 +739,21 @@ impl ControlPlaneHandle {
                     })
                     .await;
             }
-            opened.map_err(|_| unavailable())?;
+            // Never expose provider diagnostics, account paths or credentials.
+            // Keep only the exact, locally generated capability failures.
+            opened.map_err(|err| match err {
+                crate::orchestrator::HostError::InvalidConfig(code)
+                | crate::orchestrator::HostError::ExecutionFailed(code)
+                | crate::orchestrator::HostError::Protocol(code)
+                    if matches!(
+                        code.as_str(),
+                        "host_effort_not_offered" | "host_effort_rejected" | "host_effort_mismatch"
+                    ) =>
+                {
+                    ControlError::Conflict(code)
+                }
+                _ => unavailable(),
+            })?;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
                     HostEvent::Delta { session_id, text }

@@ -528,6 +528,14 @@ impl App {
                             "Turn limit reached · /budget",
                             "对话轮次已用完 · /budget",
                         )),
+                        Some("agy_effort_requires_gemini") => Some(tr(
+                            "AGY host login requires default effort. Keep the model ID and clear the separate effort setting.",
+                            "AGY 当前登录方式不支持单独指定推理强度。保留模型 ID，将强度重置为宿主默认。",
+                        )),
+                        Some("host_effort_not_offered" | "host_effort_rejected" | "host_effort_mismatch") => Some(tr(
+                            "The host could not apply the requested effort. Check the levels offered for this model and login.",
+                            "宿主无法应用指定的推理强度，请核对该账号和模型支持的档位。",
+                        )),
                         Some("empty_service_reply") => Some(tr(
                             "The host ended this turn without a reply.",
                             "宿主结束了本轮，未返回答复。",

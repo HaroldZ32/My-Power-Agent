@@ -230,6 +230,12 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     let m = director::appointment(c.db)?;
     let reviewed = &prior["effect"]["coordination"];
     let applying = prior["state"] == "executing" && reviewed.is_object();
+    if c.tool == "chat_goal" {
+        let consulting = m["agent"].is_string() && !direct && prior["state"] != "executing";
+        if let Some(stop) = goal::preflight(&args, consulting)? {
+            return Ok(stop);
+        }
+    }
     if !m["agent"].is_string() {
         if applying || prior["effect"]["action"] == "consult_manager" {
             return conflict("appointment_changed");
@@ -294,8 +300,12 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         {
             return Ok(Preview::Unavailable("manager_not_authorized_for_project"));
         }
-        let Ok((version, seat)) = roles::service_seat(c.db, "manager") else {
-            return Ok(Preview::Unavailable("configure_manager_service_first"));
+        let (version, seat) = match roles::service_seat(c.db, "manager") {
+            Ok(config) => config,
+            Err(e) if e.code() == "agy_effort_requires_gemini" => {
+                return Ok(Preview::Unavailable("agy_effort_requires_gemini"));
+            }
+            Err(_) => return Ok(Preview::Unavailable("configure_manager_service_first")),
         };
         if !entries(&env["installed"]).contains(&json!(seat.harness)) {
             return Ok(Preview::Unavailable("manager_host_unavailable"));
@@ -420,7 +430,8 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
         Some("order") => &["owner", "outcome", "scope", "acceptance"],
         _ => return invalid("unknown_manager_task"),
     };
-    models::check_fields(answer, allowed)?;
+    models::check_fields(answer, allowed)
+        .map_err(|_| Error::Request("invalid_manager_advice".into()))?;
     for key in allowed {
         if matches!(*key, "people" | "alternatives") {
             continue;
