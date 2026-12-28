@@ -21,7 +21,7 @@
 
 ---
 
-Give a team a goal in plain language. A read-only **Leader** breaks work into atomic tasks, **Members** execute in isolated checkouts or ephemeral snapshots, and **you (Agent 0)** review the evidence before approving any delivery. Everything persists in a local Rust daemon backed by SQLite WAL — close your terminal and come back anytime without losing queues, conversations, or memory.
+Give a team a goal in plain language. Your **Manager** dispatches it to the project **Leader**. If no Manager has that authority, the Secretary contacts the Leader directly. The Leader inspects the project, plans the work and reviews contributions from **Members** in isolated checkouts or snapshots. You can leave the terminal or continue chatting. When the team submits evidence, **you (Agent 0)** receive a report for review. Publishing a delivery requires separate approval.
 
 ## Highlights
 
@@ -29,7 +29,7 @@ Give a team a goal in plain language. A read-only **Leader** breaks work into at
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 Control &amp; Continuous Secretary</strong><br/>
-      Run <code>mpa</code> for a bilingual 1-on-1 chat UI: the local Secretary directly inspects staff directory, per-appointment configs, and host-discoverable models (even from an empty profile catalog), tracks open matters across restarts, reads project records directly, and presents secretary-led changes for review. Private memories remain isolated by agent identity. Switch to the project workbench with <code>/desk</code>, or pair a browser/phone over HTTP <code>/desk</code> with scoped device permissions.
+      Run <code>mpa</code> for a bilingual 1-on-1 chat UI: the local Secretary directly inspects the staff directory, per-appointment configs, and host-discoverable models (even from an empty profile catalog), tracks open matters across restarts, reads project records directly, and shows the proposer and consequences of changes that need review. Private memories remain isolated by agent identity. Switch to the project workbench with <code>/desk</code>, or pair a browser/phone over HTTP <code>/desk</code> with scoped device permissions.
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Project Snapshots &amp; Isolated Runs</strong><br/>
@@ -172,19 +172,14 @@ Install and sign in to any of `codex`, `dsh`, `agy`, or `pi`, then run `mpa doct
 ```sh
 mpa doctor
 mpa init                 # or pick explicitly: mpa init codex | dsh | agy | pi
-mpa task "Read README.md and explain the sample with one exact quote. Leave all files unchanged."
+mpa task "Read README.md and explain the sample with one exact quote." --read-only
 mpa status
 ```
 
-Confirm you see two agents and a `READY` order with a `WO-` ID before enabling execution.
+A task in an active, staffed project is dispatched when you submit it. Find its `WO-` ID in `mpa status`. A receipt confirms dispatch. Check the claim, evidence and submission separately.
 
-> [!WARNING]
-> **Cost & privacy notice:** Running `mpa start` (or enabling auto-run in `mpa`) sends task context to your model provider and may incur charges. Auto-run stays active for future tasks until you run `mpa stop`. Only enable it in trusted projects.
-
-```sh
-mpa start
-mpa status
-```
+> [!IMPORTANT]
+> An eligible task can send project context to your configured model provider immediately. Use trusted projects and accounts. Add `--hold` to defer a single task, then use `mpa release ID` when ready. `mpa stop` pauses new project claims and `mpa start` resumes them. Active work can finish during a pause.
 
 | Queue State | What It Means & Next Step |
 | --- | --- |
@@ -193,7 +188,7 @@ mpa status
 | `SUBMITTED` | Evidence is ready for review. Inspect it, then run `mpa accept ID "note"` or `mpa rework ID "note"` (acceptance does not merge code) |
 | `FAILED` | Check the error, client login, and workspace, then run `mpa retry ID` |
 
-For a single trial, run `mpa stop` once the leader submits. In-flight tasks can finish, and you can still review and accept submissions.
+Old queues stay protected after an upgrade. Check the [migration guide](docs/autonomous-work.md#upgrades) before releasing any historical work.
 
 ### 3. Bring Your Own Project
 
@@ -202,7 +197,7 @@ In an empty folder or a Git repository with at least one commit:
 ```sh
 mpa doctor
 mpa init
-mpa task "List the startup commands and cite the files that document them. Do not change any files."
+mpa task "List the startup commands and cite the files that document them." --read-only
 mpa status
 ```
 
@@ -260,11 +255,11 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 
 ### Permissions and project work
 
-A question settles a missing detail. It grants no permission. A read request shows the tool, model and scope. Allow once or, where available, allow the same scope in this session for 15 minutes. A refusal blocks repeat requests for that scope. An approval covers only the displayed revision. Review the additional calls and destination before you start work or publish a delivery. **Stop remaining steps** blocks pending writes under that delivery approval. Check the receipt for any operation already sent. [See a full example](docs/conversation.zh-CN.md#从排查到交付).
+A question settles a missing detail. It grants no permission. A read request shows the tool, model and scope. Allow once or, where available, allow the same scope in this session for 15 minutes. A refusal blocks repeat requests for that scope. An approval covers only the displayed revision. Check the destination and version before publishing a delivery. **Stop remaining steps** blocks pending writes under that delivery approval. Check the receipt for any operation already sent. [See a full example](docs/conversation.zh-CN.md#从排查到交付).
 
 Use `/project` for shared project activity. Paired devices can access only the projects and operations granted to them. `/chat` shares the text, `/private` records a local note and `/ask` requests a separate model response with shared context. Shared chat in the workbench requires your permission for this terminal session, project, policy and model. Use `/local` to revoke it.
 
-For manual controls, use `/new` to review a directory, `/drafts` to resume a saved intake and `/staff` to choose a team. Use `/run` to approve one goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
+Use `/new` to review a directory, `/drafts` to resume a saved intake and `/staff` to choose a team. Ask for a concrete task in Home, including any read-only or timing constraints. The review shows who proposed changes to roles, access or publication. [Assignment, pause and recovery guide](docs/autonomous-work.md).
 
 See the [M50–M56 verification report](docs/acceptance-m50-m56.zh-CN.md) for tested paths, model comparisons and remaining gaps.
 
@@ -272,13 +267,13 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 - **Settings → Profiles and batch changes** lets you [select seats and preview a model change](docs/workflows.md#模型实例和团队批次). A busy seat switches after its current Run finishes. Resident hosts and service roles have separate confirmations.
 - **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Press Enter on a model field to pick an ID, `d` to refresh or `e` to enter it manually. Use `Q` for a quick LLM test, `T` to test the selected service with its current settings and `s` to save. Tests can incur charges.
-- **Meetings** start from a goal. Choose `/tasks`, open the goal and select **Review in project** to see its actions. Use `/meeting` or an authorized paired device to [follow the discussion and decide](docs/meetings.zh-CN.md).
+- **Meetings** let the team resolve technical issues. Open a goal in `/tasks` and choose **Review in project** for its actions. Use `/meeting` or an authorized paired device to [follow the discussion](docs/meetings.zh-CN.md). You can decide product questions without attending the technical discussion.
 
 ### Run a project queue
 
 1. Choose a project with `/project`. Open `/staff`. On an empty team, select a leader with `l` and a member with `m`. Choose their hosts and models, press Enter to review and confirm with `Y`.
-2. To queue a goal with acceptance criteria or snapshot write access, use `g`, `a` and `w` in `/staff`, then `q` to review and `Y` to queue. For a simple goal, choose **`/task`** in the Conversation menu. It opens a separate input. Enter queues the order immediately when auto-run is off. If auto-run is on, confirm with `Y`. A snapshot goal added this way has read-only access.
-3. Use **`/tasks`** to inspect the queue. Return to Conversation and press `I` if browsing. Choose `/start` and review the entire project queue and potential costs before pressing `Y`. Auto-run remains active after you close the terminal. Use `/stop` and `Y` to stop new claims. Work in progress can finish. Resume a paused project before adding orders or changing auto-run. Manage a separate single-goal grant through `/run`.
+2. Tell the Secretary what to accomplish, for example **“In the login project, fix the retry countdown and test it. Keep the old format working.”** The Leader plans the implementation. For explicit criteria or paths, use `g`, `a` and `w` in `/staff`. Use `/task` for a short assignment.
+3. Inspect progress in `/tasks`. Check the owner and the reason for any wait. `/stop` pauses new claims in that project. `/start` resumes project claims while keeping individual holds in place. `/exit` closes Home. Reopen with `mpa` for results.
 
 ### Deliveries and settings
 - For **snapshot deliveries**, choose `/delivery`, inspect the version, destination and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
@@ -293,7 +288,7 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 ### Example — Prioritize mobile while the team builds a home page
 
-Open your project. In Conversation, use `/stop` and confirm if auto-run is on. Choose `/tasks`, press `R` to refresh and open the leader's task. Inspect the goal, criteria and evidence. At the bottom of the details, choose **Review in project** and press `Enter`. Back in the project, press `Enter` again to see the available actions.
+Open your project. Choose `/tasks`, press `R` to refresh and open the leader's task. Inspect the goal, criteria and evidence. At the bottom of the details, choose **Review in project** and press `Enter`. Back in the project, press `Enter` again to see the available actions.
 
 | State | What You Can Do |
 | --- | --- |
@@ -304,7 +299,7 @@ Open your project. In Conversation, use `/stop` and confirm if auto-run is on. C
 | **Ready for review** | Choose **Request changes** to ask for mobile tests, or **Accept delivery** with a review note. Acceptance does not merge code. |
 | **Failed** | Inspect the error, client login, and workspace before choosing **Retry task**. |
 
-Answers, change requests, and retries requeue the task automatically. If auto-run is enabled, work may resume right away; if off, review the whole queue before re-enabling it.
+Answers, change requests and retries can make a task eligible for another claim. Check the latest submission before accepting it. Earlier versions remain in the order history.
 
 The secretary can propose shared tracking, briefing rules, project access changes, knowledge publication and delivery recovery. Review the audience, affected versions and delivery receipts before approving. In a legacy project conversation, you can defer one staffing draft and start another. See the [secretary guide](docs/secretary.zh-CN.md).
 
@@ -329,7 +324,7 @@ mpa_project work --name app '{"action":"revise","id":"WO-REPLACE","outcome":"Pri
 mpa -p app status
 ```
 
-Review the returned `affected` IDs: revision reopens the order and downstream dependents while retaining history. Restart auto-run only after checking the queue and potential charges.
+Check the `affected` IDs. Revision reopens the order and its dependents, preserving history. Use `mpa -p app start` to lift the project pause when ready.
 
 #### Optional shell commands
 

@@ -88,12 +88,11 @@ mpa_project work --name demo '{"action":"enable","version":0,"request_id":"init"
 mpa_project work --name demo '{"action":"join","agent":"71","harness":"codex","version":1,"request_id":"a71"}'
 mpa_project work --name demo '{"action":"join","agent":"72","harness":"codex","version":2,"request_id":"a72"}'
 mpa_project work --name demo '{"action":"leader","agent":"71","version":3,"request_id":"lead"}'
-mpa_project work --name demo '{"action":"create","outcome":"修复空输入错误并补回归测试","scope":"parser","acceptance":"给出提交和测试结果","version":4,"request_id":"parse"}'
+mpa -p demo task "修复空输入错误并补回归测试" --write parser
 mpa_project queue --name demo
-mpa_project work --name demo '{"action":"automatic","on":true,"version":5,"request_id":"go"}'
 ```
 
-最后一步允许调用实际模型并在托管工作区执行任务，可能产生费用。设置 `MPA_HOST_MODE=off` 会关闭自动执行器。运行期间可以查队列、原始证据和等待原因。
+新交办具备条件后即可由真实宿主在托管工作区执行。用 `--hold` 暂缓一项，或用 `mpa -p demo stop` 暂停该工程的新领取。`MPA_HOST_MODE=off` 关闭本机执行器。仍可查看队列、原始证据和等待原因。见[日常交办与历史队列](autonomous-work.zh-CN.md)。
 
 ```bash
 mpa_project work --name demo '{"action":"list"}'
@@ -319,7 +318,7 @@ mpa_project work --name app '{"action":"runtime.set","agent":"72","harness":"pi"
 ```
 
 - 空闲时直接更新席位。已有执行时，回执 `after_run` 标明生效前要完成的 Run，看板的 `pending_runtimes` 显示待生效设置。当前执行仍使用原宿主、模型和验收条件。新设置和当前 Run 的收尾一起提交，包括重启后中断收尾的情况。重复提交原请求会返回原回执。要替换待生效设置，请重新读取看板版本并使用新请求 ID。
-- 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会打开已关闭的自动执行。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
+- 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会解除工程或单项暂停。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
 - 宿主的上下文和授权不会随 Run 重用。交接依据是已保存的工单、版本、依赖和可见的项目知识。查看[秘书持续服务与工程升级恢复](continuity.zh-CN.md#工程如何跨版本接续)了解宿主丢失时的处理方法。
 
 ### 模型实例和团队批次

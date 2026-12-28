@@ -1,0 +1,53 @@
+# Assigning, pausing and recovering work
+
+[中文](autonomous-work.zh-CN.md) · [Home](../README.md) · [Offline checks](storage-preflight.zh-CN.md) · [Backups](recovery.zh-CN.md)
+
+## Give the team a task
+
+Connect a trusted project, assign a Leader and configure the team’s hosts and accounts. In `mpa`, try “Fix the sign-in countdown in the login project. Keep the existing format working and add regression tests.” Implementation and tests belong to one goal. Ask for separate deliveries when two groups should each produce their own version. For discussion only, say so. Use the existing order ID when requesting progress or rework.
+
+The Manager dispatches tasks within their authority. Otherwise the Secretary contacts the Leader directly. A temporarily offline dispatcher retains the assignment. You can address the Leader or specify an existing member. Assigning work leaves appointments intact. For personnel or permission changes, check who proposed the change, who forwarded it and exactly what would change.
+
+You can keep chatting after dispatch. The Leader inspects the project, plans the work and defines the checks and write scope. Members can hold a technical meeting or request independent verification. A read-only assignment remains read-only. Writes stay within the permitted area of an isolated workspace.
+
+| Record | Meaning | What you can do |
+| --- | --- | --- |
+| Handoff | Your request reached a dispatcher | If the outcome is unknown, check the original receipt before retrying |
+| Dispatch | The root order is on the board | Open `/tasks` for the owner and any blockers |
+| Claim | A member holds the current attempt | Inspect host status, checkpoints and child orders |
+| Submission | The Leader submitted a version with evidence | Read the report, accept or request changes on the same order |
+| Acceptance | You accepted this version | Review each [delivery destination](delivery.zh-CN.md) separately |
+
+Type `/exit` and press Enter or choose it in the command menu. Ctrl+C and Q in browse mode also close Home. Eligible work continues. Reopen with `mpa` to see reports and questions. Language selection uses `--lang`, then `MPA_LANG`, the language saved on normal exit and finally the system locale. Non-interactive commands leave preferences untouched.
+
+## Scope and holds
+
+```sh
+mpa -p app task "Find the unit used by the timer" --read-only
+mpa -p app task "Fix the timer and add tests" --write src,tests --hold
+mpa -p app status
+mpa -p app release WO-REPLACE
+mpa -p app stop
+mpa -p app start
+```
+
+Use the ID from the receipt. `--hold` defers one order. In Home you can also ask to queue a task for later. `stop` pauses new project claims while existing work can finish. `start` lifts the project pause. Individual holds, drafts, historical safeguards and dependencies stay in force. Resolve missing appointments, unavailable hosts, dependencies and verifier conflicts on the affected order.
+
+## Upgrades
+
+1. Use the original binaries to drain the daemon and verify a complete private backup. Preserve the original binaries, plugins and backup digest. Keep the old and new instances from running against the same accounts at the same time.
+2. Run the candidate’s `agent-channel storage-check` against the offline copy. Confirm the selected paths. Review `dispatch_inventory` by project instance. The table below explains its groups.
+3. Rehearse restoration separately. Run `agent-channel storage-migrate` on the isolated copy. It can resume after interruption. Compare identities, orders, submissions, authority, notifications and outstanding receipts before switching the daemon, clients and plugins. The resulting mailbox requires writer 58.
+4. For rollback, drain again and preserve a verified backup of the newer state. Reconcile new work, publications and outstanding external operations. Restore the matching old backup with the old binaries in isolation. Never downgrade a live database or resend an external operation from a stale backup.
+
+| Inventory group | Meaning |
+| --- | --- |
+| `continue` | Previously enabled work eligible for another claim. Identity, dependencies and occupancy are checked again |
+| `held` | Old queues, unknown origins, possible duplicates, drafts, explicit holds or other blockers |
+| `reconcile` | Prior finite permissions, uncertain effects or in-flight attempts. Check receipts first |
+| `closed` | Completed or consolidated orders retain their IDs and evidence |
+| `retired` | Historical records for audit. Exhaustion does not block new assignments |
+
+After inspection, the original operator can use `mpa -p app resume OLD_ID "review note"`. Add `--reconciled` only after checking a prior finite permission and its receipts. Outstanding attempts still block resumption. For a confirmed duplicate use `mpa -p app merge-history OLD_ID KEEP_ID "reason"`. The original remains linked and the surviving order keeps its authority. Resolve active dependencies and outstanding decisions first.
+
+Clients check for the `order.dispatch.v1` capability. A legacy queue-only request stays queued. On an error about retired parameters, update the client and check the original request ID for an existing receipt.
