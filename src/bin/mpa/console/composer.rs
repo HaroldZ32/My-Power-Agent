@@ -13,6 +13,10 @@ pub(super) struct Composer {
     pub live: String,
     pub reading: reading::Viewport,
     pub menu: Option<Search>,
+    // Filtering highlights the first match automatically. Only an actual
+    // menu selection or a fully typed command may close the console.
+    pub(super) selected_command: bool,
+    pasted_query: bool,
     pub locating: bool,
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
@@ -80,6 +84,7 @@ pub(super) enum Choice {
     Perform(Op),
     Settings,
     Help,
+    Exit,
     Fold(String),
     NoFold,
 }
@@ -119,6 +124,10 @@ impl Search {
 }
 
 impl App {
+    pub(super) fn exit_selected(&self, menu: &Search) -> bool {
+        self.composer.selected_command || (!self.composer.pasted_query && menu.query == "exit")
+    }
+
     pub(super) fn editing(&self) -> bool {
         self.tab == Tab::Conversation && self.conference.is_none() && !self.composer.browsing
     }
@@ -158,6 +167,8 @@ impl App {
     }
 
     pub(super) fn search(&mut self, mention: bool) {
+        self.composer.selected_command = false;
+        self.composer.pasted_query = false;
         let mut options = Vec::new();
         if mention {
             let mut names = BTreeMap::new();
@@ -322,6 +333,12 @@ impl App {
                     Choice::Help,
                 ));
             }
+            if self.personal_home() {
+                options.push((
+                    format!("/exit  {}", tr("Quit console", "退出终端")),
+                    Choice::Exit,
+                ));
+            }
             let reading = if self.direct.open() {
                 &self.direct.reading
             } else if self.personal_home() {
@@ -357,9 +374,24 @@ impl App {
             Backspace => {
                 menu.query.pop();
                 menu.selected = 0;
+                self.composer.selected_command = false;
+                if menu.query.is_empty() {
+                    self.composer.pasted_query = false;
+                }
             }
-            Up => menu.selected = menu.selected.saturating_sub(1),
-            Down | Tab => menu.selected = (menu.selected + 1) % menu.matches().len().max(1),
+            Tab if !self.exit_selected(&menu)
+                && matches!(menu.matches().get(menu.selected), Some((_, Choice::Exit))) =>
+            {
+                self.composer.selected_command = true;
+            }
+            Up | Down | Tab => {
+                self.composer.selected_command = true;
+                menu.selected = if code == Up {
+                    menu.selected.saturating_sub(1)
+                } else {
+                    (menu.selected + 1) % menu.matches().len().max(1)
+                };
+            }
             Char(c)
                 if !menu.contacts
                     && menu.query.is_empty()
@@ -368,7 +400,10 @@ impl App {
                 self.composer.draft.editor.insert(&c.to_string());
                 return None;
             }
-            Char(c) => menu.insert(&c.to_string()),
+            Char(c) => {
+                self.composer.selected_command = false;
+                menu.insert(&c.to_string());
+            }
             Enter => {
                 if !self.direct.open()
                     && !menu.contacts
@@ -411,6 +446,8 @@ impl App {
                         Choice::Perform(op) => return self.begin(op),
                         Choice::Settings => self.switch(self::Tab::Settings),
                         Choice::Help => self.page_help(),
+                        Choice::Exit if self.exit_selected(&menu) => self.quit = true,
+                        Choice::Exit => self.composer.menu = Some(menu),
                         Choice::Fold(id) if self.direct.open() => self.direct.reading.toggle(id),
                         Choice::Fold(id) if self.personal_home() => {
                             self.personal.reading.toggle(id)
@@ -524,6 +561,15 @@ impl App {
                 if value.is_empty() {
                     return None;
                 }
+                if home && value == "/exit" {
+                    // Bracketed paste edits the draft, never the command menu.
+                    self.notice = tr(
+                        "To quit, select /exit in Ctrl+K",
+                        "请按 Ctrl+K 选择 /exit 退出",
+                    )
+                    .into();
+                    return None;
+                }
                 let action = draft.action();
                 if home && action == Action::Write {
                     return self.send_personal(value);
@@ -615,6 +661,8 @@ impl App {
         if let Some(panel) = &mut self.intake {
             panel.paste(value);
         } else if let Some(menu) = &mut self.composer.menu {
+            self.composer.selected_command = false;
+            self.composer.pasted_query = true;
             menu.insert(value);
         } else {
             let editing = self.editing();
@@ -670,6 +718,74 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+    }
+
+    fn home() -> App {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..App::default()
+        };
+        app.room.status = json!({"capabilities":["personal.chat.v1"]});
+        app.personal.model = json!({"harness":"pi","model":"fixture"});
+        app
+    }
+
+    #[test]
+    fn exit_requires_an_explicit_command_or_selection_in_the_home_menu() {
+        for disconnected in [false, true] {
+            let mut app = home();
+            app.composer.disconnected = disconnected;
+            for c in "/exit".chars() {
+                press(&mut app, Char(c));
+                assert!(!app.quit);
+            }
+            press(&mut app, Enter);
+            assert!(app.quit && app.dialog.is_none() && app.composer.menu.is_none());
+        }
+        for partial in ["/exi", "/xit", "/EXIT"] {
+            let mut app = home();
+            for c in partial.chars() {
+                press(&mut app, Char(c));
+            }
+            press(&mut app, Enter);
+            assert!(!app.quit && app.composer.menu.is_some(), "{partial}");
+            press(&mut app, Next);
+            press(&mut app, Enter);
+            assert!(app.quit, "{partial}");
+        }
+    }
+
+    #[test]
+    fn paste_and_draft_text_cannot_quit_or_invoke_an_exit_command() {
+        let mut app = home();
+        app.paste("/exit\n");
+        press(&mut app, Enter);
+        assert!(!app.quit && app.composer.draft.editor.text == "/exit\n");
+        app.paste("explain this command");
+        assert!(matches!(app.key(KeyEvent::from(Enter)),
+            Some((Op::Personal(personal::Operation::Send), v)) if v == "/exit\nexplain this command"));
+
+        let mut app = home();
+        press(&mut app, Char('/'));
+        app.paste("exi");
+        press(&mut app, Char('t'));
+        press(&mut app, Enter);
+        assert!(!app.quit);
+        press(&mut app, Down);
+        app.paste("\n");
+        press(&mut app, Enter);
+        assert!(!app.quit);
+        press(&mut app, Esc);
+        app.paste("keep draft");
+        assert!(app
+            .key(KeyEvent::new(Char('k'), KeyModifiers::CONTROL))
+            .is_none());
+        app.paste("exit");
+        press(&mut app, Enter);
+        assert!(!app.quit);
+        press(&mut app, Next);
+        press(&mut app, Enter);
+        assert!(app.quit && app.composer.draft.editor.text == "keep draft");
     }
 
     #[test]

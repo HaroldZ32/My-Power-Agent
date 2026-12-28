@@ -1,8 +1,35 @@
 use crate::admin::ADMIN_TOKEN_FILE;
 use crate::admin_client::{AdminClient, DaemonLaunchOptions};
 use serde::Serialize;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs, os::unix::fs::PermissionsExt};
+
+/// Interactive preferences belong to the user, never to the current project.
+pub fn preference_dir() -> Option<PathBuf> {
+    let root = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(|p| PathBuf::from(p).join(".config"))
+                .filter(|p| p.is_absolute())
+        })?;
+    Some(root.join("mpa"))
+}
+
+/// Concurrent terminals see either complete preference, even during a save.
+pub fn write_preference(path: &Path, value: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing configuration directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    writeln!(tmp, "{value}")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct GlobalCliOptions {

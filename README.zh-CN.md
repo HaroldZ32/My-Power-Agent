@@ -260,6 +260,7 @@ mpa init --snapshot-store my-app ~/projects/my-app
 | 浏览时 ↑ ↓ / Enter | 移动选择、查看详情并选择操作 |
 | PgUp / PgDn | 滚动长详情和回执 |
 | Ctrl+R / Ctrl+C | 刷新或重连 / 退出。浏览时也可按 R 刷新、L 切换语言、Q 退出 |
+| `/exit` | 在首页空输入框完整键入后按回车，也可从 Ctrl+K 菜单选中。退出只关闭终端，后台任务继续运行。粘贴或只输入命令前缀不会退出 |
 
 ### 在对话中核对权限和工作
 
@@ -285,7 +286,8 @@ mpa init --snapshot-store my-app ~/projects/my-app
 
 ### 交付与配置
 - 快照项目出现交付单时，用 `/delivery` 打开**交付与回执**，核对版本、目标与动作后按 `Y` 确认。网页办理需[单独授予交付权限](docs/conversation.zh-CN.md#核对交付)。
-- **配置**页可为秘书和总经理分别指定宿主与模型、打开记忆设置、授权项目直办或配对设备。查看历史记录无需模型宿主。语言默认跟随系统，也可用 `mpa --lang zh|en` 或 `export MPA_LANG=zh|en` 指定；`mpa --legacy` 可切回旧版面板。
+- **配置**页可为秘书和总经理分别指定宿主与模型、打开记忆设置、授权项目直办或配对设备。查看历史记录无需模型宿主。`mpa --legacy` 可切回旧版面板。
+- 浏览时按 **L** 切换语言。正常退出后，终端把最终语言保存到 `$XDG_CONFIG_HOME/mpa/language` 或 `~/.config/mpa/language`。启动时依次采用 `--lang zh|en`、`MPA_LANG`、上次退出语言和系统区域设置。非交互命令不会改动此偏好。
 
 ---
 
