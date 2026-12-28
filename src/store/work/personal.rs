@@ -9627,6 +9627,7 @@ mod tests {
         )
         .unwrap();
 
+        let before_reassign = Board::load(db, &p_alpha).unwrap().version;
         let unchanged = run_order_plan(
             db,
             "c5-reassign-same",
@@ -9643,7 +9644,7 @@ mod tests {
         );
         assert_eq!(stale["state"], "unavailable");
         assert_eq!(stale["reason"], "assignment_changed");
-        assert_eq!(Board::load(db, &p_alpha).unwrap().version, b_tm.version);
+        assert_eq!(Board::load(db, &p_alpha).unwrap().version, before_reassign);
         // Reassign sub1 from 8382 to 8383, and verify bound verifier subtask cannot be reassigned (`reissue_verification_required`)!
         let reas_done = run_order_plan(
             db,
