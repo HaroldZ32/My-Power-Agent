@@ -208,11 +208,12 @@ fn resolve_selector(
         return Ok(Ok(exact));
     }
 
-    // Also accept choice-label suffix ("... · <order_id>") returned by clarification cards.
-    if let Some(tail_id) = sel.rsplit(" · ").next().map(str::trim) {
-        if tail_id != sel {
-            if let Some(exact) = board.orders.iter().position(|o| o.id == tail_id) {
-                return Ok(Ok(exact));
+    // A free-form title can end in another order's ID. Only accept the
+    // complete current clarification label as an explicit selection.
+    if let Some((_, id)) = sel.rsplit_once(" · ") {
+        if let Some(index) = board.orders.iter().position(|o| o.id == id) {
+            if format_order_choice(board, index) == sel {
+                return Ok(Ok(index));
             }
         }
     }

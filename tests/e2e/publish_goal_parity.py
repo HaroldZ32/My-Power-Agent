@@ -27,13 +27,16 @@ def exercise(home):
         lab.spawn("8491")
         lab.write(action="join", agent="8491", harness="pi")
         lab.write(action="leader", agent="8491")
-        ids = [lab.write(action="create", outcome=title, scope="app", acceptance="report", draft=True)["id"]
-               for title in ("Other", "Selected")]
+        other = lab.write(action="create", outcome="Other", scope="app", acceptance="report", draft=True)["id"]
+        # A title can end in another real order ID. Only a complete displayed
+        # choice or the ID itself may select that other order.
+        title = f"Investigate · {other}"
+        ids = [other, lab.write(action="create", outcome=title, scope="app", acceptance="report", draft=True)["id"]]
         before = state(lab, ids)
         if home:
             with Terminal(lab).open("zh", 124, 40) as tty:
                 for deny in (True, False):
-                    send(api, tty, "把 a 里的 Selected 草稿发布到队列。", action="publish", project="a", goal="Selected")
+                    send(api, tty, f"把 a 里的 {title} 草稿发布到队列。", action="publish", project="a", goal=title)
                     req = pending(lab, tty)
                     assert req["effect"]["input"]["id"] == ids[1] and state(lab, ids) == before
                     if deny:
