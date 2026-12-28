@@ -10,6 +10,7 @@ pub(crate) const TABLES: &[&str] = &[
     "order_dispatch",
     "project_pauses",
     "order_attempts",
+    "order_checkpoints",
     "order_events",
 ];
 
@@ -52,9 +53,12 @@ const DEFINITIONS: &[(&str, &str)] = &[
         run TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL, order_id TEXT NOT NULL,
         round INTEGER NOT NULL, owner TEXT NOT NULL, identity TEXT NOT NULL,
         input_version INTEGER NOT NULL, state TEXT NOT NULL, started_ms INTEGER NOT NULL,
-        heartbeat_ms INTEGER, progress_ms INTEGER, checkpoint TEXT, waiting_for TEXT,
+        heartbeat_ms INTEGER, host_group INTEGER, progress_ms INTEGER, checkpoint TEXT, waiting_for TEXT,
         retry_ms INTEGER, ended_ms INTEGER)"),
     ("order_attempt_live", "CREATE UNIQUE INDEX order_attempt_live ON order_attempts(uid,order_id,round) WHERE ended_ms IS NULL"),
+    ("order_checkpoints", "CREATE TABLE order_checkpoints(
+        run TEXT NOT NULL REFERENCES order_attempts(run), digest BLOB NOT NULL CHECK(length(digest)=32),
+        PRIMARY KEY(run,digest))"),
     ("order_events", "CREATE TABLE order_events(
         seq INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, order_id TEXT NOT NULL,
         kind TEXT NOT NULL, object TEXT NOT NULL, version INTEGER NOT NULL,

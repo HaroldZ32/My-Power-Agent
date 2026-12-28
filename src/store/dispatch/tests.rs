@@ -2,7 +2,11 @@ use super::*;
 use Action::{Manager, Root};
 
 fn fixture() -> Connection {
-    let mut db = Connection::open_in_memory().unwrap();
+    fixture_at(Path::new(":memory:"))
+}
+
+fn fixture_at(path: &Path) -> Connection {
+    let mut db = Connection::open(path).unwrap();
     db.execute_batch(
         "PRAGMA foreign_keys=ON;
         CREATE TABLE mpa_format(slot INTEGER PRIMARY KEY,min_writer INTEGER);
@@ -289,6 +293,8 @@ fn v20_claims_are_fenced_and_a_heartbeat_is_not_a_checkpoint() {
         replacement.begin(&tx).unwrap_err().code(),
         "order_already_claimed"
     );
+    observe(&tx, "run-1", Observation::Sending).unwrap();
+    assert!(observe(&tx, "run-1", Observation::Sending).is_err());
     observe(&tx, "run-1", Observation::Connected).unwrap();
     observe(&tx, "run-1", Observation::Heartbeat).unwrap();
     assert_eq!(
@@ -328,5 +334,70 @@ fn v22_invalid_root_receipt_cannot_leave_a_completed_action() {
     assert_eq!(item.lookup(&tx, Root).unwrap().unwrap().state, "reserved");
     item.complete(&tx, Root, "try", &json!({"goal":"wo"}))
         .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+fn v21_checkpoint_cycle_after_restart_does_not_resume_dependency_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("attempt.db");
+    let mut db = fixture_at(&path);
+    let tx = db.transaction().unwrap();
+    let claim = Claim {
+        run: "original",
+        uid: "a",
+        order_id: "wo",
+        round: 1,
+        owner: "leader",
+        identity: "i1",
+        input_version: 1,
+    };
+    claim.begin(&tx).unwrap();
+    for key in ["A", "B"] {
+        observe(&tx, "original", Observation::Progress(key)).unwrap();
+    }
+    observe(&tx, "original", Observation::Waiting("dependency")).unwrap();
+    tx.execute("UPDATE order_attempts SET progress_ms=1", [])
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+
+    let mut db = Connection::open(path).unwrap();
+    let tx = db.transaction().unwrap();
+    let status = || {
+        tx.query_row(
+        "SELECT checkpoint,progress_ms,state,waiting_for FROM order_attempts WHERE run='original'",
+        [],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))
+    ).unwrap()
+    };
+    for key in ["B", "A", "B", "A"] {
+        observe(&tx, "original", Observation::Progress(key)).unwrap();
+        assert_eq!(
+            status(),
+            ("B".into(), 1, "waiting".into(), Some("dependency".into()))
+        );
+    }
+    observe(&tx, "original", Observation::Progress("C")).unwrap();
+    let (last, progress, state, waiting) = status();
+    assert_eq!(last, "C");
+    assert!(progress > 1);
+    assert_eq!(state, "running");
+    assert_eq!(waiting, None);
+    end(&tx, "original", "completed").unwrap();
+    assert!(observe(&tx, "original", Observation::Progress("A")).is_err());
+    Claim {
+        run: "next",
+        round: 2,
+        ..claim
+    }
+    .begin(&tx)
+    .unwrap();
+    observe(&tx, "next", Observation::Progress("A")).unwrap();
+    assert_eq!(
+        tx.query_row("SELECT count(*) FROM order_checkpoints", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
     tx.commit().unwrap();
 }

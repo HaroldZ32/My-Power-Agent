@@ -135,6 +135,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (56, "order_dispatch"),
             (56, "project_pauses"),
             (56, "order_attempts"),
+            (56, "order_checkpoints"),
             (56, "order_events"),
             (48, "personal_turns"),
             (38, "work_group_receipts"),

@@ -34,6 +34,7 @@ impl Claim<'_> {
 /// The caller supplies a *verified* checkpoint reference, never stream text.
 #[derive(Clone, Copy)]
 pub enum Observation<'a> {
+    Sending,
     Connected,
     Heartbeat,
     Progress(&'a str),
@@ -43,18 +44,49 @@ pub enum Observation<'a> {
 pub fn observe(db: &Connection, run: &str, signal: Observation<'_>) -> Result<()> {
     writing(db)?;
     let now = now_ms();
-    let applied=match signal {
-        Observation::Connected=>db.execute(
+    let applied = match signal {
+        Observation::Sending => db.execute(
+            "UPDATE order_attempts SET state='sent' WHERE run=? AND state='claimed' AND ended_ms IS NULL",
+            [run],
+        )?,
+        Observation::Connected => db.execute(
             "UPDATE order_attempts SET state='running',heartbeat_ms=?1
-             WHERE run=?2 AND state IN ('claimed','running') AND ended_ms IS NULL",params![now,run])?,
-        Observation::Heartbeat=>db.execute(
-            "UPDATE order_attempts SET heartbeat_ms=?1 WHERE run=?2 AND ended_ms IS NULL",params![now,run])?,
-        Observation::Progress(key) if !key.is_empty()=>db.execute(
-            "UPDATE order_attempts SET checkpoint=?1,progress_ms=CASE WHEN checkpoint IS NOT ?1 THEN ?2 ELSE progress_ms END,
-             state='running',waiting_for=NULL WHERE run=?3 AND ended_ms IS NULL",params![key,now,run])?,
-        Observation::Waiting(reason) if !reason.is_empty()=>db.execute(
-            "UPDATE order_attempts SET state='waiting',waiting_for=? WHERE run=? AND ended_ms IS NULL",params![reason,run])?,
-        _=>return invalid("invalid_order_observation")
+             WHERE run=?2 AND state IN ('claimed','sent','running') AND ended_ms IS NULL",
+            params![now,run],
+        )?,
+        Observation::Heartbeat => db.execute(
+            "UPDATE order_attempts SET heartbeat_ms=?1 WHERE run=?2 AND ended_ms IS NULL",
+            params![now,run],
+        )?,
+        Observation::Progress(key) if !key.is_empty() => {
+            // Remember the entire set per attempt. A replay after a different
+            // checkpoint (or a restart) must also preserve a dependency wait.
+            let inserted = db.execute(
+                "INSERT INTO order_checkpoints(run,digest)
+                 SELECT run,?2 FROM order_attempts WHERE run=?1 AND ended_ms IS NULL
+                 ON CONFLICT(run,digest) DO NOTHING",
+                params![run,sha256_bytes(key)],
+            )?;
+            if inserted == 0 {
+                if db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE run=? AND ended_ms IS NULL)",
+                    [run], |row| row.get::<_,bool>(0),
+                )? {
+                    return Ok(());
+                }
+                return conflict("stale_order_attempt");
+            }
+            db.execute(
+                "UPDATE order_attempts SET checkpoint=?1,progress_ms=?2,state='running',waiting_for=NULL
+                 WHERE run=?3 AND ended_ms IS NULL",
+                params![key,now,run],
+            )?
+        }
+        Observation::Waiting(reason) if !reason.is_empty() => db.execute(
+            "UPDATE order_attempts SET state='waiting',waiting_for=? WHERE run=? AND ended_ms IS NULL",
+            params![reason,run],
+        )?,
+        _ => return invalid("invalid_order_observation"),
     };
     if applied != 1 {
         return conflict("stale_order_attempt");
