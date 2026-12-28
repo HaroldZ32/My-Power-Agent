@@ -62,6 +62,14 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
                 "次，以上项目共用，金额未知"
             )
         ));
+        if let Some(used) = policy["advice_used"].as_u64() {
+            lines.push(format!(
+                "  {} {used} · {} {}",
+                tr("Used", "已用"),
+                tr("Remaining", "剩余"),
+                n.saturating_sub(used)
+            ));
+        }
         lines.push(tr("  Sends the brief, roster, candidates and relevant task to the configured manager. Changes require review. Set 0 to ask each time.",
             "  当前委托、人员候选和相关工单发给所配总经理。变更另审，改为 0 可逐次确认。").into());
     }

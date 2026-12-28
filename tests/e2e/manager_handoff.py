@@ -241,6 +241,14 @@ def delegated_advice(lab):
             tty.wait("已拒绝")
             assert not lab.board()["orders"]
 
+            api.tool = "chat_assignment"
+            send(api, tty, "把总经理的等级调到可排队，别的都保留。", action="appoint",
+                 person=MANAGER, level=2)
+            changed = pending(lab, tty)
+            tty.wait("已用 2 · 剩余 0")
+            assert changed["effect"]["policy"]["advice_used"] == 2
+            approve(lab, api, tty, changed)
+            assert lab.api("director", action="manager")["policy"]["advice_used"] == 2
             api.tool = "chat_staffing"
             send(api, tty, "给 a 再补一位吧。", **args)
             gate = pending(lab, tty)
