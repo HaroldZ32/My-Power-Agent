@@ -417,7 +417,27 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             need => return Ok(need),
         }
     }
-    let target = json!({"project":name,"instance":uid,"version":b.version});
+    // A new root has no existing order to overwrite. A sibling's claim may
+    // advance the board while its Manager is answering. Keep the original
+    // consultation version in both the binding and the review envelope,
+    // rebuilding all other facts from the live project on each pass.
+    let original = &prior["effect"];
+    let consulting_root = c.tool == "chat_goal"
+        && args["action"] == "create"
+        && prior["state"] == "executing"
+        && prior["decision"]["decision"] == "manager_advice"
+        && original["action"] == "consult_manager"
+        && original["kind"] == "goal"
+        && original["dispatch_item"].is_object();
+    let version = if consulting_root {
+        original["target"]["version"]
+            .as_u64()
+            .filter(|v| *v <= b.version)
+            .ok_or_else(|| Error::Conflict("manager_context_changed".into()))?
+    } else {
+        b.version
+    };
+    let target = json!({"project":name,"instance":uid,"version":version});
     let user = field(c.turn, "prompt")?;
     let staffing = c.tool == "chat_staffing";
     // A manager's reviewed recommendation contains the selected people
@@ -575,6 +595,22 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     }
     let mut effect = json!({"kind":kind,"action":action,"target":target,"manager":manager,
         "context":context,"binding":binding});
+    if kind == "goal" {
+        // An unrelated run is harmless. A pause, a different Leader runtime
+        // or a change to the permitted workspace is material even if the
+        // directory and appointment IDs have not changed.
+        let seat = b.leader.as_ref().and_then(|id| b.seats.get(id));
+        let paths = planning::project_paths(c.db, &name)?;
+        let guard = json!([
+            b.enabled,
+            b.automatic,
+            b.dispatch.paused(),
+            seat,
+            paths,
+            p.snapshot_id
+        ]);
+        effect["goal_binding"] = json!(sha256_hex(&guard.to_string()));
+    }
     if let Some(binding) = candidate_binding {
         effect["candidate_binding"] = json!(binding);
     }
@@ -868,8 +904,14 @@ pub(super) fn advance(
     let receipt = json!({"kind":kind,"project":e["target"]["project"],"instance":e["target"]["instance"],
         "version":e["target"]["version"],"agent":e["manager"]["agent"],"epoch":e["manager"]["epoch"]});
     register(tx, id, kind, &receipt)?;
-    plan["coordination"] =
-        json!({"request":id,"source":e["binding"]["source"],"binding":e["binding"]});
+    // ordinary() has just validated the new order on the live board in
+    // this same transaction. Bind its own review and write to that version.
+    // The original advice and receipt retain the consultation version.
+    let mut binding = e["binding"].clone();
+    if managed && e["kind"] == "goal" {
+        binding["target"]["version"] = plan["target"]["version"].clone();
+    }
+    plan["coordination"] = json!({"request":id,"source":binding["source"],"binding":binding});
     if r["decision"]["decision"] == "manager_advice" {
         plan["coordination"]["mandate"] = r["decision"].clone();
     }

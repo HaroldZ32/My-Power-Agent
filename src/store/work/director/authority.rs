@@ -240,10 +240,17 @@ pub(crate) fn route(
         return Err("outside_appointment");
     }
     let term = appointment["epoch"].as_i64().ok_or("appointment_changed")?;
-    if to["id"] != appointment["agent"]
-        || (to["role"] == "manager" && to["term"] != term.to_string())
-        || (to["role"] != "manager" && turn["manager_epoch"] != term)
-    {
+    // A role address carries a canonical decimal string. A personal chat
+    // instead binds its appointment as an integer on the authenticated turn.
+    let addressed_term = if to["role"] == "manager" {
+        to["term"]
+            .as_str()
+            .filter(|s| *s == "0" || !s.starts_with(['+', '-', '0']))
+            .and_then(|s| s.parse::<i64>().ok())
+    } else {
+        turn["manager_epoch"].as_i64()
+    };
+    if to["id"] != appointment["agent"] || addressed_term != Some(term) {
         return Err("appointment_changed");
     }
     if !allowed {
@@ -408,6 +415,11 @@ mod tests {
             route(&user, &m, "delta", "new", "task", 100),
             Err("manager_not_authorized_for_project")
         );
+        for invalid in [json!(9), json!("09"), json!("+9"), Value::Null] {
+            let mut stale = user.clone();
+            stale["to"]["term"] = invalid;
+            assert_eq!(choose(&stale, &m), Err("appointment_changed"));
+        }
         m["epoch"] = json!(10);
         assert_eq!(choose(&user, &m), Err("appointment_changed"));
         user["to"]["role"] = json!("person");
