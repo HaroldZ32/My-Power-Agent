@@ -43,8 +43,21 @@ fn direct(db: &Connection, name: &str) -> Value {
         status: &p.status,
         updated: p.updated_ms,
     };
-    let pending:i64=db.query_row("SELECT count(*) FROM human_questions WHERE project_name=? AND status='pending' AND kind!='alert'",[name],|r|r.get(0)).unwrap();
-    project.summary(name, &uid, pending as usize, p.updated_ms)
+    let questions: u32 = db.query_row(
+        "SELECT count(*) FROM human_questions WHERE project_name=? AND status='pending' AND kind!='alert'",
+        [name], |r| r.get(0)).unwrap();
+    let deliveries: u32 = db
+        .query_row(
+            "SELECT count(*) FROM delivery_orders WHERE uid=? AND state='WAITING_APPROVAL'",
+            [&uid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut summary = project.summary(name, &uid, (questions + deliveries) as usize, p.updated_ms);
+    if deliveries > 0 {
+        summary["pending_deliveries"] = json!(deliveries);
+    }
+    summary
 }
 
 #[derive(Default, Debug)]
@@ -122,6 +135,7 @@ fn waiting_delivery_count_follows_the_original_project_and_clears_after_approval
         let p = page();
         assert_eq!(p["items"].as_array().unwrap().len(), 1);
         let row = &p["items"][0];
+        assert_eq!(*row, direct(&s.db, "proj-001"));
         assert_eq!(row["instance"], uid);
         assert_eq!(row["pending_deliveries"], 2);
         assert_eq!(row["decisions"], 2);
@@ -132,6 +146,7 @@ fn waiting_delivery_count_follows_the_original_project_and_clears_after_approval
     )
     .unwrap();
     assert_eq!(page()["items"][0]["pending_deliveries"], 1);
+    assert_eq!(page()["items"][0], direct(&s.db, "proj-001"));
     s.db.execute(
         "UPDATE delivery_orders SET state='CANCELLED' WHERE id='D-2'",
         [],
