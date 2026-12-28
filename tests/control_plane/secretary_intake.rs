@@ -31,6 +31,18 @@ fn send(key: &str) -> Value {
     json!({"action":"send","request_id":key,"text":"接管这个项目，让团队补齐登录测试。"})
 }
 
+async fn approve_team(c: &AdminClient, pending: Value) -> Value {
+    assert_eq!(pending["status"], "confirm", "{pending}");
+    assert_eq!(pending["personnel_changes"][0]["to"], "leader");
+    assert_eq!(pending["personnel_changes"][1]["to"], "member");
+    let decision = json!({"action":"confirm","operation_id":pending["operation_id"],
+        "version":pending["version"],"approve":true});
+    let (a, b) = tokio::join!(c.secretary(decision.clone()), c.secretary(decision));
+    let result = a.unwrap();
+    assert_eq!(result, b.unwrap());
+    result
+}
+
 #[tokio::test]
 async fn secretary_snapshot_intake_binds_plain_tree_team_goal_and_receipt() {
     let ws = TempWorkspace::new("intake");
@@ -41,9 +53,11 @@ async fn secretary_snapshot_intake_binds_plain_tree_team_goal_and_receipt() {
     let p = configure(&c, &source, None).await;
     assert!(p["excluded"].as_array().unwrap().contains(&json!(".env")));
     let (one, two) = tokio::join!(c.secretary(send("take")), c.secretary(send("take")));
-    let receipt = one.unwrap();
+    let pending = one.unwrap();
+    assert_eq!(pending, two.unwrap());
+    assert!(c.list_projects().await.unwrap().is_empty());
+    let receipt = approve_team(&c, pending).await;
     assert_eq!(receipt["status"], "done", "{receipt}");
-    assert_eq!(receipt, two.unwrap());
     let steps = receipt["steps"].as_array().unwrap();
     assert_eq!(
         steps
@@ -115,7 +129,7 @@ async fn secretary_snapshot_intake_stops_on_changed_input_and_revocation() {
     let source = ws.repo_dir("app");
     let p = configure(&c, &source, None).await;
     fs::write(source.join("README.md"), "unexpected").unwrap();
-    let paused = c.secretary(send("stale")).await.unwrap();
+    let paused = approve_team(&c, c.secretary(send("stale")).await.unwrap()).await;
     assert_eq!(paused["status"], "waiting", "{paused}");
     assert!(paused["steps"].as_array().unwrap().is_empty());
     assert!(c.list_projects().await.unwrap().is_empty());
@@ -148,7 +162,7 @@ async fn secretary_snapshot_intake_reads_a_pinned_commit_without_touching_the_ch
     git(&source, &["commit", "-qam", "next"]);
     fs::write(source.join("README.md"), "unsaved content").unwrap();
     let before = git(&source, &["show-ref"]);
-    let result = c.secretary(send("goal")).await.unwrap();
+    let result = approve_team(&c, c.secretary(send("goal")).await.unwrap()).await;
     assert_eq!(result["status"], "done", "{result}");
     assert_eq!(
         c.work("app", json!({"action":"version.get","revision":1}))
@@ -227,7 +241,7 @@ async fn secretary_snapshot_intake_resumes_after_publication_or_a_rolled_back_go
             "CREATE TRIGGER interrupt BEFORE {event} BEGIN SELECT RAISE(ABORT,'interrupted'); END;"
         ))
             .unwrap();
-        let partial = c.secretary(send(name)).await.unwrap();
+        let partial = approve_team(&c, c.secretary(send(name)).await.unwrap()).await;
         assert_eq!(partial["status"], "waiting", "{partial}");
         assert_eq!(partial["steps"].as_array().unwrap().len(), steps);
         let b = c.work("app", json!({"action":"list"})).await.unwrap();
@@ -274,7 +288,7 @@ async fn secretary_snapshot_intake_never_adopts_an_identical_out_of_band_import(
     let source = ws.repo_dir("app");
     let p = configure(&c, &source, None).await;
     fs::write(source.join("README.md"), "unapproved").unwrap();
-    let paused = c.secretary(send("original")).await.unwrap();
+    let paused = approve_team(&c, c.secretary(send("original")).await.unwrap()).await;
     assert_eq!(paused["status"], "waiting");
     fs::write(source.join("README.md"), "# app\n").unwrap();
     let (preview, mut req) = approved(&c, inputs("app", &source, None), "other").await;
@@ -305,7 +319,7 @@ async fn secretary_snapshot_intake_preserves_the_original_receipt_across_an_offl
     let d = start(&ws);
     let c = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
     configure(&c, &ws.repo_dir("app"), None).await;
-    let receipt = c.secretary(send("restore")).await.unwrap();
+    let receipt = approve_team(&c, c.secretary(send("restore")).await.unwrap()).await;
     assert_eq!(receipt["status"], "done");
     drop(d);
     let doctor = |args: &[&str]| -> Value {
@@ -408,9 +422,10 @@ async fn secretary_followup_intake_replays_without_delivery_or_schedule_authorit
     bypass["follow_up"] = json!({"deliveries":[{"method":"archive","destination":"override"}]});
     assert!(c.secretary(bypass).await.is_err());
     let (x, y) = tokio::join!(c.secretary(req.clone()), c.secretary(req.clone()));
-    let result = x.unwrap();
+    let pending = x.unwrap();
+    assert_eq!(pending, y.unwrap());
+    let result = approve_team(&c, pending).await;
     assert_eq!(result["status"], "done", "{result}");
-    assert_eq!(result, y.unwrap());
     assert_eq!(result["steps"].as_array().unwrap().len(), 3);
     let next = &result["follow_up"];
     assert_eq!(next["deliveries"][1]["merge"], false);

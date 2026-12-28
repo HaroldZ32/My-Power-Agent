@@ -5,6 +5,7 @@ use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
 mod delegation;
+mod routing;
 pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
 pub(super) mod answers;
@@ -259,6 +260,9 @@ impl Service {
             roles::preserve_service(&r["profile"], slot.as_ref(), profile.as_mut())?;
             roles::sync_service(tx, role, slot.as_ref(), profile.as_ref())?;
             *slot = profile;
+            if role == "manager" {
+                routing::refresh_runtime(tx, self.version)?;
+            }
         } else {
             let project = field(r, "project")?;
             let p = Store::query_project(tx, project)?
@@ -350,7 +354,10 @@ impl Service {
                 return conflict("request_id_conflict");
             }
             check_request_match(&saved, input)?;
-            if plan["status"] == "waiting" {
+            if plan["status"] == "waiting"
+                && plan["reason"] != "manager_service"
+                && plan["reason"] != "manager_reply_unknown"
+            {
                 self.authorize(&plan)?;
                 plan["status"] = json!("running");
                 plan.as_object_mut().unwrap().remove("reason");
@@ -488,10 +495,23 @@ impl Service {
         if action != "team" {
             push(operation)?;
         }
+        let constraints = if action == "create" {
+            let Some(c) =
+                personal::workbench_constraints(field(input, "text")?, pending.last().unwrap())
+            else {
+                return Ok(
+                    json!({"status":"clarify","project":project,"instance":uid,"reason":"no_delegation","summary":"没有收到明确的交办要求。"}),
+                );
+            };
+            c
+        } else {
+            Value::Null
+        };
+        let appoint = pending.iter().any(|s| s["action"] == "team");
         let automatic = action == "automatic";
         let mut plan = json!({
             "project":project,"instance":uid,"version":self.version,"expected_version":expected,
-            "status":if automatic{"confirm"}else{"running"},"pending":pending,"steps":[]});
+            "status":if automatic||appoint{"confirm"}else{"running"},"pending":pending,"steps":[],"_constraints":constraints});
         self.authorize(&plan)?;
         if let Some(f) = intent.follow_up {
             plan["follow_up"] = json!({"deliveries":f.deliveries});
@@ -500,7 +520,26 @@ impl Service {
                     json!(self.policy.timezone.as_deref().unwrap_or("UTC"));
             }
         }
-        if automatic {
+        if appoint {
+            let changes:Vec<_>=self.policy.team.iter().enumerate().map(|(i,m)|json!({"agent":m.agent,"from":null,"to":if i==0 {"leader"}else{"member"}})).collect();
+            let names = changes
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} @{}",
+                        if c["to"] == "leader" {
+                            "负责人"
+                        } else {
+                            "成员"
+                        },
+                        c["agent"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("，");
+            plan["summary"] = json!(format!("请核对 {project} 的新增任职。{names}。"));
+            plan["personnel_changes"] = json!(changes);
+        } else if automatic {
             plan["summary"]=json!(format!("开启 {project} 的自动执行会调用团队配置的模型并可能产生费用。只限此项目，不授予外部写入。"));
         } else if pending.is_empty() {
             plan["status"] = json!("done");
@@ -538,6 +577,8 @@ fn lookup(db: &Connection, request_id: &str) -> Result<Option<(Value, Value)>> {
 fn public(mut plan: Value) -> Value {
     if let Some(fields) = plan.as_object_mut() {
         fields.remove("_dispatch_source");
+        fields.remove("_constraints");
+        fields.remove("_manager");
     }
     if let Some(pending) = plan.as_object_mut().and_then(|o| o.remove("pending")) {
         if let Some(step) = pending.get(0) {
@@ -587,7 +628,11 @@ impl Service {
             plan["status"] = json!("running");
         } else {
             plan["status"] = json!("declined");
-            plan["summary"] = json!("已拒绝，未开启自动执行。");
+            plan["summary"] = json!(if plan["personnel_changes"].is_array() {
+                "已拒绝，未安排团队。"
+            } else {
+                "已拒绝，未开启自动执行。"
+            });
             plan["pending"] = json!([]);
         }
         save_plan(tx, &plan)?;
@@ -663,14 +708,15 @@ impl Service {
 
     fn advance(&self, tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
         let mut plan = read_plan(tx, req)?;
-        let step = plan["pending"][0].clone();
+        let mut step = plan["pending"][0].clone();
         if plan["status"] != "running" || req["step"] != step["idempotency_key"] {
             return Ok(ControlOutcome::plain(public(plan)));
         }
         self.authorize(&plan)?;
         conversation::check_origin(tx, &plan)?;
-        let action = field(&step, "action")?;
-        let key = field(&step, "idempotency_key")?;
+        let original_step = step.clone();
+        let action = field(&original_step, "action")?;
+        let key = field(&original_step, "idempotency_key")?;
         let project = field(&plan, "project")?.to_owned();
         let before = plan["expected_version"].clone();
         let mut result = ControlOutcome::plain(Value::Null);
@@ -706,13 +752,21 @@ impl Service {
                     return conflict("stale_work_order");
                 }
             }
+            if action == "create" {
+                if let Some(reply) = routing::before_root(tx, self, &mut plan, &board)? {
+                    return Ok(ControlOutcome::plain(reply));
+                }
+                routing::constrain(&plan, &mut step);
+            }
             let targets = board.resident_targets(&p);
             let mut delivery = None;
             let dispatch = (action == "create")
                 .then(|| delegation::reserve(tx, &plan, key))
                 .transpose()?;
             let mut outcome = match action {
-                "team" => self.set_team(tx, &p, &mut board)?,
+                "team" if plan["decision"] == true && plan["personnel_changes"].is_array() => {
+                    self.set_team(tx, &p, &mut board)?
+                }
                 "answer" if step["question_id"].is_string() && !board.enabled => {
                     let sent = Store::answer_question_tx(
                         tx,
@@ -894,6 +948,8 @@ impl Store {
                 } else {
                     personal::recover(tx)?;
                 }
+                director::coordination::interrupted(tx)?;
+                routing::interrupted(tx)?;
                 continuity::recover_turns(tx)?
             }
             "context" => continuity::context(tx, req)?,
@@ -958,6 +1014,30 @@ impl Store {
                     .1,
             ),
             "confirm" => public(service.confirm(tx, req)?),
+            // Only the local control plane can resume the original hosted
+            // turn. A confirmation never chooses a different brief or host.
+            "confirmed_input" => {
+                let plan = read_plan(tx, req)?;
+                if plan["decision"] != true
+                    || !plan["personnel_changes"].is_array()
+                    || plan["status"] != "running"
+                {
+                    Value::Null
+                } else {
+                    service.authorize(&plan)?;
+                    let (input, _) = lookup(tx, field(&plan, "request_id")?)?
+                        .ok_or_else(|| Error::Conflict("unknown_secretary_request".into()))?;
+                    if input["use_host"] == true && input["_device"].is_null() {
+                        input
+                    } else {
+                        Value::Null
+                    }
+                }
+            }
+            "dispatch.check" | "dispatch.live" | "dispatch.reply" | "dispatch.failed" => {
+                routing::ticket(tx, &service, req)?
+            }
+            "dispatch.resume" => routing::resume(tx, &service)?,
             "advance" => {
                 outcome = service.advance(tx, req)?;
                 outcome.value.take()

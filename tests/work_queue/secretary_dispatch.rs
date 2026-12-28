@@ -1,0 +1,171 @@
+//! Exercise the compatibility transport at each committed operation boundary.
+use super::*;
+
+fn input() -> Value {
+    json!({"action":"send","project":"app","text":"给 app 下单，修好导出","request_id":"one"})
+}
+
+fn configured(online: bool) -> (Fixture, Store, Value) {
+    let f = Fixture::new();
+    f.db()
+        .execute_batch("DELETE FROM project_members; UPDATE projects SET leader_id=NULL")
+        .unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "app");
+    write(&mut s, "app", json!({"action":"automatic","on":false}));
+    let mut policy = json!({"roots":{"app":"/tmp"},"allow":["create"]});
+    if online {
+        policy["manager"] = json!({"harness":"pi","model":"fixture/manager"});
+    }
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,"policy":policy})),
+    );
+    internal(
+        &mut s,
+        direct(json!({"action":"appoint","epoch":0,"agent":"3","projects":["app"]})),
+    );
+    let plan = internal(&mut s, delegation(input()));
+    assert_eq!(plan["status"], "running", "{plan}");
+    assert!(plan.get("_manager").is_none() && plan.get("_dispatch_source").is_none());
+    (f, s, plan)
+}
+
+fn dispatch(s: &mut Store, plan: &Value) -> Value {
+    let job = internal(s, step(plan));
+    let ctx = &job["manager_job"]["context"];
+    assert_eq!(ctx["author"], "3");
+    assert_eq!(ctx["leader"], "1");
+    assert_eq!(ctx["user"], input()["text"]);
+    assert_eq!(ctx["task"], "goal");
+    job["manager_job"]["ticket"].clone()
+}
+
+fn check(ticket: &Value) -> W {
+    delegation(json!({"action":"dispatch.check","ticket":ticket}))
+}
+
+fn answer(ticket: &Value) -> W {
+    delegation(
+        json!({"action":"dispatch.reply","ticket":ticket,"reply":{"outcome":"Export","recipient":"1","schedule":"Today"}}),
+    )
+}
+
+fn board(s: &mut Store) -> Value {
+    user(s, "app", json!({"action":"list"}))
+}
+
+#[test]
+fn v04_legacy_order_checks_the_dispatcher_before_and_after_sending() {
+    for phase in ["reserve", "sent", "reply", "accepted"] {
+        let (_f, mut s, plan) = configured(true);
+        let ticket = dispatch(&mut s, &plan);
+        assert_eq!(internal(&mut s, step(&plan))["reason"], "manager_pending");
+        if phase == "reserve" {
+            internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+            assert!(s
+                .execute_control(ControlCommand::Work(check(&ticket)))
+                .is_err());
+        } else {
+            assert_eq!(internal(&mut s, check(&ticket))["valid"], true);
+            assert!(s
+                .execute_control(ControlCommand::Work(check(&ticket)))
+                .is_err());
+            if phase == "sent" {
+                internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+                assert_eq!(internal(&mut s, answer(&ticket))["recorded"], false);
+            } else {
+                assert_eq!(internal(&mut s, answer(&ticket))["recorded"], true);
+                if phase == "reply" {
+                    write(&mut s, "app", json!({"action":"leader","agent":"2"}));
+                } else {
+                    let done = internal(&mut s, step(&plan));
+                    assert_eq!(done["status"], "done");
+                    assert_eq!(done["dispatcher"], "3");
+                    assert_eq!(done["recipient"], "1");
+                    assert_eq!(done["schedule"], "Today");
+                    assert_eq!(internal(&mut s, delegation(input())), done);
+                    assert_eq!(internal(&mut s, step(&plan)), done);
+                    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+                    continue;
+                }
+            }
+        }
+        assert!(
+            s.execute_control(ControlCommand::Work(step(&plan)))
+                .is_err(),
+            "{phase}"
+        );
+        assert_eq!(board(&mut s)["orders"], json!([]), "{phase}");
+    }
+}
+
+#[test]
+fn v04_legacy_outage_holds_original_term_until_the_manager_returns() {
+    let (f, mut s, plan) = configured(false);
+    let waiting = internal(&mut s, step(&plan));
+    assert_eq!(waiting["reason"], "manager_service");
+    assert_eq!(internal(&mut s, delegation(input())), waiting);
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, delegation(json!({"action":"recover_turns"})));
+    let resume = delegation(json!({"action":"dispatch.resume"}));
+    assert_eq!(internal(&mut s, resume.clone()), json!([]));
+    internal(
+        &mut s,
+        delegation(
+            json!({"action":"profile","role":"manager","version":1,"profile":{"harness":"pi","model":"fixture/manager"}}),
+        ),
+    );
+    let jobs = internal(&mut s, resume.clone());
+    assert_eq!(jobs[0]["operation_id"], plan["operation_id"]);
+    assert_eq!(internal(&mut s, resume), json!([]));
+    let ticket = dispatch(&mut s, &jobs[0]);
+    internal(&mut s, check(&ticket));
+    internal(&mut s, answer(&ticket));
+    let result = internal(&mut s, step(&jobs[0]));
+    assert_eq!(result["status"], "done");
+    assert_eq!(result["dispatcher"], "3");
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn v04_workbench_restart_only_retries_an_unsent_request() {
+    for phase in ["reserved", "sent", "completed"] {
+        let (f, mut s, plan) = configured(true);
+        let first = dispatch(&mut s, &plan);
+        if phase != "reserved" {
+            internal(&mut s, check(&first));
+        }
+        if phase == "completed" {
+            internal(&mut s, answer(&first));
+        }
+        drop(s);
+        let mut s = f.open();
+        internal(&mut s, delegation(json!({"action":"recover_turns"})));
+        let jobs = internal(&mut s, delegation(json!({"action":"dispatch.resume"})));
+        if phase == "sent" {
+            assert_eq!(jobs, json!([]));
+            assert_eq!(
+                internal(&mut s, delegation(input()))["reason"],
+                "manager_reply_unknown"
+            );
+            assert_eq!(internal(&mut s, answer(&first))["recorded"], false);
+            assert_eq!(board(&mut s)["orders"], json!([]));
+            continue;
+        }
+        assert_eq!(jobs[0]["operation_id"], plan["operation_id"]);
+        if phase == "reserved" {
+            let next = dispatch(&mut s, &jobs[0]);
+            assert_ne!(next["attempt"], first["attempt"]);
+            assert!(s
+                .execute_control(ControlCommand::Work(check(&first)))
+                .is_err());
+            internal(&mut s, check(&next));
+            internal(&mut s, answer(&next));
+        }
+        let done = internal(&mut s, step(&jobs[0]));
+        assert_eq!(done["status"], "done", "{phase} {done}");
+        assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+    }
+}
