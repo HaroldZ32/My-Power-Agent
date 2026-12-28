@@ -12,7 +12,7 @@ from terminal_lab import Terminal
 
 MANAGER, LEADER, MEMBER = "8531", "8532", "8533"
 SPEC = dict(outcome="Review the team plan", scope="Leader organizes independent verification",
-            acceptance="Test the two sides separately", verification="Offline browser")
+            acceptance="Test the export separately", verification="Offline browser")
 
 
 def initial(lab, stack):
@@ -22,7 +22,7 @@ def initial(lab, stack):
         assert "other-project-SECRET" not in prompt
         if getattr(api, "replay", None):
             gate = api.replay
-            assert "优先测试换色" in prompt
+            assert "优先测试重试" in prompt
             reply = lab.api("secretary", action="personal.decide", id=gate["id"],
                             revision=gate["revision"], review_id=gate["review_id"], decision="approve")
             assert reply["state"] == "executing" and reply["replay"]
@@ -76,11 +76,11 @@ def run(lab):
             assert not lab.board()["orders"] and not manager.posts
             assert draft["envelope"]["cost_bound"]["paid_runs"]
             tty.keys("2", "Enter")
-            tty.paste("优先测试换色")
+            tty.paste("优先测试重试")
             tty.keys("Enter")
-            tty.wait("你的修改", also=("优先测试换色",), timeout=35)
+            tty.wait("你的修改", also=("优先测试重试",), timeout=35)
             amended, = turns(lab)["pending"]
-            assert amended["effect"]["context"]["change"] == "优先测试换色"
+            assert amended["effect"]["context"]["change"] == "优先测试重试"
             manager.replay = amended
             second = proceed(lab, tty, amended, "请总经理拟方案")
             assert manager.replay is None and not second["envelope"]["cost_bound"]["paid_runs"]
@@ -122,10 +122,10 @@ def run(lab):
             assert approved["result"]["state"] == "DRAFT"
             # Separate setup for child selection. The draft itself was never runnable.
             lab.write("a", action="publish", id=approved["result"]["goal"])
-            manager.advice = dict(owner=MEMBER, outcome="Check both colors", scope="Board",
-                                  acceptance="Repeat after switching colors")
+            manager.advice = dict(owner=MEMBER, outcome="Check retries", scope="Export",
+                                  acceptance="No duplicate rows")
             api.tool = "chat_order"
-            send(api, tty, "棋盘先拆一步，安排个人测换手。", project="a", action="create",
+            send(api, tty, "导出先拆一步，安排个人测重试。", project="a", action="create",
                  parent=approved["result"]["goal"], owner="SECRETARY-INVENTED",
                  outcome="SECRETARY-INVENTED", scope="secretary scope", acceptance="secretary acceptance")
             gate = pending(lab, tty)
@@ -134,7 +134,7 @@ def run(lab):
             assert parent["acceptance"] == lab.board()["orders"][0]["acceptance"]
             assert SPEC["acceptance"] in parent["acceptance"]
             second = proceed(lab, tty, gate, "请总经理拟方案")
-            tty.wait("总经理建议", also=("Check both colors",))
+            tty.wait("总经理建议", also=("Check retries",))
             assert second["input"]["owner"] == MEMBER and manager.checked == 3
             lab.api("director", action="dismiss", epoch=1)
             tty.keys("1", "Enter")
