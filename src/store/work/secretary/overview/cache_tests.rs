@@ -43,8 +43,21 @@ fn direct(db: &Connection, name: &str) -> Value {
         status: &p.status,
         updated: p.updated_ms,
     };
-    let pending:i64=db.query_row("SELECT count(*) FROM human_questions WHERE project_name=? AND status='pending' AND kind!='alert'",[name],|r|r.get(0)).unwrap();
-    project.summary(name, &uid, pending as usize, p.updated_ms)
+    let questions: u32 = db.query_row(
+        "SELECT count(*) FROM human_questions WHERE project_name=? AND status='pending' AND kind!='alert'",
+        [name], |r| r.get(0)).unwrap();
+    let deliveries: u32 = db
+        .query_row(
+            "SELECT count(*) FROM delivery_orders WHERE uid=? AND state='WAITING_APPROVAL'",
+            [&uid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut summary = project.summary(name, &uid, (questions + deliveries) as usize, p.updated_ms);
+    if deliveries > 0 {
+        summary["pending_deliveries"] = json!(deliveries);
+    }
+    summary
 }
 
 #[derive(Default, Debug)]
@@ -101,6 +114,45 @@ fn overview_hot_page_does_not_read_boards_or_grow_with_unopened_projects() {
         times.sort_unstable();
         eprintln!("F4 projects={projects} orders/project={orders} page=4 cold {cold:?} {cold_time:?} hot {hot:?} bytes={bytes} p50={:?} p95={:?}", times[20],times[38]);
     }
+}
+
+#[test]
+fn waiting_delivery_count_follows_the_original_project_and_clears_after_approval() {
+    let mut s = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+    sample(&mut s, 2, 1);
+    let uid = knowledge::uid(&s.db, "proj-001").unwrap();
+    let page = || read(&s.db, &json!({"view":"projects","filter":"decisions"})).unwrap();
+    assert_eq!(page()["items"], json!([]));
+    s.db.execute(
+        "INSERT INTO delivery_orders(uid,id,state,method,body,created_ms)
+        VALUES(?1,'D-1','WAITING_APPROVAL','directory','{}',1),
+              (?1,'D-2','WAITING_APPROVAL','archive','{}',2),
+              (?1,'D-3','SUCCEEDED','directory','{}',3)",
+        [&uid],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let p = page();
+        assert_eq!(p["items"].as_array().unwrap().len(), 1);
+        let row = &p["items"][0];
+        assert_eq!(*row, direct(&s.db, "proj-001"));
+        assert_eq!(row["instance"], uid);
+        assert_eq!(row["pending_deliveries"], 2);
+        assert_eq!(row["decisions"], 2);
+    }
+    s.db.execute(
+        "UPDATE delivery_orders SET state='QUEUED' WHERE id='D-1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(page()["items"][0]["pending_deliveries"], 1);
+    assert_eq!(page()["items"][0], direct(&s.db, "proj-001"));
+    s.db.execute(
+        "UPDATE delivery_orders SET state='CANCELLED' WHERE id='D-2'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(page()["items"], json!([]));
 }
 
 #[test]

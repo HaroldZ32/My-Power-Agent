@@ -143,7 +143,7 @@ def chat(lab, combined):
                   engine.checked, "individually capped runs, other goal untouched")
 
 
-def integrated(lab, after_accept=None):
+def integrated(lab, after_accept=None, *, home_review=None):
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         api = setup(lab, stack, proposed)
@@ -168,6 +168,10 @@ def integrated(lab, after_accept=None):
             req = pending(lab, tty)
             tty.wait("合计上限 5", also=("包含范围内新增子任务",))
             approve(lab, api, tty, req)
+            if home_review:
+                home_review(lab, api, tty)
+                assert len(stages) == 5 and engine.checked == 7
+                return
             order = lab.until(lambda: lab.board(PROJECT)["orders"][0], lambda o: o["state"] == "SUBMITTED",
                               timeout=90)
             assert order["result"] == evidence and len(stages) == 5 and engine.checked == 7

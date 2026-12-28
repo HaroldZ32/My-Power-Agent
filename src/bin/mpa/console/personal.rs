@@ -4,6 +4,7 @@ use super::*;
 use agent_channel::admin_client::ProjectEventStream;
 use composer::{Choice, Draft, Search};
 mod evidence;
+pub(super) mod handoff;
 mod pending;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +14,10 @@ pub(super) enum Operation {
     Suggest,
     Pending,
     Decisions,
+    Ready,
+    AcceptReady,
+    PrepareLocal,
+    DeliverLocal,
     Records,
     MoreRecords,
     Evidence,
@@ -48,6 +53,8 @@ pub(super) struct Thread {
     pub reading: reading::Viewport,
     pub next: Option<i64>,
     pub pending: Vec<Value>,
+    pub ready: handoff::Notices,
+    handoff: Option<handoff::Review>,
     pub other_pending: Vec<Value>,
     pub panel: Option<requests::Panel>,
     session: Value,
@@ -466,6 +473,10 @@ impl App {
             }
             Operation::Evidence => return self.view_evidence(&client, value).await,
             Operation::Decisions => return self.project_decisions(&client, value).await,
+            Operation::Ready => return self.review_ready(&client, value).await,
+            Operation::AcceptReady | Operation::PrepareLocal | Operation::DeliverLocal => {
+                return self.confirm_handoff(&client, op, value).await;
+            }
             Operation::Pending => {
                 self.load_personal(&client, false).await?;
                 if self.personal.panel.is_some() {

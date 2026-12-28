@@ -904,19 +904,25 @@ impl App {
 
     fn popup(&self, f: &mut Frame, dialog: &Dialog) -> u16 {
         let area = f.area();
-        let width = area
-            .width
-            .saturating_sub(4)
-            .min(if matches!(dialog, Dialog::Receipt(_)) {
+        let width = area.width.saturating_sub(4).min(
+            if matches!(
+                dialog,
+                Dialog::Receipt(_)
+                    | Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), _)
+            ) {
                 108
             } else {
                 76
-            });
+            },
+        );
         let extended = matches!(
             dialog,
             Dialog::Receipt(_)
                 | Dialog::Confirm(
                     Op::Promote
+                        | Op::Personal(
+                            personal::Operation::AcceptReady | personal::Operation::DeliverLocal
+                        )
                         | Op::Coordinate
                         | Op::Talk(
                             Action::Write
@@ -934,7 +940,8 @@ impl App {
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 4).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) | Dialog::Meeting(_) => 10,
-            Dialog::Receipt(_) => 42,
+            Dialog::Receipt(_)
+            | Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), _) => 42,
             _ if extended => 30,
             _ => 14,
         }

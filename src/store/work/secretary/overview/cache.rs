@@ -249,9 +249,14 @@ fn batch(
         let mut updates = vec![];
         let mut dependencies = vec![];
         for row in result.iter_mut().filter(|row| row.summary.is_none()) {
-            let (pending, latest) = stats[&row.uid];
-            let (summary, sources, deadline) =
-                rebuild(db, row, pending, latest, &mut dependencies)?;
+            let counts = &stats[&row.uid];
+            let (mut summary, sources, deadline) =
+                rebuild(db, row, counts.pending, counts.latest, &mut dependencies)?;
+            // As with the phase counts, omit empty buckets. Projects without
+            // a pending delivery keep the existing summary and cache shape.
+            if counts.deliveries > 0 {
+                summary["pending_deliveries"] = json!(counts.deliveries);
+            }
             updates.push(json!([summary, sources, deadline]));
             row.summary = Some(summary);
         }

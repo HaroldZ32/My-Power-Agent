@@ -20,12 +20,18 @@ macro_rules! decisions {
     };
 }
 
+pub(super) struct Statistics {
+    pub(super) pending: usize,
+    pub(super) latest: i64,
+    pub(super) deliveries: usize,
+}
+
 // Use only the selected instances. Keeping the exact same UNION as the
 // decisions drill-down avoids discrepancies when a decision type changes.
 pub(super) fn statistics(
     db: &Connection,
     projects: &[Value],
-) -> Result<BTreeMap<String, (usize, i64)>> {
+) -> Result<BTreeMap<String, Statistics>> {
     let mut stmt = db.prepare_cached(concat!(
         "WITH scope AS MATERIALIZED (SELECT value->>0 AS name,value->>1 AS uid FROM json_each(?1)),
          decisions AS MATERIALIZED (", decisions!(), ")
@@ -35,11 +41,19 @@ pub(super) fn statistics(
                 coalesce((SELECT max(coalesce(ended_ms,started_ms)) FROM work_runs WHERE project=s.name),0),
                 coalesce((SELECT created_ms FROM work_log WHERE project=s.name ORDER BY seq DESC LIMIT 1),0),
                 coalesce((SELECT max(updated_ms) FROM requirement_meetings WHERE uid=s.uid),0),
-                coalesce((SELECT created_ms FROM delivery_events WHERE uid=s.uid ORDER BY seq DESC LIMIT 1),0))
+                coalesce((SELECT created_ms FROM delivery_events WHERE uid=s.uid ORDER BY seq DESC LIMIT 1),0)),
+            (SELECT count(*) FROM decisions d WHERE d.uid=s.uid AND kind='delivery')
          FROM scope s"
     ))?;
     let items = stmt.query_map([json!(projects).to_string()], |r| {
-        Ok((r.get(0)?, (r.get::<_, u32>(1)? as usize, r.get(2)?)))
+        Ok((
+            r.get(0)?,
+            Statistics {
+                pending: r.get::<_, u32>(1)? as usize,
+                latest: r.get(2)?,
+                deliveries: r.get::<_, u32>(3)? as usize,
+            },
+        ))
     })?;
     Ok(items.collect::<rusqlite::Result<_>>()?)
 }

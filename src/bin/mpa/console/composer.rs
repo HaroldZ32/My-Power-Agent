@@ -435,6 +435,9 @@ impl App {
         let home = self.personal_home();
         let draft = &mut self.composer.draft;
         match key.code {
+            F(6) if home && self.personal.secretary() && !self.personal.ready.is_empty() => {
+                return Some((Op::Personal(personal::Operation::Ready), String::new()));
+            }
             Esc if home && self.personal.active().is_some() => {
                 return Some((
                     Op::Personal(personal::Operation::Interrupt),
