@@ -1235,6 +1235,19 @@ async fn v22_indeterminate_resume_never_falls_back_to_a_second_prompt() {
     .expect("uncertain delivery requires reconciliation");
     assert_eq!(ctrl.resumed_calls.lock().unwrap().len(), 1);
     assert_eq!(ctrl.started_sessions.lock().unwrap().len(), original);
+    let stopped = h.cp.get_agent("1").await.unwrap();
+    assert_eq!(stopped.recovery_attempts, 1);
+    assert_eq!(
+        stopped.last_error.as_deref(),
+        Some("session_recovery_requires_reconciliation")
+    );
+    let snapshot: Value =
+        serde_json::from_str(stopped.recovery_snapshot_json.as_deref().unwrap()).unwrap();
+    assert_eq!(snapshot["attempt"], 1);
+    assert_eq!(
+        snapshot["reason"],
+        "session_recovery_requires_reconciliation"
+    );
 }
 
 #[tokio::test]
@@ -3834,6 +3847,83 @@ async fn watchdog_mark_degraded_clears_runtime_and_switch_rescues_without_overri
         !h.hooks.is_host_running("2"),
         "switch_agent must NOT auto-launch hosts for an intentionally stopped agent"
     );
+}
+
+#[tokio::test]
+async fn v20_repeated_crashes_reset_only_after_new_verified_evidence() {
+    let cfg = WatchdogConfig::default()
+        .with_tick_interval(Duration::from_millis(25))
+        .with_base_backoff(Duration::from_millis(15))
+        .with_max_retries(1);
+    let h = RuntimeTestHarness::start("crash-progress", cfg, false).await;
+    let ctrl = MockHostController::new();
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("recover", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Member").await.unwrap();
+    let hired =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "recover".into(),
+            harness: HarnessKind::Pi,
+            is_leader: false,
+            role: "member".into(),
+            model: Some("m1".into()),
+            sub_model: Some("m2".into()),
+        })
+        .await
+        .unwrap();
+    let sid = hired.agent.host_session_id.unwrap();
+    let mut events = h.cp.subscribe_events();
+    for (n, output) in ["first", "second", "third", "fourth", "first"]
+        .iter()
+        .enumerate()
+    {
+        let repeated = n == 4;
+        h.hooks
+            .watchdog()
+            .record_host_event(
+                "1",
+                HostRole::Captain,
+                &HostEvent::ToolUpdate {
+                    session_id: sid.clone(),
+                    call_id: Some(format!("operation-{n}")),
+                    tool_name: "read".into(),
+                    status: "completed".into(),
+                    observation: (*output).into(),
+                },
+            )
+            .await;
+        let current = ctrl.latest_host(HostRole::Captain).unwrap();
+        current.simulate_crash(Some(137), Some("injected exit"));
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.agent_id.as_deref() == Some("1")
+                    && (event.kind == "agent_degraded"
+                        || event.kind == "host_resumed" && event.payload["role"] == "captain")
+                {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("missing host recovery result");
+        if repeated {
+            assert_eq!(event.kind, "agent_degraded");
+        } else {
+            assert_eq!(event.kind, "host_resumed");
+            assert_eq!(event.payload["attempt"], 1);
+            assert_eq!(
+                h.cp.get_agent("1").await.unwrap().host_session_id.as_ref(),
+                Some(&sid)
+            );
+        }
+    }
+    assert_eq!(ctrl.resumed_calls.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

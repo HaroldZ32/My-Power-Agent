@@ -333,6 +333,12 @@ impl Watchdog {
             guard.remove(project_name);
         }
         if let Ok(mut guard) = self.captains.write() {
+            // Transport replacement does not turn a repeated lookup into
+            // new evidence. A distinct user turn gets its own history.
+            let progress = guard
+                .get(agent_id)
+                .filter(|cap| cap.project_name == project_name && cap.session_id == session_id)
+                .map_or_else(|| Progress::new(now), |cap| cap.progress.reconnected(now));
             guard.insert(
                 agent_id.to_owned(),
                 MonitoredCaptain {
@@ -348,7 +354,7 @@ impl Watchdog {
                     recent_tools: VecDeque::new(),
                     turn_active: true,
                     recovery_attempts: 0,
-                    progress: Progress::new(now),
+                    progress,
                     recovering: false,
                 },
             );
@@ -369,6 +375,10 @@ impl Watchdog {
         let now = now_ms();
         let host_handle = self.registry.subagent_host(captain_id);
         if let Ok(mut guard) = self.subagent_sessions.write() {
+            let progress = guard
+                .get(subagent_id)
+                .filter(|sub| sub.project_name == project_name && sub.captain_id == captain_id)
+                .map_or_else(|| Progress::new(now), |sub| sub.progress.reconnected(now));
             guard.insert(
                 subagent_id.to_owned(),
                 MonitoredSubagent {
@@ -384,7 +394,7 @@ impl Watchdog {
                     last_db_heartbeat_ms: now,
                     recent_tools: VecDeque::new(),
                     recovery_attempts: 0,
-                    progress: Progress::new(now),
+                    progress,
                     recovering: false,
                 },
             );
@@ -629,6 +639,12 @@ impl Watchdog {
         self.is_project_paused(project_name) || self.is_project_aborted(project_name)
     }
 
+    fn verified_progress(&self, agent_id: &str, role: HostRole) {
+        if let Ok(mut history) = self.host_recovery_history.write() {
+            history.remove(&(agent_id.to_owned(), role));
+        }
+    }
+
     pub async fn record_host_event(&self, agent_id: &str, role: HostRole, ev: &HostEvent) {
         let now = now_ms();
         let throttle_ms = self.config.db_heartbeat_throttle.as_millis() as i64;
@@ -720,9 +736,7 @@ impl Watchdog {
         }
 
         if advanced {
-            if let Ok(mut history) = self.host_recovery_history.write() {
-                history.remove(&(agent_id.to_owned(), role));
-            }
+            self.verified_progress(agent_id, role);
         }
         if let Some(cp) = self.cp() {
             if flush_captain {
@@ -841,6 +855,10 @@ impl Watchdog {
     }
 
     pub async fn mark_agent_degraded(&self, agent_id: &str, project_name: &str, reason: &str) {
+        self.degrade_after(agent_id, project_name, reason, 0).await;
+    }
+
+    async fn degrade_after(&self, agent_id: &str, project_name: &str, reason: &str, attempts: u32) {
         let cap_snap = self
             .captains
             .read()
@@ -873,7 +891,7 @@ impl Watchdog {
                 cap_snap
                     .as_ref()
                     .map_or_else(Vec::new, |c| c.recent_tools.iter().cloned().collect()),
-                self.config.max_retries,
+                attempts,
                 reason,
             )
             .await;
@@ -893,7 +911,7 @@ impl Watchdog {
                     Some(None),
                     Some(None),
                     Some(Some(reason.to_owned())),
-                    Some(i64::from(self.config.max_retries)),
+                    Some(i64::from(attempts)),
                     Some(snapshot_json),
                     None,
                 )
@@ -905,8 +923,7 @@ impl Watchdog {
                 .unwrap_or(is_leader);
             if current_leader {
                 let alert_prompt = format!(
-                    "CRITICAL: Project Leader (agent {agent_id}) exhausted {} recovery attempts and is degraded: {reason}. Workspace & MemOS preserved. Use `restart`, `switch`, `set-leader`, or `abort`.",
-                    self.config.max_retries
+                    "CRITICAL: Project Leader (agent {agent_id}) is degraded after {attempts} recovery attempts: {reason}. Workspace & MemOS preserved. Check the previous receipts before choosing `restart`, `switch`, `set-leader`, or `abort`."
                 );
                 let _ = cp
                     .record_human_alert(
@@ -1043,6 +1060,7 @@ impl Watchdog {
 
         let max_retries = self.config.max_retries;
         let mut attempt = cap.recovery_attempts + 1;
+        let mut uncertain = None;
         while attempt <= max_retries {
             if self.is_project_paused_or_aborted(&cap.project_name) {
                 clear_recovering_if_same();
@@ -1090,6 +1108,7 @@ impl Watchdog {
             if !matches!(cancelled, Ok(()) | Err(HostError::SessionNotFound(_))) {
                 // Without a cancellation acknowledgement, a new session
                 // could race the original one. Preserve the old receipt.
+                uncertain = Some("session_cancellation_requires_reconciliation");
                 break;
             }
             if !handle.host.is_alive() {
@@ -1296,6 +1315,7 @@ impl Watchdog {
                 }
                 Err(err) => {
                     if !transport::unsent(&err) {
+                        uncertain = Some("session_recovery_requires_reconciliation");
                         break;
                     }
                     if !orig_handle.host.is_alive() {
@@ -1336,7 +1356,7 @@ impl Watchdog {
             clear_recovering_if_same();
             return;
         }
-        if !orig_handle.host.is_alive() {
+        if uncertain.is_none() && !orig_handle.host.is_alive() {
             clear_recovering_if_same();
             self.notify_host_exited(
                 &cap.agent_id,
@@ -1348,8 +1368,13 @@ impl Watchdog {
             return;
         }
 
-        self.mark_agent_degraded(&cap.agent_id, &cap.project_name, &reason)
-            .await;
+        self.degrade_after(
+            &cap.agent_id,
+            &cap.project_name,
+            uncertain.unwrap_or(&reason),
+            attempt.min(max_retries),
+        )
+        .await;
     }
 
     fn spawn_subagent_session_recovery(&self, sub: MonitoredSubagent, reason: String) {
@@ -1386,6 +1411,7 @@ impl Watchdog {
 
         let max_retries = self.config.max_retries;
         let mut attempt = sub.recovery_attempts + 1;
+        let mut uncertain = None;
         while attempt <= max_retries {
             if self.is_project_paused_or_aborted(&sub.project_name) || !is_monitored_subagent() {
                 clear_recovering();
@@ -1433,6 +1459,7 @@ impl Watchdog {
             if !matches!(cancelled, Ok(()) | Err(HostError::SessionNotFound(_))) {
                 // Without a cancellation acknowledgement, a new session
                 // could race the original one. Preserve the old receipt.
+                uncertain = Some("subagent_cancellation_requires_reconciliation");
                 break;
             }
             if !handle.host.is_alive() {
@@ -1653,6 +1680,7 @@ impl Watchdog {
                 }
                 Err(err) => {
                     if !transport::unsent(&err) {
+                        uncertain = Some("subagent_recovery_requires_reconciliation");
                         break;
                     }
                     if !orig_handle.host.is_alive() {
@@ -1695,7 +1723,7 @@ impl Watchdog {
             clear_recovering();
             return;
         }
-        if !orig_handle.host.is_alive() {
+        if uncertain.is_none() && !orig_handle.host.is_alive() {
             clear_recovering();
             self.notify_host_exited(
                 &sub.captain_id,
@@ -1707,7 +1735,7 @@ impl Watchdog {
             return;
         }
 
-        // Subagent retry exhaustion
+        // Preserve the receipt boundary when a response went missing.
         self.deregister_subagent(&sub.subagent_id);
         if let Some(sub_mgr) = self.subagents() {
             sub_mgr.remove_active(&sub.subagent_id);
@@ -1716,7 +1744,9 @@ impl Watchdog {
             let _ = exec.kill_jobs_for_subagent(&sub.subagent_id).await;
         }
         if let Some(cp) = self.cp() {
-            let err_msg = format!("subagent exhausted {max_retries} recovery attempts: {reason}");
+            let err_msg = uncertain.map(str::to_owned).unwrap_or_else(|| {
+                format!("subagent exhausted {max_retries} recovery attempts: {reason}")
+            });
             if let Ok(updated) = cp
                 .update_subagent_runtime(
                     &sub.subagent_id,
@@ -1726,7 +1756,7 @@ impl Watchdog {
                     None,
                     Some(Some(err_msg.clone())),
                     Some(now_ms()),
-                    Some(i64::from(max_retries)),
+                    Some(i64::from(attempt.min(max_retries))),
                     None,
                 )
                 .await
@@ -1955,6 +1985,7 @@ impl Watchdog {
             .map(|(attempts, _)| attempts)
             .unwrap_or(0);
         let mut attempt = prior_attempts.saturating_add(1);
+        let mut uncertain = None;
 
         while attempt <= max_retries {
             if self.is_project_paused_or_aborted(&initial_slot.project_name)
@@ -2725,6 +2756,7 @@ impl Watchdog {
                                     &format!("respawned captain session failed: {err}"),
                                 );
                                 if !transport::unsent(&err) {
+                                    uncertain = Some("session_recovery_requires_reconciliation");
                                     break;
                                 }
                                 attempt += 1;
@@ -3123,6 +3155,7 @@ impl Watchdog {
                         ),
                     );
                     if new_host.is_alive() {
+                        uncertain = Some("host_shutdown_requires_reconciliation");
                         break;
                     }
                     attempt += 1;
@@ -3130,18 +3163,24 @@ impl Watchdog {
             }
         }
 
-        // Level-2 exhaustion
+        // Never present an ambiguous first attempt as a full retry streak.
         if self.is_project_paused_or_aborted(&initial_slot.project_name)
             || !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
         {
             return;
         }
         if role == HostRole::Captain {
-            self.mark_agent_degraded(agent_id, &initial_slot.project_name, &reason)
-                .await;
+            self.degrade_after(
+                agent_id,
+                &initial_slot.project_name,
+                uncertain.unwrap_or(&reason),
+                attempt.min(max_retries),
+            )
+            .await;
         } else {
-            let err_msg =
-                format!("subagent host exhausted {max_retries} respawn attempts: {reason}");
+            let err_msg = uncertain.map(str::to_owned).unwrap_or_else(|| {
+                format!("subagent host exhausted {max_retries} respawn attempts: {reason}")
+            });
             self.logs.append_line(agent_id, &err_msg);
             if let Some(cp) = self.cp() {
                 let sub_mgr = self.subagents();
@@ -3169,7 +3208,7 @@ impl Watchdog {
                                     None,
                                     Some(Some(err_msg.clone())),
                                     Some(now_ms()),
-                                    Some(i64::from(max_retries)),
+                                    Some(i64::from(attempt.min(max_retries))),
                                     None,
                                 )
                                 .await
@@ -3347,6 +3386,7 @@ impl Watchdog {
                     if let Some((at, key)) = output {
                         if entry.progress.exec(at, key) {
                             entry.recovery_attempts = 0;
+                            self.verified_progress(&cap.agent_id, HostRole::Captain);
                         }
                     }
                     entry.progress.sampled(now,stale_ms,sample);
@@ -3466,6 +3506,7 @@ impl Watchdog {
                     if let Some((at, key)) = output {
                         if entry.progress.exec(at, key) {
                             entry.recovery_attempts = 0;
+                            self.verified_progress(&sub.captain_id, HostRole::Subagent);
                         }
                     }
                     entry.progress.sampled(now,stale_ms,sample);

@@ -53,6 +53,13 @@ impl Progress {
         self.commands = Commands::default();
     }
 
+    pub(super) fn reconnected(&self, now: i64) -> Self {
+        Self {
+            evidence: self.evidence.clone(),
+            ..Self::new(now)
+        }
+    }
+
     pub(super) fn event(&mut self, now: i64, event: &HostEvent) -> bool {
         let changed = match event {
             HostEvent::ToolCall {
@@ -199,6 +206,11 @@ mod tests {
         };
         assert!(p.event(1, &read("first")));
         assert!(p.event(2, &read("second")));
+        let mut resumed = p.reconnected(50);
+        assert!(!resumed.event(100, &read("first")));
+        assert!(!resumed.event(300, &read("second")));
+        assert_eq!(resumed.assess(300, 100), State::Probe);
+        assert_eq!(resumed.assess(550, 100), State::Stalled);
         assert!(!p.event(150, &read(" first ")));
         assert!(!p.event(
             151,
