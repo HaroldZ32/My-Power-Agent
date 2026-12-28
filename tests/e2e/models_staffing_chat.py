@@ -608,7 +608,14 @@ def verify_d5_staffing_boundaries():
                             project="leaderless", view="candidates", cursor=cur
                         )
                     return "D5-CANDIDATES-PAGED"
-                if api.step in ("deny_65", "hire_20", "hire_65"):
+                if api.step == "impossible_review":
+                    if not tmsgs:
+                        return "chat_staffing", dict(mode="hire", project="leaderless", count=1_000_000,
+                                                     harness="pi", model="fixture/glm-5.3")
+                    assert tmsgs[-1]["state"] == "unavailable"
+                    assert tmsgs[-1]["reason"] == "staffing_review_too_large"
+                    return "D5-NO-PARTIAL-REVIEW"
+                if api.step in ("deny_333", "deny_65", "hire_20", "hire_65"):
                     count = int(api.step.split("_")[1])
                     return "chat_staffing", dict(
                         mode="hire",
@@ -651,10 +658,18 @@ def verify_d5_staffing_boundaries():
                 assert lab.board("leaderless")["leader"] == "9007"
                 assert len(lab.board("leaderless")["seats"]) == 10
 
+                # An impossible model count cannot trigger an allocation
+                # from the count alone or open a replacement partial plan.
+                api.step = "impossible_review"
+                before = lab.board("leaderless")
+                say(tty, "给 leaderless 一次性招 1000000 人。")
+                tty.wait("D5-NO-PARTIAL-REVIEW", absent=("正在回复",), timeout=30)
+                assert not turns(lab)["pending"] and lab.board("leaderless") == before
+
                 # D5.2: One decision per concrete roster. Verify the first and last
                 # people in the actual terminal before acting on a long proposal.
                 total = 10
-                for step in ("deny_65", "hire_20", "hire_65"):
+                for step in ("deny_333", "deny_65", "hire_20", "hire_65"):
                     api.step = step
                     count = int(step.split("_")[1])
                     say(tty, f"给 leaderless 一次性招 {count} 个人，按岗位分配")
@@ -678,11 +693,13 @@ def verify_d5_staffing_boundaries():
                     assert all(reviewed.values())
                     assert {d["id"]: d["after"]["identity"]
                             for d in effect["personnel_changes"]} == reviewed
-                    tty.keys(*(["PageDown"] * (count * 3)))
+                    # The large list exceeds a tool reply even with empty
+                    # records. Its last row must be in this same review.
+                    tty.keys(*(["End"] if count == 333 else ["PageDown"] * (count * 3)))
                     tty.wait(f"岗位{count:02d}", also=(f"#{rows[-1]['id']}",), timeout=25)
-                    tty.keys(*(["PageUp"] * (count * 3)))
+                    tty.keys(*(["Home"] if count == 333 else ["PageUp"] * (count * 3)))
                     tty.wait(title, also=(f"#{rows[0]['id']}",), timeout=25)
-                    if step == "deny_65":
+                    if step.startswith("deny_"):
                         denied = deny_modal(lab, tty, title)
                         assert denied["id"] == req["id"]
                         assert len(lab.board("leaderless")["seats"]) == total

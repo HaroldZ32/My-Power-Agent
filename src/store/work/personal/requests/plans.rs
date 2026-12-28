@@ -948,6 +948,12 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
                 "Use dispatch=execute for an explicit assignment, hold for a deferred assignment, register for a draft. A project pause still applies."
             ]}),
         ),
+        Preview::Unavailable(reason @ "staffing_review_too_large") => call.record(
+            &json!({"kind":"plan_guard"}),
+            json!({"state":"unavailable","reason":reason,"next_steps":[
+                "No appointment was made. The proposed identities cannot fit one review message. Explain this and ask the user to specify a smaller roster. Never silently drop people or submit part of the list."
+            ]}),
+        ),
         Preview::Unavailable(reason @ "manager_requires_standalone_hire") => call.record(
             &json!({"kind":"plan_guard"}),
             json!({"state":"unavailable","reason":reason,"next_steps":[
@@ -2997,6 +3003,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     // Retain a local project reference without adding its internal keys to
     // the model receipt. A later "this one" still requires a scoped read.
     let mut recorded = continuation.clone();
+    super::summarize_staffing_receipt(&mut continuation);
     recorded["observed_ms"] = json!(now_ms());
     if !(r["effect"]["kind"] == "project" && r["effect"]["action"] == "delete") {
         if let Some(binding) = entries(&result["completed"])

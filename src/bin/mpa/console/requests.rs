@@ -516,6 +516,8 @@ impl Panel {
             }
             PageUp => self.scroll = self.scroll.saturating_sub(2),
             PageDown => self.scroll = self.scroll.saturating_add(2),
+            Home => self.scroll = 0,
+            End => self.scroll = u16::MAX,
             Up | Left => self.selection = Some(self.selection.unwrap_or(len).saturating_sub(1)),
             Down | Right | Tab => {
                 self.selection = Some(self.selection.map_or(0, |i| (i + 1) % len.max(1)))
