@@ -290,7 +290,7 @@ def team():
             before = state(home)
             effect, receipt = home_action(manual, home, api, "chat_staffing", prompt, params)
             assert effect["mode"] == mode and effect["target"]["project"] == PROJECT
-            assert effect["runs"] == 0 and effect["target"]["leader"] == LEAD
+            assert "runs" not in effect and effect["target"]["leader"] == LEAD
             assert [p["id"] for p in effect["people"] if not p["create"]] == existing
             assert [p["name"] for p in effect["people"] if p["create"]] == list(hires.values())
             for agent, name in hires.items():

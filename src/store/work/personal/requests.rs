@@ -268,7 +268,6 @@ pub(super) fn request_category(r: &Value) -> &'static str {
             }
             let ek = r["effect"]["kind"].as_str().unwrap_or_default();
             let ea = r["effect"]["action"].as_str().unwrap_or_default();
-            let paid_runs = r["envelope"]["cost_bound"]["paid_runs"] == true;
             if (ek == "delivery" && matches!(ea, "publish" | "inspect"))
                 || (ek == "goal"
                     && (matches!(ea, "run" | "start" | "publish" | "approve")
@@ -276,7 +275,7 @@ pub(super) fn request_category(r: &Value) -> &'static str {
                 || (ek == "order"
                     && (matches!(ea, "publish" | "approve" | "release")
                         || (ea == "automatic" && r["effect"]["after_automatic"] == true)))
-                || paid_runs
+                || plans::may_start_work(&r["effect"])
             {
                 "work_release"
             } else {
@@ -712,17 +711,13 @@ impl Call<'_> {
         details["resource"] = resource.clone();
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
-        // Revisions remain monotonic even when a secretary needs many
-        // clarifications or reviews. Keep the existing limit on member chats.
-        let (version, human) = self.db.query_row(
-            "SELECT count(*)+1, count(*) FILTER (WHERE decision->>'decision' IS NOT 'manager_advice')
-             FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
+        // Only a new human-facing question advances the visible revision.
+        let version = self.db.query_row(
+            "SELECT count(*)+1 FROM chat_requests WHERE turn=?
+               AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
             [self.key()],
-            |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?)),
+            |r| r.get::<_, i64>(0),
         )?;
-        if !self.secretary() && human >= 8 {
-            return conflict("chat_decision_limit");
-        }
         self.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
             VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",params![id,field(&self.turn["to"],"identity")?,self.session(),self.key(),self.id,kind,version,self.scope(resource),now,now+duration,details.to_string()])?;
         self.db.execute(
@@ -908,18 +903,6 @@ pub(in crate::store::work) fn tool_with_capacity(
     let args = &req["args"];
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
-    }
-    // The secretary may need arbitrary pages and resumptions before
-    // reaching a proposal. A read count says nothing about progress.
-    if turn["model"]["origin"] != "secretary" {
-        let count: i64 = db.query_row(
-            "SELECT count(*) FROM chat_calls WHERE turn=?",
-            [field(&turn, "request_id")?],
-            |r| r.get(0),
-        )?;
-        if count >= 24 {
-            return conflict("chat_tool_limit");
-        }
     }
     let call = Call {
         db,
@@ -1230,6 +1213,12 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if turn["waiting"] != id || turn["status"] != "waiting" {
         return conflict("chat_request_not_ready");
     }
+    if turn["reply_protocol"] != 1
+        && request["kind"] == "plan"
+        && matches!(action, "approve" | "edit")
+    {
+        return conflict("review_required_after_upgrade");
+    }
     let expired = request["expires_ms"].as_i64().unwrap_or(0) <= now_ms();
     let mut result = json!({"id":id,"revision":request["revision"],"turn":key});
     if action == "defer" && !expired {
@@ -1248,7 +1237,6 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             if turn["session"] != request["session"] {
                 return conflict("chat_session_revoked");
             }
-            budget::require(db, field(&turn["to"], "identity")?)?;
             let call_id = field(&request, "call_id")?;
             let args = db.query_row(
                 "SELECT args FROM chat_calls WHERE id=? AND turn=?",
@@ -1508,6 +1496,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("loop_stop_reason");
         }
+        // A current answer or explicit read decision may resume this exact
+        // question. It cannot reauthorize a prior plan or any other turn.
+        body["reply_protocol"] = json!(1);
         body["continuation"] = reply;
         body["decision_id"] = json!(id);
         body["round"] = json!(body["round"].as_u64().unwrap_or_default() + 1);
@@ -1525,19 +1516,25 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
-    let mut stmt = db.prepare("SELECT id FROM chat_requests r WHERE state='executing' AND
-        (decision->>'decision'='manager_advice' OR (body->>'$.effect.action'='consult_manager' AND
+    let mut stmt = db.prepare("SELECT r.id,coalesce(t.body->>'$.reply_protocol'=1,0)
+        FROM chat_requests r LEFT JOIN personal_turns t ON t.request_id=r.turn
+        WHERE r.state='executing' AND
+        (r.decision->>'decision'='manager_advice' OR (r.body->>'$.effect.action'='consult_manager' AND
             EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=r.id AND step='manager_dispatch')))
-        AND NOT (?1 AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=r.turn AND t.status='waiting'
-             AND t.body->>'waiting'=r.id AND t.body->>'$.progress.protocol'=1))")?;
+        AND NOT (?1 AND coalesce(t.status='waiting' AND t.body->>'waiting'=r.id
+            AND t.body->>'$.progress.protocol'=1 AND t.body->>'$.reply_protocol'=1,0))")?;
     let interrupted = stmt
-        .query_map([resume], |r| r.get::<_, String>(0))?
+        .query_map([resume], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in interrupted {
-        plans::pause(
-            db,
-            &json!({"id":id,"reason":"manager_consultation_interrupted"}),
-        )?;
+    for (id, current) in interrupted {
+        let reason = if current {
+            "manager_consultation_interrupted"
+        } else {
+            "review_required_after_upgrade"
+        };
+        plans::pause(db, &json!({"id":id,"reason":reason}))?;
     }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
@@ -1567,7 +1564,7 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
         JOIN chat_calls c ON c.id=r.call_id AND c.turn=r.turn AND c.session=r.session
         WHERE r.turn=? AND r.session=? AND r.kind='question' AND r.state='answered'
         AND r.id!=? AND r.expires_ms>? AND json_type(c.result,'$.question')='text'
-        ORDER BY r.seq DESC LIMIT 8",
+        ORDER BY r.seq DESC",
     )?;
     let rows=stmt.query_map(params![field(turn,"request_id")?,field(turn,"session")?,latest,now_ms()],|r|{
         let value=stored_json(r.get(0)?)?;

@@ -54,7 +54,7 @@ def approved_scope(case, req, before, agents, archive):
         assert [(d["field"], d["after"]) for d in seat["changed_fields"]] == [("effort", "high")]
     elif case.startswith("hire"):
         assert req["tool"] == "chat_staffing" and e["mode"] == "hire"
-        assert e["create"] == len(e["people"]) == 2 and e["transfer"] == e["runs"] == 0
+        assert e["create"] == len(e["people"]) == 2 and e["transfer"] == 0 and "runs" not in e
         assert not e.get("create_profiles")
         for p in e["people"]:
             assert p["create"] and p["id"] not in agents and p["role"] == "member"

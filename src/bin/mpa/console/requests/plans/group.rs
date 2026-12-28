@@ -199,8 +199,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
 
     lines.push(
         tr(
-            "Collaboration metadata only · grants no project role and triggers 0 runs",
-            "仅变更项目内编组协作元数据 · 不授予项目职责，0 次工程运行",
+            "Collaboration metadata only · no new project role or work",
+            "仅改编组信息 · 不授予项目职责或启动工程任务",
         )
         .into(),
     );

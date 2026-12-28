@@ -865,17 +865,29 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
-fn text_holds_paid_reply(lower: &str) -> bool {
+fn text_holds_reply(lower: &str) -> bool {
     has_any(
         lower,
         &[
             "仅投递",
             "只投递",
+            "不要回复",
+            "不必回复",
+            "不用回复",
+            "别回复",
+            "无需回复",
+            "不需要回复",
+            // Respect an explicit refusal saved under an older client too.
             "不要付费回复",
             "别开付费回复",
             "不授权回复",
             "不用立即回复",
             "delivery only",
+            "no reply",
+            "no response",
+            "do not reply",
+            "don't reply",
+            "without reply",
             "no paid reply",
             "without paid reply",
         ],
@@ -1159,7 +1171,7 @@ pub(super) fn names_project(turn: &Value, name: &str) -> bool {
 pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     if turn["source"] != "local_human_composer"
         || turn_holds_execution(turn)
-        || turn_holds_paid_reply(turn)
+        || turn_holds_reply(turn)
         || check_turn_allows_write_proposal(turn).is_some()
     {
         return false;
@@ -1361,26 +1373,24 @@ fn target_is_negated_in_clauses(
     })
 }
 
-fn paid_reply_held(lower: &str, cont_lower: Option<&str>) -> bool {
-    let overrides_paid_reply_hold = cont_lower.is_some_and(|c| {
-        !text_holds_paid_reply(c)
+fn reply_held(lower: &str, cont_lower: Option<&str>) -> bool {
+    let overrides_reply_hold = cont_lower.is_some_and(|c| {
+        !text_holds_reply(c)
             && has_any(
                 c,
                 &[
-                    "开启付费回复",
-                    "允许付费回复",
+                    "允许回复",
                     "需要立即回复",
                     "授权回复",
-                    "allow paid reply",
+                    "allow reply",
                     "immediate reply",
                 ],
             )
     });
-    (text_holds_paid_reply(lower) && !overrides_paid_reply_hold)
-        || cont_lower.is_some_and(text_holds_paid_reply)
+    (text_holds_reply(lower) && !overrides_reply_hold) || cont_lower.is_some_and(text_holds_reply)
 }
 
-pub(super) fn turn_holds_paid_reply(turn: &Value) -> bool {
+pub(super) fn turn_holds_reply(turn: &Value) -> bool {
     let raw = turn["prompt"]
         .as_str()
         .or_else(|| turn["text"].as_str())
@@ -1389,7 +1399,7 @@ pub(super) fn turn_holds_paid_reply(turn: &Value) -> bool {
         .as_str()
         .or_else(|| turn["continuation"]["text"].as_str())
         .map(|s| split_quoted_spans(s).0.to_lowercase());
-    paid_reply_held(&split_quoted_spans(raw).0.to_lowercase(), change.as_deref())
+    reply_held(&split_quoted_spans(raw).0.to_lowercase(), change.as_deref())
 }
 
 pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bool {
@@ -1569,7 +1579,7 @@ pub(super) fn check_turn_allows_tool_proposal(
     {
         return Some(TurnDisposition::ExplicitHold);
     }
-    if paid_reply_held(&lower, cont_lower.as_deref())
+    if reply_held(&lower, cont_lower.as_deref())
         && matches!(tool, "chat_message" | "chat_inquiry")
         && args["immediate"] == true
     {
@@ -1807,14 +1817,14 @@ mod tests {
     }
 
     #[test]
-    fn paid_manager_reply_restrictions_follow_the_current_user_edit() {
-        let mut turn = json!({"prompt":"Hire one QA engineer for delta, no paid reply"});
-        assert!(turn_holds_paid_reply(&turn));
-        turn["continuation"] = json!({"change":"allow paid reply"});
-        assert!(!turn_holds_paid_reply(&turn));
+    fn manager_reply_restrictions_follow_the_current_user_edit() {
+        let mut turn = json!({"prompt":"Hire one QA engineer for delta, no reply"});
+        assert!(turn_holds_reply(&turn));
+        turn["continuation"] = json!({"change":"allow reply"});
+        assert!(!turn_holds_reply(&turn));
         turn["prompt"] = json!("给 delta 安排复测");
-        turn["continuation"] = json!({"text":"no paid reply"});
-        assert!(turn_holds_paid_reply(&turn));
+        turn["continuation"] = json!({"text":"只投递，不需要回复"});
+        assert!(turn_holds_reply(&turn));
     }
 
     #[test]

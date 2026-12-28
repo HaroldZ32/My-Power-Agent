@@ -11,6 +11,13 @@ mod recommend;
 pub(super) use advice::check_dispatch;
 pub(in crate::store) use proposals::initialize_proposals;
 
+fn reject_legacy_filter(plan: &Value) -> Result<()> {
+    if plan.get("budget").is_some() {
+        return invalid("upgrade_client_staffing_prices_retired");
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn initialize_staffing(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "staffing_steps")? {
         return Ok(());
@@ -166,11 +173,8 @@ impl<'a> Review<'a> {
     }
 
     fn team(&self, b: &mut Board, plan: &Value) -> Result<Value> {
-        fields(
-            plan,
-            &["kind", "leader", "add", "template", "need_id", "budget"],
-        )?;
-        let budget = recommend::Budget::parse(plan)?;
+        reject_legacy_filter(plan)?;
+        fields(plan, &["kind", "leader", "add", "template", "need_id"])?;
         let mut team = self.roster(b)?;
         let original = b.leader.clone();
         let mut leader = plan
@@ -259,9 +263,6 @@ impl<'a> Review<'a> {
             }
             item["role"] = json!(role);
             let binding = b.join_runtime(self.tx, self.p, &item)?;
-            if let Some(budget) = &budget {
-                budget.check(&binding["runtime"])?;
-            }
             let mut member = candidate(row);
             member["role"] = json!(role);
             member["on_team"] = json!(false);
@@ -279,10 +280,7 @@ impl<'a> Review<'a> {
                 }
             }
         }
-        let mut effect = json!({"kind":"team","initialize":initialize,"leader":leader,"team":team,"ready":ready(&team),"added":added});
-        if budget.is_some() {
-            effect["budget"] = plan["budget"].clone();
-        }
+        let effect = json!({"kind":"team","initialize":initialize,"leader":leader,"team":team,"ready":ready(&team),"added":added});
         Ok(effect)
     }
 

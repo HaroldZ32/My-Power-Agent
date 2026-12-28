@@ -117,7 +117,7 @@ impl App {
                 }
                 self.dialog=Some(Dialog::Confirm(Op::Direct(Operation::Send),format!("{}\n{}\n\n{}",
                     self.direct.caption(),tr("Only this person. Their authorized model may reply. No project actions.",
-                    "仅此人可收取。已授权的模型可能回复并计费。不会派单。"),view::visible(value))));
+                    "仅此人可收取。已授权的模型可能回复。不会派单。"),view::visible(value))));
                 return None;
             }
             c => {
@@ -165,6 +165,13 @@ impl App {
         client: &AdminClient,
         operation: Operation,
     ) -> Result<()> {
+        if operation != Operation::Revoke && !self.capability("direct.reply_scope.v1") {
+            return Err(tr(
+                "Upgrade the daemon before granting reply access.",
+                "请先升级守护进程，再授权私信回复。",
+            )
+            .into());
+        }
         let peer = &self.direct.peer["address"];
         let mut req = json!({"action":"policy.preview","to":peer,"from":{"id":"0","identity":"human:0","role":"human"},"project":self.project});
         let revoke = operation == Operation::Revoke;
@@ -192,21 +199,18 @@ impl App {
             req["action"] = json!("policy.set");
             req["version"] = current["version"].clone();
             req["scope"] = current["scope"].clone();
-            req["budget"] = json!(if inquiry { 1 } else { 3 });
-            req["seconds"] = json!(900);
             format!(
-                "{} · {} · {}\n{}\n{} {}",
+                "{} · {} · {}\n{}",
                 self.project,
                 text(&current["harness"]),
                 current["model"].as_str().unwrap_or("default"),
                 if inquiry {
-                    tr("Replace current permission. For 15 minutes the next confirmed inquiry from the secretary can start one paid reply. No file access. Ctrl+X revokes.","替换当前许可。15 分钟内仅下次经确认的秘书代问可启动一次付费回复。无文件权限，Ctrl+X 撤销。")
+                    tr("Replace the current permission. Allow replies to new, confirmed inquiries from the secretary until revoked. No file access. Ctrl+X revokes.",
+                       "替换当前许可。允许回复秘书新发的经确认的代问，直至撤销。无文件权限。Ctrl+X 撤销。")
                 } else {
-                    tr("Replace the current permission. For 15 minutes, up to three new one-to-one messages from you can each start one paid reply. Only that text is shared. No files or jobs. Ctrl+X revokes.",
-                 "替换当前许可。15 分钟内，你接下来发的最多 3 条单人私信可各启动一次付费回复。仅分享该条原话，无文件或工单权限。Ctrl+X 撤销。")
-                },
-                tr("Previous turns left", "原许可剩余次数"),
-                current["current"]["remaining"].as_i64().unwrap_or(0)
+                    tr("Replace the current permission. Allow replies to new one-to-one messages from you until revoked. Only the message text is shared. No files or jobs. Ctrl+X revokes.",
+                       "替换当前许可。允许回复你新发的单人私信，直至撤销。仅分享该条原话，无文件或工单权限。Ctrl+X 撤销。")
+                }
             )
         };
         req["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);

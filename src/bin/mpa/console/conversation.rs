@@ -185,10 +185,7 @@ impl Action {
             ),
             Private => tr("Save only in local history", "只记入本机记录"),
             Chat | Follow => tr("Shared message · no model call", "共享消息，不调用模型"),
-            ModelChat | AskFollow => tr(
-                "Your question · model charges may apply",
-                "输入问题，调用模型可能产生费用",
-            ),
+            ModelChat | AskFollow => tr("Your question for the model", "输入要发送给模型的问题"),
             Track | Revise => tr("What do you want to follow up?", "要跟进什么？"),
             Model(_) => tr(
                 "Model name supported by this host",
@@ -219,14 +216,14 @@ impl Action {
             Meeting(m)=>m.warning(),
             Pair(Access::MeetingFull|Access::MeetingDecide)=>tr("Use only on your own device. This token can make project decisions as user 0 for 24 hours.","仅限本人设备。持令牌者可在 24 小时内代表用户 0 决定本项目的会议问题。"),
             Pair(Access::MeetingRead|Access::MeetingSpeak)=>tr("Share original meeting discussions and minutes for 24 hours?","允许设备在 24 小时内查看本项目的完整讨论和纪要？"),
-            Write=>tr("Review the project, scope and cost before sharing.","请核对项目、范围与费用后再共享。"),
+            Write=>tr("Review the project and scope before sharing.","请核对项目及范围后再共享。"),
             Private=>tr("Save only on this machine? No model call or shared message.","仅保存到本机？不调用模型，不对外共享。"),
             Chat|Follow=>tr("Share your words with project readers? No model call.","向本项目读者共享原话？不调用模型。"),
             Track =>tr("Shared with this project. No model call.", "本项目共享，不调用模型。"),
-            ModelChat|AskFollow=>tr("Send shared context and your question, and allow the model to read team names, roles and workload this turn? Charges may apply.","发送共享上下文和问题，并允许模型本轮查阅团队姓名、角色和负载？可能产生费用。"),
-            Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
+            ModelChat|AskFollow=>tr("Send shared context and your question, and allow the model to read team names, roles and workload this turn?","发送共享上下文和问题，并允许模型本轮查阅团队姓名、角色和负载？"),
+            Decide(true)=>tr("Approve the reviewed operation?","同意这项操作？"),
             Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
-            SaveTargets=>tr("Queue a read-only task for the Leader? Automatic runs may incur charges. Each delivery still needs approval.","给 Leader 排一张只读准备单？自动执行可能产生费用，每项交付仍需单独授权。"),
+            SaveTargets=>tr("Queue a read-only task for the Leader? Each delivery still needs approval.","给 Leader 排一张只读准备单？每项交付仍需单独授权。"),
             DecideDelivery(true)=>tr("Authorize only the listed steps?","仅授权下列交付动作？"),
             DecideDelivery(false)=>tr("Cancel the remaining steps? Published results stay in place.","取消这张交付单的剩余步骤？已发布的内容保留。"),
             Grant(true)=>tr("Grant the displayed actions for this project? Automatic runs need confirmation.","允许本项目按下列授权办理？开启自动执行还需确认。"),
@@ -810,7 +807,7 @@ impl App {
                         0
                     };
                     // Opening the event stream can also take time. Only reserve a
-                    // paid turn once it is ready and the user still wants to send.
+                    // turn once it is ready and the user still wants to send.
                     let stream = tokio::time::timeout(
                         Duration::from_secs(2),
                         client.subscribe_conversation(request["project"].as_str(), cursor),
@@ -881,7 +878,7 @@ impl App {
     }
 }
 
-// A failed receipt lookup is safe to retry. Never resend the paid turn.
+// A failed receipt lookup is safe to retry. Never resend the turn.
 // The lookup runs alongside the keyboard and the SSE reader, so it cannot
 // prevent interrupting generation or accidentally display a peer's text.
 async fn lookup_turn<F, Fut>(mut read: F) -> Option<String>

@@ -34,7 +34,7 @@ def manager_candidate(lab):
     def replay(request, receipt):
         decision = dict(action="personal.decide", id=request["id"], revision=request["revision"],
                         review_id=request["review_id"], decision="approve")
-        if request["envelope"]["cost_bound"].get("advice_per_matter"):
+        if (request["effect"].get("policy") or {}).get("advice_per_matter"):
             legacy = lab.request("secretary", decision, code=409)
             assert legacy["error"] == "explicit_advice_review_required"
             decision["advice_per_matter"] = True
@@ -166,7 +166,7 @@ def runtime(lab, active):
             assert lab.api("models", action="list") == catalog
             assert lab.board()["seats"] == before["seats"]
             if active:
-                tty.wait("当前运行结束后切换", also=("付费运行",))
+                tty.wait("当前运行结束后切换", also=("可能启动工作",))
                 result = approve(lab, api, tty, req)["result"]
                 assert result["after_run"] == 1 and result["created_profiles"] == 1
                 during = lab.board()

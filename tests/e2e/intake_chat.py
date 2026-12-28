@@ -101,7 +101,7 @@ def exercise(lab, case):
                 tty.paste(str(source))
                 tty.keys("Enter")
             req = pending(lab, tty)
-            tty.wait("本机接入", also=("只读", "不启动付费执行", str(source)))
+            tty.wait("本机接入", also=("只读", "不启动执行", str(source)))
             assert not lab.api("secretary", action="intake", step="list")["drafts"]
             effect = req["effect"]
             assert effect["write_paths"] == [] and effect["project"] == ("portal" if api.team else "my-files")

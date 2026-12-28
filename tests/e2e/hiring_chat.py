@@ -30,7 +30,7 @@ def hiring(api, messages, names):
         return "chat_staffing", dict(api.plan, count=1)
     if "First addition leads" in wire:
         return "chat_staffing", dict(api.plan, leader="first")
-    if "Which billing source?" in wire and "account-b" in wire:
+    if "Which account and model profile?" in wire and "account-b" in wire:
         return "chat_staffing", dict(api.plan, profile="account-b")
     assert "Seat891" not in wire
     return "chat_staffing", api.plan
@@ -65,7 +65,7 @@ def files(lab):
 
 def plan(lab, tty, goal=GOAL):
     say(tty, goal)
-    tty.wait("方案核对", also=("仅批准本版", "修改方案", "拒绝", "金额未知"), timeout=35)
+    tty.wait("方案核对", also=("仅批准本版", "修改方案", "拒绝", "结果将告知秘书"), timeout=35)
     pending = turns(lab)["pending"]
     assert len(pending) == 1 and pending[0]["kind"] == "plan"
     return pending[0]
@@ -94,7 +94,7 @@ def exercise(lab, case):
         before = files(lab)
         with Terminal(lab).open("zh", 116, 36) as tty:
             draft = plan(lab, tty)
-            tty.wait("新建 2", also=("保留负责人", "engine", "全局默认", "0 次工程运行"))
+            tty.wait("新建 2", also=("保留负责人", "engine", "全局默认", "不启动工程任务"))
             assert files(lab) == before and set(lab.board("login")["seats"]) == {LEAD}
             people = draft["effect"]["people"]
             assert len({p["name"] for p in people}) == len({p["reference"] for p in people}) == 2

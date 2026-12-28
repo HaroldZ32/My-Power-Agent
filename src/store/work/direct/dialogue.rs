@@ -3,6 +3,8 @@
 //! retried by a restart, a receipt, or another wake-up.
 use super::*;
 
+// Keep the writer-42 permission rows for historical backup verification.
+// No active reply reads a sender, allowance or expiry from that table.
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "direct_permissions")? {
         return Ok(());
@@ -22,6 +24,21 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     tx.execute(
         "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
         [database::DIALOGUE_WRITER],
+    )?;
+    tx.commit()
+}
+
+pub(in crate::store) fn initialize_reply_scopes(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "direct_reply_scopes")? {
+        return Ok(());
+    }
+    // Never widen a finite or exhausted legacy grant. Even an old positive
+    // remainder cannot authorize a new reply after migration.
+    let tx = db.transaction()?;
+    tx.execute(database::REPLY_SCOPE_SCHEMA, [])?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::REPLY_SCOPE_WRITER],
     )?;
     tx.commit()
 }
@@ -102,14 +119,14 @@ fn bind(db: &Connection, r: &Value, chat: bool) -> Result<Value> {
 }
 
 fn version(db: &Connection, identity: &str) -> Result<i64> {
-    Ok(db
-        .query_row(
-            "SELECT version FROM direct_permissions WHERE identity=?",
-            [identity],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0))
+    // Fence off every preview issued before the upgrade, including a
+    // preview of a revoked or exhausted legacy policy.
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT version FROM direct_reply_scopes WHERE identity=?1),
+                         (SELECT version+1 FROM direct_permissions WHERE identity=?1),0)",
+        [identity],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn preview(db: &Connection, r: &Value) -> Result<Value> {
@@ -123,13 +140,11 @@ pub(super) fn preview(db: &Connection, r: &Value) -> Result<Value> {
     let identity = field(&scope["to"], "identity")?;
     let current = db
         .query_row(
-            "SELECT budget,deadline,body FROM direct_permissions WHERE identity=?",
+            "SELECT deadline,body FROM direct_reply_scopes WHERE identity=? AND body IS NOT NULL",
             [identity],
             |row| {
-                Ok(
-                    json!({"remaining":row.get::<_,i64>(0)?,"deadline_ms":row.get::<_,i64>(1)?,
-          "from":stored_json(row.get(2)?)?["from"]}),
-                )
+                Ok(json!({"deadline_ms":row.get::<_,Option<i64>>(0)?,
+                    "from":stored_json(row.get(1)?)?["from"]}))
             },
         )
         .optional()?;
@@ -140,19 +155,21 @@ pub(super) fn preview(db: &Connection, r: &Value) -> Result<Value> {
 }
 
 pub(super) fn change(db: &Connection, r: &Value) -> Result<ControlOutcome> {
+    if r.get("budget").is_some() {
+        return invalid("upgrade_client_direct_reply_scope");
+    }
     let revoke = r["action"] == "policy.revoke";
-    let to: Address = serde_json::from_value(r["to"].clone())
-        .map_err(|_| Error::Request("invalid_address".into()))?;
+    let to = address_at(db, r, "to")?;
     let prev = version(db, &to.identity)?;
     if r["version"] != prev {
         return conflict("stale_dialogue_policy");
     }
-    let (body, budget, deadline) = if revoke {
+    let (body, deadline) = if revoke {
         fields(r, &["to", "version", "request_id"])?;
         if prev == 0 {
             return conflict("missing_dialogue_policy");
         }
-        (Value::Null, 0, 0)
+        (None, None)
     } else {
         fields(
             r,
@@ -161,7 +178,6 @@ pub(super) fn change(db: &Connection, r: &Value) -> Result<ControlOutcome> {
                 "from",
                 "project",
                 "scope",
-                "budget",
                 "seconds",
                 "version",
                 "request_id",
@@ -171,26 +187,33 @@ pub(super) fn change(db: &Connection, r: &Value) -> Result<ControlOutcome> {
         if r["scope"] != sha256_hex(&body.to_string()) {
             return conflict("stale_dialogue_policy");
         }
-        let budget = integer(
-            r.get("budget"),
-            1,
-            if body["from"]["role"] == "secretary" {
-                1
-            } else {
-                10
-            },
-            "invalid_dialogue_budget",
-        )?;
-        let seconds = integer(r.get("seconds"), 1, 3600, "invalid_dialogue_duration")?;
-        (body, budget, now_ms() + seconds * 1000)
+        let now = now_ms();
+        let deadline = r
+            .get("seconds")
+            .map(|seconds| {
+                let seconds = integer(
+                    Some(seconds),
+                    1,
+                    (i64::MAX - now) / 1000,
+                    "invalid_dialogue_duration",
+                )?;
+                Ok::<_, Error>(now + seconds * 1000)
+            })
+            .transpose()?;
+        (Some(body.to_string()), deadline)
     };
+    let version = prev
+        .checked_add(1)
+        .ok_or_else(|| Error::Conflict("stale_dialogue_policy".into()))?;
     db.execute(
-        "INSERT INTO direct_permissions VALUES(?1,?2,?3,?4,?5,?6,(SELECT coalesce(max(seq),0) FROM direct_envelopes))
-        ON CONFLICT(identity) DO UPDATE SET version=excluded.version, body=excluded.body,
-        budget=excluded.budget,deadline=excluded.deadline,through_seq=excluded.through_seq",
-        params![to.identity,to.id,prev+1,body.to_string(),budget,deadline])?;
+        "INSERT INTO direct_reply_scopes(identity,agent,version,body,deadline,through_seq)
+        VALUES(?1,?2,?3,?4,?5,(SELECT coalesce(max(seq),0) FROM direct_envelopes))
+        ON CONFLICT(identity) DO UPDATE SET agent=excluded.agent,version=excluded.version,
+        body=excluded.body,deadline=excluded.deadline,through_seq=excluded.through_seq",
+        params![to.identity, to.id, version, body, deadline],
+    )?;
     let mut result = ControlOutcome::plain(json!({"status":if revoke{"revoked"}else{"enabled"},
-        "version":prev+1,"remaining":budget,"deadline_ms":deadline}));
+        "version":version,"deadline_ms":deadline}));
     result.wake = Some((Wake::Direct, vec![]));
     Ok(result)
 }
@@ -202,6 +225,17 @@ fn still_current(db: &Connection, scope: &Value, chat: bool) -> Result<bool> {
         Err(_) => Ok(false),
     }
 }
+
+// Only an approved, delivered message in a live session may be answered.
+// A zero historical deadline alone never grants a reply. Old pending
+// authorizations lack the new server-side turn protocol and stay inactive.
+const CHAT_REPLIES: &str = "SELECT i.seq,i.message,i.scope,nullif(i.deadline,0) AS deadline
+    FROM chat_inquiries i
+    JOIN chat_sessions s ON s.session=i.session
+    JOIN chat_requests q ON q.id=i.request AND q.session=i.session
+    JOIN personal_turns t ON t.request_id=q.turn
+    WHERE i.answered_ms IS NULL AND q.state='done' AND q.body->>'$.effect.immediate'=1
+      AND t.body->>'$.reply_protocol'=1";
 
 pub(in crate::store::work) fn next(
     db: &Connection,
@@ -217,12 +251,11 @@ pub(in crate::store::work) fn next(
     let mut query = db.prepare(
         // Positive versions belong to standing permissions. Version zero
         // is valid only for the exact envelope in a live chat session.
-        "WITH permissions(identity,agent,version,body,budget,deadline,through_seq,only_seq) AS (
-           SELECT identity,agent,version,body,budget,deadline,through_seq,NULL FROM direct_permissions
+        &format!("WITH replies AS ({CHAT_REPLIES}), permissions(identity,agent,version,body,deadline,through_seq,only_seq) AS (
+           SELECT identity,agent,version,body,deadline,through_seq,NULL FROM direct_reply_scopes WHERE body IS NOT NULL
            UNION ALL
-           SELECT i.scope->>'$.to.identity',i.scope->>'$.to.id',0,i.scope,1,i.deadline,i.seq-1,i.seq
-           FROM chat_inquiries i JOIN chat_sessions s ON s.session=i.session
-           WHERE i.answered_ms IS NULL AND i.deadline>?1
+           SELECT i.scope->>'$.to.identity',i.scope->>'$.to.id',0,i.scope,i.deadline,i.seq-1,i.seq
+           FROM replies i
          )
          SELECT a.identity,a.version,a.body,a.deadline,d.seq,d.message_id,d.body
          FROM permissions a JOIN direct_parties p ON p.identity=a.identity
@@ -230,7 +263,7 @@ pub(in crate::store::work) fn next(
             AND ((a.version=0 AND p.seq=a.only_seq) OR (a.version>0 AND NOT EXISTS(
                 SELECT 1 FROM chat_inquiries WHERE seq=p.seq)))
          JOIN direct_envelopes d ON d.seq=p.seq
-         WHERE a.budget>0 AND a.deadline>?1 AND json_array_length(d.body,'$.to')=1
+         WHERE (a.deadline IS NULL OR a.deadline>?1) AND json_array_length(d.body,'$.to')=1
          AND d.body->>'reply_to' IS NULL
          AND d.body->>'$.from.address.identity'=a.body->>'$.from.identity'
          AND d.body->'$.to[0].address'=a.body->'to'
@@ -240,7 +273,7 @@ pub(in crate::store::work) fn next(
              JOIN json_each(b.body,'$.orders') o
              WHERE m.agent_id=a.agent AND o.value->>'owner'=a.agent AND o.value->>'state'='RUNNING')
          AND NOT EXISTS(SELECT 1 FROM direct_turns t WHERE t.identity=p.identity AND t.seq=p.seq)
-         ORDER BY d.seq",
+         ORDER BY d.seq"),
     )?;
     let mut rows = query.query([now_ms()])?;
     while let Some(row) = rows.next()? {
@@ -257,12 +290,12 @@ pub(in crate::store::work) fn next(
             continue;
         }
         // The daemon acquires the same per-agent gate used at resident dispatch
-        // before coming back to recheck all database conditions and debit.
+        // before coming back to recheck all database conditions and reserve this envelope.
         if schedule.is_some_and(|(_, reserved)| reserved != Some(id)) {
             return Ok(json!({"idle_candidate":id}));
         }
         let identity: String = row.get(0)?;
-        let deadline: i64 = row.get(3)?;
+        let deadline: Option<i64> = row.get(3)?;
         let seq: i64 = row.get(4)?;
         let incoming = stored_json(row.get(6)?)?;
         let run = format!("DM-{}", mint_random_hex(16)?);
@@ -270,7 +303,7 @@ pub(in crate::store::work) fn next(
         let record = json!({"owner":owner,"message_id":message});
         if version != 0 {
             db.execute(
-                "UPDATE direct_permissions SET budget=budget-1,through_seq=? WHERE identity=?",
+                "UPDATE direct_reply_scopes SET through_seq=? WHERE identity=?",
                 params![seq, identity],
             )?;
         }
@@ -280,7 +313,7 @@ pub(in crate::store::work) fn next(
         )?;
         return Ok(
             json!({"run":run,"owner":owner,"seat":scope["seat"],"deadline_ms":deadline,
-            "timeout_seconds":90,"service_version":scope["appointment"]["service"],
+            "service_version":scope["appointment"]["service"],
             "dialogue":{"role":scope["to"]["role"],"from":scope["from"]["id"],"text":incoming["text"]}}),
         );
     }
@@ -289,13 +322,13 @@ pub(in crate::store::work) fn next(
 
 pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Option<Value>> {
     let data=db.query_row(
-        "SELECT CASE WHEN t.version=0 THEN i.scope ELSE a.body END,t.body,t.version FROM direct_turns t
+        &format!("WITH replies AS ({CHAT_REPLIES}) SELECT CASE WHEN t.version=0 THEN i.scope ELSE a.body END,t.body,t.version FROM direct_turns t
          JOIN direct_parties p USING(identity,seq)
-         LEFT JOIN direct_permissions a ON a.identity=t.identity AND a.version=t.version
-         LEFT JOIN chat_inquiries i ON i.seq=t.seq AND i.message=t.body->>'message_id'
+         LEFT JOIN direct_reply_scopes a ON a.identity=t.identity AND a.version=t.version
+         LEFT JOIN replies i ON i.seq=t.seq AND i.message=t.body->>'message_id'
          WHERE t.id=?1 AND t.status='running' AND t.body->>'finished' IS NULL AND p.recipient=1 AND p.read_ms IS NULL
-         AND ((t.version>0 AND a.deadline>?2) OR (t.version=0 AND i.deadline>?2 AND i.answered_ms IS NULL
-             AND EXISTS(SELECT 1 FROM chat_sessions WHERE session=i.session)))",
+         AND ((t.version>0 AND a.body IS NOT NULL AND (a.deadline IS NULL OR a.deadline>?2))
+          OR (t.version=0 AND i.seq IS NOT NULL AND (i.deadline IS NULL OR i.deadline>?2)))"),
         params![run,now_ms()],|r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?,r.get::<_,i64>(2)?))).optional()?;
     let Some((scope, mut turn, version)) = data else {
         return Ok(None);
@@ -342,7 +375,7 @@ pub(in crate::store::work) fn stopped(db: &Connection, run: &str) -> Result<Cont
 }
 
 pub(in crate::store::work) fn interrupt(db: &Connection) -> Result<Option<Value>> {
-    // Never replay a paid turn. Keep a staged outcome even if the daemon
+    // Never replay an interrupted turn. Keep a staged outcome even if the daemon
     // stopped before recording host exit. At most one turn can be running.
     db.execute(
         "UPDATE direct_turns SET body=json_set(body,'$.finished',COALESCE(body->>'finished','interrupted')),

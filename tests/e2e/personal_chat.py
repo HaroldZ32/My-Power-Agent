@@ -60,7 +60,7 @@ def exercise(lab):
             tty.keys("Enter")
             tty.wait("local · pi")
             tty.keys("Enter")
-            tty.wait("每条一轮", also=("任职",))
+            tty.wait("仅对新消息生效", also=("任职",))
             assert account.posts == 0
             tty.keys("y")
             tty.wait("已保存对话模型", also=("ONE-8541",))
