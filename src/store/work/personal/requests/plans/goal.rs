@@ -89,11 +89,15 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
 }
 
 fn review_order(o: &Order) -> Value {
-    json!({"id":o.id,"version":o.version,"state":o.state,"outcome":o.outcome,"acceptance":o.acceptance,
+    let mut review = json!({"id":o.id,"version":o.version,"state":o.state,"outcome":o.outcome,"acceptance":o.acceptance,
         "scope":o.scope,"owner":o.owner,"require_independent":o.require_independent,"write_paths":o.write_paths,"delivery_run":o.delivery_run,
         "snapshot_id":o.snapshot_id,"commit":o.commit,"artifact_id":o.artifact_id,"result":o.result,
         "group":o.integration.as_ref().map(|g|json!({"id":g["id"],"revision":g["revision"],
-            "snapshot_id":g["snapshot_id"],"verification":g["verification"]}))})
+            "snapshot_id":g["snapshot_id"],"verification":g["verification"]}))});
+    if let Some(reference) = reports::result_ref(o) {
+        review["result_ref"] = reference;
+    }
+    review
 }
 
 fn create(a: &Value, dispatch: &str) -> Result<Value> {

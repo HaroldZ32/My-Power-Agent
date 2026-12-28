@@ -862,11 +862,11 @@ pub(in crate::store::work) fn tool_with_capacity(
 ) -> Result<Value> {
     let turn = receipt(db, field(req, "request_id")?)?;
     current(db, &turn)?;
-    if turn["status"] != "generating"
+    if turn["result_event"].is_number()
+        || turn["status"] != "generating"
         || turn["to"]["id"] != req["actor"]
         || turn["cancelling"] == true
         || turn["waiting"].is_string()
-        || turn["progress"]["wait"]["kind"] == "order"
         || req.get("attempt").is_some_and(|a| turn["starts"] != *a)
     {
         return conflict("personal_turn_inactive");
@@ -1759,7 +1759,6 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_follow" => &[
             "action",
-            "wait_for_change",
             "request",
             "matter_id",
             "project",

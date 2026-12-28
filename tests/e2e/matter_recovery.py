@@ -297,8 +297,8 @@ def direct(lab):
                    secretary_posts=api.posts), flush=True)
 
 
-def budget(lab):
-    order(lab, capped=True)
+def hold_reply(lab):
+    order(lab, hold=True)
 
 
 def cancel(lab):
@@ -309,92 +309,58 @@ def disabled(lab):
     order(lab, disable=True)
 
 
-def order(lab, capped=False, stop=False, disable=False):
+def order(lab, hold=False, stop=False, disable=False):
+    """A status request returns immediately. Draft changes never arm a follow-up."""
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         lab.api("director", action="dismiss", epoch=1)
+        instruction = USER + (" 仅投递，不要回复。" if hold else "")
 
         def script(api, messages, names):
             data = model_input(messages)
-            if data["user"] == USER:
+            if data["user"] == instruction:
                 if (data.get("continuation") or {}).get("confirmed"):
                     return "REGISTERED"
                 return "chat_goal", dict(project="a", action="create", dispatch="register", **DATE)
-            if data.get("order_receipt"):
-                result = data["order_receipt"]
-                assert result["request"] == api.source and result["order_id"] == api.goal
-                assert result["status"] != "DRAFT"
-                return "ORDER-CHANGED"
-            return "chat_follow", dict(action="status", request=api.source, wait_for_change=True)
+            results = [m["content"] for m in messages if m["role"] == "tool"]
+            if results:
+                assert api.source in str(results[-1]) and "verified" in str(results[-1])
+                return "CHECKED-ONCE"
+            return "chat_follow", dict(action="status", request=api.source)
 
         api.script = script
-        send(lab, USER)
+        send(lab, instruction)
         wait(lab, "waiting")
         request, = turns(lab)["pending"]
         api.source = request["id"]
         lab.api("secretary", action="personal.decide", id=api.source, revision=request["revision"],
                 review_id=request["review_id"], decision="approve")
         done = wait(lab, "done")
-        api.goal = done["business"]["result"]["goal"]
-        if capped:
-            page = turns(lab)
-            lab.api("secretary", action="personal.budget", request_id=nonce(),
-                    to=page["peer"]["address"], expected=page["budget"], turns=1)
-        send(lab, "等 a 工单有新状态了就通知我。")
-        parked = wait(lab, "waiting")
-        assert parked["progress"]["wait"]["order"]["order_id"] == api.goal
-        assert parked["starts"] == 1 and not turns(lab)["pending"]
+        goal = done["business"]["result"]["goal"]
+        if hold:
+            assert done["starts"] == 1
+        send(lab, "现在核对一下 a 工程上次的登记回执。")
+        checked = wait(lab, "done")
+        assert checked["answer"] == "CHECKED-ONCE" and checked["starts"] == 1
+        assert not checked["progress"].get("wake") and not turns(lab)["pending"]
         before = api.posts
         if disable:
             lab.env["MPA_CHAT_RECOVERY"] = "off"
-            restart(lab, stack, api)
-            assert wait(lab, "interrupted")["reason"] == "order_wait_disabled"
-            lab.write(action="publish", id=api.goal)
-            lab.env.pop("MPA_CHAT_RECOVERY")
-            restart(lab, stack, api)
-            assert wait(lab, "interrupted")["starts"] == 1 and api.posts == before
-            print("V5 recovery switched off, no stale order wake after re-enabling")
-            return
         restart(lab, stack, api)
-        for lang, label in (("zh", "有变化后自动接续"), ("en", "Resume on change")):
-            with Terminal(lab).open(lang, 58, 22) as tty:
-                tty.wait(label, also=(api.goal, "Esc", "DRAFT"))
-        lab.write(action="create", scope="other", acceptance="other", outcome="Unrelated work")
-        assert wait(lab, "waiting")["starts"] == 1 and api.posts == before
         if stop:
-            with Terminal(lab).open("zh", 58, 22) as tty:
-                tty.wait("Esc 停止等待", also=(api.goal,))
-                tty.keys("Escape")
-                tty.wait("已停止", absent=("停止等待",))
-            stopped = wait(lab, "interrupted")
-            assert stopped["reason"] == "cancelled"
-            lab.write(action="publish", id=api.goal)
-            restart(lab, stack, api)
-            assert wait(lab, "interrupted")["starts"] == 1 and api.posts == before
-            print("V4/V9 Esc stopped order wait across publication and restart, no new calls")
-            return
-        lab.write(action="publish", id=api.goal)
-        done = wait(lab, "done", timeout=25)
-        if capped:
-            assert done["order_receipt"]["resume_skipped"] == "chat_budget_exhausted"
-            assert done["starts"] == 1 and api.posts == before
-            for lang, label in (("en", "Order update"), ("zh", "工单有变化")):
-                with Terminal(lab).open(lang, 58, 22) as tty:
-                    tty.wait(label, also=(api.goal, done["order_receipt"]["status"], "/budget"))
-            assert api.posts == before
-            print("V5/V8 local order receipt visible after budget exhaustion, no paid continuation")
-            return
-        assert done["answer"] == "ORDER-CHANGED" and done["starts"] == 2
-        assert api.posts == before + 1 and not manager.checked
-        assert not lab.board()["automatic"]
-        with Terminal(lab).open("zh", 58, 22) as tty:
-            tty.wait("工单有变化", also=(api.goal, "ORDER-CHANGED"))
-        print("V5 order wait, restart, unrelated work ignored, one event-driven continuation",
-              dict(parked_posts=0, resumed_posts=1, starts=done["starts"]), flush=True)
+            lab.write(action="cancel", id=goal, note="Withdraw draft")
+        lab.env.pop("MPA_CHAT_RECOVERY", None)
+        restart(lab, stack, api)
+        assert wait(lab, "done")["request_id"] == checked["request_id"]
+        assert api.posts == before and not manager.checked
+        assert len(lab.board()["orders"]) == 1
+        assert not any(t.get("source") == "order_result" for t in turns(lab)["items"])
+        print("V16 draft receipt verified immediately and retained across two restarts",
+              dict(additional_posts=api.posts - before, starts=checked["starts"]), flush=True)
 
 
 if __name__ == "__main__":
-    cases = (loop, direct, consult, order, budget, cancel, disabled, unknown, missing)
+    cases = (loop, direct, consult, order, hold_reply, cancel, disabled, unknown, missing)
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=[c.__name__ for c in cases] + ["all"], nargs="?", default="all")
     args = parser.parse_args()

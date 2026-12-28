@@ -6,7 +6,10 @@ use super::*;
 fn active(db: &Connection, key: &str) -> Result<Value> {
     let turn = receipt(db, key)?;
     current(db, &turn)?;
-    if turn["status"] != "generating" || turn["cancelling"] == true {
+    if turn["result_event"].is_number()
+        || turn["status"] != "generating"
+        || turn["cancelling"] == true
+    {
         return conflict("native_session_closed");
     }
     Ok(turn)

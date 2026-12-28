@@ -607,11 +607,10 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_follow",
-                "For an explicit request to wait for an order change, use status with the exact confirmed goal or order request ID and wait_for_change=true. This releases the host for up to 30 minutes, then resumes once on change, subject to the chat budget. Never use it for an ordinary status check. Inspect open matters or completed plan receipts across restarts and model switches, search or paginate open/historical matters via query and cursor, dismiss an unapproved open matter, or bring an active plan decision back for the human to withdraw or continue. Use action=matters to list/search/paginate open and recent matters, action=status (omitting request/matter_id checks recent unapproved open matters before falling back to an older approved plan and reports live drift), or action=dismiss with matter_id. Cannot approve anything.",
+                "Root outcomes arrive automatically. Inspect open matters or completed plan receipts across restarts and model switches, search or paginate open/historical matters via query and cursor, dismiss an unapproved open matter, or bring an active plan decision back for the human to withdraw or continue. Use action=matters to list/search/paginate open and recent matters, action=status (omitting request/matter_id checks recent unapproved open matters before falling back to an older approved plan and reports live drift), or action=dismiss with matter_id. Cannot approve anything.",
                 &["action"],
                 json!({
                     "action":{"type":"string","enum":["status","withdraw","continue","matters","dismiss"]},
-                    "wait_for_change":{"type":"boolean","description":"status and explicit request only. Wait for a change to this exact work order. Does not authorize any work."},
                     "request":{"type":"string"},
                     "matter_id":{"type":"string","maxLength":64},
                     "project":{"type":"string","maxLength":256},

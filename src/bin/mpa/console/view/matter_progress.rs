@@ -15,16 +15,6 @@ pub(super) fn now() -> i64 {
 pub(super) fn label(turn: &Value, active: bool, secretary: bool) -> &'static str {
     let wait = &turn["progress"]["wait"]["kind"];
     match text(&turn["status"]) {
-        "waiting" if wait == "order" => {
-            if active {
-                tr(
-                    "Waiting for order · Esc to stop",
-                    "等待工单变化 · Esc 停止等待",
-                )
-            } else {
-                tr("Waiting for order", "等待工单变化")
-            }
-        }
         "waiting" if wait == "manager" || turn["manager_consulting"] == true => {
             if active {
                 tr(
@@ -192,9 +182,6 @@ pub(super) fn details(t: &Value, now: i64) -> String {
     let age = elapsed(now, last);
     let fact = evidence(t, p);
     lines.push(msg!("{fact} · {age}s ago", "{fact} · {age} 秒前"));
-    if kind == "order" {
-        lines.push(requests::order_line(&wait["order"]));
-    }
     if let Some(action) = match stage {
         "remind" => Some(tr(
             "Repeated results · reusing evidence",
@@ -231,10 +218,6 @@ pub(super) fn details(t: &Value, now: i64) -> String {
             elapsed(now, wait["sent_ms"].as_i64().unwrap_or(since)),
             wait["sent_ms"].is_number(),
         ),
-        "order" => msg!(
-            "Resume on change · recheck in {s}s",
-            "有变化后自动接续 · {s} 秒后核对"
-        ),
         "operation" => tr("Resume on receipt", "收到办理回执后自动接续").to_owned(),
         "plan" => tr(
             "Review the plan before execution",
@@ -266,14 +249,6 @@ pub(super) fn reason(code: &str) -> &str {
         "manager_result_unknown" => tr(
             "Check the manager's original request and bill. No repeat consultation.",
             "待核对 · 总经理答复未知，请核对原委托和费用。未再次咨询。",
-        ),
-        "order_wait_timeout" => tr(
-            "Order wait expired. Check the board for the current status.",
-            "工单等待已到期。请在看板核对最新状态。",
-        ),
-        "order_wait_disabled" => tr(
-            "Order monitoring is off. Check the board.",
-            "已停用工单等待。可在看板核对。",
         ),
         "stale_project_instance" | "inactive_project" => tr(
             "Project changed or inactive. Check the project before proceeding.",

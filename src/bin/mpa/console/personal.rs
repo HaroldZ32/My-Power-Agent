@@ -111,7 +111,7 @@ impl Thread {
         self.set_page(page, false);
     }
 
-    // Esc has a single target. A parked order must never capture the key
+    // Esc has a single target. A parked consultation must never capture the key
     // or streaming text from a newer running turn.
     fn active_turn(&self) -> Option<&Value> {
         self.turns
@@ -124,7 +124,7 @@ impl Thread {
                         if v["manager_consulting"] == true
                             || matches!(
                                 v["progress"]["wait"]["kind"].as_str(),
-                                Some("manager" | "order")
+                                Some("manager")
                             ) =>
                     {
                         1
@@ -842,7 +842,7 @@ mod progress_tests {
     use super::*;
 
     #[test]
-    fn esc_and_live_text_follow_current_attempt_before_parked_orders() {
+    fn esc_and_live_text_ignore_legacy_order_waits() {
         let mut thread = Thread::default();
         let parked = json!({"seq":1,"request_id":"one","status":"waiting",
             "progress":{"wait":{"kind":"order"}}});
@@ -865,7 +865,7 @@ mod progress_tests {
         assert_eq!(thread.active(), Some("two"));
         assert!(thread.live.is_empty());
         thread.set_page(&json!({"items":[parked]}), false);
-        assert_eq!(thread.active(), Some("one"));
+        assert_eq!(thread.active(), None);
         thread.set_page(
             &json!({"items":[{"status":"done","progress":{"attempt":1}}]}),
             false,

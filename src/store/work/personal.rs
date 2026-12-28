@@ -12,6 +12,7 @@ mod orders;
 pub(super) mod profile;
 mod progress;
 mod recovery;
+pub(super) mod reports;
 pub(super) use recovery::recover_pending;
 mod requests;
 pub(in crate::store) use requests::plans::project::{
@@ -56,12 +57,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
     requests::recover(db, false)?;
-    db.execute(
-        "UPDATE personal_turns SET status='interrupted',updated_ms=?,
-        body=json_set(json_remove(body,'$.progress.wake'),'$.reason','order_wait_disabled')
-        WHERE status='waiting' AND body->>'$.progress.wake'='order'",
-        [now_ms()],
-    )?;
+    orders::retire_legacy(db)?;
     // With recovery disabled, manual review must remain reachable.
     db.execute(
         "UPDATE personal_turns SET body=json_remove(body,'$.progress.wake')
@@ -211,6 +207,9 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
     }
     view["budget"] = budget::view(db, &contact.address.identity)?;
     requests::page(db, &mut view)?;
+    for item in view["items"].as_array_mut().into_iter().flatten() {
+        reports::display(db, item)?;
+    }
     Ok(view)
 }
 
@@ -371,13 +370,10 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
 fn current(db: &Connection, turn: &Value) -> Result<()> {
     let contact = peer(db, turn)?;
     requests::check_session(db, turn)?;
-    requests::check_continuation(db, turn)?;
-    if let Some(o) = turn.get("order_receipt") {
-        if turn["business_reads"] != true {
-            return conflict("order_wait_unavailable");
-        }
-        requests::project_ref(db, field(o, "project")?, field(o, "instance")?)?;
+    if turn["result_event"].is_number() {
+        reports::validate(db, turn)?;
     }
+    requests::check_continuation(db, turn)?;
     if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
         return conflict("contact_changed");
     }
@@ -925,7 +921,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
     let mut stmt = db.prepare(
         "SELECT request_id,status,body FROM personal_turns
          WHERE identity=? AND seq<? AND status IN ('done','interrupted')
-         ORDER BY seq DESC LIMIT 24",
+           AND body->>'result_event' IS NULL ORDER BY seq DESC LIMIT 24",
     )?;
     let mut rows = stmt.query(params![
         turn["to"]["identity"].as_str(),
@@ -1105,6 +1101,10 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     turn["status"] = json!("generating");
     if turn["model"]["origin"] == "secretary" {
         progress::launched(db, &mut turn)?;
+        if turn["result_event"].is_number() {
+            turn["order_report"] = reports::validate(db, &turn)?;
+            return Ok(turn);
+        }
         let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
         if turn["starts"] == 1 {
             turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;
@@ -1167,9 +1167,6 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
     if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {
-        if turn["progress"]["wait"]["kind"] == "order" {
-            return recovery::report(db, key, "cancelled");
-        }
         let id = field(&turn, "waiting")?;
         let request = requests::get(db, id)?;
         if request["state"] == "executing" && request["effect"]["action"] == "consult_manager" {
@@ -1203,12 +1200,8 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         db.execute("UPDATE personal_turns SET body=json_set(body,'$.cancelling',json('true')) WHERE request_id=?",[key])?;
         return receipt(db, key);
     }
-    if req["action"] == "personal.finish"
-        && req["recovery"] == true
-        && turn["cancelling"] != true
-        && turn["progress"]["wait"]["kind"] == "order"
-    {
-        return orders::park(db, &turn);
+    if turn["result_event"].is_number() {
+        return reports::finish(db, &turn, req);
     }
     if let Some(id) = turn["waiting"].as_str() {
         let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred'))",[id],|r|r.get(0))?;
@@ -1378,7 +1371,9 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.finish" => finish(tx, req),
         "personal.receipt" => {
             models::check_fields(req, &["action", "request_id"])?;
-            receipt(tx, field(req, "request_id")?)
+            let mut item = receipt(tx, field(req, "request_id")?)?;
+            reports::display(tx, &mut item)?;
+            Ok(item)
         }
         _ => invalid("invalid_personal_request"),
     }
@@ -1390,6 +1385,7 @@ mod tests {
     use super::*;
     mod action_matrix;
     mod briefing_tests;
+    mod order_reports;
     mod secretary_progress;
 
     fn store() -> Store {

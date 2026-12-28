@@ -41,14 +41,32 @@ pub(super) fn order_line(o: &Value) -> String {
 }
 
 pub(super) fn order_update(o: &Value) -> String {
-    let mut line = format!("{} · {}", tr("Order update", "工单有变化"), order_line(o));
-    match text(&o["resume_skipped"]) {
-        "chat_budget_exhausted" => line.push_str(tr(
-            "\nNo follow-up turn left · /budget",
-            "\n续答轮次已用完 · /budget",
-        )),
-        "paid_reply_held" => line.push_str(tr("\nPaid replies paused", "\n已暂停付费续答")),
-        _ => {}
+    let title = match text(&o["status"]) {
+        "unavailable" => return tr("Report unavailable", "报告已不可用").into(),
+        "accepted" => tr("Accepted", "已验收"),
+        "cancelled" => tr("Cancelled", "已撤销"),
+        "superseded" => tr("Replaced by a newer revision", "已有新修订"),
+        "current" => match text(&o["kind"]) {
+            "root_submitted" => tr("Submitted · awaiting acceptance", "已提交 · 待验收"),
+            "root_failed" => tr("Failed · review needed", "执行失败 · 需核对"),
+            "root_reconcile" => tr("Check the original receipt", "请核对原回执"),
+            "root_scope" => tr("Review the requested write scope", "请核对写入范围"),
+            _ => tr("Your answer is needed", "需要你答复"),
+        },
+        _ => return format!("{} · {}", tr("Order update", "工单有变化"), order_line(o)),
+    };
+    let mut line = format!(
+        "{} · {} · {} v{}",
+        title,
+        view::visible(text(&o["project"])),
+        view::visible(text(&o["order_id"])),
+        o["revision"]
+    );
+    for key in ["outcome", "question", "evidence", "failure"] {
+        if let Some(value) = o[key].as_str().filter(|v| !v.is_empty()) {
+            line.push('\n');
+            line.push_str(&view::visible(value));
+        }
     }
     line
 }
