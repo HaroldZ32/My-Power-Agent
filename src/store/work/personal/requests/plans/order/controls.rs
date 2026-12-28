@@ -1074,7 +1074,7 @@ pub(super) fn preview(
             let active_goal_grant = grants::Gate::load(db, &project, &b)?
                 .summary()
                 .filter(|g| g["goal"].as_str() == Some(root_id));
-            let may_charge_immediately = b.automatic || active_goal_grant.is_some();
+            let may_start_immediately = b.automatic || active_goal_grant.is_some();
             let mut effect = json!({
                 "kind": "order",
                 "action": "retry",
@@ -1083,7 +1083,7 @@ pub(super) fn preview(
                 "prior_failure_note": clean_short_title(&o.note, 240),
                 "preserves_failure_history": true,
                 "next_state": "READY",
-                "may_charge_immediately": may_charge_immediately,
+                "may_start_immediately": may_start_immediately,
                 "impact": {
                     "active_goal_grant": active_goal_grant,
                 },

@@ -109,13 +109,11 @@ impl ControlPlaneHandle {
             .join("service-hosts")
             .join(if private { "dialogue" } else { "meeting" })
             .join(&run);
-        let until = job["deadline_ms"]
-            .as_i64()
-            .unwrap_or(0)
-            .saturating_sub(now_ms())
-            .max(0);
-        let lifetime = Duration::from_secs(job["timeout_seconds"].as_u64().unwrap_or(120))
-            .min(Duration::from_millis(until as u64));
+        let mut lifetime = Duration::from_secs(job["timeout_seconds"].as_u64().unwrap_or(120));
+        if let Some(deadline) = job["deadline_ms"].as_i64() {
+            let until = deadline.saturating_sub(now_ms()).max(0);
+            lifetime = lifetime.min(Duration::from_millis(until as u64));
+        }
         let result = {
             let launch = async {
                 let brief = if private {

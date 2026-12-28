@@ -256,16 +256,16 @@ pub(super) fn details(t: &Value, now: i64) -> String {
 pub(super) fn reason(code: &str) -> &str {
     match code {
         "empty_service_reply" => tr(
-            "The host finished without a reply. This call may be billed. No retry.",
-            "宿主已结束本轮，未返回答复。本次调用可能已计费，未重发。",
+            "The host finished without a reply. No retry.",
+            "宿主已结束本轮，未返回答复。未重发。",
         ),
         "personal_result_unknown" => tr(
-            "Check the provider bill. Reply unknown, request not resent.",
-            "待核对 · 答复未知，可能已计费。请核对供应方账单，未重发。",
+            "Check the original receipt. Reply unknown, request not resent.",
+            "待核对 · 答复未知。请核对原始回执，未重发。",
         ),
         "manager_result_unknown" => tr(
-            "Check the manager's original request and bill. No repeat consultation.",
-            "待核对 · 总经理答复未知，请核对原委托和费用。未再次咨询。",
+            "Check the manager's original request. No repeat consultation.",
+            "待核对 · 总经理答复未知，请核对原委托。未再次咨询。",
         ),
         "order_wait_timeout" => tr(
             "Order wait expired. Check the board for the current status.",
@@ -284,8 +284,8 @@ pub(super) fn reason(code: &str) -> &str {
             "宿主无响应，请核对已有回执。",
         ),
         "personal_queue_timeout" => tr(
-            "This queued attempt expired before starting. Earlier calls may still be billed.",
-            "本次排队超时，未启动这次尝试。此前的调用可能已计费。",
+            "This queued attempt expired before starting.",
+            "本次排队超时，未启动这次尝试。",
         ),
         "appointment_changed" | "outside_appointment" | "manager_request_expired" => tr(
             "Check the current manager, term and project permissions.",
@@ -369,12 +369,12 @@ mod tests {
         assert_ne!(reason("denied"), "denied");
         let expired = reason("personal_queue_timeout");
         assert!(expired.contains(tr("queued attempt", "本次排队")));
-        assert!(expired.contains(tr("Earlier calls", "此前的调用")));
+        assert!(expired.contains(tr("before starting", "未启动")));
         t["reason"] = json!("secretary_no_progress_loop");
         t["progress"]["failure_code"] = json!("outside_appointment");
         let report = details(&t, 61_000);
         assert!(report.contains(tr("current authorization", "当前授权范围")));
-        assert!(reason("manager_result_unknown").contains(tr("bill", "费用")));
+        assert!(reason("manager_result_unknown").contains(tr("original request", "原委托")));
         assert!(reason("personal_result_unknown").contains(tr("not resent", "未重发")));
         t["status"] = json!("waiting");
         t["progress"]["wait"]["kind"] = json!("plan");

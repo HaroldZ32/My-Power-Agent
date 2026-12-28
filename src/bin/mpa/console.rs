@@ -146,9 +146,6 @@ impl Op {
             Self::Personal(personal::Operation::DeliverLocal) => {
                 tr("Review local delivery", "核对本机交付")
             }
-            Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
-                tr("Chat turn limit", "对话轮次上限")
-            }
             Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
             Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
@@ -168,14 +165,11 @@ impl Op {
                 "仅本机处理 · 撤销会话授权",
             ),
             Self::Dialogue => tr(
-                "Chat with project access · 15 min",
-                "与秘书对话并查项目 · 15 分钟",
+                "Chat with project access this session",
+                "本次会话与秘书对话并查项目",
             ),
             Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
-            Self::Interpret(true) => tr(
-                "Allow here this session · 15 min",
-                "本工程本次会话允许 · 15 分钟",
-            ),
+            Self::Interpret(true) => tr("Allow here this session", "本工程本次会话允许"),
             Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
@@ -1403,13 +1397,10 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into())
             }) {
                 app.composer.locating = false;
-                let e = if matches!(op, Op::Personal(_)) && e.contains("chat_budget_exhausted") {
-                    tr("Turn limit reached. Set a new limit with /budget. Reopen the original request with Ctrl+O.",
-                        "对话轮次已用完。用 /budget 调整上限，Ctrl+O 回到原请求。").to_owned()
-                } else if matches!(op, Op::Personal(_)) && e.contains("chat_budget_changed") {
+                let e = if e.contains("review_required_after_upgrade") {
                     tr(
-                        "Usage or limit changed. Refresh and review /budget again.",
-                        "用量或上限已变化，请刷新后重新核对 /budget。",
+                        "Review the original receipt and submit a new request if needed.",
+                        "请核对升级前的原始回执。如需继续，请重新提出请求。",
                     )
                     .to_owned()
                 } else {

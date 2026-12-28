@@ -218,21 +218,21 @@ fn review_clear_queue(e: &Value, lines: &mut Vec<String>) {
     if let Some(n) = e["note"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
-    let wakes_paid_parent = impact["wakes_parent"] == true
+    let wakes_parent = impact["wakes_parent"] == true
         && (t["automatic"] == true || impact["wakes_granted_parent"] == true);
-    if wakes_paid_parent {
+    if wakes_parent {
         lines.push(
             tr(
-                "Single-project atomic commit · Warning: waking surviving parent goals under active scheduling/grant may start paid runs (cost unknown) · history preserved",
-                "单工程原子提交 · 费用提示：唤醒存活父目标在当前自动执行或授权下可能触发付费运行（金额未知） · 保留完整历史记录",
+                "Single-project atomic commit · Warning: waking surviving parent goals under active scheduling/grant may start work · history preserved",
+                "单工程原子提交 · 唤醒存活父目标在当前自动执行或授权下可能启动工作 · 保留完整历史记录",
             )
             .into(),
         );
     } else {
         lines.push(
             tr(
-                "Single-project atomic commit · 0 new paid runs · keeps scheduling & residents intact · history preserved",
-                "单工程原子提交 · 0 次新增付费运行 · 不停用调度或常驻进程 · 保留完整历史记录",
+                "Single-project atomic commit · no new runs · keeps scheduling & residents intact · history preserved",
+                "单工程原子提交 · 不启动新任务 · 不停用调度或常驻进程 · 保留完整历史记录",
             )
             .into(),
         );
@@ -646,7 +646,7 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
 
     let scheduling_live = t["automatic"] == true || e["impact"]["active_goal_grant"].is_object();
     let order_unheld_and_released = o["hold"] != true && o["approval"] != true;
-    let may_charge = match action {
+    let may_start_work = match action {
         "automatic" => e["after_automatic"] == true,
         "create" => {
             e["subtask"]["draft"] != true
@@ -677,19 +677,19 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
         _ => false,
     };
 
-    if may_charge {
+    if may_start_work {
         lines.push(
             tr(
-                "Warning · active scheduling or goal grant may immediately start paid model runs (cost unknown)",
-                "费用提示 · 当前自动执行或单目标授权生效中，批准后可能立即触发付费模型运行（金额未知）",
+                "Warning · active scheduling or goal grant may immediately start work",
+                "当前自动执行或单目标授权生效中，批准后可能立即开工",
             )
             .into(),
         );
     } else {
         lines.push(
             tr(
-                "Verified single-project operation · 0 immediate paid engineering runs",
-                "已核验单工程操作 · 批准后不立即新增付费工程运行",
+                "Verified single-project operation · no immediate work starts",
+                "已核验单工程操作 · 批准后不立即开工",
             )
             .into(),
         );
@@ -799,21 +799,21 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     if let Some(n) = e["note"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
-    let wakes_paid_parent = impact["wakes_parent"] == true
+    let wakes_parent = impact["wakes_parent"] == true
         && (t["automatic"] == true || impact["active_goal_grant"].is_object());
-    if wakes_paid_parent {
+    if wakes_parent {
         lines.push(
             tr(
-                "Cancels only this verified work order · Warning: waking parent goal under active scheduling/grant may start paid runs (cost unknown) · history preserved",
-                "批准后仅取消该已核验工单 · 费用提示：唤醒父目标在当前自动执行或授权下可能触发付费运行（金额未知） · 保留完整历史记录",
+                "Cancels only this verified work order · Warning: waking parent goal under active scheduling/grant may start work · history preserved",
+                "批准后仅取消该已核验工单 · 唤醒父目标在当前自动执行或授权下可能启动工作 · 保留完整历史记录",
             )
             .into(),
         );
     } else {
         lines.push(
             tr(
-                "Cancels only this verified work order · 0 new paid runs · history preserved",
-                "批准后仅取消该已核验工单 · 0 次新增付费运行 · 保留完整历史记录",
+                "Cancels only this verified work order · no new runs · history preserved",
+                "批准后仅取消该已核验工单 · 不启动新任务 · 保留完整历史记录",
             )
             .into(),
         );

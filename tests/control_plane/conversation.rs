@@ -772,7 +772,7 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
     assert!(remote.conversation(req.clone()).await.is_err());
     let view = local.conversation(req.clone()).await.unwrap();
     assert_eq!(view["status"], "review", "{view}");
-    assert_eq!(view["card"]["may_charge"], false);
+    assert_eq!(view["card"]["may_start_work"], false);
     assert_eq!(
         before,
         local

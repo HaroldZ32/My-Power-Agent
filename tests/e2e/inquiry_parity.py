@@ -55,9 +55,9 @@ def permission(lab, sender, recipient):
     preview = lab.api("direct", action="policy.preview", **params)
     assert preview["current"] is None and preview["harness"] == "pi"
     req = dict(action="policy.set", version=preview["version"], scope=preview["scope"],
-               budget=1, seconds=900, request_id=nonce(), **params)
+               seconds=900, request_id=nonce(), **params)
     granted = lab.api("direct", **req)
-    assert granted["remaining"] == 1 and granted == lab.api("direct", **req)
+    assert "remaining" not in granted and granted["deadline_ms"] > 0 and granted == lab.api("direct", **req)
     assert counts(lab) == [0, 0, 0, 1]
 
 
@@ -74,7 +74,7 @@ def manual(lab, case, board, sender, recipient):
             return None
         params = dict(request_id=nonce(), project="a", expected_instance=board["instance"], text=QUESTION)
         preview = lab.api(path, action="inquiry.preview", **params)
-        assert preview["status"] == "review" and preview["may_charge"] and QUESTION in preview["question"]
+        assert preview["status"] == "review" and "may_charge" not in preview and QUESTION in preview["question"]
         source = preview["source"]
         assert source["version"] == board["version"] and source["leader"]["address"] == recipient
         assert source["secretary"]["address"]["identity"] == sender["identity"]
@@ -120,10 +120,10 @@ def home(lab, api, tty, case, board):
     immediate = case in ("reply", "member")
     assert effect["immediate"] == immediate and effect["target"]["instance"] == board["instance"]
     if case == "member":
-        tty.wait("代拟发送私信", also=(DEV, ASK, "最多一次付费回复"))
+        tty.wait("代拟发送私信", also=(DEV, ASK, "允许回复这条消息"))
         assert effect["recipients"][0]["id"] == DEV
     else:
-        tty.wait("现任负责人", also=(LEAD, QUESTION, "最多一次付费回复" if immediate else "仅投递"))
+        tty.wait("现任负责人", also=(LEAD, QUESTION, "允许回复这条消息" if immediate else "仅投递"))
         assert effect["lookup"] == api.fact["call_id"] and api.fact["version"] == board["version"]
         assert effect["source"]["leader"]["address"]["id"] == LEAD
     assert counts(lab) == [0] * 4 and lab.board() == board
@@ -154,25 +154,26 @@ def evidence(lab, mid, sender, recipient, case, home_lane):
             FROM direct_envelopes d JOIN direct_parties p USING(seq) WHERE p.recipient=1 ORDER BY d.seq""").fetchall()
         turns_used = db.execute("""SELECT d.message_id,t.identity,t.version,t.body->>'finished'
             FROM direct_turns t JOIN direct_envelopes d USING(seq)""").fetchall()
-        budgets = db.execute("SELECT identity,budget FROM direct_permissions").fetchall()
-    paid = case in ("reply", "member")
-    assert len(mail) == 1 + int(paid)
+        scopes = db.execute("""SELECT s.identity,d.message_id FROM direct_reply_scopes s
+            LEFT JOIN direct_envelopes d ON d.seq=s.through_seq""").fetchall()
+    replied = case in ("reply", "member")
+    assert len(mail) == 1 + int(replied)
     message, thread, payload, identity, read = mail[0]
     sent = json.loads(payload)
-    assert message == mid and identity == recipient["identity"] and (read is not None) == paid
+    assert message == mid and identity == recipient["identity"] and (read is not None) == replied
     assert sent["from"]["address"]["identity"] == sender["identity"]
     assert [c["address"] for c in sent["to"]] == [recipient]
     assert (ASK if case == "member" else QUESTION) in sent["text"] and OTHER not in payload
-    if paid:
+    if replied:
         _, reply_thread, answer, target, _ = mail[1]
         reply = json.loads(answer)
         assert target == sender["identity"] and thread == reply_thread and reply["reply_to"] == mid
         assert reply["from"]["address"]["identity"] == identity
         assert reply["text"] == (PRIVATE if case == "member" else REPLY)
         assert turns_used == [(mid, identity, 0 if home_lane else 1, "replied")]
-        assert budgets == ([] if home_lane else [(identity, 0)])
+        assert scopes == ([] if home_lane else [(identity, mid)])
     else:
-        assert not turns_used and not budgets
+        assert not turns_used and not scopes
     return recipient["id"], sent["text"], read is not None, len(turns_used), len(mail)
 
 
@@ -228,8 +229,8 @@ def exercise(case, home_lane):
                 assert after == board
             assert not lab.apis["lead"].posts and not lab.apis["member"].posts
             return case, after["leader"], [o["state"] for o in after["orders"]], counts(lab)
-        paid = case in ("reply", "member")
-        if paid:
+        replied = case in ("reply", "member")
+        if replied:
             assert started.wait(25)
             assert counts(lab) == [1, int(home_lane), 1, int(not home_lane)]
             release.set()
@@ -254,7 +255,7 @@ def exercise(case, home_lane):
             tty.wait("FOLLOW-CHECKED", absent=("正在回复",), timeout=35)
             live = api.live
             assert live["delivery_state"] == "delivered" and live["recipients_total"] == 1
-            assert live["reply_received"] == paid and live["recipients_read"] == int(paid)
+            assert live["reply_received"] == replied and live["recipients_read"] == int(replied)
             if case == "member":
                 assert live["reply_grant_used"] and live["reply_attempt_recorded"]
             assert not live["business_resolved"] and not turns(lab)["pending"]

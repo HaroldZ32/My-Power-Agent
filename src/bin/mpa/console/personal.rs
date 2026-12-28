@@ -27,8 +27,6 @@ pub(super) enum Operation {
     Contacts,
     Open,
     Profiles,
-    Budget,
-    SetBudget,
     Defaults,
     Review,
     Bind,
@@ -46,7 +44,6 @@ pub(super) struct Thread {
     pub stream: Option<ProjectEventStream>,
     pub peer: Value,
     pub model: Value,
-    pub budget: Value,
     pub unavailable: String,
     pub turns: Vec<Value>,
     pub live: String,
@@ -200,7 +197,6 @@ impl Thread {
         }
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
-        self.budget = page["budget"].clone();
         self.unavailable = text(&page["unavailable"]).into();
         self.pending = items(&page["pending"]).to_vec();
         self.other_pending = items(&page["other_pending"]).to_vec();
@@ -344,47 +340,6 @@ impl App {
                 break;
             };
             query["cursor"] = json!(cursor);
-        }
-        self.composer.menu = Some(Search {
-            contacts: true,
-            mention: false,
-            selected: 0,
-            query: String::new(),
-            options,
-        });
-        Ok(())
-    }
-
-    fn budget_menu(&mut self) -> Result<()> {
-        let budget = &self.personal.budget;
-        let key = mint_random_hex(16).map_err(|e| e.to_string())?;
-        let mut options = Vec::new();
-        for turns in [
-            Some(1),
-            Some(3),
-            Some(5),
-            Some(10),
-            Some(20),
-            Some(50),
-            Some(0),
-            None,
-        ] {
-            let label = match turns {
-                None => tr("Remove turn limit", "移除累计轮次上限").to_string(),
-                Some(0) => tr("Pause new turns", "暂停新轮次").to_string(),
-                Some(n) => format!(
-                    "{} {n} {}",
-                    tr("Limit to the next", "接下来最多"),
-                    tr("turns", "轮")
-                ),
-            };
-            let note=format!("{}\n{} · {} {} · {} {}\n{}",self.personal.caption(),label,
-                tr("Started","已启动"),budget["started"],tr("Queued","排队中"),budget["queued"],
-                tr("Replaces the limit for this person, including queued messages and follow-ups. Persists after restart. Active turns continue. Each turn may incur charges. No currency or work run limit.",
-                "替换此人的上限，包含排队消息和续答，重启后保留。进行中的轮次继续。每轮可能计费，金额及工程运行另计。"));
-            let req = json!({"action":"personal.budget","request_id":key,"expected":budget,
-                "to":self.personal.peer["address"],"turns":turns,"label":note});
-            options.push((label, Choice::Personal(Operation::Review, req)));
         }
         self.composer.menu = Some(Search {
             contacts: true,
@@ -650,7 +605,6 @@ impl App {
                 self.notice.clear();
                 return Ok(());
             }
-            Operation::Budget => return self.budget_menu(),
             Operation::Profiles | Operation::Defaults => {
                 return self
                     .personal_profiles(&client, op == Operation::Defaults)
@@ -664,14 +618,6 @@ impl App {
                     .as_object_mut()
                     .ok_or("invalid_profile")?
                     .remove("label");
-                if selection["action"] == "personal.budget" {
-                    self.personal.binding = Some(selection);
-                    self.dialog = Some(Dialog::Confirm(
-                        Op::Personal(Operation::SetBudget),
-                        text(&title).to_owned(),
-                    ));
-                    return Ok(());
-                }
                 self.personal.binding = Some(selection);
                 self.dialog = Some(Dialog::Confirm(
                     Op::Personal(Operation::Bind),
@@ -679,35 +625,27 @@ impl App {
                         "{}\n{}",
                         text(&title),
                         tr(
-                            "New messages only. One paid turn per send. No project or run changes.",
-                            "仅新消息生效，每条一轮，可能计费。任职及工程运行不变。"
+                            "Applies to new messages only. No project or run changes.",
+                            "仅对新消息生效。任职及工程运行不变。"
                         )
                     ),
                 ));
                 return Ok(());
             }
-            Operation::Bind | Operation::SetBudget => {
+            Operation::Bind => {
                 let choice = self.personal.binding.clone().ok_or("invalid_profile")?;
                 if choice["to"] != self.personal.peer["address"] {
                     return Err("personal_recipient_changed".into());
                 }
-                let budget = op == Operation::SetBudget;
-                if (choice["action"] == "personal.budget") != budget {
+                if choice["action"] != "personal.bind" {
                     return Err("invalid_chat_setting".into());
                 }
                 client.secretary(choice).await?;
                 self.personal.binding = None;
-                self.notice = if budget {
-                    tr(
-                        "Chat limit saved · draft kept",
-                        "对话上限已保存 · 原稿已保留",
-                    )
-                } else {
-                    tr(
-                        "Chat model saved · draft kept",
-                        "已保存对话模型 · 原稿已保留",
-                    )
-                }
+                self.notice = tr(
+                    "Chat model saved · draft kept",
+                    "已保存对话模型 · 原稿已保留",
+                )
                 .into();
             }
             Operation::Update | Operation::Older => {}
@@ -758,7 +696,6 @@ impl App {
             }
             Operation::Pending | Operation::Revoke => "personal.requests.v1",
             Operation::Records => "personal.evidence.v1",
-            Operation::Budget => "personal.budget.v1",
             _ => return None,
         };
         if self.composer.disconnected || self.room.status.is_null() {
@@ -798,21 +735,6 @@ impl App {
                     reason
                 ),
             });
-        }
-        if self.personal.budget["remaining"] == 0
-            && !self
-                .personal
-                .retry
-                .get(self.personal.identity())
-                .is_some_and(|v| v["text"] == self.composer.draft.editor.text.trim())
-        {
-            return Some(
-                tr(
-                    "Turn limit reached · /budget · draft kept",
-                    "对话轮次已用完 · /budget · 原稿已保留",
-                )
-                .into(),
-            );
         }
         None
     }

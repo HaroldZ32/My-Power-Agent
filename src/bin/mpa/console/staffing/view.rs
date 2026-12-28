@@ -1,4 +1,3 @@
-use super::recommendations::amount;
 use super::*;
 use ratatui::{
     layout::{Constraint, Layout},
@@ -17,8 +16,6 @@ fn prompt(k: &str) -> &'static str {
             "New Agent ID · blank for auto",
             "新 Agent 编号 · 留空自动生成",
         ),
-        "cap" => tr("Max/call · e.g. CNY 0.25", "单次上限 · 例如 CNY 0.25"),
-        "quote" => tr("Quoted cost per call", "该实例每次调用报价"),
         "target" => tr("Team members · 0–16", "执行成员总数 · 0–16"),
         "name" => tr("Display name · blank for auto", "显示姓名 · 留空自动生成"),
         "batch" => tr("New contacts · 1–16", "新建人数 · 1 至 16"),
@@ -233,14 +230,6 @@ impl Panel {
         } else if !items(&self.list["needs"]).is_empty() && !self.draft["draft_id"].is_string() {
             lines.push(tr("h Review open requests", "h 查看缺员申请").into());
         }
-        if self.recommendations && self.budget.is_object() {
-            lines.push(format!(
-                "{} {} {} · v / Delete",
-                tr("Maximum per call", "单次上限"),
-                text(&self.budget["currency"]),
-                amount(&self.budget["max_per_call_micros"])
-            ));
-        }
         if self.list["ready"] == true {
             lines.push(tr("Ready for a goal", "人员齐备，可登记目标").into());
         } else {
@@ -329,15 +318,6 @@ impl Panel {
         if v["closing"] == true {
             lines.push(tr("Wait for current runs to finish", "等在途工作收尾").into());
         }
-        if self.budget.is_object() {
-            lines.push(format!(
-                "{} {} {} · {}",
-                tr("Max/call", "单次上限"),
-                text(&self.budget["currency"]),
-                amount(&self.budget["max_per_call_micros"]),
-                tr("Your quotes only", "仅按用户报价筛选")
-            ));
-        }
         let m = &v["models"][self.selection];
         if m.is_object() {
             lines.push(format!(
@@ -347,8 +327,6 @@ impl Panel {
                 models::display(&m["runtime"])
             ));
             let condition = match text(&m["issue"]) {
-                "price_unknown" => tr("No quote", "未报价"),
-                "over_budget" => tr("Over budget", "超过预算"),
                 "model_source_unavailable" => tr("Source unavailable", "来源不可用"),
                 "host_unavailable" => tr("Host unavailable", "宿主不可用"),
                 "profile_disabled" => tr("Disabled", "已禁用"),
@@ -357,9 +335,7 @@ impl Panel {
                 other => other,
             };
             lines.push(format!(
-                "{condition} · {} {} · {} {}",
-                tr("price", "单价"),
-                amount(&m["micros_per_call"]),
+                "{condition} · {} {}",
                 tr("verified submissions", "核验提交"),
                 m["verified_submissions"]
             ));
@@ -425,8 +401,8 @@ impl Panel {
         lines.extend(items(&v["team"]).iter().map(member));
         lines.push(tr("Sources · local roster and work queue, model bindings and observed sessions. Up to 256 verified submissions here in 30 days. A submission is not acceptance. No estimates for expertise or duration.",
             "依据本机任职、队列、模型绑定与实测会话，统计本项目 30 天内最近 256 次核验提交。验收需另行确认。专长和工期未知。").into());
-        lines.push(tr("Esc Wait at no extra cost · Shared seats queue behind current work · n New identity requires setup. New seats take effect on confirmation. M reviews changes for existing seats.",
-            "Esc 等待不新增费用 · 兼任者需等待当前工作 · n 新建身份需配置。新增席位确认后生效，已有席位按 M 核对模型变更。").into());
+        lines.push(tr("Esc Wait · Shared seats queue behind current work · n New identity requires setup. New seats take effect on confirmation. M reviews changes for existing seats.",
+            "Esc 等待 · 兼任者需等待当前工作 · n 新建身份需配置。新增席位确认后生效，已有席位按 M 核对模型变更。").into());
         lines.join("\n")
     }
 
@@ -484,15 +460,6 @@ impl Panel {
         let v = &self.view;
         let mut lines = vec![];
         let done = self.page == Page::Receipt;
-        if v["budget"].is_object() {
-            lines.push(format!(
-                "{} {} {} · {}",
-                tr("Max/call", "单次上限"),
-                text(&v["budget"]["currency"]),
-                amount(&v["budget"]["max_per_call_micros"]),
-                tr("User quotes · filter only", "用户报价 · 仅筛选")
-            ));
-        }
         if !done && v["expected_version"].is_number() && v["expected_version"] != v["version"] {
             lines.push(format!(
                 "{} v{} → v{}",
@@ -504,8 +471,8 @@ impl Panel {
         if v["goal_execution"].is_object() {
             lines.push(
                 tr(
-                    "This may resume a goal with a budget and incur charges.",
-                    "本次操作可能恢复已授权的目标并产生调用费用。",
+                    "This may resume an authorized goal.",
+                    "本次操作可能恢复已授权的目标。",
                 )
                 .into(),
             );
@@ -532,8 +499,8 @@ impl Panel {
                 if v["may_start"] == true {
                     lines.push(
                         tr(
-                            "Automatic execution may incur charges.",
-                            "自动执行可能立即计费。",
+                            "Automatic execution may start immediately.",
+                            "可能立即自动执行。",
                         )
                         .into(),
                     );
@@ -620,8 +587,13 @@ impl Panel {
                         );
                     }
                 } else {
-                    lines.push(tr("A model call may incur fees. Only the following project data will be sent. No seats change.",
-                        "模型调用可能计费。发送以下项目资料，不变更席位。").into());
+                    lines.push(
+                        tr(
+                            "Only the following project data will be sent. No seats change.",
+                            "发送以下项目资料，不变更席位。",
+                        )
+                        .into(),
+                    );
                     lines.push(v["context"].to_string());
                 }
             }
@@ -647,13 +619,19 @@ impl Panel {
                     text(&v["id"]),
                     text(&v["state"])
                 ));
-                lines.push(if c["draft"]==true{
-                    tr("DRAFT · cannot be claimed","DRAFT · 仅登记，不能领取")
-                }else if v["may_start"]==true{
-                    tr("Queue · automatic is ON · calls may start immediately and incur charges","排队 · 自动执行已开启 · 可能立即调用并计费")
-                }else{
-                    tr("Queue · automatic stays OFF","排队 · 保持关闭自动执行")
-                }.into());
+                lines.push(
+                    if c["draft"] == true {
+                        tr("DRAFT · cannot be claimed", "DRAFT · 仅登记，不能领取")
+                    } else if v["may_start"] == true {
+                        tr(
+                            "Queue · automatic is ON · calls may start immediately",
+                            "排队 · 自动执行已开启 · 可能立即调用",
+                        )
+                    } else {
+                        tr("Queue · automatic stays OFF", "排队 · 保持关闭自动执行")
+                    }
+                    .into(),
+                );
                 lines.push(format!(
                     "{}\n{} {}\n{} {} · {} {}",
                     text(&c["outcome"]),
@@ -669,8 +647,8 @@ impl Panel {
                 if v["automatic"] == true {
                     lines.push(
                         tr(
-                            "Automatic is ON. Unblocked work may incur charges.",
-                            "自动执行已开启，解除阻塞的工单可能立即计费。",
+                            "Automatic is ON. Unblocked work may start immediately.",
+                            "自动执行已开启，解除阻塞的工单可能立即启动。",
                         )
                         .into(),
                     );
@@ -727,7 +705,7 @@ impl Panel {
             Page::Delegations=>tr("n New · x Revoke · F5 Reload\n↑↓ Details · ←→ Pages · Esc","n 新委托 · x 撤销 · F5 刷新\n↑↓ 详情 · ←→ 翻页 · Esc"),
             Page::Team if self.delegating=>tr("m Add · ⌫ Undo · 1–5 Roles\np People · c Calls · t Minutes\nEnter Review · PgDn More · Esc","m 选人 · ⌫ 移除 · 1–5 职位\np 人数 · c 调用 · t 分钟\n回车核对 · PgDn 详情 · Esc"),
             Page::Receipt if self.delegating=>tr("Enter Audit · ↑↓ Details","回车查看记录 · ↑↓ 详情"),
-            Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nb Cap  p Quote  Del Clear  M Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nb 上限 p 报价 Del 清除 M 配置 n 新建 F5 刷新"),
+            Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nM Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nM 配置 n 新建 F5 刷新"),
             Page::Models if self.selecting_member()=>tr("Enter Inherit or customize · d Choose model\nEsc Return to people","回车沿用或自选 · d 指定模型\nEsc 返回人员"),
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),

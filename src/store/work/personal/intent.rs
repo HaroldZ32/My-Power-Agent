@@ -865,21 +865,57 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
-fn text_holds_paid_reply(lower: &str) -> bool {
-    has_any(
-        lower,
-        &[
-            "仅投递",
-            "只投递",
-            "不要付费回复",
-            "别开付费回复",
-            "不授权回复",
-            "不用立即回复",
-            "delivery only",
-            "no paid reply",
-            "without paid reply",
-        ],
-    )
+// A bare "no response" can be a fault report. Only treat it as a
+// delivery instruction when it stands alone or explicitly declines a reply.
+fn declines_reply(clause: &str) -> bool {
+    let clause = clause.trim();
+    let clause = clause.strip_prefix("please ").unwrap_or(clause);
+    ["no reply", "no response"].iter().any(|phrase| {
+        clause.match_indices(phrase).any(|(at, _)| {
+            let before = clause[..at].trim_end();
+            let rest = clause[at + phrase.len()..].trim_start();
+            if before.is_empty() && matches!(rest, "" | "please") {
+                return true;
+            }
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            matches!(
+                rest,
+                "needed" | "necessary" | "required" | "wanted" | "expected"
+            )
+        })
+    })
+}
+
+fn text_holds_reply(lower: &str) -> bool {
+    lower
+        .split(['，', ',', '。', '.', '；', ';', '！', '!', '\n', '—', '–'])
+        .any(declines_reply)
+        || has_any(
+            lower,
+            &[
+                "仅投递",
+                "只投递",
+                "不要回复",
+                "不必回复",
+                "不用回复",
+                "别回复",
+                "无需回复",
+                "不需要回复",
+                // Respect an explicit refusal saved under an older client too.
+                "不要付费回复",
+                "别开付费回复",
+                "不授权回复",
+                "不用立即回复",
+                "delivery only",
+                "do not reply",
+                "don't reply",
+                "do not respond",
+                "don't respond",
+                "without reply",
+                "no paid reply",
+                "without paid reply",
+            ],
+        )
 }
 
 fn clause_has_target_negation(clause: &str) -> bool {
@@ -1217,7 +1253,7 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     if turn["source"] != "local_human_composer"
         || asks_for_explanation(turn)
         || turn_holds_execution(turn)
-        || turn_holds_paid_reply(turn)
+        || turn_holds_reply(turn)
         || check_turn_allows_write_proposal(turn).is_some()
     {
         return false;
@@ -1419,26 +1455,24 @@ fn target_is_negated_in_clauses(
     })
 }
 
-fn paid_reply_held(lower: &str, cont_lower: Option<&str>) -> bool {
-    let overrides_paid_reply_hold = cont_lower.is_some_and(|c| {
-        !text_holds_paid_reply(c)
+fn reply_held(lower: &str, cont_lower: Option<&str>) -> bool {
+    let overrides_reply_hold = cont_lower.is_some_and(|c| {
+        !text_holds_reply(c)
             && has_any(
                 c,
                 &[
-                    "开启付费回复",
-                    "允许付费回复",
+                    "允许回复",
                     "需要立即回复",
                     "授权回复",
-                    "allow paid reply",
+                    "allow reply",
                     "immediate reply",
                 ],
             )
     });
-    (text_holds_paid_reply(lower) && !overrides_paid_reply_hold)
-        || cont_lower.is_some_and(text_holds_paid_reply)
+    (text_holds_reply(lower) && !overrides_reply_hold) || cont_lower.is_some_and(text_holds_reply)
 }
 
-pub(super) fn turn_holds_paid_reply(turn: &Value) -> bool {
+pub(super) fn turn_holds_reply(turn: &Value) -> bool {
     let raw = turn["prompt"]
         .as_str()
         .or_else(|| turn["text"].as_str())
@@ -1447,7 +1481,7 @@ pub(super) fn turn_holds_paid_reply(turn: &Value) -> bool {
         .as_str()
         .or_else(|| turn["continuation"]["text"].as_str())
         .map(|s| split_quoted_spans(s).0.to_lowercase());
-    paid_reply_held(&split_quoted_spans(raw).0.to_lowercase(), change.as_deref())
+    reply_held(&split_quoted_spans(raw).0.to_lowercase(), change.as_deref())
 }
 
 pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bool {
@@ -1635,7 +1669,7 @@ pub(super) fn check_turn_allows_tool_proposal(
     {
         return Some(TurnDisposition::ExplicitHold);
     }
-    if paid_reply_held(&lower, cont_lower.as_deref())
+    if reply_held(&lower, cont_lower.as_deref())
         && matches!(tool, "chat_message" | "chat_inquiry")
         && args["immediate"] == true
     {
@@ -1877,14 +1911,62 @@ mod tests {
     }
 
     #[test]
-    fn paid_manager_reply_restrictions_follow_the_current_user_edit() {
-        let mut turn = json!({"prompt":"Hire one QA engineer for delta, no paid reply"});
-        assert!(turn_holds_paid_reply(&turn));
-        turn["continuation"] = json!({"change":"allow paid reply"});
-        assert!(!turn_holds_paid_reply(&turn));
+    fn fault_reports_are_distinct_from_instructions_to_withhold_replies() {
+        for tool in ["chat_message", "chat_inquiry"] {
+            let check = |text: &str| {
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":text}),
+                    tool,
+                    &json!({"immediate":true}),
+                    None,
+                )
+            };
+            assert_eq!(
+                check("The API gives no response; ask the leader for an immediate update"),
+                None
+            );
+            assert_eq!(
+                check("Send this to the leader, no reply required."),
+                Some(TurnDisposition::ExplicitHold)
+            );
+        }
+        for text in [
+            "The API gives no response; ask the leader for an immediate update",
+            "No reply from the server. Ask the leader for an update",
+            "There was no reply, please have the leader investigate",
+            "No response yet, ask for a reply",
+            "The API gave no response",
+            "Ask about the no reply policy",
+        ] {
+            assert!(!turn_holds_reply(&json!({"prompt":text})), "{text}");
+            assert!(
+                !turn_holds_reply(
+                    &json!({"prompt":"Ask the leader","continuation":{"change":text}})
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "Ask the leader, no response needed.",
+            "Forward the update no reply required.",
+            "Please no reply",
+            "Notify the leader — no response",
+            "The service gave no reply. Do not reply.",
+            "转达给负责人，不用回复。",
+        ] {
+            assert!(turn_holds_reply(&json!({"prompt":text})), "{text}");
+        }
+    }
+
+    #[test]
+    fn manager_reply_restrictions_follow_the_current_user_edit() {
+        let mut turn = json!({"prompt":"Hire one QA engineer for delta, no reply"});
+        assert!(turn_holds_reply(&turn));
+        turn["continuation"] = json!({"change":"allow reply"});
+        assert!(!turn_holds_reply(&turn));
         turn["prompt"] = json!("给 delta 安排复测");
-        turn["continuation"] = json!({"text":"no paid reply"});
-        assert!(turn_holds_paid_reply(&turn));
+        turn["continuation"] = json!({"text":"只投递，不需要回复"});
+        assert!(turn_holds_reply(&turn));
     }
 
     #[test]

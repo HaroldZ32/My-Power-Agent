@@ -2189,3 +2189,45 @@ fn dispatch_upgrade_is_atomic_and_a_lost_fence_is_not_recreated() {
     drop(db);
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 56);
+    db.execute_batch(
+        "INSERT INTO direct_permissions VALUES
+           ('held','7411',8,'null',0,0,1),('old','7412',4,'{}',3,4102444800000,4);
+         INSERT INTO chat_budgets(identity,request_id,digest,turns,started,created_ms)
+           VALUES ('held','old-request','digest',1,1,15);
+         CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format
+           WHEN new.min_writer=57 BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM direct_reply_scopes").is_err());
+    assert_eq!(
+        db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        56
+    );
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["direct_reply_scopes"], 0);
+    assert_eq!(report["counts"]["direct_permissions"], 2);
+    assert_eq!(report["counts"]["chat_budgets"], 1);
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER extra AFTER INSERT ON direct_reply_scopes BEGIN SELECT 1; END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+}

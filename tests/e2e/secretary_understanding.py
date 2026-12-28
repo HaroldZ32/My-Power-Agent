@@ -38,7 +38,7 @@ def slow_reply(lab, api, raw, before, scope):
             tty.keys("Enter")
             tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
             tty.keys("Down", "Enter")
-            tty.wait("可能收费", also=("仅本次。", "Y 确认"))
+            tty.wait("只可拟办", also=("仅本次。", "Y 确认"))
             start = time.monotonic()
             tty.keys("Y")
             assert seen.wait(20), api.error
@@ -104,7 +104,7 @@ def check(lab, stack, stall):
             tty.keys("Enter")
             tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
             tty.keys("Down", "Enter")
-            tty.wait("可能收费", also=("仅本次。", "Y 确认"))
+            tty.wait("只可拟办", also=("仅本次。", "Y 确认"))
             tty.keys("Escape")
             tty.wait(raw, absent=("Y 确认", "选择操作", "仅本次。"))
             assert api.calls == 0
