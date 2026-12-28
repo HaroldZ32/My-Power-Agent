@@ -523,16 +523,13 @@ async fn direct_message_waits_for_resident_turn_then_releases_the_next_work_prom
             .await
             .is_err()
     );
-    assert_eq!(
-        c.direct_messages(scope.clone()).await.unwrap()["current"]["remaining"],
-        1
-    );
+    let active = c.direct_messages(scope.clone()).await.unwrap();
+    assert_eq!(active["current"]["from"], *from);
+    assert!(active["current"]["deadline_ms"].is_number());
+    assert!(active["current"].get("remaining").is_none());
     resident.write_all(b"1").await.unwrap();
     let mut private = next(b'D').await;
-    assert_eq!(
-        c.direct_messages(scope).await.unwrap()["current"]["remaining"],
-        0
-    );
+    assert_eq!(c.direct_messages(scope).await.unwrap(), active);
     let board = c.work("team", json!({"action":"list"})).await.unwrap();
     c.work(
         "team",
