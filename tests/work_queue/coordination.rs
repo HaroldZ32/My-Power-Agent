@@ -406,7 +406,7 @@ fn stale_delegation_assignment_model_budget_and_expiry_fall_back_to_the_user() {
             assert!(out["changed"]
                 .as_array()
                 .unwrap()
-                .contains(&json!("budgets")));
+                .contains(&json!("mandates")));
         }
     }
 }

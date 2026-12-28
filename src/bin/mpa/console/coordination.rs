@@ -1,5 +1,5 @@
 //! The organisation view is deliberately local. Only the selected conflict
-//! goes to an appointed adviser after a separate cost and contact preview.
+//! asks the appointed adviser within the reviewed project relationship.
 use super::*;
 
 #[derive(Default)]
@@ -97,8 +97,8 @@ fn describe(row: &Value) -> String {
     });
     lines.push(
         tr(
-            "Staff · Review a new seat and cost. No automatic reassignment.",
-            "补员 · 核对增援人选与费用，不自动转交任务。",
+            "Staff · Review a new appointment. No automatic reassignment.",
+            "补员 · 核对新增任职，不自动转交任务。",
         )
         .into(),
     );
@@ -232,7 +232,7 @@ fn change_label(code: &str) -> &str {
         "instance" => tr("project instance", "项目实例"),
         "leaders" => tr("leadership", "负责人"),
         "people" => tr("people or workload", "人员或负载"),
-        "budgets" => tr("budget or staffing pool", "额度或委托池"),
+        "mandates" => tr("authority or staffing pool", "职责范围或补员候选池"),
         "candidate" => tr("alternative", "候选工单"),
         "expired" => tr("expired", "提案过期"),
         "demand" => tr("competing work", "争用状态"),
@@ -357,13 +357,18 @@ pub(super) fn impact(summary: &Value, action: &str) -> Vec<String> {
                     .map(view::visible)
                     .unwrap_or_else(|| tr("current account", "当前账号").into())
             ));
-            lines.push(tr("Keep priority and active runs. Existing authorization may incur charges. Price unknown.",
-                "项目优先级和在途任务不变。已有授权可能触发付费运行，金额未知。").into());
+            lines.push(
+                tr(
+                    "Project priority and active runs stay unchanged.",
+                    "项目优先级和在途任务不变。",
+                )
+                .into(),
+            );
         }
         "wait" => lines.push(
             tr(
                 "Wait by priority and last turn. Existing queues stay unchanged.",
-                "等待 · 按优先级与上次轮转排队，不更改队列或运行额度。",
+                "等待 · 按优先级与上次轮转排队，不更改现有队列。",
             )
             .into(),
         ),

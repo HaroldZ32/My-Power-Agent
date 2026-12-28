@@ -1,4 +1,4 @@
-//! Local operator decisions. Never use the manager's identity, delegated
+//! Local operator decisions. Never use the manager's identity,
 //! delegated authority or credentials for the human's own choice.
 use super::*;
 
@@ -10,7 +10,7 @@ pub(in crate::store::work) fn review(db: &Connection, row: &Value, env: &Value) 
     let state = actions::observation(db, None, row, env)?;
     let candidate = &state["candidate"];
     let mut summary = json!({"problem":row["problem"],"agent":row["agent"],"name":row["name"],
-        "requests":row["requests"],"candidate":candidate,"boards":state["boards"],"budgets":state["budgets"],
+        "requests":row["requests"],"candidate":candidate,"boards":state["boards"],"mandates":state["mandates"],
         "runnable":state["available"]==true && candidate.is_object(), "review_id":sha256_hex(&json!([row,state]).to_string())});
     if let Some(project) = candidate["project"].as_str() {
         let p = Store::query_project(db, project)?
