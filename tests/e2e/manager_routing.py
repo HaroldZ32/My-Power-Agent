@@ -11,8 +11,8 @@ import sqlite3
 import tempfile
 
 from autonomy_lab import HostTrace
-from manager_handoff import initial, pause_claims, LEADER, MANAGER, MEMBER, SPEC
 from autonomy_legacy import LegacyLab
+from manager_handoff import initial, pause_claims, LEADER, MANAGER, MEMBER, SPEC
 from personal_tools import model_input
 from roadmap_lab import BINS, nonce
 
@@ -29,7 +29,7 @@ def select(lab, binaries):
     binaries = binaries.resolve()
     if binaries == BINS and not hasattr(lab,"select"):
         return  # An ordinary Lab already uses its own release directory.
-    if (binaries / "plugins/pi/host.mjs").is_file() or binaries == BINS:
+    if (binaries / "plugins/pi/host.mjs").is_file():
         lab.select(binaries)
     else:
         host = binaries.parents[1] / "plugins/pi/host.mjs"
