@@ -301,6 +301,19 @@ pub struct HireAgentRequest {
     pub sub_model: Option<String>,
 }
 
+/// A local user confirms a specific running resident, not just a reusable ID.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StopAgentRequest {
+    confirm_id: String,
+    expected_identity: String,
+    expected_project: String,
+    expected_instance: String,
+    expected_host_session_id: String,
+    expected_pid: i64,
+    expected_status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HireAgentResult {
     pub agent: AgentRecord,
@@ -1788,15 +1801,45 @@ impl ControlPlaneHandle {
         })
     }
 
+    pub(crate) async fn stop_reviewed_agent(
+        &self,
+        agent_id: &str,
+        request: StopAgentRequest,
+    ) -> Result<AgentRecord, ControlError> {
+        if request.confirm_id != agent_id {
+            return Err(ControlError::Invalid("confirm_id_mismatch".into()));
+        }
+        let _guard = self.lifecycle_lock.lock().await;
+        let review = self
+            .orchestrator
+            .hooks()
+            .review_host_stop(
+                agent_id,
+                &request.expected_project,
+                &request.expected_host_session_id,
+                request.expected_pid,
+            )
+            .ok_or_else(|| ControlError::Conflict("resident_target_changed".into()))?;
+        self.stop_agent_locked(
+            agent_id,
+            Some((&request.expected_project, &request.expected_instance)),
+            None,
+            Some((&request, review)),
+        )
+        .await
+    }
+
     pub async fn stop_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
-        self.stop_agent_locked(agent_id, None).await
+        self.stop_agent_locked(agent_id, None, None, None).await
     }
 
     pub(crate) async fn stop_agent_locked(
         &self,
         agent_id: &str,
-        checked: Option<(&str, &str, &str)>,
+        checked: Option<(&str, &str)>,
+        chat_request_id: Option<&str>,
+        review: Option<(&StopAgentRequest, crate::orchestrator::ReviewedHostStop)>,
     ) -> Result<AgentRecord, ControlError> {
         validate_ai_agent_id(agent_id)?;
         let existing = self.get_agent(agent_id).await?;
@@ -1807,7 +1850,7 @@ impl ControlPlaneHandle {
         if proj.status == "deleted" {
             return Err(ControlError::Conflict("project_deleted".into()));
         }
-        if let Some((want_proj, want_uid, _)) = checked {
+        if let Some((want_proj, want_uid)) = checked {
             if project_name != want_proj {
                 return Err(ControlError::Conflict("agent_project_changed".into()));
             }
@@ -1821,18 +1864,36 @@ impl ControlPlaneHandle {
                 return Err(ControlError::Conflict("stale_project_instance".into()));
             }
         }
-        let _ = self.revoke_session_nonces(agent_id).await?;
-        self.orchestrator
-            .hooks()
-            .on_agent_stopped(agent_id, &project_name)
-            .await
-            .map_err(ControlError::Internal)?;
+        let hooks = self.orchestrator.hooks();
+        if let Some((request, review)) = review {
+            let current = self.get_agent(agent_id).await?;
+            if current.identity != request.expected_identity
+                || current.project_name.as_deref() != Some(&request.expected_project)
+                || current.lifecycle_status != request.expected_status
+                || current.host_session_id.as_deref() != Some(&request.expected_host_session_id)
+            {
+                return Err(ControlError::Conflict("resident_target_changed".into()));
+            }
+            let cleanup = hooks
+                .detach_reviewed_stop(agent_id, &project_name, review)
+                .ok_or_else(|| ControlError::Conflict("resident_target_changed".into()))?;
+            // Never leave detached hosts running if the store is unavailable.
+            let revoke = self.revoke_session_nonces(agent_id).await;
+            cleanup.await.map_err(ControlError::Internal)?;
+            revoke?;
+        } else {
+            self.revoke_session_nonces(agent_id).await?;
+            hooks
+                .on_agent_stopped(agent_id, &project_name)
+                .await
+                .map_err(ControlError::Internal)?;
+        }
         let stopped_val = self
             .send_control(ControlCommand::StopAgentChecked {
                 id: agent_id.to_owned(),
-                expected_project: checked.map(|(p, _, _)| p.to_owned()),
-                expected_instance: checked.map(|(_, u, _)| u.to_owned()),
-                chat_request_id: checked.map(|(_, _, r)| r.to_owned()),
+                expected_project: checked.map(|(p, _)| p.to_owned()),
+                expected_instance: checked.map(|(_, u)| u.to_owned()),
+                chat_request_id: chat_request_id.map(str::to_owned),
             })
             .await?;
         serde_json::from_value(stopped_val)

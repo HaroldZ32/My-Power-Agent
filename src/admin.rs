@@ -1,5 +1,5 @@
 use crate::control_plane::{
-    ControlError, ControlPlaneHandle, EventBus, HireAgentRequest, ProjectEvent,
+    ControlError, ControlPlaneHandle, EventBus, HireAgentRequest, ProjectEvent, StopAgentRequest,
 };
 use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest};
 use crate::memory::service::{
@@ -440,6 +440,10 @@ fn build_router_inner(
         .route(
             "/api/v1/orchestrator/agents/{id}/kill",
             post(kill_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/stop",
+            post(stop_orchestrator_agent),
         )
         .route(
             "/api/v1/orchestrator/agents/{id}/restart",
@@ -2163,6 +2167,25 @@ async fn kill_orchestrator_agent(
         })?;
     let res = control.kill_agent(&id, &confirm_id).await?;
     Ok(Json(with_ok(res)))
+}
+
+async fn stop_orchestrator_agent(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<StopAgentRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("resident_stop_local_only".into()).into());
+    }
+    let stopped = require_control(&state)?
+        .stop_reviewed_agent(&id, request)
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent": stopped.id,
+        "project": stopped.project_name,
+        "status": stopped.lifecycle_status,
+    })))
 }
 
 async fn restart_orchestrator_agent(
