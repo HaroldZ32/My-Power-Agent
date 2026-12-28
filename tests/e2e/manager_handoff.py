@@ -255,7 +255,7 @@ def choose_runtime(lab):
             tty.keys("2", "Enter")
             second = pending(lab, tty)
             assert second["effect"]["personnel_changes"]
-            tty.wait("总经理建议", also=("Independent QA",))
+            tty.wait("提案人", also=(f"总经理 #{MANAGER}", "Independent QA"))
             assert manager.checked == 1
             assert second["effect"]["create_profiles"][0]["model"] == chosen["model"]
             assert len(lab.board()["seats"]) == len(lab.api("models", action="list")["profiles"]) == 1
@@ -313,7 +313,7 @@ def delegated_advice(lab):
             args = dict(mode="hire", count=1, project="a", position="SECRETARY-INVENTED",
                         profile="desk", harness="pi")
             send(api, tty, "给 a 再补一个人，具体让总经理安排。", **args)
-            tty.wait("总经理建议", also=("Independent QA",), timeout=35)
+            tty.wait("提案人", also=(f"总经理 #{MANAGER}", "Independent QA"), timeout=35)
             plan = pending(lab, tty)
             assert manager.checked == 1 and len(lab.board()["seats"]) == 2
             audit = lab.api("secretary", action="personal.request", id=plan["effect"]["coordination"]["request"])

@@ -174,7 +174,8 @@ def runtime(lab, active):
             assert lab.api("models", action="list") == catalog
             assert lab.board()["seats"] == before["seats"]
             if active:
-                tty.wait("当前运行结束后切换", also=("可能启动工作",))
+                tty.wait("当前运行结束后切换", also=("可能恢复执行的已派发目标",))
+                assert req["effect"]["target"]["active_dispatch"]["count"] == 1
                 result = approve(lab, api, tty, req)["result"]
                 assert result["after_run"] == 1 and result["created_profiles"] == 1
                 during = lab.board()

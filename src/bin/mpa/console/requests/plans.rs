@@ -167,6 +167,14 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
                     "可能恢复执行的已派发目标"
                 )
             ));
+        } else if t.get("active_dispatch").is_some() {
+            lines.push(
+                tr(
+                    "No dispatched goals can resume from this staffing change.",
+                    "本次补员没有可恢复执行的已派发目标。",
+                )
+                .into(),
+            );
         }
     }
     let mut ranges = pages.iter().peekable();
@@ -424,7 +432,7 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
     attribution::describe(r, actionable, &mut lines);
-    if r["previous_effect"].is_object() && !r["effect"]["coordination"].is_object() {
+    if r["previous_effect"].is_object() && r["previous_effect"]["action"] != "consult_manager" {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
     }
     if r["drift_diff"]["has_drift"] == true {

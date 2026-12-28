@@ -94,7 +94,8 @@ def exercise(lab, case):
         before = files(lab)
         with Terminal(lab).open("zh", 116, 36) as tty:
             draft = plan(lab, tty)
-            tty.wait("新建 2", also=("保留负责人", "engine", "全局默认", "不启动工程任务"))
+            tty.wait("新建 2", also=("保留负责人", "engine", "全局默认", "本次补员没有可恢复执行的已派发目标"))
+            assert draft["effect"]["target"]["active_dispatch"] is None
             assert files(lab) == before and set(lab.board("login")["seats"]) == {LEAD}
             people = draft["effect"]["people"]
             assert len({p["name"] for p in people}) == len({p["reference"] for p in people}) == 2

@@ -14,6 +14,17 @@ fn reserved(lower: &str) -> bool {
             &[
                 "审批后",
                 "审批通过",
+                "批准后",
+                "批准再",
+                "先给我审核",
+                "先让我审核",
+                "先给我审",
+                "先让我审",
+                "先给我确认",
+                "经我同意",
+                "after i review",
+                "only after approval",
+                "for my approval",
                 "确认后",
                 "确认再",
                 "先给我看",
@@ -162,7 +173,41 @@ fn directive(clause: &str) -> bool {
     false
 }
 
+// With a project in subject position a short registration instruction
+// need not use a polite request marker. It authorizes a draft only, never
+// publication, execution or a change to an existing assignment.
+fn draft_instruction(clause: &str, project: &str) -> bool {
+    if clause_has_target_negation(clause)
+        || clause_has_explicit_hold(clause)
+        || clause_has_meta_discussion(clause)
+        || reads(clause)
+    {
+        return false;
+    }
+    let addressed = clause.strip_prefix('在').unwrap_or(clause).trim_start();
+    let Some(rest) = addressed.strip_prefix(project) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest
+        .strip_prefix("项目")
+        .or_else(|| rest.strip_prefix("工程"))
+        .unwrap_or(rest);
+    let Some(what) = rest.trim_start().strip_prefix("登记") else {
+        return false;
+    };
+    let what = what.trim();
+    !what.starts_with(['了', '过', '的'])
+        && ["草稿", "目标", "任务", "需求", "工单"]
+            .iter()
+            .any(|suffix| what.ends_with(suffix))
+}
+
 pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
+    permitted_for(turn, kind, None)
+}
+
+pub(super) fn permitted_for(turn: &Value, kind: &str, draft_project: Option<&str>) -> bool {
     if turn["source"] != "local_human_composer" || !matches!(kind, "goal" | "order") {
         return false;
     }
@@ -177,13 +222,45 @@ pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     if check_turn_allows_write_proposal(turn).is_some() && !investigation {
         return false;
     }
-    investigation || split_clauses(&lower).iter().any(|c| directive(c))
+    let draft = draft_project
+        .filter(|name| kind == "goal" && !name.is_empty())
+        .map(str::to_lowercase);
+    investigation
+        || split_clauses(&lower).iter().any(|c| {
+            directive(c)
+                || draft
+                    .as_deref()
+                    .is_some_and(|project| draft_instruction(c, project))
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_addressed_registration_cannot_start_work_or_bypass_reserved_review() {
+        let local = |prompt: &str| json!({"source":"local_human_composer","prompt":prompt});
+        for (prompt, name) in [
+            ("a 登记登录排查目标，先别开工。", "a"),
+            ("在 alpha 登记登录排查草稿，先别开工", "alpha"),
+        ] {
+            let turn = local(prompt);
+            assert!(permitted_for(&turn, "goal", Some(name)), "{prompt}");
+            assert!(!permitted(&turn, "goal"));
+            assert!(!permitted_for(&turn, "goal", Some("other")));
+            assert!(!permitted_for(&turn, "order", Some(name)));
+        }
+        for prompt in [
+            "给 a 工程登记一个目标，让 Agent 能看到当前日期，以后好做计划任务。先给我审核，批准后再办。",
+            "a 登记了一个草稿。", "a 登记的是什么目标？", "a 登记过的目标",
+            "仅讨论：在 a 登记登录排查草稿", "不要在 a 登记登录目标。",
+            "同事写了“a 登记登录排查目标”。", "Please create a draft for my approval.",
+        ] {
+            assert!(!permitted_for(&local(prompt), "goal", Some("a")), "{prompt}");
+        }
+    }
 
     #[test]
     fn dispatch_applies_to_existing_members_and_goals_across_languages() {

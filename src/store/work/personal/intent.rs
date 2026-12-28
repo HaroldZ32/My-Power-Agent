@@ -1423,6 +1423,16 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     !asks_for_explanation(turn) && dispatch::permitted(turn, kind)
 }
 
+pub(super) fn delegated_plan(turn: &Value, plan: &Value) -> bool {
+    let kind = plan["kind"].as_str().unwrap_or_default();
+    let draft = (plan["action"] == "create"
+        && plan["dispatch"] == "register"
+        && plan["input"]["draft"] == true)
+        .then(|| plan["target"]["project"].as_str())
+        .flatten();
+    !asks_for_explanation(turn) && dispatch::permitted_for(turn, kind, draft)
+}
+
 pub(in crate::store::work) fn workbench_instruction(raw: &str) -> String {
     split_quoted_spans(raw).0
 }

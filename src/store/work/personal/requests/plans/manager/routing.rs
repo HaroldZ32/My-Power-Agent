@@ -192,7 +192,7 @@ pub(super) fn routine(turn: &Value, plan: &Value) -> bool {
         || !plan["grant"].is_null()
         || plan["reference_diff"].is_object()
         || plan["reference_diffs"].is_array()
-        || !intent::delegated_change(turn, plan["kind"].as_str().unwrap_or_default())
+        || !intent::delegated_plan(turn, plan)
     {
         return false;
     }

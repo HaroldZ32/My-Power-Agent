@@ -99,8 +99,9 @@ def exercise_unique_and_choice(lab):
 
             # Pick #2 -> consolidated review replaces old draft, still 0 writes!
             tty.keys("2", "Enter")
-            tty.wait("旧版已失效", also=("新建模型实例", "不启动工程任务"), timeout=45)
+            tty.wait("旧版已失效", also=("新建模型实例", "本次补员没有可恢复执行的已派发目标"), timeout=45)
             draft2 = turns(lab)["pending"][0]
+            assert draft2["effect"]["target"]["active_dispatch"] is None
             assert draft2["effect"]["create_profiles"][0]["model"] == state["chosen_model"]
             assert state["chosen_model"] != "fixture/glm-5.3-flash"
             assert lab.api("models", action="list")["profiles"] == []
