@@ -36,6 +36,8 @@
 | V8 费用 | 旧任期缺省、零次和用尽保持原义。按事项授权须核对明确选择，同一指令只自动咨询一次 | 一个已批准任期中，5 条独立指令产生 5 次咨询及 5 张草稿。秘书预算耗尽时只在本机显示新工单状态，新增请求 0 次 |
 | V9 首页 | [首页状态](../src/bin/mpa/console/view/matter_progress.rs)验证秒数、重建和待核对。旧尝试的文本不能混进新答复 | 58×22 中英文终端重开等待、审批、恢复和本地回执。Ctrl+O 打开原决定，Esc 能停止当前等待，重复打开仍只有一份待批 |
 
+[操作矩阵](../tests/e2e/action_matrix.py)逐项核对 22 组场景的审批前快照和原请求重放。按工具名与操作去重，覆盖 108 项操作。任命总经理时，已选择按事项咨询的原审批须带上原审阅编号和费用选择，缺少确认或使用过期编号均拒绝，重放已确认的决定不重复写入。
+
 ## 升级与回退
 
 [0.7.1 升级演练](../tests/e2e/matter_upgrade.py)用旧程序建立真实的已用尽任期、已办草稿、已取消事项、待批方案和秘书预算。备份还原和原库升级将写入版本从 54 升为 55。连续两次启动后，审批编号、取消状态、咨询用量 1/1、秘书用量 4/6 均未变，旧记录未伪造进展，旧程序无法写入升级库。另用 [0.7.0](../tests/e2e/team_070_upgrade.py) 和 [0.6.0](../tests/e2e/team_060_upgrade.py) 检查已有备份、分页选择、历史和权限。关闭恢复再重启，未结工单等待停止，重新启用后也不复活。
@@ -44,7 +46,7 @@
 
 ## 复验入口
 
-从仓库根目录运行。依赖 Rust、Python 3、tmux 和相应的本机客户端。旧程序参数指向含程序和插件的独立版本目录。实测客户端为 Pi 1.10.0、AGY 1.6.4、Codex CLI 0.180.0、DSH 0.3.0-rc.5。
+从仓库根目录运行。依赖 Rust、Python 3、tmux 和相应的本机客户端。旧程序参数指向含程序和插件的独立版本目录。操作矩阵每次须指定新的报告目录。实测客户端为 Pi 1.10.0、AGY 1.6.4、Codex CLI 0.180.0、DSH 0.3.0-rc.5。
 
 ```bash
 cargo fmt --all --check
@@ -52,6 +54,7 @@ cargo clippy --locked --release --all-targets -- -D warnings
 RUST_TEST_THREADS=4 cargo test --locked --release
 cargo build --locked --release --bins
 python3 -B tests/e2e/home_chat.py --offline
+python3 -B tests/e2e/action_matrix.py --full --jobs 4 --report target/m71-action-review
 python3 -B tests/e2e/matter_recovery.py
 python3 -B tests/e2e/manager_handoff.py
 python3 -B tests/e2e/repeat_read_chat.py

@@ -277,7 +277,7 @@ def check_rejections(lab, stack, api, tty, propose, before, read=None):
             assert read() == before
             tty.keys("3", "Enter")
             denied = lab.until(lambda: saved(lab, req), lambda r: r["state"] == "denied", timeout=15)
-            tty.wait("denied", absent=("正在回复", "仅批准本版"), timeout=25)
+            tty.wait("本次申请未获批准", absent=("正在回复", "仅批准本版"), timeout=25)
             tty.keys("C-r")
             tty.wait("●", also=("秘书",), absent=("Ctrl+R 重连",))
             assert denied["state"] == denied["receipt"]["unified_state"] == "denied"

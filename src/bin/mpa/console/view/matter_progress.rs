@@ -141,6 +141,24 @@ pub(super) fn details(t: &Value, now: i64) -> String {
             if p["last_kind"].is_string() {
                 lines.push(evidence(t, p));
             }
+            if matches!(
+                t["reason"].as_str(),
+                Some("personal_result_unknown" | "manager_result_unknown")
+            ) {
+                let id = if t["reason"] == "manager_result_unknown" {
+                    t["business"]["id"].as_str()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| text(&t["request_id"]));
+                if !id.is_empty() {
+                    lines.push(format!(
+                        "{} · {}",
+                        tr("Local request", "本机请求"),
+                        visible(id)
+                    ));
+                }
+            }
             if let Some(code) = p["failure_code"]
                 .as_str()
                 .filter(|_| t["reason"] == "secretary_no_progress_loop")
@@ -262,8 +280,8 @@ pub(super) fn reason(code: &str) -> &str {
             "宿主无响应，请核对已有回执。",
         ),
         "personal_queue_timeout" => tr(
-            "Queue wait expired. No host started.",
-            "排队超时，本次未启动宿主。",
+            "This queued attempt expired before starting. Earlier calls may still be billed.",
+            "本次排队超时，未启动这次尝试。此前的调用可能已计费。",
         ),
         "appointment_changed" | "outside_appointment" | "manager_request_expired" => tr(
             "Check the current manager, term and project permissions.",
@@ -273,11 +291,15 @@ pub(super) fn reason(code: &str) -> &str {
             "The contact or model changed. Check the current profile.",
             "联系人或模型已变化，请核对当前配置。",
         ),
-        "request_expired" => tr(
+        "denied" => tr(
+            "Request declined. No further work.",
+            "本次申请未获批准，已停止办理。",
+        ),
+        "request_expired" | "expired" => tr(
             "The request expired. Review current permissions.",
             "请求已过期，请核对当前授权。",
         ),
-        "chat_session_revoked" => tr(
+        "chat_session_revoked" | "revoked" => tr(
             "Access revoked. Automatic work stopped.",
             "授权已撤销，自动办理已停止。",
         ),
@@ -330,6 +352,18 @@ mod tests {
         assert!(!label(&t, false, true).contains("Esc"));
         t["status"] = json!("interrupted");
         assert!(!details(&t, 61_000).contains(tr("recheck in", "秒后核对")));
+        t["reason"] = json!("manager_result_unknown");
+        t["business"] = json!({"id":"original-manager-request"});
+        assert!(details(&t, 61_000).contains("original-manager-request"));
+        t["request_id"] = json!("secretary-request");
+        t["reason"] = json!("personal_result_unknown");
+        let secretarial = details(&t, 61_000);
+        assert!(secretarial.contains("secretary-request"));
+        assert!(!secretarial.contains("original-manager-request"));
+        assert_ne!(reason("denied"), "denied");
+        let expired = reason("personal_queue_timeout");
+        assert!(expired.contains(tr("queued attempt", "本次排队")));
+        assert!(expired.contains(tr("Earlier calls", "此前的调用")));
         t["reason"] = json!("secretary_no_progress_loop");
         t["progress"]["failure_code"] = json!("outside_appointment");
         let report = details(&t, 61_000);

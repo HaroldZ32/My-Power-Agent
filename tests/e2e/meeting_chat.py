@@ -67,9 +67,15 @@ def exercise(lab):
             assert not meetings()[0]["question"]["decision"]
             api.script = lookup
             say(tty, "现在 a 的会议在讨论什么？")
-            tty.wait("在议会议问题和候选项", also=("每次最多 3 场",), timeout=30)
-            tty.keys("1", "Enter")
+            review = lab.env.get("MPA_SECRETARY_REVIEW_READS") == "1"
+            if review:
+                tty.wait("在议会议问题和候选项", also=("每次最多 3 场",), timeout=30)
+                permission, = turns(lab)["pending"]
+                assert permission["resource"]["view"] == "meetings"
+                tty.keys("1", "Enter")
             tty.wait("VERIFIED-REVISION", absent=("正在回复",), timeout=30)
+            page = turns(lab)
+            assert not page["pending"] and page["items"][-1]["starts"] == (2 if review else 1)
             assert meetings()[0] == changed
             api.script = proposed
             send(api, tty, "a 登录会议采用跨设备计数。", action="decide", project="a", choice=2)
@@ -89,5 +95,6 @@ def exercise(lab):
 
 
 if __name__=="__main__":
-    with tempfile.TemporaryDirectory(prefix="mpa-mtg-") as root:
-        exercise(Lab(Path(root)))
+    for review in (False, True):
+        with tempfile.TemporaryDirectory(prefix="mpa-mtg-") as root:
+            exercise(Lab(Path(root), review_reads=review))

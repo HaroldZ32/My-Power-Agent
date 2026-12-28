@@ -552,6 +552,22 @@ fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
         .value;
     assert_eq!(end["state"], "done", "{end}");
     let db = &s.db;
+    let changes = db.total_changes();
+    let canonical = &requests::get(db, r["id"].as_str().unwrap()).unwrap()["decision"];
+    assert_eq!(
+        requests::decide(db, canonical).unwrap_err().code(),
+        "explicit_advice_review_required"
+    );
+    let mut stale = approval.clone();
+    stale["review_id"] = json!("stale");
+    assert_eq!(
+        requests::decide(db, &stale).unwrap_err().code(),
+        "stale_review"
+    );
+    let replay = requests::decide(db, &approval).unwrap();
+    assert_eq!(replay["replay"], true);
+    assert_eq!(replay["result"], end["result"]);
+    assert_eq!(db.total_changes(), changes);
     let mut input = message(db, "task");
     input["text"] = json!("给 delta 工程登记一个任务，让 Agent 能看到当前日期");
     begin(db, &input).unwrap();
