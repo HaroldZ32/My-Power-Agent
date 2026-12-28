@@ -370,6 +370,104 @@ fn v12_a_long_history_is_preserved_and_does_not_displace_the_next_claim() {
 }
 
 #[test]
+fn v25_writer56_registered_receipts_are_normalized_without_rebinding_the_source() {
+    use agent_channel::store::dispatch::{seal, Action, Item, Source};
+    for expected in ["execute", "historical", "reconcile", "draft"] {
+        let (f, mut s) = setup();
+        if matches!(expected, "execute" | "reconcile") {
+            write(&mut s, "a", json!({"action":"automatic","on":true}));
+        }
+        let mut request = goal();
+        request["draft"] = json!(expected == "draft");
+        let id = write(&mut s, "a", request)["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let uid = board(&mut s)["instance"].as_str().unwrap().to_owned();
+        drop(s);
+
+        // The writer-56 secretary committed Item::complete before the
+        // per-order admission layer existed. Exercise that exact SQL path.
+        let mut db = f.db();
+        let tx = db.transaction().unwrap();
+        tx.execute("DELETE FROM order_dispatch", []).unwrap();
+        let source = Source {
+            issuer: "0",
+            device: "local",
+            request: "legacy",
+            audience: "secretary",
+            session: "old",
+            original: "Register the parse goal in project a",
+        }
+        .record(&tx)
+        .unwrap();
+        let item = Item {
+            uid: &uid,
+            source: &source,
+            slot: 0,
+        };
+        item.freeze(&tx, "parse", &json!({"scope":"parser"}))
+            .unwrap();
+        seal(&tx, &source).unwrap();
+        item.reserve(&tx, Action::Root, "legacy-root", "r1")
+            .unwrap();
+        let receipt = json!({"goal":id});
+        item.complete(&tx, Action::Root, "r1", &receipt).unwrap();
+        if expected == "reconcile" {
+            tx.execute(
+                "INSERT INTO goal_grants VALUES(?1,'legacy',?2,'exhausted',0,'{}',0)",
+                params![uid, id],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(
+            count(
+                &f,
+                "SELECT count(*) FROM order_dispatch WHERE intent='registered'"
+            ),
+            1
+        );
+        for _ in 0..2 {
+            let _reopened = f.open();
+            let preserved = db.query_row(
+                "SELECT intent FROM order_dispatch WHERE uid=? AND order_id=? AND source=? AND slot=0
+                 AND constraints_json->>'scope'='parser'",
+                params![uid,id,source], |r| r.get::<_,String>(0),
+            ).unwrap();
+            assert_eq!(preserved, expected);
+            assert_eq!(
+                item.lookup(&db, Action::Root)
+                    .unwrap()
+                    .unwrap()
+                    .receipt
+                    .as_ref(),
+                Some(&receipt)
+            );
+        }
+        let mut s = f.open();
+        if expected != "execute" {
+            assert!(next(&mut s).is_null());
+            write(&mut s, "a", json!({"action":"automatic","on":true}));
+            assert!(next(&mut s).is_null());
+            let action = if expected == "draft" {
+                "publish"
+            } else {
+                "resume"
+            };
+            write(
+                &mut s,
+                "a",
+                json!({"action":action,"expected_instance":uid,"id":id,"note":"reviewed explicitly"}),
+            );
+        }
+        let job = next(&mut s);
+        assert_eq!(job["order_id"], id, "{expected}");
+        assert!(next(&mut s).is_null());
+    }
+}
+
+#[test]
 fn v25_historical_pauses_survive_new_work_and_a_project_resume() {
     let (f, mut s) = setup();
     let old = write(&mut s, "a", goal());

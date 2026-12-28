@@ -3,6 +3,26 @@
 //! root. A dependent task never authorizes its prerequisites.
 use super::*;
 
+// Writer 56 linked a secretary receipt to its order before per-order
+// execution intents existed. Reuse legacy classification in the startup
+// transaction, updating only intent and timestamp, never its source or slot.
+pub(super) fn normalize_registered(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT i.project FROM order_dispatch d JOIN project_instances i USING(uid)
+         WHERE d.intent='registered'",
+    )?;
+    let projects = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in projects {
+        let p = Store::query_project(db, &name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let mut board = Board::load(db, &p)?;
+        board.dispatch.save(db, &name)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Gate {
     loaded: bool,
@@ -34,7 +54,9 @@ impl Gate {
             [&uid],
             |r| r.get(0),
         )?;
-        let mut stmt = db.prepare("SELECT order_id,intent FROM order_dispatch WHERE uid=?")?;
+        let mut stmt = db.prepare(
+            "SELECT order_id,intent FROM order_dispatch WHERE uid=? AND intent!='registered'",
+        )?;
         let roots = stmt
             .query_map([&uid], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
@@ -84,12 +106,13 @@ impl Gate {
             }
             let intent = if limited.contains(&root.id) {
                 "reconcile"
+            } else if root.state == "DRAFT" {
+                "draft"
             } else if (b.automatic || !b.enabled)
                 && known.contains(&root.id)
                 && same[&(&root.outcome, &root.scope, &root.acceptance)] == 1
                 && !root.approval
                 && !root.hold
-                && root.state != "DRAFT"
             {
                 "execute"
             } else {
