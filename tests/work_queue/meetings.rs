@@ -577,6 +577,60 @@ fn roster_larger_than_pool_does_not_reserve_slots_and_rotates_across_projects() 
 }
 
 #[test]
+fn v13_user_meeting_preserves_frozen_requirements_against_a_late_initial_plan() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let root = write(
+        &mut s,
+        "a",
+        json!({"action":"create","outcome":"Repair login","work_kind":"change",
+            "planning":true,"dispatch_intent":"execute"}),
+    );
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["planning"], true);
+    let original = board(&mut s);
+    let meeting = open(
+        &mut s,
+        &json!({"action":"meeting.preview","expected_instance":original["instance"],
+            "goal":root["id"],"topic":"Login","question":"Which method?",
+            "kind":"technical","impact":"Changes scope","options":["A","B"]}),
+    );
+    let stale = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"apply old plan","evidence":"prior findings",
+            "plan":{"scope":"old scope","acceptance":"old acceptance",
+                "verification":"old tests","write_paths":["src"]}}),
+    );
+    assert_eq!(stale["state"], "READY", "{stale}");
+    let held = board(&mut s);
+    let order = &held["orders"][0];
+    assert_eq!(order["result"], "prior findings");
+    for field in ["planning", "scope", "acceptance", "write_paths"] {
+        assert_eq!(order[field], original["orders"][0][field], "{field}");
+    }
+    assert_eq!(order["meeting_waits"], json!([meeting["meeting_id"]]));
+    let current = get(&mut s, &meeting);
+    assert_eq!(current["phase"], "PREPARING");
+    assert!(current["redirect"].is_null());
+    collect_round(&mut s, 2);
+    let review = step(&mut s, "review");
+    assert_eq!(
+        complete(&mut s, &review, conclusion(&review))["phase"],
+        "CLOSED"
+    );
+    let resumed = internal(&mut s, W::Next);
+    assert_eq!(resumed["order_id"], root["id"]);
+    assert_eq!(resumed["order"]["planning"], true);
+    assert_eq!(
+        resumed["order"]["decisions"][0]["meeting_id"],
+        meeting["meeting_id"]
+    );
+}
+
+#[test]
 fn independent_holds_survive_an_inflight_goal_a_manual_queue_and_multiple_meetings() {
     let (_f, mut s, spec) = setup(2);
     let running = internal(&mut s, W::Next);

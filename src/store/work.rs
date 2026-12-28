@@ -2877,7 +2877,8 @@ impl Board {
     ) -> Result<()> {
         let run = completion.run();
         admission::validate_reply(db, run, reply)?;
-        if !self.dispatch.permits(&self.orders[self.index(id)?]) {
+        let index = self.index(id)?;
+        if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
         let continuing = flag(reply, "continue")?;
@@ -2889,16 +2890,18 @@ impl Board {
         {
             return invalid("invalid_batch_continuation");
         }
-        let prior_len = self.orders.len();
-        self.plan(db, p, actor, id, reply)?;
         if reply["_scope_stale"] == true && reply["action"] == "wait" {
-            let index = self.index(id)?;
             let o = &mut self.orders[index];
             if o.scope_request["resumed"] == run && o.scope_request["status"] == "approved" {
                 o.scope_request["status"] = json!("stale");
                 o.write_paths = decode(o.scope_request["previous"].to_string())?;
             }
         }
+        if meetings::preserve_held_reply(&mut self.orders[index], actor, run, reply)? {
+            return Ok(());
+        }
+        let prior_len = self.orders.len();
+        self.plan(db, p, actor, id, reply)?;
         if reply["action"] == "scope.request" {
             return scope::request(db, p, self, actor, id, run, reply);
         }

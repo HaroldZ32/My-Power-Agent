@@ -436,24 +436,26 @@ pub(super) fn requested(r: &Value) -> Result<bool> {
         || rest.starts_with(" and "))
 }
 
-pub(super) fn leader_open(
-    db: &Connection,
-    p: &ProjectRecord,
-    b: &mut Board,
+pub(super) fn preserve_held_reply(
+    o: &mut Order,
     actor: &str,
-    id: &str,
     run: &str,
     reply: &Value,
 ) -> Result<bool> {
-    let i = b.index(id)?;
-    let o = &mut b.orders[i];
     if !o.meeting_waits.is_empty() {
         // A user requested discussion while this engineering run was live.
         // Preserve its captured candidate and evidence, never apply a plan
         // computed before the hold or treat a pending submission as accepted.
         if !matches!(
             reply["action"].as_str(),
-            Some("submit" | "wait" | "meeting.open" | "meeting.propose")
+            Some(
+                "submit"
+                    | "wait"
+                    | "meeting.open"
+                    | "meeting.propose"
+                    | "scope.request"
+                    | "staffing.request"
+            )
         ) {
             return invalid("invalid_work_reply");
         }
@@ -470,6 +472,20 @@ pub(super) fn leader_open(
         o.version += 1;
         return Ok(true);
     }
+    Ok(false)
+}
+
+pub(super) fn leader_open(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    actor: &str,
+    id: &str,
+    run: &str,
+    reply: &Value,
+) -> Result<bool> {
+    let i = b.index(id)?;
+    let o = &b.orders[i];
     if reply["action"] == "meeting.propose" {
         agenda::propose(b, actor, id, run, reply)?;
         return Ok(true);
