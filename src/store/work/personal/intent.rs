@@ -140,6 +140,11 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "建",
         "招",
         "聘",
+        "组队",
+        "组个",
+        "组一个",
+        "安排",
+        "交付",
         "删",
         "取消",
         "清空",
@@ -163,10 +168,13 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "清队列",
         "清掉",
     ];
+    // Accept short retractions (先别组, 别拉团队). Single characters such as
+    // 组 in 项目组 are not action verbs elsewhere in the lookahead window.
+    let starts_team_action = |tail: &str| tail.trim_start().starts_with(['组', '搭', '拉', '做']);
     for p in ZH_NEG_PREFIXES {
         if let Some(pos) = clause.find(p) {
             let tail = &clause[pos + p.len()..];
-            if tail.is_empty() || has_any(tail, ZH_MUTATION_VERBS) {
+            if tail.is_empty() || starts_team_action(tail) || has_any(tail, ZH_MUTATION_VERBS) {
                 return true;
             }
         }
@@ -183,7 +191,7 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
                 let after = &clause[abs + neg.len()..];
                 // Check within the next few chars for a mutation predicate.
                 let window: String = after.chars().take(6).collect();
-                if has_any(&window, ZH_MUTATION_VERBS) {
+                if starts_team_action(after) || has_any(&window, ZH_MUTATION_VERBS) {
                     return true;
                 }
             }
@@ -544,6 +552,65 @@ fn has_deliberative_terms(text: &str) -> bool {
     )
 }
 
+// A staffing instruction or a concrete assignment to an existing team
+// qualifies. Merely referring to the project group (项目组) does not.
+fn project_team_request(subject: &str) -> bool {
+    if let Some(assignment) = subject.strip_prefix('让') {
+        let Some((actor, work)) = assignment.split_once('把') else {
+            return false;
+        };
+        return ["负责人", "团队", "小组"]
+            .iter()
+            .any(|role| actor.trim_end().ends_with(role))
+            && ["安排好", "做好", "做完", "完成", "交付"]
+                .iter()
+                .any(|action| {
+                    work.strip_suffix(action)
+                        .is_some_and(|task| !task.trim().is_empty())
+                });
+    }
+    let Some(target) = subject.strip_prefix(['给', '为', '替']) else {
+        return false;
+    };
+    // The project name itself may contain either noun (项目管理项目).
+    let target = target.trim_start();
+    ["项目", "工程"].iter().any(|kind| {
+        target
+            .match_indices(kind)
+            .any(|(at, noun)| at > 0 && requests_staffing(target[at + noun.len()..].trim_start()))
+    })
+}
+
+fn requests_staffing(task: &str) -> bool {
+    let action_follows = |tail: &str| {
+        let tail = tail.trim_start();
+        tail.is_empty()
+            || ["把", "来", "负责", "做", "去"]
+                .iter()
+                .any(|verb| tail.starts_with(verb))
+    };
+    if let Some(tail) = task.strip_prefix("组队") {
+        return action_follows(tail);
+    }
+    fn strip_counter(s: &str) -> Option<&str> {
+        s.strip_prefix("一个").or_else(|| s.strip_prefix('个'))
+    }
+    // A bare 组 may belong to a noun, as in 项目组团队.
+    let Some(team) = task
+        .strip_prefix("组建")
+        .map(|s| strip_counter(s).unwrap_or(s))
+        .or_else(|| {
+            task.strip_prefix(['组', '搭', '拉'])
+                .and_then(strip_counter)
+        })
+    else {
+        return false;
+    };
+    ["团队", "小组", "队伍"]
+        .iter()
+        .any(|noun| team.strip_prefix(noun).is_some_and(action_follows))
+}
+
 pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
@@ -563,11 +630,11 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
             .or_else(|| subject.strip_prefix("让她"))
             .unwrap_or(subject);
         let verb = subject.strip_prefix("从零").unwrap_or(subject);
-        !clause_has_explicit_hold(c)
-            && ["建个", "建一个", "做个", "做一个"]
-                .iter()
-                .any(|v| verb.starts_with(v))
-            && (verb.ends_with("项目") || verb.ends_with("工程"))
+        let create = ["建个", "建一个", "做个", "做一个"]
+            .iter()
+            .any(|v| verb.starts_with(v))
+            && (verb.ends_with("项目") || verb.ends_with("工程"));
+        !clause_has_explicit_hold(c) && (create || project_team_request(verb))
     });
     if project_request && quoted.is_empty() && !clauses.iter().any(|c| qualifies_project_request(c))
     {
@@ -1638,6 +1705,107 @@ mod tests {
             assert_ne!(
                 classify_utterance(text).disposition,
                 TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_team_can_take_a_brief_without_mistaking_questions_or_holds_for_work() {
+        // A run hold is scoped to execution. Keep the draft available.
+        let turn = json!({"prompt":"让现有团队把测试做好，先别开工，尽量别让我来回操作。"});
+        let propose = |dispatch: &str| {
+            check_turn_allows_tool_proposal(
+                &turn,
+                "chat_goal",
+                &json!({"action":"create","project":"reports","dispatch":dispatch}),
+                Some("reports"),
+            )
+        };
+        assert_eq!(propose("register"), None);
+        assert_eq!(propose("run"), Some(TurnDisposition::ExplicitHold));
+        for text in [
+            "让 reports 的负责人带现有团队把开发和独立测试安排好，尽量别让我来回操作。",
+            "不要让我重复操作，请让报表小组把导出做完。",
+            "让项目负责人把测试做好，不用让我多次操作。",
+        ] {
+            assert_eq!(
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":text}),
+                    "chat_goal",
+                    &json!({"action":"create","project":"reports","dispatch":"run","max_calls":5}),
+                    Some("reports")
+                ),
+                None,
+                "{text}"
+            );
+        }
+        for text in [
+            "让负责人把进度给我看看，尽量别让我来回操作。",
+            "让负责人把开发安排好了吗，尽量别让我来回操作。",
+            "假如让团队把开发做完，尽量别让我来回操作。",
+            "让现有团队把开发做好，先不要操作，尽量别让我来回操作。",
+            "让负责人把测试安排好，先别办，尽量别让我来回操作。",
+            "让报表团队把测试做好，暂时别安排，尽量别让我来回操作。",
+            "让报表团队把测试做好，先别做，尽量别让我来回操作。",
+        ] {
+            assert!(
+                classify_utterance(text).disposition.blocks_write_proposal(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_staffing_can_include_an_effort_preference_without_losing_a_hold() {
+        for text in [
+            "给 reports 项目组个团队把开发和独立测试安排好，细节你们定，尽量别让我来回操作。",
+            "给 reports 项目组队把开发和独立测试安排好，尽量别让我来回操作。",
+            "给项目管理项目组个团队，尽量别让我来回操作。",
+            "给数据工程工程组队负责测试，不用让我反复操作。",
+            "给工程管理工程搭个团队来做好项目测试，尽量别让我来回操作。",
+            "请为报表工程组建一个小组，不要让我重复操作。",
+            "不用让我反复操作，帮我给导出项目组队。",
+        ] {
+            let turn = json!({"text":text});
+            assert_eq!(
+                classify_utterance(text).disposition,
+                TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
+            assert_eq!(
+                check_turn_allows_tool_proposal(
+                    &turn,
+                    "chat_staffing",
+                    &json!({"mode":"hire","project":"reports","count":3}),
+                    Some("reports")
+                ),
+                None,
+                "{text}"
+            );
+        }
+        for text in [
+            "给报表项目组个团队，先别办，尽量别让我来回操作。",
+            "给报表项目组个团队，先别组队，尽量别让我来回操作。",
+            "给 reports 项目组个团队，先别组，尽量别让我来回操作。",
+            "给报表项目搭个团队，先别搭，尽量别让我来回操作。",
+            "给报表项目组个团队，先别组团队，尽量别让我来回操作。",
+            "给报表项目搭个团队，先别搭个团队，尽量别让我来回操作。",
+            "给报表项目拉个团队，先别拉个团队，尽量别让我来回操作。",
+            "给报表工程拉个团队，先别拉团队，尽量别让我来回操作。",
+            "给报表工程拉个小组，别拉，尽量别让我来回操作。",
+            "尽量别让我来回操作，给报表项目组队，暂时别组个新团队。",
+            "如果给报表项目组个团队，别让我来回操作。",
+            "给报表项目组个团队，能不能做到，尽量别让我来回操作。",
+            "只是讨论，给报表项目组个团队，尽量别让我来回操作。",
+            "同事说「给报表项目组个团队」，尽量别让我来回操作。",
+            "给报表项目组的团队查一下人数，别让我来回操作。",
+            "给报表项目组队员查一下排期，别让我来回操作。",
+            "给报表项目组团队查一下排期，别让我来回操作。",
+            "不要给报表项目组队，尽量别让我来回操作。",
+        ] {
+            assert!(
+                classify_utterance(text).disposition.blocks_write_proposal(),
                 "{text}"
             );
         }
