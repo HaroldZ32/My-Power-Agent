@@ -169,3 +169,56 @@ fn v04_workbench_restart_only_retries_an_unsent_request() {
         assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn v06_team_confirmation_checks_exact_identity_at_decision_and_apply() {
+    for phase in ["denied", "decision", "commit"] {
+        let f = Fixture::new();
+        f.db()
+            .execute_batch("DELETE FROM project_members; UPDATE projects SET leader_id=NULL")
+            .unwrap();
+        let mut s = f.open();
+        internal(
+            &mut s,
+            delegation(json!({"action":"configure","version":0,"policy":{
+            "roots":{"demo":"/unused"},"team":[{"agent":"1","harness":"pi"},{"agent":"2","harness":"pi"}],
+            "allow":["create","team"]}})),
+        );
+        let send = delegation(
+            json!({"action":"send","request_id":"hire","text":"接管 demo，让团队补登录测试"}),
+        );
+        let pending = internal(&mut s, send.clone());
+        assert_eq!(pending["status"], "confirm", "{pending}");
+        assert_eq!(pending["personnel_changes"].as_array().unwrap().len(), 2);
+        assert_eq!(pending["personnel_changes"][1]["after"]["role"], "member");
+        let decide = delegation(
+            json!({"action":"confirm","operation_id":pending["operation_id"],
+                                      "version":pending["version"],"approve":phase!="denied"}),
+        );
+        if phase == "denied" {
+            let result = internal(&mut s, decide.clone());
+            assert_eq!(result["status"], "declined");
+            assert_eq!(internal(&mut s, send), result);
+            assert_eq!(internal(&mut s, decide), result);
+        } else {
+            if phase == "commit" {
+                let _ = accept_team(&mut s, &pending);
+            }
+            internal(
+                &mut s,
+                direct(json!({"action":"appoint","agent":"2","epoch":0,"projects":["demo"]})),
+            );
+            let stale = if phase == "decision" {
+                decide
+            } else {
+                step(&pending)
+            };
+            assert!(s.execute_control(ControlCommand::Work(stale)).is_err());
+        }
+        let result = user(&mut s, "demo", json!({"action":"list"}));
+        assert!(result["orders"].as_array().is_some_and(Vec::is_empty));
+        assert!(result["seats"]
+            .as_object()
+            .is_none_or(|seats| seats.is_empty()));
+    }
+}

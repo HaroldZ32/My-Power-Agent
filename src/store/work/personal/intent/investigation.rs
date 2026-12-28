@@ -109,6 +109,25 @@ fn diagnostic_request(clause: &str) -> bool {
 // Recognize a separate scope restriction, never discard a whole clause just
 // because it contains 'code' (it could also contain a stop or a cost limit).
 fn restriction_only(clause: &str) -> bool {
+    let en = clause.strip_prefix("please ").unwrap_or(clause);
+    if matches!(en, "read only" | "read-only")
+        || FILE_HOLDS.iter().filter(|v| v.is_ascii()).any(|verb| {
+            en.strip_prefix(verb).is_some_and(|object| {
+                matches!(
+                    object.trim(),
+                    "code"
+                        | "files"
+                        | "the code"
+                        | "the files"
+                        | "any code"
+                        | "any files"
+                        | "source code"
+                )
+            })
+        })
+    {
+        return true;
+    }
     let compact = clause.replace(' ', "");
     let rest = [
         "暂时",
@@ -127,7 +146,7 @@ fn restriction_only(clause: &str) -> bool {
     no_edits(clause) && (rest == "只读" || FILE_HOLDS.contains(&rest.as_str()))
 }
 
-pub(super) fn permits_review(text: &str) -> bool {
+pub(in crate::store::work::personal) fn permits_review(text: &str) -> bool {
     let (outer, quoted) = split_quoted_spans(text);
     if !quoted.is_empty() {
         return false;
@@ -135,7 +154,7 @@ pub(super) fn permits_review(text: &str) -> bool {
     let mut investigation = false;
     let mut context = false;
     let mut restricted = false;
-    for clause in split_clauses(&outer) {
+    for clause in split_clauses(outer.trim_end_matches('.')) {
         if restriction_only(&clause) {
             restricted = true;
         } else if cap(&clause, "次").is_some() || cap(&clause, "分钟").is_some() {

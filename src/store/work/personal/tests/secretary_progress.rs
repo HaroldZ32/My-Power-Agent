@@ -62,9 +62,9 @@ fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
     .unwrap();
     assert_eq!(waiting["status"], "waiting");
     let pending = requests::get(&s.db, goal["request"].as_str().unwrap()).unwrap();
-    let approve = json!({"action":"personal.decide","id":goal["request"],"revision":goal["revision"],
-        "review_id":pending["review_id"],"decision":"approve"});
-    s.secretary(&approve).unwrap();
+    assert_eq!(pending["state"], "executing");
+    assert_eq!(pending["decision"]["decision"], "dispatch");
+    assert_eq!(pending["decision"]["source"], "leader");
     let run = json!({"action":"personal.perform","id":goal["request"],"resume":true});
     let done = s.secretary(&run).unwrap().value;
     assert_eq!(done["state"], "done");
@@ -207,7 +207,14 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
         return p;
     }
     let mut run = json!({"action":"personal.perform","id":p["request"],"platform":{"installed":["pi","codex"]},"resume":true});
-    assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
+    let first = s.secretary(&run).unwrap().value;
+    if first["manager_job"].is_null() {
+        assert_eq!(first["state"], "done", "{first}");
+        let replay = s.secretary(&run).unwrap().value;
+        assert!(replay["resume"].is_null());
+        assert_eq!(replay["result"], first["result"]);
+        return first;
+    }
     run["phase"] = json!("manager_check");
     assert_eq!(s.secretary(&run).unwrap().value["valid"], true);
     run.as_object_mut().unwrap().remove("phase");
@@ -219,43 +226,38 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
 }
 
 #[test]
-fn manager_may_queue_scoped_goal_once_but_cannot_grant_new_runs() {
+fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
     let name = "My-Power-Agent";
-    for mode in ["queue", "run"] {
+    for mode in ["queue", "execute", "hold", "register"] {
         let mut s = store();
         manager(&mut s, name);
         let done = delegate(
             &mut s,
             "给MPA工程下个指令，让AGENT能看见日期",
-            json!({"action":"create","project":name,"work_kind":"change","write_paths":["src"],"dispatch":mode}),
+            json!({
+            "action":"create","project":name,"work_kind":"change","write_paths":["src"],"dispatch":mode}),
         );
+        assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
         let p = Store::query_project(&s.db, name).unwrap().unwrap();
         let b = Board::load(&s.db, &p).unwrap();
-        if mode == "queue" {
-            assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
-            assert_eq!(done["result"]["queue_only"], true);
-            assert_eq!(done["resume"]["status"], "queued");
-            assert_eq!(b.orders.len(), 1);
-            assert!(list(&s.db, &json!({})).unwrap()["pending"]
-                .as_array()
-                .unwrap()
-                .is_empty());
-        } else {
-            assert!(done["next_review"].is_string(), "{done}");
-            assert!(b.orders.is_empty());
-            let page = list(&s.db, &json!({})).unwrap();
-            assert_eq!(page["pending"].as_array().unwrap().len(), 1);
-            assert_eq!(
-                page["pending"][0]["effect"]["order"]["outcome"],
-                "Show local date"
-            );
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].write_paths, ["src"]);
+        assert_eq!(b.orders[0].state == "DRAFT", mode == "register");
+        let effect: Value=s.db.query_row("SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute'",[],|r|stored_json(r.get(0)?)).unwrap();
+        assert_eq!(effect["dispatch"], mode);
+        assert_eq!(effect["input"]["planning"], true);
+        assert_eq!(effect["input"]["work_kind"], "change");
+        assert!(effect["grant"].is_null());
+        if matches!(mode, "execute" | "hold") {
+            assert_eq!(effect["input"]["dispatch_intent"], mode);
         }
+        assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
         assert!(!b.automatic);
     }
 }
 
 #[test]
-fn secretary_selection_needs_one_complete_review_with_or_without_a_manager() {
+fn secretary_selection_cannot_override_a_scoped_dispatcher_or_force_an_approval() {
     for appointed in [true, false] {
         let mut s = store();
         if appointed {
@@ -263,22 +265,35 @@ fn secretary_selection_needs_one_complete_review_with_or_without_a_manager() {
         } else {
             team(&mut s, "delta")
         }
-        let pending = delegate(
+        let applied = delegate(
             &mut s,
             "请秘书给 delta 登记一个任务",
-            json!({"action":"create","project":"delta","dispatch":"register",
-            "secretary_selection":true,"outcome":"Export","scope":"Reports","acceptance":"CSV","verification":"Run tests"}),
+            json!({
+            "action":"create","project":"delta","dispatch":"register","secretary_selection":true,
+            "outcome":"Export","scope":"Reports","acceptance":"CSV","verification":"Run tests"}),
         );
-        let page = list(&s.db, &json!({})).unwrap();
-        let request = &page["pending"][0];
-        assert_eq!(request["revision"], 1);
-        assert_eq!(request["effect"]["action"], "create");
-        assert_eq!(request["effect"]["order"]["outcome"], "Export");
-        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-        s.secretary(&json!({"action":"personal.decide","id":pending["request"],"revision":1,"review_id":request["review_id"],"decision":"approve"})).unwrap();
-        let applied=s.secretary(&json!({"action":"personal.perform","id":pending["request"],"platform":{"installed":["pi","codex"]}})).unwrap().value;
         assert_eq!(applied["result"]["state"], "DRAFT", "{applied}");
         assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
+        let (source, decision): (String, String) =
+            s.db.query_row(
+                "SELECT body->>'$.effect.coordination.source',decision->>'decision'
+          FROM chat_requests WHERE body->>'$.effect.action'='create'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, if appointed { "manager" } else { "leader" });
+        assert_eq!(
+            decision,
+            if appointed {
+                "manager_execute"
+            } else {
+                "dispatch"
+            }
+        );
+        assert!(director::appointment(&s.db).unwrap()["policy"]
+            .get("advice_used")
+            .is_none());
     }
 }
 
@@ -345,7 +360,9 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
         } else {
             assert_eq!(waiting["progress"]["wait"]["kind"], "plan");
             let r = requests::get(&s.db, id.as_str().unwrap()).unwrap();
-            s.secretary(&json!({"action":"personal.decide","id":id,"revision":r["revision"],"decision":"approve","review_id":r["review_id"]})).unwrap();
+            assert_eq!(r["decision"]["decision"], "dispatch");
+            assert_eq!(r["decision"]["source"], "leader");
+            assert_eq!(r["state"], "executing");
         }
         let result = s.secretary(&run).unwrap().value;
         assert_eq!(result["state"], "done", "{result}");
@@ -361,7 +378,7 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(approvals, i64::from(!appointed));
+        assert_eq!(approvals, 0);
         let next = launch(&s.db, "long").unwrap();
         assert_eq!(next["continuation"]["confirmed"], true);
         assert_eq!(next["progress"]["attempt"], 2);
@@ -878,7 +895,10 @@ fn recovery_rechecks_local_approval_and_does_not_skip_a_deferred_decision() {
     for state in ["pending", "deferred", "approve", "deny", "revoke"] {
         let mut s = store();
         team(&mut s, "delta");
-        start(&s.db);
+        let mut msg = message(&s.db, "long");
+        msg["text"] = json!("给 delta 建一个导出任务，先给我看方案。");
+        begin(&s.db, &msg).unwrap();
+        launch(&s.db, "long").unwrap();
         let ask = call(
             &s.db,
             "chat_goal",

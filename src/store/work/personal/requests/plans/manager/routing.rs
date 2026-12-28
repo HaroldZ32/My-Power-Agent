@@ -131,7 +131,7 @@ pub(in crate::store::work::personal::requests::plans) fn annotate(
         if b.enabled {
             assignment::roster(db, Some(&b))?
         } else {
-            Vec::new()
+            assignment::resident_roster(db, &p)?
         }
     } else {
         Vec::new()
@@ -189,7 +189,8 @@ pub(in crate::store::work::personal) fn direct_decision(
     let uid = field(&effect["target"], "instance")?;
     let m = director::appointment(db)?;
     if !(turn["to"]["role"] == "leader" && turn["to"]["instance"] == uid)
-        && !named_project(db, turn, name, &m["policy"])?
+        && !named_project(db, turn, name)?
+        && !(effect["kind"] == "goal" && only_investigation(db, turn, name)?)
     {
         return Ok(None);
     }

@@ -404,7 +404,6 @@ impl ControlPlaneHandle {
         let secretary = reserved["model"]["origin"] == "secretary";
         let mut events = self.event_bus().subscribe_personal();
         let mut work = self.subscribe_events();
-        let mut dispatch = true;
         let mut direct = self.event_bus().subscribe_direct();
         let wait = async {
             loop {
@@ -745,6 +744,7 @@ impl ControlPlaneHandle {
         use tokio::sync::broadcast::error::RecvError;
         let mut events = self.event_bus().subscribe_personal();
         let mut work = self.subscribe_events();
+        let mut dispatch = true;
         while !*stop.borrow() {
             if dispatch {
                 self.resume_workbench().await;

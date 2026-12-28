@@ -203,6 +203,27 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_brief_can_request_an_investigation_without_granting_a_write() {
+        for user in [
+            "请调查 a 工程导出失败的原因，只读，不要改文件。",
+            "Please investigate export for project a. Do not edit files.",
+        ] {
+            let turn = json!({"source":"local_human_composer","prompt":user});
+            assert!(investigation::read_only(&turn), "{user}");
+            assert!(permitted(&turn, "goal"), "{user}");
+            let mut args = json!({"action":"create","project":"a","outcome":"Export analysis"});
+            let check =
+                |args: &Value| check_turn_allows_tool_proposal(&turn, "chat_goal", args, Some("a"));
+            assert_eq!(check(&args), None, "{user}");
+            args["work_kind"] = json!("change");
+            assert_eq!(check(&args), Some(TurnDisposition::ExplicitHold));
+            args["work_kind"] = json!("read_only");
+            args["write_paths"] = json!(["src"]);
+            assert_eq!(check(&args), Some(TurnDisposition::ExplicitHold));
+        }
+    }
+
+    #[test]
     fn a_quoted_utterance_or_a_request_for_opinion_cannot_authorize_work() {
         for user in [
             "同事说“请把 delta 工程交给 Alex”",

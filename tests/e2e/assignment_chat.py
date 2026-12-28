@@ -109,7 +109,7 @@ def appointments(lab):
             assert approve(lab, api, tty, req)["result"]["epoch"] == 1
             old = lab.api("director", action="manager")
             assert old["agent"] == OTHER and set(old["policy"]["projects"]) == {"a"}
-            send(api, tty, "把现任总经理的权限调到可排队，其他保留。", action="appoint", person=OTHER, level=2)
+            send(api, tty, "把现任总经理的权限调到日常派单，其他保留。", action="appoint", person=OTHER, level=2)
             req = pending(lab, tty)
             tty.wait("L2", also=("2098-07-01", "L1"))
             approve(lab, api, tty, req)
@@ -126,7 +126,19 @@ def appointments(lab):
             assert lab.board()["leader"] == LEAD
             approve(lab, api, tty, req)
             assert lab.board()["leader"] == DEV
-            print("V9 homonym, term, level-only renewal, dismissal, project leader", api.posts, "Pi posts")
+            send(api, tty, f"任命 {TWIN} 为总经理，负责 a。", action="appoint", person=TWIN, projects=["a"])
+            offer = pending(lab, tty)
+            tty.wait("长期任职", also=("L2", "项目内排期", TWIN))
+            assert not lab.api("director", action="manager")["agent"]
+            assert offer["effect"]["policy"]["level"] == 2
+            assert "expires_ms" not in offer["effect"]["policy"]
+            assert offer["effect"]["personnel_changes"][0]["after"]["id"] == TWIN
+            approve(lab, api, tty, offer)
+            active = lab.api("director", action="manager")
+            assert active["agent"] == TWIN and active["epoch"] == 4
+            assert active["policy"] == offer["effect"]["policy"]
+            print("V9 homonym, term, level-only renewal, dismissal, project leader and ongoing appointment",
+                  api.posts, "Pi posts")
 
 
 def runtime(lab, active):

@@ -290,3 +290,105 @@ fn appointment_defaults_are_visible_and_old_policy_writes_are_rejected() {
     end_chat(&s.db, "route");
     assert_eq!(director::appointment(&s.db).unwrap(), current);
 }
+
+#[test]
+fn roadmap_alias_belongs_to_the_human_not_to_the_managers_level() {
+    let name = "My-Power-Agent";
+    let text =
+        "给 MPA 项目发个需求，spawn 新 Agent 时可以直接配 Harness 和模型，不非得用默认实例。";
+    for level in [None, Some(0), Some(1), Some(2)] {
+        for selector in [Some(name), Some("MPA"), None] {
+            let mut s = store();
+            if let Some(level) = level {
+                manager(&mut s, name);
+                let uid = knowledge::uid(&s.db, name).unwrap();
+                director::replace_appointment(
+                    &s.db,
+                    Some("8921"),
+                    &json!({"level":level,"projects":{(name):uid}}),
+                )
+                .unwrap();
+            } else {
+                team(&mut s, name);
+            }
+            let mut args =
+                json!({"action":"create","outcome":"Configure Harness and model at spawn"});
+            if let Some(project) = selector {
+                args["project"] = json!(project);
+            }
+            let done = delegate(&mut s, text, args);
+            assert_eq!(done["state"], "done", "{level:?} {selector:?} {done}");
+            assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
+            let managed = level == Some(2);
+            assert_eq!(
+                count(
+                    &s.db,
+                    "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+                ),
+                i64::from(managed)
+            );
+            let p = Store::query_project(&s.db, name).unwrap().unwrap();
+            let board = Board::load(&s.db, &p).unwrap();
+            assert_eq!(board.orders.len(), 1);
+            assert_eq!(board.orders[0].owner, "8381");
+        }
+    }
+}
+
+#[test]
+fn a_unique_project_can_receive_a_direct_unscoped_read_only_investigation() {
+    for assigned in [true, false] {
+        for selected in [true, false] {
+            let mut s = store();
+            if assigned {
+                manager(&mut s, "delta");
+            } else {
+                team(&mut s, "delta");
+            }
+            let mut args = json!({"action":"create","outcome":"Investigate export failures"});
+            if selected {
+                args["project"] = json!("delta");
+            }
+            let done = delegate(&mut s, "请调查导出失败的原因，只读，不要改文件。", args);
+            assert_eq!(done["state"], "done", "{assigned} {selected} {done}");
+            let kind:String=s.db.query_row("SELECT body->>'$.effect.input.work_kind' FROM chat_requests WHERE body->>'$.effect.action'='create'",[],|row|row.get(0)).unwrap();
+            assert_eq!(kind, "read_only");
+            assert_eq!(board(&s.db).orders.len(), 1);
+            assert_eq!(
+                count(
+                    &s.db,
+                    "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+                ),
+                i64::from(assigned)
+            );
+        }
+    }
+    for text in [
+        "请调查 omega 工程导出失败的原因，只读。",
+        "请调查导出失败的原因，只读。",
+    ] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        if !text.contains("omega") {
+            s.execute_control(ControlCommand::CreateProject {
+                name: "other".into(),
+                location: "/unused-other".into(),
+                hub_git_path: "/unused-other".into(),
+            })
+            .unwrap();
+        }
+        let _ = delegate(
+            &mut s,
+            text,
+            json!({"action":"create","project":"delta","outcome":"Investigate export failures"}),
+        );
+        assert!(board(&s.db).orders.is_empty());
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            0
+        );
+    }
+}

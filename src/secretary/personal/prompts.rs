@@ -7,6 +7,7 @@ pub(in crate::secretary) fn manager(context: &Value) -> String {
         Some("goal") => concat!(
             "Return outcome in one sentence. The current project leader is the recipient. ",
             "Optional fields are recipient (the supplied leader ID) and schedule (timing or dependencies). ",
+            "If the office is vacant, omit recipient. The order waits for an appointment. ",
             "Keep the user's constraints. Leave technical planning and work breakdown to the leader."
         ),
         Some("order") if context["operation"] == "create" => concat!(

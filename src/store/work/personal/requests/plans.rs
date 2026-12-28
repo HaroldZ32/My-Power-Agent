@@ -670,6 +670,16 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
 }
 
 fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
+    if call.tool == "chat_goal" && call.args["action"] == "create" {
+        if let Some(project) =
+            manager::goal_target(call, call.args["project"].as_str().unwrap_or("").trim()).ok()?
+        {
+            return Some((
+                project["project"].as_str()?.to_owned(),
+                project["instance"].as_str()?.to_owned(),
+            ));
+        }
+    }
     if let Some(pair) = matters::resolve_project_from_args(call.db, call.args) {
         return Some(pair);
     }

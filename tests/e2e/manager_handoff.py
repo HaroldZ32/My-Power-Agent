@@ -48,7 +48,10 @@ def initial(lab, stack):
     lab.write("a", action="leader", agent=LEADER)
     lab.write("other", action="join", agent=LEADER, harness="pi", profile_id="desk", revision=1)
     lab.write("other", action="leader", agent=LEADER)
-    lab.write("other", action="create", outcome="other-project-SECRET", scope="report", acceptance="checked")
+    protocol = lab.board("other").get("dispatch_protocol")
+    hold = dict(dispatch_protocol=protocol, dispatch_intent="hold") if protocol == "order.dispatch.v1" else {}
+    lab.write("other", action="create", outcome="other-project-SECRET",
+              scope="report", acceptance="checked", **hold)
     lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"],
             level=1, expires_ms=4102444800000)
     return manager, api
@@ -84,6 +87,60 @@ def run(lab):
         d.decide(second, "deny")
         assert len(lab.board()["seats"]) == 3
         print("Reviewed appointment, denied selection and draft retained across retries", flush=True)
+        d.manager.advice = dict(positions=["Development"], people=[], alternatives=[],
+                                reason="Team full", impact="One new hire")
+        d.send("请给 a 工程补一位开发。", tool="chat_staffing",
+               args=dict(mode="fill", count=1, project="a", profile="desk", harness="pi"))
+        _, (fill,) = d.wait()
+        assert fill["effect"]["create"] == 1 and d.trace.accepted == 3
+        d.decide(fill, "deny")
+        assert len(lab.board()["seats"]) == 3 and d.trace.accepted == 3
+        print("Filling a shortage needs a real appointment decision",flush=True)
+
+
+def transfer_and_revocation(lab):
+    """A free candidate still needs an appointment. Check both office epochs."""
+    from manager_routing import Dispatch
+    with ExitStack() as stack:
+        d = Dispatch(lab, stack)
+        active = d.appoint()
+        candidate = "8534"
+        lab.spawn(candidate)
+        d.manager.advice = dict(positions=["Independent QA"], people=[candidate], alternatives=[],
+                                reason="Independent review", impact="One idle colleague")
+        d.send("给 a 调一位空闲测试，让总经理安排。", tool="chat_staffing",
+               args=dict(mode="transfer", count=1, project="a", profile="desk", harness="pi"))
+        _, (transfer,) = d.wait()
+        change, = transfer["effect"]["personnel_changes"]
+        assert change["id"] == candidate and change["before"] is None
+        assert change["after"]["role"] == "member" and candidate not in lab.board()["seats"]
+        assert transfer["effect"]["coordination"]["binding"]["dispatcher"] == MANAGER
+        assert d.trace.accepted == 1
+        d.decide(transfer, "approve")
+        d.wait()
+        assert candidate in lab.board()["seats"] and lab.board()["leader"] == LEADER
+        assert d.trace.accepted == 1
+        print("Idle colleague joined exactly once after reviewing the actual roster difference",flush=True)
+
+        d.manager.advice = SPEC
+        order = d.task("给 a 登记一个新的导出目标。", route="manager",
+                       args=dict(project="a", action="create", dispatch="register", **SPEC))
+        assert order["outcome"] == SPEC["outcome"] and order["state"] == "DRAFT"
+        lab.write("a", action="publish", id=order["id"])
+        d.manager.advice = dict(owner=MEMBER, outcome="Check retries", schedule="First")
+        d.send("请给 a 的导出任务拆一步，安排个人测重试，先给我看方案。", tool="chat_order",
+               args=dict(action="create",project="a",parent=order["id"],outcome="Check retries",
+                         scope="Export",acceptance="No duplicate rows"))
+        _, (allocation,) = d.wait()
+        assert allocation["input"]["owner"] == MEMBER and d.trace.accepted == 3
+        assert "personnel_changes" not in allocation["effect"]
+        before = lab.board()
+        lab.api("director", action="dismiss", epoch=active["epoch"])
+        lab.api("secretary", action="personal.decide", id=allocation["id"], revision=allocation["revision"],
+                review_id=allocation["review_id"], decision="approve")
+        lab.until(lambda: turns(lab), lambda p: not p["pending"],timeout=20)
+        assert lab.board() == before and d.trace.accepted == 3
+        print("Dismissal before the requested review blocked the old allocation",flush=True)
 
 
 def recover_goal(lab):
@@ -494,6 +551,8 @@ if __name__ == "__main__":
 
     with tempfile.TemporaryDirectory(prefix="mpa-long-turn-") as home:
         long_secretary_turn(Lab(Path(home)))
+    with tempfile.TemporaryDirectory(prefix="mpa-transfer-review-") as home:
+        transfer_and_revocation(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-project-mandate-") as home:
         project_mandate(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-recover-goal-") as home:

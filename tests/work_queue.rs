@@ -1116,6 +1116,9 @@ fn delegation(request: Value) -> W {
 fn accept_team(s: &mut Store, plan: &Value) -> Value {
     assert_eq!(plan["status"], "confirm", "{plan}");
     assert_eq!(plan["personnel_changes"][0]["to"], "leader");
+    let change = &plan["personnel_changes"][0];
+    assert!(change["before"].is_null() && change["after"]["identity"].is_string());
+    assert_eq!(change["after"]["role"], "leader");
     let request = delegation(
         json!({"action":"confirm","operation_id":plan["operation_id"],"version":plan["version"],"approve":true}),
     );

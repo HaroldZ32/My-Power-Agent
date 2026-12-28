@@ -203,10 +203,17 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
     ) && r["effect"]["grant"].is_null()
         && matches!(
             (r["effect"]["kind"].as_str(), r["effect"]["action"].as_str()),
-            (Some("goal"), Some("create")) | (Some("order"), Some("create" | "reassign"))
+            (Some("goal"), Some("create"))
+                | (
+                    Some("order"),
+                    Some("create" | "reassign" | "move" | "priority")
+                )
         )
         && (r["effect"]["kind"] != "goal"
-            || matches!(r["effect"]["dispatch"].as_str(), Some("register" | "queue")));
+            || matches!(
+                r["effect"]["dispatch"].as_str(),
+                Some("register" | "queue" | "hold" | "execute")
+            ));
     if !manager && !local {
         return Ok(());
     }

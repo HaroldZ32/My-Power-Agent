@@ -148,13 +148,18 @@ pub(crate) enum Route {
     Leader,
 }
 
-fn direct_to_leader(text: &str) -> bool {
+pub(crate) fn direct_to_leader(text: &str) -> bool {
     let normalized = text.to_lowercase();
     let compact = normalized.split_whitespace().collect::<String>();
     if [
         "不要直接",
         "别直接",
         "不要绕过",
+        "不要跳过",
+        "别绕过",
+        "别跳过",
+        "donotskip",
+        "don'tskip",
         "不绕过",
         "donotbypass",
         "don'tbypass",
@@ -182,11 +187,17 @@ fn direct_to_leader(text: &str) -> bool {
         "绕过manager",
         "直接派给负责人",
         "直接给负责人",
+        "直接给项目负责人",
+        "直接派给项目负责人",
+        "直接派给leader",
+        "直接让负责人",
+        "直接让项目负责人",
         "directlytothelead",
         "directlytoleader",
         "directlytotheprojectlead",
         "totheleaderdirectly",
         "totheprojectleaddirectly",
+        "skipmanager",
         "skipthemanager",
         "bypassthemanager",
     ]
@@ -209,7 +220,10 @@ pub(crate) fn route(
         && permits_dispatch(&appointment["policy"], project, uid, now);
     let to = &turn["to"];
     if turn["model"]["origin"] == "secretary" {
-        return Ok(if allowed && !direct_to_leader(instruction) {
+        let direct = turn["dispatch_constraints"]["direct_to_leader"]
+            .as_bool()
+            .unwrap_or_else(|| direct_to_leader(instruction));
+        return Ok(if allowed && !direct {
             Route::Manager
         } else {
             Route::Leader
@@ -344,6 +358,8 @@ mod tests {
             "给 delta 安排工作",
             "秘书，帮忙把这个交给 delta 看看？",
             "Schedule this with delta",
+            "Don't skip the manager.",
+            "不要跳过总经理。",
         ] {
             assert_eq!(choose(&user, &m, prompt), Ok(Route::Manager));
         }

@@ -27,6 +27,8 @@ def select(lab, binaries):
     # A release bundle ships the Pi integration next to the binaries, a
     # worktree ships it at the root. Both belong to the tested version.
     binaries = binaries.resolve()
+    if binaries == BINS and not hasattr(lab,"select"):
+        return  # An ordinary Lab already uses its own release directory.
     if (binaries / "plugins/pi/host.mjs").is_file() or binaries == BINS:
         lab.select(binaries)
     else:
@@ -274,11 +276,13 @@ def language(d):
         d.send(question)
         _, pending = d.wait()
         assert not pending and d.lab.board() == before and d.trace.accepted == calls
-    report = d.task("请调查 a 工程导出失败的原因，只读，不要改文件。", route="manager")
-    assert not report["write_paths"]
-    [(kind,)] = records(d.lab, """SELECT body->>'$.effect.input.work_kind' FROM chat_requests
-                  WHERE turn=? AND body->>'$.effect.kind'='goal' AND body->>'$.effect.action'='create'""", d.key)
-    assert kind == "read_only"
+    for task in ("请调查 a 工程导出失败的原因，只读，不要改文件。",
+                 "Please investigate export for project a. Do not edit files."):
+        report = d.task(task, route="manager")
+        assert not report["write_paths"]
+        [(kind,)] = records(d.lab, """SELECT body->>'$.effect.input.work_kind' FROM chat_requests
+                      WHERE turn=? AND body->>'$.effect.kind'='goal' AND body->>'$.effect.action'='create'""", d.key)
+        assert kind == "read_only"
     projects = ["My-Power-Agent", "My-Project-Atlas"]
     for name in projects:
         d.lab.new_project(name)
@@ -392,7 +396,10 @@ def term(d, stack):
     for key in ("advice_used", "advice_calls", "advice_per_matter"):
         assert key not in original["policy"]
     d.manager.advice = dict(outcome="Verify export")
-    d.manager.max_calls = 2 * 66 + 1  # loopback harness assertion for the expected HTTP requests
+    # Loopback assertions bound unexpected host traffic independently from
+    # business authorization. The desk also receives tool results.
+    d.manager.max_calls = 2 * 66 + 1
+    d.api.max_calls = 4 * 66 + 1
     before, calls = d.lab.board(), d.trace.accepted
     d.before = d.trace.posts + d.api.posts, calls
     d.sent, d.decisions, d.legacy = 0, 0, False

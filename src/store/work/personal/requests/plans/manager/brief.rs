@@ -26,7 +26,10 @@ fn text(value: &Value) -> Result<&str, &'static str> {
 
 pub(crate) fn goal(context: &Value, advice: &Value) -> Result<Value, &'static str> {
     let answer = advice.as_object().ok_or("invalid_manager_advice")?;
-    let recipient = text(&context["leader"])?;
+    let recipient = context.get("leader").ok_or("missing_leader_context")?;
+    if !recipient.is_null() {
+        text(recipient)?;
+    }
     for (name, value) in answer {
         match name.as_str() {
             "recipient" if value != recipient => return Err("invalid_manager_owner"),
@@ -137,6 +140,15 @@ mod tests {
         assert_eq!(scheduled["schedule"], "After build verification");
         assert!(scheduled.get("scope").is_none());
         assert!(scheduled.get("verification").is_none());
+    }
+
+    #[test]
+    fn a_vacant_office_keeps_the_task_unassigned() {
+        let mut ctx = context();
+        ctx["leader"] = Value::Null;
+        let handoff = goal(&ctx, &json!({"outcome":"Repair"})).unwrap();
+        assert!(handoff["recipient"].is_null());
+        assert!(goal(&ctx, &json!({"outcome":"Repair","recipient":"3021"})).is_err());
     }
 
     #[test]

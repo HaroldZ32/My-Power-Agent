@@ -38,16 +38,11 @@ pub(super) fn qualified(turn: &Value, short: &str) -> bool {
     .any(|token| intent::names_project(turn, token))
 }
 
-pub(super) fn named_project(
-    db: &Connection,
-    turn: &Value,
-    name: &str,
-    policy: &Value,
-) -> Result<bool> {
+pub(super) fn named_project(db: &Connection, turn: &Value, name: &str) -> Result<bool> {
     if intent::names_project(turn, name) || delegation::chosen(db, turn, name)? {
         return Ok(true);
     }
-    let Some(short) = initials(name).filter(|_| policy["level"] == 2) else {
+    let Some(short) = initials(name) else {
         return Ok(false);
     };
     if !qualified(turn, &short) {
@@ -61,6 +56,86 @@ pub(super) fn named_project(
         }
     }
     Ok(true)
+}
+
+/// A direct read-only investigation may rely on a unique local project.
+/// Never infer the project from a model's preferred target, a private
+/// conversation, an unknown project reference, or a stale session topic.
+fn only_investigation(db: &Connection, turn: &Value, name: &str) -> Result<bool> {
+    let text = turn["prompt"].as_str().unwrap_or_default();
+    if turn["source"] != "local_human_composer"
+        || turn["model"]["origin"] != "secretary"
+        || !intent::investigation::permits_review(text)
+        || !intent::delegated_change(turn, "goal")
+        || [
+            "项目",
+            "工程",
+            "仓库",
+            "project",
+            "repository",
+            "workspace",
+            "repo ",
+        ]
+        .iter()
+        .any(|v| text.to_lowercase().contains(v))
+    {
+        return Ok(false);
+    }
+    let topic = matters::session_topic_project(
+        db,
+        field(turn, "session")?,
+        turn["to"]["identity"].as_str(),
+    )?;
+    if matches!(
+        topic,
+        matters::TopicProject::Stale { .. } | matters::TopicProject::Unresolved
+    ) {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT count(*)=1 AND min(project)=? FROM project_instances",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Resolve the human's own qualified abbreviation before applying the
+/// regular substring search. Authority still follows the resolved instance.
+pub(in crate::store::work::personal::requests) fn goal_target(
+    call: &Call<'_>,
+    requested: &str,
+) -> Result<Option<Value>> {
+    if call.tool != "chat_goal"
+        || call.args["action"] != "create"
+        || !call.secretary()
+        || call.turn["source"] != "local_human_composer"
+    {
+        return Ok(None);
+    }
+    let short = requested.to_ascii_lowercase();
+    if !requested.is_empty() && (short.len() < 3 || !qualified(call.turn, &short)) {
+        return Ok(None);
+    }
+    let mut q = call
+        .db
+        .prepare("SELECT project,uid FROM project_instances ORDER BY project")?;
+    let mut rows = q.query([])?;
+    let mut found = None;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if !requested.is_empty() && initials(&name).as_ref() != Some(&short) {
+            continue;
+        }
+        if named_project(call.db, call.turn, &name)?
+            || requested.is_empty() && only_investigation(call.db, call.turn, &name)?
+        {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(json!({"project":name,"instance":row.get::<_,String>(1)?}));
+        }
+    }
+    Ok(found)
 }
 
 // Runs in the finish transaction after the secretary host has stopped. A
@@ -109,7 +184,8 @@ pub(in crate::store::work::personal) fn reserve(
     let uid = field(&e["target"], "instance")?;
     // Only a live grant or this turn's single-use read identifies a scope.
     // Its payload never becomes part of the manager prompt.
-    let anchored = named_project(db, turn, name, policy)?
+    let anchored = named_project(db, turn, name)?
+        || e["kind"] == "goal" && only_investigation(db, turn, name)?
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_calls c WHERE c.turn=?1 AND c.session=?2
             AND c.result->>'$.source.project'=?3 AND c.result->>'$.source.instance'=?4
@@ -237,7 +313,6 @@ fn pool(db: &Connection, env: &Value, name: &str, uid: &str, args: &Value) -> Re
     available.sort_by_key(|r| r["availability"] != "idle");
     Ok(available
         .into_iter()
-        .take(64)
         .map(|r| {
             json!({"id":r["id"],"name":r["display_name"],"identity":r["identity"],
         "availability":r["availability"],"queued":r["queued"],"waiting":r["waiting"]})
@@ -298,7 +373,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     if p.status != "active" {
         return Ok(Preview::Unavailable("inactive_project"));
     }
-    if c.tool == "chat_goal" && b.leader.is_none() {
+    if c.tool == "chat_goal" && b.leader.is_none() && (!b.enabled || args["dispatch"] == "queue") {
         return Ok(Preview::Unavailable("appoint_project_leader_first"));
     }
     // Resolve the user's runtime choice before requesting a recommendation.
@@ -430,29 +505,29 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     }
     let mut candidate_binding = None;
     if kind == "staffing" {
-        let n = args["count"]
-            .as_u64()
-            .unwrap_or_else(|| entries(&args["people"]).len().max(1) as u64);
-        if !(1..=64).contains(&n) {
-            return Ok(Preview::Unavailable("manager_team_size_1_to_64"));
-        }
+        let n = match args.get("count") {
+            Some(value) => value
+                .as_i64()
+                .filter(|n| *n > 0)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::Request("invalid_staffing_count".into()))?,
+            None => entries(&args["people"]).len().max(1),
+        };
         context["mode"] = args["mode"].clone();
         let mut candidates = pool(c.db, env, &name, &uid, &args)?;
         if m["policy"]["level"] == 2
             && candidates
-                .get(n as usize - 1)
+                .get(n - 1)
                 .is_some_and(|p| p["availability"] == "idle")
         {
             candidates.retain(|p| p["availability"] == "idle");
         }
-        if args["mode"] == "transfer" && candidates.len() < n as usize {
+        if args["mode"] == "transfer" && candidates.len() < n {
             return Ok(Preview::Unavailable("insufficient_manager_candidates"));
         }
-        // Pin the roster locally across dispatch and reply. Even a rehire
-        // with the same public ID and name invalidates the consultation.
-        if m["policy"]["level"] == 2 {
-            candidate_binding = Some(sha256_hex(&json!(candidates).to_string()));
-        }
+        // A reissued public ID or a changed seat invalidates the advice,
+        // including advice offered by an L1 appointment.
+        candidate_binding = Some(sha256_hex(&json!(candidates).to_string()));
         for candidate in &mut candidates {
             candidate.as_object_mut().unwrap().remove("identity");
         }
@@ -515,8 +590,11 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
             continue;
         }
         if *key == "positions" {
-            let n = e["context"]["count"].as_u64().unwrap_or_default();
-            if entries(&answer[*key]).len() as u64 != n || n == 0 {
+            let n = e["context"]["count"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_default();
+            if entries(&answer[*key]).len() != n || n == 0 {
                 return invalid("manager_headcount_mismatch");
             }
             let selected = entries(&answer["people"]);
@@ -525,7 +603,7 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
             let mut seen = BTreeSet::new();
             if !answer["people"].is_array()
                 || !answer["alternatives"].is_array()
-                || selected.len() != candidates.len().min(n as usize)
+                || selected.len() != candidates.len().min(n)
                 || selected.iter().chain(alternatives).any(|id| {
                     !id.is_string()
                         || !seen.insert(id.as_str())
@@ -541,7 +619,7 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
                 "mode".into(),
                 json!(if selected.is_empty() {
                     "hire"
-                } else if selected.len() as u64 == n {
+                } else if selected.len() == n {
                     "transfer"
                 } else {
                     "mixed"
@@ -579,7 +657,8 @@ fn delegated(db: &Connection, call: &Call<'_>, r: &Value, plan: &Value) -> Resul
         && m["epoch"] == decision["epoch"]
         && decision["instance"] == uid
         && authority::permits_dispatch(&m["policy"], name, uid, now_ms())
-        && named_project(db, call.turn, name, &m["policy"])?)
+        && (named_project(db, call.turn, name)?
+            || plan["kind"] == "goal" && only_investigation(db, call.turn, name)?))
 }
 
 // The internal service supplies the reply before host cleanup. Recording a

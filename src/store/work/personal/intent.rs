@@ -100,7 +100,11 @@ pub(super) fn split_quoted_spans(raw: &str) -> (String, Vec<String>) {
 }
 
 fn split_clauses(s: &str) -> Vec<String> {
-    s.split(['，', ',', '。', '；', ';', '！', '!', '\n'])
+    // Preserve dots inside project names and paths. An English sentence
+    // such as “Do not edit files.” limits its own target, not the project
+    // named by the preceding investigation request.
+    s.replace(". ", "\n")
+        .split(['，', ',', '。', '；', ';', '！', '!', '\n'])
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_lowercase)
@@ -1388,6 +1392,7 @@ pub(super) fn check_turn_allows_tool_proposal(
         && (args
             .get("write_paths")
             .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+            || args["work_kind"] == "change"
             || (tool == "chat_goal"
                 && (args["action"] == "run" || args["dispatch"] == "run")
                 && investigation::exceeds_limits(turn, args)))
@@ -1399,7 +1404,7 @@ pub(super) fn check_turn_allows_tool_proposal(
             || tool != "chat_goal"
             || !restricted
             || args["action"] != "create"
-            || args["dispatch"] != "run"
+            || args["dispatch"] == "register"
             || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "verified")
             || !investigation::permits_review(raw)
         {
@@ -1538,12 +1543,10 @@ pub(super) fn check_turn_allows_tool_proposal(
         if tool == "chat_goal" {
             let action = args["action"].as_str().unwrap_or_default();
             let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
-            // Under an active execution hold ("先别开工"), any transition into `READY` or granted
-            // execution (`run`, `publish`, `rework`, and `create` with `dispatch="queue"` or omitted
-            // `dispatch`, all of which schedule immediately on automatic projects!) is blocked;
-            // only non-executable draft registration (`dispatch="register"`) or `accept` is allowed.
+            // An explicit hold can only create a draft or a held goal.
+            // Neither may become runnable when another order starts.
             let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")
-                || (action == "create" && effective_dispatch != "register");
+                || (action == "create" && !matches!(effective_dispatch, "register" | "hold"));
             if starts_or_queues_execution {
                 return Some(TurnDisposition::ExplicitHold);
             }

@@ -434,6 +434,9 @@ impl Service {
                 return conflict("project_not_active");
             }
             needs_team = b.leader.is_none();
+            if needs_team && intent.takeover && !b.seats.is_empty() {
+                return conflict("existing_team_needs_review");
+            }
             if matches!(action.as_str(), "move" | "answer" | "rework") {
                 let target = operation["target"].as_str().unwrap_or("");
                 let mut choices: Vec<_> = b
@@ -521,7 +524,7 @@ impl Service {
             }
         }
         if appoint {
-            let changes:Vec<_>=self.policy.team.iter().enumerate().map(|(i,m)|json!({"agent":m.agent,"from":null,"to":if i==0 {"leader"}else{"member"}})).collect();
+            let changes = self.appointments(tx, &project)?;
             let names = changes
                 .iter()
                 .map(|c| {
@@ -607,6 +610,18 @@ fn read_plan(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 }
 
 impl Service {
+    fn appointments(&self, db: &Connection, project: &str) -> Result<Vec<Value>> {
+        self.policy.team.iter().enumerate().map(|(i,m)|{
+            if self.bindings["agents"][&m.agent] != team_member(db,&m.agent)? {
+                return conflict("secretary_team_member_changed");
+            }
+            let person=address::person(db,&m.agent)?;
+            let role=if i==0 {"leader"}else{"member"};
+            Ok(json!({"project":project, "id":m.agent,"agent":m.agent,"from":null,"to":role,
+                "before":null,"after":{"id":m.agent,"identity":person.address.identity,"role":role}}))
+        }).collect()
+    }
+
     fn confirm(&self, tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         let mut plan = read_plan(tx, req)?;
         if req["version"] != plan["version"] || !req["approve"].is_boolean() {
@@ -622,6 +637,12 @@ impl Service {
             return invalid("secretary_confirmation_not_requested");
         }
         self.authorize(&plan)?;
+        if req["approve"] == true
+            && plan["personnel_changes"].is_array()
+            && plan["personnel_changes"] != json!(self.appointments(tx, field(&plan, "project")?)?)
+        {
+            return conflict("secretary_team_member_changed");
+        }
         plan["decision"] = req["approve"].clone();
         continuity::message(tx, &plan, "user", "decision", req, now_ms())?;
         if req["approve"] == true {
@@ -688,9 +709,6 @@ impl Service {
             b.apply(p, "0", &json!({"action":"enable"}))?;
         }
         for member in &self.policy.team {
-            if self.bindings["agents"][&member.agent] != team_member(tx, &member.agent)? {
-                return conflict("secretary_team_member_changed");
-            }
             let mut selection = json!(member);
             selection["role"] = json!(if member.agent == leader.agent {
                 "leader"
@@ -716,6 +734,16 @@ impl Service {
         conversation::check_origin(tx, &plan)?;
         let original_step = step.clone();
         let action = field(&original_step, "action")?;
+        if matches!(action, "import" | "team")
+            && plan["pending"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(|s| s["action"] == "team"))
+            && (plan["decision"] != true
+                || plan["personnel_changes"]
+                    != json!(self.appointments(tx, field(&plan, "project")?)?))
+        {
+            return conflict("secretary_team_member_changed");
+        }
         let key = field(&original_step, "idempotency_key")?;
         let project = field(&plan, "project")?.to_owned();
         let before = plan["expected_version"].clone();

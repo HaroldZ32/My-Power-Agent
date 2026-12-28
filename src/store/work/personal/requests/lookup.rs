@@ -74,6 +74,9 @@ pub(super) fn needs_project_clarification(targets: &[Value]) -> bool {
 impl Call<'_> {
     pub(super) fn targets(&self) -> Result<Vec<Value>> {
         let project = self.args["project"].as_str().unwrap_or("").trim();
+        if let Some(target) = plans::manager::goal_target(self, project)? {
+            return Ok(vec![target]);
+        }
         if project.is_empty() {
             let ident = if self.secretary() {
                 self.turn["to"]["identity"].as_str()

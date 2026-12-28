@@ -57,7 +57,7 @@ fn validate(db: &Connection, service: &Service, plan: &Value, b: &Board) -> Resu
         || !authority::permits_dispatch(&m["policy"], project, uid, now_ms())
         || knowledge::uid(db, project)? != uid
         || plan["expected_version"] != b.version
-        || (bound["leader"].is_string() && bound["recipient"] != recipient(db, b)?)
+        || (bound.get("recipient").is_some() && bound["recipient"] != recipient(db, b)?)
     {
         return conflict("dispatch_context_changed");
     }
@@ -102,9 +102,10 @@ pub(super) fn before_root(
         return Ok(None);
     }
     validate(tx, service, plan, b)?;
-    let Some(leader) = &b.leader else {
+    let leader = json!(b.leader);
+    if leader.is_null() && !b.enabled {
         return conflict("missing_leader");
-    };
+    }
     let (item, user) = delegation::frozen(tx, plan)?;
     let m = &plan["_manager"];
     let context = json!({"author":m["agent"],"epoch":m["epoch"],"leader":leader,"user":user,
@@ -117,7 +118,7 @@ pub(super) fn before_root(
                     .receipt
                     .as_ref()
                     .ok_or_else(|| Error::Conflict("missing_manager_reply".into()))?;
-                if receipt["recipient"] != leader.as_str()
+                if receipt["recipient"] != leader
                     || receipt["constraints"] != context["constraints"]
                 {
                     return conflict("manager_context_changed");
@@ -152,7 +153,7 @@ pub(super) fn before_root(
     }
     let job = json!({"context":context,"version":service.version,"ticket":{"operation_id":op,"attempt":attempt}});
     plan["_manager"]["attempt"] = json!(attempt);
-    plan["_manager"]["leader"] = json!(leader);
+    plan["_manager"]["leader"] = leader;
     plan["_manager"]["recipient"] = recipient(tx, b)?;
     save_plan(tx, plan)?;
     Ok(Some(json!({"instance":plan["instance"],"manager_job":job})))
