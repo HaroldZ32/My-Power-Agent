@@ -1,0 +1,43 @@
+# M72–M78 联合验收夹具
+
+在仓库根目录运行。Python 单测仅需本机回环端口。旧库生成另需 Pi 和对应版本的程序及插件。所有工程、身份、编排器和登录源都放入临时目录，禁止传入个人状态库、真实密钥或在线模型地址。
+
+## 单项复跑与首跑留证
+
+[报告入口](../tests/e2e/autonomy_matrix.py)接受 V01–V28 中的一个编号。在 `--` 后传入该项原有命令。每次指定一个尚不存在的报告目录。以下示例中的 `OLD071` 和 `M71_BIN_DIR` 分别指向发行版和 M71 的程序目录。源码构建使用各自工作树的 `target/release`。
+
+```bash
+python3 -B -m unittest discover -s tests/e2e -p '*_test.py'
+cargo test --locked --release --lib store::test_clock
+out=$(mktemp -d)
+python3 -B tests/e2e/autonomy_matrix.py --case V25 --kind baseline \
+  --report "$out/release" --input "v0.7.1" --preconditions "writer 54" \
+  --expected "7 roots, no runs, verified isolated restore" \
+  --evidence tests/e2e/autonomy_legacy.py --uncovered "candidate upgrade" \
+  -- python3 -B tests/e2e/autonomy_legacy.py --legacy-bin-dir "$OLD071"
+python3 -B tests/e2e/autonomy_matrix.py --case V25 --kind baseline \
+  --report "$out/m71" --input "M71" --preconditions "writer 55" \
+  --expected "parked wait, no runs, verified isolated restore" \
+  --evidence tests/e2e/autonomy_legacy.py --uncovered "candidate upgrade" \
+  -- python3 -B tests/e2e/autonomy_legacy.py --legacy-bin-dir "$M71_BIN_DIR"
+```
+
+`--kind` 区分 `baseline`、`rust`、`offline`、`loopback`、`live`。说明字段仅填已脱敏描述或证据位置。报告保存基线、候选提交、工作树状态、责任分支、说明、测量值和退出码。先写 `started.json`，完成后另写 `Vxx.json`。仅有启动记录表示运行中或被打断。脚本失败或计数格式错误会返回非零并保留失败记录。单条命令成功时只记 `script_passed`，整项验收仍待核对。V28 需要未参与实现的人员独立试用真实模型。
+
+每个场景可以在标准输出打印一行 `AUTONOMY ` 后接 JSON。以下字段都可省略，未知数值保留 `null`，实测零次写 `0`。禁止用终端显示行数推算业务结果。命令参数、原始输出和模型上下文不写入报告。
+
+| 字段 | 取数依据 |
+|---|---|
+| `user_actions`、`approvals` | 实际输入与已批准的业务决定，排除准备环境的操作 |
+| `model_requests`、`dispatches` | 宿主收到的 HTTP POST 总数与已核实的业务派发分别计数。一次 Manager 会话可先调用 whoami 再给出答复 |
+| `roots`、`runs`、`notifications` | 已提交的根单、Run 及通知回执 |
+| `intervals` | 同机单调时钟的 `[[start_ns,end_ns], ...]`，附实际尝试归属和事务记录供复核 |
+
+## 复用故障点
+
+- [HostTrace](../tests/e2e/autonomy_lab.py) 在配置好回环服务后用 `with HostTrace(manager) as trace` 挂接。使用 `trace.posts` 核对实发数，`trace.accepted` 统计已认证的回调。`drop_reply=1` 让第一个业务回调完成后断开回复。用 `trace.events()` 按单调时间核对顺序。多工具会话另按实际业务标识统计派发。
+- `Gate.hold()` 在真实任务内发出 `entered` 信号并等待 `release.set()`。测试方应在 `finally` 释放，结束后取 `interval()`。超时使测试失败。不要让屏障替任务执行。
+- `with abort_write(control, "receipts")` 在临时 SQLite 库的独立空闲连接上装入触发器，令目标写事务整体回滚，退出后卸载。另可指定 `UPDATE` 或 `DELETE`。用原请求重试并复查孤儿记录。
+- [测试时钟](../src/store/test_clock.rs) 在同步 Rust 单测内用 `crate::store::test_clock::at(ms, || { ... })` 固定当前线程的存储时间，`advance(Duration::from_secs(72 * 3600))` 可精确推进。离开作用域自动还原。宿主、其他线程和异步定时器仍走真实时间。真实长任务需另行实测。
+
+[旧库生成](../tests/e2e/autonomy_legacy.py)通过旧程序创建重复 READY、草稿、手工挂起、待放行、已取消、项目暂停、有限单目标授权、额度耗尽、已拒与未决决定。M71 额外保留旧工单等待。调用 `capture(lab, old, stack)` 获取停写现场、已校验备份和对照编号。保留临时目录及 `ExitStack` 到候选升级检查结束。回退使用原程序配合原备份，`verify_restore` 仅在隔离目录核对，禁止拿旧程序直接写升级库。候选迁移中断、重复升级、拒绝旧写入及副作用对账仍须分别记录。
