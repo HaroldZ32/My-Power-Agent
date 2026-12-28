@@ -663,7 +663,7 @@ fn cycle_rejection_preserves_existing_locks_and_revocation_requires_human() {
 }
 
 #[test]
-fn delegated_repair_is_scoped_to_epoch_pair_category_and_quota() {
+fn delegated_repair_checks_each_issue_and_stops_after_revocation() {
     let (_f, mut s) = setup();
     automatic(&mut s, "b");
     let link = grant(&mut s, "a", "b");
@@ -681,6 +681,18 @@ fn delegated_repair_is_scoped_to_epoch_pair_category_and_quota() {
         .execute_control(ControlCommand::Work(direct(appointment.clone())))
         .is_err());
     appointment["projects"] = json!(["a", "b"]);
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(appointment.clone())))
+        .is_err());
+    appointment["delegation"]
+        .as_object_mut()
+        .unwrap()
+        .remove("quota");
+    let mut outside = appointment.clone();
+    outside["projects"] = json!(["b"]);
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(outside)))
+        .is_err());
     internal(&mut s, direct(appointment));
     let mut advise = json!({"action":"advise","request_id":"fix","project":"b","text":"review"});
     let cmd = proposal(&mut s, &advise, auth);
@@ -691,12 +703,16 @@ fn delegated_repair_is_scoped_to_epoch_pair_category_and_quota() {
     let v = write(&mut s, "a", report(&link, json!([])));
     advise["request_id"] = json!("fix2");
     let cmd = proposal(&mut s, &advise, command(&v, "authorize"));
-    assert!(s
-        .execute_control(ControlCommand::Work(cmd.clone()))
-        .is_err());
+    let second = internal(&mut s, cmd.clone());
+    assert_eq!(second["status"], "delegated");
+    assert_ne!(result["seq"], second["seq"]);
+    assert_eq!(internal(&mut s, cmd)["seq"], second["seq"]);
+    let v = write(&mut s, "a", report(&link, json!([])));
+    advise["request_id"] = json!("fix3");
+    let cmd = proposal(&mut s, &advise, command(&v, "authorize"));
     internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
     assert!(s.execute_control(ControlCommand::Work(cmd)).is_err());
-    assert_eq!(list(&mut s, "b")["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(list(&mut s, "b")["orders"].as_array().unwrap().len(), 2);
 }
 
 #[test]

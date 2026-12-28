@@ -826,17 +826,7 @@ pub(super) fn apply(
     let v = &delivery.value;
     // A delivery-only message also belongs to this session. It may never
     // inherit a standing permission for an unrelated private conversation.
-    tx.execute(
-        "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
-         VALUES(?,?,?,?,?,0)",
-        params![
-            v["seq"].as_i64(),
-            id,
-            field(r, "session")?,
-            field(v, "message_id")?,
-            e["scope"].to_string(),
-        ],
-    )?;
+    inquiry::record_delivery(tx, r, v)?;
     let first_rec = &e["recipients"][0];
     let step_val = json!({
         "kind": "message",

@@ -672,7 +672,12 @@ impl Review<'_> {
             if needs_leader && !intent.leader {
                 return conflict("missing_leader");
             }
-            let count = intent.count.unwrap_or(1) + usize::from(needs_leader);
+            let count = intent
+                .count
+                .unwrap_or(1)
+                .checked_add(usize::from(needs_leader))
+                .filter(|n| i64::try_from(*n).is_ok())
+                .ok_or_else(|| Error::Request("invalid_member_count".into()))?;
             if count == 0 {
                 return conflict("leader_already_assigned");
             }

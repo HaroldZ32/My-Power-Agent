@@ -68,6 +68,18 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         tr("Transfer", "调入"),
         e["transfer"]
     ));
+    let pages = items(&e["review_pages"]);
+    if !pages.is_empty() {
+        let total = items(&e["people"]).len();
+        let count = pages.len();
+        lines.push(
+            tr(
+                &format!("One approval for all {total} people · {count} review pages"),
+                &format!("一次审批全部 {total} 人 · 分 {count} 页核对"),
+            )
+            .to_owned(),
+        );
+    }
     if e["batch_split"].is_object() {
         let sp = &e["batch_split"];
         lines.push(format!(
@@ -136,7 +148,16 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             ));
         }
     }
-    for p in items(&e["people"]) {
+    let mut ranges = pages.iter().peekable();
+    for (index, p) in items(&e["people"]).iter().enumerate() {
+        if let Some(page) = ranges.next_if(|r| r["first"] == index + 1) {
+            lines.push(format!(
+                "{} {}–{}",
+                tr("People", "人员"),
+                page["first"],
+                page["last"]
+            ));
+        }
         let mode = if p["create"] == true {
             tr("New", "新建")
         } else {

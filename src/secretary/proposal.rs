@@ -78,14 +78,48 @@ fn number(s: &str) -> Option<usize> {
         "七" => Some(7),
         "八" => Some(8),
         "九" => Some(9),
-        "十" => Some(10),
-        "十一" => Some(11),
-        "十二" => Some(12),
-        "十三" => Some(13),
-        "十四" => Some(14),
-        "十五" => Some(15),
-        "十六" => Some(16),
-        v => v.parse().ok(),
+        v => v.parse().ok().or_else(|| chinese_number(v)),
+    }
+}
+
+fn chinese_number(s: &str) -> Option<usize> {
+    let mut total = 0usize;
+    let mut digit = None;
+    let mut last = usize::MAX;
+    let mut zero = false;
+    for ch in s.chars() {
+        let place = match ch {
+            '十' => 10,
+            '百' => 100,
+            '千' => 1000,
+            '万' => 10000,
+            '零' if digit.is_none() && total > 0 && !zero => {
+                zero = true;
+                continue;
+            }
+            _ if digit.is_none() => {
+                let n = "一二三四五六七八九"
+                    .chars()
+                    .position(|d| d == ch)
+                    .map(|i| i + 1)
+                    .or((ch == '两').then_some(2))?;
+                digit = Some(n);
+                continue;
+            }
+            _ => return None,
+        };
+        if place >= last {
+            return None;
+        }
+        let n = digit.take().or((place == 10 && total == 0).then_some(1))?;
+        total += n * place;
+        last = place;
+        zero = false;
+    }
+    match digit {
+        None if total > 0 && !zero => Some(total),
+        Some(d) if total == 0 || zero || last == 10 => Some(total + d),
+        _ => None,
     }
 }
 
@@ -98,7 +132,7 @@ pub(crate) fn count(s: &str) -> Option<usize> {
             continue;
         }
         let start = digits
-            .rfind(|c: char| !c.is_ascii_digit() && !"一二两三四五六七八九十零".contains(c))
+            .rfind(|c: char| !c.is_ascii_digit() && !"一二两三四五六七八九十百千万零".contains(c))
             .map(|i| i + digits[i..].chars().next().unwrap().len_utf8())
             .unwrap_or(0);
         if !digits[start..].is_empty() {
@@ -942,6 +976,21 @@ mod tests {
         ] {
             assert_eq!(parse(raw, false), Turn::Inspect, "{raw}");
         }
+    }
+
+    #[test]
+    fn staffing_counts_are_not_limited_to_sixteen_or_sixty_four() {
+        for (s, n) in [
+            ("另招十七人", 17),
+            ("补二十名成员", 20),
+            ("招六十五位工程师", 65),
+            ("招一百零二人", 102),
+            ("hire 180 agents", 180),
+        ] {
+            assert_eq!(count(s), Some(n), "{s}");
+        }
+        assert_eq!(count("招十十人"), Some(usize::MAX));
+        assert_eq!(count("招一百二人"), Some(usize::MAX));
     }
 
     #[test]

@@ -4872,6 +4872,10 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
     );
     let first = first.unwrap();
     assert_eq!(first, second.unwrap());
+    assert_eq!(first["status"], "confirm");
+    assert_eq!(first["personnel_changes"][0]["agent"], "1");
+    assert_eq!(first["personnel_changes"][1]["agent"], "2");
+    let first=client.secretary(json!({"action":"confirm","approve":true,"operation_id":first["operation_id"],"version":first["version"]})).await.unwrap();
     assert_eq!(first["status"], "done", "{first}");
     assert_eq!(first["steps"].as_array().unwrap().len(), 3);
     assert!(first["order_id"].as_str().unwrap().starts_with("WO-"));

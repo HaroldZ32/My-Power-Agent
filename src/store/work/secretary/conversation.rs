@@ -258,7 +258,7 @@ impl Device {
             "confirm" | "advance" => {
                 let plan = read_plan(tx, req)
                     .map_err(|_| Error::Request("conversation_action_denied".into()))?;
-                if plan["instance"] != self.instance {
+                if plan["instance"] != self.instance || plan["personnel_changes"].is_array() {
                     return deny();
                 }
                 if req["action"] == "confirm" || plan["pending"][0]["action"] == "automatic" {

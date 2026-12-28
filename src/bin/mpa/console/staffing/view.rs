@@ -9,23 +9,20 @@ use ratatui::{
 fn prompt(k: &str) -> &'static str {
     match k {
         "filter" => tr("Find by name or @ID", "按姓名或 @ID 查找"),
-        "people" => tr("People limit · 1–pool size", "人数上限 · 不超过名单"),
-        "calls" => tr("Manager calls · 1–1024", "总经理调用 · 1–1024"),
-        "minutes" => tr("Minutes within this term", "有效分钟数 · 任期内"),
         "id" => tr(
             "New Agent ID · blank for auto",
             "新 Agent 编号 · 留空自动生成",
         ),
-        "target" => tr("Team members · 0–16", "执行成员总数 · 0–16"),
+        "target" => tr("Team members", "执行成员总数"),
         "name" => tr("Display name · blank for auto", "显示姓名 · 留空自动生成"),
-        "batch" => tr("New contacts · 1–16", "新建人数 · 1 至 16"),
+        "batch" => tr("New contacts", "新建人数"),
         "outcome" => tr("Goal text", "目标描述"),
         "acceptance" => tr("How to verify", "验收方法"),
         "paths" => tr(
             "Write paths · commas · blank read-only · . whole copy",
             "写入范围 · 逗号分隔 · 空白只读 · . 整工程副本",
         ),
-        "count" => tr("Members needed · 1–16", "还需成员数 · 1 至 16"),
+        "count" => tr("Members needed", "还需成员数"),
         _ => "",
     }
 }
@@ -587,13 +584,8 @@ impl Panel {
                         );
                     }
                 } else {
-                    lines.push(
-                        tr(
-                            "Only the following project data will be sent. No seats change.",
-                            "发送以下项目资料，不变更席位。",
-                        )
-                        .into(),
-                    );
+                    lines.push(tr("Only the following project data will be sent. Staffing stays unchanged.",
+                        "仅发送以下项目资料，现有任职保持不变。").into());
                     lines.push(v["context"].to_string());
                 }
             }
@@ -706,7 +698,7 @@ impl Panel {
     fn keys(&self) -> &'static str {
         match self.page{
             Page::Delegations=>tr("n New · x Revoke · F5 Reload\n↑↓ Details · ←→ Pages · Esc","n 新委托 · x 撤销 · F5 刷新\n↑↓ 详情 · ←→ 翻页 · Esc"),
-            Page::Team if self.delegating=>tr("m Add · ⌫ Undo · 1–5 Roles\np People · c Calls · t Minutes\nEnter Review · PgDn More · Esc","m 选人 · ⌫ 移除 · 1–5 职位\np 人数 · c 调用 · t 分钟\n回车核对 · PgDn 详情 · Esc"),
+            Page::Team if self.delegating=>tr("m Add · ⌫ Undo · 1–5 Roles\nEnter Review · PgDn More · Esc","m 选人 · ⌫ 移除 · 1–5 职位\n回车核对 · PgDn 详情 · Esc"),
             Page::Receipt if self.delegating=>tr("Enter Audit · ↑↓ Details","回车查看记录 · ↑↓ 详情"),
             Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nM Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nM 配置 n 新建 F5 刷新"),
             Page::Models if self.selecting_member()=>tr("Enter Inherit or customize · d Choose model\nEsc Return to people","回车沿用或自选 · d 指定模型\nEsc 返回人员"),

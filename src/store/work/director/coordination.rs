@@ -42,15 +42,28 @@ fn save(db: &Connection, problem: &str, body: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The daemon owns outstanding review hosts. At startup a reply which
+/// never reached the receipt transaction must be reconciled explicitly.
+/// A subsequent demand has its own independent problem identity.
+pub(in crate::store::work) fn interrupted(db: &Connection) -> Result<()> {
+    db.execute("UPDATE manager_reviews SET body=json_set(body,'$.result',json(?)) WHERE body->>'$.result.status'='reviewing'",
+        [json!({"status":"unavailable","reason":"service_restarted","next":"user_or_leader"}).to_string()])?;
+    Ok(())
+}
+
 fn public(body: &Value) -> Value {
     let mut review = body["result"].clone();
     if review["status"] == "reviewing"
-        && body["deadline_ms"].as_i64().unwrap_or_default() <= now_ms()
+        && body["deadline_ms"]
+            .as_i64()
+            .is_some_and(|end| end <= now_ms())
     {
         review = json!({"status":"unavailable","reason":"timeout","next":"user_or_leader"});
     }
     if review["status"] == "pending"
-        && review["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+        && review
+            .get("expires_ms")
+            .is_some_and(|t| t.as_i64().is_none_or(|end| end <= now_ms()))
     {
         review = json!({"status":"stale","changed":["expired"],"next":"user_or_leader"});
     }
@@ -215,7 +228,7 @@ pub(super) fn handle(
         let at = now_ms();
         let ticket = mint_random_hex(16)?;
         let input = context(&snapshot, row);
-        let mut body = json!({"epoch":m["epoch"],"ticket":ticket,"deadline_ms":at+135_000,"source":input,
+        let mut body = json!({"epoch":m["epoch"],"ticket":ticket,"source":input,
             "result":{"status":"reviewing","next":"user_or_leader"}});
         actions::reserve(tx, m, row, gen, &mut body)?;
         tx.execute(
@@ -237,7 +250,9 @@ pub(super) fn handle(
     let mut outcome = ControlOutcome::plain(Value::Null);
     let mut current = row.clone();
     current["review"] = Value::Null;
-    let result = if body["deadline_ms"].as_i64().unwrap_or_default() <= now_ms()
+    let result = if body["deadline_ms"]
+        .as_i64()
+        .is_some_and(|end| end <= now_ms())
         || gen["error"].is_string()
     {
         json!({"status":"unavailable","reason":gen["error"].as_str().unwrap_or("timeout"),"next":"user_or_leader"})

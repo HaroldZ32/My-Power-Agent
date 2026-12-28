@@ -6,8 +6,16 @@ use super::super::lookup::models_view::{
 };
 use super::*;
 
-const SINGLE_BATCH_CAP: usize = 16;
-const MAX_STAFFING_REQUEST: usize = 64;
+// Group long, scrollable appointment lists for review. This is only a
+// display unit. It never determines how many people the human can approve.
+const REVIEW_ROWS: usize = 16;
+
+// The chat result has one record per person. Do not allocate a Vec directly
+// from an untrusted count. If even empty records cannot fit the protocol,
+// preserve the rest of the request, including names, roles and exclusions.
+const RECEIPT_ROW: &str =
+    r#"{"id":"","name":"","created":true,"role":"","position":null,"profile":null}"#;
+const RECEIPT_CAPACITY: usize = super::super::MAX_TOOL_RESULT_BYTES / RECEIPT_ROW.len();
 
 #[derive(Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -71,7 +79,8 @@ impl Input {
         let n = self
             .count
             .unwrap_or_else(|| (self.names.len() + self.people.len()).max(1));
-        if !(1..=MAX_STAFFING_REQUEST).contains(&n)
+        if n == 0
+            || i64::try_from(n).is_err()
             || self.names.len() + self.people.len() > n
             || !matches!(self.mode.as_str(), "hire" | "transfer" | "fill" | "mixed")
             || self.mode == "mixed" && (self.people.is_empty() || self.people.len() >= n)
@@ -81,7 +90,6 @@ impl Input {
             || self.standalone && self.project.is_some()
             || self.project.is_none()
                 && (self.mode != "hire" || self.leader.is_some() || self.group.is_some())
-            || self.exclude.len() > 64
             || self
                 .names
                 .iter()
@@ -1253,10 +1261,10 @@ fn revalidate_executing_profiles(
 }
 
 fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Option<Value>) {
-    if requested_total <= SINGLE_BATCH_CAP {
+    if requested_total <= RECEIPT_CAPACITY {
         return (raw, requested_total, None);
     }
-    let n = SINGLE_BATCH_CAP;
+    let n = RECEIPT_CAPACITY;
     let max_existing = if raw.mode == "mixed" && raw.leader.as_deref() == Some("first_hire") {
         n - 1
     } else {
@@ -1310,7 +1318,7 @@ fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Op
         "current_batch": n,
         "remaining_count": rem_count,
         "batch_index": 1,
-        "total_batches": requested_total.div_ceil(SINGLE_BATCH_CAP),
+        "total_batches": requested_total.div_ceil(RECEIPT_CAPACITY),
         "remaining_plan": {
             "mode": rem_mode,
             "project": raw.project,
@@ -1329,6 +1337,12 @@ fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Op
             "group": raw.group,
         }
     });
+    if raw.choose_model {
+        split["remaining_plan"]["choose_model"] = json!(true);
+    }
+    if let Some(version) = &raw.choice_list_version {
+        split["remaining_plan"]["choice_list_version"] = json!(version);
+    }
     if raw.standalone {
         split["remaining_plan"]["standalone"] = json!(true);
     }
@@ -1774,6 +1788,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
     let mut effect = json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
         "create":n-existing.len(),"transfer":existing.len()});
+    if n > REVIEW_ROWS {
+        let pages: Vec<_> = (0..n)
+            .step_by(REVIEW_ROWS)
+            .map(|start| json!({"first":start + 1,"last":(start+REVIEW_ROWS).min(n)}))
+            .collect();
+        effect["review_pages"] = json!(pages);
+    }
     if let Some(split) = batch_split {
         effect["batch_split"] = split;
     }
@@ -2007,6 +2028,48 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_batches_keep_every_name_position_identity_and_exclusion() {
+        let n = RECEIPT_CAPACITY * 2 + 3;
+        let people: Vec<_> = (1..=RECEIPT_CAPACITY + 4)
+            .map(|i| format!("agent{i}"))
+            .collect();
+        let names: Vec<_> = (people.len()..n).map(|i| format!("name{i}")).collect();
+        let roles: Vec<_> = (0..n).map(|i| format!("duty{i}")).collect();
+        let mut pending = Input {
+            project: Some("alpha".to_owned()),
+            mode: "mixed".to_owned(),
+            count: Some(n),
+            people: people.clone(),
+            names: names.clone(),
+            positions: roles.clone(),
+            exclude: vec!["8382".to_owned()],
+            candidate_ref: Some("cand-current".to_owned()),
+            choice_list_version: Some("revision".to_owned()),
+            ..Default::default()
+        };
+        let mut assigned = Vec::new();
+        let mut hired = Vec::new();
+        let mut duties = Vec::new();
+        loop {
+            let total = pending.count().unwrap();
+            let (batch, size, split) = split_staffing_batch(pending, total);
+            assert_eq!(batch.count().unwrap(), size);
+            assert_eq!(batch.exclude, ["8382"]);
+            assert_eq!(batch.candidate_ref.as_deref(), Some("cand-current"));
+            assert_eq!(batch.choice_list_version.as_deref(), Some("revision"));
+            assigned.extend(batch.people);
+            hired.extend(batch.names);
+            duties.extend(batch.positions);
+            let Some(split) = split else { break };
+            pending = serde_json::from_value(split["remaining_plan"].clone()).unwrap();
+            assert_eq!(pending.count().unwrap(), total - size);
+        }
+        assert_eq!(people, assigned);
+        assert_eq!(names, hired);
+        assert_eq!(roles, duties);
+    }
 
     fn revised() -> Store {
         let store = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();

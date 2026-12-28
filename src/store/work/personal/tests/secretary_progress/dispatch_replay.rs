@@ -234,7 +234,7 @@ fn denied_item_and_project_without_leader_do_not_block_independent_work() {
         })
         .unwrap();
         let text = if denied {
-            "请给 delta 项目登记两项同名独立成果"
+            "请给 delta 项目登记两项同名独立成果，先给我看方案。"
         } else {
             "请给 omega 项目下单开发搜索。另给 delta 项目下单开发导出"
         };

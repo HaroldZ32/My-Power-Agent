@@ -1113,6 +1113,20 @@ fn delegation(request: Value) -> W {
     W::Secretary { request }
 }
 
+fn accept_team(s: &mut Store, plan: &Value) -> Value {
+    assert_eq!(plan["status"], "confirm", "{plan}");
+    assert_eq!(plan["personnel_changes"][0]["to"], "leader");
+    let change = &plan["personnel_changes"][0];
+    assert!(change["before"].is_null() && change["after"]["identity"].is_string());
+    assert_eq!(change["after"]["role"], "leader");
+    let request = delegation(
+        json!({"action":"confirm","operation_id":plan["operation_id"],"version":plan["version"],"approve":true}),
+    );
+    let accepted = internal(s, request.clone());
+    assert_eq!(internal(s, request), accepted);
+    accepted
+}
+
 fn step(plan: &Value) -> W {
     delegation(
         json!({"action":"advance","operation_id":plan["operation_id"],"step":plan["next"]["id"]}),
@@ -1144,7 +1158,9 @@ fn secretary_commits_team_and_goal_separately_and_rechecks_version_after_restart
     let request = delegation(
         json!({"action":"send","request_id":"take","text":"接管 app，让团队补登录测试"}),
     );
-    let first = internal(&mut s, request.clone());
+    let pending = internal(&mut s, request.clone());
+    assert_eq!(internal(&mut s, step(&pending)), pending);
+    let first = accept_team(&mut s, &pending);
     let second = internal(&mut s, step(&first));
     assert_eq!(second["next"]["action"], "create");
     assert_eq!(second["steps"][0]["receipt"]["leader"], "81");
@@ -1648,3 +1664,6 @@ fn a_structured_member_wait_is_bound_to_the_current_claim() {
     assert_eq!(resumed["order"]["questions"][0]["answer"], "CSV\nJSON");
     assert_eq!(resumed["order"]["questions"][0]["answered_by"], "1");
 }
+
+#[path = "work_queue/secretary_dispatch.rs"]
+mod secretary_dispatch;

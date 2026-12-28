@@ -255,8 +255,6 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 "contact",
                 "watch",
                 "meeting_technical",
-                "advice_calls",
-                "advice_per_matter",
                 "delegation",
             ],
         )?;
@@ -266,46 +264,31 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 Err(p) => return Ok(p),
             };
         ref_diff = diff;
-        let renewal = old["agent"] == person["id"]
-            && old["policy"]["expires_ms"]
-                .as_i64()
-                .is_some_and(|v| v > now_ms());
         let policy = &old["policy"];
-        let expires = match (a.get("days"), a.get("until")) {
+        let renewal =
+            old["agent"] == person["id"] && director::authority::in_term(policy, now_ms());
+        match (a.get("days"), a.get("until")) {
             (Some(n), None) => {
-                let count = integer(Some(n), 1, 3650, "invalid_expiry")?;
-                call.turn["created_ms"]
-                    .as_i64()
-                    .ok_or_else(|| Error::Request("missing_start_time".into()))?
-                    + count * 86_400_000
+                let days = integer(Some(n), 1, i64::MAX, "invalid_expiry")?;
+                let expiry = days
+                    .checked_mul(86_400_000)
+                    .and_then(|ms| call.turn["created_ms"].as_i64()?.checked_add(ms))
+                    .ok_or_else(|| Error::Request("invalid_expiry".into()))?;
+                req["expires_ms"] = json!(expiry);
             }
             (None, Some(_)) => {
                 let day = field(a, "until")?;
                 let expiry:Option<i64>=db.query_row("SELECT CASE WHEN length(?1)=10 AND date(?1,'+0 days')=?1 THEN unixepoch(?1||' 23:59:59','utc')*1000 END",[day],|row|row.get(0))?;
-                expiry.ok_or_else(|| Error::Request("invalid_expiry".into()))?
+                req["expires_ms"] =
+                    json!(expiry.ok_or_else(|| Error::Request("invalid_expiry".into()))?);
             }
-            (None, None) if renewal => policy["expires_ms"].as_i64().unwrap_or_default(),
-            (None, None) => {
-                return clarify(
-                    "Term? · 请选择总经理任期",
-                    vec![
-                        "7 days · 7 天".into(),
-                        "30 days · 30 天".into(),
-                        "90 days · 90 天".into(),
-                    ],
-                )
-            }
+            (None, None) => {}
             _ => return invalid("ambiguous_expiry"),
-        };
-        req["expires_ms"] = json!(expires);
+        }
         req["agent"] = person["id"].clone();
         if let Some(projects) = a.get("projects") {
-            let list = projects
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| Error::Request("projects_required".into()))?;
-            if list.len() > 32 {
-                return invalid("narrow_project_reference");
+            if projects.as_array().is_none_or(Vec::is_empty) {
+                return invalid("projects_required");
             }
             req["projects"] = projects.clone();
         } else if renewal {
@@ -331,17 +314,6 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             if let Some(value) = a.get(k).or_else(|| policy.get(k).filter(|_| renewal)) {
                 req[k] = value.clone()
             }
-        }
-        // Only a fresh, visibly reviewed appointment offers a new allowance.
-        // Changing scope or renewing a term must not silently refill it.
-        if a.get("advice_calls").is_some() || a.get("advice_per_matter").is_some() {
-            for key in ["advice_calls", "advice_per_matter"] {
-                if let Some(v) = a.get(key) {
-                    req[key] = v.clone();
-                }
-            }
-        } else if !renewal && req["level"] != 0 {
-            req["advice_per_matter"] = json!(true);
         }
         if req["level"] != 3 && a.get("delegation").is_some() {
             return invalid("unexpected_delegation");
@@ -645,12 +617,7 @@ fn preview_staffing_delegation(
             }
             "manager_not_authorized" => Ok(Preview::Unavailable("manager_not_authorized")),
             "missing_leader" => Ok(Preview::Unavailable("missing_leader")),
-            "invalid_delegation_expiry" => Ok(Preview::Unavailable("invalid_delegation_expiry")),
             "invalid_delegation_pool" => Ok(Preview::Unavailable("invalid_delegation_pool")),
-            "invalid_delegation_capacity" => {
-                Ok(Preview::Unavailable("invalid_delegation_capacity"))
-            }
-            "invalid_delegation_budget" => Ok(Preview::Unavailable("invalid_delegation_budget")),
             "invalid_delegation_role" => Ok(Preview::Unavailable("invalid_delegation_role")),
             "only_idle_workers_may_be_delegated" | "staffing_person_unavailable" => {
                 Ok(Preview::Unavailable("only_idle_workers_may_be_delegated"))
@@ -670,19 +637,7 @@ fn preview_staffing_delegation(
         "staffing_delegate" => {
             models::check_fields(
                 a,
-                &[
-                    "action",
-                    "project",
-                    "people",
-                    "roles",
-                    "max_people",
-                    "max_calls",
-                    "minutes",
-                    "days",
-                    "until",
-                    "harness",
-                    "profile",
-                ],
+                &["action", "project", "people", "roles", "harness", "profile"],
             )?;
             if p.status != "active" || !p.members.is_empty() || migration_pending(db, &name)? {
                 return Ok(Preview::Unavailable(
@@ -698,49 +653,18 @@ fn preview_staffing_delegation(
                 None => return Ok(Preview::Unavailable("manager_not_authorized")),
             };
             let mgr_epoch = mgr["epoch"].as_i64().unwrap_or(0);
-            let mgr_expires = mgr["policy"]["expires_ms"].as_i64().unwrap_or(0);
             let mgr_level = mgr["policy"]["level"].as_i64().unwrap_or(0);
-            if mgr_expires <= now_ms()
+            if !director::authority::in_term(&mgr["policy"], now_ms())
                 || mgr["policy"]["projects"][&name].as_str() != Some(uid.as_str())
-                || mgr_level < 1
+                || !matches!(mgr_level, 1 | 2)
             {
                 return Ok(Preview::Unavailable("manager_not_authorized"));
-            }
-
-            let base_ms = call.turn["created_ms"]
-                .as_i64()
-                .ok_or_else(|| Error::Request("missing_start_time".into()))?;
-            let term_specs = usize::from(a.get("minutes").is_some_and(|v| !v.is_null()))
-                + usize::from(a.get("days").is_some_and(|v| !v.is_null()))
-                + usize::from(a.get("until").is_some_and(|v| !v.is_null()));
-            if term_specs > 1 {
-                return invalid("ambiguous_expiry");
-            }
-            let deadline_ms = if let Some(mins) = a.get("minutes").filter(|v| !v.is_null()) {
-                let m = integer(Some(mins), 1, 525_600, "invalid_delegation_expiry")?;
-                base_ms.saturating_add(m * 60_000)
-            } else if let Some(days) = a.get("days").filter(|v| !v.is_null()) {
-                let d = integer(Some(days), 1, 3650, "invalid_delegation_expiry")?;
-                base_ms.saturating_add(d * 86_400_000)
-            } else if a.get("until").is_some_and(|v| !v.is_null()) {
-                let day = field(a, "until")?;
-                let expiry: Option<i64> = db.query_row(
-                    "SELECT CASE WHEN length(?1)=10 AND date(?1,'+0 days')=?1 THEN unixepoch(?1||' 23:59:59','utc')*1000 END",
-                    [day],
-                    |row| row.get(0),
-                )?;
-                expiry.ok_or_else(|| Error::Request("invalid_delegation_expiry".into()))?
-            } else {
-                base_ms.saturating_add(60 * 60_000).min(mgr_expires)
-            };
-            if deadline_ms <= now_ms() || deadline_ms > mgr_expires {
-                return Ok(Preview::Unavailable("invalid_delegation_expiry"));
             }
 
             let raw_people = a
                 .get("people")
                 .and_then(Value::as_array)
-                .filter(|arr| !arr.is_empty() && arr.len() <= 64)
+                .filter(|arr| !arr.is_empty())
                 .ok_or_else(|| Error::Request("invalid_delegation_pool".into()))?;
             let directory = roster(db, None)?;
             let models_dir = models::list(db, models::version(db)?)?;
@@ -821,29 +745,12 @@ fn preview_staffing_delegation(
                 None => vec!["member".to_owned()],
             };
 
-            let max_people = match a.get("max_people").filter(|v| !v.is_null()) {
-                Some(v) => integer(
-                    Some(v),
-                    1,
-                    pool_reqs.len() as i64,
-                    "invalid_delegation_capacity",
-                )?,
-                None => pool_reqs.len() as i64,
-            };
-            let max_calls = match a.get("max_calls").filter(|v| !v.is_null()) {
-                Some(v) => integer(Some(v), 1, 1024, "invalid_delegation_budget")?,
-                None => (max_people * 2).clamp(1, 16),
-            };
-
             let plan = json!({
                 "kind": "delegate",
                 "agent": mgr_agent,
                 "epoch": mgr_epoch,
                 "roles": roles,
                 "pool": pool_reqs,
-                "max_people": max_people,
-                "max_calls": max_calls,
-                "deadline_ms": deadline_ms,
             });
             let preview_out = match dry_run(db, || {
                 secretary::staffing_preview_conn(
@@ -886,9 +793,7 @@ fn preview_staffing_delegation(
                     "leader": clean_preview["leader"],
                     "roles": clean_preview["roles"],
                     "pool": clean_preview["pool"],
-                    "max_people": max_people,
-                    "max_calls": max_calls,
-                    "deadline_ms": deadline_ms,
+                    "review_required":true,
                     "policy_version": clean_preview["policy_version"],
                 },
                 "execution_impact": {
@@ -973,9 +878,7 @@ fn preview_staffing_delegation(
                     "delegation_id": del_id,
                     "manager": preview_out["agent"],
                     "epoch": preview_out["epoch"],
-                    "calls_used": preview_out["calls_used"],
-                    "people_used": preview_out["people_used"],
-                    "added": preview_out["added"],
+                    "review_required":true,
                 },
                 "execution_impact": {
                     "may_start_work": false,
@@ -1229,7 +1132,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             if let Some(raw_transfers) = a.get("transfers").filter(|v| !v.is_null()) {
                 let list = raw_transfers
                     .as_array()
-                    .filter(|l| l.len() <= 64)
+                    .filter(|l| l.len() <= b.orders.len())
                     .ok_or_else(|| Error::Request("invalid_leader_transfers".into()))?;
                 let mut seen_orders = BTreeSet::new();
                 for entry in list {
@@ -1478,9 +1381,7 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
             "need_id": e["shortage"]["need_id"],
             "epoch": outcome.value["epoch"],
             "version": outcome.value["version"],
-            "expires_ms": outcome.value["deadline_ms"],
-            "max_people": outcome.value["max_people"],
-            "max_calls": outcome.value["max_calls"],
+            "review_required":outcome.value["review_required"],
             "count": entries(&e["people"]).len(),
             "created_profiles": 0,
             "after_run": 0,

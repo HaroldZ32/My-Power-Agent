@@ -352,7 +352,7 @@ def appointments():
         manager = SPARES[0]
         cases = [
             ("appoint", "让 Seat9013 当总经理，管 atlas 到 2098 年 7 月 1 日，只给建议，授权咨询 4 次",
-             dict(person=manager, projects=[PROJECT], level=1, until="2098-07-01", advice_calls=4)),
+             dict(person=manager, projects=[PROJECT], level=1, until="2098-07-01")),
             ("dismiss", "解除总经理职务", {}),
             ("leader", "atlas 负责人换成 Seat9012", dict(project=PROJECT, person=MEMBER)),
             ("rename", "Seat9012 改名为 Rowan", dict(person=MEMBER, name="Rowan")),
@@ -367,7 +367,7 @@ def appointments():
             if action == "appoint":
                 expires = int(datetime(2098, 7, 1, 23, 59, 59, tzinfo=timezone.utc).timestamp()) * 1000
                 ref = manual.api("director", action=action, level=1, agent=manager, epoch=0,
-                                 projects=[PROJECT], expires_ms=expires, advice_calls=4)
+                                 projects=[PROJECT], expires_ms=expires)
                 assert result["epoch"] == ref["epoch"] == 1 and result["expires_ms"] == expires
                 assert result["agent"] == manager
             elif action == "dismiss":

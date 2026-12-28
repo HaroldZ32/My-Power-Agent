@@ -664,7 +664,7 @@ async function createAndBindSession({
 
   const entry = {
     interactive: interactive === true && effectiveRole === "captain" &&
-      ["personal", "personal_secretary"].includes(initState.channelEnv.MPA_PROJECT_ROLE),
+      ["personal", "personal_secretary", "personal_dispatch"].includes(initState.channelEnv.MPA_PROJECT_ROLE),
     calls: new Set(),
     ui: new Map(),
     sessionId,

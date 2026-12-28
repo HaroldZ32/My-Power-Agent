@@ -5,6 +5,7 @@
 //! from actionable user delegations. Operates strictly on the authenticated
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
+mod dispatch;
 pub(super) mod investigation;
 pub(super) mod scoped;
 
@@ -99,7 +100,11 @@ pub(super) fn split_quoted_spans(raw: &str) -> (String, Vec<String>) {
 }
 
 fn split_clauses(s: &str) -> Vec<String> {
-    s.split(['，', ',', '。', '；', ';', '！', '!', '\n'])
+    // Preserve dots inside project names and paths. An English sentence
+    // such as “Do not edit files.” limits its own target, not the project
+    // named by the preceding investigation request.
+    s.replace(". ", "\n")
+        .split(['，', ',', '。', '；', ';', '！', '!', '\n'])
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_lowercase)
@@ -865,33 +870,57 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
+// A bare "no response" can be a fault report. Only treat it as a
+// delivery instruction when it stands alone or explicitly declines a reply.
+fn declines_reply(clause: &str) -> bool {
+    let clause = clause.trim();
+    let clause = clause.strip_prefix("please ").unwrap_or(clause);
+    ["no reply", "no response"].iter().any(|phrase| {
+        clause.match_indices(phrase).any(|(at, _)| {
+            let before = clause[..at].trim_end();
+            let rest = clause[at + phrase.len()..].trim_start();
+            if before.is_empty() && matches!(rest, "" | "please") {
+                return true;
+            }
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            matches!(
+                rest,
+                "needed" | "necessary" | "required" | "wanted" | "expected"
+            )
+        })
+    })
+}
+
 fn text_holds_reply(lower: &str) -> bool {
-    has_any(
-        lower,
-        &[
-            "仅投递",
-            "只投递",
-            "不要回复",
-            "不必回复",
-            "不用回复",
-            "别回复",
-            "无需回复",
-            "不需要回复",
-            // Respect an explicit refusal saved under an older client too.
-            "不要付费回复",
-            "别开付费回复",
-            "不授权回复",
-            "不用立即回复",
-            "delivery only",
-            "no reply",
-            "no response",
-            "do not reply",
-            "don't reply",
-            "without reply",
-            "no paid reply",
-            "without paid reply",
-        ],
-    )
+    lower
+        .split(['，', ',', '。', '.', '；', ';', '！', '!', '\n', '—', '–'])
+        .any(declines_reply)
+        || has_any(
+            lower,
+            &[
+                "仅投递",
+                "只投递",
+                "不要回复",
+                "不必回复",
+                "不用回复",
+                "别回复",
+                "无需回复",
+                "不需要回复",
+                // Respect an explicit refusal saved under an older client too.
+                "不要付费回复",
+                "别开付费回复",
+                "不授权回复",
+                "不用立即回复",
+                "delivery only",
+                "do not reply",
+                "don't reply",
+                "do not respond",
+                "don't respond",
+                "without reply",
+                "no paid reply",
+                "without paid reply",
+            ],
+        )
 }
 
 fn clause_has_target_negation(clause: &str) -> bool {
@@ -1226,148 +1255,28 @@ fn asks_for_explanation(turn: &Value) -> bool {
 /// A business lookup, a quote or a draft offered for review does not
 /// delegate a write. Look only at the authenticated human's own words.
 pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
-    if turn["source"] != "local_human_composer"
-        || asks_for_explanation(turn)
-        || turn_holds_execution(turn)
-        || turn_holds_reply(turn)
-        || check_turn_allows_write_proposal(turn).is_some()
+    !asks_for_explanation(turn) && dispatch::permitted(turn, kind)
+}
+
+pub(in crate::store::work) fn workbench_instruction(raw: &str) -> String {
+    split_quoted_spans(raw).0
+}
+
+/// The compatibility parser has already recognized an imperative. Keep
+/// the same restrictions as a personal handoff, including a held order.
+pub(in crate::store::work) fn workbench_constraints(raw: &str, args: &Value) -> Option<Value> {
+    let turn = json!({"source":"local_human_composer","prompt":raw});
+    let readonly = investigation::read_only(&turn);
+    if asks_for_explanation(&turn)
+        || (check_turn_allows_write_proposal(&turn).is_some()
+            && !(readonly && investigation::permits_review(raw)))
     {
-        return false;
+        return None;
     }
-    let (outer, _) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
-    let lower = outer.to_lowercase();
-    if kind == "goal" {
-        // The goal tool expresses the interpretation. Authority still
-        // requires a human directive anchored to this project by the caller.
-        // A quoted request, a request for advice, or a conditional question
-        // does not become a delegation by naming a project.
-        if has_evaluation(&lower)
-            || asks_for_opinion(&lower)
-            || has_deliberative_terms(&lower)
-            || has_any(
-                &lower,
-                &[
-                    "审批后",
-                    "确认后",
-                    "先给我",
-                    "先让我",
-                    "等我",
-                    "可行性",
-                    "只看",
-                    "只是问",
-                    "review first",
-                    "after approval",
-                    "once confirmed",
-                    "just asking",
-                ],
-            )
-        {
-            return false;
-        }
-        return split_clauses(&lower).iter().any(|c| {
-            !clause_has_target_negation(c)
-                && !clause_has_explicit_hold(c)
-                && !clause_has_meta_discussion(c)
-                && !has_any(
-                    c,
-                    &[
-                        "进度如何",
-                        "进展如何",
-                        "查一下",
-                        "告诉我",
-                        "汇报一下",
-                        "说一下",
-                        "谁负责",
-                        "有哪些",
-                        "什么情况",
-                        "什么时候",
-                        "tell me",
-                        "show me",
-                        "what is",
-                        "what's",
-                        "how is",
-                        "who is",
-                        "status of",
-                    ],
-                )
-                && (clause_has_positive_delegation(c)
-                    || has_any(
-                        c,
-                        &[
-                            "给",
-                            "把",
-                            "让",
-                            "请",
-                            "帮我",
-                            "麻烦",
-                            "please ",
-                            "could you ",
-                            "can you ",
-                            "i want ",
-                        ],
-                    ))
-        });
-    }
-    if lower.contains(['?', '？'])
-        || has_any(
-            &lower,
-            &[
-                "秘书",
-                "先给我",
-                "先让我",
-                "等我",
-                "审批",
-                "确认后",
-                "只看",
-                "建议",
-                "方案",
-                "看看",
-                "查一下",
-                "secretary",
-                "approval",
-                "confirm",
-                "suggest",
-                "propose",
-                "show me",
-                "review first",
-            ],
-        )
-    {
-        return false;
-    }
-    let verbs: &[&str] = match kind {
-        "staffing" => &[
-            "调入",
-            "调配",
-            "调一",
-            "调两",
-            "调个",
-            "调人",
-            "调来",
-            "派一",
-            "派个",
-            "派两",
-            "增派",
-            "补一",
-            "补个",
-            "补充人手",
-            "调派",
-            "transfer ",
-            "assign an idle",
-            "assign a free",
-            "staff ",
-        ],
-        "order" => &[
-            "拆分", "拆出", "拆一", "改派", "转派", "指派", "分配", "安排", "派给", "assign ",
-            "create ", "split ",
-        ],
-        _ => return false,
-    };
-    split_clauses(&lower).iter().any(|clause| {
-        !clause_has_target_negation(clause)
-            && !clause_has_explicit_hold(clause)
-            && has_any(clause, verbs)
-    })
+    let mut constraints =
+        super::dispatch_brief::constraints(args, readonly, turn_holds_execution(&turn));
+    constraints["no_reply"] = json!(turn_holds_reply(&turn));
+    Some(constraints)
 }
 
 pub(super) fn requests_leadership(turn: &Value) -> bool {
@@ -1877,6 +1786,54 @@ mod tests {
         ] {
             turn["prompt"] = json!(text);
             assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fault_reports_are_distinct_from_instructions_to_withhold_replies() {
+        for tool in ["chat_message", "chat_inquiry"] {
+            let check = |text: &str| {
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":text}),
+                    tool,
+                    &json!({"immediate":true}),
+                    None,
+                )
+            };
+            assert_eq!(
+                check("The API gives no response; ask the leader for an immediate update"),
+                None
+            );
+            assert_eq!(
+                check("Send this to the leader, no reply required."),
+                Some(TurnDisposition::ExplicitHold)
+            );
+        }
+        for text in [
+            "The API gives no response; ask the leader for an immediate update",
+            "No reply from the server. Ask the leader for an update",
+            "There was no reply, please have the leader investigate",
+            "No response yet, ask for a reply",
+            "The API gave no response",
+            "Ask about the no reply policy",
+        ] {
+            assert!(!turn_holds_reply(&json!({"prompt":text})), "{text}");
+            assert!(
+                !turn_holds_reply(
+                    &json!({"prompt":"Ask the leader","continuation":{"change":text}})
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "Ask the leader, no response needed.",
+            "Forward the update no reply required.",
+            "Please no reply",
+            "Notify the leader — no response",
+            "The service gave no reply. Do not reply.",
+            "转达给负责人，不用回复。",
+        ] {
+            assert!(turn_holds_reply(&json!({"prompt":text})), "{text}");
         }
     }
 
