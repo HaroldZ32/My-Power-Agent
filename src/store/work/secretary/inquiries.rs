@@ -84,7 +84,7 @@ pub(super) fn handle(tx: &Transaction<'_>, r: &Value, capacity: i64) -> Result<C
     if preview {
         return Ok(ControlOutcome::plain(
             json!({"status":"review","review_id":review,"source":observed,
-            "question":question,"may_charge":true}),
+            "question":question}),
         ));
     }
     if r["confirm"] != true || r["review_id"] != review {

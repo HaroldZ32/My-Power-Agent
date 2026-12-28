@@ -66,11 +66,11 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         lines.push(tr("Current access", "当前授权范围").into());
         fields(lines, &e["relation"]);
     }
-    if e["execution_impact"]["may_trigger_paid_runs"] == true {
+    if e["execution_impact"]["may_start_work"] == true {
         lines.push(
             tr(
-                "Current scheduling may start paid runs. Cost unknown.",
-                "已有调度可能触发付费运行，费用未知。",
+                "Current scheduling may start work.",
+                "已有调度可能启动工作。",
             )
             .into(),
         );

@@ -69,14 +69,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     ));
 
     if audience == "project" {
-        if e["execution_impact"]["may_trigger_paid_runs"] == true {
-            lines.push(
-                tr(
-                    "Wakes resident leader host · may incur charges · price unknown",
-                    "唤醒常驻负责人宿主 · 可能产生运行费用 · 金额未知",
-                )
-                .into(),
-            );
+        if e["execution_impact"]["may_start_work"] == true {
+            lines.push(tr("Wakes resident leader host", "唤醒常驻负责人宿主").into());
         } else {
             lines.push(
                 tr(
@@ -90,7 +84,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         let seat = &e["scope"]["seat"];
         lines.push(format!(
             "{} · {} · {} · {}",
-            tr("Up to one paid reply", "最多一次付费回复"),
+            tr("Allow a reply to this message", "允许回复这条消息"),
             label(&seat["harness"]),
             label(&e["account"]),
             seat["model"]
@@ -98,23 +92,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 .map(view::visible)
                 .unwrap_or_else(|| tr("Default model", "默认模型").to_owned()),
         ));
-        lines.push(format!(
-            "{} {} · {}",
-            tr("Valid until", "有效期至"),
-            conversation::time_label(e["deadline_ms"].as_i64().unwrap_or_default()),
-            tr(
-                "Price unknown · /revoke cancels unstarted reply grant",
-                "金额未知 · /revoke 可撤销未启动的回复许可"
-            ),
-        ));
-    } else {
         lines.push(
             tr(
-                "Delivery only · no paid reply authorization",
-                "仅投递 · 不授权付费回复",
+                "Current session only · /revoke withdraws this permission",
+                "仅当前会话有效 · /revoke 可撤销回复许可",
             )
             .into(),
         );
+    } else {
+        lines.push(tr("Delivery only · no reply permission", "仅投递 · 不授权回复").into());
     }
 
     lines.push(
@@ -158,11 +144,11 @@ pub(super) fn receipt(item: &Value) -> String {
             tr("Delivered direct message", "私信已投递"),
             if item["immediate"] == true {
                 tr(
-                    "1 reply run authorized · awaiting reply",
-                    "已授权单次回复 · 待对方回复",
+                    "Reply allowed · awaiting reply",
+                    "已允许回复这条消息 · 待对方回复",
                 )
             } else {
-                tr("delivery only · no reply run", "仅投递 · 未授权付费回复")
+                tr("delivery only · no reply run", "仅投递 · 未授权回复")
             },
             tr("Message", "消息"),
             label(&item["message_id"]),

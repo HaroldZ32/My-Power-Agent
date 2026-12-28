@@ -105,8 +105,8 @@
 |---|---|---|---|---|
 | O47 | 快照正式版本查询与恢复（`version.list` / `version.get` / `version.restore`） | `/api/v1/projects/{name}/work`、`/api/v1/snapshots` | 已接入（M68 E1，`chat_lookup(view="versions")` / `chat_project(action="version_restore")`） | 追加带 `VersionProof` 的新头修订恢复指定正式版，要求看板空闲且无在途运行 |
 | O48 | 项目常设增员委托与缺人裁决（`delegate` / `delegate.stop` / `delegations`） | `/api/v1/secretary`、TUI `/delegate` | 已接入（M68 E2，`chat_lookup(view="delegations")` / `chat_assignment`） | 需有效总经理覆盖该工程，绑定人选池、岗位、人数、调用数和截止期 |
-| O49 | 私信收件箱与多轮自动回复策略（`/dm` `inbox` / `policy.set` / `policy.revoke`） | `/api/v1/direct`、TUI `/dm` | **权限排除**（外发单条归 O35） | 按[权限边界](plan-m64-m70.zh-CN.md#access)，他人一对一私信正文不进秘书上下文；用户明确指定收件人的外发与单次付费回复归 O35 |
-| O50 | 个人对话轮次预算与即时撤权（`personal.budget` / `personal.revoke`） | `/api/v1/secretary`、首页 `/budget` 与 `/revoke` | **本机直控边界** | 属于对秘书模型自身的付费熔断与 15 分钟读许可即时吊销开关，在首页输入框直接本机执行，禁止秘书自批提额 |
+| O49 | 私信收件箱与多轮自动回复策略（`/dm` `inbox` / `policy.set` / `policy.revoke`） | `/api/v1/direct`、TUI `/dm` | **权限排除**（外发单条归 O35） | 按[权限边界](plan-m64-m70.zh-CN.md#access)，他人一对一私信正文不进秘书上下文；用户明确指定收件人的外发与该消息的回复许可归 O35 |
+| O50 | 个人对话即时撤权（`personal.revoke`） | `/api/v1/secretary`、首页 `/revoke` | **本机直控边界** | 本人在首页直接结束当前会话授权，秘书无法代替本人授权或恢复授权 |
 | O51 | 配对设备令牌签发与解绑（`pair` / `unpair` / `conversation.devices`） | `/api/v1/director`、`/api/v1/secretary` | **凭据排除** | `pair` 签发一次性 Bearer 令牌秘密，按 `#access` 禁止令牌与凭据进入模型提示、工具返回或审批明文 |
 | O52 | 席位私有技能挂载（`director` `share_skill` / `remove_skill`） | `/api/v1/director`（`work_skills`） | **Memory/Skill 排除** | 耦合单 Agent 私有 MemOS `skill_*` 存储，与通用 Memory 管理一并排除 |
 | O53 | 底层快照存储切换与垃圾回收（`Op::Migration` / `Op::Pin` / `Op::Collect`） | `/api/v1/snapshots`（仅本机 UDS） | **存储运维排除** | 底层对象库格式迁移与保留期 GC 运维，不属于日常对话业务 |
@@ -124,10 +124,10 @@
 |---|---|---|---|
 | 组织与工程默认（`model_defaults`） | `scope`（全局 / 工程 `uid`）、`role`（全局空 / `leader` / `member`）、`harness`、`profile_id`、`revision` | **可见 · 可拟改** | `显式席位` → `席位偏好`（非 `inherit`）→ `工程角色默认` → `全局宿主默认` → `宿主内置默认`。影响后续新入组与重置继承的席位，下次领取运行生效 |
 | 共享模型实例（`model_profiles`） | `profile_id`、`revision`、`name`、`harness`、`model`、`effort`、`disabled`、`references`、`version` | **可见 · 可拟改** | 编辑生成 `revision+1`，固定旧修订的席位保持原修订；`disable` 阻断全部修订；`references` 非空时拦截删除 |
-| 账号来源（`SourceInfo` / `SourceRef`） | `alias`（或 `host login`）、`harness`、`kind`、`available` | **仅脱敏可见 · 按别名可拟改** | 选择计费/登录来源，下次运行或新会话生效；底层 32 位 `source_id` 与目录不暴露给模型 |
+| 账号来源（`SourceInfo` / `SourceRef`） | `alias`（或 `host login`）、`harness`、`kind`、`available` | **仅脱敏可见 · 按别名可拟改** | 选择登录来源，下次运行或新会话生效；底层 32 位 `source_id` 与目录不暴露给模型 |
 | 私密凭据源文件（`model-sources/`） | 本地导入路径、`auth.json`、`config.toml`、`.credentials.yaml`、OAuth 令牌、API Key、私有 Base URL | **仅本机输入 / 不可见** | 仅通过本机 `mpa models source import` 离线导入（`0600`），永不进入提示词、候选、回执或备份包 |
 | 个人聊天配置（`chat_profiles`） | 组织聊天默认（`scope="organization"`）、成员个人绑定（`scope=identity`）、`origin`、`binding`、`version` | **可见 · 可拟改** | `成员个人绑定` → `组织聊天默认`（**秘书显式排除**，不继承组织聊天默认，亦不影响工程运行）。下一轮个人对话生效并轮换 `chat_sessions` |
-| 对话预算与会话（`chat_budgets` / `chat_sessions`） | `turns`、`started`、`remaining`；会话令牌与其他联系人对话原文 | 预算对本人**可见**（`/budget` `/revoke` 本机直控）；他人会话与原始令牌**不可见** | 秘书仅能检索自身 `identity` 的脱敏历史（受限回复保留 `reply_withheld` 引用），禁止跨联系人读取 |
+| 对话会话（`chat_sessions`） | 会话令牌与其他联系人对话原文 | 本人可以在当前会话直接撤权。其他会话及原始令牌不可见 | 秘书仅能检索自身 `identity` 的脱敏历史（受限回复保留 `reply_withheld` 引用），禁止跨联系人读取 |
 | 服务角色（`secretary_service` / `role_observations`） | `role`（`secretary` / `manager`）、`harness`、`model`、`effort`、`profile_id`、`revision`、`timezone`；当前任期实测 `actual`、`effort_status`、`observed_ms` | 配置**可见 · 可拟改**；实测事实**只读可见** | 服务角色无默认继承链。修改服务模型设 `after_session=true`，**下一次服务会话**生效，不中断当前审批轮 |
 
 ## 每个动作的验收记录

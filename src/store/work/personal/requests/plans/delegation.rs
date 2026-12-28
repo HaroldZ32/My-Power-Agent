@@ -5,6 +5,7 @@ use super::*;
 use crate::store::dispatch::{self, Action, FrozenItem, Item, Source};
 
 mod items;
+pub(super) use items::shadowed;
 pub(super) use items::{chosen, clarify_alias, joint_brief};
 
 fn write<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -70,6 +71,72 @@ fn frozen(call: &Call<'_>, name: &str, uid: &str) -> Result<(String, Vec<FrozenI
         }
         Ok((id, list))
     })
+}
+
+fn recorded(call: &Call<'_>) -> Result<Option<String>> {
+    let origin = source(call)?;
+    Ok(call
+        .db
+        .query_row(
+            "SELECT id FROM dispatch_sources WHERE issuer=? AND device=? AND request=?
+         AND audience=? AND session=? AND original=? AND sealed=1",
+            params![
+                origin.issuer,
+                origin.device,
+                origin.request,
+                origin.audience,
+                origin.session,
+                origin.original
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+/// Check the same per-item restrictions at preview, launch and commit.
+/// Before the first review this is a read-only projection. Only an accepted
+/// plan can seal the source. Never accept the model's copy of a restriction.
+pub(super) fn scoped_turn(
+    call: &Call<'_>,
+    target: Option<&(String, String)>,
+) -> Result<Option<Value>> {
+    let Some((name, uid)) = target.filter(|_| create(call)) else {
+        return Ok(None);
+    };
+    let items = if let Some(id) = recorded(call)? {
+        dispatch::items(call.db, &id)?
+    } else {
+        items::identify(call, name, uid)?
+    };
+    if items.len() < 2 {
+        return Ok(None);
+    }
+    let Some(selected) = select(&items, uid, call.args)? else {
+        return Ok(None);
+    };
+    let mut turn = call.turn.clone();
+    turn["dispatch_constraints"] = selected.constraints.clone();
+    turn["dispatch_evidence"] = json!(prompt_text(&selected.evidence)?);
+    Ok(Some(turn))
+}
+
+pub(super) fn constrain(db: &Connection, turn: &mut Value, effect: &Value) -> Result<()> {
+    if !effect["dispatch_item"].is_object() {
+        return Ok(());
+    }
+    let Some(item) = item(effect)? else {
+        return Ok(());
+    };
+    let list = dispatch::items(db, item.source)?;
+    let selected = list
+        .iter()
+        .find(|part| part.uid == item.uid && part.slot == item.slot)
+        .ok_or_else(|| Error::Conflict("invalid_dispatch_item".into()))?;
+    if list.len() > 1 {
+        turn["dispatch_constraints"] = selected.constraints.clone();
+        turn["dispatch_evidence"] = json!(prompt_text(&selected.evidence)?);
+    }
+    Ok(())
 }
 
 /// Recompute the binding at approval too. A new board version, a new host or
@@ -242,9 +309,27 @@ pub(in crate::store::work::personal) fn prior(
     .map(Some)
 }
 
+/// A human may edit the uncommitted child of a completed consultation.
+/// This never authorizes a new dispatch. The replacement must pass through
+/// the original office binding and a new concrete review.
+pub(super) fn revising(call: &Call<'_>, prior: &Value) -> bool {
+    create(call)
+        && prior["kind"] == "plan"
+        && prior["state"] == "superseded"
+        && prior["decision"]["decision"] == "edit"
+        && prior["effect"]["kind"] == "goal"
+        && prior["effect"]["action"] == "create"
+        && prior["effect"]["coordination"]["source"] == "manager"
+        && prior["effect"]["coordination"]["request"].is_string()
+}
+
 /// Check before constructing any new plan, even if its current manager,
 /// host, or scope would now fail preflight. Only current turn owners enter.
-pub(super) fn replay(call: &Call<'_>, project: Option<&(String, String)>) -> Result<Option<Value>> {
+pub(super) fn replay(
+    call: &Call<'_>,
+    project: Option<&(String, String)>,
+    prior: &Value,
+) -> Result<Option<Value>> {
     if !create(call) {
         return Ok(None);
     }
@@ -262,23 +347,7 @@ pub(super) fn replay(call: &Call<'_>, project: Option<&(String, String)>) -> Res
         );
         &resolved
     };
-    let origin = source(call)?;
-    let id = call
-        .db
-        .query_row(
-            "SELECT id FROM dispatch_sources WHERE issuer=? AND device=? AND request=?
-         AND audience=? AND session=? AND original=? AND sealed=1",
-            params![
-                origin.issuer,
-                origin.device,
-                origin.request,
-                origin.audience,
-                origin.session,
-                origin.original
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
+    let id = recorded(call)?;
     let Some(id) = id else {
         return Ok(None);
     };
@@ -312,7 +381,27 @@ pub(super) fn replay(call: &Call<'_>, project: Option<&(String, String)>) -> Res
             .record(&resource, replay_receipt(&old, call.args))
             .map(Some);
     }
-    if let Some(manager) = i.lookup(call.db, Action::Manager)? {
+    let manager = i.lookup(call.db, Action::Manager)?;
+    if revising(call, prior) {
+        let e = &prior["effect"];
+        if prior["turn"] != call.key()
+            || prior["session"] != call.session()
+            || prior["requester"]["identity"] != call.turn["to"]["identity"]
+            || prior["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+            || e["target"]["instance"] != uid.as_str()
+            || e["dispatch_item"]["source"] != id
+            || e["dispatch_item"]["slot"] != selected.slot
+            || !manager.as_ref().is_some_and(|r| {
+                r.state == "completed"
+                    && e["coordination"]["request"] == r.operation
+                    && r.receipt.is_some()
+            })
+        {
+            return conflict("stale_manager_revision");
+        }
+        return Ok(None);
+    }
+    if let Some(manager) = manager {
         // Approval, refusal and reconciliation all stay with the same
         // consultation. A changed route cannot skip a pending decision.
         return call

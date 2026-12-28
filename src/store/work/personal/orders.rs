@@ -103,7 +103,7 @@ pub(super) fn reconcile(db: &Connection, t: &Value, now: i64) -> Result<Check> {
         return stop(e.code());
     }
     // A changed order observed after a long outage cannot extend the
-    // authority to start a paid follow-up. Expiry wins even at equality.
+    // authority to start a follow-up. Expiry wins even at equality.
     let until = wait["expires_ms"].as_i64().unwrap_or(now);
     if until <= now {
         return stop("order_wait_timeout");
@@ -128,16 +128,11 @@ pub(super) fn reconcile(db: &Connection, t: &Value, now: i64) -> Result<Check> {
             params![next,key])?;
         return Ok(Check::Sleep(next));
     }
-    let funded = budget::available(db, field(&t["to"], "identity")?)?;
-    let resume = funded && !intent::turn_holds_paid_reply(t);
+    let resume = !intent::turn_holds_reply(t);
     let state = if resume {
         "queued"
     } else {
-        order["resume_skipped"] = json!(if funded {
-            "paid_reply_held"
-        } else {
-            "chat_budget_exhausted"
-        });
+        order["resume_skipped"] = json!("reply_held");
         "done"
     };
     if db.execute(

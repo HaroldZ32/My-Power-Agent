@@ -60,25 +60,17 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     }
     let mut scope = json!({"to":recipient,"from":sender,"project":project,"appointment":{"instance":target["instance"]}});
     let mut account = Value::Null;
-    let mut deadline = 0;
     if immediate {
         scope = direct::dialogue::inquiry_scope(call.db, &scope)?;
         account = json!(staffing::alias(env, &scope["seat"]));
         if account.is_null() {
             return Ok(Preview::Unavailable("leader_account_unavailable"));
         }
-        deadline = call.turn["created_ms"]
-            .as_i64()
-            .ok_or_else(|| Error::Request("missing_start_time".into()))?
-            + 15 * 60_000;
-        if deadline <= now_ms() {
-            return Ok(Preview::Unavailable("reply_window_expired"));
-        }
     }
     Ok(Preview::Plan(
         json!({"kind":"inquiry","target":target,"source":observed,
         "checked":check["observed_ms"],"lookup":check["call_id"],"question":question,
-        "scope":scope,"account":account,"immediate":immediate,"deadline_ms":deadline}),
+        "scope":scope,"account":account,"immediate":immediate}),
     ))
 }
 
@@ -104,6 +96,29 @@ pub(super) fn invalidate(db: &Connection, r: &Value) -> Result<Option<Value>> {
     Ok(Some(out))
 }
 
+// A later human decision may legitimately resume the same parent turn.
+// Freeze permission on the individual envelope when it is delivered, so
+// no later decision can activate an earlier unanswered delivery.
+pub(super) fn record_delivery(tx: &Transaction<'_>, r: &Value, delivery: &Value) -> Result<()> {
+    let effect = &r["effect"];
+    let mut scope = effect["scope"].clone();
+    if effect["immediate"] == true {
+        scope["reply_protocol"] = json!(1);
+    }
+    tx.execute(
+        "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
+        VALUES(?,?,?,?,?,0)",
+        params![
+            delivery["seq"].as_i64(),
+            field(r, "id")?,
+            field(r, "session")?,
+            field(delivery, "message_id")?,
+            scope.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn apply(
     tx: &Transaction<'_>,
     r: &Value,
@@ -123,18 +138,7 @@ pub(super) fn apply(
         &json!({"action":"send","to":[e["scope"]["to"]],"text":e["question"],"request_id":format!("chat-{id}")}),
     )?;
     let v = &delivery.value;
-    tx.execute(
-        "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
-        VALUES(?,?,?,?,?,?)",
-        params![
-            v["seq"].as_i64(),
-            id,
-            field(r, "session")?,
-            field(v, "message_id")?,
-            e["scope"].to_string(),
-            e["deadline_ms"].as_i64()
-        ],
-    )?;
+    record_delivery(tx, r, v)?;
     let leader = &e["source"]["leader"];
     register(
         tx,
@@ -142,7 +146,7 @@ pub(super) fn apply(
         "inquiry",
         &json!({"kind":"inquiry","project":e["target"]["project"],"instance":e["target"]["instance"],
         "name":leader["name"],"leader":leader["address"]["id"],"message":v["message_id"],"thread":v["thread_id"],
-        "immediate":e["immediate"],"deadline_ms":e["deadline_ms"],"delivered_ms":v["created_ms"]}),
+        "immediate":e["immediate"],"delivered_ms":v["created_ms"]}),
     )?;
     delivery.value = json!({"kind":"inquiry","project":e["target"]["project"],"state":"waiting_for_project_leader",
         "sent":true,"immediate":e["immediate"]});

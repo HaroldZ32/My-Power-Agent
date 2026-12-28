@@ -598,7 +598,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "preserves_history": true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": false,
+                    "may_start_work": false,
                 },
             });
             if let Some(d) = ref_diff {
@@ -746,7 +746,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "preserves_history": true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": may_run,
+                    "may_start_work": may_run,
                 },
             });
             if let Some(d) = ref_diff {
@@ -853,7 +853,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "starts_host_process": false,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": false,
+                    "may_start_work": false,
                 },
             })))
         }
@@ -978,7 +978,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "exposes_credential_to_model": false,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": p.status == "active",
+                    "may_start_work": p.status == "active",
                 },
             });
             if let Some(d) = ref_diff {
@@ -1417,7 +1417,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "impact": raw_eff["impact"],
                 "role_apply": role_apply,
                 "execution_impact": {
-                    "may_trigger_paid_runs": p.status == "active",
+                    "may_start_work": p.status == "active",
                 },
             });
             if create_profile_spec.is_object() {
@@ -1550,7 +1550,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "preserves_history": true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": false,
+                    "may_start_work": false,
                 },
             });
             if let Some(d) = ref_diff {
@@ -1649,7 +1649,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "preserves_history": true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": false,
+                    "may_start_work": false,
                 },
             });
             if let Some(d) = ref_diff {
@@ -1742,7 +1742,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "preserves_history": true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": p.status == "active",
+                    "may_start_work": p.status == "active",
                 },
             });
             if let Some(d) = ref_diff {
@@ -1810,7 +1810,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "irreversible": true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": false,
+                    "may_start_work": false,
                 },
             });
             if let Some(d) = ref_diff {

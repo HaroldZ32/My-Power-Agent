@@ -689,7 +689,6 @@ impl ControlPlaneHandle {
         let binding = if turn_key.is_string()
             && personal::enabled("MPA_NATIVE_REQUESTS")
             && personal::enabled("MPA_CHAT_TOOLS")
-            && personal::enabled("MPA_CHAT_RESUME")
         {
             host.bind_native(&sid)
         } else {

@@ -3,73 +3,6 @@
 use super::*;
 use std::cmp::Reverse;
 
-pub(super) struct Budget {
-    max: i64,
-    quotes: BTreeMap<(String, i64), i64>,
-}
-
-impl Budget {
-    pub(super) fn parse(plan: &Value) -> Result<Option<Self>> {
-        let Some(b) = plan.get("budget") else {
-            return Ok(None);
-        };
-        fields(b, &["currency", "max_per_call_micros", "quotes"])?;
-        let currency = field(b, "currency")?;
-        let prices = b["quotes"]
-            .as_array()
-            .ok_or_else(|| Error::Request("missing_price_quotes".into()))?;
-        if currency.len() != 3
-            || !currency.bytes().all(|c| c.is_ascii_uppercase())
-            || prices.len() > 256
-        {
-            return invalid("invalid_price_quotes");
-        }
-        let max = integer(
-            b.get("max_per_call_micros"),
-            0,
-            i64::MAX,
-            "invalid_price_cap",
-        )?;
-        let mut quotes = BTreeMap::new();
-        for q in prices {
-            fields(q, &["profile_id", "revision", "micros_per_call"])?;
-            let binding = models::Binding::from_request(q)?;
-            let price = integer(q.get("micros_per_call"), 0, i64::MAX, "invalid_quote")?;
-            if quotes
-                .insert((binding.profile_id, binding.revision), price)
-                .is_some()
-            {
-                return invalid("duplicate_quote");
-            }
-        }
-        Ok(Some(Self { max, quotes }))
-    }
-
-    fn quote(&self, seat: &Value) -> Option<i64> {
-        self.quotes
-            .get(&(
-                seat["profile_id"].as_str()?.to_owned(),
-                seat["revision"].as_i64()?,
-            ))
-            .copied()
-    }
-
-    fn issue(&self, seat: &Value) -> Option<&'static str> {
-        match self.quote(seat) {
-            Some(n) if n <= self.max => None,
-            Some(_) => Some("over_budget"),
-            None => Some("price_unknown"),
-        }
-    }
-
-    pub(super) fn check(&self, seat: &Value) -> Result<()> {
-        if let Some(reason) = self.issue(seat) {
-            return conflict(reason);
-        }
-        Ok(())
-    }
-}
-
 #[derive(Default)]
 struct Track {
     total: usize,
@@ -123,7 +56,7 @@ impl Review<'_> {
         Ok(counts)
     }
 
-    fn runtimes(&self, plan: &Value, budget: Option<&Budget>) -> Result<(Vec<Value>, Vec<Track>)> {
+    fn runtimes(&self, plan: &Value) -> Result<(Vec<Value>, Vec<Track>)> {
         let only = plan
             .get("harness")
             .map(|_| models::harness(plan))
@@ -175,9 +108,7 @@ impl Review<'_> {
         let mut tracks = vec![];
         for (seat, name) in options {
             let runtime = json!(seat);
-            let issue = evidence
-                .error(&seat, self.p.snapshot_id.is_some())
-                .or_else(|| budget.and_then(|b| b.issue(&runtime)));
+            let issue = evidence.error(&seat, self.p.snapshot_id.is_some());
             let key = json!([
                 seat.harness,
                 seat.model,
@@ -196,7 +127,6 @@ impl Review<'_> {
             models.push(json!({"runtime":runtime,"name":name,"issue":issue,
              "leader":origin("leader"),"member":origin("member"),"snapshot_capable":seat.snapshot_allowed(),
              "installed":self.installed.contains(&seat.harness.as_str()),
-             "micros_per_call":budget.and_then(|b|b.quote(&runtime)),
              "verified_submissions":track.total,"last_verified_ms":track.last_ms}));
             tracks.push(track);
         }
@@ -204,10 +134,11 @@ impl Review<'_> {
     }
 
     pub(super) fn recommend(&self, b: &Board, plan: &Value) -> Result<Value> {
+        reject_legacy_filter(plan)?;
         fields(
             plan,
             &[
-                "kind", "members", "harness", "budget", "reserved", "leader", "need_id",
+                "kind", "members", "harness", "reserved", "leader", "need_id",
             ],
         )?;
         if plan["kind"] != "recommend" {
@@ -257,8 +188,7 @@ impl Review<'_> {
         };
         let members = members.saturating_sub(reserved.len() - usize::from(staged.is_some()));
         let wanted = members + usize::from(leader_needed);
-        let budget = Budget::parse(plan)?;
-        let (models, tracks) = self.runtimes(plan, budget.as_ref())?;
+        let (models, tracks) = self.runtimes(plan)?;
         let mut excluded = vec![];
         let mut people = vec![];
         for row in rows(&self.availability["people"]) {
@@ -361,10 +291,8 @@ impl Review<'_> {
             suggestion = Value::Null;
         } else {
             suggestion["add"] = json!(add);
-            for k in ["budget", "need_id"] {
-                if let Some(v) = plan.get(k) {
-                    suggestion[k] = v.clone();
-                }
+            if let Some(v) = plan.get("need_id") {
+                suggestion["need_id"] = v.clone();
             }
         }
         let status = if wanted == 0 {
@@ -382,7 +310,7 @@ impl Review<'_> {
             "request":plan,"missing":missing,"team":existing,"people":comparison,"excluded":excluded,
             "models":models,"suggestion":suggestion,"observed_ms":self.availability["observed_ms"],
             "evidence":{"workload":"people.availability.v1","scope":"project_instance","days":30,"limit":256,
-            "price":budget.as_ref().map(|_|"user_quotes"),"expertise":null,"eta":null}}),
+            "expertise":null,"eta":null}}),
         )
     }
 }

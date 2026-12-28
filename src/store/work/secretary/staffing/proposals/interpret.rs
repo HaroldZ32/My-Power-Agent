@@ -1,4 +1,4 @@
-//! Local reservation before a potentially billable call. Only the control
+//! Local reservation before a host call. Only the control
 //! plane can set phase or supply an answer. Replays return the last receipt.
 use super::*;
 
@@ -94,7 +94,7 @@ pub(super) fn process(
         return invalid("invalid_interpretation_phase");
     }
     let Some(reply) = request["answer"].as_str() else {
-        // A transport failure is not evidence that no charge occurred.
+        // A transport failure leaves dispatch uncertain.
         return Ok(Next::Return(previous.unwrap_or_default()));
     };
     let Some(turn) = proposal::interpret::extract(raw, reply, continuing) else {
@@ -102,6 +102,6 @@ pub(super) fn process(
             "status":"answer","reason":"not_understood"}));
     };
     // record_reply replaces this reservation only at the final commit.
-    // Intermediate model lookups must not consume a billable receipt.
+    // Only the final model response can complete this receipt.
     Ok(Next::Extract(turn))
 }
