@@ -5,7 +5,9 @@ fn manager(db: &Connection, uid: &str, project: &str) -> Result<Option<Appointme
     let policy = &m["policy"];
     let until = policy["expires_ms"].as_i64();
     let Some(agent) = m["agent"].as_str().filter(|_| {
-        director::authority::in_term(policy, now_ms()) && policy["projects"][project] == uid
+        director::authority::in_term(policy, now_ms())
+            && policy["projects"][project] == uid
+            && policy["level"].as_i64().is_some_and(|level| level > 0)
     }) else {
         return Ok(None);
     };
@@ -13,8 +15,6 @@ fn manager(db: &Connection, uid: &str, project: &str) -> Result<Option<Appointme
         agent: agent.into(),
         epoch: m["epoch"].as_i64().unwrap(),
         expires_ms: until,
-        technical: policy["meeting_technical"] == true
-            && policy["level"].as_i64().is_some_and(|n| n > 0),
     }))
 }
 
@@ -25,7 +25,7 @@ fn assignment(uid: &str, b: &Board, id: &str) -> String {
         .unwrap_or_else(|| sha256_hex(&format!("legacy:{uid}:{id}")))
 }
 
-fn names(r: &Value, key: &str) -> Result<BTreeSet<String>> {
+pub(super) fn names(r: &Value, key: &str) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
     if let Some(v) = r.get(key) {
         let rows = v
@@ -46,7 +46,9 @@ impl Meeting {
             return Ok(false);
         }
         if let Some(m) = &self.manager {
-            if manager(db, &self.instance, &self.project)?.as_ref() != Some(m) {
+            if manager(db, &self.instance, &self.project)?.as_ref() != Some(m)
+                || self.coordination && director::appointment(db)?["policy"]["level"] != 2
+            {
                 return Ok(false);
             }
         }
@@ -117,9 +119,6 @@ impl Meeting {
             }
             targets.insert(id, requirement(o));
         }
-        if targets.len() > 128 {
-            return invalid("too_many_meeting_targets");
-        }
         let topic = label(r, "topic", 512)?;
         let text = label(r, "question", 2048)?;
         let impact = label(r, "impact", 1536)?;
@@ -130,7 +129,26 @@ impl Meeting {
             names(r, "participants")?
         };
         participants.insert(leader.clone());
-        let manager = manager(db, &uid, &p.name)?;
+        let kind = r.get("kind").map_or(Some("requirement"), Value::as_str);
+        let coordination = kind == Some("coordination");
+        if !matches!(
+            kind,
+            Some("technical" | "coordination" | "reserved" | "requirement")
+        ) {
+            return invalid("invalid_meeting_kind");
+        }
+        // Scope and service are consulted only when the meeting actually
+        // requests this participant. A local discussion needs neither.
+        let manager = if coordination || flag(r, "include_manager")? {
+            let person = manager(db, &uid, &p.name)?
+                .ok_or_else(|| Error::Conflict("manager_not_authorized".into()))?;
+            if coordination && director::appointment(db)?["policy"]["level"] != 2 {
+                return conflict("manager_not_authorized");
+            }
+            Some(person)
+        } else {
+            None
+        };
         let mut cells = vec![];
         let id = format!("RM-{}", mint_random_hex(16)?);
         for agent in participants {
@@ -152,15 +170,23 @@ impl Meeting {
                 format!("epoch:{}", m.epoch),
             ));
         }
-        if !(2..=256).contains(&cells.len()) {
+        if cells.len() < 2 {
             return invalid("invalid_meeting_roster");
         }
-        let technical = match r.get("kind").and_then(Value::as_str) {
-            None | Some("requirement" | "reserved") => false,
-            Some("technical") => actor == "0" || root.technical_meeting,
-            _ => return invalid("invalid_meeting_kind"),
+        if kind == Some("reserved") && actor != "0" && !root.meeting_decision {
+            return invalid("requires_user");
+        }
+        let reserved = kind == Some("reserved") || root.meeting_decision;
+        let deadline_ms = match r.get("deadline_ms") {
+            Some(value) if actor == "0" => Some(
+                value
+                    .as_i64()
+                    .filter(|t| *t > now_ms())
+                    .ok_or_else(|| Error::Request("invalid_meeting_deadline".into()))?,
+            ),
+            Some(_) => return invalid("requires_user"),
+            None => previous.and_then(|m| m.deadline_ms),
         };
-        let reserved = !technical || manager.as_ref().is_none_or(|m| !m.technical);
         let question = Question {
             question_id: format!("Q-{}", mint_random_hex(10)?),
             revision: 1,
@@ -197,8 +223,11 @@ impl Meeting {
             focus: text,
             focus_agent: None,
             previous_sources: vec![],
-            calls: 0,
-            deadline_ms: now + i64::from(policy.round_seconds) * 1000,
+            coordination,
+            recovery_due: BTreeMap::new(),
+            unconfirmed: BTreeSet::new(),
+            proposal: None,
+            deadline_ms,
             policy,
             question,
             reserved,
@@ -259,16 +288,15 @@ impl Meeting {
         let mut result = json!({"expected_instance":self.instance,"version":b.version,"goal":self.goal,"targets":self.targets,
             "leader":self.leader,"manager":self.manager,"topic":self.topic,"question":self.question.text,
             "impact":self.question.impact,"options":self.question.options,"reserved":self.reserved,
-            "participants":roster,"policy":self.policy,"minimum_calls":self.cells.len()*2+1});
+            "participants":roster,"policy":self.policy,"decision_owner":self.chair(),
+            "coordination":self.coordination,"deadline_ms":self.deadline_ms});
         let missing:Vec<_>=roster.iter().filter(|v|v["unavailable"].is_string())
             .map(|v|json!({"agent":v["agent"],"role":v["role"],"unavailable":v["unavailable"],
                 "action":if v["role"]=="manager" {"configure_manager_service"} else {"configure_project_seat"}}))
             .collect();
         result["can_open"] = json!(missing.is_empty());
         result["missing_runtime"] = json!(missing);
-        // Summary can start automatically after every ready and opinion
-        // turn. It consumes a call but never adds a voting participant.
-        if self.policy.max_calls as usize > self.cells.len() * 2 {
+        {
             let summary = describe(
                 &secretary_id(db)?,
                 "secretary",
@@ -282,17 +310,9 @@ impl Meeting {
         Ok(result)
     }
 
-    pub(super) fn open(
-        &mut self,
-        db: &Connection,
-        b: &mut Board,
-        force_invite: bool,
-    ) -> Result<()> {
+    pub(super) fn open(&mut self, db: &Connection, b: &mut Board) -> Result<()> {
         if self.preview(db, b, None)?["can_open"] != true {
             return conflict("meeting_participant_unavailable");
-        }
-        if open_ids(db, &self.instance)?.len() >= 128 {
-            return conflict("too_many_meetings");
         }
         for id in self.targets.keys() {
             let idx = b.index(id)?;
@@ -304,8 +324,8 @@ impl Meeting {
         }
         self.save(db)?;
         self.event(db,&self.initiator,"opened",&json!({"topic":self.topic,"targets":self.targets,"cells":self.cells,
-            "manager":self.manager,"previous":self.previous,"question":self.question,"policy":self.policy}))?;
-        if self.manager.is_none() || force_invite {
+            "manager":self.manager,"previous":self.previous,"question":self.question,"policy":self.policy,"proposal":self.proposal,"decision_owner":self.chair()}))?;
+        if self.question.required {
             self.invite(db)?;
         }
         self.save(db)
@@ -352,6 +372,9 @@ impl Meeting {
         reason: &str,
         installed: Option<&[&str]>,
     ) -> Result<Value> {
+        if !self.unconfirmed.is_empty() {
+            return conflict("meeting_receipt_check_required");
+        }
         if self.redirect.is_some()
             || self.phase == Closed
             || self.minutes.is_some()
@@ -372,6 +395,8 @@ impl Meeting {
         people.insert(current.to_owned());
         let mut spec = json!({"goal":self.goal,"topic":self.topic,"question":self.question.text,
             "options":self.question.options,"impact":self.question.impact,"participants":people,
+            "include_manager": self.manager.is_some() && manager(db,&self.instance,&self.project)?.is_some(),
+            "kind": if self.coordination {"coordination"}else if self.reserved {"reserved"}else {"requirement"},
             "affected":self.targets.keys().filter(|id|b.orders.iter().any(|o|&o.id==*id&&o.state!="CANCELLED")).collect::<Vec<_>>()});
         for key in [
             "topic",
@@ -380,12 +405,19 @@ impl Meeting {
             "options",
             "participants",
             "kind",
+            "deadline_ms",
+            "include_manager",
         ] {
             if let Some(v) = r.get(key) {
                 spec[key] = v.clone();
             }
         }
         let mut next = Self::new(db, p, b, "0", &spec, Some(self))?;
+        if self.reserved || self.question.required {
+            next.question.required = true;
+            next.reserved = true;
+        }
+        next.proposal = self.proposal.clone();
         // Reconciliation must not retire the old invitation or change locks
         // until the replacement has an executable roster.
         if next.preview(db, b, installed)?["can_open"] != true {
@@ -404,7 +436,7 @@ impl Meeting {
         self.retire_invitation(db, "cancelled")?;
         self.event(db, "system", "replaced", &json!({"meeting_id":next.id}))?;
         self.save(db)?;
-        next.open(db, b, reason == "appointment_changed")?;
+        next.open(db, b)?;
         Ok(next.card())
     }
 }
@@ -495,14 +527,27 @@ pub(in crate::store::work) fn reconcile(
                             changed = true;
                             continue;
                         }
-                        Err(Error::Conflict(code)) if code == "meeting_participant_unavailable" => {
-                        }
+                        Err(Error::Conflict(code))
+                            if matches!(
+                                code.as_str(),
+                                "meeting_participant_unavailable"
+                                    | "manager_not_authorized"
+                                    | "meeting_receipt_check_required"
+                            ) => {}
                         Err(err) => return Err(err),
                     }
                 }
             }
             m.cancel(db, b, reason, false)?;
             m.unresolved(db, b)?;
+        } else if !m.question.required && b.orders[b.index(&m.goal)?].meeting_decision {
+            // The user can reserve the decision during an existing round,
+            // even while its chair is reviewing the unchanged requirements.
+            // Keep this roster and evidence. The chair must now cite a user
+            // answer before closing, including for a reply already in flight.
+            m.reserved = true;
+            m.invite(db)?;
+            m.save(db)?;
         } else {
             continue;
         }

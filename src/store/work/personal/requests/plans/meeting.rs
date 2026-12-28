@@ -223,6 +223,7 @@ fn resolve_goal_for_open(
 fn map_meeting_conflict(code: &str) -> Option<&'static str> {
     Some(match code {
         "meeting_changed" => "meeting_changed",
+        "meeting_receipt_check_required" => "meeting_receipt_check_required",
         "meeting_closed" => "meeting_closed",
         "stale_meeting_revision" => "stale_meeting_revision",
         "stale_meeting_question" => "stale_meeting_question",
@@ -234,7 +235,6 @@ fn map_meeting_conflict(code: &str) -> Option<&'static str> {
         "meeting_participant_unavailable" => "meeting_participant_unavailable",
         "no_open_question" => "no_open_question",
         "round_in_progress" => "round_in_progress",
-        "meeting_messages_full" => "meeting_messages_full",
         "meeting_decision_conflict" => "meeting_decision_conflict",
         "meeting_target_run_closing" => "meeting_target_run_closing",
         "meeting_requirement_changed" => "meeting_requirement_changed",
@@ -326,11 +326,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             "affected",
             "participants",
             "technical",
+            "reserve_decision",
+            "include_manager",
+            "deadline_ms",
         ]),
         "amend" => fields.extend(["meeting", "question", "impact", "options"]),
         "decide" => fields.extend(["meeting", "choice", "answer"]),
         "cancel" | "resume" => fields.push("meeting"),
-        "retry" => fields.extend(["meeting", "run"]),
+        "retry" => fields.extend(["meeting", "run", "no_effect", "note", "deadline_ms"]),
         "reopen" => fields.extend([
             "meeting",
             "topic",
@@ -339,16 +342,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             "options",
             "participants",
             "technical",
+            "reserve_decision",
+            "include_manager",
+            "deadline_ms",
         ]),
         "takeover" => fields.extend(["meeting", "conclusion", "basis", "conditions"]),
         "speak" => fields.extend(["meeting", "text", "speak_kind"]),
-        "policy" => fields.extend([
-            "enabled",
-            "max_rounds",
-            "round_seconds",
-            "max_calls",
-            "timeout_seconds",
-        ]),
+        "policy" => fields.push("enabled"),
         _ => return invalid("invalid_meeting_action"),
     }
     models::check_fields(a, &fields)?;
@@ -405,6 +405,17 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         "version": board.version,
         "expected_instance": uid,
     });
+    if matches!(op, "open" | "reopen") {
+        if a.get("reserve_decision").is_some_and(|v| !v.is_null()) && flag(a, "reserve_decision")? {
+            input["kind"] = json!("reserved");
+        }
+        if a.get("include_manager").is_some_and(|v| !v.is_null()) {
+            input["include_manager"] = json!(flag(a, "include_manager")?);
+        }
+        if let Some(end) = a.get("deadline_ms").filter(|v| !v.is_null()) {
+            input["deadline_ms"] = end.clone();
+        }
+    }
     let mut pinned = json!({});
     let mut ref_diffs: Vec<Value> = Vec::new();
     let mut meeting_meta = Value::Null;
@@ -416,18 +427,6 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         if a.get("enabled").is_some_and(|v| !v.is_null()) {
             merged["enabled"] = json!(flag(a, "enabled")?);
             any_specified = true;
-        }
-        for (k, lo, hi) in [
-            ("max_rounds", 1i64, 12i64),
-            ("round_seconds", 1, 604_800),
-            ("max_calls", 1, 4_096),
-            ("timeout_seconds", 1, 900),
-        ] {
-            if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
-                let n = integer(Some(v), lo, hi, "invalid_meeting_limits")?;
-                merged[k] = json!(n);
-                any_specified = true;
-            }
         }
         if !any_specified {
             return invalid("missing_meeting_policy_change");
@@ -452,11 +451,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         };
         input["goal"] = goal["id"].clone();
         input["topic"] = json!(field(a, "topic")?);
-        input["kind"] = json!(if flag(a, "technical")? {
-            "technical"
-        } else {
-            "reserved"
-        });
+        if input["kind"].is_null() {
+            input["kind"] = json!(if flag(a, "technical")? {
+                "technical"
+            } else {
+                "requirement"
+            });
+        }
         question(a, &mut input)?;
         if a.get("participants").is_some_and(|v| !v.is_null()) {
             let raw_p = names(a, "participants")?;
@@ -587,6 +588,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             "retry" => {
                 input["meeting_revision"] = m["meeting_revision"].clone();
+                if let Some(v) = a.get("deadline_ms").filter(|v| !v.is_null()) {
+                    input["deadline_ms"] = v.clone();
+                }
+                if flag(a, "no_effect")? {
+                    input["no_effect"] = json!(true);
+                    input["note"] = json!(field(a, "note")?);
+                }
                 let failed_runs = entries(&m["failed_runs"]);
                 let raw_run = a
                     .get("run")
@@ -659,11 +667,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 if let Some(opts) = a.get("options").filter(|v| !v.is_null()) {
                     input["options"] = opts.clone();
                 }
-                if a.get("technical").is_some_and(|v| !v.is_null()) {
+                if a.get("technical").is_some_and(|v| !v.is_null()) && input["kind"].is_null() {
                     input["kind"] = json!(if flag(a, "technical")? {
                         "technical"
                     } else {
-                        "reserved"
+                        "requirement"
                     });
                 }
                 if a.get("participants").is_some_and(|v| !v.is_null()) {

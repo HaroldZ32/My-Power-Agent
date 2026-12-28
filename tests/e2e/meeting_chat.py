@@ -9,7 +9,7 @@ from plan_lab import approve, pending, proposed, send
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
-OPEN = dict(action="open", project="a", topic="Login contract", question="How many attempts?",
+OPEN = dict(reserve_decision=True, action="open", project="a", topic="Login contract", question="How many attempts?",
             impact="Changes the login verifier", options=["Three", "Five"])
 AMEND = dict(action="amend", project="a", question="Per device?", impact="Changes account lockout",
              options=["One device", "Across devices"])
@@ -31,14 +31,15 @@ def exercise(lab):
         api.tool = "chat_meeting"
         lab.profile("engineering")
         seats(lab)
-        lab.write(action="create", outcome="Login", scope="Account", acceptance="Verify lockout")
+        lab.write(action="create", outcome="Login", scope="Account", acceptance="Verify lockout",
+                  dispatch_intent="hold", hold=True)
         b = lab.board()
         uid = b["instance"]
         meetings = lambda: lab.work(action="meeting.list", expected_instance=uid)["items"]
         with Terminal(lab).open("zh", 136, 45) as tty:
             send(api, tty, "a 的登录任务开个会，先讨论允许试几次，我来拍板。", **OPEN)
             req = pending(lab, tty)
-            tty.wait("发起会议", also=("Login contract", "How many attempts?", "冻结名单", LEAD, DEV, "不新增运行授权"))
+            tty.wait("发起会议", also=("Login contract", "How many attempts?", "冻结名单", LEAD, DEV, "决定权保留给你"))
             assert not meetings() and lab.board()==b
             tty.keys("n")
             tty.wait("已拒绝")
@@ -84,12 +85,12 @@ def exercise(lab):
             assert not meetings()[0]["question"]["decision"]
             assert approve(lab, api, tty, req)["completed"][0]["selection"]=="Across devices"
             decided, = meetings()
-            assert decided["question"]["decision"]["selection"]=="Across devices" and not decided["calls"]
+            assert decided["question"]["decision"]["selection"]=="Across devices" and "calls" not in decided
             send(api, tty, "取消 a 这次登录会议。", action="cancel", project="a", meeting="Login")
             req = pending(lab, tty)
             tty.wait("取消会议", also=("相关任务仍待解决", "原答复  Across devices"))
             assert approve(lab, api, tty, req)["result"]["phase"]=="CANCELLED"
-            assert not turns(lab)["pending"] and not engine.posts and not lab.board()["automatic"]
+            assert not turns(lab)["pending"] and not engine.posts and "manual" in lab.board()["orders"][0]["blockers"]
             print("V9 meeting rejected, frozen pair, replaced question, stale choice refused, answered then cancelled",
                   api.posts, "Pi requests")
 

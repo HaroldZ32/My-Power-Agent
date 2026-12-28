@@ -52,11 +52,18 @@ impl MeetingForm {
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()),
                         "options" => json!(s.split(['|', '｜']).map(str::trim).collect::<Vec<_>>()),
-                        "kind" if !matches!(s, "technical" | "技术") => {
-                            self.error = tr("Enter technical or leave blank", "输入「技术」或留空");
-                            return None;
-                        }
-                        "kind" => json!("technical"),
+                        "kind" => match s {
+                            "technical" | "技术" => json!("technical"),
+                            "reserved" | "我决定" => json!("reserved"),
+                            "coordination" | "协调" => json!("coordination"),
+                            _ => {
+                                self.error = tr(
+                                    "Enter technical, coordination, reserved or leave blank",
+                                    "输入「技术」「协调」「我决定」或留空",
+                                );
+                                return None;
+                            }
+                        },
                         _ => json!(s),
                     };
                 }
@@ -159,7 +166,7 @@ impl App {
                         true,
                         "",
                     );
-                    add("kind",tr("Blank reserves user decision. Enter technical only for delegated design.","默认由你决定。仅委托技术取舍时输入「技术」"),true,"");
+                    add("kind",tr("Blank for team review. Enter reserved to decide personally or coordination for Manager review.","留空由团队处理。输入「我决定」保留决定权，或输入「协调」请经理处理资源问题。"),true,"");
                 }
             }
             Reopen => add(

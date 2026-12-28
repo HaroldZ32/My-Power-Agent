@@ -144,6 +144,10 @@ impl Order {
     // run version is checked independently of the reference.
     pub(super) fn reconcile_question(&mut self, legacy: bool) {
         if self.state != "WAITING" {
+            self.meeting_review = None;
+            self.meeting_proposal = None;
+        }
+        if self.state != "WAITING" || self.meeting_review.is_some() {
             self.question_id = None;
             return;
         }

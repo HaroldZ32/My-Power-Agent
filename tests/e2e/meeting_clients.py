@@ -45,15 +45,16 @@ def open_from_terminal(root, bins, env, read_cards):
         tty.wait("Activity")
         for confirm in ("n", "y"):
             tty.keys("Enter")
-            # Select discussion explicitly and leave execution disabled.
-            assert "Run one goal" in tty.wait("Discuss this goal")
-            tty.keys("Down", "Enter")
+            # Choosing a discussion must not release this user's hold.
+            tty.wait("Discuss this goal", also=("Release hold",))
+            tty.type("discuss")
+            tty.keys("Enter")
             tty.wait("Topic")
-            for value in ["跨设备登录", "锁定多久？", "解锁边界测试", "十分钟|三十分钟", "", "771 772", ""]:
+            for value in ["跨设备登录", "锁定多久？", "解锁边界测试", "十分钟|三十分钟", "", "771 772", "reserved"]:
                 if value:
                     tty.type(value)
                 tty.keys("Enter")
-            tty.wait("Call budget")
+            tty.wait("User decision reserved")
             assert not read_cards()
             tty.keys(confirm)
             tty.wait("0/2" if confirm == "y" else "Activity")
@@ -101,7 +102,7 @@ def exercise(root, bins, no_browser):
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                AGENT_CHANNEL_STATE_DIR=str(root / "state"), AGENT_MEMORY_DIR=str(root / "memory"),
                MPA_DATA_DIR=str(root / "data"), MPA_HOST_MODE="off", MPA_PI_BIN=shutil.which("true"))
-    for key in ("NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
+    for key in ("NODE_PATH", "PLAYWRIGHT_BROWSERS_PATH", "PLAYWRIGHT_HOST_PLATFORM_OVERRIDE"):
         if key in os.environ:
             env[key] = os.environ[key]
 
@@ -141,7 +142,7 @@ def exercise(root, bins, no_browser):
                 write(action="join", agent=agent, harness="pi")
             write(action="leader", agent="771")
             goal = write(action="create", scope="login", outcome="Login rate limits",
-                         acceptance="Check retry at unlock time")
+                         acceptance="Check retry at unlock time", dispatch_intent="hold", hold=True)
             instance = work(action="list")["instance"]
 
             def read_cards():

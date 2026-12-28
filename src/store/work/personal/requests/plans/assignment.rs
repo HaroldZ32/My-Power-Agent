@@ -254,7 +254,6 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 "level",
                 "contact",
                 "watch",
-                "meeting_technical",
                 "delegation",
             ],
         )?;
@@ -304,13 +303,7 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
         } else {
             return Ok(Preview::Unavailable("projects_required"));
         }
-        for k in [
-            "level",
-            "watch",
-            "contact",
-            "meeting_technical",
-            "delegation",
-        ] {
+        for k in ["level", "watch", "contact", "delegation"] {
             if let Some(value) = a.get(k).or_else(|| policy.get(k).filter(|_| renewal)) {
                 req[k] = value.clone()
             }

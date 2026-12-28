@@ -92,7 +92,7 @@ impl MemoryService {
             || result.is_some_and(|v| {
                 matches!(
                     v["action"].as_str(),
-                    Some("meeting.open" | "staffing.request")
+                    Some("meeting.open" | "meeting.propose" | "staffing.request")
                 ) || v["actions"]
                     .as_array()
                     .is_some_and(|items| items.iter().any(|a| a["action"] == "meeting.open"))

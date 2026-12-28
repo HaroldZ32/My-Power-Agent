@@ -328,7 +328,13 @@ impl ControlPlaneHandle {
         if row["phase"] == "sealed" {
             let kind = if matches!(
                 reply["action"].as_str(),
-                Some("wait" | "scope.request" | "meeting.open" | "staffing.request")
+                Some(
+                    "wait"
+                        | "scope.request"
+                        | "meeting.open"
+                        | "meeting.propose"
+                        | "staffing.request"
+                )
             ) {
                 "working"
             } else {

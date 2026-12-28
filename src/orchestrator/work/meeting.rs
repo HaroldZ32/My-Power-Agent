@@ -10,13 +10,13 @@ fn instructions(stage: &str) -> &'static str {
             r#"After authenticating return only {"action":"ready"}. Do not wait for anyone or give your opinion yet."#
         }
         "opinion" => {
-            r#"Give one independent contribution. Address focus and the cited prior material. Use {"action":"opinion","position":"...","fact":"...","basis":"...","assumption":"...","question":"...","impact":"how this changes the plan or acceptance","reserved":false}. Omit optional empty fields. Set reserved true for a change of requirements, material uncertainty or risk requiring the user. You have no authority to approve it."#
+            r#"Give one independent contribution. Address focus and the cited prior material. Use {"action":"opinion","position":"...","fact":"...","basis":"...","assumption":"...","question":"...","impact":"how this changes the plan or acceptance","reserved":false}. Omit optional empty fields. Use reserved true with question and impact to flag a possible change to the user’s goal for the chair. Only the chair can escalate it with alternatives. Implementation, test choices, interface details and scheduling stay with the team. You have no authority to approve it."#
         }
         "summary" => {
             r#"Check facts, evidence, consensus, conflicting alternatives, assumptions and unknowns. Which missing answer would change implementation or acceptance? Cite opinion seq values. Output {"action":"summary","summary":"...","sources":[1,2]} optionally adding followup, agent and impact. Do not decide, approve or assign work."#
         }
         _ => {
-            r#"Independently review opinions and the draft. Cite source seq values. Ask the right person the question whose answer would change the plan. For a new round use {"action":"round","agent":"participant id","question":"...","impact":"...","sources":[1]}. For a user decision use {"action":"ask","question":"...","options":["...","..."],"impact":"...","sources":[1]}. Preserve any current invitation. If settled, return {"action":"conclude","kind":"technical","conclusion":"...","basis":"...","conditions":"...","sources":[1]} with optional dissent and unresolved. If question.decision exists, apply it, add decision_source with its source number and include it in sources. Only conclude within the existing scope and acceptance. Changes require the user. Do not delegate or deliver."#
+            r#"Independently review opinions and the draft. Cite source seq values. Ask the right person the question whose answer would change the plan. For a new round use {"action":"round","agent":"participant id","question":"...","impact":"...","sources":[1]}. Decide implementation, tests, interface details and schedules within scope. The authorized manager coordinates resources. For a genuine product or acceptance conflict present alternatives and impact using {"action":"ask","question":"...","options":["...","..."],"impact":"...","sources":[1]}. Preserve any current invitation. If settled, return {"action":"conclude","kind":"technical","conclusion":"...","basis":"...","conditions":"...","sources":[1]} with optional dissent and unresolved. If question.decision exists, apply it, add decision_source with its source number and include it in sources. Only conclude within the existing scope and acceptance. Changes require the user. Do not delegate or deliver."#
         }
     }
 }
@@ -109,11 +109,8 @@ impl ControlPlaneHandle {
             .join("service-hosts")
             .join(if private { "dialogue" } else { "meeting" })
             .join(&run);
-        let mut lifetime = Duration::from_secs(job["timeout_seconds"].as_u64().unwrap_or(120));
-        if let Some(deadline) = job["deadline_ms"].as_i64() {
-            let until = deadline.saturating_sub(now_ms()).max(0);
-            lifetime = lifetime.min(Duration::from_millis(until as u64));
-        }
+        let deadline = job["deadline_ms"].as_i64();
+        let lifetime = crate::secretary::STALL_AFTER;
         let result = {
             let launch = async {
                 let brief = if private {
@@ -133,7 +130,16 @@ impl ControlPlaneHandle {
                     .await
             };
             tokio::pin!(launch);
-            let timer = tokio::time::sleep(lifetime);
+            let timer = async {
+                if let Some(t) = deadline {
+                    tokio::time::sleep(Duration::from_millis(
+                        t.saturating_sub(now_ms()).max(0) as u64
+                    ))
+                    .await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::pin!(timer);
             loop {
                 if *stop.borrow() {
