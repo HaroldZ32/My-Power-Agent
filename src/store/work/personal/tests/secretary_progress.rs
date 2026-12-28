@@ -432,3 +432,43 @@ fn line_only_group_pages_and_changed_contacts_are_real_facts() {
         assert_eq!(p["version"], version);
     }
 }
+
+#[test]
+fn business_deadline_count_and_version_rows_survive_selector_normalization() {
+    let s = store();
+    start(&s.db);
+    let seen = |item: Value| {
+        let mut item = item;
+        item["state"] = json!("verified");
+        item["source"] = json!({"instance":"demo","view":item["topic"]});
+        progress::observe(&s.db, "long", &item).unwrap()["version"]
+            .as_u64()
+            .unwrap()
+    };
+    for (i, expected) in [(1, 1), (2, 2), (2, 2)] {
+        assert_eq!(
+            seen(json!({"topic":"tracking","items":[{"id":"x","due_ms":i}]})),
+            expected
+        );
+    }
+    for (i, expected) in [(1, 3), (2, 4), (2, 4)] {
+        assert_eq!(
+            seen(json!({"topic":"team_count","total":i,"leaders":1})),
+            expected
+        );
+    }
+    for revision in 10..20 {
+        assert_eq!(
+            seen(json!({"topic":"versions","matched":false,"items":[],"target_revision":revision})),
+            5
+        );
+    }
+    for (target, expected) in [(1, 6), (2, 7), (2, 7)] {
+        assert_eq!(
+            seen(
+                json!({"topic":"versions","matched":true,"items":[{"target_revision":target,"revision":3,"is_head":true}]})
+            ),
+            expected
+        );
+    }
+}

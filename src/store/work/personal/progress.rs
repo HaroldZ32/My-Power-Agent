@@ -35,7 +35,11 @@ fn fact(value: &Value) -> Value {
                 // Groups and some team views paginate only "lines". The
                 // order view instead repeats its structured rows there.
                 if (key == "lines" && fields.get("orders").is_some_and(Value::is_array))
-                    || key.ends_with("_ms")
+                    || (key.ends_with("_ms")
+                        && !matches!(key.as_str(), "due_ms" | "deadline_ms" | "expires_ms"))
+                    || (key == "target_revision"
+                        && fields.get("topic").is_some_and(|v| v == "versions"))
+                    || (key == "total" && !fields.get("topic").is_some_and(|v| v == "team_count"))
                     || key.ends_with("_version")
                     || key.ends_with("_cursor")
                     || key.ends_with("_offset")
@@ -59,7 +63,6 @@ fn fact(value: &Value) -> Value {
                             | "filter"
                             | "query"
                             | "shown"
-                            | "total"
                             | "truncated"
                             | "truncation_reason"
                             | "before_seq"
@@ -82,7 +85,8 @@ fn fact(value: &Value) -> Value {
             }
             // A receipt revision identifies a real business transition. A
             // directory or board revision by itself does not.
-            if fields.contains_key("receipt_ref")
+            if fields.contains_key("is_head")
+                || fields.contains_key("receipt_ref")
                 || fields.contains_key("request")
                 || fields.contains_key("request_id")
             {
