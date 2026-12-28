@@ -137,13 +137,23 @@ fn registration_continuation_cannot_expand_scope_or_change_route_after_commit() 
     assert_eq!(current(&s, "My-Power-Agent").orders[0].state, "DRAFT");
     director::replace_appointment(&s.db, None, &json!({})).unwrap();
     launch(&s.db, "long").unwrap();
-    let replay = call(
-        &s.db,
-        "chat_goal",
-        json!({"write_paths":["src","tests","docs"],
+    let mut revised = json!({"write_paths":["src","tests","docs"],
         "outcome":"Updated proposal","scope":"A larger project","action":"create",
-        "project":"My-Power-Agent","secretary_selection":true,"dispatch":"run"}),
+        "project":"My-Power-Agent","secretary_selection":true,"dispatch":"run"});
+    // A retired grant request must never be translated to current execution.
+    let retired = requests::tool(
+        &s.db,
+        &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
+                "tool":"chat_goal","args":revised}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        retired.code(),
+        "goal_execution_grants_retired_upgrade_client"
     );
+    assert_eq!(current(&s, "My-Power-Agent").orders[0].state, "DRAFT");
+    revised["dispatch"] = json!("execute");
+    let replay = call(&s.db, "chat_goal", revised);
     assert_eq!(replay["replay"], true, "{replay}");
     assert_eq!(replay["result"]["goal"], id);
     assert_eq!(
