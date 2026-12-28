@@ -469,6 +469,42 @@ fn shared_brief_requires_dispatch_permission_in_both_projects() {
 }
 
 #[test]
+fn v02_executable_items_resume_only_until_the_last_independent_dispatch() {
+    let mut s = store();
+    manager(&mut s, "delta");
+    ask(
+        &s.db,
+        "long",
+        "请给 delta 项目下单，交办两项同名独立成果，分别交给甲乙两组各做一版。",
+    );
+    let args = |item| json!({"action":"create","project":"delta","dispatch":"queue","item":item});
+    let first = next(&mut s, "long", args(1));
+    assert_eq!(first["result"]["item"], 1, "{first}");
+    assert_eq!(first["result"]["items"], 2);
+    assert_eq!(receipt(&s.db, "long").unwrap()["status"], "queued");
+    launch(&s.db, "long").unwrap();
+    let last = next(&mut s, "long", args(2));
+    assert_eq!(last["result"]["item"], 2, "{last}");
+    assert_ne!(last["result"]["goal"], first["result"]["goal"]);
+    assert!(last["resume"].is_null());
+    recovery::recover_pending(&s.db).unwrap();
+    let turn = receipt(&s.db, "long").unwrap();
+    assert_eq!(turn["status"], "done");
+    assert_eq!(turn["starts"], 2);
+    assert!(launch(&s.db, "long").is_err());
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
+        ),
+        2
+    );
+    let b = current(&s, "delta");
+    assert!(b.orders.iter().all(|o| o.state == "READY"));
+}
+
+#[test]
 fn repeated_project_deliverables_need_no_number_or_colon() {
     for text in [
         "请给 delta 项目登记导出任务。另给 delta 项目登记导入任务，作为独立成果。",
@@ -805,40 +841,4 @@ fn the_picker_scopes_a_shared_project_alias_to_its_actual_clause() {
         assert_eq!(other["result"]["item"], if shared { 2 } else { 1 });
         assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
     }
-}
-
-#[test]
-fn v02_executable_items_resume_only_until_the_last_independent_dispatch() {
-    let mut s = store();
-    manager(&mut s, "delta");
-    ask(
-        &s.db,
-        "long",
-        "请给 delta 项目下单，交办两项同名独立成果，分别交给甲乙两组各做一版。",
-    );
-    let args = |item| json!({"action":"create","project":"delta","dispatch":"queue","item":item});
-    let first = next(&mut s, "long", args(1));
-    assert_eq!(first["result"]["item"], 1, "{first}");
-    assert_eq!(first["result"]["items"], 2);
-    assert_eq!(receipt(&s.db, "long").unwrap()["status"], "queued");
-    launch(&s.db, "long").unwrap();
-    let last = next(&mut s, "long", args(2));
-    assert_eq!(last["result"]["item"], 2, "{last}");
-    assert_ne!(last["result"]["goal"], first["result"]["goal"]);
-    assert!(last["resume"].is_null());
-    recovery::recover_pending(&s.db).unwrap();
-    let turn = receipt(&s.db, "long").unwrap();
-    assert_eq!(turn["status"], "done");
-    assert_eq!(turn["starts"], 2);
-    assert!(launch(&s.db, "long").is_err());
-    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
-    assert_eq!(
-        count(
-            &s.db,
-            "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
-        ),
-        2
-    );
-    let b = current(&s, "delta");
-    assert!(b.orders.iter().all(|o| o.state == "READY"));
 }
