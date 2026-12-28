@@ -3,6 +3,7 @@
 use super::*;
 mod assignment;
 mod briefing;
+mod continuation;
 mod coordination;
 mod goal;
 mod governance;
@@ -793,17 +794,23 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
             // If an earlier plan in this same turn was superseded via edit and then
             // ran a clarifying choice question before proposing the replacement,
             // preserve the replaced draft link so the UI marks the old draft invalid.
+            // A completed replacement closes that edit before the next step.
             call.db
                 .query_row(
-                    &format!("{REQUEST} WHERE turn=?1 AND kind='plan' AND state='superseded' ORDER BY seq DESC LIMIT 1"),
+                    &format!("{REQUEST} WHERE turn=?1 AND kind='plan' AND state IN ('superseded','done') ORDER BY seq DESC LIMIT 1"),
                     [call.key()],
                     read,
                 )
                 .optional()?
+                .filter(|request| request["state"] == "superseded")
                 .unwrap_or(Value::Null)
         }
     };
-    match preview(call, env, &prior, capacity)? {
+    let proposal = preview(call, env, &prior, capacity)?;
+    if let Some(block) = continuation::check(call, &proposal)? {
+        return Ok(block);
+    }
+    match proposal {
         Preview::Plan(effect) => {
             if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
                 let env_check = plan_envelope(call, &effect);
@@ -2868,6 +2875,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
         "unified_state": result["unified_state"],
         "confirmed": result["confirmed"],
         "tool": r["tool"],
+        "completed_action": continuation::action(&r["effect"]),
         "request": r["id"],
         "receipt_ref": result["receipt_ref"],
         "receipt_summary": result["receipt_summary"],
