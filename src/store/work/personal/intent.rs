@@ -346,6 +346,50 @@ fn clause_has_meta_discussion(clause: &str) -> bool {
     clause_has_strict_readonly_meta(clause) || has_any(clause, META_ZH) || has_any(clause, META_EN)
 }
 
+// This exception requires an unqualified project brief. An individual
+// question or condition is enough to retain the hold, even if it precedes
+// the effort preference and has no final question mark.
+fn qualifies_project_request(clause: &str) -> bool {
+    conditional(clause)
+        || has_evaluation(clause)
+        || asks_for_opinion(clause)
+        || has_deliberative_terms(clause)
+        || clause.contains(['?', '？'])
+        || clause.ends_with('吗')
+        || has_any(
+            clause,
+            &[
+                "的话",
+                "是否",
+                "能不能",
+                "可不可以",
+                "行不行",
+                "is it possible",
+                "is this possible",
+                "can we ",
+                "could we ",
+            ],
+        )
+        || clause
+            .split_ascii_whitespace()
+            .any(|word| matches!(word, "if" | "unless"))
+}
+
+// A request to reduce the user's repetitive input does not retract a
+// separate project brief. Match a complete clause so an actual stop, edit
+// or condition cannot disappear along with a preference.
+fn asks_for_less_input(clause: &str) -> bool {
+    let clause = clause.trim_end_matches(['啊', '呀', '吧']);
+    let clause = clause.strip_prefix("请").unwrap_or(clause);
+    let clause = clause.strip_prefix("尽量").unwrap_or(clause);
+    ["别让我", "不要让我", "不用让我"].iter().any(|prefix| {
+        matches!(
+            clause.strip_prefix(prefix),
+            Some("来回操作" | "反复操作" | "重复操作" | "多次操作")
+        )
+    })
+}
+
 fn clause_has_positive_delegation(clause: &str) -> bool {
     if clause_has_explicit_hold(clause) || clause_has_meta_discussion(clause) {
         return false;
@@ -510,7 +554,25 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
     let (outer, quoted) = split_quoted_spans(trimmed);
     let outer_lower = outer.to_lowercase();
-    let clauses = split_clauses(&outer_lower);
+    let mut clauses = split_clauses(&outer_lower);
+    let project_request = clauses.iter().any(|c| {
+        let subject = c.strip_prefix("请").unwrap_or(c);
+        let subject = subject
+            .strip_prefix("帮我")
+            .or_else(|| subject.strip_prefix("让他"))
+            .or_else(|| subject.strip_prefix("让她"))
+            .unwrap_or(subject);
+        let verb = subject.strip_prefix("从零").unwrap_or(subject);
+        !clause_has_explicit_hold(c)
+            && ["建个", "建一个", "做个", "做一个"]
+                .iter()
+                .any(|v| verb.starts_with(v))
+            && (verb.ends_with("项目") || verb.ends_with("工程"))
+    });
+    if project_request && quoted.is_empty() && !clauses.iter().any(|c| qualifies_project_request(c))
+    {
+        clauses.retain(|c| !asks_for_less_input(c));
+    }
     let mut signals = Vec::new();
 
     let has_strict_readonly_meta = clauses.iter().any(|c| clause_has_strict_readonly_meta(c));
@@ -1516,6 +1578,75 @@ mod tests {
         ] {
             turn["prompt"] = json!(text);
             assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn project_brief_distinguishes_operator_effort_from_a_stop() {
+        for text in [
+            concat!(
+                "帮我拉个总经理（manager），让他从零建个报表项目，组个团队把开发和独立测试安排好，",
+                "浏览器离线打开就能用，支持按月汇总，日期跨年和重复行都得算对，",
+                "导出要能重试，别把原来的数据覆盖了，测好给我一个本机能用的包，细节你们定，尽量别让我来回操作。"
+            ),
+            "帮我拉个总经理，让他从零建个报表项目，细节你们定，尽量别让我来回操作。",
+            "请帮我做一个报表工程，不要让我重复操作。",
+            "不用让我反复操作，让她从零建一个看板项目。",
+        ] {
+            assert_eq!(
+                classify_utterance(text).disposition,
+                TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
+            assert_eq!(check_turn_allows_write_proposal(&json!({"text":text})), None, "{text}");
+        }
+        for text in [
+            "别让我来回操作",
+            "查一下项目进度，别让我来回操作",
+            "帮我建个报表项目，先不要操作",
+            "帮我建个报表项目，先别办，尽量别让我来回操作",
+            "帮我建个报表项目，尽量别让我来回操作也别招人",
+            "只是讨论让他建个报表项目，尽量别让我来回操作",
+            "如果建个报表项目，尽量别让我来回操作",
+        ] {
+            assert_ne!(
+                classify_utterance(text).disposition,
+                TurnDisposition::ActionOrOpen,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_preference_does_not_remove_project_conditions() {
+        for text in [
+            "倘若预算够，帮我建个报表项目，尽量别让我来回操作。",
+            "假定预算够，请帮我做一个报表工程，不要让我重复操作。",
+            "预算够的话，做个报表项目，别让我来回操作。",
+            "Assuming we have time, 帮我建个报表项目，尽量别让我来回操作。",
+            "If the budget allows, 帮我建个报表项目，尽量别让我来回操作。",
+        ] {
+            assert!(
+                check_turn_allows_write_proposal(&json!({"text":text})).is_some(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_preference_does_not_remove_project_questions() {
+        for text in [
+            "做个报表项目，可行吗，尽量别让我来回操作。",
+            "做个报表项目，要不要，尽量别让我来回操作。",
+            "帮我做个报表项目，能不能做到，尽量别让我来回操作。",
+            "做个报表项目，is this feasible, 尽量别让我来回操作。",
+            "Should we do this, 做个报表项目，尽量别让我来回操作。",
+            "做个报表项目，可以吗？尽量别让我来回操作。",
+        ] {
+            assert!(
+                check_turn_allows_write_proposal(&json!({"text":text})).is_some(),
+                "{text}"
+            );
         }
     }
 
