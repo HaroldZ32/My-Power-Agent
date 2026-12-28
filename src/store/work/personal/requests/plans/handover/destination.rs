@@ -9,7 +9,12 @@ fn choices(question: &str, options: Vec<String>) -> Result<Option<Preview>> {
     Ok(Some(q))
 }
 
-fn local(call: &Call<'_>, target: &Value, input: &mut Value) -> Result<Option<Preview>> {
+fn local(
+    call: &Call<'_>,
+    env: &Value,
+    target: &Value,
+    input: &mut Value,
+) -> Result<Option<Preview>> {
     let paths = intake::sources(call)?;
     if paths.len() > 1 && call.args.get("output").is_none() {
         return choices("Which output? · 请选择写入位置", paths);
@@ -19,7 +24,24 @@ fn local(call: &Call<'_>, target: &Value, input: &mut Value) -> Result<Option<Pr
         let original:Option<String>=call.db.query_row(
             "SELECT path FROM snapshot_mappings WHERE uid=? AND id=? AND kind IN ('git','directory')",
             params![field(target,"instance")?,field(&baseline,"snapshot_id")?],|r|r.get(0)).optional()?;
-        let Some(parent) = original.as_deref().and_then(|s| Path::new(s).parent()) else {
+        let mut destination_parent = original
+            .as_deref()
+            .and_then(|s| Path::new(s).parent())
+            .map(Path::to_owned);
+        if destination_parent.is_none() {
+            // There is no user source directory for a project built from scratch.
+            // Offer the local home directory, subject to the same path and approval checks.
+            let empty: bool = call.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM snapshot_mappings WHERE uid=? AND id=? AND kind='managed_empty')",
+                params![field(target,"instance")?,field(&baseline,"snapshot_id")?],|r|r.get(0))?;
+            if empty {
+                destination_parent = env["canonical_home"]
+                    .as_str()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_absolute());
+            }
+        }
+        let Some(parent) = destination_parent else {
             return Ok(Some(Preview::Unavailable("supply_local_output")));
         };
         let suffix = if input["method"] == "archive" {
@@ -136,7 +158,7 @@ pub(super) fn derive(
     git: bool,
 ) -> Result<Option<Preview>> {
     if !git {
-        return local(call, target, input);
+        return local(call, env, target, input);
     }
     let uid = field(target, "instance")?;
     let method = field(input, "method")?;

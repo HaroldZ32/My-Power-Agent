@@ -10,6 +10,10 @@ use serde_json::Value;
 
 pub(crate) const FORMAT: &str = "mpa-tree-v1-sha256";
 
+pub(crate) fn empty_import_key(review: &str) -> String {
+    format!("internal:secretary:empty:{review}")
+}
+
 pub(crate) fn import_input(
     project: &str,
     location: &std::path::Path,

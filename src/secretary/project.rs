@@ -222,7 +222,10 @@ impl ControlPlaneHandle {
                     .get("pending_staffing")
                     .filter(|v| v.is_object())
                     .cloned();
-                let record = if mode == "local_git_hub" {
+                let record = if mode == "managed_snapshot" {
+                    self.create_empty_snapshot_locked(name, req_id).await?;
+                    self.get_project(name).await?
+                } else if mode == "local_git_hub" {
                     let loc = job["location"]
                         .as_str()
                         .ok_or_else(|| invalid("invalid_project_source"))?;

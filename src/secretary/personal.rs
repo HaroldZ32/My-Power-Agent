@@ -165,7 +165,15 @@ impl ControlPlaneHandle {
         }
         tokio::task::spawn_blocking(move || {
             let sources = crate::orchestrator::sources::sources(&state).unwrap_or_default();
+            // Inspect the default parent outside SQLite. Local export still
+            // reviews the canonical target and rejects linked path components.
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .and_then(|p| p.canonicalize().ok())
+                .and_then(|p| p.into_os_string().into_string().ok());
             json!({
+                "canonical_home": home,
                 "installed": Self::installed_harnesses(),
                 "sources": sources,
                 "resident_runtime": Value::Object(resident_runtime),

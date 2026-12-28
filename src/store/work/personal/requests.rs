@@ -131,9 +131,34 @@ pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
     conflict("chat_session_revoked")
 }
 
+// A stopped home plan must release only its own incomplete baseline, never an
+// ordinary import or an already published version.
+fn release_empty_reservations(db: &Connection) -> Result<()> {
+    if !database::has_table(db, "snapshot_import_requests")? {
+        return Ok(());
+    }
+    let mut stmt = db.prepare(
+        "SELECT i.name,i.id FROM snapshot_imports i
+         JOIN snapshot_operations o USING(uid,id)
+         JOIN chat_requests r ON r.id=o.intent->>'$.source.external.identity'
+         WHERE i.state='pending' AND o.intent->>'$.source.external.kind'='managed_empty'
+           AND r.state IN ('cancelled','expired','revoked')",
+    )?;
+    let pending = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (name, id) in pending {
+        snapshots::cancel_import(db, &name, &id)?;
+    }
+    Ok(())
+}
+
 fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
     db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
+    release_empty_reservations(db)?;
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
     Ok(())
 }
@@ -179,6 +204,9 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND expires_ms<=?1)",[now])?;
     db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND expires_ms<=?",[now])?;
+    if !expired.is_empty() {
+        release_empty_reservations(db)?;
+    }
     for (id, revision) in expired {
         matters::sync_decision(
             db,
@@ -983,6 +1011,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         )?;
         db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','cancelled','$.business',json(?)) WHERE request_id=?",
             params![now_ms(),result.to_string(),field(&request,"turn")?])?;
+        if request["effect"]["workspace_mode"] == "managed_snapshot" {
+            release_empty_reservations(db)?;
+        }
         matters::sync_decision(db, &request, "cancel", &result)?;
         return Ok(result);
     }
@@ -1480,6 +1511,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "project",
             "source",
             "snapshot",
+            "versioned",
             "force",
             "branch",
             "target_ref",
@@ -1576,6 +1608,20 @@ pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
         }
     }
     (!out.is_empty()).then_some(Value::Object(out))
+}
+
+#[test]
+fn empty_project_history_preserves_workspace_mode() {
+    for versioned in [true, false] {
+        let saved = safe_args(
+            "chat_project",
+            &json!({"action":"create","versioned":versioned,"path":"private"}),
+        );
+        assert_eq!(
+            saved,
+            Some(json!({"action":"create","versioned":versioned}))
+        );
+    }
 }
 
 fn resource_for_check(call: &Call<'_>, source: &Value) -> Result<Value> {

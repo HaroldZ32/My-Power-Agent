@@ -22,6 +22,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         "create" => {
             let mode_label = if e["workspace_mode"] == "local_git_hub" {
                 tr("Local Git repository hub", "本机 Git 仓库接入")
+            } else if e["workspace_mode"] == "managed_snapshot" {
+                tr("Empty snapshot project", "空白快照项目")
             } else {
                 tr(
                     "Managed empty workspace (no external path)",
@@ -57,6 +59,11 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                         .into(),
                     );
                 }
+            } else if e["workspace_mode"] == "managed_snapshot" {
+                lines.push(tr(
+                    "  Empty baseline · 0 paid runs · review local export after version acceptance",
+                    "  空白基线 · 不开工、不计费 · 验收正式版本后另行核对本机导出",
+                ).into());
             } else {
                 lines.push(
                     tr(
