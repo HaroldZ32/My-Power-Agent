@@ -360,6 +360,11 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             let mut constraints = json!({"project":current.project, "clause":current.start,
                 "hold":intent::turn_holds_execution(&part),
                 "read_only":intent::investigation::read_only(&part)});
+            let (first, decision) = intent::meeting_limits(evidence);
+            if first || decision {
+                constraints["meeting_first"] = json!(true);
+                constraints["meeting_decision"] = json!(decision);
+            }
             if slot > 0 && linked {
                 constraints["after"] = json!(slot - 1);
             }
@@ -450,6 +455,32 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v13_meeting_constraints_stay_on_the_original_dispatch_item() {
+        let text = "A 先开会，产品方向由我决定；B 不用先开会";
+        let items = parts(
+            text,
+            &[
+                Named {
+                    project: "a".into(),
+                    uid: "a-id".into(),
+                    start: 0,
+                },
+                Named {
+                    project: "b".into(),
+                    uid: "b-id".into(),
+                    start: text.find('B').unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].constraints["meeting_first"], true);
+        assert_eq!(items[0].constraints["meeting_decision"], true);
+        assert!(items[1].constraints["meeting_first"].is_null());
+        assert!(items[1].constraints["meeting_decision"].is_null());
+    }
 
     #[test]
     fn acceptance_steps_do_not_multiply_deliverables() {

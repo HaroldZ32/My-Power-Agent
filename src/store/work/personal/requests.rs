@@ -1769,7 +1769,6 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "approve",
             "extend_goal",
             "integration_id",
-            "technical_meeting",
         ],
         "chat_meeting" => &[
             "action",
@@ -1780,10 +1779,10 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "run",
             "speak_kind",
             "enabled",
-            "max_rounds",
-            "round_seconds",
-            "max_calls",
-            "timeout_seconds",
+            "reserve_decision",
+            "no_effect",
+            "include_manager",
+            "deadline_ms",
         ],
         "chat_coordination" => &["action", "person", "project", "profile"],
         "chat_delivery" => &[

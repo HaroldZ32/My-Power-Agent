@@ -1,4 +1,4 @@
-"""D2. Upgrade a writer-25 project, interrupt restore and rebind after handover."""
+"""D2. Upgrade a legacy project, interrupt restore and rebind after handover."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -15,7 +15,7 @@ from model_meeting import DEV, LEAD, MGR, automatic_reply, change, events, quest
 from roadmap_lab import BINS, Lab, nonce
 
 
-def upgrade(lab, old):
+def upgrade(lab, old, expected):
     lab.env["MPA_HOST_MODE"] = "off"
     with lab.serve(old):
         lab.new_project("a")
@@ -28,24 +28,26 @@ def upgrade(lab, old):
     shutil.copytree(lab.root / "state", previous, ignore=shutil.ignore_patterns("*.sock"))
     legacy = dict(lab.env, AGENT_CHANNEL_STATE_DIR=str(previous))
     report = lab.cli("agent-channel", "storage-check")
-    assert report["databases"][0]["min_writer"] == 25
+    assert report["databases"][0]["min_writer"] == expected
     for _ in range(2):
         upgraded = lab.cli("agent-channel", "storage-migrate")
-        assert upgraded["writable"] and upgraded["databases"][0]["min_writer"] >= 29
+        assert upgraded["writable"] and upgraded["databases"][0]["min_writer"] >= max(56, expected + 1)
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
     lab.invoke("agent-channel", "serve", bins=old, fail=True, timeout=10)
     assert lab.cli("agent-channel", "storage-check", bins=old, env=legacy)["writable"]
-    print("writer 25 →", upgraded["databases"][0]["min_writer"], "old writer refused, copy usable")
+    print("writer", expected, "→", upgraded["databases"][0]["min_writer"], "old writer refused, copy usable")
     lab.env["MPA_HOST_MODE"] = "on"
     return before
 
 
 def open_meeting(lab, label):
     scope = dict(expected_instance=lab.board()["instance"])
-    goal = lab.write(action="create", scope=label, hold=True, outcome="Login " + label,
+    goal = lab.write(action="create", scope=label, hold=True, dispatch_intent="hold",
+                     work_kind="read_only", outcome="Login " + label,
                      acceptance="Lock on fifth attempt")
-    spec = dict(goal=goal["id"], topic=label, question="Duration?", impact="Unlock time",
+    spec = dict(goal=goal["id"], topic=label, kind="reserved",
+                include_manager=label == "delegated", question="Duration?", impact="Unlock time",
                 options=["10 minutes", "30 minutes"])
     preview = lab.work(action="meeting.preview", **spec, **scope)
     return lab.write(action="meeting.open", preview=preview["preview"], **spec)
@@ -106,12 +108,13 @@ def prepare(lab, before):
         token = lab.pair("old", "meeting_decide")
         current = "waiting"
         cards[current] = open_meeting(lab, current)
-        lab.write(action="automatic", on=True)
+        lab.write(action="release", id=cards[current]["goal"])
         waiting = lab.until(lambda: get(lab, cards[current]), lambda m: m["phase"] == "WAITING_USER")
         lab.write(action="automatic", on=False)
         current = "half"
         cards[current] = open_meeting(lab, current)
         try:
+            lab.write(action="release", id=cards[current]["goal"])
             lab.write(action="automatic", on=True)
             m = lab.until(lambda: get(lab, cards[current]), lambda c: hold.is_set())
             lab.write(action="automatic", on=False)
@@ -124,7 +127,7 @@ def prepare(lab, before):
             lab.spawn(MGR)
             lab.service("manager", "manager")
             lab.api("director", action="appoint", agent=MGR, projects=["a"], level=1, epoch=0,
-                    expires_ms=4102444800000, meeting_technical=True)
+                    expires_ms=4102444800000)
             cards["delegated"] = open_meeting(lab, "delegated")
             assert cards["delegated"]["manager"]["agent"] == MGR
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -248,8 +251,13 @@ def resume(lab, context):
         print("Reopened once after rebind, original hold transferred, former Manager not reappointed")
         cards = (waiting, half, new)
 
+        submissions = []
+
         def respond(api, request, identity):
-            assert "meeting" in str(identity)
+            if "meeting" not in str(identity):
+                assert api.owner == LEAD and not submissions
+                submissions.append(waiting["goal"])
+                return dict(action="submit", evidence="Lock rule checked against the preserved decision")
             for card in cards:
                 m = get(lab, card)
                 if m["active"]:
@@ -263,6 +271,7 @@ def resume(lab, context):
         token = lab.pair("new", "meeting_decide")
         reply = lab.request("conversation", decision, token=token)
         assert reply == lab.request("conversation", decision, token=token)
+        lab.write(action="release", id=new["goal"])
         lab.write(action="automatic", on=True)
         for original, phase in zip(cards, ["CLOSED", "WAITING_USER", "WAITING_USER"]):
             final = lab.until(lambda: get(lab, original), lambda m: m["phase"] == phase)
@@ -273,6 +282,9 @@ def resume(lab, context):
             assert kinds.count("decision") == kinds.count("archived") == int(phase == "CLOSED")
             print(final["meeting_id"][:11], phase, "ready/opinions 2, invitation 1, decisions",
                   kinds.count("decision"))
+        lab.until(lab.board, lambda b: any(o["id"] == waiting["goal"] and o["state"] == "SUBMITTED"
+                                          for o in b["orders"]))
+        assert submissions == [waiting["goal"]]
         lab.write(action="automatic", on=False)
         print("private sources rebound to revision 2, same receipt", reply["message_id"],
               "no duplicate turns or old authorizations")
@@ -281,11 +293,12 @@ def resume(lab, context):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
+    parser.add_argument("--legacy-writer", type=int, choices=(25, 54, 55), default=25)
     args = parser.parse_args()
     with contextlib.ExitStack() as resources:
         home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="d2-")))
         lab = Lab(home)
-        before = upgrade(lab, args.legacy_bin_dir.resolve())
+        before = upgrade(lab, args.legacy_bin_dir.resolve(), args.legacy_writer)
         for key, agent, kind in [("review", LEAD, "codex"), ("daily", DEV, "pi"),
                                  ("manager", MGR, "pi"), ("replace", DEV, "dsh")]:
             lab.account(resources, key, agent, kind)

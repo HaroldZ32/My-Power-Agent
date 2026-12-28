@@ -355,6 +355,12 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         ));
     }
     delegation::reserve_root(tx, r)?;
+    if input["action"] == "create" && e["dispatch_item"].is_object() {
+        // A model-supplied outcome can neither reserve nor cancel a meeting.
+        for key in ["meeting_first", "meeting_decision"] {
+            input[key] = json!(e["dispatch_item"][key] == true);
+        }
+    }
     if e["dispatch_item"]["depends_on"].is_array() {
         input["depends_on"] = e["dispatch_item"]["depends_on"].clone();
     }

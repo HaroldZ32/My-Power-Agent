@@ -98,6 +98,119 @@ pub(super) fn split_quoted_spans(raw: &str) -> (String, Vec<String>) {
     (outer, quoted)
 }
 
+// These restrictions only narrow how an already-authorized item may proceed.
+// They cannot grant permission to dispatch or to change an existing goal.
+pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
+    let (plain, _) = split_quoted_spans(evidence);
+    let mut first = false;
+    let mut reserved = false;
+    for clause in split_clauses(&plain) {
+        if has_any(
+            &clause,
+            &[
+                "记录里",
+                "示例",
+                "文档写",
+                "例子",
+                "example",
+                "the phrase",
+                "是否",
+                "要不要",
+                "吗？",
+                "should we ",
+                "can we ",
+            ],
+        ) {
+            continue;
+        }
+        let directive = |patterns: &[&str]| {
+            patterns.iter().any(|pattern| {
+                clause.match_indices(*pattern).any(|(i, matched)| {
+                    if pattern.is_ascii() && !contains_target_token(&clause, pattern) {
+                        return false;
+                    }
+                    let before = clause[..i].trim_end();
+                    let after = clause[i + matched.len()..].trim_start();
+                    !after.starts_with(['吗', '么', '？', '?'])
+                        && ![
+                            "不用",
+                            "不必",
+                            "不需要",
+                            "无需",
+                            "不要",
+                            "别",
+                            "不让",
+                            "不用让",
+                            "不由",
+                            "不",
+                            "不是",
+                            "取消",
+                            "不打算",
+                            "不要求",
+                            "don't",
+                            "do not",
+                            "not",
+                            "no need to",
+                            "without",
+                        ]
+                        .iter()
+                        .any(|skip| before.ends_with(*skip))
+                })
+            })
+        };
+        first |= directive(&[
+            "先开会",
+            "先开个会",
+            "先讨论再",
+            "开会后再",
+            "先开技术会",
+            "meet first",
+            "hold a meeting first",
+            "discuss before",
+        ]);
+        reserved |= directive(&[
+            "我来决定",
+            "由我决定",
+            "我来拍板",
+            "我拍板",
+            "我来定",
+            "由我定",
+            "我亲自决定",
+            "我最终确认",
+            "i will decide",
+            "i'll decide",
+            "leave the decision to me",
+            "my final decision",
+        ]);
+    }
+    (first, reserved)
+}
+
+#[cfg(test)]
+mod meeting_limit_tests {
+    use super::meeting_limits;
+    #[test]
+    fn v13_only_user_evidence_may_reserve_a_decision() {
+        for (source, expected) in [
+            ("A 项目先开会再实现，产品方向我来决定", (true, true)),
+            ("A 先开会，再拆任务", (true, false)),
+            ("B 的产品方案由我拍板", (false, true)),
+            ("B 不用先开会，不由我决定", (false, false)),
+            ("B 不用我来拍板", (false, false)),
+            ("记录里写了先开会，文案包括「我来决定」", (false, false)),
+            ("先开会吗？", (false, false)),
+            ("Meet first, I'll decide this point", (true, true)),
+            (
+                "Do not meet first. The phrase 'I will decide' is an example",
+                (false, false),
+            ),
+            ("Meet firstly", (false, false)),
+        ] {
+            assert_eq!(meeting_limits(source), expected, "{source}");
+        }
+    }
+}
+
 fn split_clauses(s: &str) -> Vec<String> {
     s.split(['，', ',', '。', '；', ';', '！', '!', '\n'])
         .map(str::trim)

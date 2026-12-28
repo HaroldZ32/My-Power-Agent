@@ -129,7 +129,14 @@ fn validate(
 ) -> Result<()> {
     if !matches!(
         reply["action"].as_str(),
-        Some("submit" | "wait" | "scope.request" | "staffing.request" | "meeting.open")
+        Some(
+            "submit"
+                | "wait"
+                | "scope.request"
+                | "staffing.request"
+                | "meeting.open"
+                | "meeting.propose"
+        )
     ) || reply.get("error").is_some()
         || reply.as_object().is_none_or(|obj| {
             obj.keys().any(|k| {

@@ -947,7 +947,7 @@ fn meeting_retries_only_the_selected_participant_and_displays_project_pauses() {
     let mut app = discussion();
     let m = &mut app.room.meetings.cards[0];
     m["phase"] = json!("EXCHANGE");
-    m["next"] = json!("retry_takeover_or_cancel");
+    m["next"] = json!("verify_or_resume_meeting");
     m["project_status"] = json!("paused");
     m["failures"] = json!([{"agent":"42","run":"r1"},{"agent":"43","run":"r2"}]);
     app.reset();
@@ -960,7 +960,17 @@ fn meeting_retries_only_the_selected_participant_and_displays_project_pauses() {
     let r = app.meeting_request(action, "").unwrap();
     assert_eq!(r["run"], "r2");
     assert_eq!(r["meeting_revision"], 14);
+    assert!(r["no_effect"].is_null());
     assert!(app.meeting_request(Meet::Retry(Some(2)), "").is_err());
+    app.room.meetings.cards[0]["reconciliation"] = json!(["r2"]);
+    assert!(app
+        .meeting_label(action)
+        .contains(tr("Verify no effect", "核实未生效")));
+    let r = app.meeting_request(action, "").unwrap();
+    assert_eq!(r["no_effect"], true);
+    assert!(r["note"].is_string());
+    let other = app.meeting_request(Meet::Retry(Some(0)), "").unwrap();
+    assert!(other["no_effect"].is_null());
 }
 
 #[test]

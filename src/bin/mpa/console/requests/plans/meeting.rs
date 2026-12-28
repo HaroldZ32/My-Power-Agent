@@ -18,13 +18,13 @@ fn action(v: &Value) -> &'static str {
 
 fn eligible_state_text(code: &str) -> &'static str {
     match code {
-        "preparing_exchange_or_review_with_failed_cell_or_round_stop_under_max_calls" => tr(
-            "PREPARING / EXCHANGE / REVIEW (failed cell run or round stop under max_calls)",
-            "PREPARING / EXCHANGE / REVIEW（参会单元失败或因超时暂停且未达调用上限）",
+        "meeting_with_interrupted_attempt_or_stopped_review" => tr(
+            "Interrupted participant or review waiting for recovery",
+            "参会者中断或评审待恢复",
         ),
-        "preparing_or_exchange_before_round_deadline_with_restored_participant_runtimes" => tr(
-            "PREPARING / EXCHANGE (active round before deadline, participant runtimes restored)",
-            "PREPARING / EXCHANGE（当前轮未超时、无失败单元，参会运行环境已恢复）",
+        "preparing_or_exchange_with_restored_participant_runtimes" => tr(
+            "Participant runtimes restored during preparation or exchange",
+            "就绪或发言阶段，参会运行环境已恢复",
         ),
         "open_or_unresolved_cancelled_meeting_replacing_frozen_roster" => tr(
             "Open or unresolved CANCELLED meeting (replaces frozen roster with new meeting)",
@@ -87,7 +87,11 @@ fn next_responsible_text(nr: &Value, names: &Value) -> String {
             "reopen or take over resolution",
             "待你或负责人重开/接管解决",
         ),
-        "retry_takeover_or_cancel" => tr("retry, take over, or cancel", "待你重试、接管或取消"),
+        "manager_review" => tr("Manager coordinates resources", "经理协调资源"),
+        "verify_or_resume_meeting" => tr(
+            "check the prior receipt before resuming",
+            "恢复前核实原回执",
+        ),
         "applies_to_subsequent_meetings" => tr(
             "applies to subsequent new/reopened meetings",
             "后续新开或重开会议生效",
@@ -181,18 +185,10 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             eligible_state_text(text(&v["eligible_state"])),
         ));
         lines.push(format!(
-            "{}  enabled={} → {} · max_rounds={} → {} · max_calls={} → {} · round_seconds={}s → {}s · timeout={}s → {}s",
-            tr("Policy diff", "策略变更"),
+            "{}  {} → {}",
+            tr("Allow new meetings", "允许新会议"),
             prior["enabled"],
             next["enabled"],
-            prior["max_rounds"],
-            next["max_rounds"],
-            prior["max_calls"],
-            next["max_calls"],
-            prior["round_seconds"],
-            next["round_seconds"],
-            prior["timeout_seconds"],
-            next["timeout_seconds"],
         ));
         lines.push(format!(
             "{}  {}",
@@ -238,6 +234,16 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             tr("Eligible state", "可用状态"),
             eligible_state_text(text(&v["eligible_state"])),
         ));
+    }
+    if op == "retry" && input["no_effect"] == true {
+        lines.push(
+            tr(
+                "Confirm the original request had no effect before retrying.",
+                "仅在核实原请求未生效后确认重试。",
+            )
+            .into(),
+        );
+        lines.push(label(&input["note"]));
     }
     question(lines, v, &v["question"]);
     if let Some(prev_ans) = v["prior"]["question"]["decision"]["selection"].as_str() {
@@ -370,44 +376,27 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     } else {
         lines.push(
             tr(
-                "Manager may decide technical questions under current authority",
-                "总经理可按现有权限作技术决定",
+                "The team resolves questions within its existing scope",
+                "团队在既定范围内解决问题",
             )
             .into(),
         );
     }
-    let pol = if op == "reopen" && v["replacement"]["policy"].is_object() {
-        &v["replacement"]["policy"]
-    } else {
-        &v["policy"]
-    };
-    lines.push(format!(
-        "{} {} · {} {} · {} {} s",
-        tr("Rounds ≤", "轮数上限"),
-        pol["max_rounds"],
-        tr("Calls ≤", "调用上限"),
-        pol["max_calls"],
-        tr("Round limit", "每轮时限"),
-        pol["round_seconds"]
-    ));
+    if let Some(t) = v["deadline_ms"].as_i64() {
+        lines.push(format!(
+            "{}  {}",
+            tr("User deadline", "用户指定期限"),
+            conversation::time_label(t)
+        ));
+    }
     if v["eligible"] == true && op != "cancel" {
         lines.push(
             tr(
-                "Current authorization may incur charges · price unknown",
-                "已有授权可能触发付费运行 · 金额未知",
+                "Eligible to continue when participants are available",
+                "参会人就绪后可以继续",
             )
             .into(),
         );
-        if v["grant"].is_object() {
-            lines.push(format!(
-                "{} {} · {}",
-                tr("Grant remaining", "授权剩余"),
-                v["grant"]["remaining"],
-                conversation::time_label(v["grant"]["deadline_ms"].as_i64().unwrap_or_default())
-            ));
-        }
-    } else {
-        lines.push(tr("No new execution authority", "不新增运行授权").into());
     }
 }
 
@@ -415,13 +404,11 @@ pub(super) fn receipt(v: &Value) -> String {
     if v["action"] == "policy" {
         let p = &v["policy"];
         return format!(
-            "{} · {} · enabled={} · max_rounds={} · max_calls={} · round_seconds={}s",
+            "{} · {} · {} {}",
             action(v),
             label(&v["project"]),
+            tr("Allow new meetings", "允许新会议"),
             p["enabled"],
-            p["max_rounds"],
-            p["max_calls"],
-            p["round_seconds"],
         );
     }
     let mut line = format!(

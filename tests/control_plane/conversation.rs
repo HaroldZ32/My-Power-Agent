@@ -588,7 +588,7 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
     let mut sub = phone.subscribe_conversation(Some("app"), 0).await.unwrap();
     let instance = &caps["instance"];
     let mut req = json!({"action":"meeting.preview","goal":goal["id"],"expected_instance":instance,
-        "topic":"private-session","question":"duration-v1","impact":"recovery","options":["10 min","30 min"]});
+        "kind":"reserved","topic":"private-session","question":"duration-v1","impact":"recovery","options":["10 min","30 min"]});
     let p = local.work("app", req.clone()).await.unwrap();
     assert_eq!(p["can_open"], true, "{p}");
     req["preview"] = p["preview"].clone();

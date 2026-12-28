@@ -29,15 +29,7 @@ pub(in crate::store::work) fn inspectable_meetings(
         if m.phase == Cancelled && !m.is_reopenable_cancelled() {
             continue;
         }
-        let failed_runs: Vec<Value> = m
-            .cells
-            .iter()
-            .filter_map(|c| {
-                c.failed
-                    .as_ref()
-                    .map(|run| json!({"agent": c.agent, "role": c.role, "run": run}))
-            })
-            .collect();
+        let failed_runs = m.failures();
         out.push(json!({
             "id": m.id,
             "goal": m.goal,
@@ -52,11 +44,8 @@ pub(in crate::store::work) fn inspectable_meetings(
             "stopped": m.stopped,
             "cancelled_for": m.cancelled_for,
             "failed_runs": failed_runs,
-            "calls": m.calls,
-            "max_calls": m.policy.max_calls,
-            "round_seconds": m.policy.round_seconds,
-            "max_rounds": m.policy.max_rounds,
-            "timeout_seconds": m.policy.timeout_seconds,
+            "reconciliation":m.unconfirmed,
+            "deadline_ms": m.deadline_ms,
             "next": m.next_step(),
             "next_responsible": m.responsible_actor(),
         }));
@@ -101,12 +90,8 @@ fn eligible_state_code(op: &str) -> &'static str {
         "meeting.amend" => "open_non_terminal_meeting_matching_question_revision",
         "meeting.decide" => "open_meeting_with_invited_unanswered_question",
         "meeting.cancel" => "open_non_terminal_meeting",
-        "meeting.retry" => {
-            "preparing_exchange_or_review_with_failed_cell_or_round_stop_under_max_calls"
-        }
-        "meeting.resume" => {
-            "preparing_or_exchange_before_round_deadline_with_restored_participant_runtimes"
-        }
+        "meeting.retry" => "meeting_with_interrupted_attempt_or_stopped_review",
+        "meeting.resume" => "preparing_or_exchange_with_restored_participant_runtimes",
         "meeting.reopen" => "open_or_unresolved_cancelled_meeting_replacing_frozen_roster",
         "meeting.takeover" => "open_stopped_or_unresolved_cancelled_meeting_without_final_minutes",
         "meeting.speak" => "open_non_terminal_meeting_matching_question_revision",
@@ -126,14 +111,13 @@ pub(in crate::store::work) fn review(
     let uid = field(input, "expected_instance")?;
     if op == "meeting.policy" {
         let prior = Policy::get(db, uid)?;
-        let next: Policy = decode(input["policy"].to_string())?;
-        next.validate()?;
+        let next = Policy::input(&input["policy"])?;
         return Ok(json!({
             "action": op,
             "prior_policy": prior,
             "policy": next,
             "eligible": false,
-            "automatic": b.automatic,
+            "project_paused": p.status == "paused" || b.dispatch.paused(),
             "eligible_state": eligible_state_code(&op),
             "after_phase": Value::Null,
             "after_next": "applies_to_subsequent_meetings",
@@ -175,7 +159,7 @@ pub(in crate::store::work) fn review(
     let gate = admission::Gate::load(db, &p.name, b)?;
     review["eligible"] = json!(gate.meeting(b, &m.goal, m.targets.keys()));
     review["active_dispatch"] = json!(gate.impact(|id| id == m.goal));
-    review["automatic"] = json!(b.automatic);
+    review["project_paused"] = json!(p.status == "paused" || gate.paused());
     review["eligible_state"] = json!(eligible_state_code(&op));
 
     if open {
@@ -184,15 +168,7 @@ pub(in crate::store::work) fn review(
         review["next_responsible"] = m.responsible_actor();
         input["preview"] = review["preview"].clone();
     } else {
-        let prior_failures: Vec<Value> = m
-            .cells
-            .iter()
-            .filter_map(|c| {
-                c.failed
-                    .as_ref()
-                    .map(|run| json!({"agent": c.agent, "role": c.role, "run": run}))
-            })
-            .collect();
+        let prior_failures = m.failures();
         review["prior"] = json!({
             "id": m.id,
             "revision": m.revision,
@@ -201,8 +177,8 @@ pub(in crate::store::work) fn review(
             "round": m.round,
             "stopped": m.stopped,
             "cancelled_for": m.cancelled_for,
-            "calls": m.calls,
             "failures": prior_failures,
+            "reconciliation":m.unconfirmed,
         });
         // The caller runs the original edit under a rollback-only savepoint.
         // Only the final meeting request may publish an invitation or decision.

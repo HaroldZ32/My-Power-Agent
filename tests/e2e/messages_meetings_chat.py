@@ -202,9 +202,15 @@ def verify_messages_order_questions_and_meetings():
                 lab.write("alpha", action="join", agent=aid, harness="pi", profile_id=prof, revision=1)
             lab.write("alpha", action="leader", agent="7701")
 
+            # The fixture assembles a manual question and its child before
+            # any engineering execution. This project stop is independent of
+            # private replies and must remain in force after the meeting.
+            lab.write("alpha", action="automatic", on=False)
+            assert lab.board("alpha")["stopped"]
             root_goal = lab.write(
                 "alpha",
                 action="create",
+                dispatch_intent="execute",
                 outcome="Auth Gateway",
                 scope="src",
                 acceptance="pass auth checks",
@@ -463,17 +469,14 @@ def verify_messages_order_questions_and_meetings():
                 # --- 3. `chat_meeting` (O36 & O37): policy, open, speak, retry, resume, reopen, stale takeover, takeover ---
                 api.step = "plan_call"
                 api.plan_tool = "chat_meeting"
-                api.plan_args = dict(
-                    action="policy",
-                    project="alpha",
-                    max_rounds=4,
-                    max_calls=36,
-                )
-                tty.paste("把 alpha 的需求会议策略调整为最多 4 轮、调用上限 36 次。")
-                tty.keys("Enter")
-                req_pol = pending(lab, tty)
-                tty.wait("调整会议策略", also=("可用状态", "后续责任人"))
-                approve_plan(lab, api, tty, req_pol, "E4-MTG-POLICY")
+                for enabled, instruction in [(False,"暂停 alpha 新会议"),(True,"重新允许 alpha 新会议")]:
+                    api.step = "plan_call"
+                    api.plan_args = dict(action="policy",project="alpha",enabled=enabled)
+                    tty.paste(instruction)
+                    tty.keys("Enter")
+                    req_pol = pending(lab, tty)
+                    tty.wait("调整会议策略", also=("可用状态", "后续责任人"))
+                    approve_plan(lab, api, tty, req_pol, f"E4-MTG-POLICY-{int(enabled)}")
 
                 api.plan_args = dict(
                     action="open",
@@ -500,7 +503,7 @@ def verify_messages_order_questions_and_meetings():
                 mk_look = tag(api, "E4-MTG-LOOK")
                 tty.keys("1", "Enter")
                 tty.wait(mk_look, absent=("正在回复",), timeout=35)
-                assert obs["meetings_lookup"]["policy"]["max_rounds"] == 4
+                assert obs["meetings_lookup"]["policy"] == {"enabled": True}
                 assert obs["meetings_lookup"]["items"][0]["id"] == mtg_1
 
                 # Inject a failed participant run on `7702` and test `retry` (auto-selecting sole failed run):
@@ -625,6 +628,7 @@ def verify_messages_order_questions_and_meetings():
                 assert obs["follow_status"]["live_status"]["current_meeting_phase"] == "CLOSED"
                 assert obs["follow_status"]["current_state_changed"] is False
 
+            assert lab.board("alpha")["stopped"]
             assert not lead_host.posts and not zhou_host.posts and chen_host.checked == 1
             print("M68 E4 messages_meetings_chat: ALL O08/O09/O35/O36/O37 CHECKS PASSED")
 

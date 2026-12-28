@@ -163,7 +163,7 @@ pub fn personal_chat_tools(
                     "watch":{"type":"boolean"},
                     "advice_per_matter":{"type":"boolean","description":"Appoint only. Propose at most one paid automatic consultation for each authorized user instruction during this term. No fixed term count. Subject to explicit human review. Never combine with advice_calls."},
                     "advice_calls":{"type":"integer","minimum":0,"maximum":64,"description":"For appoint only. Total automatic manager consultations for staffing, goals and order allocation across this term. Mutually exclusive with advice_per_matter. Use zero for manual calls or when asked not to spend. This controls paid consultations only. Level 2 separately permits in-scope work allocation and transfers of idle members. New hires and removals require human review."},
-                    "meeting_technical":{"type":"boolean"},
+
                     "delegation":{"type":"object","properties":{"relation":{"type":"string"},"provider":{"type":"string"},"category":{"type":"string"},"quota":{"type":"integer","minimum":1,"maximum":100}},"required":["relation","provider","category","quota"],"additionalProperties":false},
                     "transfers":{
                         "type":"array",
@@ -488,7 +488,7 @@ pub fn personal_chat_tools(
                     "extend_goal":{"type":"boolean"},
                     "integration_id":{"type":"string","maxLength":128},
                     "input_baseline":{"type":"string","maxLength":256},
-                    "technical_meeting":{"type":"boolean"},
+
                     "note":{"type":"string","maxLength":500}
                 }),
                 false,
@@ -518,7 +518,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_meeting",
-                "Propose a requirement meeting lifecycle, recovery, takeover, contribution, or policy operation on a project (O36–O37). Lifecycle: open (needs topic, question, impact, and options; freezes participant roster at creation; optional technical=true only when user delegates technical decision), amend (replaces question, impact, and options, expiring prior answers), decide (option 1..=12 in choice or custom answer; rejects stale question revision), cancel (cancels open meeting while keeping goal on hold). Recovery & governance (O37): retry (retries failed participant run or clears round-timeout stop under max_calls; auto-selects sole failed run when run omitted), resume (wakes active PREPARING/EXCHANGE meeting after participant runtime restored), reopen (replaces open or unresolved CANCELLED meeting with a new frozen roster/question RM-... and redirects old meeting), takeover (user-0 direct conclusion, basis, and conditions closing an open/stopped/unresolved-cancelled meeting without prior minutes and releasing held orders), speak (adds user comment/clarify/defer/round contribution matching current question revision), policy (updates project meeting policy enabled, max_rounds, round_seconds, max_calls, timeout_seconds for subsequent meetings). Every preview and receipt states eligible state and next responsible actor; grants no new engineering execution authority.",
+                "Manage meetings. Open with topic, question, impact, optional options and participants. The roster freezes at creation. Leaders handle implementation, tests, interfaces and schedules. Use reserve_decision only if the user explicitly wants to decide. Use amend to replace a question. Decide binds the selected option or custom answer to the current revision. Cancel keeps the goal on hold. Retry a verified failed attempt, resume after runtime restoration, or reopen with a fresh roster. Takeover records the user's own conclusion, basis and conditions. Speak adds a comment, clarification, deferral or next-round focus. Policy enables or disables new meetings. Never grant engineering access.",
                 &["action"],
                 json!({
                     "action":{
@@ -555,10 +555,11 @@ pub fn personal_chat_tools(
                     "text":{"type":"string","maxLength":2048,"description":"User contribution or next-round focus text for action=speak."},
                     "speak_kind":{"type":"string","enum":["comment","clarify","defer","round"],"description":"Optional contribution mode for action=speak (defaults to comment)."},
                     "enabled":{"type":"boolean","description":"Enable or disable new requirement meetings on the project for action=policy."},
-                    "max_rounds":{"type":"integer","minimum":1,"maximum":12,"description":"Maximum rounds per meeting (1..=12) for action=policy."},
-                    "round_seconds":{"type":"integer","minimum":1,"maximum":604800,"description":"Per-round deadline in seconds (1..=604800) for action=policy."},
-                    "max_calls":{"type":"integer","minimum":1,"maximum":4096,"description":"Maximum participant/summary model calls per meeting (1..=4096) for action=policy."},
-                    "timeout_seconds":{"type":"integer","minimum":1,"maximum":900,"description":"Per-call timeout in seconds (1..=900) for action=policy."}
+                    "no_effect":{"type":"boolean","description":"Retry only after the user verifies the earlier request did not take effect."},
+                    "note":{"type":"string","maxLength":2048,"description":"User's verification evidence for a previously unconfirmed receipt."},
+                    "reserve_decision":{"type":"boolean","description":"Only when the user explicitly wants to decide this question."},
+                    "include_manager":{"type":"boolean","description":"Invite the appointed manager when requested."},
+                    "deadline_ms":{"type":"integer","description":"Absolute UTC milliseconds, only if a user specified a deadline."}
                 }),
                 false,
             ));
@@ -1251,7 +1252,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         entrypoints: &["POST /api/v1/projects/{name}/work action=revise", "chat_order action=revise"],
         object: "work_order",
         queryable_fields: &["order_id", "version", "parent", "owner", "outcome", "scope", "acceptance", "write_paths"],
-        parameters: &["project", "order", "outcome", "acceptance", "input_baseline", "technical_meeting"],
+        parameters: &["project", "order", "outcome", "acceptance", "input_baseline"],
         constraints: "no active run, no bound verifier (`revise_integration_source`), reopens downstream dependents",
         permission: "local user plan approval",
         preview_fn: "plans::order::preview(revise)",
@@ -1436,7 +1437,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         entrypoints: &["POST /api/v1/director action=appoint|dismiss", "chat_assignment action=appoint|dismiss"],
         object: "director_manager",
         queryable_fields: &["agent", "identity", "epoch", "projects", "until_ms", "level", "delegation"],
-        parameters: &["action", "person", "projects", "days", "until", "level", "contact", "watch", "meeting_technical", "delegation"],
+        parameters: &["action", "person", "projects", "days", "until", "level", "contact", "watch", "delegation"],
         constraints: "pins manager epoch and project instance UIDs; expired/revoked term invalidates old decisions",
         permission: "local user governance approval",
         preview_fn: "plans::assignment::preview(appoint | dismiss)",
@@ -1794,8 +1795,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
             "phase",
             "stopped",
             "failed_runs",
-            "calls",
-            "max_calls",
+            "deadline_ms",
             "reopenable",
             "next_responsible",
             "policy",
@@ -1817,10 +1817,10 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
             "text",
             "speak_kind",
             "enabled",
-            "max_rounds",
-            "round_seconds",
-            "max_calls",
-            "timeout_seconds",
+            "reserve_decision",
+            "no_effect","note",
+            "include_manager",
+            "deadline_ms",
         ],
         constraints: "pins meeting_revision & question revision so stale proposals never overwrite amended questions; reports eligible_state & next_responsible; resume & reopen verify healthy participant runtimes; takeover requires no prior minutes",
         permission: "local user plan approval",

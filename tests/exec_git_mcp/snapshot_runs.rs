@@ -525,6 +525,8 @@ fn snapshot_meeting_uses_short_scoped_turns_without_candidate_trees_or_project_t
         assert task["stage"]=="review"
         decision=task["question"].get("decision")
         refs=[task["opinions"][0]["seq"]]
+        if not decision:
+            return dict(action="ask",question="Secret duration",impact="Recovery",options=["10 minutes","30 minutes"],sources=refs)
         if decision:refs.append(decision["source"])
         return dict(action="conclude",kind="technical",conclusion="Use a counter",basis="account-scoped",
                     conditions="Test five attempts",sources=refs,decision_source=decision and decision["source"])

@@ -100,7 +100,7 @@ fn lost_replies_and_transaction_faults_do_not_repeat_invites_votes_or_release() 
     }
     let waiting = get(&mut s, &m);
     assert_eq!(waiting["phase"], "WAITING_USER");
-    assert_eq!(waiting["calls"], 5);
+    assert_eq!(count("SELECT count(*) FROM meeting_runs"), 5);
     let choose = command(&waiting, json!({"action":"meeting.decide","choice":"A"}));
     let vote = json!({"op":"user","body":choose});
     interrupt(&f, &vote, "AFTER INSERT ON meeting_receipts");
