@@ -1,6 +1,7 @@
 """V5/V9. Review a meeting and its live question in a private conversation."""
 from contextlib import ExitStack
 from pathlib import Path
+import re
 import tempfile
 
 from assignment_chat import LEAD, DEV, OTHER, seats
@@ -20,6 +21,8 @@ def lookup(api, messages, names):
     if "verified" in prompt and "awaiting_answer" in prompt:
         assert "Across devices" in prompt and "Per device?" in prompt
         assert "display_names" not in prompt and "invitation" not in prompt
+        assert not re.search(r"""["'](?:calls|max_calls|max_rounds|round_seconds|timeout_seconds)["']\s*:""",
+                             prompt.replace("\\", ""))
         return "VERIFIED-REVISION"
     return "chat_lookup", dict(view="meetings", project="a")
 
