@@ -495,6 +495,60 @@ fn v13_explicit_personal_decision_survives_a_leader_requesting_a_technical_meeti
 }
 
 #[test]
+fn v13_user_reserving_a_decision_during_review_fences_the_pending_conclusion() {
+    let (f, mut s, mut spec) = setup(2);
+    spec["kind"] = json!("technical");
+    let m = open(&mut s, &spec);
+    collect_round(&mut s, 2);
+    let review = step(&mut s, "review");
+    let before = get(&mut s, &m);
+    assert!(before["question"]["invitation"].is_null());
+    let order = board(&mut s)["orders"][0].clone();
+    write(
+        &mut s,
+        "a",
+        json!({"action":"revise","id":spec["goal"],"outcome":order["outcome"],
+        "acceptance":order["acceptance"],"meeting_decision":true}),
+    );
+    let held = get(&mut s, &m);
+    assert_eq!(held["cells"], before["cells"]);
+    assert_eq!(held["question"]["required"], true);
+    assert_eq!(
+        complete(&mut s, &review, conclusion(&review))["phase"],
+        "WAITING_USER"
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM meeting_events WHERE kind='invitation'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM meeting_events WHERE kind='archived'"
+        ),
+        0
+    );
+    op(
+        &mut s,
+        &held,
+        json!({"action":"meeting.decide","choice":"B"}),
+    );
+    let resumed = step(&mut s, "review");
+    assert_eq!(
+        complete(&mut s, &resumed, conclusion(&resumed))["phase"],
+        "CLOSED"
+    );
+    assert_eq!(
+        board(&mut s)["orders"][0]["decisions"][0]["decided_by"],
+        "0"
+    );
+}
+
+#[test]
 fn v13_new_user_reservation_cannot_be_satisfied_by_a_prior_internal_conclusion() {
     let (f, mut s, mut spec) = setup(2);
     spec["kind"] = json!("technical");

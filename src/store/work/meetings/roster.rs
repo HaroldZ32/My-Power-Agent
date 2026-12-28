@@ -540,6 +540,14 @@ pub(in crate::store::work) fn reconcile(
             }
             m.cancel(db, b, reason, false)?;
             m.unresolved(db, b)?;
+        } else if !m.question.required && b.orders[b.index(&m.goal)?].meeting_decision {
+            // The user can reserve the decision during an existing round,
+            // even while its chair is reviewing the unchanged requirements.
+            // Keep this roster and evidence. The chair must now cite a user
+            // answer before closing, including for a reply already in flight.
+            m.reserved = true;
+            m.invite(db)?;
+            m.save(db)?;
         } else {
             continue;
         }
