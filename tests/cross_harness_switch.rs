@@ -551,7 +551,9 @@ impl HarnessHost for MockHarnessHost {
                 (b.fail_resume_session, b.auto_complete_prompts)
             };
             if fail_rs {
-                return Err(HostError::ExecutionFailed("injected resume failure".into()));
+                // This branch runs before the mock creates or prompts a session.
+                // Indeterminate sends must take the separate V22 recovery path.
+                return Err(HostError::SessionNotFound("injected absent session".into()));
             }
             self.initialized_sessions
                 .lock()

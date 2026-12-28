@@ -640,6 +640,34 @@ fn repeated_page(db: &Connection) {
 }
 
 #[test]
+fn v20_independent_failures_after_verified_progress_can_recover_again() {
+    let s = store();
+    let db = &s.db;
+    start(db);
+    for attempt in 1..=4 {
+        dispatch(db, attempt);
+        let evidence = json!({"state":"verified","source":{"view":"progress","instance":"uid"},
+            "orders":[{"id":format!("new-{attempt}"),"state":"ready"}]});
+        let p = progress::observe(db, "long", &evidence).unwrap();
+        assert!(p["recovered_causes"].is_null());
+        assert_eq!(p["stalls"], 0);
+        repeated_page(db);
+        let pause = fail(db, attempt, "secretary_no_progress_loop");
+        assert_eq!(pause["status"], "queued", "{pause}");
+        let due = pause["progress"]["wait"]["check_ms"].as_i64().unwrap();
+        assert_eq!(
+            recovery::tick(db, due).unwrap()["jobs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let fresh = launch(db, "long").unwrap();
+        assert_eq!(fresh["starts"], attempt + 1);
+    }
+}
+
+#[test]
 fn stall_survives_restart_with_one_rebuild_and_no_duplicate_wakeup() {
     let s = store();
     let db = &s.db;
@@ -1173,63 +1201,38 @@ fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
 }
 
 #[test]
-fn queued_and_backoff_deadlines_survive_restarts_and_precede_charging() {
-    for phase in ["armed", "launch", "backoff", "resume"] {
-        let mut s = store();
-        set_turn_limit(&mut s, "cap", json!(3));
+fn queued_and_backoff_recover_after_three_days_without_expiring() {
+    for phase in ["queue", "legacy", "backoff"] {
+        let s = store();
         let db = &s.db;
         let original = begin(db, &message(db, "long")).unwrap();
-        let identity = field(&original["to"], "identity").unwrap();
-        if phase == "armed" || phase == "launch" {
-            recovery::recover_pending(db).unwrap();
-            let deadline = original["progress"]["wait"]["check_ms"].as_i64().unwrap();
-            if phase == "armed" {
-                recovery::recover_pending(db).unwrap();
-                assert_eq!(recovery::tick(db, deadline).unwrap()["jobs"], json!([]));
-                assert_eq!(
-                    receipt(db, "long").unwrap()["reason"],
-                    "personal_queue_timeout"
-                );
-            } else {
-                assert_eq!(
-                    recovery::tick(db, deadline - 1).unwrap()["jobs"]
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                    1
-                );
-                db.execute(
-                    "UPDATE personal_turns SET body=json_set(body,'$.progress.wait.check_ms',0)
-                    WHERE request_id='long'",
-                    [],
-                )
-                .unwrap();
-                assert_eq!(
-                    launch(db, "long").unwrap_err().code(),
-                    "personal_queue_timeout"
-                );
-            }
-            assert_eq!(budget::view(db, identity).unwrap()["started"], 0);
-            continue;
+        assert!(original["progress"]["wait"]["check_ms"].is_null());
+        if phase == "legacy" {
+            db.execute(
+                "UPDATE personal_turns SET body=json_set(body,'$.progress.wait.check_ms',0)
+                WHERE request_id='long'",
+                [],
+            )
+            .unwrap();
         }
-        launch(db, "long").unwrap();
-        let scheduled = fail(db, 1, "service_timeout");
-        let since = scheduled["progress"]["wait"]["since_ms"].as_i64().unwrap();
-        let deadline = since + crate::secretary::QUEUE_LIMIT_MS;
-        recovery::recover_pending(db).unwrap();
         if phase == "backoff" {
-            assert_eq!(recovery::tick(db, deadline).unwrap()["jobs"], json!([]));
-            assert_eq!(
-                receipt(db, "long").unwrap()["reason"],
-                "personal_queue_timeout"
-            );
-        } else {
-            let job = recovery::tick(db, deadline - 1).unwrap();
-            assert_eq!(
-                job["jobs"][0]["turn"]["progress"]["wait"]["check_ms"],
-                deadline
-            );
+            launch(db, "long").unwrap();
+            let scheduled = fail(db, 1, "service_timeout");
+            let due = scheduled["progress"]["wait"]["check_ms"].as_i64().unwrap();
+            assert_eq!(recovery::tick(db, due - 1).unwrap()["jobs"], json!([]));
         }
-        assert_eq!(budget::view(db, identity).unwrap()["started"], 1);
+        recovery::recover_pending(db).unwrap();
+        recovery::recover_pending(db).unwrap();
+        let later = now_ms() + 72 * 3_600_000;
+        let batch = recovery::tick(db, later).unwrap();
+        assert_eq!(batch["jobs"].as_array().unwrap().len(), 1);
+        let turn = &batch["jobs"][0]["turn"];
+        assert_eq!(turn["request_id"], "long");
+        assert!(turn["progress"]["wait"]["check_ms"].is_null());
+        assert_eq!(recovery::tick(db, later).unwrap()["jobs"], json!([]));
+        assert_eq!(
+            launch(db, "long").unwrap()["starts"],
+            if phase == "backoff" { 2 } else { 1 }
+        );
     }
 }
