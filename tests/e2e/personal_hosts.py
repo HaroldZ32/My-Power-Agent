@@ -9,7 +9,6 @@ import tempfile
 import threading
 import time
 
-from chat_budget import limit
 from harness_profiles import REPO, endpoint, login
 from personal_tools import say, turns
 from roadmap_lab import Lab
@@ -158,7 +157,6 @@ def recovery(lab, api):
         tty.wait("已拒绝")
         assert lab.api("secretary", action="personal.request", id=denied["id"])["state"] == "denied"
         api.phase = "blue"
-        limit(tty)
         say(tty, "核对 blue 的进度")
         tty.wait("读取许可", also=("blue", "允许一次"), timeout=90)
         waiting, = turns(lab)["pending"]
@@ -167,32 +165,20 @@ def recovery(lab, api):
         assert waiting["resource"]["instance"] == api.instance
         api.allowed_call = waiting["call_id"]
         posts = api.posts
-        tty.keys("1", "Enter")
-        tty.wait("对话轮次已用完", also=("/budget",))
-        tty.keys("Escape")
-        tty.wait("待处理请求", absent=("对话轮次已用完", "允许一次"))
-        page = turns(lab)
-        held, = page["pending"]
-        assert held["id"] == waiting["id"] and not held.get("decision")
-        assert page["budget"]["started"] == 1 and api.posts == posts
-        assert page["items"][-1]["starts"] == 1 and page["items"][-1]["status"] == "waiting"
-        limit(tty)
-        tty.keys("C-o")
-        tty.wait("读取许可", also=("blue", "允许一次"))
-        assert api.posts == posts
+        assert "budget" not in turns(lab) and not waiting.get("decision")
         api.phase = "resumed"
         tty.keys("1", "Enter")
-        tty.wait("READ-CONFIRMED", also=("剩余轮次 0",), absent=("正在回复",), timeout=90)
+        tty.wait("READ-CONFIRMED", absent=("正在回复", "剩余轮次"), timeout=90)
         page = turns(lab)
         last = page["items"][-1]
         assert not page["pending"] and last["starts"] == 2 and last["status"] == "done"
-        assert page["budget"]["started"] == 1 and api.posts > posts
+        assert "budget" not in page and api.posts > posts
         assert lab.api("secretary", action="personal.request", id=waiting["id"])["state"] == "allowed_once"
         # One identity check per start: discovery, two for the question,
         # one refused read, then the original and resumed blue read.
         assert api.checked == 6 and not api.error, (api.checked, api.error)
         assert before == {project: lab.board(project) for project in before}
-        print(api.kind, "choice, refusal, budget stop and one scoped continuation verified", api.posts, "posts")
+        print(api.kind, "choice, refusal and one scoped continuation verified", api.posts, "posts")
 
 
 def sustained(lab, api, interval=76):

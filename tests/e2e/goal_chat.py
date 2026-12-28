@@ -42,7 +42,7 @@ def investigation_scope(lab):
                 draft = pending(lab, tty)["effect"]
                 assert draft["budget"]["max_calls"] == limit and not draft["budget"]["meetings"]
                 assert not draft["order"]["write_paths"]
-                tty.wait("只读", also=("合计上限 " + str(limit), "金额未知"))
+                tty.wait("只读", also=("合计上限 " + str(limit)))
                 tty.keys("n")
                 lab.until(lambda: turns(lab), lambda p: not p["pending"])
             for text, args in [
@@ -92,7 +92,7 @@ def chat(lab, combined):
                      dispatch="run", **LIMIT, **REPORT)
                 draft = pending(lab, tty)
                 assert not history(lab, uid) and lab.board() == initial
-                tty.wait("单目标", also=("合计上限 1", "只读", "Repeat with empty user", "金额未知"))
+                tty.wait("单目标", also=("合计上限 1", "只读", "Repeat with empty user"))
                 tty.keys("n")
                 tty.wait("已拒绝")
                 assert lab.board() == initial and not history(lab, uid) and engine.posts == 0

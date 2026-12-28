@@ -409,8 +409,8 @@ impl App {
             tr("Pair a device", "配对设备"),
             project,
             tr(
-                "Grant only the rights needed. Confirmation can enable billable auto-run.",
-                "按需授权。确认权限可同意可能收费的自动执行。",
+                "Grant only the rights needed. Confirmation can enable auto-run.",
+                "按需授权。确认权限可同意自动执行。",
             )
             .into(),
             "pair".into(),

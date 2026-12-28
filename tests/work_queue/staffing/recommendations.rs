@@ -20,45 +20,53 @@ fn profile(s: &mut Store, id: &str, source: Option<Value>) {
     }
     internal(s, W::Models { request });
 }
-fn priced() -> Value {
-    json!({"currency":"CNY","max_per_call_micros":200,
-        "quotes":[{"profile_id":"a","revision":1,"micros_per_call":201},
-                  {"profile_id":"b","revision":1,"micros_per_call":200}]})
-}
-
 #[test]
-fn recommendations_compare_per_revision_quotes_without_writing_or_guessing_prices() {
+fn suggestions_admit_unpriced_profiles_and_reject_legacy_writes_before_effects() {
     let (_f, mut s, q) = setup();
     for id in ["a", "b", "c"] {
         profile(&mut s, id, None);
     }
     let before = staff(&mut s, q.clone()).unwrap();
-    let mut r = suggest(&q, 1);
-    r["plan"]["budget"] = priced();
+    let r = suggest(&q, 1);
     let choice = staff(&mut s, r.clone()).unwrap();
     assert_eq!(choice["status"], "suggested", "{choice}");
-    assert_eq!(choice["suggestion"]["add"][0]["profile_id"], "b");
-    assert_eq!(choice["suggestion"]["add"][1]["profile_id"], "b");
-    assert_eq!(choice["suggestion"]["budget"], priced());
-    assert_eq!(choice["models"][0]["issue"], "over_budget");
-    assert_eq!(choice["models"][2]["issue"], "price_unknown");
+    assert!(choice["suggestion"].get("budget").is_none());
+    assert!(choice["evidence"].get("price").is_none());
+    for model in choice["models"].as_array().unwrap() {
+        assert!(model.get("micros_per_call").is_none());
+        assert!(model["issue"].is_null());
+    }
     assert_eq!(choice["people"].as_array().unwrap().len(), 3);
     assert_eq!(choice["people"][2]["selected"], false);
-    assert_eq!(staff(&mut s, q.clone()).unwrap(), before);
-    r["plan"]["budget"]["quotes"][1]["revision"] = json!(2);
-    let none = staff(&mut s, r.clone()).unwrap();
-    assert_eq!(none["status"], "waiting");
-    assert!(none["suggestion"].is_null());
+    let mut preview = q.clone();
+    preview["step"] = json!("preview");
+    preview["plan"] = choice["suggestion"].clone();
+    let ok = approve(&mut s, &q, choice["suggestion"].clone(), "selected");
+    for mut legacy in [r, preview, ok.clone()] {
+        legacy["plan"]["budget"] = json!({"currency":"CNY","max_per_call_micros":0,"quotes":[]});
+        let err = staff(&mut s, legacy).unwrap_err();
+        assert!(
+            err.contains("upgrade_client_staffing_prices_retired"),
+            "{err}"
+        );
+        assert_eq!(staff(&mut s, q.clone()).unwrap(), before);
+    }
+    let mut stale = choice["suggestion"].clone();
+    stale["add"][0]["profile_id"] = json!("a");
+    stale["add"][0]["revision"] = json!(99);
     let mut tamper = q.clone();
     tamper["step"] = json!("preview");
-    tamper["plan"] = choice["suggestion"].clone();
-    tamper["plan"]["add"][0]["profile_id"] = json!("a");
+    tamper["plan"] = stale;
     assert!(staff(&mut s, tamper).is_err());
-    let ok = approve(&mut s, &q, choice["suggestion"].clone(), "selected");
-    assert_eq!(staff(&mut s, ok).unwrap()["ready"], true);
+    let saved = staff(&mut s, ok.clone()).unwrap();
+    assert_eq!(saved["ready"], true);
+    assert_eq!(staff(&mut s, ok).unwrap(), saved);
     let board = user(&mut s, "demo", json!({"action":"list"}));
     assert_ne!(board["automatic"], true);
-    assert_eq!(board["seats"]["1"]["profile_id"], "b");
+    assert_eq!(
+        board["seats"]["1"]["profile_id"],
+        choice["suggestion"]["add"][0]["profile_id"]
+    );
 }
 
 #[test]
@@ -66,7 +74,6 @@ fn load_changes_reorder_suggestions_and_an_approved_team_cannot_be_replaced() {
     let (_f, mut s, q) = setup();
     let initial = staff(&mut s, suggest(&q, 1)).unwrap();
     assert_eq!(initial["suggestion"]["leader"], "1");
-    assert!(initial["models"][0]["micros_per_call"].is_null());
     let request = approve(&mut s, &q, initial["suggestion"].clone(), "before-load");
     automatic(&mut s, "b");
     write(&mut s, "b", goal());
@@ -222,7 +229,7 @@ fn a_submission_counts_only_for_the_verified_requested_and_sent_level() {
 }
 
 #[test]
-fn recommendations_preserve_manual_picks_and_reject_unavailable_targets_and_bad_quotes() {
+fn recommendations_preserve_manual_picks_and_reject_unavailable_targets() {
     let (_f, mut s, q) = setup();
     let mut r = suggest(&q, 2);
     r["plan"]["reserved"] = json!(["3", "1"]);
@@ -235,9 +242,6 @@ fn recommendations_preserve_manual_picks_and_reject_unavailable_targets_and_bad_
     assert!(v["suggestion"]["leader"].is_null());
     r["plan"]["harness"] = json!("agy");
     assert_eq!(staff(&mut s, r.clone()).unwrap()["status"], "waiting");
-    r["plan"]["budget"] = priced();
-    r["plan"]["budget"]["quotes"][1]["profile_id"] = json!("a");
-    assert!(staff(&mut s, r).is_err());
 }
 
 #[test]

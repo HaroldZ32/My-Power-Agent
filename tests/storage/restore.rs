@@ -29,6 +29,7 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v47", "briefing_entries"),
         ("migration_counts_v55", "chat_progress_facts"),
         ("migration_counts_v56", "dispatch_actions"),
+        ("migration_counts_v57", "direct_reply_scopes"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");

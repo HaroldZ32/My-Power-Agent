@@ -37,9 +37,6 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         [key],
         |r| r.get(0),
     )?;
-    if turn["model"]["origin"] != "secretary" && count >= 8 {
-        return conflict("native_request_limit");
-    }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=?1 AND (scope=?2 OR body->>'wire_scope'=?2))",
         params![key, scope],
@@ -104,8 +101,8 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
     let now = now_ms();
     let expiry = now + integer(details.get("ttl_ms"), 1, 75_000, "invalid_native_expiry")?;
     body["host_deadline_ms"] = json!(expiry);
-    // An independent revision sequence keeps business request budget and
-    // one-pending-request constraints scoped to the original platform call.
+    // Native questions have an independent revision sequence, so the original
+    // platform call still has at most one business request awaiting an answer.
     db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
         VALUES(?,?,?,?,?,?,?,?,'native_live',?,?,?)",
         params![id,field(&turn["to"],"identity")?,field(&turn,"session")?,key,call,kind,count+1,scope,now,expiry,body.to_string()])?;

@@ -318,7 +318,7 @@ pub(super) fn preview(call: &Call<'_>, prior: &Value) -> Result<Preview> {
         "share_project":input["text"].is_string() || input["next"].is_string(),
         "before":before,"input":input,"work_order":work_order,"appointment":appointment,
         "before_version_digest":sha256_hex(&json!([uid,settings,before,work_order,appointment]).to_string()),
-        "execution_impact":{"may_trigger_paid_runs":false,"marks_read":false,"work_order_changed":false}
+        "execution_impact":{"may_start_work":false,"marks_read":false,"work_order_changed":false}
     })))
 }
 

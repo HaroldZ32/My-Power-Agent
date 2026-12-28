@@ -1,7 +1,7 @@
 //! Read-only host model discovery and colloquial name matching for the local
 //! secretary. Discovery probes run strictly outside SQLite transactions and
 //! lifecycle locks, then return here for identity, source, project and scene
-//! re-verification. Never executes paid probes or auto-creates profiles.
+//! re-verification. Never executes probes or auto-creates profiles.
 use super::*;
 use crate::orchestrator::{environment, HarnessKind};
 
@@ -1554,7 +1554,6 @@ impl Call<'_> {
                 "masked_alias_only": ["source_ref"],
                 "local_only": [
                     "mpa models source import",
-                    "/budget",
                     "/revoke"
                 ],
                 "hidden_secrets": [

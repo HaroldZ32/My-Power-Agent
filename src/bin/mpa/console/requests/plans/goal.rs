@@ -68,14 +68,26 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             label(&o["outcome"])
         ));
         lines.push(match text(&e["dispatch"]) {
-            "register" => tr("Save as a draft. No work starts.", "批准后保存为草稿，不会开工。").into(),
+            "register" => tr(
+                "Save as a draft. No work starts.",
+                "批准后保存为草稿，不会开工。",
+            )
+            .into(),
             _ if e["grant"].is_object() => crate::language::msg!(
-                "Authorize only this goal for up to {} calls. Work may start immediately and incur charges.",
-                "批准后仅授权此目标，最多调用 {} 次，可能立即开工并计费。",
+                "Authorize only this goal for up to {} calls. Work may start immediately.",
+                "批准后仅授权此目标，最多调用 {} 次，可能立即开工。",
                 e["grant"]["max_calls"]
             ),
-            _ if t["managed"] != true => tr("The resident team keeps its assignment policy.", "批准后按常驻团队现有规则分派。").into(),
-            _ if t["automatic"] == true => tr("Auto-run is on. Queuing may start paid work immediately.", "已开启自动执行，批准入队后可能立即开工并计费。").into(),
+            _ if t["managed"] != true => tr(
+                "The resident team keeps its assignment policy.",
+                "批准后按常驻团队现有规则分派。",
+            )
+            .into(),
+            _ if t["automatic"] == true => tr(
+                "Auto-run is on. Queuing may start work immediately.",
+                "已开启自动执行，批准入队后可能立即开工。",
+            )
+            .into(),
             _ => queue_hint().into(),
         });
     } else {
@@ -194,7 +206,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             )
         }
         lines.push(format!(
-            "{} {} · {} {} · {}",
+            "{} {} · {} {}",
             tr(
                 "Single goal · max runs and meetings",
                 "单目标 · 工程运行和会议调用合计上限"
@@ -202,7 +214,6 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             grant["max_calls"],
             tr("until", "截至"),
             conversation::time_label(grant["deadline_ms"].as_i64().unwrap_or_default()),
-            tr("Price unknown", "金额未知")
         ));
         lines.push(format!(
             "{} · {}",
@@ -236,8 +247,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     } else if t["automatic"] == true && o["next_state"] != "DRAFT" {
         lines.push(
             tr(
-                "Existing project scheduling may incur charges",
-                "已有项目调度可能产生费用",
+                "Existing project scheduling may start work",
+                "已有项目调度可能启动工作",
             )
             .into(),
         );

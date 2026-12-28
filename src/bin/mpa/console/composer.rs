@@ -266,7 +266,6 @@ impl App {
                     ("pending", Pending),
                     ("revoke", Revoke),
                     ("receipts", Records),
-                    ("budget", Budget),
                     ("switch", Contacts),
                     ("profile", Profiles),
                     ("org-chat", Defaults),
@@ -884,6 +883,21 @@ mod tests {
         let pending = app.key(KeyEvent::new(Enter, KeyModifiers::NONE));
         assert!(pending.is_some() && app.dialog.is_none());
         assert_eq!(app.composer.draft.editor.text, "补上登录测试");
+    }
+
+    #[test]
+    fn retired_turn_settings_are_absent_and_cannot_dispatch_commands() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.budget.v1"]});
+        app.personal.model = json!({"harness":"pi","model":"fixture"});
+        press(&mut app, Char('/'));
+        app.paste("budget");
+        assert!(app.composer.menu.as_ref().unwrap().matches().is_empty());
+        assert!(app.key(KeyEvent::from(Enter)).is_none());
+        assert!(app.dialog.is_none() && app.composer.draft.editor.text.is_empty());
     }
 
     #[test]

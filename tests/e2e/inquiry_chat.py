@@ -51,7 +51,7 @@ def failure_fixture(lab, project, known):
 def counts(lab):
     with database(lab) as db:
         return [db.execute("SELECT count(*) FROM " + name).fetchone()[0] for name in
-                ("direct_envelopes", "chat_inquiries", "direct_turns", "direct_permissions")]
+                ("direct_envelopes", "chat_inquiries", "direct_turns", "direct_reply_scopes")]
 
 
 def script(api, messages, names):
@@ -103,10 +103,10 @@ def exercise(lab, case):
             if case == "known":
                 tty.wait("VERIFIED-TIMEOUT", timeout=30, absent=("正在回复",))
                 assert not turns(lab)["pending"] and api.posts==2 and counts(lab)==[0]*4
-                print("V9 verified failure receipt, no inquiry or reply charge")
+                print("V9 verified failure receipt, no inquiry or reply")
                 return
             request = pending(lab, tty)
-            tty.wait("现任负责人", also=(LEAD, QUESTION, "仅投递" if case=="delivery" else "最多一次付费回复",))
+            tty.wait("现任负责人", also=(LEAD, QUESTION, "仅投递" if case=="delivery" else "允许回复这条消息",))
             assert counts(lab)==[0]*4
             if case=="deny":
                 tty.keys("n")

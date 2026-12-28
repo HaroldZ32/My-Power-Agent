@@ -6,7 +6,7 @@
 //! - `audience="direct"` (default): sends a reviewed message from user `"0"` (`human:0`)
 //!   to 1..=16 explicitly specified legal recipients (person, project leader role, or
 //!   active general manager role; never `"0"` self or own secretary), with optional
-//!   verified work-order reference and optional one-shot paid reply grant (`immediate=true`
+//!   verified work-order reference and optional reply permission for this message (`immediate=true`
 //!   for a single runnable recipient seat without creating standing `/dm` policies).
 //!   Never reads or exposes any 1-on-1 `/dm` inbox or reply text (`O49`).
 //! - `audience="project"`: sends a reviewed message from user `"0"` to the shared
@@ -326,9 +326,8 @@ pub(super) fn preview(
             "immediate": false,
             "shared_channel": true,
             "execution_impact": {
-                "may_trigger_paid_runs": may_run,
+                "may_start_work": may_run,
             },
-            "runs": i32::from(may_run),
         })));
     }
 
@@ -635,7 +634,6 @@ pub(super) fn preview(
 
     let reply_scope;
     let mut account = Value::Null;
-    let mut deadline = 0i64;
     if immediate {
         if contacts.len() != 1 {
             return Ok(Preview::Unavailable("immediate_requires_single_recipient"));
@@ -674,7 +672,7 @@ pub(super) fn preview(
                 many => {
                     let choices = many.iter().map(|(p, _)| p.clone()).collect();
                     return clarify(
-                        "Which project seat should fund the single reply? · 该收件人在多个活跃工程任职，请选择使用哪个工程席位授权单次回复",
+                        "Which project seat should reply to this message? · 该收件人在多个活跃工程任职，请选择使用哪个工程席位授权单次回复",
                         choices,
                     );
                 }
@@ -705,13 +703,6 @@ pub(super) fn preview(
         account = json!(staffing::alias(env, &reply_scope["seat"]));
         if account.is_null() {
             return Ok(Preview::Unavailable("recipient_account_unavailable"));
-        }
-        deadline = call.turn["created_ms"]
-            .as_i64()
-            .ok_or_else(|| Error::Request("missing_start_time".into()))?
-            + 15 * 60_000;
-        if deadline <= now_ms() {
-            return Ok(Preview::Unavailable("reply_window_expired"));
         }
     } else {
         reply_scope = json!({
@@ -753,12 +744,7 @@ pub(super) fn preview(
         "immediate": immediate,
         "scope": reply_scope,
         "account": account,
-        "deadline_ms": deadline,
         "shared_channel": false,
-        "execution_impact": {
-            "may_trigger_paid_runs": immediate,
-        },
-        "runs": i32::from(immediate),
     });
     if !ref_diffs.is_empty() {
         effect["reference_diffs"] = json!(ref_diffs);
@@ -838,24 +824,17 @@ pub(super) fn apply(
     }
     let mut delivery = direct::exchange(tx, &from, capacity, &send_req)?;
     let v = &delivery.value;
-    // Register both immediate (`deadline > 0`) and delivery-only (`deadline == 0`)
-    // envelopes in `chat_inquiries` so delivery-only messages never consume or
-    // trigger a standing `/dm` auto-reply policy (`direct_permissions`).
-    let inquiry_deadline = if e["immediate"] == true {
-        e["deadline_ms"].as_i64().unwrap_or(0)
-    } else {
-        0
-    };
+    // A delivery-only message also belongs to this session. It may never
+    // inherit a standing permission for an unrelated private conversation.
     tx.execute(
         "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
-         VALUES(?,?,?,?,?,?)",
+         VALUES(?,?,?,?,?,0)",
         params![
             v["seq"].as_i64(),
             id,
             field(r, "session")?,
             field(v, "message_id")?,
             e["scope"].to_string(),
-            inquiry_deadline,
         ],
     )?;
     let first_rec = &e["recipients"][0];
@@ -880,7 +859,6 @@ pub(super) fn apply(
         "order_reference": e["order_reference"],
         "shared_channel": false,
         "immediate": e["immediate"] == true,
-        "deadline_ms": e["deadline_ms"],
         "delivery_state": "delivered",
         "reply_received": false,
         "business_resolved": false,

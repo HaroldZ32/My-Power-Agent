@@ -127,8 +127,14 @@ pub(super) fn detail(v: &Value) -> String {
         ),
         format!("{} · {} {}", scope, c["queued"], tr("ready", "张就绪")),
     ];
-    if c["may_charge"] == true {
-        lines.push(tr("Model charges may apply.", "模型调用可能产生费用。").into());
+    if c["may_start_work"] == true {
+        lines.push(
+            tr(
+                "Existing scheduling may start work.",
+                "现有调度可能启动工作。",
+            )
+            .into(),
+        );
     }
     if c["executor"] == false {
         lines.push(label("executor_off").into());
@@ -378,7 +384,7 @@ impl App {
                 "order_version",
                 "scope",
                 "acceptance",
-                "may_charge",
+                "may_start_work",
             ] {
                 let before = &old["card"][k];
                 let after = &new["card"][k];

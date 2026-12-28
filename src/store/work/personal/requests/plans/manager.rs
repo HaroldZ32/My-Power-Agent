@@ -57,7 +57,7 @@ pub(in crate::store::work::personal) fn reserve(
 ) -> Result<bool> {
     if turn["model"]["origin"] != "secretary"
         || intent::turn_holds_execution(turn)
-        || intent::turn_holds_paid_reply(turn)
+        || intent::turn_holds_reply(turn)
     {
         return Ok(false);
     }
@@ -497,7 +497,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             "acceptance":o.acceptance,"write_paths":o.write_paths});
     }
     let mut effect = json!({"kind":kind,"action":action,"target":target,"manager":manager,
-        "context":context,"binding":binding,"execution_impact":{"may_trigger_paid_runs":!bypass}});
+        "context":context,"binding":binding});
     if let Some(binding) = candidate_binding {
         effect["candidate_binding"] = json!(binding);
     }
@@ -812,9 +812,7 @@ pub(super) fn advance(
     {
         return conflict("manager_project_changed");
     }
-    if intent::turn_holds_execution(next.turn)
-        && plan_envelope(&next, &plan)["cost_bound"]["paid_runs"] == true
-    {
+    if intent::turn_holds_execution(next.turn) && may_start_work(&plan) {
         return conflict("execution_on_hold");
     }
     let kind = if managed {

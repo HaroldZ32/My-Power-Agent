@@ -260,7 +260,7 @@ fn cross_project_reference_is_resolved_again_for_each_reader() {
     );
 }
 
-fn permission(s: &mut Store, to: &Value, from: &Value, project: &str, budget: i64) -> Value {
+fn permission(s: &mut Store, to: &Value, from: &Value, project: &str) -> Value {
     let pre = dm(
         s,
         "0",
@@ -268,11 +268,68 @@ fn permission(s: &mut Store, to: &Value, from: &Value, project: &str, budget: i6
     )
     .unwrap();
     json!({"action":"policy.set","scope":pre["scope"],"version":pre["version"],"to":to,"from":from,
-        "project":project,"budget":budget,"seconds":300,"request_id":mint_random_hex(16).unwrap()})
+        "project":project,"request_id":mint_random_hex(16).unwrap()})
 }
 
 #[test]
-fn private_turn_is_single_bounded_and_cannot_become_work_or_trigger_an_answer_loop() {
+fn historical_grants_and_their_exact_receipts_cannot_authorize_a_new_reply() {
+    for old_remaining in [0, 1] {
+        let f = Fixture::new();
+        let mut s = f.open();
+        let to = person(&mut s, "2");
+        let from = person(&mut s, "0");
+        let mut old = permission(&mut s, &to, &from, "demo");
+        old["budget"] = json!(1);
+        old["version"] = json!(6);
+        let response =
+            json!({"status":"enabled","version":7,"remaining":1,"request_id":old["request_id"]});
+        f.db()
+            .execute(
+                "INSERT INTO direct_permissions VALUES(?1,'2',7,'{}',?2,9223372036854775807,0)",
+                params![to["identity"].as_str(), old_remaining],
+            )
+            .unwrap();
+        f.db()
+            .execute(
+                "INSERT INTO direct_receipts VALUES(?1,?2,?3,?4)",
+                params![
+                    from["identity"].as_str(),
+                    old["request_id"].as_str(),
+                    sha256_hex(&old.to_string()),
+                    response.to_string()
+                ],
+            )
+            .unwrap();
+        assert_eq!(dm(&mut s, "0", old.clone()).unwrap(), response);
+        old["budget"] = json!(2);
+        assert!(dm(&mut s, "0", old).is_err());
+        let send = |k: &str| json!({"action":"send","to":[to],"text":k,"request_id":k});
+        dm(&mut s, "0", send("waiting")).unwrap();
+        assert!(internal(&mut s, W::Next).is_null());
+        let new = permission(&mut s, &to, &from, "demo");
+        assert_eq!(new["version"], 8);
+        let mut stale = new.clone();
+        stale["version"] = json!(7);
+        assert_eq!(
+            dm(&mut s, "0", stale).unwrap_err().code(),
+            "stale_dialogue_policy"
+        );
+        assert_eq!(dm(&mut s, "0", new).unwrap()["version"], 9);
+        assert!(internal(&mut s, W::Next).is_null());
+        dm(&mut s, "0", send("authorized")).unwrap();
+        assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "authorized");
+        assert_eq!(
+            f.db()
+                .query_row("SELECT budget FROM direct_permissions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            old_remaining
+        );
+    }
+}
+
+#[test]
+fn private_replies_follow_the_sender_without_starting_work_or_an_answer_loop() {
     let f = Fixture::new();
     let mut s = f.open();
     let a = person(&mut s, "2");
@@ -280,11 +337,18 @@ fn private_turn_is_single_bounded_and_cannot_become_work_or_trigger_an_answer_lo
     let send = |k: &str| json!({"action":"send","to":[a],"text":"not authority","request_id":k});
     dm(&mut s, "3", send("unauthorized")).unwrap();
     assert!(internal(&mut s, W::Next).is_null());
-    let enable = permission(&mut s, &a, &b, "demo", 1);
+    let enable = permission(&mut s, &a, &b, "demo");
     assert!(dm(&mut s, "3", enable.clone()).is_err());
+    let mut old = enable.clone();
+    old["budget"] = json!(1);
+    assert_eq!(
+        dm(&mut s, "0", old).unwrap_err().code(),
+        "upgrade_client_direct_reply_scope"
+    );
     let enabled = dm(&mut s, "0", enable.clone()).unwrap();
+    assert!(enabled["deadline_ms"].is_null() && enabled.get("remaining").is_none());
     assert!(internal(&mut s, W::Next).is_null());
-    let reverse = permission(&mut s, &b, &a, "demo", 1);
+    let reverse = permission(&mut s, &b, &a, "demo");
     dm(&mut s, "0", reverse).unwrap();
     dm(&mut s, "0", send("another-sender")).unwrap();
     assert!(internal(&mut s, W::Next).is_null());
@@ -308,7 +372,7 @@ fn private_turn_is_single_bounded_and_cannot_become_work_or_trigger_an_answer_lo
         }))
         .is_err());
     let reply = W::DirectFinish {
-        run,
+        run: run.clone(),
         result: json!({"action":"reply","text":"hello"}),
     };
     let done = internal(&mut s, reply.clone());
@@ -318,8 +382,33 @@ fn private_turn_is_single_bounded_and_cannot_become_work_or_trigger_an_answer_lo
     assert_eq!(unread(&mut s, "3"), 1);
     assert_eq!(unread(&mut s, "2"), 2);
     assert_eq!(dm(&mut s, "0", enable).unwrap(), enabled);
-    dm(&mut s, "3", send("over-budget")).unwrap();
+    internal(&mut s, W::DirectStopped { run });
     assert!(internal(&mut s, W::Next).is_null());
+    for n in 0..12 {
+        let text = format!("ordinary-{n}");
+        let mut req = send(&text);
+        req["text"] = json!(text);
+        let sent = dm(&mut s, "3", req.clone()).unwrap();
+        assert_eq!(dm(&mut s, "3", req).unwrap(), sent);
+    }
+    for n in 0..12 {
+        let job = internal(&mut s, W::Next);
+        assert_eq!(job["dialogue"]["text"], format!("ordinary-{n}"));
+        assert!(job["deadline_ms"].is_null() && job.get("timeout_seconds").is_none());
+        let run = job["run"].as_str().unwrap().to_owned();
+        let done = internal(
+            &mut s,
+            W::DirectFinish {
+                run: run.clone(),
+                result: json!({"action":"reply","text":"hello"}),
+            },
+        );
+        assert_eq!(done["turn"], "replied");
+        internal(&mut s, W::DirectStopped { run });
+    }
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(unread(&mut s, "3"), 13);
+    assert_eq!(unread(&mut s, "2"), 2);
     assert_eq!(
         f.db()
             .query_row("SELECT count(*) FROM work_runs", [], |r| r.get::<_, i64>(0))
@@ -335,7 +424,10 @@ fn revoke_expiry_read_or_interruption_preserves_unanswered_mail_and_prevents_rel
     let to = person(&mut s, "1");
     let from = person(&mut s, "0");
     for how in ["revoke", "expire", "read", "restart", "invalid"] {
-        let req = permission(&mut s, &to, &from, "demo", 2);
+        let mut req = permission(&mut s, &to, &from, "demo");
+        if how == "expire" {
+            req["seconds"] = json!(7200);
+        }
         let state = dm(&mut s, "0", req).unwrap();
         let sent = dm(
             &mut s,
@@ -351,7 +443,7 @@ fn revoke_expiry_read_or_interruption_preserves_unanswered_mail_and_prevents_rel
             }
             "expire" => {
                 f.db()
-                    .execute("UPDATE direct_permissions SET deadline=1", [])
+                    .execute("UPDATE direct_reply_scopes SET deadline=1", [])
                     .unwrap();
             }
             "read" => {
@@ -398,7 +490,7 @@ fn active_run_only_sees_its_own_mail_and_idle_replies_wait_until_after_work() {
     let job = internal(&mut s, W::Next);
     let to = person(&mut s, "1");
     let from = person(&mut s, "0");
-    let enable = permission(&mut s, &to, &from, "other", 1);
+    let enable = permission(&mut s, &to, &from, "other");
     dm(&mut s, "0", enable).unwrap();
     dm(
         &mut s,
@@ -457,12 +549,12 @@ fn private_acknowledgement_wakes_only_the_original_sender_once() {
 }
 
 #[test]
-fn resident_running_order_blocks_an_idle_reply_without_charging_for_it() {
+fn resident_running_order_defers_an_idle_reply_without_advancing_the_cursor() {
     let f = Fixture::new();
     let mut s = f.open();
     let a = person(&mut s, "2");
     let b = person(&mut s, "3");
-    let permit = permission(&mut s, &a, &b, "demo", 1);
+    let permit = permission(&mut s, &a, &b, "demo");
     dm(&mut s, "0", permit).unwrap();
     let g = write(&mut s, "demo", goal());
     let mcp = |q: Value| json!({"op":"project_plan","action":"work","request":q});
@@ -488,10 +580,10 @@ fn resident_running_order_blocks_an_idle_reply_without_charging_for_it() {
     assert!(internal(&mut s, W::Next).is_null());
     assert_eq!(
         f.db()
-            .query_row("SELECT budget FROM direct_permissions", [], |r| r
+            .query_row("SELECT through_seq FROM direct_reply_scopes", [], |r| r
                 .get::<_, i64>(0))
             .unwrap(),
-        1
+        0
     );
     s.execute("2",&mcp(json!({"action":"submit","id":child["id"],"version":3,"request_id":"done","evidence":"checked"}))).unwrap();
     assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "later");
@@ -506,7 +598,7 @@ fn private_reply_is_delivered_but_the_owner_is_reserved_until_host_exit() {
         automatic(&mut s, "other");
         let to = person(&mut s, "1");
         let from = person(&mut s, "0");
-        let policy = permission(&mut s, &to, &from, "other", 2);
+        let policy = permission(&mut s, &to, &from, "other");
         dm(&mut s, "0", policy).unwrap();
         for id in ["first", "second"] {
             dm(

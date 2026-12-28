@@ -607,7 +607,7 @@ impl Store {
                         return not_found("unknown_secretary_request");
                     }
                     // Fence the old key in the same transaction that observed
-                    // its absence. A delayed POST cannot start a paid turn.
+                    // its absence. A delayed POST cannot start another turn.
                     validate_request_id(key)?;
                     let id = mint_random_hex(16)?;
                     let plan = json!({"operation_id":id,"request_id":key,"project":project,

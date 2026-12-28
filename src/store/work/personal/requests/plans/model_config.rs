@@ -7,8 +7,7 @@
 //! - `secretary` / `manager` service role model & timezone updates (`O34`)
 //!
 //! Enforces the `O34` field boundary table: never exposes or accepts raw
-//! `source_ref.source_id`, private paths, API keys, OAuth tokens, or self-budget
-//! raises, and explains local-retained controls when a boundary is hit.
+//! `source_ref.source_id`, private paths, API keys, or OAuth tokens, and explains local-retained controls when a boundary is hit.
 use super::super::lookup::models_view::{
     build_discovery_plan_for, check_effort, is_installed, match_tier_with_aliases,
     normalize_reason, platform_sources, source_incomplete, source_still_available, EffortCheck,
@@ -26,7 +25,6 @@ fn local_retained_summary() -> Value {
     json!({
         "local_only": [
             {"field": "model-sources (auth.json / API key / OAuth / base_url)", "entrypoint": "mpa models source import <harness> <alias> <dir>"},
-            {"field": "secretary turn budget (/budget)", "entrypoint": "/budget"},
             {"field": "immediate 15-minute read permission revoke (/revoke)", "entrypoint": "/revoke"},
             {"field": "paired device bearer tokens", "entrypoint": "local pairing panel"}
         ],
@@ -930,8 +928,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         }
                     }
                 }
-                let may_trigger_paid_runs = wakes_automatic || !active_grants.is_empty();
-                if may_trigger_paid_runs
+                let may_start_work = wakes_automatic || !active_grants.is_empty();
+                if may_start_work
                     && crate::store::work::personal::intent::turn_holds_execution(call.turn)
                 {
                     return Ok(Preview::BlockedByIntent(
@@ -941,7 +939,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 execution_impact = json!({
                     "automatic_projects": wakes_automatic,
                     "active_grants": active_grants,
-                    "may_trigger_paid_runs": may_trigger_paid_runs,
+                    "may_start_work": may_start_work,
                 });
             }
             let spec = json!({

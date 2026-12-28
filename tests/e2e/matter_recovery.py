@@ -147,7 +147,7 @@ def unknown(lab):
         assert turn["reason"] == "personal_result_unknown" and turn["starts"] == 1
         assert turn["progress"]["dispatch"]["phase"] == "sent"
         restart(lab, stack, api)
-        for lang, label in (("zh", "可能已计费"), ("en", "provider bill")):
+        for lang, label in (("zh", "原始回执"), ("en", "original receipt")):
             with Terminal(lab).open(lang, 58, 22) as tty:
                 tty.wait(label, also=(turn["request_id"],), absent=("REPLY-LOST",))
         assert wait(lab, "interrupted")["request_id"] == turn["request_id"]
@@ -297,8 +297,8 @@ def direct(lab):
                    secretary_posts=api.posts), flush=True)
 
 
-def budget(lab):
-    order(lab, capped=True)
+def hold_reply(lab):
+    order(lab, hold=True)
 
 
 def cancel(lab):
@@ -309,7 +309,7 @@ def disabled(lab):
     order(lab, disable=True)
 
 
-def order(lab, capped=False, stop=False, disable=False):
+def order(lab, hold=False, stop=False, disable=False):
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         lab.api("director", action="dismiss", epoch=1)
@@ -336,11 +336,7 @@ def order(lab, capped=False, stop=False, disable=False):
                 review_id=request["review_id"], decision="approve")
         done = wait(lab, "done")
         api.goal = done["business"]["result"]["goal"]
-        if capped:
-            page = turns(lab)
-            lab.api("secretary", action="personal.budget", request_id=nonce(),
-                    to=page["peer"]["address"], expected=page["budget"], turns=1)
-        send(lab, "等 a 工单有新状态了就通知我。")
+        send(lab, "等 a 工单有新状态了就通知我。" + ("仅投递，不要回复。" if hold else ""))
         parked = wait(lab, "waiting")
         assert parked["progress"]["wait"]["order"]["order_id"] == api.goal
         assert parked["starts"] == 1 and not turns(lab)["pending"]
@@ -375,14 +371,14 @@ def order(lab, capped=False, stop=False, disable=False):
             return
         lab.write(action="publish", id=api.goal)
         done = wait(lab, "done", timeout=25)
-        if capped:
-            assert done["order_receipt"]["resume_skipped"] == "chat_budget_exhausted"
+        if hold:
+            assert done["order_receipt"]["resume_skipped"] == "reply_held"
             assert done["starts"] == 1 and api.posts == before
             for lang, label in (("en", "Order update"), ("zh", "工单有变化")):
                 with Terminal(lab).open(lang, 58, 22) as tty:
-                    tty.wait(label, also=(api.goal, done["order_receipt"]["status"], "/budget"))
+                    tty.wait(label, also=(api.goal, done["order_receipt"]["status"]))
             assert api.posts == before
-            print("V5/V8 local order receipt visible after budget exhaustion, no paid continuation")
+            print("V5/V8 order receipt visible after an explicit reply refusal, no continuation")
             return
         assert done["answer"] == "ORDER-CHANGED" and done["starts"] == 2
         assert api.posts == before + 1 and not manager.checked
@@ -394,7 +390,7 @@ def order(lab, capped=False, stop=False, disable=False):
 
 
 if __name__ == "__main__":
-    cases = (loop, direct, consult, order, budget, cancel, disabled, unknown, missing)
+    cases = (loop, direct, consult, order, hold_reply, cancel, disabled, unknown, missing)
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=[c.__name__ for c in cases] + ["all"], nargs="?", default="all")
     args = parser.parse_args()

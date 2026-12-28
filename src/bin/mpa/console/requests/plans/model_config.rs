@@ -270,8 +270,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     }
     lines.push(
         tr(
-            "Local-only settings retained: credential source files (`mpa models source import`), `/budget`, `/revoke`",
-            "本机保留项：凭据源文件导入（mpa models source import）、/budget、/revoke",
+            "Local-only settings retained: credential source files (`mpa models source import`), `/revoke`",
+            "本机保留项：凭据源文件导入（mpa models source import）、/revoke",
         )
         .into(),
     );
@@ -282,8 +282,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     lines.push(
         if t["automatic"] == true || e["execution_impact"]["automatic_projects"] == true {
             tr(
-                "Existing scheduling may run paid work",
-                "已有自动调度可能触发付费运行",
+                "Existing scheduling may start work",
+                "已有自动调度可能启动工作",
             )
             .into()
         } else if t["grant"].is_object() {
@@ -305,8 +305,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             )
         } else {
             tr(
-                "No new execution grant · 0 runs",
-                "不新增执行授权 · 0 次工程运行",
+                "No new execution grant · no work starts",
+                "不新增执行授权 · 不启动工程任务",
             )
             .into()
         },

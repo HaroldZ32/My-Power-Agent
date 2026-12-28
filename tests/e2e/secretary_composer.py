@@ -99,7 +99,7 @@ def run(lab):
                 tty.wait("Send to model")
                 tty.type("answer using a stream")
                 tty.keys("Enter")
-                tty.wait("Charges may apply")
+                tty.wait("Send shared context")
                 tty.keys("Y")
                 tty.wait("streamed-fragment", timeout=45)
                 assert api.checked == 1

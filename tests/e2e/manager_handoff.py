@@ -76,7 +76,7 @@ def run(lab):
             draft = pending(lab, tty)
             assert draft["effect"]["action"] == "consult_manager"
             assert not lab.board()["orders"] and not manager.posts
-            assert draft["envelope"]["cost_bound"]["paid_runs"]
+            assert "cost_bound" not in draft["envelope"]
             tty.keys("2", "Enter")
             tty.paste("优先测试重试")
             tty.keys("Enter")
@@ -85,7 +85,7 @@ def run(lab):
             assert amended["effect"]["context"]["change"] == "优先测试重试"
             manager.replay = amended
             second = proceed(lab, tty, amended, "请总经理拟方案")
-            assert manager.replay is None and not second["envelope"]["cost_bound"]["paid_runs"]
+            assert manager.replay is None and second["effect"]["dispatch"] == "register"
             tty.wait("总经理建议", also=(SPEC["outcome"],))
             assert manager.checked == 1 and not lab.board()["orders"]
             approved = approve(lab, api, tty, second)
@@ -273,8 +273,8 @@ def per_matter_advice(lab):
             send(api, tty, "任命 8531 为总经理，负责 a 七天，授权他安排工作。", action="appoint",
                  person=MANAGER, projects=["a"], days=7, level=2)
             appointment = pending(lab, tty)
-            tty.wait("每项授权委托最多自动咨询一次", also=("持续产生费用", "按事项持续计费"))
-            assert appointment["envelope"]["cost_bound"]["advice_per_matter"] is True
+            tty.wait("每项授权委托最多自动咨询一次", also=("允许对后续事项进行咨询",))
+            assert appointment["effect"]["policy"]["advice_per_matter"] is True
             assert not manager.checked
             approve(lab, api, tty, appointment)
             api.tool = "chat_goal"

@@ -1107,6 +1107,7 @@ impl Store {
         work::initialize_manager_reviews(&mut db)?;
         work::personal::initialize(&mut db)?;
         database::dispatch::initialize(&mut db)?;
+        work::direct::dialogue::initialize_reply_scopes(&mut db)?;
         work::initialize_overview(&db)?;
         Ok(Self {
             db,

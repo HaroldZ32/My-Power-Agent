@@ -128,15 +128,15 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             format!(
                 "{} {}",
                 tr(
-                    "Existing scheduling or goal grant may start paid runs immediately.",
-                    "已有调度或单目标授权可能立即触发付费运行。"
+                    "Existing scheduling or goal grant may start work immediately.",
+                    "已有调度或单目标授权可能立即启动工作。"
                 ),
                 label(&t["grant"]["goal"])
             )
         } else {
             tr(
-                "Effective on approval · no new execution grant · 0 runs",
-                "批准后生效 · 不新增执行授权 · 0 次工程运行",
+                "Effective on approval · no new execution grant · no work starts",
+                "批准后生效 · 不新增执行授权 · 不启动工程任务",
             )
             .into()
         })
@@ -204,8 +204,8 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         ));
         lines.push(
             tr(
-                "One paid call · unknown price · no work starts. Review the result separately.",
-                "总经理调用 1 次 · 金额未知 · 不开工，收到建议后另行核对",
+                "Ask the manager for advice. Work waits for a separate decision.",
+                "请总经理提供建议 · 暂不开工，收到建议后另行核对",
             )
             .into(),
         );
@@ -334,7 +334,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         lines.push(format!(
             "{} {}",
             tr(
-                "Paid advice for this request · term total",
+                "Advice for this request · term total",
                 "按事项咨询 · 任内已用"
             ),
             mandate["call"]
@@ -384,8 +384,8 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "intake" => {
             lines.push(
                 tr(
-                    "Local import · no checkout writes or paid execution",
-                    "本机接入 · 不写源目录，不启动付费执行",
+                    "Local import · no checkout writes or work starts",
+                    "本机接入 · 不写源目录，不启动执行",
                 )
                 .into(),
             );
@@ -431,8 +431,8 @@ fn describe(r: &Value, actionable: bool) -> String {
     if actionable {
         lines.push(
             tr(
-                "Return result to secretary · up to 1 follow-up turn · price unknown",
-                "结果告知秘书 · 最多续聊一轮 · 金额未知",
+                "Return this operation’s result to the secretary",
+                "本次操作的结果将告知秘书",
             )
             .into(),
         );

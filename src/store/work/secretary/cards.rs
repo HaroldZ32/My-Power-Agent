@@ -229,7 +229,7 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
         );
     }
     card["automatic"] = json!(board.automatic);
-    card["may_charge"] = json!(if card["action"] == "automatic" {
+    card["may_start_work"] = json!(if card["action"] == "automatic" {
         card["on"] == true
     } else {
         board.automatic

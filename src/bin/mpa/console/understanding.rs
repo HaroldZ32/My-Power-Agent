@@ -1,12 +1,11 @@
 //! Approval applies only to an unresolved, locally typed request in the
 //! displayed project. It never makes an action executable.
 use super::*;
-use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Consent {
-    permitted: Option<(Instant, Value)>,
-    project: Option<(Instant, Value, u8)>,
+    permitted: Option<Value>,
+    project: Option<Value>,
     suggestions: Option<(Value, Vec<String>)>,
     in_flight: Vec<Value>,
     request: Option<Value>,
@@ -24,9 +23,7 @@ impl App {
             .consent
             .permitted
             .as_ref()
-            .is_some_and(|(at, key)| {
-                at.elapsed() < Duration::from_secs(900) && *key == self.scope()
-            })
+            .is_some_and(|key| *key == self.scope())
     }
 
     pub(super) fn local_only(&mut self) {
@@ -82,7 +79,7 @@ impl App {
             }
             // Only the store can attest that no reservation exists and
             // permanently fence the old key. A transport error or an
-            // unknown receipt must never grant permission to charge again.
+            // unknown receipt must never grant permission to send again.
             if receipt["instance"] != prior["expected_instance"]
                 || receipt["request_id"] != prior["request_id"]
             {
@@ -115,8 +112,10 @@ impl App {
             .as_str()
             .unwrap_or(tr("Host default", "宿主默认"));
         let policy = if session {
-            tr("For 15 min or until exit, allow the same scope for unresolved turns here. /local revokes.",
-            "授权本工程本次会话内同范围的未识别原话，最长 15 分钟。/local 撤销。")
+            tr(
+                "Allow the same scope in this project until exit. /local revokes.",
+                "授权本工程本次会话内同范围的未识别原话。/local 撤销。",
+            )
         } else {
             tr("Once only.", "仅本次。")
         };
@@ -129,8 +128,8 @@ impl App {
                 .unwrap_or(tr("Host login", "宿主登录")),
             name,
             tr(
-                "Only this text goes to the secretary model. May cost money. Proposal only.",
-                "仅向秘书模型发送本轮原话。可能收费，只可拟办。"
+                "Only this text goes to the secretary model. Proposal only.",
+                "仅向秘书模型发送本轮原话，只可拟办。"
             ),
             self.composer
                 .consent
@@ -217,7 +216,7 @@ impl App {
             return Err("stale_interpretation_approval".into());
         }
         if session && approval.is_some() {
-            self.composer.consent.permitted = Some((Instant::now(), self.scope()));
+            self.composer.consent.permitted = Some(self.scope());
         }
         self.composer.consent.unknown.push(request.clone());
         let call = client.secretary(request.clone());
@@ -251,8 +250,8 @@ impl App {
         format!("{} · {} / {} · {}\n{}\n\n{}",
             self.project,text(&profile["harness"]),profile["model"].as_str().unwrap_or(tr("Host default","宿主默认")),
             profile["profile_id"].as_str().unwrap_or(tr("Host login","宿主登录")),
-            tr("For 15 minutes or 20 questions, send unresolved messages, shared history and project context to this model. It may read names, workload, tasks and decisions. Charges may apply. Replies are shared in this project. Review any action separately. /local revokes.",
-            "最多 15 分钟、20 轮。向该模型发送当前及后续未识别原话、项目共享历史和上下文，可查姓名、负载、工单、待决事项。可能产生费用，答复在本项目共享。每项操作另行核对。输入 /local 撤销。"),
+            tr("For this session, send unresolved messages, shared history and project context to this model. It may read names, workload, tasks and decisions. Replies are shared in this project. Review any action separately. /local revokes.",
+            "本次会话中，向该模型发送当前及后续未识别原话、项目共享历史和上下文，可查姓名、负载、工单、待决事项。答复在本项目共享。每项操作另行核对。输入 /local 撤销。"),
             self.composer.consent.request.as_ref().map(|r|text(&r["text"])).unwrap_or_default())
     }
 
@@ -274,7 +273,7 @@ impl App {
             return Err("stale_dialogue_permission".into());
         }
         self.clear_dialogue();
-        self.composer.consent.project = Some((Instant::now(), self.scope(), 20));
+        self.composer.consent.project = Some(self.scope());
         Ok(text(&pending["text"]).to_owned())
     }
 
@@ -285,11 +284,7 @@ impl App {
                 .consent
                 .project
                 .as_ref()
-                .is_some_and(|(start, scope, left)| {
-                    *left > 0
-                        && start.elapsed() < Duration::from_secs(900)
-                        && *scope == self.scope()
-                })
+                .is_some_and(|scope| *scope == self.scope())
     }
 
     pub(super) fn remember_suggestions(&mut self, reply: &Value) {
@@ -315,9 +310,6 @@ impl App {
             return Err("project_dialogue_expired".into());
         }
         let consent = &mut self.composer.consent;
-        if let Some((_, _, left)) = &mut consent.project {
-            *left -= 1;
-        }
         consent.in_flight.push(request.clone());
         Ok(())
     }
@@ -337,8 +329,7 @@ impl App {
         raw: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        // A paid turn may have used the last allowed call. A receipt lookup
-        // authorizes no new model use, even after expiry or local revocation.
+        // A receipt lookup never authorizes a new invocation, even after revocation.
         if let Some(key) = self.pending_dialogue(&raw).cloned() {
             let receipt = client
                 .conversation(
@@ -358,7 +349,7 @@ impl App {
                     && receipt["reason"] == "dialogue_not_reserved"
                 {
                     // Keep the draft editable. A fresh Enter is required to
-                    // start another turn under the current scope and budget.
+                    // start another turn under the current scope.
                     self.dialog=Some(Dialog::Notice(tr(
                         "The request never arrived. Its old key is closed. Review your draft and press Enter to resend.",
                         "请求尚未送达，旧请求号已关闭。请核对保留的原稿，按回车重新发送。").into()));
@@ -368,7 +359,7 @@ impl App {
                 return self.load_room(client, self.project.clone(), false).await;
             }
             return Err(tr(
-                "Pending receipt. No repeat charge.",
+                "Pending receipt. Request not resent.",
                 "正在核对回执，未再次发送。",
             )
             .into());
@@ -439,8 +430,8 @@ impl App {
                 id,
                 view::visible(text(&view["question"])),
                 tr(
-                    "Send only this question? An authorized idle reply may incur a charge.",
-                    "仅发送这条问题？已授权的空闲回复可能产生费用。"
+                    "Send only this question? The leader may reply if authorized.",
+                    "仅发送这条问题？获授权的负责人可在空闲时回复。"
                 )
             );
             request["action"] = json!("inquiry.send");
@@ -606,7 +597,7 @@ mod dialogue_tests {
     #[tokio::test]
     async fn early_interrupt_leaves_no_interpretation_to_recover() {
         let mut app = configured();
-        app.composer.consent.permitted = Some((Instant::now(), app.scope()));
+        app.composer.consent.permitted = Some(app.scope());
         // Esc was consumed during the preceding preview await. The local
         // ledger must remain empty even when no server can be contacted.
         let sender = app.pointer.begin_operation();
@@ -618,7 +609,7 @@ mod dialogue_tests {
     }
 
     #[test]
-    fn early_interrupt_spends_no_dialogue_turn() {
+    fn early_interrupt_does_not_register_an_unsent_turn() {
         let mut app = configured();
         app.approve_dialogue(&app.dialogue_consent()).unwrap();
         let sender = app.pointer.begin_operation();
@@ -626,15 +617,15 @@ mod dialogue_tests {
         let req = json!({"request_id":"not-sent"});
         assert!(app.reserve_dialogue(&req).is_err());
         assert!(app.composer.consent.in_flight.is_empty());
-        assert_eq!(app.composer.consent.project.as_ref().unwrap().2, 20);
+        assert!(app.dialogue_permitted());
         let _next = app.pointer.begin_operation();
         sender.send_replace(true);
         app.reserve_dialogue(&req).unwrap();
-        assert_eq!(app.composer.consent.project.as_ref().unwrap().2, 19);
+        assert_eq!(app.composer.consent.in_flight, [req]);
     }
 
     #[test]
-    fn project_grant_is_distinct_bounded_and_revoked_on_instance_or_policy_change() {
+    fn project_grant_is_scoped_and_revoked_on_instance_or_policy_change() {
         let mut app = configured();
         assert!(!app.dialogue_permitted());
         let preview = app.dialogue_consent();
@@ -643,14 +634,16 @@ mod dialogue_tests {
         let mut app = configured();
         app.approve_dialogue(&app.dialogue_consent()).unwrap();
         assert!(!app.session_permission());
-        for n in 0..20 {
+        for n in 0..30 {
             app.reserve_dialogue(&json!({"request_id":n})).unwrap();
+            app.remember_suggestions(&json!({"request_id":n}));
         }
-        assert!(app.reserve_dialogue(&json!({})).is_err());
+        assert!(app.dialogue_permitted());
+        app.room.status["version"] = json!(6);
+        assert!(!app.dialogue_permitted());
         let mut app = configured();
         app.approve_dialogue(&app.dialogue_consent()).unwrap();
-        assert!(app.dialogue_permitted());
-        app.composer.consent.project.as_mut().unwrap().0 -= Duration::from_secs(902);
+        app.room.status["policy"]["secretary"]["model"] = json!("other");
         assert!(!app.dialogue_permitted());
         let mut app = configured();
         app.approve_dialogue(&app.dialogue_consent()).unwrap();
@@ -660,8 +653,8 @@ mod dialogue_tests {
     }
 
     #[test]
-    fn exhausted_or_expired_dialogue_can_recover_only_its_existing_request() {
-        for calls in [1, 20] {
+    fn revoked_dialogue_can_recover_only_its_existing_request() {
+        for calls in [1, 25] {
             let mut app = configured();
             app.approve_dialogue(&app.dialogue_consent()).unwrap();
             for n in 1..=calls {
@@ -670,14 +663,11 @@ mod dialogue_tests {
                     .unwrap();
             }
             let text = format!("turn {calls}");
-            if calls == 1 {
-                app.composer.consent.project.as_mut().unwrap().0 -= Duration::from_secs(901);
-            }
+            app.local_only();
             assert!(!app.dialogue_permitted());
             assert_eq!(app.pending_dialogue(&text).unwrap()["request_id"], calls);
             assert!(app.pending_dialogue("different").is_none());
             assert!(app.reserve_dialogue(&json!({})).is_err());
-            app.local_only();
             assert!(app.pending_dialogue(&text).is_some());
             app.data["board"]["instance"] = json!("other");
             assert!(app.pending_dialogue(&text).is_none());

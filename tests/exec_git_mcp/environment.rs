@@ -511,7 +511,7 @@ async fn direct_message_waits_for_resident_turn_then_releases_the_next_work_prom
     let seen = c.direct_messages(scope.clone()).await.unwrap();
     c.direct_messages(
         json!({"action":"policy.set","project":"team","to":to,"from":from,"version":seen["version"],
-        "scope":seen["scope"],"budget":1,"seconds":180,"request_id":"allow"}),
+        "scope":seen["scope"],"seconds":180,"request_id":"allow"}),
     )
     .await
     .unwrap();

@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn f3_help_menu_and_dispatch_share_unavailability_reasons() {
         let mut app = chat();
-        app.personal.budget = json!({"remaining":0});
+        app.composer.disconnected = true;
         let blocked = app.send_block().unwrap();
         assert!(screen(&mut app, 100, 24).contains(&blocked));
         app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));

@@ -57,18 +57,20 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
         }
     }
     if policy["advice_per_matter"] == true {
-        lines.push(tr("  One automatic paid consultation per authorized user request. No term cap. Charges may continue until expiry. Price unknown.",
-            "  每项授权委托最多自动咨询一次，任内不设总次数上限。到期前可能持续产生费用，金额未知。").into());
+        lines.push(
+            tr(
+                "  One automatic consultation per authorized user request. No term cap.",
+                "  每项授权委托最多自动咨询一次，任内不设总次数上限。",
+            )
+            .into(),
+        );
         lines.push(tr("  Shares the brief, candidates and relevant work. Set 0 calls for per-call approval. Hiring, removal and new run grants require review.",
             "  转交委托、人员候选和相关工单。设为 0 次可逐次确认。增删人员和新增开工授权仍需审批。").into());
     } else if let Some(n) = policy["advice_calls"].as_u64() {
         lines.push(format!(
             "  {} {n} {}",
             tr("Automatic manager advice up to", "任内自动咨询总经理最多"),
-            tr(
-                "paid calls across these projects (price unknown)",
-                "次，以上项目共用，金额未知"
-            )
+            tr("consultations across these projects", "次，以上项目共用")
         ));
         if let Some(used) = policy["advice_used"].as_u64() {
             lines.push(format!(
@@ -79,7 +81,7 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
             ));
         }
         lines.push(tr("  Sends the brief, roster, candidates and relevant task to the configured manager. Set 0 to ask before each call.",
-            "  当前委托、人员候选和相关工单发给所配总经理。设为 0 可逐次确认咨询费用。").into());
+            "  当前委托、人员候选和相关工单发给所配总经理。设为 0 可逐次确认是否咨询。").into());
         if policy["level"] == 2 {
             lines.push(tr("  In this scope the manager may assign idle members and organize work directly. Hiring, removal and new run grants require your approval.",
             "  授权范围内，总经理可直接安排任务、调入空闲成员。新招、删人和新增开工授权需你批准。").into());
@@ -161,8 +163,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         }
         lines.push(
             tr(
-                "  Standing mandate may charge manager calls when leader requests staffing",
-                "  负责人提出缺人请求时可能自动触发总经理计费评估",
+                "  Standing mandate may consult the manager when leader requests staffing",
+                "  负责人提出缺人请求时可能自动请总经理评估",
             )
             .into(),
         );
@@ -357,8 +359,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     }
     lines.push(if t["automatic"] == true {
         tr(
-            "Existing scheduling may run paid work",
-            "已有自动调度可能触发付费运行",
+            "Existing scheduling may start work",
+            "已有自动调度可能启动工作",
         )
         .into()
     } else if t["grant"].is_object() {
@@ -371,8 +373,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         )
     } else {
         tr(
-            "No new execution grant · 0 runs",
-            "不新增执行授权 · 0 次工程运行",
+            "No new execution grant · no work starts",
+            "不新增执行授权 · 不启动工程任务",
         )
         .into()
     })

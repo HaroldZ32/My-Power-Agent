@@ -1,9 +1,12 @@
 // Construct an older schema only in an offline, disposable test database.
-const CURRENT_WRITER: i64 = 56;
+const CURRENT_WRITER: i64 = 57;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
-    db.execute_batch("DROP TABLE order_events; DROP TABLE order_checkpoints; DROP TABLE order_attempts; DROP TABLE project_pauses; DROP TABLE order_dispatch; DROP TABLE dispatch_attempts; DROP TABLE dispatch_actions; DROP TABLE dispatch_items; DROP TABLE dispatch_sources;").unwrap();
+    db.execute_batch("DROP TABLE direct_reply_scopes;").unwrap();
+    if version < 56 {
+        db.execute_batch("DROP TABLE order_events; DROP TABLE order_checkpoints; DROP TABLE order_attempts; DROP TABLE project_pauses; DROP TABLE order_dispatch; DROP TABLE dispatch_attempts; DROP TABLE dispatch_actions; DROP TABLE dispatch_items; DROP TABLE dispatch_sources;").unwrap();
+    }
     if version < 55 {
         // This optional table first appeared after the original writer 54.
         db.execute_batch("DROP TABLE IF EXISTS secretary_deferred_drafts;").unwrap();
