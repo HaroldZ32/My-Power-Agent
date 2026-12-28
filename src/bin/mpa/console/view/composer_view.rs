@@ -521,6 +521,13 @@ impl App {
                     _ => tr("Reply", "回复"),
                 };
                 sections.push(Section::new(format!("{id}/status"), label, accent.bold()));
+                if turn["order_receipt"].is_object() {
+                    sections.push(Section::new(
+                        format!("{id}/order"),
+                        requests::order_update(&turn["order_receipt"]),
+                        Style::new(),
+                    ));
+                }
                 let value = turn["answer"]
                     .as_str()
                     .or_else(|| match turn["reason"].as_str() {

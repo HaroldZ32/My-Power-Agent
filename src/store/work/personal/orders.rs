@@ -102,7 +102,13 @@ pub(super) fn reconcile(db: &Connection, t: &Value, now: i64) -> Result<Check> {
     if let Err(e) = current(db, t) {
         return stop(e.code());
     }
-    let order = match requests::get(db, id).and_then(|r| snapshot(db, t, &r)) {
+    // A changed order observed after a long outage cannot extend the
+    // authority to start a paid follow-up. Expiry wins even at equality.
+    let until = wait["expires_ms"].as_i64().unwrap_or(now);
+    if until <= now {
+        return stop("order_wait_timeout");
+    }
+    let mut order = match requests::get(db, id).and_then(|r| snapshot(db, t, &r)) {
         Ok(o) => o,
         Err(e) => return stop(e.code()),
     };
@@ -113,10 +119,6 @@ pub(super) fn reconcile(db: &Connection, t: &Value, now: i64) -> Result<Check> {
         return stop("stale_project_instance");
     }
     if order == *before {
-        let until = wait["expires_ms"].as_i64().unwrap_or(now);
-        if until <= now {
-            return stop("order_wait_timeout");
-        }
         let due = wait["check_ms"].as_i64().unwrap_or(now);
         if due > now {
             return Ok(Check::Sleep(due));
@@ -126,9 +128,18 @@ pub(super) fn reconcile(db: &Connection, t: &Value, now: i64) -> Result<Check> {
             params![next,key])?;
         return Ok(Check::Sleep(next));
     }
-    let resume =
-        budget::available(db, field(&t["to"], "identity")?)? && !intent::turn_holds_paid_reply(t);
-    let state = if resume { "queued" } else { "done" };
+    let funded = budget::available(db, field(&t["to"], "identity")?)?;
+    let resume = funded && !intent::turn_holds_paid_reply(t);
+    let state = if resume {
+        "queued"
+    } else {
+        order["resume_skipped"] = json!(if funded {
+            "paid_reply_held"
+        } else {
+            "chat_budget_exhausted"
+        });
+        "done"
+    };
     if db.execute(
         "UPDATE personal_turns SET status=?1,updated_ms=?2,seen_ms=NULL,
         body=json_set(json_remove(body,'$.progress.wake'),'$.order_receipt',json(?3),

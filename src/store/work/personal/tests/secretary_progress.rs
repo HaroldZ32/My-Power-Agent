@@ -981,6 +981,7 @@ fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
         "restart",
         "cancel",
         "timeout",
+        "changed_after_timeout",
         "budget",
         "review",
         "recreated",
@@ -1068,6 +1069,16 @@ fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
             } else {
                 change_order(&mut s, change);
             }
+            if phase == "changed_after_timeout" {
+                recovery::recover_pending(&s.db).unwrap();
+                let deadline = waiting["progress"]["wait"]["expires_ms"].as_i64().unwrap();
+                let expired = recovery::tick(&s.db, deadline).unwrap();
+                assert_eq!(expired["jobs"], json!([]));
+                let t = receipt(&s.db, "long").unwrap();
+                assert_eq!(t["reason"], "order_wait_timeout");
+                assert_eq!(t["starts"], 1);
+                assert!(t["order_receipt"].is_null());
+            }
             if phase == "restart" {
                 recovery::recover_pending(&s.db).unwrap();
             }
@@ -1075,13 +1086,20 @@ fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
         let batch = recovery::tick(&s.db, now_ms()).unwrap();
         assert_eq!(recovery::tick(&s.db, i64::MAX).unwrap()["jobs"], json!([]));
         let t = receipt(&s.db, "long").unwrap();
-        if matches!(phase, "cancel" | "timeout" | "recreated") {
+        if matches!(
+            phase,
+            "cancel" | "timeout" | "changed_after_timeout" | "recreated"
+        ) {
             assert_eq!(t["status"], "interrupted", "{phase}");
             assert_eq!(batch["jobs"], json!([]));
         } else {
             assert_eq!(t["order_receipt"]["order_id"], order);
             assert_ne!(t["order_receipt"]["status"], "DRAFT");
             if phase == "budget" {
+                assert_eq!(
+                    t["order_receipt"]["resume_skipped"],
+                    "chat_budget_exhausted"
+                );
                 assert_eq!(t["status"], "done");
                 assert_eq!(t["starts"], 1);
             } else {

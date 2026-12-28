@@ -185,7 +185,11 @@ def direct(lab):
               dict(approvals=1, manager_calls=0, drafts=1, starts=done["starts"]), flush=True)
 
 
-def order(lab):
+def budget(lab):
+    order(lab, capped=True)
+
+
+def order(lab, capped=False):
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         lab.api("director", action="dismiss", epoch=1)
@@ -212,6 +216,10 @@ def order(lab):
                 review_id=request["review_id"], decision="approve")
         done = wait(lab, "done")
         api.goal = done["business"]["result"]["goal"]
+        if capped:
+            page = turns(lab)
+            lab.api("secretary", action="personal.budget", request_id=nonce(),
+                    to=page["peer"]["address"], expected=page["budget"], turns=1)
         send(lab, "等 a 工单有新状态了就通知我。")
         parked = wait(lab, "waiting")
         assert parked["progress"]["wait"]["order"]["order_id"] == api.goal
@@ -222,6 +230,15 @@ def order(lab):
         assert wait(lab, "waiting")["starts"] == 1 and api.posts == before
         lab.write(action="publish", id=api.goal)
         done = wait(lab, "done", timeout=25)
+        if capped:
+            assert done["order_receipt"]["resume_skipped"] == "chat_budget_exhausted"
+            assert done["starts"] == 1 and api.posts == before
+            for lang, label in (("en", "Order update"), ("zh", "工单有变化")):
+                with Terminal(lab).open(lang, 58, 22) as tty:
+                    tty.wait(label, also=(api.goal, done["order_receipt"]["status"], "/budget"))
+            assert api.posts == before
+            print("V5/V8 local order receipt visible after budget exhaustion, no paid continuation")
+            return
         assert done["answer"] == "ORDER-CHANGED" and done["starts"] == 2
         assert api.posts == before + 1 and not manager.checked
         assert not lab.board()["automatic"]
@@ -231,9 +248,9 @@ def order(lab):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["loop", "consult", "direct", "order", "all"], nargs="?", default="all")
+    parser.add_argument("case", choices=["loop", "consult", "direct", "order", "budget", "all"], nargs="?", default="all")
     args = parser.parse_args()
-    for case in (loop, direct, consult, order):
+    for case in (loop, direct, consult, order, budget):
         if args.case in ("all", case.__name__):
             with tempfile.TemporaryDirectory(prefix="mpa-m71-") as root:
                 lab = Lab(Path(root))
