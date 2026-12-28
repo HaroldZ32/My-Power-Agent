@@ -4,9 +4,11 @@ Requires an already logged-in Codex and an operator who may use the real
 service. Uses the stock host adapter. Only synthetic projects are provisioned.
 The observer never types in Home, answers a question, chooses a tool or
 modifies a task. Use tmux to interact with the displayed socket. The separate
-observer prompt accepts 'open', 'record' or 'finish' only.
+observer prompt accepts 'open', 'record', 'inspect' or 'finish' only.
 """
 import argparse
+import hashlib
+import time
 from contextlib import closing
 import json
 import os
@@ -17,6 +19,7 @@ import sqlite3
 import subprocess
 import tempfile
 
+from autonomy_matrix import revision
 from roadmap_lab import Lab, REPO, nonce
 from terminal_lab import Terminal
 
@@ -124,13 +127,15 @@ def snapshot(home):
         # Whitelist business metadata only. Keep transcripts, request arguments,
         # storage paths, provider data and bearer credentials out of the report.
         return dict(
+            captured_ms=time.time_ns() // 1_000_000,
+            pauses=rows("SELECT uid,created_ms FROM project_pauses ORDER BY created_ms"),
             turns=rows("""SELECT seq,status,created_ms,updated_ms,body->>'source' AS source,
                          body->>'starts' AS starts FROM personal_turns ORDER BY seq"""),
             approvals=rows("""SELECT seq,kind,state,body->>'tool' AS tool,
                              decision->>'decision' AS decision FROM chat_requests ORDER BY seq"""),
             dispatch=rows("""SELECT action,state,created_ms,updated_ms FROM dispatch_attempts
                             ORDER BY created_ms"""),
-            roots=rows("""SELECT order_id,slot,intent,created_ms,updated_ms FROM order_dispatch
+            roots=rows("""SELECT uid,order_id,slot,intent,created_ms,updated_ms FROM order_dispatch
                          ORDER BY created_ms"""),
             orders=rows("""SELECT project,o.value->>'id' AS id,o.value->>'parent' AS parent,
                           o.value->>'owner' AS owner,o.value->>'version' AS version,
@@ -139,10 +144,43 @@ def snapshot(home):
                           o.value->>'$.integration.verification.passed' AS passed
                           FROM work_boards b,json_each(b.body,'$.orders') o"""),
             runs=rows("""SELECT project,owner,order_id,started_ms,ended_ms,
-                        result->>'action' AS result FROM work_runs ORDER BY started_ms"""),
-            reports=rows("""SELECT seq,order_id,kind,version,state,created_ms,ack_ms,
+                        CASE WHEN json_valid(result) THEN result ELSE '{}' END->>'action' AS result FROM work_runs ORDER BY started_ms"""),
+            reports=rows("""SELECT seq,uid,order_id,kind,object,version,state,created_ms,ack_ms,
                            visible_ref IS NOT NULL AS delivered FROM order_events ORDER BY seq"""),
             provider=counts(home))
+
+
+def artifacts(lab, setup, observation):
+    """Check submitted snapshots in private views without running supplied code.
+
+    The observer can inspect the view while the disposable environment exists.
+    Only known fixture filenames and digests may go into the saved report.
+    """
+    records = []
+    for row in observation["orders"]:
+        project = row["project"]
+        if (project not in setup["projects"] or row["parent"] is not None
+                or row["state"] not in {"SUBMITTED", "ACCEPTED"} or not row["snapshot"]):
+            continue
+        restored = lab.api("snapshots", project=project, action="restore",
+                           id=row["snapshot"], request_id=nonce())
+        folder = Path(restored["path"]).resolve(strict=True)
+        if not folder.is_relative_to(lab.home.resolve()):
+            raise ValueError("snapshot view outside the exercise")
+        print("Read-only view", project, row["id"], folder, flush=True)
+        files = {}
+        for name in setup["projects"][project]["sources"]:
+            path = folder / name
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 1_048_576:
+                files[name] = {"verified": False}
+                continue
+            original = PROJECTS[project.rsplit("-", 1)[0]][name].encode()
+            content = path.read_bytes()
+            files[name] = dict(verified=True, changed=content != original,
+                               sha256=hashlib.sha256(content).hexdigest())
+        records.append(dict(project=project, order=row["id"], version=row["version"],
+                            snapshot=row["snapshot"], files=files))
+    return records
 
 
 def trial(home, report):
@@ -150,15 +188,17 @@ def trial(home, report):
     version = configure(lab)
     with lab.serve():
         setup = provision(lab)
-        info = dict(case="V28", cli=version, **setup)
+        info = dict(case="V28", cli=version, **revision(), **setup)
         (report / "setup.json").write_text(json.dumps(info, indent=2) + "\n")
         tty = Terminal(lab)
         print(json.dumps(info), flush=True)
         index = 0
 
-        def record():
+        def record(inspect=False):
             nonlocal index
             data = snapshot(home)
+            if inspect:
+                data["artifacts"] = artifacts(lab, setup, data)
             with (report / f"observation-{index:03d}.json").open("x") as out:
                 json.dump(data, out, indent=2)
                 out.write("\n")
@@ -170,11 +210,13 @@ def trial(home, report):
                 print("Home ready. tmux -S", ui.args[2], "attach", flush=True)
                 while True:
                     try:
-                        command = input("Observer [open after exit / record / finish] ").strip()
+                        command = input("Observer [open after exit / record / inspect / finish] ").strip()
                     except EOFError:
                         command = "finish"
                     if command == "record":
                         record()
+                    elif command == "inspect":
+                        record(inspect=True)
                     elif command == "finish":
                         record()
                         return
