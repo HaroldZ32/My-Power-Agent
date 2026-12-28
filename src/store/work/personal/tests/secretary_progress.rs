@@ -255,17 +255,16 @@ fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
         let effect: Value=s.db.query_row("SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute'",[],|r|stored_json(r.get(0)?)).unwrap();
         // Only draft registration keeps the issuing turn open. A deferred
         // or queued order still has a durable handoff receipt.
-        assert_eq!(
-            done["resume"].is_object(),
-            mode == "register",
-            "{mode} {done}"
-        );
         if mode == "register" {
             assert_eq!(done["resume"]["status"], "queued");
+            let turn = receipt(&s.db, "long").unwrap();
+            assert_eq!(turn["status"], "queued");
+            assert_eq!(turn["starts"], 1);
+            assert_eq!(turn["continuation"]["confirmed"], true);
         } else {
-            assert!(done["resume"].is_null());
+            assert!(done["resume"].is_null(), "{mode} {done}");
+            dispatch_receipt(&s.db);
         }
-        dispatch_receipt(&s.db);
         assert_eq!(effect["dispatch"], mode);
         assert_eq!(effect["input"]["planning"], true);
         assert_eq!(effect["input"]["work_kind"], "change");
