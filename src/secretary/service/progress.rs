@@ -67,7 +67,12 @@ pub(super) fn correct(signal: &Value, result: &mut Value) -> bool {
         result["loop_warning"] = json!(true);
         result["progress_stage"] = signal["stage"].clone();
         result["progress_hint"] = json!("No new business facts. Reuse the last verified evidence if still authorized. Check the missing requirement or receipt, correct the invalid input, propose the next authorized change, or report the exact blocker. Never ask for a 'continue' message.");
-        if matches!(stage, Some("correct" | "rebuild")) && result["state"] == "verified" {
+        if matches!(stage, Some("correct" | "rebuild"))
+            && result["state"] == "verified"
+            && result["reference_call_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        {
             // Keep a previously issued reference. Do not echo a cached body
             // or present the current (suppressed) call as an earlier result.
             let reference = result["reference_call_id"].clone();
@@ -92,6 +97,11 @@ mod tests {
         assert!(!correct(&json!({"stage":"correct"}), &mut repeated));
         assert_eq!(repeated["reference_call_id"], "read");
         assert!(repeated["orders"].is_null());
+        let mut live = json!({"state":"verified","discoverable_models":["current"]});
+        assert!(!correct(&json!({"stage":"correct"}), &mut live));
+        assert_eq!(live["loop_warning"], true);
+        assert_eq!(live["discoverable_models"][0], "current");
+        assert!(live.get("reference_call_id").is_none());
         let mut error = json!({"error":"invalid_goal_fields"});
         assert!(!correct(&json!({"stage":"correct"}), &mut error));
         assert_eq!(error["error"], "invalid_goal_fields");
