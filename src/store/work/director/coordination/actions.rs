@@ -6,7 +6,7 @@ fn digest(v: &Value) -> String {
     sha256_hex(&v.to_string())
 }
 
-fn mandates(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Value> {
+fn mandates(db: &Connection, uid: &str, b: &Board) -> Result<Value> {
     let delegation = db
         .query_row(
             "SELECT body,expires_ms FROM staffing_delegations WHERE uid=? AND state='active'",
@@ -87,7 +87,7 @@ pub(super) fn observation(
             .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
         relevant.insert(leader.clone());
         state["leaders"][name] = json!([leader, b.appointments.get(leader)]);
-        state["mandates"][name] = mandates(db, &p, &uid, &b)?;
+        state["mandates"][name] = mandates(db, &uid, &b)?;
         for id in [
             Some(field(row, "agent")?),
             Some(leader),
