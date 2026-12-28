@@ -56,7 +56,9 @@ pub(in crate::store::work::personal::requests::plans) fn shadowed(
 pub(in crate::store::work::personal::requests::plans) fn clarify_alias(
     call: &Call<'_>,
 ) -> Result<Option<Preview>> {
-    if !create(call) || !call.secretary() {
+    if !create(call)
+        || (!call.secretary() && !manager::routing::direct_tool(call.turn, call.tool, call.args))
+    {
         return Ok(None);
     }
     let mut stmt = call
@@ -86,14 +88,28 @@ pub(in crate::store::work::personal::requests::plans) fn clarify_alias(
             .collect::<Vec<_>>();
         if candidates.len() < 2
             || (intent::names_project(call.turn, requested)
+                && live.iter().any(|(name, _)| requested == name)
                 && !candidates.iter().any(|(name, _)| requested == name))
         {
             continue;
         }
+        if !call.secretary() {
+            let office = director::appointment(call.db)?;
+            // Never guess the only *visible* match. Ask for a full name
+            // without disclosing any project outside the current office.
+            if candidates
+                .iter()
+                .any(|(name, uid)| manager::routing::decide(call.turn, &office, name, uid).is_err())
+            {
+                return Ok(Some(Preview::Unavailable("narrow_project_reference")));
+            }
+        }
         for (name, _) in &candidates {
             if chosen(call.db, call.turn, name)? {
-                return Ok((!requested.is_empty() && requested != name)
-                    .then_some(Preview::Unavailable("outside_dispatch_items")));
+                return Ok((!requested.is_empty()
+                    && requested != name
+                    && !requested.eq_ignore_ascii_case(&alias))
+                .then_some(Preview::Unavailable("outside_dispatch_items")));
             }
         }
         let choices = candidates.iter().map(|(name, _)| name.clone()).collect();

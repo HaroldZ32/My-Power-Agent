@@ -82,8 +82,7 @@ fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
     match dispatch {
         "execute" | "hold" => result["dispatch_intent"] = json!(dispatch),
         "register" => result["dispatch_intent"] = json!("draft"),
-        // Old callers can still request queueing only. A project start must
-        // not turn this explicit instruction into automatic execution.
+        // An earlier queue-only client still needs an explicit project start.
         "queue" => result["dispatch_intent"] = json!("queued"),
         _ => {}
     }

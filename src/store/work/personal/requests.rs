@@ -1442,7 +1442,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                         let selected = options
                             .get(index - 1)
                             .ok_or_else(|| Error::Request("invalid_choice".into()))?;
-                        call.can_read(selected)?;
+                        call.check_project_choice(selected)?;
                         call.record(&json!({"kind":"selected_project"}),json!({"state":"answered","project":selected["project"],"instance":selected["instance"]}))?
                     } else {
                         call.record(&request["resource"], reply)?
@@ -2196,7 +2196,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             .flatten()
             .find(|o| o["project"] == c["project"] && o["instance"] == c["instance"])
             .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
-        call()?.can_read(selected)?;
+        call()?.check_project_choice(selected)?;
     }
     if r["kind"] == "permission" {
         let call = call()?;

@@ -55,7 +55,8 @@ def check(lab, case):
                 tty.keys("Enter")
                 tty.wait("协调选项", also=["核对经理提案", "撤回", "补员"])
                 tty.keys("Down", "Enter")
-                tty.wait("确认提前一项就绪工单", also=[old[1], alternate, LEAD])
+                tty.wait("确认提前这项就绪工单", also=[old[1], alternate, LEAD],
+                         absent=["可能产生费用"])
                 task(lab, "a", "An intervening board update", hold=True)
                 tty.keys("y")
                 tty.wait("未执行", also=["看板版本", "新提案"])

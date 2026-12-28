@@ -790,7 +790,8 @@ fn preview_staffing_delegation(
                     "policy_version": clean_preview["policy_version"],
                 },
                 "execution_impact": {
-                    "may_start_work": true,
+                    "may_recommend_members": true,
+                    "may_start_work": false,
                 },
             });
             if !ref_diffs.is_empty() {
@@ -874,6 +875,7 @@ fn preview_staffing_delegation(
                     "review_required":true,
                 },
                 "execution_impact": {
+                    "may_recommend_members": false,
                     "may_start_work": false,
                 },
             })))

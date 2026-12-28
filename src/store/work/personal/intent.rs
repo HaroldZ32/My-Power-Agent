@@ -429,6 +429,7 @@ fn clause_has_turn_retraction(clause: &str) -> bool {
 fn clause_has_strict_readonly_meta(clause: &str) -> bool {
     const STRICT_ZH: &[&str] = &[
         "只是讨论",
+        "只讨论",
         "只想讨论",
         "只想聊聊",
         "只想了解",
@@ -447,7 +448,8 @@ fn clause_has_strict_readonly_meta(clause: &str) -> bool {
         "只是评估",
     ];
     const STRICT_EN: &[&str] = &[
-        "just discussing",
+        "just discuss",
+        "only discuss",
         "for discussion",
         "discussion only",
         "only asking",
@@ -2158,6 +2160,15 @@ mod tests {
                 TurnDisposition::DiscussionOnly,
             ),
             ("只是讨论开会的成本。", TurnDisposition::DiscussionOnly),
+            ("只讨论项目安排。", TurnDisposition::DiscussionOnly),
+            (
+                "Can we just discuss export for project a?",
+                TurnDisposition::DiscussionOnly,
+            ),
+            (
+                "Please only discuss export for project a.",
+                TurnDisposition::DiscussionOnly,
+            ),
             (
                 "我只想讨论再加一个目标的利弊",
                 TurnDisposition::DiscussionOnly,

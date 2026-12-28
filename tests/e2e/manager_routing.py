@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 
 from autonomy_lab import HostTrace
-from manager_handoff import initial, LEADER, MANAGER, MEMBER, SPEC
+from manager_handoff import initial, pause_claims, LEADER, MANAGER, MEMBER, SPEC
 from matter_upgrade import MatterLab
 from personal_tools import model_input
 from roadmap_lab import BINS, nonce
@@ -68,11 +68,13 @@ class Dispatch:
         self.lab, self.stack = lab, stack
         select(lab, old or BINS)
         manager, api = initial(lab, stack)
+        if old is None:
+            pause_claims(lab)
         self.manager, self.api = manager, api
         self.trace = stack.enter_context(HostTrace(manager))
         api.script = propose
         manager.advice = dict(outcome="Repair export", schedule="After import", recipient=LEADER)
-        self.sent, self.decisions, self.before = 0, 0, (0, 0)
+        self.sent, self.decisions, self.approved, self.before = 0, 0, 0, (0, 0)
         self.legacy = old is not None
 
     def restart(self):
@@ -136,10 +138,15 @@ class Dispatch:
     def decide(self, request, decision):
         self.decisions += 1
         req = dict(action="personal.decide", id=request["id"], revision=request["revision"],
-                   review_id=request["review_id"], decision=decision)
-        self.lab.api("secretary", **req)
+                   decision=decision)
+        if decision == "approve":
+            req["review_id"] = request["review_id"]
+        applied = self.lab.api("secretary", **req)
         state = "done" if decision == "approve" else "denied"
-        receipt = self.lab.until(lambda: self.inspect(request), lambda r: r["state"] == state)
+        assert applied["state"] in (state, "executing"), (applied["state"], applied.get("reason"))
+        receipt = self.lab.until(lambda: self.inspect(request), lambda r: r["state"] != "executing")
+        assert receipt["state"] == state, (receipt["state"], receipt["receipt"].get("reason"))
+        self.approved += int(decision == "approve")
         replay = self.lab.api("secretary", **req)
         assert replay["replay"] and replay["state"] == state
         return receipt
@@ -168,7 +175,7 @@ class Dispatch:
             [(roots,)] = records(self.lab, "SELECT count(*) FROM order_dispatch WHERE source IS NOT NULL")
         print("AUTONOMY " + json.dumps(dict(user_actions=self.sent+self.decisions,
               model_requests=self.trace.posts+self.api.posts-prior_posts, dispatches=self.trace.accepted-prior_dispatches,
-              approvals=self.decisions, roots=roots)))
+              approvals=self.approved, denials=self.decisions-self.approved, roots=roots)))
 
 
 def roles(d, baseline=False):
@@ -260,9 +267,17 @@ def workbench(d):
     d.sent += 1
     assert direct["status"] == "done" and direct["order_id"]
     assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 3
+    board = lab.board()
+    orders = board["orders"][previous:]
+    assert [o["id"] for o in orders] == [r["order_id"] for r in (local, remote, direct)]
+    if board.get("dispatch_protocol") == "order.dispatch.v1":
+        assert all(o["dispatch_intent"] == "execute" for o in orders)
+    elif "stopped" in board:
+        assert all(o["dispatch_intent"] == "queued" for o in orders)
 
 
 def language(d):
+    d.bind()
     d.appoint()
     for task in ("秘书，请给 a 工程捎个话，把导出问题处理好，行吗？",
                  "Could you get the team on project a to take care of export and test it?",
@@ -279,15 +294,19 @@ def language(d):
     for task in ("请调查 a 工程导出失败的原因，只读，不要改文件。",
                  "Please investigate export for project a. Do not edit files."):
         report = d.task(task, route="manager")
-        assert not report["write_paths"]
-        [(kind,)] = records(d.lab, """SELECT body->>'$.effect.input.work_kind' FROM chat_requests
+        # Empty write scopes are omitted from the public board. The durable
+        # creation request still contains the exact empty array.
+        assert report.get("write_paths", []) == []
+        [(kind, paths)] = records(d.lab, """SELECT body->>'$.effect.input.work_kind',
+                      body->>'$.effect.input.write_paths' FROM chat_requests
                       WHERE turn=? AND body->>'$.effect.kind'='goal' AND body->>'$.effect.action'='create'""", d.key)
-        assert kind == "read_only"
+        assert (kind, paths) == ("read_only", "[]"), (kind, paths)
     projects = ["My-Power-Agent", "My-Project-Atlas"]
     for name in projects:
         d.lab.new_project(name)
         d.lab.write(name, action="join", agent=LEADER, harness="pi", profile_id="desk", revision=1)
         d.lab.write(name, action="leader", agent=LEADER)
+        pause_claims(d.lab, name)
     d.lab.api("director", action="appoint", epoch=d.lab.api("director", action="manager")["epoch"],
               agent=MANAGER, level=2, projects=projects)
     calls = d.trace.accepted
@@ -302,6 +321,22 @@ def language(d):
     done, pending = d.wait()
     assert done["status"] == "done" and not pending and d.trace.accepted == calls+1
     assert len(d.lab.board(projects[0])["orders"]) == 1 and not d.lab.board(projects[1])["orders"]
+
+    # A direct, authenticated Manager is still bound to the actual choice.
+    # Repeating the original abbreviation cannot undo a selection.
+    d.send("请给 MPA 工程登记一个独立验证目标。", direct=True,
+           args=dict(project="MPA", action="create", outcome="Verify export"))
+    _, (question,) = d.wait()
+    assert question["kind"] == "question" and question["choices"] == projects
+    assert d.trace.accepted == calls + 1 and not d.lab.board(projects[1])["orders"]
+    d.lab.api("secretary", action="personal.decide", id=question["id"], revision=question["revision"],
+              decision="answer", choices=[2])
+    d.sent += 1
+    done, pending = d.wait()
+    assert done["status"] == "done" and not pending and d.trace.accepted == calls + 1
+    assert [len(d.lab.board(p)["orders"]) for p in projects] == [1, 1]
+    assert records(d.lab, """SELECT body->>'$.effect.coordination.source' FROM chat_requests
+                 WHERE turn=? AND body->>'$.effect.action'='create'""", d.key) == [("manager_chat",)]
     d.report()
 
 
@@ -348,7 +383,9 @@ def personnel(d):
         d.send(text, tool=tool, args=params)
         turn, (review,) = d.wait()
         assert turn["status"] == "waiting" and review["state"] == "pending"
-        assert review["tool"] == tool and review["effect"]["action"] != "consult_manager"
+        assert review["tool"] == tool
+        assert review["effect"].get("action", review["effect"].get("mode")) == params.get(
+            "action", params.get("mode"))
         assert review["requester"]["id"] == d.api.owner
         assert review["effect"]["personnel_changes"]
         d.decide(review, "deny")
@@ -402,7 +439,7 @@ def term(d, stack):
     d.api.max_calls = 4 * 66 + 1
     before, calls = d.lab.board(), d.trace.accepted
     d.before = d.trace.posts + d.api.posts, calls
-    d.sent, d.decisions, d.legacy = 0, 0, False
+    d.sent, d.decisions, d.approved, d.legacy = 0, 0, 0, False
     for n in range(1, 66):
         d.task(f"请给 a 工程登记第 {n} 个独立的导出验证目标。", route="manager",
                args=dict(project="a", action="create", dispatch="register", outcome="Verify export"))
@@ -455,11 +492,16 @@ def shortages(lab, stack):
     mandate = approve(proposal)
     assert RESERVE not in lab.board()["seats"]
     assert mandate["state"] == "active"
-    # E is exercised independently before the default switch in K.
-    lab.write(action="automatic", on=True)
+    board = lab.board()
+    dispatch = dict(dispatch_intent="execute") if "stopped" in board else {}
+    if dispatch:
+        assert not board["stopped"]
+    else:
+        lab.write(action="automatic", on=True)
     needs = []
     for n in range(1, 4):
-        order = lab.write(action="create", outcome=f"Check platform {n}", scope="test", acceptance="Verified")
+        order = lab.write(action="create", outcome=f"Check platform {n}", scope="test", acceptance="Verified",
+                          **dispatch)
         ledger = lab.until(lambda: staff("delegations"), lambda d: len(d["decisions"]) == n
                            and d["decisions"][0]["state"] not in ("pending", "unknown"), timeout=60)
         answer = ledger["decisions"][0]
@@ -486,7 +528,8 @@ def shortages(lab, stack):
         assert trace.accepted == n and leader.checked == 2*n
     print("V08 successive shortages", dict(need_ids=needs, manager_events=trace.events(),
                                             rejections=2, reviewed_joins=1))
-    print("AUTONOMY " + json.dumps(dict(user_actions=8, approvals=4,
+    print("AUTONOMY " + json.dumps(dict(user_actions=7 + int(not dispatch), approvals=4,
+          reviewed_joins=1, declined_needs=2, mandates=1,
           model_requests=leader.posts+trace.posts, dispatches=trace.accepted, roots=3, runs=leader.checked)))
 
 

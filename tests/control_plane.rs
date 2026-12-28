@@ -4921,7 +4921,15 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
         .await
         .unwrap();
     assert_eq!(auto["status"], "confirm");
-    assert!(auto["summary"].as_str().unwrap().contains("费用"));
+    let summary = auto["summary"].as_str().unwrap();
+    for scope in [
+        "只恢复 app 的自动执行",
+        "保留单项暂缓",
+        "不授予额外的外部写入权限",
+    ] {
+        assert!(summary.contains(scope), "{auto}");
+    }
+    assert!(!summary.contains("费用"));
     assert_eq!(
         client.work("app", json!({"action":"list"})).await.unwrap()["automatic"],
         false

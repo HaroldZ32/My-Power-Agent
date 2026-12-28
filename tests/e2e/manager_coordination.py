@@ -108,7 +108,9 @@ def exercise(lab):
             tty.desk()
             tty.type("跨项目协调")
             tty.keys("Enter")
-            tty.wait("跨项目争用", also=["等待", "调序", "补员", "正常等待", alternate])
+            tty.wait("跨项目争用", also=["等待", "调序", "补员", "正常等待", alternate,
+                                    "已授权总经理向争用成员发送排期询问"],
+                     absent=["可能消耗额度"])
             tty.keys("Enter")
             tty.wait("协调选项", also=["等待", "调序", "补员", "请总经理核对"])
             tty.keys("Escape")
@@ -116,17 +118,15 @@ def exercise(lab):
                       lambda v: "跨项目争用" not in v["frame"] and "本机工作台" in v["frame"], timeout=5)
             tty.paste("请总经理核对第1项")
             tty.wait("请总经理核对第1项")
-            tty.keys("Enter")
-            tty.wait("核对排期决定")
-            tty.wait("可能消耗额度", also=["排期询问"])
             assert not manager.calls
-            tty.keys("y")
-            tty.wait("已询问成员", timeout=45)
+            tty.keys("Enter")
+            tty.wait("已询问成员", absent=["可能消耗额度"], timeout=45)
         assert manager.checked == 1
         reviewed = conflict(lab)["review"]
         assert reviewed["choice"] == "move" and reviewed["contact"]["status"] == "delivered"
         assert lab.api("direct", action="inbox")["pending"] == 0
         appoint(lab, 1, watch=True)
+        assert not view(lab)["contact"]
         watched = lab.until(lambda: conflict(lab), lambda r: (r["review"] or {}).get("choice"), timeout=40)
         assert watched["review"].get("contact") is None
         assert manager.checked == 2

@@ -640,6 +640,13 @@ def verify_d5_staffing_boundaries():
                 tty.keys("8", "Enter")
                 tty.wait("9007", also=("上一页",), timeout=20)
                 tty.keys("3", "Enter")
+                tty.wait("任命负责人", also=("9007", "成员 → 负责人", "未任职 → 成员"), timeout=35)
+                review, = turns(lab)["pending"]
+                diffs = {d["id"]: d for d in review["effect"]["personnel_changes"]}
+                assert len(diffs) == 2
+                assert diffs["9007"]["before"]["role"] == "member"
+                assert diffs["9007"]["after"]["role"] == "leader"
+                assert diffs["9007"]["before"]["identity"] == diffs["9007"]["after"]["identity"]
                 approve_modal(lab, tty, "任命负责人", "DONE-leader_paging")
                 assert lab.board("leaderless")["leader"] == "9007"
                 assert len(lab.board("leaderless")["seats"]) == 10
@@ -652,7 +659,7 @@ def verify_d5_staffing_boundaries():
                     count = int(step.split("_")[1])
                     say(tty, f"给 leaderless 一次性招 {count} 个人，按岗位分配")
                     title = f"一次审批全部 {count} 人"
-                    tty.wait(title, also=("人员 1–16", "岗位01"), timeout=35)
+                    tty.wait(title, also=("人员 1–16", "未任职 → 成员", "岗位01"), timeout=35)
                     pending = turns(lab)["pending"]
                     assert len(pending) == 1
                     req = pending[0]
