@@ -34,7 +34,9 @@ impl Gate {
             [&uid],
             |r| r.get(0),
         )?;
-        let mut stmt = db.prepare("SELECT order_id,intent FROM order_dispatch WHERE uid=?")?;
+        let mut stmt = db.prepare(
+            "SELECT order_id,intent FROM order_dispatch WHERE uid=? AND intent!='registered'",
+        )?;
         let roots = stmt
             .query_map([&uid], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;

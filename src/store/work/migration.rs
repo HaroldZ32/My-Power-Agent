@@ -117,20 +117,30 @@ impl Inventory {
                 ("reconcile", "finite_permission")
             } else if in_flight.contains(&root.id) {
                 ("reconcile", "unverified_attempt")
+            } else if root.state == "DRAFT" {
+                ("draft", "draft")
             } else if !known.contains(&root.id) {
                 ("historical", "missing_source")
             } else if same[&(&root.outcome, &root.scope, &root.acceptance)] > 1 {
                 ("historical", "possible_duplicate")
-            } else if !board.automatic {
+            } else if board.enabled && !board.automatic {
+                // Before M72 only on-demand boards used the automatic
+                // switch. A resident captain already received eligible,
+                // authenticated work through the project inbox.
                 ("historical", "previous_queue")
-            } else if root.state == "DRAFT" {
-                ("draft", "draft")
             } else if root.hold {
                 ("hold", "manual")
             } else {
                 // Do not change the order's own locks, owner, scope, version,
                 // dependencies, approval or verification requirements.
-                ("execute", "previous_automatic")
+                (
+                    "execute",
+                    if board.enabled {
+                        "previous_automatic"
+                    } else {
+                        "previous_resident"
+                    },
+                )
             };
             roots.insert(root.id.clone(), Decision::new(intent, why));
         }
