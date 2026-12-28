@@ -71,6 +71,9 @@ pub(in crate::store::work::personal) fn reserve(
     id: &str,
 ) -> Result<bool> {
     let r = get(db, id)?;
+    let mut scoped = turn.clone();
+    delegation::constrain(db, &mut scoped, &r["effect"])?;
+    let turn = &scoped;
     let e = &r["effect"];
     if r["kind"] != "plan"
         || r["state"] != "pending"
@@ -140,7 +143,7 @@ pub(in crate::store::work::personal) fn reserve(
         if (intent::contains_target_token(&brief, &other)
             || initials(&other).is_some_and(|short| intent::contains_target_token(&brief, &short)))
             && !delegation::joint_brief(db, e, policy, &other)?
-            && !(initials(&other) == initials(name) && delegation::chosen(db, turn, name)?)
+            && !delegation::shadowed(db, turn, &other, &brief)?
         {
             return Ok(false);
         }
@@ -273,7 +276,8 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     }
     let m = director::appointment(c.db)?;
     let reviewed = &prior["effect"]["coordination"];
-    let applying = prior["state"] == "executing" && reviewed.is_object();
+    let applying =
+        (prior["state"] == "executing" || delegation::revising(c, prior)) && reviewed.is_object();
     if c.tool == "chat_goal" {
         if let Some(stop) = goal::preflight(&args, false)? {
             return Ok(stop);
