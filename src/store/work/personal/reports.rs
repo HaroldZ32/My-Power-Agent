@@ -38,10 +38,10 @@ fn reference(order: &Order) -> Option<Fact> {
         version,
     };
     if order.state == "WAITING" {
-        if let Some(run) = json!(order)["reconciliation"].as_str() {
+        if let Some(run) = &order.reconciliation {
             // A child may also have an unknown external receipt. Its Leader
             // cannot assert that a provider caused no side effect.
-            return Some(fact(RECONCILE, run.to_owned(), order.version));
+            return Some(fact(RECONCILE, run.clone(), order.version));
         }
     }
     if order.state == "WAITING" && order.scope_request["status"] == "pending" {
@@ -312,16 +312,25 @@ impl Event {
                 report["submission"] = json!({"run":target.delivery_run,"commit":target.commit,"snapshot":target.snapshot_id});
             }
             QUESTION => {
-                report["question"] = json!(excerpt(
-                    target.open_question_summary().unwrap_or_default()["question"]
-                        .as_str()
-                        .unwrap_or_default()
-                ))
+                let q = target.open_question_summary().unwrap_or_default();
+                report["question"] = json!(excerpt(q["question"].as_str().unwrap_or_default()));
+                let opts = &q["options"];
+                if let Ok(valid) = questions::options(&opts["choices"], opts) {
+                    let choices: Vec<_> = valid["choices"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(excerpt)
+                        .collect();
+                    report["options"] = json!({"choices":choices,"multiple":valid["multiple"],"recommended":valid["recommended"]});
+                }
             }
             SCOPE => {
-                report["question"] = json!(excerpt(
-                    target.scope_request["reason"].as_str().unwrap_or_default()
-                ))
+                let scope = &target.scope_request;
+                report["question"] = json!(excerpt(scope["reason"].as_str().unwrap_or_default()));
+                report["scope_change"] = json!({"previous_count":scope["previous"].as_array().map_or(0, Vec::len),
+                    "requested_count":scope["write_paths"].as_array().map_or(0, Vec::len),"extends_goal":scope["extend_goal"]==true});
             }
             FAILED => report["failure"] = json!(excerpt(&target.note)),
             RECONCILE => report["reconcile_required"] = json!(true),
@@ -329,7 +338,7 @@ impl Event {
         }
         Ok(Some(Report {
             view: report,
-            model: access && self.fact.kind == SUBMITTED,
+            model: access,
         }))
     }
 }

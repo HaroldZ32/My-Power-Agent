@@ -62,11 +62,22 @@ pub(super) fn order_update(o: &Value) -> String {
         view::visible(text(&o["order_id"])),
         o["revision"]
     );
+    if let Some(target) = o["target"].as_str().filter(|id| *id != o["order_id"]) {
+        line.push_str(&format!(" · {}", view::visible(target)));
+    }
     for key in ["outcome", "question", "evidence", "failure"] {
         if let Some(value) = o[key].as_str().filter(|v| !v.is_empty()) {
             line.push('\n');
             line.push_str(&view::visible(value));
         }
+    }
+    for (i, option) in o["options"]["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        line.push_str(&format!("\n{}. {}", i + 1, view::visible(text(option))));
     }
     line
 }
