@@ -99,13 +99,13 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Res
 
 fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
     use crate::store::work::personal::catalog::PlanTool;
-    if !call.secretary() {
+    if !call.secretary() && !manager::routing::direct_tool(call.turn, call.tool, call.args) {
         return invalid("secretary_required");
     }
     let Some(plan_tool) = PlanTool::parse(call.tool) else {
         return invalid("unsupported_plan");
     };
-    match plan_tool {
+    let mut preview = match plan_tool {
         PlanTool::Assignment => assignment::preview(call, env, previous),
         PlanTool::Briefing => briefing::preview(call, previous),
         PlanTool::Person => person::preview(call, env, previous),
@@ -122,7 +122,11 @@ fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Re
         PlanTool::Order => order::preview(call, env, previous),
         PlanTool::Staffing => staffing::preview(call, env, previous),
         PlanTool::ModelConfig => model_config::preview(call, env, previous),
+    }?;
+    if let Preview::Plan(effect) = &mut preview {
+        manager::annotate(call.db, effect)?;
     }
+    Ok(preview)
 }
 
 fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
@@ -461,20 +465,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             || effect["target"]["grant"].is_object()
             || effect["execution_impact"]["may_trigger_paid_runs"] == true
     };
-    let mut cost_bound = json!({
+    let cost_bound = json!({
         "paid_runs": paid_runs,
         "runs": effect.get("runs").cloned().unwrap_or_else(|| json!(i32::from(paid_runs))),
         "follow_up_turns_max": 1,
         "price": "unknown",
     });
-
-    if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_calls"].is_number() {
-        cost_bound["term_advice_calls"] = effect["policy"]["advice_calls"].clone();
-    }
-    if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_per_matter"] == true
-    {
-        cost_bound["advice_per_matter"] = json!(true);
-    }
 
     let mut changed_fields = serde_json::Map::new();
     changed_fields.insert("kind".into(), json!(ek));
@@ -1817,7 +1813,8 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     if turn["status"] != "waiting"
         || turn["waiting"] != id
         || turn["session"] != r["session"]
-        || turn["model"]["origin"] != "secretary"
+        || (turn["model"]["origin"] != "secretary"
+            && !manager::routing::direct_tool(&turn, field(r, "tool")?, &r["input"]))
     {
         return conflict("stale_review");
     }
@@ -2993,6 +2990,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     db.execute("UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
         '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
         params![if resume{"queued"}else{"done"},field(r,"id")?,continuation.to_string(),turn])?;
+    manager::routing::refresh_leader(db, r)?;
     progress::completed(db, turn, field(r, "id")?, resume)?;
     if resume {
         result["resume"] = receipt(db, turn)?;
@@ -3009,12 +3007,13 @@ pub(in crate::store::work) fn perform(
     let id = field(req, "id")?;
     let r = get(tx, id)?;
     let issuing = req["phase"] == "issue";
+    let direct = r["decision"]["decision"] == "dispatch";
     let mandate = r["decision"]["decision"] == "manager_advice"
         && r["effect"]["action"] == "consult_manager"
         && r["decision"]["epoch"] == r["effect"]["manager"]["epoch"];
     if r["kind"] != "plan"
         || r["state"] != "executing"
-        || !(mandate || r["decision"]["decision"] == "approve")
+        || !(mandate || direct || r["decision"]["decision"] == "approve")
     {
         if !issuing && r["kind"] == "plan" && r["state"] == "done" {
             let reply = delegation::saved(tx, &r)?.unwrap_or_else(|| r["receipt"].clone());
@@ -3027,10 +3026,14 @@ pub(in crate::store::work) fn perform(
             return Ok(out);
         }
     }
-    if r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
+    if !mandate && r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
         return conflict("plan_expired");
     }
     let turn = receipt(tx, field(&r, "turn")?)?;
+    if direct && manager::routing::direct_decision(tx, &turn, &r)?.as_ref() != Some(&r["decision"])
+    {
+        return conflict("dispatch_context_changed");
+    }
     if turn["progress"]["wake"].is_string() && turn["waiting"] == id {
         // A duplicate approval cannot skip a pending reconciliation or
         // shorten a retry delay. The recovery transaction owns this wake.

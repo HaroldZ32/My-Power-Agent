@@ -2,6 +2,7 @@
 //! personal-chat tool schema/dispatch contract verification.
 use serde_json::{json, Value};
 pub(super) mod governance;
+mod routing;
 
 fn mcp_tool(
     name: &str,
@@ -43,10 +44,17 @@ pub fn personal_chat_tools(
     chat_tools_enabled: bool,
     chat_plans_enabled: bool,
 ) -> Vec<Value> {
-    if !matches!(role, "personal" | "personal_secretary") || !chat_tools_enabled {
+    if !matches!(
+        role,
+        "personal" | "personal_secretary" | "personal_dispatch"
+    ) || !chat_tools_enabled
+    {
         return Vec::new();
     }
     let mut available = Vec::new();
+    if role == "personal_dispatch" && chat_plans_enabled {
+        available.extend(routing::tools());
+    }
     let mut views = vec![
         "team_names",
         "team_leader",
@@ -395,10 +403,9 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_goal",
-                "Propose a checkable project goal or review a versioned result. A new goal needs outcome, minimum scope, concrete acceptance and how to verify it. On create specify work_kind. For changes propose only the minimum relative write_paths for review. If scope is unknown, clarify or offer an investigation, never represent a read-only task as implementation. Use register for a held draft, queue for normal scheduling (does not start a stopped scheduler), run for requested execution with a bounded single-goal grant. Default run limit is 12 combined engineering runs and meeting calls over 60 minutes. Use the user's tighter bounds if given. For an existing goal use run, publish, accept or rework. Only for these existing goals, supply goal using a short title or reference if known, and a concrete review note for accept/rework. Use only for a direct request. Never claim a goal started from a queue receipt.",
+                "Forward a new human goal with project and outcome. Preserve explicit constraints, work_kind and write_paths. Unknown scope and verification details belong to the project leader. Use item for a distinct deliverable named in the original message. Use a separate action to publish, review or rework an existing goal.",
                 &["action"],
                 json!({
-                    "secretary_selection":{"type":"boolean","description":"Only if the human explicitly asks the secretary to select candidates or directly specifies the assignment, regardless of wording. The human reviews the entire plan once. Otherwise omit so the appointed manager proposes project staffing and work allocation. If manager service is unavailable, report it and offer to configure it, never silently bypass."},
                     "action":{"type":"string","enum":["create","run","publish","accept","rework"]},
                     "project":{"type":"string"},
                     "goal":{"type":"string","description":"Selector for an existing goal. Omit on create and put the deliverable in outcome."},
@@ -424,7 +431,7 @@ pub fn personal_chat_tools(
                 "Propose a reviewable work-order, queue, scheduling, grant, scope, or integration operation on a single project board. Order lifecycle actions: create (child subtask under parent root goal assigned to seated non-leader owner), publish (internal DRAFT -> READY, distinct from external delivery), accept / rework (review SUBMITTED order or integrated goal version), move (reorder open order to 1-based position), hold / release (toggle READY manual hold without clearing approval or enabling automatic), answer (answer WAITING order question_id), answer_question (answer pending project human_question), approve (clear READY awaiting-release flag), retry (requeue FAILED order preserving failure log), revise (edit outcome/acceptance reopening downstream dependents), reassign (hand over subtask to non-leader owner; explains bound verifier restriction), cancel (single open order), clear_queue (atomic per-project batch clear <= 64). Scheduling & adjudication actions: enable (enable work queue on idle project without residents), priority (0..=100), automatic (toggle project automatic scheduling), grant_pause (pause automatic queue), grant_stop (stop active goal grant), scope_decide (approve/deny pending subtask scope_request), integration_retry (retry failed snapshot composition). Never modifies state before local human approval.",
                 &["action"],
                 json!({
-                    "secretary_selection":{"type":"boolean","description":"Only to confirm a human's explicit assignment or direct request to have the secretary propose a candidate. Otherwise omit. Creating or reassigning project work goes to the appointed manager by default."},
+
                     "action":{
                         "type":"string",
                         "enum":[

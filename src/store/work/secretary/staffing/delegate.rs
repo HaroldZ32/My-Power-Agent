@@ -107,7 +107,7 @@ fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
     } else if appointment["agent"] != d["agent"]
         || appointment["epoch"] != d["epoch"]
         || appointment["policy"]["projects"][project] != uid
-        || appointment["policy"]["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+        || !director::authority::in_term(&appointment["policy"], now_ms())
     {
         "appointment_changed"
     } else if d["policy_version"] != version {

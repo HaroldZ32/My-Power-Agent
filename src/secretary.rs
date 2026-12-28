@@ -425,7 +425,9 @@ impl ControlPlaneHandle {
                 for i in reset_members {
                     policy["team"][i]["effort"] = Value::Null;
                 }
-                return self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await;
+                let result=self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await?;
+                self.event_bus().personal_event(json!({"recover":true}));
+                return Ok(result);
             }
             Request::Profile { role, profile, .. } => {
                 if !matches!(role.as_str(), "secretary" | "manager") {
@@ -437,7 +439,9 @@ impl ControlPlaneHandle {
                 }
                 .validate()?;
                 let _guard = self.lifecycle_lock.lock().await;
-                return self.secretary_store(original).await;
+                let result = self.secretary_store(original).await?;
+                self.event_bus().personal_event(json!({"recover":true}));
+                return Ok(result);
             }
             Request::Access { .. } => {
                 let _guard = self.lifecycle_lock.lock().await;

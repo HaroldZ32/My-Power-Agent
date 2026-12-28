@@ -123,6 +123,7 @@ impl ControlPlaneHandle {
         let mut response = self
             .send_control(ControlCommand::Work(W::RoleModels { request, installed }))
             .await?;
+        self.event_bus().personal_event(json!({"recover":true}));
         let Some(Value::Array(launches)) =
             response.as_object_mut().and_then(|r| r.remove("_launch"))
         else {

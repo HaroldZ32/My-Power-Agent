@@ -337,7 +337,8 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     if pending >= 4 {
         return conflict("personal_queue_full");
     }
-    let manager = director::appointment(db)?["agent"] == contact.address.id;
+    let office = director::appointment(db)?;
+    let manager = office["agent"] == contact.address.id;
     let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
     let classified = intent::classify_utterance(&prompt);
     let turn_intent = classified.to_json(&prompt, "local_human_composer");
@@ -354,6 +355,14 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "turn_intent": turn_intent,
     });
     let time = now_ms();
+    if manager {
+        body["manager_epoch"] = office["epoch"].clone();
+        if office["policy"]["level"] == 2 && director::authority::in_term(&office["policy"], time) {
+            body["dispatch_role"] = json!("manager");
+        }
+    } else if contact.address.role == "leader" {
+        body["dispatch_role"] = json!("leader");
+    }
     if selected["origin"] == "secretary" {
         body["progress"] = progress::initial(time);
     }
@@ -385,7 +394,15 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
         }
         requests::project_ref(db, field(o, "project")?, field(o, "instance")?)?;
     }
-    if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
+    let office = director::appointment(db)?;
+    if (office["agent"] == contact.address.id) != (turn["manager"] == true)
+        || turn
+            .get("manager_epoch")
+            .is_some_and(|epoch| *epoch != office["epoch"])
+        || (turn["dispatch_role"] == "manager"
+            && (office["policy"]["level"] != 2
+                || !director::authority::in_term(&office["policy"], now_ms())))
+    {
         return conflict("contact_changed");
     }
     let (selected, seat) = profile::selected(db, &contact.address)?;

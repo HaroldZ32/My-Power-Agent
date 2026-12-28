@@ -145,7 +145,7 @@ pub(in crate::store::work::personal) fn instruction(
     ))
 }
 
-pub(super) fn permitted(call: &Call<'_>) -> Result<bool> {
+pub(in crate::store::work::personal) fn permitted(call: &Call<'_>) -> Result<bool> {
     let allowed = entries(&call.turn["remaining_scope"]);
     if allowed.is_empty() {
         return Ok(true);

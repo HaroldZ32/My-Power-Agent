@@ -81,7 +81,7 @@ pub(super) fn role(
             let m = director::appointment(db)?;
             let Some(id) = m["agent"]
                 .as_str()
-                .filter(|_| m["policy"]["expires_ms"].as_i64().unwrap_or_default() > now_ms())
+                .filter(|_| director::authority::in_term(&m["policy"], now_ms()))
             else {
                 return not_found("manager_not_appointed");
             };

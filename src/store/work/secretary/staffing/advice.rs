@@ -51,10 +51,7 @@ impl Review<'_> {
     pub(super) fn manager_info(&self) -> Result<Value> {
         let m = director::appointment(self.tx)?;
         let policy = &m["policy"];
-        let valid = m["agent"].is_string()
-            && policy["expires_ms"]
-                .as_i64()
-                .is_some_and(|until| until > now_ms());
+        let valid = m["agent"].is_string() && director::authority::in_term(policy, now_ms());
         let authorized = valid && policy["projects"][&self.p.name] == self.uid;
         let host = roles::service_seat(self.tx, "manager").ok().map(|(_, s)| s);
         let configured = host
@@ -143,7 +140,7 @@ impl Review<'_> {
     ) -> Result<ControlOutcome> {
         if effect["kind"] == "manager_scope" {
             let agent = field(&effect, "agent")?;
-            if effect["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+            if !director::authority::in_term(&effect["policy"], now_ms())
                 || Store::query_agent(tx, agent)?.is_none()
             {
                 return conflict("manager_not_authorized");

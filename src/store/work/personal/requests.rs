@@ -214,7 +214,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
     let expired: Vec<(String, i64)> = {
         let mut stmt = db.prepare(
             "SELECT id, revision FROM chat_requests
-             WHERE state IN ('pending','deferred','executing') AND expires_ms<=?",
+             WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",
         )?;
         let rows = stmt
             .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -222,8 +222,8 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
         rows
     };
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
-        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND expires_ms<=?1)",[now])?;
-    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND expires_ms<=?",[now])?;
+        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?1)",[now])?;
+    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",[now])?;
     if !expired.is_empty() {
         release_empty_reservations(db)?;
     }
@@ -822,11 +822,26 @@ impl Call<'_> {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
             Some(PersonalTool::Plan(_) | PersonalTool::Follow) => {
+                if !self.secretary()
+                    && !plans::manager::routing::direct_tool(self.turn, self.tool, self.args)
+                {
+                    return self.record(
+                        &json!({"kind":"plan_guard"}),
+                        json!({"state":"unavailable","reason":"office_dispatch_not_authorized"}),
+                    );
+                }
                 let mut args = self.args.clone();
                 let purpose = args.as_object_mut().unwrap().remove("after_failure");
                 let reading = self.tool == "chat_follow"
                     && matches!(args["action"].as_str(), Some("status" | "matters"));
+                if !reading && !plans::manager::remaining::permitted(self)? {
+                    return self.record(
+                        &json!({"kind":"plan_guard"}),
+                        json!({"state":"unavailable","reason":"declined_personnel_change"}),
+                    );
+                }
                 if self.turn["continuation"]["state"] == "denied"
+                    && !self.turn["remaining_scope"].is_array()
                     && !reading
                     && !(self.tool == "chat_goal" && args["action"] == "create")
                 {
@@ -1459,7 +1474,14 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             }
         }
     };
-    let pending = if reply["state"] == "denied" {
+    let independent = if reply["state"] == "denied" {
+        plans::manager::remaining::instruction(db, &request)?
+    } else {
+        None
+    };
+    let pending = if independent.is_some() {
+        vec![1]
+    } else if reply["state"] == "denied" {
         plans::delegation::decline(db, &request)?
     } else {
         Vec::new()
@@ -1507,6 +1529,13 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if resume {
         if let Some(obj) = body.as_object_mut() {
             obj.remove("loop_stop_reason");
+        }
+        if let Some(remaining) = independent {
+            body["remaining_scope"] = remaining["scope"].clone();
+            body["prompt"] = remaining["instruction"].clone();
+            let raw = field(&body, "prompt")?;
+            body["turn_intent"] =
+                intent::classify_utterance(raw).to_json(raw, "local_human_composer");
         }
         body["continuation"] = reply;
         body["decision_id"] = json!(id);
@@ -2148,7 +2177,11 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
                     | "obsolete"
             )
         ) || r["state"] == "denied"
-            && r["effect"]["dispatch_item"].is_object()
+            && (r["effect"]["dispatch_item"].is_object()
+                || r["effect"]["personnel_changes"].is_array()
+                    && turn["remaining_scope"].as_array().is_some_and(|list| {
+                        !list.is_empty() && list.iter().all(|g| g["denied"] == r["id"])
+                    }))
             && turn["continuation"]["remaining_items"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty()))

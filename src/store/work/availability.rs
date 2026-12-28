@@ -623,16 +623,11 @@ pub(in crate::store) fn snapshot(
         let rejection = if id == secretary {
             Some("reserved_secretary")
         } else if manager["agent"] == id {
-            Some(
-                if manager["policy"]["expires_ms"]
-                    .as_i64()
-                    .is_some_and(|until| until > now)
-                {
-                    "manager_appointment"
-                } else {
-                    "manager_release_required"
-                },
-            )
+            Some(if director::authority::in_term(&manager["policy"], now) {
+                "manager_appointment"
+            } else {
+                "manager_release_required"
+            })
         } else if load.lifecycle.is_none() {
             Some("identity_unavailable")
         } else if load.resident {

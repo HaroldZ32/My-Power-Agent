@@ -707,7 +707,7 @@ impl CodexHost {
         if self.interactions.bound()
             && matches!(
                 cfg.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str),
-                Some("personal" | "personal_secretary")
+                Some("personal" | "personal_secretary" | "personal_dispatch")
             )
             && self.role == HostRole::Captain
         {

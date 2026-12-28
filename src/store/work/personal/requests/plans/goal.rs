@@ -96,18 +96,46 @@ fn review_order(o: &Order) -> Value {
             "snapshot_id":g["snapshot_id"],"verification":g["verification"]}))})
 }
 
-fn create(a: &Value, dispatch: &str) -> Result<Value> {
-    let acceptance = field(a, "acceptance")?;
-    let verification = field(a, "verification")?;
-    let result = json!({"action":"create","outcome":field(a,"outcome")?,"scope":field(a,"scope")?,
-        "acceptance":format!("{acceptance}\nVerification · 验证  {verification}"),
-        "draft":dispatch=="register","write_paths":runs::grants(a,None)?,
+fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
+    let paths = runs::grants(a, None)?;
+    if readonly && !paths.is_empty() {
+        return invalid("read_only_goal_has_writes");
+    }
+    let kind = if readonly || a["work_kind"] == "read_only" {
+        "read_only"
+    } else {
+        "change"
+    };
+    let planning = ["scope", "acceptance", "verification"]
+        .iter()
+        .any(|key| a.get(*key).is_none())
+        || (kind == "change" && paths.is_empty());
+    let mut result = json!({"action":"create","outcome":field(a,"outcome")?,
+        "planning":planning,"work_kind":kind,"draft":dispatch=="register","write_paths":paths,
         "require_independent":flag(a,"require_independent")?});
+    let pending = "待项目负责人规划 · To be planned by the project lead";
+    let scope = if a.get("scope").is_some() {
+        field(a, "scope")?
+    } else {
+        pending
+    };
+    let acceptance = if a.get("acceptance").is_some() {
+        field(a, "acceptance")?
+    } else {
+        pending
+    };
+    result["scope"] = json!(scope);
+    result["acceptance"] = if a.get("verification").is_some() {
+        json!(format!(
+            "{acceptance}\nVerification · 验证  {}",
+            field(a, "verification")?
+        ))
+    } else {
+        json!(acceptance)
+    };
     Ok(result)
 }
 
-// The manager supplies the four work specification fields. Validate the
-// caller's selectors and permissions before reserving that consultation.
 fn checked_dispatch(a: &Value) -> Result<&str> {
     let op = field(a, "action")?;
     let dispatch = match op {
@@ -166,23 +194,15 @@ fn checked_dispatch(a: &Value) -> Result<&str> {
     Ok(dispatch)
 }
 
-pub(super) fn preflight(a: &Value, consulting: bool) -> Result<Option<Preview>> {
+pub(super) fn preflight(a: &Value, _consulting: bool) -> Result<Option<Preview>> {
     let dispatch = checked_dispatch(a)?;
     let paths = runs::grants(a, None)?;
     flag(a, "require_independent")?;
     if dispatch == "run" {
         run_options(a)?;
     }
-    if a["work_kind"] == "change" && paths.is_empty() {
-        return Ok(Some(Preview::Unavailable("goal_write_paths_required")));
-    }
     if a["work_kind"] == "read_only" && !paths.is_empty() {
         return Ok(Some(Preview::Unavailable("read_only_goal_has_writes")));
-    }
-    // Avoid spending a consultation to discover that the work cannot
-    // write. The agent can resolve this on the same turn, in any language.
-    if consulting && dispatch != "register" && paths.is_empty() && a.get("work_kind").is_none() {
-        return Ok(Some(Preview::Unavailable("specify_goal_work_kind")));
     }
     Ok(None)
 }
@@ -259,7 +279,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut input = Value::Null;
     let mut result;
     if op == "create" {
-        input = create(a, dispatch)?;
+        input = create(a, dispatch, intent::investigation::read_only(call.turn))?;
         b.apply(&p, "0", &input)?;
         // A disposable ID makes the grant projection stable. The actual
         // work order ID is allocated only in the final write transaction.
@@ -269,6 +289,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             .ok_or_else(|| Error::Request("missing_goal".into()))?;
         inserted.id = "new-goal".into();
         result = review_order(inserted);
+        result["work_kind"] = input["work_kind"].clone();
+        result["planning"] = input["planning"].clone();
         b.version += 1;
     } else {
         let i = match select(&b, a)? {

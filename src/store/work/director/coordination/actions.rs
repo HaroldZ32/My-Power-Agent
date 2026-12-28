@@ -6,7 +6,7 @@ fn digest(v: &Value) -> String {
     sha256_hex(&v.to_string())
 }
 
-fn budget(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Value> {
+fn mandates(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Value> {
     let delegation = db
         .query_row(
             "SELECT body,expires_ms FROM staffing_delegations WHERE uid=? AND state='active'",
@@ -15,8 +15,8 @@ fn budget(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Va
         )
         .optional()?;
     let pool = delegation.map(|(body, expiry)| {
-        json!({"term":digest(&body),"active":expiry>now_ms(),
-        "used":body["calls_used"],"limit":body["max_calls"],"people":body["people_used"]})
+        json!({"term":digest(&director::authority::recommendation(body.clone())),
+            "active":director::authority::nomination_in_term(&body,expiry,now_ms())})
     });
     Ok(
         json!({"automatic":b.automatic,"goal":grants::Gate::load(db,&p.name,b)?.summary(),"staffing":pool}),
@@ -62,7 +62,7 @@ pub(super) fn observation(
     let m = manager_scope.unwrap_or(&Value::Null);
     let candidate = &row["options"]["move"]["candidate"];
     let mut state = json!({"manager":manager,"epoch":m["epoch"],"authority":digest(m),
-        "available":ready,"boards":{},"leaders":{},"people":{},"budgets":{},"candidate":candidate});
+        "available":ready,"boards":{},"leaders":{},"people":{},"mandates":{},"candidate":candidate});
     let mut relevant = BTreeSet::from([field(row, "agent")?.to_owned()]);
     if let Some(owner) = candidate["owner"].as_str() {
         relevant.insert(owner.to_owned());
@@ -89,7 +89,7 @@ pub(super) fn observation(
             .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
         relevant.insert(leader.clone());
         state["leaders"][name] = json!([leader, b.appointments.get(leader)]);
-        state["budgets"][name] = budget(db, &p, &uid, &b)?;
+        state["mandates"][name] = mandates(db, &p, &uid, &b)?;
         for id in [
             Some(field(row, "agent")?),
             Some(leader),
@@ -140,7 +140,7 @@ fn proposal(m: &Value, state: &Value) -> Result<Value> {
     let now = now_ms();
     let expiry = m["policy"]["expires_ms"]
         .as_i64()
-        .unwrap_or_default()
+        .unwrap_or(now + 900_000)
         .min(now + 900_000);
     if expiry <= now {
         return conflict("appointment_changed");
@@ -161,7 +161,7 @@ fn differences(before: &Value, after: &Value) -> Vec<&'static str> {
         "boards",
         "leaders",
         "people",
-        "budgets",
+        "mandates",
         "candidate",
     ]
     .into_iter()

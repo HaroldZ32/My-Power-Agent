@@ -216,7 +216,48 @@ def roles(d, baseline=False):
     continued, pending = d.wait()
     assert continued["request_id"] == key and continued["status"] == "done" and not pending
     assert len(d.lab.board()["orders"]) == len(before["orders"])+1 and d.trace.accepted == 2
+    workbench(d)
     d.report()
+
+
+def workbench(d):
+    """The old workbench and paired device keep their authenticated audience."""
+    lab = d.lab
+    lab.api("secretary", action="access", project="a", enabled=True,
+            instance=lab.board()["instance"], version=lab.api("secretary", action="status")["version"])
+    mobile = lab.api("conversation", action="pair", project="a", label="mobile",
+                     permissions=["read", "create"])
+    viewer = lab.api("conversation", action="pair", project="a", label="reader", permissions=["read"])
+    key = nonce()
+    base = dict(project="a", action="send", text="给 a 下单，修复导出功能", request_id=key)
+    calls = d.trace.accepted
+    previous = len(lab.board()["orders"])
+    lab.request("conversation", base, token=viewer["token"], code=403)
+    assert d.trace.accepted == calls and len(lab.board()["orders"]) == previous
+    local = lab.api("secretary", **base)
+    d.sent += 1
+    assert local["status"] == "done" and local["order_id"]
+    assert d.trace.accepted == calls + 1
+    assert lab.api("conversation", **base)["order_id"] == local["order_id"]
+    assert d.trace.accepted == calls + 1
+    remote = lab.request("conversation", base, token=mobile["token"])
+    d.sent += 1
+    assert remote["status"] == "done" and remote["order_id"] != local["order_id"]
+    assert d.trace.accepted == calls + 2
+    assert lab.request("conversation", base, token=mobile["token"])["order_id"] == remote["order_id"]
+    assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 2
+    assert "_dispatch_source" not in remote and "_manager" not in remote
+    for text in ("请不要给 a 下单。", '他说“请给 a 下单修复导出”，这是原话。',
+                 "只讨论一下 a 项目是否应该修复导出。"):
+        result = lab.api("conversation", **dict(base, text=text, request_id=nonce()))
+        d.sent += 1
+        assert result["status"] == "clarify"
+        assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 2
+    direct = lab.api("conversation", **dict(base, text="给 a 下单，直接交给项目负责人修复导出功能",
+                                             request_id=nonce()))
+    d.sent += 1
+    assert direct["status"] == "done" and direct["order_id"]
+    assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 3
 
 
 def language(d):

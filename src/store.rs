@@ -6,6 +6,7 @@ pub mod dispatch;
 mod people;
 mod plan;
 mod work;
+pub(crate) use work::active_manager_term;
 pub(crate) use work::snapshot_record;
 pub use work::{
     is_personal_chat_tool, is_personal_plan_tool, personal_chat_tools, ActorScope,

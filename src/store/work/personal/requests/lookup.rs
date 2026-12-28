@@ -1592,7 +1592,7 @@ impl Call<'_> {
                     } else if mgr["agent"] != d["agent"]
                         || mgr["epoch"] != d["epoch"]
                         || mgr["policy"]["projects"][project] != json!(uid)
-                        || mgr["policy"]["expires_ms"].as_i64().unwrap_or(0) <= now
+                        || !director::authority::in_term(&mgr["policy"], now)
                     {
                         Some("appointment_changed")
                     } else if d["policy_version"] != json!(svc_ver) {
@@ -3439,8 +3439,7 @@ fn versions_fingerprint(
 fn delegations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
     let now = now_ms();
     let mgr = director::appointment(db)?;
-    let mgr_live =
-        mgr["agent"].is_string() && mgr["policy"]["expires_ms"].as_i64().unwrap_or(0) > now;
+    let mgr_live = mgr["agent"].is_string() && director::authority::in_term(&mgr["policy"], now);
     let svc_ver: i64 = db.query_row(
         "SELECT version FROM secretary_service WHERE slot=1",
         [],

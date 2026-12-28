@@ -9,9 +9,7 @@ pub(in crate::store::work::personal) fn direct_tool(
     args: &Value,
 ) -> bool {
     turn["source"] == "local_human_composer"
-        && (turn["to"]["role"] == "manager"
-            || turn["manager_epoch"].is_number()
-            || turn["to"]["role"] == "leader")
+        && matches!(turn["dispatch_role"].as_str(), Some("manager" | "leader"))
         && matches!(
             (tool, args["action"].as_str()),
             ("chat_goal", Some("create"))
@@ -115,7 +113,10 @@ pub(super) fn owner(
     }
 }
 
-pub(super) fn annotate(db: &Connection, effect: &mut Value) -> Result<()> {
+pub(in crate::store::work::personal::requests::plans) fn annotate(
+    db: &Connection,
+    effect: &mut Value,
+) -> Result<()> {
     if !matches!(
         effect["kind"].as_str(),
         Some("staffing" | "assignment" | "person" | "order" | "goal")
@@ -204,4 +205,41 @@ pub(in crate::store::work::personal) fn direct_decision(
         json!({"decision":"dispatch","source":source,"agent":binding["dispatcher"],
         "instance":uid,"issuer":"0","epoch":binding["manager"]["epoch"]}),
     ))
+}
+
+/// A board mutation changes the volatile targeting token of a Leader role.
+/// Rebind only the turn that just committed it, after checking the same
+/// directory identity and appointment on the same project instance.
+pub(in crate::store::work::personal::requests::plans) fn refresh_leader(
+    db: &Connection,
+    r: &Value,
+) -> Result<()> {
+    if r["decision"]["source"] != "leader" {
+        return Ok(());
+    }
+    let key = field(r, "turn")?;
+    let turn = receipt(db, key)?;
+    if turn["to"]["role"] != "leader" {
+        return Ok(());
+    }
+    let target = &r["effect"]["target"];
+    let name = field(target, "project")?;
+    let leader = &r["effect"]["coordination"]["binding"]["leader"];
+    let fresh = address::role(db, "0", "leader", Some(name))?.address;
+    let p = Store::query_project(db, name)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let b = Board::load(db, &p)?;
+    if turn["to"]["identity"] != fresh.identity
+        || leader["identity"] != fresh.identity
+        || turn["to"]["instance"] != target["instance"]
+        || target["instance"] != knowledge::uid(db, name)?
+        || leader["appointment"] != json!(b.appointments.get(&fresh.id))
+    {
+        return conflict("contact_changed");
+    }
+    db.execute(
+        "UPDATE personal_turns SET body=json_set(body,'$.to',json(?)) WHERE request_id=?",
+        params![json!(fresh).to_string(), key],
+    )?;
+    Ok(())
 }

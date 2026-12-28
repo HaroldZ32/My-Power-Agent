@@ -84,7 +84,8 @@ impl Policy {
 struct Appointment {
     agent: String,
     epoch: i64,
-    expires_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_ms: Option<i64>,
     // Existing authority to reorder or commission work is never reused.
     technical: bool,
 }
@@ -198,7 +199,9 @@ impl Meeting {
             .then_some(self.deadline_ms);
         if let Some(m) = &self.manager {
             if !self.terminal() {
-                due = Some(due.unwrap_or(i64::MAX).min(m.expires_ms));
+                if let Some(expiry) = m.expires_ms {
+                    due = Some(due.map_or(expiry, |v| v.min(expiry)));
+                }
             }
         }
         db.execute("INSERT INTO requirement_meetings VALUES(?,?,?,?,?,?,?,?)

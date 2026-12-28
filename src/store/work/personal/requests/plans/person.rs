@@ -101,9 +101,7 @@ fn sanitize_seat(seat: &Value, env: &Value) -> Value {
 fn collect_person_appointments(db: &Connection, agent_id: &str) -> Result<Value> {
     let mgr = director::appointment(db)?;
     let is_manager = mgr["agent"].as_str() == Some(agent_id)
-        && mgr["policy"]["expires_ms"]
-            .as_i64()
-            .is_some_and(|exp| exp > now_ms());
+        && director::authority::in_term(&mgr["policy"], now_ms());
 
     let mut resident_assignment = Value::Null;
     if let Some((proj, role, is_lead, harness, model)) = db

@@ -255,8 +255,6 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 "contact",
                 "watch",
                 "meeting_technical",
-                "advice_calls",
-                "advice_per_matter",
                 "delegation",
             ],
         )?;
@@ -266,38 +264,27 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 Err(p) => return Ok(p),
             };
         ref_diff = diff;
-        let renewal = old["agent"] == person["id"]
-            && old["policy"]["expires_ms"]
-                .as_i64()
-                .is_some_and(|v| v > now_ms());
         let policy = &old["policy"];
-        let expires = match (a.get("days"), a.get("until")) {
+        let renewal =
+            old["agent"] == person["id"] && director::authority::in_term(policy, now_ms());
+        match (a.get("days"), a.get("until")) {
             (Some(n), None) => {
-                let count = integer(Some(n), 1, 3650, "invalid_expiry")?;
-                call.turn["created_ms"]
-                    .as_i64()
-                    .ok_or_else(|| Error::Request("missing_start_time".into()))?
-                    + count * 86_400_000
+                let days = integer(Some(n), 1, i64::MAX, "invalid_expiry")?;
+                let expiry = days
+                    .checked_mul(86_400_000)
+                    .and_then(|ms| call.turn["created_ms"].as_i64()?.checked_add(ms))
+                    .ok_or_else(|| Error::Request("invalid_expiry".into()))?;
+                req["expires_ms"] = json!(expiry);
             }
             (None, Some(_)) => {
                 let day = field(a, "until")?;
                 let expiry:Option<i64>=db.query_row("SELECT CASE WHEN length(?1)=10 AND date(?1,'+0 days')=?1 THEN unixepoch(?1||' 23:59:59','utc')*1000 END",[day],|row|row.get(0))?;
-                expiry.ok_or_else(|| Error::Request("invalid_expiry".into()))?
+                req["expires_ms"] =
+                    json!(expiry.ok_or_else(|| Error::Request("invalid_expiry".into()))?);
             }
-            (None, None) if renewal => policy["expires_ms"].as_i64().unwrap_or_default(),
-            (None, None) => {
-                return clarify(
-                    "Term? · 请选择总经理任期",
-                    vec![
-                        "7 days · 7 天".into(),
-                        "30 days · 30 天".into(),
-                        "90 days · 90 天".into(),
-                    ],
-                )
-            }
+            (None, None) => {}
             _ => return invalid("ambiguous_expiry"),
-        };
-        req["expires_ms"] = json!(expires);
+        }
         req["agent"] = person["id"].clone();
         if let Some(projects) = a.get("projects") {
             let list = projects
@@ -331,17 +318,6 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             if let Some(value) = a.get(k).or_else(|| policy.get(k).filter(|_| renewal)) {
                 req[k] = value.clone()
             }
-        }
-        // Only a fresh, visibly reviewed appointment offers a new allowance.
-        // Changing scope or renewing a term must not silently refill it.
-        if a.get("advice_calls").is_some() || a.get("advice_per_matter").is_some() {
-            for key in ["advice_calls", "advice_per_matter"] {
-                if let Some(v) = a.get(key) {
-                    req[key] = v.clone();
-                }
-            }
-        } else if !renewal && req["level"] != 0 {
-            req["advice_per_matter"] = json!(true);
         }
         if req["level"] != 3 && a.get("delegation").is_some() {
             return invalid("unexpected_delegation");

@@ -3,11 +3,10 @@ use super::*;
 fn manager(db: &Connection, uid: &str, project: &str) -> Result<Option<Appointment>> {
     let m = director::appointment(db)?;
     let policy = &m["policy"];
-    let until = policy["expires_ms"].as_i64().unwrap_or_default();
-    let Some(agent) = m["agent"]
-        .as_str()
-        .filter(|_| until > now_ms() && policy["projects"][project] == uid)
-    else {
+    let until = policy["expires_ms"].as_i64();
+    let Some(agent) = m["agent"].as_str().filter(|_| {
+        director::authority::in_term(policy, now_ms()) && policy["projects"][project] == uid
+    }) else {
         return Ok(None);
     };
     Ok(Some(Appointment {

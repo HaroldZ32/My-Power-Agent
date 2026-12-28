@@ -290,7 +290,10 @@ impl ControlPlaneHandle {
             let planning = req["op"]
                 .as_str()
                 .is_some_and(|op| crate::store::is_personal_plan_tool(op) || op == "chat_follow")
-                && scope.role == ServiceRole::Secretary
+                && (scope.role == ServiceRole::Secretary
+                    || (scope.role == ServiceRole::Personal
+                        && scope.context["dispatch_role"].is_string()
+                        && matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))))
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
@@ -444,8 +447,10 @@ impl ControlPlaneHandle {
                 .ok()?;
             if current["agent"] != agent
                 || current["epoch"] != scope.context["context"]["epoch"]
-                || current["policy"]["expires_ms"].as_i64().unwrap_or(0)
-                    <= crate::orchestrator::now_ms()
+                || !crate::store::active_manager_term(
+                    &current["policy"],
+                    crate::orchestrator::now_ms(),
+                )
             {
                 return Some(denied());
             }
@@ -641,6 +646,11 @@ impl ControlPlaneHandle {
                     "MPA_PROJECT_ROLE".into(),
                     if turn_key.is_string() && role == ServiceRole::Secretary {
                         "personal_secretary"
+                    } else if turn_key.is_string()
+                        && role == ServiceRole::Personal
+                        && context["dispatch_role"].is_string()
+                    {
+                        "personal_dispatch"
                     } else {
                         name
                     }
