@@ -676,6 +676,37 @@ fn delegated(db: &Connection, call: &Call<'_>, r: &Value, plan: &Value) -> Resul
     })
 }
 
+// The internal service supplies the reply before host cleanup. Recording a
+// late result is deliberately separate from acting on it. Only perform()
+// can check the live approval, identity, scope and project version and act.
+pub(in crate::store::work::personal) fn receive(db: &Connection, req: &Value) -> Result<Value> {
+    let id = field(req, "id")?;
+    let r = get(db, id)?;
+    let sent = step(db, id, "manager_sent")?
+        .ok_or_else(|| Error::Conflict("manager_dispatch_missing".into()))?;
+    let reply = &req["reply"];
+    if r["effect"]["action"] != "consult_manager"
+        || sent["operation"] != id
+        || sent["review_id"] != r["review_id"]
+        || sent["revision"] != r["revision"]
+        || !reply.is_object()
+        || reply.to_string().len() > 32768
+    {
+        return conflict("invalid_manager_advice");
+    }
+    proposed_args(&r["effect"], &r["input"], reply)?;
+    let result =
+        json!({"operation":id,"revision":r["revision"],"review_id":r["review_id"],"advice":reply});
+    if let Some(existing) = step(db, id, "manager_result")? {
+        if result != existing {
+            return conflict("conflicting_manager_receipt");
+        }
+        return Ok(json!({"replay":true}));
+    }
+    register(db, id, "manager_result", &result)?;
+    Ok(json!({"recorded":true,"turn":r["turn"]}))
+}
+
 pub(super) fn advance(
     tx: &Transaction<'_>,
     call: &Call<'_>,
@@ -689,17 +720,36 @@ pub(super) fn advance(
     if req["phase"] == "issue" {
         return conflict("unexpected_issuance");
     }
+    let mut answer = Value::Null;
     if managed {
-        let reserved = step(tx, id, "manager_dispatch")?.is_some();
+        let reservation = step(tx, id, "manager_dispatch")?;
+        let reserved = reservation.is_some();
+        let sent = step(tx, id, "manager_sent")?;
+        let result = step(tx, id, "manager_result")?;
         if req["phase"] == "manager_check" {
-            if !reserved {
+            if sent.is_some() || result.is_some() {
+                return conflict("manager_already_started");
+            }
+            if !reservation
+                .as_ref()
+                .is_some_and(|v| v["review_id"] == r["review_id"] && v["operation"] == id)
+            {
                 return conflict("manager_dispatch_missing");
             }
+            // One transaction records the last pre-send check and the
+            // automatic charge. Explicit approvals get the same send fence.
             charge(tx, r)?;
+            register(
+                tx,
+                id,
+                "manager_sent",
+                &json!({"kind":"manager_sent","operation":id,
+                "review_id":r["review_id"],"revision":r["revision"],"epoch":e["manager"]["epoch"]}),
+            )?;
             return Ok(ControlOutcome::plain(json!({"valid":true})));
         }
-        if req.get("manager_reply").is_none() {
-            if reserved {
+        let Some(result) = result else {
+            if reserved || sent.is_some() {
                 let mut receipt = r["receipt"].clone();
                 receipt["replay"] = json!(true);
                 return Ok(ControlOutcome::plain(receipt));
@@ -708,19 +758,25 @@ pub(super) fn advance(
                 tx,
                 id,
                 "manager_dispatch",
-                &json!({"kind":"manager_dispatch","agent":e["manager"]["agent"],"epoch":e["manager"]["epoch"]}),
+                &json!({"kind":"manager_dispatch","agent":e["manager"]["agent"],"epoch":e["manager"]["epoch"],
+                    "operation":id,"review_id":r["review_id"]}),
             )?;
             return Ok(ControlOutcome::plain(
                 json!({"manager_job":{"context":e["context"],"version":e["manager"]["version"]}}),
             ));
-        }
+        };
         if !reserved
+            || sent.is_none()
+            || result["operation"] != id
+            || result["review_id"] != r["review_id"]
+            || result["revision"] != r["revision"]
             || (r["decision"]["decision"] == "manager_advice" && !r["decision"]["call"].is_number())
         {
             return conflict("manager_dispatch_missing");
         }
+        answer = result["advice"].clone();
     }
-    let args = proposed_args(e, call.args, &req["manager_reply"])?;
+    let args = proposed_args(e, call.args, &answer)?;
     if intent::check_turn_allows_tool_proposal(
         call.turn,
         call.tool,
@@ -768,7 +824,7 @@ pub(super) fn advance(
         plan["coordination"]["mandate"] = r["decision"].clone();
     }
     if managed && e["kind"] == "staffing" {
-        let r = &req["manager_reply"];
+        let r = &answer;
         plan["coordination"]["recommendation"] = json!({"reason":r["reason"],"impact":r["impact"],"alternatives":r["alternatives"],"openings":plan["create"]});
     }
     let execute = delegated(tx, call, r, &plan)?;

@@ -192,8 +192,12 @@ pub(super) fn revoke(db: &Connection, req: &Value) -> Result<Value> {
             |r| r.get::<_, String>(0),
         )
         .optional()?;
+    let mut stmt=db.prepare("SELECT id FROM chat_requests WHERE identity=? AND state='executing' AND body->>'$.effect.action'='consult_manager'")?;
+    let managers = stmt
+        .query_map([&identity], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     revoke_identity(db, &identity)?;
-    Ok(json!({"revoked":true,"interrupt":active}))
+    Ok(json!({"revoked":true,"interrupt":active,"stop_managers":managers}))
 }
 
 pub(super) fn expire(db: &Connection) -> Result<()> {
@@ -1464,10 +1468,14 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     Ok(result)
 }
 
-pub(super) fn recover(db: &Connection) -> Result<()> {
-    let mut stmt = db.prepare("SELECT id FROM chat_requests WHERE state='executing' AND decision->>'decision'='manager_advice'")?;
+pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
+    let mut stmt = db.prepare("SELECT id FROM chat_requests r WHERE state='executing' AND
+        (decision->>'decision'='manager_advice' OR (body->>'$.effect.action'='consult_manager' AND
+            EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=r.id AND step='manager_dispatch')))
+        AND NOT (?1 AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=r.turn AND t.status='waiting'
+             AND t.body->>'waiting'=r.id AND t.body->>'$.progress.protocol'=1))")?;
     let interrupted = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
+        .query_map([resume], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in interrupted {
         plans::pause(
@@ -1477,6 +1485,8 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
+    db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred') AND turn IN
+        (SELECT request_id FROM personal_turns WHERE status='generating' AND body->>'cancelling'=1)",[])?;
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
         EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred'))",[])?;
     db.execute(

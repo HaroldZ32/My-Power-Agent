@@ -145,12 +145,12 @@ fn new_facts(db: &Connection, key: &str, result: &Value) -> Result<usize> {
 }
 
 pub(super) fn initial(time: i64) -> Value {
-    json!({"step":0,"attempt":0,"stage":"observing","stalls":0,"facts":0,
+    json!({"protocol":1,"step":0,"attempt":0,"stage":"observing","stalls":0,"facts":0,
            "version":0,"last_progress_ms":time,"wait":{"kind":"queue","since_ms":time,
            "check_ms":time+540_000}})
 }
 
-fn save(db: &Connection, key: &str, p: &Value) -> Result<()> {
+pub(super) fn save(db: &Connection, key: &str, p: &Value) -> Result<()> {
     db.execute(
         "UPDATE personal_turns SET body=json_set(body,'$.progress',json(?)) WHERE request_id=?",
         params![p.to_string(), key],
@@ -165,6 +165,8 @@ pub(super) fn launched(db: &Connection, turn: &mut Value) -> Result<()> {
     p["wait"] = Value::Null;
     p["attempt"] = turn["starts"].clone();
     p["started_ms"] = json!(now_ms());
+    p["dispatch"] = json!({"phase":"reserved","operation":turn["request_id"],
+        "decision":turn["decision_id"],"attempt":turn["starts"]});
     save(db, field(turn, "request_id")?, &p)?;
     turn["progress"] = p;
     Ok(())
@@ -176,6 +178,16 @@ fn advance(p: &mut Value, now: i64, kind: &str, reference: &Value) {
     p["last_kind"] = json!(kind);
     p["reference"] = reference.clone();
     p["stage"] = json!("observing");
+    for key in [
+        "rebuilt",
+        "failed",
+        "wake",
+        "retry_plan",
+        "blocker",
+        "failure_code",
+    ] {
+        p.as_object_mut().unwrap().remove(key);
+    }
     p["stalls"] = json!(0);
     p["wait"] = Value::Null;
 }
@@ -249,7 +261,18 @@ pub(super) fn activity(db: &Connection, req: &Value) -> Result<Value> {
         return conflict("personal_turn_inactive");
     }
     if req["failed"] == true {
-        return observe(db, key, &Value::Null);
+        let mut p = observe(db, key, &Value::Null)?;
+        if req["retryable"] != true {
+            p["failed"] = json!(true);
+            if let Some(code) = req["code"]
+                .as_str()
+                .filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            {
+                p["failure_code"] = json!(code);
+            }
+        }
+        save(db, key, &p)?;
+        return Ok(p);
     }
     db.execute("UPDATE personal_turns SET body=json_set(body,'$.progress.last_activity_ms',?) WHERE request_id=?",
         params![now_ms(),key])?;

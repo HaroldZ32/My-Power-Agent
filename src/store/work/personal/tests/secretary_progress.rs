@@ -209,7 +209,7 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
     run["phase"] = json!("manager_check");
     assert_eq!(s.secretary(&run).unwrap().value["valid"], true);
     run.as_object_mut().unwrap().remove("phase");
-    run["manager_reply"] = json!({"outcome":"Show local date","scope":"Clock","acceptance":"Correct date","verification":"Unit test"});
+    s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show local date","scope":"Clock","acceptance":"Correct date","verification":"Unit test"}})).unwrap();
     let done = s.secretary(&run).unwrap().value;
     let replay = s.secretary(&run).unwrap().value;
     assert!(replay["resume"].is_null());
@@ -339,7 +339,7 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
             run["phase"] = json!("manager_check");
             s.secretary(&run).unwrap();
             run.as_object_mut().unwrap().remove("phase");
-            run["manager_reply"] = json!({"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"});
+            s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"}})).unwrap();
         } else {
             assert_eq!(waiting["progress"]["wait"]["kind"], "plan");
             let r = requests::get(&s.db, id.as_str().unwrap()).unwrap();
@@ -584,7 +584,7 @@ fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
     s.secretary(&run).unwrap();
     assert!(s.secretary(&run).is_err());
     run.as_object_mut().unwrap().remove("phase");
-    run["manager_reply"] = json!({"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"});
+    s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"}})).unwrap();
     let applied = s.secretary(&run).unwrap().value;
     assert_eq!(applied["resume"]["status"], "queued", "{applied}");
     launch(&s.db, "task").unwrap();
@@ -595,6 +595,347 @@ fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
     );
     assert_eq!(again["status"], "waiting");
     assert!(again["manager_consultation"].is_null());
+    assert_eq!(
+        director::appointment(&s.db).unwrap()["policy"]["advice_used"],
+        1
+    );
+}
+
+fn dispatch(db: &Connection, attempt: usize) {
+    let req = json!({"request_id":"long","attempt":attempt});
+    recovery::dispatch(db, &req).unwrap();
+    assert!(recovery::dispatch(db, &req).is_err());
+}
+
+fn fail(db: &Connection, attempt: usize, reason: &str) -> Value {
+    finish(db,&json!({"action":"personal.finish","request_id":"long","attempt":attempt,"reason":reason,"recovery":true})).unwrap()
+}
+
+fn repeated_page(db: &Connection) {
+    for n in 0..=8 {
+        let r = call(
+            db,
+            "chat_lookup",
+            json!({"view":"history","query":format!("unknown item {n}")}),
+        );
+        assert_eq!(r["state"], "verified");
+    }
+}
+
+#[test]
+fn stall_survives_restart_with_one_rebuild_and_no_duplicate_wakeup() {
+    let s = store();
+    let db = &s.db;
+    start(db);
+    dispatch(db, 1);
+    repeated_page(db);
+    let first = fail(db, 1, "secretary_no_progress_loop");
+    assert_eq!(first["status"], "queued", "{first}");
+    assert_eq!(first["progress"]["stage"], "rebuilding");
+    assert_eq!(first["round"], 1);
+    assert!(ready_round(db, "long", Some(1)).is_err());
+    recovery::recover_pending(db).unwrap();
+    let due = first["progress"]["wait"]["check_ms"].as_i64().unwrap();
+    assert_eq!(recovery::tick(db, due - 1).unwrap()["jobs"], json!([]));
+    let job = recovery::tick(db, due).unwrap();
+    assert_eq!(job["jobs"][0]["turn"]["request_id"], "long");
+    assert_eq!(recovery::tick(db, due).unwrap()["jobs"], json!([]));
+    let fresh = launch_round(db, "long", Some(1)).unwrap();
+    assert_eq!(fresh["starts"], 2);
+    assert_eq!(fresh["progress"]["rebuilt"], true);
+    assert_eq!(fresh["prompt"], first["prompt"]);
+    assert!(!fresh["checked_scopes"].as_array().unwrap().is_empty());
+    assert!(recovery::dispatch(db, &json!({"request_id":"long","attempt":1})).is_err());
+    dispatch(db, 2);
+    assert_eq!(
+        fail(db, 1, "secretary_no_progress_loop")["status"],
+        "generating"
+    );
+    call(
+        db,
+        "chat_lookup",
+        json!({"view":"history","query":"unknown again"}),
+    );
+    let stopped = fail(db, 2, "secretary_no_progress_loop");
+    assert_eq!(stopped["status"], "interrupted");
+    assert_eq!(stopped["progress"]["stage"], "reported");
+    recovery::recover_pending(db).unwrap();
+    assert_eq!(recovery::tick(db, i64::MAX).unwrap()["jobs"], json!([]));
+    assert!(launch(db, "long").is_err());
+}
+
+#[test]
+fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
+    for phase in ["reserved", "sent", "cancelled", "budget", "invalid"] {
+        let mut s = store();
+        if phase == "budget" {
+            set_turn_limit(&mut s, "limit", json!(1));
+        }
+        let db = &s.db;
+        start(db);
+        if phase != "reserved" {
+            dispatch(db, 1);
+        }
+        if phase == "cancelled" {
+            finish(
+                db,
+                &json!({"action":"personal.interrupt","request_id":"long"}),
+            )
+            .unwrap();
+        }
+        if phase == "budget" || phase == "invalid" {
+            repeated_page(db);
+            if phase == "invalid" {
+                progress::activity(db, &json!({"request_id":"long","attempt":1,"failed":true}))
+                    .unwrap();
+            }
+            fail(db, 1, "secretary_no_progress_loop");
+        }
+        recovery::recover_pending(db).unwrap();
+        let t = receipt(db, "long").unwrap();
+        let batch = recovery::tick(db, i64::MAX).unwrap();
+        if phase == "reserved" {
+            assert_eq!(t["status"], "queued");
+            assert_eq!(batch["jobs"].as_array().unwrap().len(), 1);
+            launch(db, "long").unwrap();
+            recovery::recover_pending(db).unwrap();
+            assert!(launch(db, "long").is_err());
+        } else {
+            assert_eq!(t["status"], "interrupted", "{phase}");
+            assert_eq!(t["starts"], 1);
+            assert_eq!(batch["jobs"], json!([]));
+            assert_eq!(
+                t["reason"],
+                match phase {
+                    "sent" => "personal_result_unknown",
+                    "cancelled" => "service_interrupted",
+                    "budget" => "chat_budget_exhausted",
+                    _ => "secretary_no_progress_loop",
+                }
+            );
+        }
+    }
+}
+
+fn pending_manager(s: &mut Store) -> Value {
+    manager(s, "delta");
+    start(&s.db);
+    dispatch(&s.db, 1);
+    let ask = requests::tool(
+        &s.db,
+        &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
+        "tool":"chat_goal","args":{"project":"delta","action":"create","dispatch":"register"},
+        "platform":{"installed":["pi","codex"]}}),
+    )
+    .unwrap();
+    assert_eq!(ask["state"], "waiting", "{ask}");
+    let t = fail(&s.db, 1, "service_interrupted");
+    assert_eq!(t["manager_consultation"], ask["request"], "{t}");
+    json!({"action":"personal.perform","id":ask["request"],"resume":true,"platform":{"installed":["pi","codex"]}})
+}
+
+fn send_manager(s: &mut Store, run: &Value) {
+    let job = s.secretary(run).unwrap().value;
+    assert!(job["manager_job"].is_object(), "{job}");
+    let mut check = run.clone();
+    check["phase"] = json!("manager_check");
+    assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
+    assert!(s.secretary(&check).is_err());
+}
+
+fn advice_receipt(run: &Value) -> Value {
+    json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock",
+        "acceptance":"Correct date","verification":"Test clock"}})
+}
+
+#[test]
+fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_charges() {
+    for phase in [
+        "before_send",
+        "missing",
+        "before_restart",
+        "after_restart",
+        "cancelled",
+        "revoked",
+    ] {
+        let mut s = store();
+        let run = pending_manager(&mut s);
+        let reply = advice_receipt(&run);
+        assert!(s.secretary(&reply).is_err());
+        if phase == "before_send" {
+            assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
+            recovery::recover_pending(&s.db).unwrap();
+            assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
+            assert_eq!(
+                recovery::tick(&s.db, now_ms() + 2000).unwrap()["jobs"][0]["plan"],
+                run["id"]
+            );
+        }
+        send_manager(&mut s, &run);
+        if phase == "before_restart" || phase == "before_send" {
+            s.secretary(&reply).unwrap();
+        }
+        recovery::recover_pending(&s.db).unwrap();
+        let wait = receipt(&s.db, "long").unwrap()["progress"]["wait"].clone();
+        let due = wait["check_ms"].as_i64().unwrap();
+        if matches!(phase, "missing" | "after_restart" | "cancelled" | "revoked") {
+            assert_eq!(recovery::tick(&s.db, due - 1).unwrap()["jobs"], json!([]));
+            recovery::recover_pending(&s.db).unwrap();
+            assert_eq!(
+                receipt(&s.db, "long").unwrap()["progress"]["wait"]["check_ms"],
+                due
+            );
+            if phase == "cancelled" {
+                finish(
+                    &s.db,
+                    &json!({"action":"personal.interrupt","request_id":"long"}),
+                )
+                .unwrap();
+            }
+            if phase == "revoked" {
+                director::replace_appointment(&s.db, None, &json!({})).unwrap();
+            }
+            if phase != "missing" {
+                s.secretary(&reply).unwrap();
+            }
+        }
+        let batch = recovery::tick(&s.db, due).unwrap();
+        assert_eq!(recovery::tick(&s.db, due + 1).unwrap()["jobs"], json!([]));
+        if phase == "missing" || phase == "cancelled" {
+            assert_eq!(batch["jobs"], json!([]));
+            let t = receipt(&s.db, "long").unwrap();
+            assert_eq!(t["status"], "interrupted");
+            if phase == "missing" {
+                assert_eq!(t["reason"], "manager_result_unknown");
+                s.secretary(&reply).unwrap();
+            }
+            assert!(s.secretary(&run).is_err());
+        } else if phase == "revoked" {
+            assert!(s.secretary(&run).is_err());
+        } else {
+            assert_eq!(batch["jobs"][0]["plan"], run["id"], "{phase}: {batch}");
+            assert_eq!(s.secretary(&reply).unwrap().value["replay"], true);
+            let mut other = reply.clone();
+            other["reply"]["scope"] = json!("Other");
+            assert!(s.secretary(&other).is_err());
+            let done = s.secretary(&run).unwrap().value;
+            assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
+            assert!(!done["completed"].to_string().contains("Test clock"));
+            assert!(s.secretary(&run).unwrap().value["resume"].is_null());
+            recovery::recover_pending(&s.db).unwrap();
+            assert_eq!(
+                receipt(&s.db, "long").unwrap()["progress"]["local_report"],
+                true
+            );
+        }
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        let count = usize::from(!matches!(phase, "cancelled" | "missing" | "revoked"));
+        assert_eq!(
+            Board::load(&s.db, &p).unwrap().orders.len(),
+            count,
+            "{phase}"
+        );
+        if phase != "revoked" {
+            assert_eq!(
+                director::appointment(&s.db).unwrap()["policy"]["advice_used"],
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn recovery_rechecks_local_approval_and_does_not_skip_a_deferred_decision() {
+    for state in ["pending", "deferred", "approve", "deny", "revoke"] {
+        let mut s = store();
+        team(&mut s, "delta");
+        start(&s.db);
+        let ask = call(
+            &s.db,
+            "chat_goal",
+            json!({"action":"create","project":"delta","dispatch":"register",
+            "outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Unit test"}),
+        );
+        fail(&s.db, 1, "service_interrupted");
+        let id = ask["request"].as_str().unwrap();
+        let r = requests::get(&s.db, id).unwrap();
+        if state != "pending" {
+            let action = match state {
+                "deferred" => "defer",
+                "deny" => "deny",
+                _ => "approve",
+            };
+            let mut decide = json!({"action":"personal.decide","decision":action,"id":id,"revision":r["revision"]});
+            if action == "approve" {
+                decide["review_id"] = r["review_id"].clone();
+            }
+            s.secretary(&decide).unwrap();
+        }
+        if state == "revoke" {
+            let page = list(&s.db, &json!({})).unwrap();
+            s.secretary(&json!({"action":"personal.revoke","to":page["peer"]["address"],"session":page["session"]})).unwrap();
+        }
+        recovery::recover_pending(&s.db).unwrap();
+        let run = json!({"action":"personal.perform","id":id,"resume":true});
+        if state == "approve" {
+            assert_eq!(s.secretary(&run).unwrap().value["replay"], true);
+        }
+        let batch = recovery::tick(&s.db, now_ms() + 2000).unwrap();
+        assert_eq!(recovery::tick(&s.db, i64::MAX).unwrap()["jobs"], json!([]));
+        if state == "approve" {
+            assert_eq!(batch["jobs"][0]["plan"], id);
+            let applied = s.secretary(&run).unwrap().value;
+            assert_eq!(applied["result"]["state"], "DRAFT");
+            assert!(s.secretary(&run).unwrap().value["resume"].is_null());
+            recovery::recover_pending(&s.db).unwrap();
+            let done = receipt(&s.db, "long").unwrap();
+            assert_eq!(done["status"], "done");
+            assert_eq!(done["business"]["id"], id);
+            assert_eq!(done["starts"], 1);
+        } else {
+            assert_eq!(batch["jobs"], json!([]));
+            assert!(s.secretary(&run).is_err());
+        }
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        assert_eq!(
+            Board::load(&s.db, &p).unwrap().orders.len(),
+            usize::from(state == "approve")
+        );
+    }
+}
+
+#[test]
+fn manager_before_send_and_timeout_reconcile_under_the_original_id() {
+    let mut s = store();
+    manager(&mut s, "delta");
+    start(&s.db);
+    let ask = requests::tool(
+        &s.db,
+        &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
+        "tool":"chat_goal","args":{"project":"delta","action":"create","dispatch":"register"},
+        "platform":{"installed":["pi","codex"]}}),
+    )
+    .unwrap();
+    let id = ask["request"].as_str().unwrap();
+    recovery::recover_pending(&s.db).unwrap();
+    assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
+    let batch = recovery::tick(&s.db, now_ms() + 2000).unwrap();
+    assert_eq!(batch["jobs"][0]["plan"], id);
+    let run = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi","codex"]}});
+    send_manager(&mut s, &run);
+    let pause = s
+        .secretary(
+            &json!({"action":"personal.pause","reason":"service_timeout","id":id,"recovery":true}),
+        )
+        .unwrap()
+        .value;
+    assert_eq!(pause["recover"], true);
+    assert_eq!(recovery::tick(&s.db, now_ms()).unwrap()["jobs"], json!([]));
+    assert_eq!(s.secretary(&run).unwrap().value["replay"], true);
+    s.secretary(&advice_receipt(&run)).unwrap();
+    let batch = recovery::tick(&s.db, now_ms()).unwrap();
+    assert_eq!(batch["jobs"][0]["plan"], id);
+    assert_eq!(s.secretary(&run).unwrap().value["result"]["state"], "DRAFT");
     assert_eq!(
         director::appointment(&s.db).unwrap()["policy"]["advice_used"],
         1

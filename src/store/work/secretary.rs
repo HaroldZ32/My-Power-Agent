@@ -868,7 +868,11 @@ impl Store {
             }
             "finish_turn" => continuity::finish_turn(tx, req)?,
             "recover_turns" => {
-                personal::recover(tx)?;
+                if req["recovery"] == true {
+                    personal::recover_pending(tx)?;
+                } else {
+                    personal::recover(tx)?;
+                }
                 continuity::recover_turns(tx)?
             }
             "context" => continuity::context(tx, req)?,
