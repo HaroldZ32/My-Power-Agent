@@ -401,6 +401,7 @@ pub fn personal_chat_tools(
                     "action":{"type":"string","enum":["create","publish","accept","rework"]},
                     "project":{"type":"string"},
                     "goal":{"type":"string","description":"Selector for an existing goal. Omit on create and put the deliverable in outcome."},
+                    "item":{"type":"integer","minimum":1,"description":"For create only. If the human requests distinct deliverables in a single message, select the 1-based item in their original order. Implementation and testing of one deliverable share one item. Never increment on a retry."},
                     "work_kind":{"type":"string","enum":["change","read_only"],"description":"Use read_only for investigations. Preserve any explicit path restrictions. The Leader can plan the paths for an implementation request."},
                     "outcome":{"type":"string"},
                     "scope":{"type":"string"},

@@ -5,6 +5,7 @@ mod assignment;
 mod briefing;
 mod continuation;
 mod coordination;
+pub(in crate::store::work::personal) mod delegation;
 mod goal;
 mod governance;
 mod group;
@@ -90,7 +91,10 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
 }
 
 fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
-    manager::preview(call, env, previous, capacity)
+    if let Some(question) = delegation::clarify_alias(call)? {
+        return Ok(question);
+    }
+    delegation::attach(call, manager::preview(call, env, previous, capacity)?)
 }
 
 fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
@@ -805,6 +809,9 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         {
             return record_intent_block(call, resolved_topic, disp);
         }
+    }
+    if let Some(reply) = delegation::replay(call, resolved_topic.as_ref())? {
+        return Ok(reply);
     }
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
@@ -2915,6 +2922,7 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
     if manager::gate(&r["effect"])
         || (r["effect"]["coordination"].is_object() && summary(db, field(&r, "id")?)?.is_empty())
     {
+        delegation::interrupt(db, &r, delegation::Interruption::Unknown)?;
         let out = publish(
             db,
             &r,
@@ -2934,6 +2942,7 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
 
 fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bool) -> Result<()> {
     let turn = field(r, "turn")?;
+    delegation::finish_root(db, r, &mut outcome.value)?;
     // Finishing approved work must never depend on a further paid turn.
     let mut report = json!({"state":"done","result":outcome.value});
     let resume = if resume && !budget::available(db, field(&r["requester"], "identity")?)? {
@@ -3008,7 +3017,8 @@ pub(in crate::store::work) fn perform(
         || !(mandate || r["decision"]["decision"] == "approve")
     {
         if !issuing && r["kind"] == "plan" && r["state"] == "done" {
-            return Ok(ControlOutcome::plain(r["receipt"].clone()));
+            let reply = delegation::saved(tx, &r)?.unwrap_or_else(|| r["receipt"].clone());
+            return Ok(ControlOutcome::plain(reply));
         }
         return conflict("inactive_plan");
     }

@@ -3,6 +3,16 @@ const CURRENT_WRITER: i64 = 56;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    // The action and its current attempt point to each other. A real intake
+    // can populate both ledgers; clear them as one deferred-FK operation
+    // before dropping either table in this offline downgrade fixture.
+    db.execute_batch(
+        "SAVEPOINT remove_test_dispatch;
+         DELETE FROM dispatch_attempts;
+         DELETE FROM dispatch_actions;
+         RELEASE remove_test_dispatch;",
+    )
+    .unwrap();
     db.execute_batch("DROP TABLE order_events; DROP TABLE order_checkpoints; DROP TABLE order_attempts; DROP TABLE project_pauses; DROP TABLE order_dispatch; DROP TABLE dispatch_attempts; DROP TABLE dispatch_actions; DROP TABLE dispatch_items; DROP TABLE dispatch_sources;").unwrap();
     if version < 55 {
         // This optional table first appeared after the original writer 54.

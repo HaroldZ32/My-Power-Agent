@@ -124,6 +124,7 @@ fn checked_dispatch(a: &Value) -> Result<&str> {
                 // Older clients also send a short title. It never selects an
                 // existing order or overrides the reviewed outcome on create.
                 "goal",
+                "item",
                 "work_kind",
                 "outcome",
                 "scope",
@@ -352,6 +353,10 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         return Ok(ControlOutcome::plain(
             json!({"promote":{"project":project,"request":input}}),
         ));
+    }
+    delegation::reserve_root(tx, r)?;
+    if e["dispatch_item"]["depends_on"].is_array() {
+        input["depends_on"] = e["dispatch_item"]["depends_on"].clone();
     }
     let out = if input.is_object() {
         input["version"] = target["version"].clone();

@@ -185,9 +185,12 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         let mut search_from = 0usize;
         while let Some(rel) = clause[search_from..].find(neg) {
             let abs = search_from + rel;
+            // 分别给/分别做 describes independent items. Its final
+            // character is not an imperative negation.
+            let distributive = neg == "别" && clause[..abs].ends_with('分');
             let is_a_not_a = (neg == "不要" && clause[..abs].ends_with('要'))
                 || (neg == "不用" && clause[..abs].ends_with('用'));
-            if !is_a_not_a {
+            if !distributive && !is_a_not_a {
                 let after = &clause[abs + neg.len()..];
                 // Check within the next few chars for a mutation predicate.
                 let window: String = after.chars().take(6).collect();
@@ -882,7 +885,7 @@ fn text_holds_paid_reply(lower: &str) -> bool {
 fn clause_has_target_negation(clause: &str) -> bool {
     clause_has_explicit_hold(clause)
         || has_any(
-            clause,
+            &clause.replace("分别", "各自"),
             &[
                 "不要给",
                 "别给",
@@ -1163,6 +1166,78 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     }
     let (outer, _) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
     let lower = outer.to_lowercase();
+    if kind == "goal" {
+        // The goal tool expresses the interpretation. Authority still
+        // requires a human directive anchored to this project by the caller.
+        // A quoted request, a request for advice, or a conditional question
+        // does not become a delegation by naming a project.
+        if has_evaluation(&lower)
+            || asks_for_opinion(&lower)
+            || has_deliberative_terms(&lower)
+            || has_any(
+                &lower,
+                &[
+                    "审批后",
+                    "确认后",
+                    "先给我",
+                    "先让我",
+                    "等我",
+                    "可行性",
+                    "只看",
+                    "只是问",
+                    "review first",
+                    "after approval",
+                    "once confirmed",
+                    "just asking",
+                ],
+            )
+        {
+            return false;
+        }
+        return split_clauses(&lower).iter().any(|c| {
+            !clause_has_target_negation(c)
+                && !clause_has_explicit_hold(c)
+                && !clause_has_meta_discussion(c)
+                && !has_any(
+                    c,
+                    &[
+                        "进度如何",
+                        "进展如何",
+                        "查一下",
+                        "告诉我",
+                        "汇报一下",
+                        "说一下",
+                        "谁负责",
+                        "有哪些",
+                        "什么情况",
+                        "什么时候",
+                        "tell me",
+                        "show me",
+                        "what is",
+                        "what's",
+                        "how is",
+                        "who is",
+                        "status of",
+                    ],
+                )
+                && (clause_has_positive_delegation(c)
+                    || has_any(
+                        c,
+                        &[
+                            "给",
+                            "把",
+                            "让",
+                            "请",
+                            "帮我",
+                            "麻烦",
+                            "please ",
+                            "could you ",
+                            "can you ",
+                            "i want ",
+                        ],
+                    ))
+        });
+    }
     if lower.contains(['?', '？'])
         || has_any(
             &lower,
@@ -1211,24 +1286,6 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
             "assign an idle",
             "assign a free",
             "staff ",
-        ],
-        "goal" => &[
-            "新建",
-            "创建",
-            "登记",
-            "建个",
-            "建一",
-            "下个指令",
-            "下达",
-            "安排",
-            "交给",
-            "立项",
-            "排队",
-            "布置",
-            "create ",
-            "register ",
-            "queue ",
-            "schedule ",
         ],
         "order" => &[
             "拆分", "拆出", "拆一", "改派", "转派", "指派", "分配", "安排", "派给", "assign ",
