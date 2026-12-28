@@ -268,6 +268,54 @@ fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
 }
 
 #[test]
+fn explicit_queue_timing_survives_a_missing_model_dispatch_field() {
+    let name = "My-Power-Agent";
+    let text = "请给 MPA 项目派个任务，改进 spawn.py。先排队别做。";
+    let mut s = store();
+    manager(&mut s, name);
+    let done = delegate(
+        &mut s,
+        text,
+        json!({"action":"create","project":name,
+        "outcome":"Update spawn.py","work_kind":"change"}),
+    );
+    assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
+    assert_eq!(done["result"]["execution"], "hold", "{done}");
+    let project = Store::query_project(&s.db, name).unwrap().unwrap();
+    let board = Board::load(&s.db, &project).unwrap();
+    assert_eq!(board.orders.len(), 1);
+    assert!(board.orders[0].run.is_none());
+    assert_eq!(board.dispatch.intent(&board.orders[0]), "hold");
+
+    let forced = json!({"action":"create","project":name,"dispatch":"execute"});
+    assert_eq!(
+        intent::check_turn_allows_tool_proposal(
+            &json!({"prompt":text}),
+            "chat_goal",
+            &forced,
+            Some(name)
+        ),
+        Some(intent::TurnDisposition::ExplicitHold)
+    );
+    for denied in [
+        "先别做。",
+        "请不要给 MPA 建单。先排队别做。",
+        "只讨论，先排队别做。",
+    ] {
+        assert!(
+            !intent::delegated_change(
+                &json!({"source":"local_human_composer","prompt":denied}),
+                "goal"
+            ),
+            "{denied}"
+        );
+    }
+    assert!(!intent::turn_holds_execution(
+        &json!({"prompt":"请把文案改成“先排队别做”。"})
+    ));
+}
+
+#[test]
 fn secretary_selection_cannot_override_a_scoped_dispatcher_or_force_an_approval() {
     for appointed in [true, false] {
         let mut s = store();

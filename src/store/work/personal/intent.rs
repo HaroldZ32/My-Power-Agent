@@ -246,7 +246,36 @@ fn has_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
+// An instruction to put an assignment on hold governs execution. It does
+// not retract the assignment. Match the whole timing clause so a retraction,
+// a negated queue request, or a different object keeps its own meaning.
+fn queue_without_starting(clause: &str) -> bool {
+    let clause = clause.trim();
+    let clause = clause.strip_prefix('请').unwrap_or(clause).trim();
+    ["先排队", "只排队", "暂时排队", "排队"]
+        .iter()
+        .any(|prefix| {
+            clause.strip_prefix(prefix).is_some_and(|tail| {
+                let tail = tail.trim();
+                (tail.is_empty() && *prefix != "排队")
+                    || matches!(
+                        tail,
+                        "别做"
+                            | "先别做"
+                            | "不要做"
+                            | "别执行"
+                            | "先不执行"
+                            | "暂不执行"
+                            | "不要执行"
+                    )
+            })
+        })
+}
+
 fn clause_has_explicit_hold(clause: &str) -> bool {
+    if queue_without_starting(clause) {
+        return false;
+    }
     // Structural Chinese negation/hold before execution/mutation verbs, or standalone hold directives.
     const ZH_NEG_PREFIXES: &[&str] = &[
         "先别",
@@ -986,21 +1015,24 @@ fn text_holds_publish(lower: &str) -> bool {
 }
 
 fn text_holds_run(lower: &str) -> bool {
-    has_any(
-        lower,
-        &[
-            "先不要开工",
-            "先别开工",
-            "暂不开工",
-            "暂时不要开工",
-            "不要开工",
-            "别开工",
-            "don't run",
-            "do not run",
-            "don't start",
-            "do not start",
-        ],
-    )
+    split_clauses(lower)
+        .iter()
+        .any(|clause| queue_without_starting(clause))
+        || has_any(
+            lower,
+            &[
+                "先不要开工",
+                "先别开工",
+                "暂不开工",
+                "暂时不要开工",
+                "不要开工",
+                "别开工",
+                "don't run",
+                "do not run",
+                "don't start",
+                "do not start",
+            ],
+        )
 }
 
 // A bare "no response" can be a fault report. Only treat it as a

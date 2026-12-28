@@ -845,6 +845,27 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
     } else {
         call
     };
+    // Omission means use the authenticated item's timing. Apply it before
+    // both the Manager handoff and the direct Leader path. An explicit
+    // attempt to start against a hold still goes through the refusal below.
+    let mut deferred;
+    let held_call;
+    let call = if call.tool == "chat_goal"
+        && call.args["action"] == "create"
+        && call.args.get("dispatch").is_none()
+        && intent::turn_holds_execution(call.turn)
+    {
+        deferred = call.args.clone();
+        deferred["dispatch"] = json!("hold");
+        held_call = Call {
+            args: &deferred,
+            id: call.id.clone(),
+            ..*call
+        };
+        &held_call
+    } else {
+        call
+    };
     let project = resolved_topic.as_ref().map(|(p, _)| p.as_str());
     if let Some(disp) =
         intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)

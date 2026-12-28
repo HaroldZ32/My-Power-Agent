@@ -12,7 +12,7 @@ import tempfile
 
 from autonomy_lab import HostTrace
 from manager_handoff import initial, pause_claims, LEADER, MANAGER, MEMBER, SPEC
-from matter_upgrade import MatterLab
+from autonomy_legacy import LegacyLab
 from personal_tools import model_input
 from roadmap_lab import BINS, nonce
 
@@ -543,9 +543,9 @@ if __name__ == "__main__":
         parser.error("A local M71 release is needed for this case")
     with tempfile.TemporaryDirectory(prefix="mpa-dispatch-") as root, ExitStack() as env:
         if opts.case == "V08":
-            shortages(MatterLab(Path(root)), env)
+            shortages(LegacyLab(Path(root)), env)
             raise SystemExit(0)
-        test = Dispatch(MatterLab(Path(root)), env, opts.legacy_bin_dir)
+        test = Dispatch(LegacyLab(Path(root)), env, opts.legacy_bin_dir)
         if opts.case == "V04":
             roles(test, opts.baseline)
         elif opts.case == "V05":
