@@ -1853,8 +1853,6 @@ impl Call<'_> {
                     "cancelled_for": row["cancelled_for"],
                     "failed_runs": shown_failures,
                     "failed_runs_total": all_failures.len(),
-                    "calls": row["calls"],
-                    "max_calls": row["max_calls"],
                     "next": row["next"],
                     "reopenable": row["reopenable"],
                     "next_responsible": row["next_responsible"],
