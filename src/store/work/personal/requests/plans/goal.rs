@@ -98,7 +98,7 @@ fn review_order(o: &Order) -> Value {
 
 fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
     let paths = runs::grants(a, None)?;
-    if readonly && !paths.is_empty() {
+    if (readonly || a["work_kind"] == "read_only") && !paths.is_empty() {
         return invalid("read_only_goal_has_writes");
     }
     let kind = if readonly || a["work_kind"] == "read_only" {
@@ -113,6 +113,11 @@ fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
     let mut result = json!({"action":"create","outcome":field(a,"outcome")?,
         "planning":planning,"work_kind":kind,"draft":dispatch=="register","write_paths":paths,
         "require_independent":flag(a,"require_independent")?});
+    match dispatch {
+        "execute" | "hold" => result["dispatch_intent"] = json!(dispatch),
+        "register" => result["dispatch_intent"] = json!("draft"),
+        _ => {}
+    }
     let pending = "待项目负责人规划 · To be planned by the project lead";
     let scope = if a.get("scope").is_some() {
         field(a, "scope")?
@@ -149,20 +154,22 @@ fn checked_dispatch(a: &Value) -> Result<&str> {
     };
     let mut allowed = vec!["action", "project"];
     match op {
-        "create" if matches!(dispatch, "queue" | "run" | "register") => allowed.extend([
-            // Older clients also send a short title. It never selects an
-            // existing order or overrides the reviewed outcome on create.
-            "goal",
-            "item",
-            "work_kind",
-            "outcome",
-            "scope",
-            "acceptance",
-            "verification",
-            "dispatch",
-            "write_paths",
-            "require_independent",
-        ]),
+        "create" if matches!(dispatch, "queue" | "run" | "register" | "execute" | "hold") => {
+            allowed.extend([
+                // Older clients also send a short title. It never selects an
+                // existing order or overrides the reviewed outcome on create.
+                "goal",
+                "item",
+                "work_kind",
+                "outcome",
+                "scope",
+                "acceptance",
+                "verification",
+                "dispatch",
+                "write_paths",
+                "require_independent",
+            ])
+        }
         "run" | "publish" => allowed.push("goal"),
         "accept" | "rework" => allowed.extend(["goal", "note"]),
         _ => return invalid("invalid_goal_action"),
@@ -319,7 +326,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             }
         }
     }
-    if matches!(dispatch, "run" | "queue")
+    if dispatch == "hold" && b.automatic {
+        return Ok(Preview::BlockedByIntent(
+            intent::TurnDisposition::ExplicitHold,
+        ));
+    }
+    if matches!(dispatch, "run" | "queue" | "execute")
         && intent::investigation::read_only(call.turn)
         && (b.automatic
             || (op == "run" && !result["write_paths"].as_array().is_some_and(Vec::is_empty)))

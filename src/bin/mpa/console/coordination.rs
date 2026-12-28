@@ -362,7 +362,7 @@ pub(super) fn impact(summary: &Value, action: &str) -> Vec<String> {
         }
         "wait" => lines.push(
             tr(
-                "Wait by priority and last turn. Leaves all queues and run limits unchanged.",
+                "Wait by priority and last turn. Existing queues stay unchanged.",
                 "等待 · 按优先级与上次轮转排队，不更改队列或运行额度。",
             )
             .into(),
@@ -457,10 +457,7 @@ impl App {
                 );
             }
             if row["manager_in_scope"] == true && row["review"].is_null() {
-                add(
-                    tr("Ask manager · may cost credits", "请总经理核对 · 可能计费").into(),
-                    Pick::Ask(i),
-                );
+                add(tr("Ask manager", "请总经理核对").into(), Pick::Ask(i));
             }
         }
         self.composer.menu = Some(composer::Search {
@@ -560,10 +557,7 @@ impl App {
             let preview = format!(
                 "{}\n{} v{} · {} #{}\n{} → {} {}\n{} {} · {} #{}",
                 if approve {
-                    tr(
-                        "Move one ready order forward? The existing run grant may incur charges.",
-                        "确认提前一项就绪工单？已有运行授权可能产生费用。",
-                    )
+                    tr("Move this ready order forward?", "确认提前这项就绪工单？")
                 } else {
                     tr(
                         "Withdraw the proposal without changing the queue?",
@@ -599,39 +593,8 @@ impl App {
             {
                 return Err(stale());
             }
-            let contact = if v["contact"] == true {
-                tr(
-                    "May send one availability question.",
-                    "可能向该成员发送一次排期询问。",
-                )
-            } else {
-                ""
-            };
-            let preview = format!(
-                "{} {} {}\n{}",
-                tr(
-                    "Run the appointed manager once? This may cost credits.",
-                    "调用一次已任命的总经理核对？可能消耗额度。"
-                ),
-                contact,
-                if v["level"] == 2 {
-                    tr(
-                        "One verified reorder may run automatically.",
-                        "二级授权可能自动执行一次已核对的调序。",
-                    )
-                } else {
-                    ""
-                },
-                describe(row)
-            );
-            let req =
-                json!({"action":"coordination.review","problem":row["problem"],"epoch":v["epoch"]});
-            self.coordination.pending = Some((preview.clone(), req));
-            self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
-            if !value.is_empty() {
-                self.composer.draft.sent(Action::Write, value);
-            }
-            return Ok(());
+            let response=client.director(json!({"action":"coordination.review","problem":row["problem"],"epoch":v["epoch"]})).await?;
+            status = receipt(&response);
         }
         let v = client
             .director(json!({"action":"coordination.owner"}))

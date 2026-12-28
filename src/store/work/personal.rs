@@ -14,11 +14,12 @@ mod progress;
 mod recovery;
 pub(super) use recovery::recover_pending;
 mod requests;
+pub(super) use intent::{workbench_constraints, workbench_instruction};
 pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
-pub(super) use requests::plans::{inquiry, message, perform};
+pub(super) use requests::plans::{inquiry, manager::brief as dispatch_brief, message, perform};
 pub(super) use requests::tool_with_capacity;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -361,6 +362,11 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
             body["dispatch_role"] = json!("manager");
         }
     } else if contact.address.role == "leader" {
+        let name = field(&body["to"], "project")?;
+        let p = Store::query_project(db, name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let board = Board::load(db, &p)?;
+        body["leader_appointment"] = json!(board.appointments.get(&contact.address.id));
         body["dispatch_role"] = json!("leader");
     }
     if selected["origin"] == "secretary" {
@@ -2030,7 +2036,7 @@ mod tests {
             &s.db,
             Some("8921"),
             &json!({
-                "level":1,"projects":{"delta":uid},"expires_ms":now_ms()+60000,"advice_calls":4
+                "level":2,"projects":{"delta":uid},"expires_ms":now_ms()+60000
             }),
         )
         .unwrap();
@@ -2050,21 +2056,16 @@ mod tests {
         start("first", "让 delta 里的助手随时知道今天是哪天");
         let mut a =
             json!({"action":"create","project":"delta","dispatch":"queue","goal":"日期与时区"});
+        // Scope and verification are the Leader's work. Omitting paths
+        // leaves the task in planning and never authorizes wider writes.
+        a["work_kind"] = json!("read_only");
+        a["write_paths"] = json!(["src"]);
         assert_eq!(
             tool("first", "chat_goal", &a).unwrap()["reason"],
-            "specify_goal_work_kind"
-        );
-        a["write_paths"] = json!([]);
-        assert_eq!(
-            tool("first", "chat_goal", &a).unwrap()["reason"],
-            "specify_goal_work_kind"
+            "read_only_goal_has_writes"
         );
         a["work_kind"] = json!("change");
-        assert_eq!(
-            tool("first", "chat_goal", &a).unwrap()["reason"],
-            "goal_write_paths_required"
-        );
-        a["write_paths"] = json!(["src"]);
+        a.as_object_mut().unwrap().remove("write_paths");
         let mut bad_run = a.clone();
         bad_run["dispatch"] = json!("run");
         bad_run["max_calls"] = json!(0);
@@ -2136,7 +2137,7 @@ mod tests {
             &s.db,
             Some("8921"),
             &json!({
-                "level":1,"projects":{"delta":uid},"expires_ms":now_ms()+60000,"advice_calls":1
+                "level":2,"projects":{"delta":uid},"expires_ms":now_ms()+60000
             }),
         )
         .unwrap();
@@ -2171,7 +2172,7 @@ mod tests {
             }
             let mut args = json!({"action":"create","project":"delta","dispatch":"register"});
             if key == "beta" {
-                assert_eq!(turn["prior_failure"]["advice_counted"], true);
+                assert_eq!(turn["prior_failure"]["manager_sent"], true);
                 args["after_failure"] = json!("retry");
             }
             let ask = requests::tool(
@@ -2221,10 +2222,9 @@ mod tests {
         let check = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi"]},"phase":"manager_check"});
         assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
         assert!(s.secretary(&check).is_err());
-        assert_eq!(
-            director::appointment(&s.db).unwrap()["policy"]["advice_used"],
-            1
-        );
+        assert!(director::appointment(&s.db).unwrap()["policy"]
+            .get("advice_used")
+            .is_none());
         recover(&s.db).unwrap();
         assert_eq!(receipt(&s.db, "alpha").unwrap()["status"], "interrupted");
         assert!(s.secretary(&run).is_err());
@@ -12911,10 +12911,7 @@ mod tests {
                     "action": "staffing_delegate",
                     "project": "alpha",
                     "people": ["Idle Pool"],
-                    "roles": ["tester"],
-                    "max_people": 1,
-                    "max_calls": 2,
-                    "minutes": 30
+                    "roles": ["tester"]
                 },
                 "platform": platform
             }),

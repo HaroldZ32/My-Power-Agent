@@ -396,7 +396,7 @@ pub(super) fn prior_failure(db: &Connection, turn: &Value, history: &[Value]) ->
     let mut failure = json!({
         "stage":"consult_manager","tool":r["tool"],"action":r["input"]["action"],
         "request":r["id"],"reason":r["receipt"]["reason"],"project_action_executed":false,
-        "advice_counted":r["decision"]["call"].is_number(),
+        "manager_sent":plans::step(db,field(&r,"id")?,"manager_sent")?.is_some(),
     });
     // Older builds reported a generic model error for this invalid create
     // selector. Do not advise changing the login on that evidence.
@@ -1135,14 +1135,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     } else if action == "approve" {
         models::check_fields(
             req,
-            &[
-                "action",
-                "id",
-                "revision",
-                "decision",
-                "share_project",
-                "advice_per_matter",
-            ],
+            &["action", "id", "revision", "decision", "share_project"],
         )?;
     } else if action == "answer" {
         models::check_fields(
@@ -1153,19 +1146,6 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         models::check_fields(req, &["action", "id", "revision", "decision"])?;
     }
     let request = get(db, id)?;
-    // A client that cannot display the new ongoing cost must not approve
-    // it via its generic "approve this revision" button.
-    let per_matter = request["effect"]["action"] == "appoint"
-        && request["effect"]["policy"]["advice_per_matter"] == true;
-    if action == "approve"
-        && per_matter
-        && (req["advice_per_matter"] != true || !review.is_some_and(Value::is_string))
-    {
-        return conflict("explicit_advice_review_required");
-    }
-    if req.get("advice_per_matter").is_some() && !per_matter {
-        return invalid("unexpected_advice_review");
-    }
     if action == "approve"
         && request["effect"]["share_project"] == true
         && req["share_project"] != true
@@ -1660,19 +1640,14 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_assignment" => &[
             "action",
-            "advice_calls",
-            "advice_per_matter",
             "person",
             "project",
             "projects",
             "days",
             "until",
-            "minutes",
             "level",
             "transfers",
             "roles",
-            "max_people",
-            "max_calls",
             "delegation_id",
             "need_id",
             "role",

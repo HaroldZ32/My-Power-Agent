@@ -1218,6 +1218,27 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     !asks_for_explanation(turn) && dispatch::permitted(turn, kind)
 }
 
+pub(in crate::store::work) fn workbench_instruction(raw: &str) -> String {
+    split_quoted_spans(raw).0
+}
+
+/// The compatibility parser has already recognized an imperative. Keep
+/// the same restrictions as a personal handoff, including a held order.
+pub(in crate::store::work) fn workbench_constraints(raw: &str, args: &Value) -> Option<Value> {
+    let turn = json!({"source":"local_human_composer","prompt":raw});
+    let readonly = investigation::read_only(&turn);
+    if asks_for_explanation(&turn)
+        || (check_turn_allows_write_proposal(&turn).is_some()
+            && !(readonly && investigation::permits_review(raw)))
+    {
+        return None;
+    }
+    let mut constraints =
+        super::dispatch_brief::constraints(args, readonly, turn_holds_execution(&turn));
+    constraints["no_reply"] = json!(turn_holds_paid_reply(&turn));
+    Some(constraints)
+}
+
 pub(super) fn requests_leadership(turn: &Value) -> bool {
     let raw = turn["prompt"]
         .as_str()

@@ -84,7 +84,7 @@ pub(super) struct Panel {
     layered: bool,
     recommendations: bool,
     delegating: bool,
-    limits: delegations::Limits,
+    nomination: delegations::Recommendations,
     wanted: Option<u8>,
     budget: Value,
     page: Page,
@@ -395,7 +395,6 @@ impl Panel {
             return None;
         }
         match key {
-            "people" | "calls" | "minutes" => return self.limit(key, &s),
             "filter" => {
                 self.filter = s;
                 self.selection = 0;
@@ -1123,10 +1122,8 @@ mod tests {
         p.key(KeyCode::Char('m'));
         p.key(KeyCode::Enter);
         p.key(KeyCode::Char('3'));
-        for (key, n) in [('p', "1"), ('c', "2"), ('t', "5")] {
-            p.key(KeyCode::Char(key));
-            p.paste(n);
-            p.key(KeyCode::Enter);
+        for key in ['p', 'c', 't'] {
+            assert!(p.key(KeyCode::Char(key)).is_none());
         }
         let (_, raw) = p.key(KeyCode::Enter).unwrap();
         let r: Value = serde_json::from_str(&raw).unwrap();
@@ -1137,8 +1134,9 @@ mod tests {
         assert_eq!(plan["epoch"], 3);
         assert_eq!(plan["roles"], json!(["tester"]));
         assert_eq!(plan["pool"], json!([{"agent":"5","harness":"pi"}]));
-        assert_eq!(plan["max_people"], 1);
-        assert_eq!(plan["max_calls"], 2);
+        for key in ["max_people", "max_calls", "deadline_ms"] {
+            assert!(plan.get(key).is_none());
+        }
         assert!(plan.get("automatic").is_none());
         assert!(p.key(KeyCode::Char('Y')).is_none());
         p.show("preview", json!({"kind":"delegate","review_id":"check"}));

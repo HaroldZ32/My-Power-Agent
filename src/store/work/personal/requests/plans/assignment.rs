@@ -623,12 +623,7 @@ fn preview_staffing_delegation(
             }
             "manager_not_authorized" => Ok(Preview::Unavailable("manager_not_authorized")),
             "missing_leader" => Ok(Preview::Unavailable("missing_leader")),
-            "invalid_delegation_expiry" => Ok(Preview::Unavailable("invalid_delegation_expiry")),
             "invalid_delegation_pool" => Ok(Preview::Unavailable("invalid_delegation_pool")),
-            "invalid_delegation_capacity" => {
-                Ok(Preview::Unavailable("invalid_delegation_capacity"))
-            }
-            "invalid_delegation_budget" => Ok(Preview::Unavailable("invalid_delegation_budget")),
             "invalid_delegation_role" => Ok(Preview::Unavailable("invalid_delegation_role")),
             "only_idle_workers_may_be_delegated" | "staffing_person_unavailable" => {
                 Ok(Preview::Unavailable("only_idle_workers_may_be_delegated"))
@@ -648,19 +643,7 @@ fn preview_staffing_delegation(
         "staffing_delegate" => {
             models::check_fields(
                 a,
-                &[
-                    "action",
-                    "project",
-                    "people",
-                    "roles",
-                    "max_people",
-                    "max_calls",
-                    "minutes",
-                    "days",
-                    "until",
-                    "harness",
-                    "profile",
-                ],
+                &["action", "project", "people", "roles", "harness", "profile"],
             )?;
             if p.status != "active" || !p.members.is_empty() || migration_pending(db, &name)? {
                 return Ok(Preview::Unavailable(
@@ -676,49 +659,18 @@ fn preview_staffing_delegation(
                 None => return Ok(Preview::Unavailable("manager_not_authorized")),
             };
             let mgr_epoch = mgr["epoch"].as_i64().unwrap_or(0);
-            let mgr_expires = mgr["policy"]["expires_ms"].as_i64().unwrap_or(0);
             let mgr_level = mgr["policy"]["level"].as_i64().unwrap_or(0);
-            if mgr_expires <= now_ms()
+            if !director::authority::in_term(&mgr["policy"], now_ms())
                 || mgr["policy"]["projects"][&name].as_str() != Some(uid.as_str())
                 || mgr_level < 1
             {
                 return Ok(Preview::Unavailable("manager_not_authorized"));
             }
 
-            let base_ms = call.turn["created_ms"]
-                .as_i64()
-                .ok_or_else(|| Error::Request("missing_start_time".into()))?;
-            let term_specs = usize::from(a.get("minutes").is_some_and(|v| !v.is_null()))
-                + usize::from(a.get("days").is_some_and(|v| !v.is_null()))
-                + usize::from(a.get("until").is_some_and(|v| !v.is_null()));
-            if term_specs > 1 {
-                return invalid("ambiguous_expiry");
-            }
-            let deadline_ms = if let Some(mins) = a.get("minutes").filter(|v| !v.is_null()) {
-                let m = integer(Some(mins), 1, 525_600, "invalid_delegation_expiry")?;
-                base_ms.saturating_add(m * 60_000)
-            } else if let Some(days) = a.get("days").filter(|v| !v.is_null()) {
-                let d = integer(Some(days), 1, 3650, "invalid_delegation_expiry")?;
-                base_ms.saturating_add(d * 86_400_000)
-            } else if a.get("until").is_some_and(|v| !v.is_null()) {
-                let day = field(a, "until")?;
-                let expiry: Option<i64> = db.query_row(
-                    "SELECT CASE WHEN length(?1)=10 AND date(?1,'+0 days')=?1 THEN unixepoch(?1||' 23:59:59','utc')*1000 END",
-                    [day],
-                    |row| row.get(0),
-                )?;
-                expiry.ok_or_else(|| Error::Request("invalid_delegation_expiry".into()))?
-            } else {
-                base_ms.saturating_add(60 * 60_000).min(mgr_expires)
-            };
-            if deadline_ms <= now_ms() || deadline_ms > mgr_expires {
-                return Ok(Preview::Unavailable("invalid_delegation_expiry"));
-            }
-
             let raw_people = a
                 .get("people")
                 .and_then(Value::as_array)
-                .filter(|arr| !arr.is_empty() && arr.len() <= 64)
+                .filter(|arr| !arr.is_empty())
                 .ok_or_else(|| Error::Request("invalid_delegation_pool".into()))?;
             let directory = roster(db, None)?;
             let models_dir = models::list(db, models::version(db)?)?;
@@ -799,29 +751,12 @@ fn preview_staffing_delegation(
                 None => vec!["member".to_owned()],
             };
 
-            let max_people = match a.get("max_people").filter(|v| !v.is_null()) {
-                Some(v) => integer(
-                    Some(v),
-                    1,
-                    pool_reqs.len() as i64,
-                    "invalid_delegation_capacity",
-                )?,
-                None => pool_reqs.len() as i64,
-            };
-            let max_calls = match a.get("max_calls").filter(|v| !v.is_null()) {
-                Some(v) => integer(Some(v), 1, 1024, "invalid_delegation_budget")?,
-                None => (max_people * 2).clamp(1, 16),
-            };
-
             let plan = json!({
                 "kind": "delegate",
                 "agent": mgr_agent,
                 "epoch": mgr_epoch,
                 "roles": roles,
                 "pool": pool_reqs,
-                "max_people": max_people,
-                "max_calls": max_calls,
-                "deadline_ms": deadline_ms,
             });
             let preview_out = match dry_run(db, || {
                 secretary::staffing_preview_conn(
@@ -864,9 +799,7 @@ fn preview_staffing_delegation(
                     "leader": clean_preview["leader"],
                     "roles": clean_preview["roles"],
                     "pool": clean_preview["pool"],
-                    "max_people": max_people,
-                    "max_calls": max_calls,
-                    "deadline_ms": deadline_ms,
+                    "review_required":true,
                     "policy_version": clean_preview["policy_version"],
                 },
                 "execution_impact": {
@@ -951,9 +884,7 @@ fn preview_staffing_delegation(
                     "delegation_id": del_id,
                     "manager": preview_out["agent"],
                     "epoch": preview_out["epoch"],
-                    "calls_used": preview_out["calls_used"],
-                    "people_used": preview_out["people_used"],
-                    "added": preview_out["added"],
+                    "review_required":true,
                 },
                 "execution_impact": {
                     "may_trigger_paid_runs": false,
@@ -1458,9 +1389,7 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
             "need_id": e["shortage"]["need_id"],
             "epoch": outcome.value["epoch"],
             "version": outcome.value["version"],
-            "expires_ms": outcome.value["deadline_ms"],
-            "max_people": outcome.value["max_people"],
-            "max_calls": outcome.value["max_calls"],
+            "review_required":outcome.value["review_required"],
             "count": entries(&e["people"]).len(),
             "created_profiles": 0,
             "after_run": 0,

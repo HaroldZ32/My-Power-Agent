@@ -2,7 +2,7 @@
 //! recipient. The project lead inspects the project and plans the work.
 use serde_json::Value;
 
-pub(super) fn manager(context: &Value) -> String {
+pub(in crate::secretary) fn manager(context: &Value) -> String {
     let task = match context["task"].as_str() {
         Some("goal") => concat!(
             "Return outcome in one sentence. The current project leader is the recipient. ",

@@ -4,7 +4,8 @@
 use serde_json::{json, Value};
 
 pub(crate) fn constraints(args: &Value, read_only: bool, held: bool) -> Value {
-    let mut limits = json!({"read_only":read_only,"held":held});
+    let mut limits = json!({"read_only":read_only || args["work_kind"]=="read_only",
+        "held":held || matches!(args["dispatch"].as_str(),Some("hold"|"register"))});
     for field in ["dispatch", "write_paths", "require_independent"] {
         if let Some(value) = args.get(field) {
             limits[field] = value.clone();

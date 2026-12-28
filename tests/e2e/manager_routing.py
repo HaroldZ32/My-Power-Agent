@@ -275,7 +275,10 @@ def language(d):
         _, pending = d.wait()
         assert not pending and d.lab.board() == before and d.trace.accepted == calls
     report = d.task("请调查 a 工程导出失败的原因，只读，不要改文件。", route="manager")
-    assert not report["write_paths"] and report["work_kind"] == "read_only"
+    assert not report["write_paths"]
+    [(kind,)] = records(d.lab, """SELECT body->>'$.effect.input.work_kind' FROM chat_requests
+                  WHERE turn=? AND body->>'$.effect.kind'='goal' AND body->>'$.effect.action'='create'""", d.key)
+    assert kind == "read_only"
     projects = ["My-Power-Agent", "My-Project-Atlas"]
     for name in projects:
         d.lab.new_project(name)

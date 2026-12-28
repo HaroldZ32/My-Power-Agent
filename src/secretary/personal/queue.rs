@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::future::Future;
 use tokio::sync::{broadcast, Mutex, MutexGuard};
 
-pub(super) async fn acquire<'a, F, Check, E>(
+pub(in crate::secretary) async fn acquire<'a, F, Check, E>(
     gate: &'a Mutex<()>,
     mut events: broadcast::Receiver<Value>,
     mut live: F,

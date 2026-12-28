@@ -1587,29 +1587,31 @@ impl Call<'_> {
             let now = now_ms();
             let annotate_del = |mut d: Value, state_col: &str, deadline: i64| -> Value {
                 if state_col == "active" {
-                    let stale_reason = if now >= deadline || d["deadline_ms"] != json!(deadline) {
-                        Some("expired")
-                    } else if mgr["agent"] != d["agent"]
-                        || mgr["epoch"] != d["epoch"]
-                        || mgr["policy"]["projects"][project] != json!(uid)
-                        || !director::authority::in_term(&mgr["policy"], now)
-                    {
-                        Some("appointment_changed")
-                    } else if d["policy_version"] != json!(svc_ver) {
-                        Some("manager_configuration_changed")
-                    } else if d["leader"] != json!(board.leader)
-                        || d["leader"].as_str().is_some_and(|lid| {
-                            d["leader_appointment"] != json!(board.appointments.get(lid))
-                        })
-                    {
-                        Some("leader_changed")
-                    } else {
-                        None
-                    };
+                    let stale_reason =
+                        if !director::authority::nomination_in_term(&d, deadline, now) {
+                            Some("expired")
+                        } else if mgr["agent"] != d["agent"]
+                            || mgr["epoch"] != d["epoch"]
+                            || mgr["policy"]["projects"][project] != json!(uid)
+                            || !director::authority::in_term(&mgr["policy"], now)
+                        {
+                            Some("appointment_changed")
+                        } else if d["policy_version"] != json!(svc_ver) {
+                            Some("manager_configuration_changed")
+                        } else if d["leader"] != json!(board.leader)
+                            || d["leader"].as_str().is_some_and(|lid| {
+                                d["leader_appointment"] != json!(board.appointments.get(lid))
+                            })
+                        {
+                            Some("leader_changed")
+                        } else {
+                            None
+                        };
                     if let Some(why) = stale_reason {
                         d["effective"] = json!(false);
                         d["stale_reason"] = json!(why);
                     } else {
+                        d = director::authority::recommendation(d);
                         d["effective"] = json!(true);
                     }
                 } else {

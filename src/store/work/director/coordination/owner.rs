@@ -1,5 +1,5 @@
 //! Local operator decisions. Never use the manager's identity, delegated
-//! quota or credentials for the human's own choice.
+//! delegated authority or credentials for the human's own choice.
 use super::*;
 
 pub(in crate::store::work) fn snapshot(db: &Connection) -> Result<Value> {

@@ -51,7 +51,7 @@ fn entries(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-fn step(db: &Connection, id: &str, key: &str) -> Result<Option<Value>> {
+pub(super) fn step(db: &Connection, id: &str, key: &str) -> Result<Option<Value>> {
     Ok(db
         .query_row(
             "SELECT body FROM chat_plan_steps WHERE request=? AND step=?",

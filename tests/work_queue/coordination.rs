@@ -316,7 +316,7 @@ fn stale_delegation_assignment_model_budget_and_expiry_fall_back_to_the_user() {
         "model",
         "missing_host",
         "expiry",
-        "budget",
+        "mandate",
     ] {
         let f = Fixture::new();
         let mut s = conflict_fixture(&f);
@@ -380,9 +380,9 @@ fn stale_delegation_assignment_model_budget_and_expiry_fall_back_to_the_user() {
                     )
                     .unwrap();
             }
-            "budget" => {
+            "mandate" => {
                 f.db().execute("INSERT INTO staffing_delegations SELECT uid,'new-delegation','active',4102444800000,
-                    json_object('max_calls',1,'calls_used',1,'people_used',0),1 FROM project_instances WHERE project='a'",[]).unwrap();
+                    json_object('deadline_ms',4102444800000,'roles',json_array('tester')),1 FROM project_instances WHERE project='a'",[]).unwrap();
             }
             _ => unreachable!(),
         }
@@ -402,7 +402,7 @@ fn stale_delegation_assignment_model_budget_and_expiry_fall_back_to_the_user() {
         assert!(s
             .execute_control(ControlCommand::Work(direct(apply)))
             .is_err());
-        if fault == "budget" {
+        if fault == "mandate" {
             assert!(out["changed"]
                 .as_array()
                 .unwrap()

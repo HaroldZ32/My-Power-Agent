@@ -138,18 +138,16 @@ pub(super) fn reserve(
 
 fn proposal(m: &Value, state: &Value) -> Result<Value> {
     let now = now_ms();
-    let expiry = m["policy"]["expires_ms"]
-        .as_i64()
-        .unwrap_or(now + 900_000)
-        .min(now + 900_000);
-    if expiry <= now {
+    if !authority::in_term(&m["policy"], now) {
         return conflict("appointment_changed");
     }
-    Ok(
-        json!({"status":"pending","choice":"move","proposal_id":mint_random_hex(16)?,"next":"user",
+    let mut proposal = json!({"status":"pending","choice":"move","proposal_id":mint_random_hex(16)?,"next":"user",
         "candidate":state["candidate"],"boards":state["boards"],"epoch":m["epoch"],"agent":m["agent"],
-        "expires_ms":expiry,"reviewed_ms":now}),
-    )
+        "reviewed_ms":now});
+    if let Some(expiry) = m["policy"].get("expires_ms") {
+        proposal["expires_ms"] = expiry.clone();
+    }
+    Ok(proposal)
 }
 
 fn differences(before: &Value, after: &Value) -> Vec<&'static str> {
@@ -180,7 +178,9 @@ fn move_order(tx: &Transaction<'_>, m: &Value, plan: &Value, auto: bool) -> Resu
         Store::query_project(tx, name)?.ok_or_else(|| Error::Conflict("project_changed".into()))?;
     check_scope(tx, &m["policy"], &p)?;
     let mut b = Board::load(tx, &p)?;
-    if plan["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+    if plan
+        .get("expires_ms")
+        .is_some_and(|v| v.as_i64().is_none_or(|until| until <= now_ms()))
         || m["epoch"] != plan["epoch"]
         || m["agent"] != plan["agent"]
         || m["policy"]["level"] == 0
@@ -288,7 +288,10 @@ pub(super) fn decide(
         json!({"status":"withdrawn","proposal_id":id,"next":"user_or_leader"})
     } else if m["epoch"] != r["epoch"] || view["status"] != "active" {
         stale(vec!["epoch", "authority"])
-    } else if old["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+    } else if old
+        .get("expires_ms")
+        .is_some_and(|v| v.as_i64().is_none_or(|until| until <= now_ms()))
+    {
         stale(vec!["expired"])
     } else if let Some(row) = current {
         let state = stamp(tx, m, row, checked)?;

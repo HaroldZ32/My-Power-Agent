@@ -4,7 +4,11 @@ use super::*;
 
 fn current(db: &Connection, p: &ProjectRecord, epoch: &Value, agent: &Value) -> Result<Value> {
     let m = director::appointment(db)?;
-    if &m["agent"] != agent || !agent.is_string() || &m["epoch"] != epoch {
+    if &m["agent"] != agent
+        || !agent.is_string()
+        || &m["epoch"] != epoch
+        || !matches!(m["policy"]["level"].as_u64(), Some(1 | 2))
+    {
         return conflict("appointment_changed");
     }
     director::check_scope(db, &m["policy"], p)?;
@@ -51,7 +55,9 @@ impl Review<'_> {
     pub(super) fn manager_info(&self) -> Result<Value> {
         let m = director::appointment(self.tx)?;
         let policy = &m["policy"];
-        let valid = m["agent"].is_string() && director::authority::in_term(policy, now_ms());
+        let valid = m["agent"].is_string()
+            && matches!(policy["level"].as_u64(), Some(1 | 2))
+            && director::authority::in_term(policy, now_ms());
         let authorized = valid && policy["projects"][&self.p.name] == self.uid;
         let host = roles::service_seat(self.tx, "manager").ok().map(|(_, s)| s);
         let configured = host
@@ -72,12 +78,6 @@ impl Review<'_> {
         }
         let m = director::appointment(self.tx)?;
         let mut policy = m["policy"].clone();
-        // This review adds a project, not paid access to a new audience.
-        if let Some(fields) = policy.as_object_mut() {
-            fields.remove("advice_calls");
-            fields.remove("advice_per_matter");
-            fields.remove("advice_used");
-        }
         policy["projects"][&self.p.name] = json!(self.uid);
         Ok(
             json!({"kind":"manager_scope","agent":m["agent"],"previous_epoch":m["epoch"],
@@ -128,7 +128,7 @@ impl Review<'_> {
         Ok(
             json!({"kind":"advice","agent":manager["agent"],"epoch":manager["epoch"],
             "expires_ms":manager["expires_ms"],"host":manager["host"],"harness":h,"context":context,
-            "pool_observation":self.pool_observation(),"may_charge":true}),
+            "pool_observation":self.pool_observation()}),
         )
     }
 

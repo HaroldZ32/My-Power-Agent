@@ -301,7 +301,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     if c.tool == "chat_goal" && b.leader.is_none() {
         return Ok(Preview::Unavailable("appoint_project_leader_first"));
     }
-    // Resolve the user's runtime choice before spending a manager turn.
+    // Resolve the user's runtime choice before requesting a recommendation.
     // This preview is read-only. Its people and positions are discarded.
     if c.tool == "chat_staffing"
         && prior["state"] != "executing"
@@ -556,13 +556,6 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
             let value = field(answer, key)?;
             if value.len() > 4096 || value.chars().any(|c| c.is_control() && c != '\n') {
                 return invalid("invalid_manager_text");
-            }
-            if *key == "owner"
-                && !entries(&e["context"]["members"])
-                    .iter()
-                    .any(|p| p["role"] == "member" && p["id"] == value)
-            {
-                return invalid("invalid_manager_owner");
             }
         }
         if !matches!(*key, "impact" | "reason") {

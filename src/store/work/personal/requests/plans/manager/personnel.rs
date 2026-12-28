@@ -49,7 +49,7 @@ pub(crate) fn changes(effect: &Value, roster: &[Value]) -> Vec<Value> {
         }
     } else if let Some(id) = proposed["id"].as_str() {
         match action {
-            Some("leave" | "resident_dismiss") => {
+            Some("leave" | "resident_fire") => {
                 before.entry(id).or_insert_with(|| {
                     entry(proposed, proposed["role"].as_str().unwrap_or("member"))
                 });
@@ -60,7 +60,13 @@ pub(crate) fn changes(effect: &Value, roster: &[Value]) -> Vec<Value> {
                     id,
                     entry(
                         proposed,
-                        effect["resident"]["role"].as_str().unwrap_or("member"),
+                        if action == Some("resident_spawn") {
+                            "contact"
+                        } else if effect["resident"]["is_leader"] == true {
+                            "leader"
+                        } else {
+                            effect["resident"]["role"].as_str().unwrap_or("member")
+                        },
                     ),
                 );
             }
@@ -131,8 +137,14 @@ mod tests {
         assert!(diff
             .iter()
             .all(|d| d["before"].is_null() && d["instance"] == "a01"));
-        let leave = json!({"action":"leave","person":team[1]});
-        assert_eq!(changes(&leave, &team)[0]["before"]["identity"], "h2");
+        for action in ["leave", "resident_fire"] {
+            let leave = json!({"action":action,"person":team[1]});
+            let delta = changes(&leave, &team);
+            assert_eq!(delta[0]["before"]["identity"], "h2");
+            assert_eq!(delta[0]["after"], Value::Null);
+        }
+        let spawn = json!({"action":"resident_spawn","person":{"id":"16","identity":"new"}});
+        assert_eq!(changes(&spawn, &team)[0]["after"]["role"], "contact");
     }
 
     #[test]
