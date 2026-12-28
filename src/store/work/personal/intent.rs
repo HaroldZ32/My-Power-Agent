@@ -862,33 +862,57 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
+// A bare "no response" can be a fault report. Only treat it as a
+// delivery instruction when it stands alone or explicitly declines a reply.
+fn declines_reply(clause: &str) -> bool {
+    let clause = clause.trim();
+    let clause = clause.strip_prefix("please ").unwrap_or(clause);
+    ["no reply", "no response"].iter().any(|phrase| {
+        clause.match_indices(phrase).any(|(at, _)| {
+            let before = clause[..at].trim_end();
+            let rest = clause[at + phrase.len()..].trim_start();
+            if before.is_empty() && matches!(rest, "" | "please") {
+                return true;
+            }
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            matches!(
+                rest,
+                "needed" | "necessary" | "required" | "wanted" | "expected"
+            )
+        })
+    })
+}
+
 fn text_holds_reply(lower: &str) -> bool {
-    has_any(
-        lower,
-        &[
-            "仅投递",
-            "只投递",
-            "不要回复",
-            "不必回复",
-            "不用回复",
-            "别回复",
-            "无需回复",
-            "不需要回复",
-            // Respect an explicit refusal saved under an older client too.
-            "不要付费回复",
-            "别开付费回复",
-            "不授权回复",
-            "不用立即回复",
-            "delivery only",
-            "no reply",
-            "no response",
-            "do not reply",
-            "don't reply",
-            "without reply",
-            "no paid reply",
-            "without paid reply",
-        ],
-    )
+    lower
+        .split(['，', ',', '。', '.', '；', ';', '！', '!', '\n', '—', '–'])
+        .any(declines_reply)
+        || has_any(
+            lower,
+            &[
+                "仅投递",
+                "只投递",
+                "不要回复",
+                "不必回复",
+                "不用回复",
+                "别回复",
+                "无需回复",
+                "不需要回复",
+                // Respect an explicit refusal saved under an older client too.
+                "不要付费回复",
+                "别开付费回复",
+                "不授权回复",
+                "不用立即回复",
+                "delivery only",
+                "do not reply",
+                "don't reply",
+                "do not respond",
+                "don't respond",
+                "without reply",
+                "no paid reply",
+                "without paid reply",
+            ],
+        )
 }
 
 fn clause_has_target_negation(clause: &str) -> bool {
@@ -1762,6 +1786,54 @@ mod tests {
         ] {
             turn["prompt"] = json!(text);
             assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fault_reports_are_distinct_from_instructions_to_withhold_replies() {
+        for tool in ["chat_message", "chat_inquiry"] {
+            let check = |text: &str| {
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":text}),
+                    tool,
+                    &json!({"immediate":true}),
+                    None,
+                )
+            };
+            assert_eq!(
+                check("The API gives no response; ask the leader for an immediate update"),
+                None
+            );
+            assert_eq!(
+                check("Send this to the leader, no reply required."),
+                Some(TurnDisposition::ExplicitHold)
+            );
+        }
+        for text in [
+            "The API gives no response; ask the leader for an immediate update",
+            "No reply from the server. Ask the leader for an update",
+            "There was no reply, please have the leader investigate",
+            "No response yet, ask for a reply",
+            "The API gave no response",
+            "Ask about the no reply policy",
+        ] {
+            assert!(!turn_holds_reply(&json!({"prompt":text})), "{text}");
+            assert!(
+                !turn_holds_reply(
+                    &json!({"prompt":"Ask the leader","continuation":{"change":text}})
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "Ask the leader, no response needed.",
+            "Forward the update no reply required.",
+            "Please no reply",
+            "Notify the leader — no response",
+            "The service gave no reply. Do not reply.",
+            "转达给负责人，不用回复。",
+        ] {
+            assert!(turn_holds_reply(&json!({"prompt":text})), "{text}");
         }
     }
 

@@ -96,6 +96,29 @@ pub(super) fn invalidate(db: &Connection, r: &Value) -> Result<Option<Value>> {
     Ok(Some(out))
 }
 
+// A later human decision may legitimately resume the same parent turn.
+// Freeze permission on the individual envelope when it is delivered, so
+// no later decision can activate an earlier unanswered delivery.
+pub(super) fn record_delivery(tx: &Transaction<'_>, r: &Value, delivery: &Value) -> Result<()> {
+    let effect = &r["effect"];
+    let mut scope = effect["scope"].clone();
+    if effect["immediate"] == true {
+        scope["reply_protocol"] = json!(1);
+    }
+    tx.execute(
+        "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
+        VALUES(?,?,?,?,?,0)",
+        params![
+            delivery["seq"].as_i64(),
+            field(r, "id")?,
+            field(r, "session")?,
+            field(delivery, "message_id")?,
+            scope.to_string()
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn apply(
     tx: &Transaction<'_>,
     r: &Value,
@@ -115,17 +138,7 @@ pub(super) fn apply(
         &json!({"action":"send","to":[e["scope"]["to"]],"text":e["question"],"request_id":format!("chat-{id}")}),
     )?;
     let v = &delivery.value;
-    tx.execute(
-        "INSERT INTO chat_inquiries(seq,request,session,message,scope,deadline)
-        VALUES(?,?,?,?,?,0)",
-        params![
-            v["seq"].as_i64(),
-            id,
-            field(r, "session")?,
-            field(v, "message_id")?,
-            e["scope"].to_string()
-        ],
-    )?;
+    record_delivery(tx, r, v)?;
     let leader = &e["source"]["leader"];
     register(
         tx,
