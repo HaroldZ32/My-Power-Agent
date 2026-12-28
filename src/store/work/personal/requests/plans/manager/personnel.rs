@@ -86,6 +86,14 @@ pub(crate) fn changes(effect: &Value, roster: &[Value]) -> Vec<Value> {
             }
         }
     }
+    // The selected Leader can already be seated. In that case the list of
+    // additions does not include the promotion, but it is part of this review.
+    let target = &effect["target"];
+    if effect["kind"] == "staffing" && target["appoint"].is_object() {
+        if let Some(leader) = target["leader"].as_str().and_then(|id| after.get_mut(id)) {
+            leader["role"] = json!("leader");
+        }
+    }
     let mut keys: Vec<_> = before.keys().chain(after.keys()).copied().collect();
     keys.sort_unstable();
     keys.dedup();
@@ -148,6 +156,23 @@ mod tests {
         }
         let spawn = json!({"action":"resident_spawn","person":{"id":"16","identity":"new"}});
         assert_eq!(changes(&spawn, &team)[0]["after"]["role"], "contact");
+    }
+
+    #[test]
+    fn staffing_includes_an_existing_members_promotion_with_the_new_hires() {
+        let team = vec![json!({"id":"13","identity":"h2","role":"member"})];
+        let mut plan = json!({"kind":"staffing","target":{"project":"alpha","instance":"a01",
+            "leader":"13","appoint":{"address":{"id":"13","identity":"h2"}}},
+            "people":[{"id":"14","reference":"h3","role":"member","create":true}]});
+        let diff = changes(&plan, &team);
+        assert_eq!(diff.len(), 2);
+        assert_eq!(diff[0]["before"]["role"], "member");
+        assert_eq!(diff[0]["after"]["role"], "leader");
+        assert_eq!(diff[0]["before"]["identity"], "h2");
+        assert_eq!(diff[0]["after"]["identity"], "h2");
+        assert_eq!(diff[1]["after"]["identity"], "h3");
+        plan["target"]["appoint"] = Value::Null;
+        assert_eq!(changes(&plan, &team), diff[1..]);
     }
 
     #[test]

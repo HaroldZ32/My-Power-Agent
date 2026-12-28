@@ -52,6 +52,21 @@ fn runtime(v: &Value) -> String {
 
 fn staffing(e: &Value, lines: &mut Vec<String>) {
     let t = &e["target"];
+    let changes = items(&e["personnel_changes"])
+        .iter()
+        .filter_map(|change| Some((change["id"].as_str()?, change)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let title = |v: &Value| match v.as_str() {
+        Some("leader") => tr("Leader", "负责人"),
+        Some("person" | "contact") => tr("Personal", "个人"),
+        Some("member") => tr("Member", "成员"),
+        _ => tr("No appointment", "未任职"),
+    };
+    let role_change = |change: &Value| {
+        let before = title(&change["before"]["role"]);
+        let after = title(&change["after"]["role"]);
+        format!("{before} → {after}")
+    };
     let project = t["project"].as_str().map(view::visible).unwrap_or_else(|| {
         tr(
             "No project · personal chat only",
@@ -125,6 +140,12 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             tr("Team", "团队"),
             t["version"]
         ));
+        if let Some(change) = changes
+            .get(text(&t["leader"]))
+            .filter(|d| d["before"]["role"] == "member")
+        {
+            lines.push(format!("  {}", role_change(change)));
+        }
         if t["group"].is_object() {
             lines.push(format!(
                 "{} {}",
@@ -168,13 +189,10 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         } else {
             tr("Existing", "调入")
         };
-        let role = if p["role"] == "leader" {
-            tr("Leader", "负责人")
-        } else if p["role"] == "person" {
-            tr("Personal", "个人")
-        } else {
-            tr("Member", "成员")
-        };
+        let role = changes.get(text(&p["id"])).map_or_else(
+            || title(&p["role"]).to_owned(),
+            |change| role_change(change),
+        );
         lines.push(format!(
             "{mode}  {} #{} · {role} · {}",
             label(&p["name"]),
