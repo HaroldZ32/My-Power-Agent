@@ -634,6 +634,13 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN, registration=False):
             orders = lab.board(PROJECT)["orders"]
             db_path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
             with closing(sqlite3.connect(db_path, uri=True)) as db:
+                # A completed Run disappears from the board's active field.
+                # Count persisted effects, including any very short attempt.
+                runs, = db.execute("SELECT count(*) FROM work_runs").fetchone()
+                notifications, = db.execute("""SELECT count(*) FROM personal_turns
+                                              WHERE body->>'source'='order_result'""").fetchone()
+                if first["dispatch"] in ("queue", "register"):
+                    assert runs == notifications == 0
                 if not baseline:
                     operations = db.execute("""SELECT id FROM chat_requests WHERE turn=?
                                             ORDER BY seq""", (turn["request_id"],)).fetchall()
@@ -676,7 +683,7 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN, registration=False):
                               orders=[(o["id"], o["write_paths"]) for o in orders]), flush=True)
             print("AUTONOMY " + json.dumps(dict(user_actions=1+len(reviews),
                   model_requests=manager.posts+api.posts, dispatches=manager.checked,
-                  approvals=len(reviews), roots=len(orders), runs=sum(o.get("run") is not None for o in orders))),
+                  approvals=len(reviews), roots=len(orders), runs=runs, notifications=notifications)),
                   flush=True)
             assert turn["status"] == "done" and not page["pending"]
             assert wire.accepted == manager.checked == dict(steps)["manager_sent"] == len(orders) == (2 if baseline else 1)
