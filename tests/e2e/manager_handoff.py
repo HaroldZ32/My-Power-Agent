@@ -122,7 +122,8 @@ def run(lab):
             assert len(lab.board()["seats"]) == 3
             print("User-directed staffing needs only one complete review", flush=True)
             assert approved["result"]["state"] == "DRAFT"
-            # Separate setup for child selection. The draft itself was never runnable.
+            # Keep the Leader paused while testing child allocation.
+            lab.write("a", action="automatic", on=False)
             lab.write("a", action="publish", id=approved["result"]["goal"])
             manager.advice = dict(owner=MEMBER, outcome="Check retries", scope="Export",
                                   acceptance="No duplicate rows")
@@ -202,12 +203,21 @@ def recover_goal(lab):
             assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
             api.script = proposed
             send(api, tty, "让 a 接着把时钟做完，改动范围仍是 src。", **goal)
-            tty.wait("仅排队", also=("/run", "src"), timeout=35)
+            tty.wait("src", also=("方案核对",), absent=("/run",), timeout=35)
             plan = pending(lab, tty)
             assert plan["effect"]["order"]["outcome"] == SPEC["outcome"]
             assert not lab.board()["orders"] and manager.checked == 2
-            receipt = approve(lab, api, tty, plan)
+            before = api.posts
+            tty.keys("1", "Enter")
+            tty.wait("平台回执", timeout=20)
+            saved = lab.until(lambda: lab.api("secretary", action="personal.request", id=plan["id"]),
+                              lambda card: card["state"] == "done", timeout=30)
+            assert saved["state"] == "done" and saved["review_id"] == plan["review_id"]
+            receipt = saved["receipt"]
+            assert receipt["revision"] == plan["revision"]
             assert receipt["result"]["queue_only"] and not receipt["result"]["read_only"]
+            turn = turns(lab)["items"][-1]
+            assert turn["status"] == "done" and turn["starts"] == 1 and api.posts == before
             order, = lab.board()["orders"]
             assert order["write_paths"] == ["src"] and order["state"] == "READY"
             assert not lab.board()["automatic"]
@@ -403,7 +413,7 @@ def stop_consultation(lab):
             assert lab.api("secretary", action="personal.request", id=live["id"])["state"] == "cancelled"
             assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
             assert not lab.board()["orders"] and manager.checked == 1
-            print("Paid reply hold, Esc stops the running manager with no project writes", flush=True)
+            print("Reply hold, Esc stops the running manager with no project writes", flush=True)
 
 
 def long_secretary_turn(lab):
@@ -490,6 +500,8 @@ def project_mandate(lab):
 
             # With no secretary_selection flag, an explicit owner must
             # still be preserved even if the manager would choose someone else.
+            # Keep the Leader paused while testing child allocation.
+            lab.write("a", action="automatic", on=False)
             lab.write("a", action="publish", id=order["id"])
             api.tool = "chat_order"
             manager.advice = dict(owner="8534", outcome="Another task", scope="Reports", acceptance="OK")
