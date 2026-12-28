@@ -799,7 +799,8 @@ fn preview_staffing_delegation(
                     "policy_version": clean_preview["policy_version"],
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": true,
+                    "may_recommend_members": true,
+                    "may_start_work": false,
                 },
             });
             if !ref_diffs.is_empty() {
@@ -883,7 +884,8 @@ fn preview_staffing_delegation(
                     "review_required":true,
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": false,
+                    "may_recommend_members": false,
+                    "may_start_work": false,
                 },
             })))
         }
@@ -972,7 +974,7 @@ fn preview_staffing_delegation(
                     "leader": preview_out["leader"],
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": preview_out["may_start"] == true,
+                    "may_start_work": preview_out["may_start"] == true,
                 },
             })))
         }
@@ -1067,7 +1069,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             "planned_transfers": [],
             "roots": 0,
             "execution_impact": {
-                "may_trigger_paid_runs": p.status == "active",
+                "may_start_work": p.status == "active",
             },
         });
         if let Some(d) = ref_diff {

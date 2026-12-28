@@ -173,7 +173,7 @@ def terminal(lab):
                 tty.wait("未启用")
             assert RESERVE not in lab.board()["seats"] and not lab.board()["automatic"]
             assert not manager.calls and not leader.calls
-        print("EN + 中文 32x12 · explicit pool, roles, budgets, restart and reviewed revocation OK")
+        print("EN + 中文 32x12 · pool, roles, recommendation scope, restart and reviewed revocation OK")
 
 
 if __name__ == "__main__":

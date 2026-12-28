@@ -118,7 +118,7 @@ def mandate(manual, home, api):
         "staffing_delegate", people=[RESERVE], roles=["tester"], profile="lead")
     ref = staffing(manual, kind="delegate", agent=MANAGER, epoch=1, roles=["tester"],
                    pool=[dict(agent=RESERVE, harness="pi", profile_id="lead", revision=1)])
-    assert effect["execution_impact"]["may_trigger_paid_runs"]
+    assert effect["execution_impact"] == dict(may_recommend_members=True, may_start_work=False)
     assert granted["agent"] == MANAGER and granted["delegation_state"] == ref["state"] == "active"
     assert granted["review_required"] and granted["count"] == 1
     for key in ("version", "epoch"):
@@ -130,7 +130,7 @@ def mandate(manual, home, api):
 
     effect, stopped = home_assignment(manual, home, api, "停止 atlas 当前的增员委托", "staffing_delegate_stop")
     end = staffing(manual, kind="delegate.stop", delegation_id=ref["delegation_id"])
-    assert not effect["execution_impact"]["may_trigger_paid_runs"]
+    assert effect["execution_impact"] == dict(may_recommend_members=False, may_start_work=False)
     assert stopped["delegation_id"] == granted["delegation_id"]
     assert stopped["delegation_state"] == end["state"] == "revoked" and stopped["version"] == end["version"]
     for lab, grant in ((manual, ref), (home, granted)):
@@ -185,7 +185,7 @@ def exercise(partial):
         effect, result = home_assignment(manual, home, api, prompt, "shortage_decline", **args)
         assert effect["shortage"]["need_id"] == result["need_id"] == right["id"]
         assert effect["shortage"]["remaining"] == right["remaining"] and effect["shortage"]["role"] == "tester"
-        assert not effect["execution_impact"]["may_trigger_paid_runs"]
+        assert not effect["execution_impact"]["may_start_work"]
         ref = staffing(manual, kind="decline", need_id=left["id"])
         assert ref["need"]["state"] == "declined" and ref["version"] == result["version"]
         assert ref["need"]["id"] == left["id"] and not ref["may_start"]

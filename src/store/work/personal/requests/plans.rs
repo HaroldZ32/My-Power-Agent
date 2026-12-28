@@ -443,15 +443,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             }
             _ => false,
         }
+    } else if ek == "assignment" && effect["execution_impact"].is_object() {
+        effect["execution_impact"]["may_start_work"] == true
     } else if matches!(
         ek,
         "project" | "person" | "group_plan" | "message" | "delivery"
-    ) || (ek == "assignment"
-        && matches!(
-            ea,
-            Some("staffing_delegate" | "staffing_delegate_stop" | "shortage_decline")
-        ))
-    {
+    ) {
         effect["execution_impact"]["may_trigger_paid_runs"] == true
     } else if ek == "meeting" {
         !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true

@@ -165,6 +165,22 @@ fn render(v: &Value) -> String {
             v["level"]
         )]
     };
+    if v["status"] == "active" && v["level"] != 0 {
+        lines.push(
+            if v["contact"] == true {
+                tr(
+                    "The manager can ask the shared member about availability.",
+                    "已授权总经理向争用成员发送排期询问。",
+                )
+            } else {
+                tr(
+                    "The manager cannot contact members about availability.",
+                    "未授权总经理向成员发送排期询问。",
+                )
+            }
+            .into(),
+        );
+    }
     let conflicts = items(&v["conflicts"]);
     if conflicts.is_empty() {
         lines.push(tr("No competing demand.", "暂无跨项目争用。").into())

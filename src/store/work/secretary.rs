@@ -543,7 +543,11 @@ impl Service {
             plan["summary"] = json!(format!("请核对 {project} 的新增任职。{names}。"));
             plan["personnel_changes"] = json!(changes);
         } else if automatic {
-            plan["summary"]=json!(format!("开启 {project} 的自动执行会调用团队配置的模型并可能产生费用。只限此项目，不授予外部写入。"));
+            plan["summary"] = json!(if pending.last().is_some_and(|step| step["on"] == false) {
+                format!("只暂停 {project} 领取新任务，已开始的工作会继续。")
+            } else {
+                format!("只恢复 {project} 的自动执行，保留单项暂缓，不授予额外的外部写入权限。")
+            });
         } else if pending.is_empty() {
             plan["status"] = json!("done");
             plan["summary"] = json!("项目已有团队。");
@@ -652,7 +656,7 @@ impl Service {
             plan["summary"] = json!(if plan["personnel_changes"].is_array() {
                 "已拒绝，未安排团队。"
             } else {
-                "已拒绝，未开启自动执行。"
+                "已拒绝，自动执行设置未变。"
             });
             plan["pending"] = json!([]);
         }
