@@ -15,8 +15,10 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE = "9eea83d6adfa1e5710e3ef0aaa9cf7c97a3742a2"
 CASES = tuple(f"V{i:02}" for i in range(1, 29))
 COUNTS = ("user_actions", "model_requests", "dispatches", "approvals",
-          "roots", "runs", "notifications", "denials", "reviewed_joins",
-          "declined_needs", "mandates")
+          "roots", "runs", "notifications")
+# Host measurements can be summed over COUNTS. Do not manufacture zeroes
+# for staffing-only observations that these harnesses did not collect.
+OBSERVATIONS = COUNTS + ("denials", "reviewed_joins", "declined_needs", "mandates")
 OWNERS = ((3, "fix/dispatch-replay"), (6, "feature/manager-routing"),
           (8, "feature/chat-without-quotas"), (12, "feature/order-dispatch"),
           (15, "feature/team-meetings"), (19, "feature/order-notifications"),
@@ -26,9 +28,9 @@ OWNERS = ((3, "fix/dispatch-replay"), (6, "feature/manager-routing"),
 
 def metrics(data):
     """Keep unknown counts separate from observed zero, reject arbitrary data."""
-    if not isinstance(data, dict) or data.keys() - {*COUNTS, "intervals"}:
+    if not isinstance(data, dict) or data.keys() - {*OBSERVATIONS, "intervals"}:
         raise ValueError("unsupported evidence fields")
-    result = {k: data.get(k) for k in COUNTS}
+    result = {k: data.get(k) for k in OBSERVATIONS}
     for key, value in result.items():
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError("invalid counter " + key)
