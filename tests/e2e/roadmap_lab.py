@@ -27,7 +27,7 @@ class Local(http.client.HTTPConnection):
 
 
 class Lab:
-    def __init__(self, root):
+    def __init__(self, root, *, review_reads=False):
         self.home = root
         self.root = root
         self.apis = {}
@@ -40,6 +40,9 @@ class Lab:
                         MPA_PI_SOURCE_AGENT_DIR=str(root / "missing"),
                         MPA_DSH_SOURCE_HOME=str(root / "missing"),
                         MPA_CODEX_SOURCE_HOME=str(root / "missing"))
+        if review_reads:
+            # Explicit compatibility coverage for scoped permission decisions.
+            self.env["MPA_SECRETARY_REVIEW_READS"] = "1"
         self.roots(root)
 
     def roots(self, root):

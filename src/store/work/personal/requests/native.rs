@@ -37,7 +37,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         [key],
         |r| r.get(0),
     )?;
-    if count >= 8 {
+    if turn["model"]["origin"] != "secretary" && count >= 8 {
         return conflict("native_request_limit");
     }
     if db.query_row(
@@ -74,7 +74,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         if let Some(allowed) = call.allowed(&resource)? {
             return Ok(json!({"reuse":allowed}));
         }
-        if call.secretary() && lookup::secretary_direct_view(view) {
+        if call.direct_read(view) {
             return Ok(json!({"reuse":true}));
         }
         // Keep ACP replay protection scoped to the wire call. The human's

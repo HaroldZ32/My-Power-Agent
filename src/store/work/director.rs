@@ -138,16 +138,35 @@ fn feed(db: &Connection, p: &str, after: i64) -> Result<Value> {
 }
 
 fn can_delegate(board: &Board, p: &ProjectRecord, op: &Value) -> bool {
-    op["action"] == "move"
-        && op["position"]
-            .as_u64()
-            .is_some_and(|n| n > 0 && n <= board.orders.len() as u64)
-        && board.orders.iter().any(|o| {
-            op["id"] == o.id
-                && o.state == "READY"
-                && o.run.is_none()
-                && board.blockers(o, p).is_empty()
-        })
+    if p.status != "active" {
+        return false;
+    }
+    let Some(o) = board
+        .orders
+        .iter()
+        .find(|o| op["id"] == o.id && o.run.is_none())
+    else {
+        return false;
+    };
+    let ready = o.state == "READY" && board.blockers(o, p).is_empty();
+    match op["action"].as_str() {
+        Some("move") => {
+            ready
+                && op["position"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n <= board.orders.len() as u64)
+        }
+        Some("hold") => ready,
+        // Only routine child-work feedback. Never clear a human hold,
+        // accept a deliverable or grant scope on the user's behalf.
+        Some("rework") => {
+            o.parent.is_some()
+                && o.state == "SUBMITTED"
+                && field(op, "note").is_ok()
+                && o.scope_request["status"] != "pending"
+        }
+        _ => false,
+    }
 }
 
 fn execute_proposal(
@@ -216,7 +235,7 @@ fn execute_proposal(
             }
             check_scope(tx, &m["policy"], p)?;
             if auto
-                && !((m["policy"]["level"] == 2 && action == "move" && can_delegate(b, p, op))
+                && !((m["policy"]["level"] == 2 && can_delegate(b, p, op))
                     || (m["policy"]["level"] == 3 && action == "issue.authorize"))
             {
                 return conflict("outside_delegation");

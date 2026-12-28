@@ -5,25 +5,49 @@ use super::*;
 pub(super) mod governance;
 pub(in crate::store::work::personal) mod models_view;
 
-/// Shared read-only organization, directory, appointment-config and
-/// eligibility views that the local secretary can query directly without
-/// prompting the human. Project content views remain permission-gated.
-pub(super) fn secretary_direct_view(view: &str) -> bool {
-    matches!(
-        view,
-        "people"
-            | "projects"
-            | "models"
-            | "staff_config"
-            | "residents"
-            | "history"
-            | "team_count"
-            | "team_names"
-            | "team_leader"
-            | "team_members"
-            | "team_load"
-            | "candidates"
-    )
+/// Only the typed business views. Private memory stays with its authenticated owner.
+impl Call<'_> {
+    pub(super) fn direct_read(&self, view: &str) -> bool {
+        if !self.secretary() {
+            return false;
+        }
+        matches!(
+            view,
+            "people"
+                | "projects"
+                | "models"
+                | "staff_config"
+                | "residents"
+                | "history"
+                | "team_count"
+                | "team_names"
+                | "team_leader"
+                | "team_members"
+                | "team_load"
+                | "candidates"
+        ) || (self.turn["business_reads"] == true
+            && matches!(
+                view,
+                "progress"
+                    | "reports"
+                    | "attention"
+                    | "decisions"
+                    | "groups"
+                    | "meetings"
+                    | "briefing"
+                    | "tracking"
+                    | "coordination"
+                    | "deliveries"
+                    | "grants"
+                    | "delegations"
+                    | "versions"
+                    | "git_operations"
+                    | "relations"
+                    | "issues"
+                    | "issue_history"
+                    | "project_knowledge"
+            ))
+    }
 }
 
 pub(super) fn project_ref(db: &Connection, name: &str, uid: &str) -> Result<()> {
@@ -480,7 +504,7 @@ impl Call<'_> {
                     return self.record(&resource, reused);
                 }
             }
-            if perm.is_none() && !(self.secretary() && secretary_direct_view(topic)) {
+            if perm.is_none() && !self.direct_read(topic) {
                 if governed {
                     return self.ask("permission", &resource, governance::permission(self.args)?);
                 }
@@ -594,30 +618,26 @@ impl Call<'_> {
         let want_args = canonical_lookup_args(self.args, resource);
         let current_round = self.turn["round"].as_u64().unwrap_or(0);
         let current_input_version = current_round + 1;
+        // Stop scanning at the most recent matching payload. The turn can
+        // contain many pages, and each result can be several KiB.
         let mut stmt = self.db.prepare(
             "SELECT id,args,result FROM chat_calls
              WHERE session=?1 AND turn=?2 AND tool='chat_lookup' AND scope=?3
+               AND result->>'state'='verified' AND result->>'reused' IS NOT 1
              ORDER BY seq DESC",
         )?;
-        let rows = stmt
-            .query_map(params![self.session(), self.key(), &scope], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    stored_json(r.get(1)?)?,
-                    stored_json(r.get(2)?)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let Some((orig_id, _, orig_result)) = rows.iter().find(|(_, stored_args, res)| {
-            res["state"] == "verified"
-                && res["reused"] != true
-                && canonical_lookup_args(stored_args, resource) == want_args
-        }) else {
-            return Ok(None);
+        let mut rows = stmt.query(params![self.session(), self.key(), &scope])?;
+        let (orig_id, orig_result) = loop {
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let args = stored_json(row.get(1)?)?;
+            if canonical_lookup_args(&args, resource) == want_args {
+                break (row.get::<_, String>(0)?, stored_json(row.get(2)?)?);
+            }
         };
         let orig_input_version = orig_result["input_version"].as_u64().unwrap_or(0);
-        let direct_or_session =
-            session_allowed || (self.secretary() && secretary_direct_view(topic));
+        let direct_or_session = session_allowed || self.direct_read(topic);
 
         // Verify that this exact verified result was already delivered into the active
         // continuation or round and remains authorized under current permissions.
@@ -663,20 +683,26 @@ impl Call<'_> {
         let Some(via) = delivered_via else {
             return Ok(None);
         };
-        if !fresh_for_turn(self.db, resource, orig_result, self.turn["seq"].as_i64())? {
+        if !fresh_for_turn(self.db, resource, &orig_result, self.turn["seq"].as_i64())? {
             return Ok(None);
         }
 
-        let prior_reuses_in_round = rows
-            .iter()
-            .filter(|(_, stored_args, res)| {
-                res["input_version"].as_u64() == Some(current_input_version)
-                    && (res["reused"] == true || res["state"] == "loop_stopped")
-                    && res["reference_call_id"].as_str() == Some(orig_id.as_str())
-                    && canonical_lookup_args(stored_args, resource) == want_args
-            })
-            .count();
-        let repeat_count = prior_reuses_in_round + 1;
+        // Count a consecutive run, not the number of times this query
+        // appeared among unrelated work on the same turn.
+        let mut recent = self.db.prepare(
+            "SELECT result->>'reference_call_id',result->>'input_version' FROM chat_calls
+             WHERE turn=? AND session=? ORDER BY seq DESC LIMIT 4",
+        )?;
+        let mut calls = recent.query(params![self.key(), self.session()])?;
+        let mut repeat_count = 1;
+        while let Some(row) = calls.next()? {
+            if row.get::<_, Option<String>>(0)?.as_deref() != Some(&orig_id)
+                || row.get::<_, Option<i64>>(1)? != Some(current_input_version as i64)
+            {
+                break;
+            }
+            repeat_count += 1;
+        }
         if repeat_count >= 5 {
             self.db.execute(
                 "UPDATE personal_turns SET body=json_set(body,'$.loop_stop_reason','lookup_no_progress_loop') WHERE request_id=?1",
@@ -699,7 +725,7 @@ impl Call<'_> {
 
         // Never re-query business tables; for restricted views, return reference-only
         // metadata without replaying restricted body content.
-        let is_restricted = !(self.secretary() && secretary_direct_view(topic));
+        let is_restricted = !self.direct_read(topic);
         let next_steps = if repeat_count >= 4 {
             json!([
                 "stop_repeating_and_answer_from_reference",
@@ -817,9 +843,7 @@ impl Call<'_> {
                AND (?3 IS NULL OR request_id=?3)
              ORDER BY seq DESC LIMIT ?4",
         )?;
-        let mut call_stmt = self.db.prepare(
-            "SELECT id,tool,args,result FROM chat_calls WHERE turn=? ORDER BY seq ASC LIMIT 24",
-        )?;
+        let mut call_stmt = self.db.prepare(super::RECENT_CALLS)?;
         let mut rows = stmt.query(params![identity, seq_upper, target_turn, sql_limit])?;
         let mut items = Vec::new();
         let mut page_bytes = 0usize;
@@ -854,7 +878,7 @@ impl Call<'_> {
                 continue;
             }
             let calls = call_stmt
-                .query_map([&req_id], |c| {
+                .query_map(params![&req_id, body["session"].as_str()], |c| {
                     Ok((
                         c.get::<_, String>(0)?,
                         c.get::<_, String>(1)?,
@@ -3375,7 +3399,11 @@ fn canonical_lookup_args(args: &Value, resource: &Value) -> Value {
         if v.is_null() {
             continue;
         }
-        if has_resolved_project && k == "project" {
+        if (has_resolved_project && k == "project")
+            || (k == "filter"
+                && ((resource["view"] == "progress" && v == "all")
+                    || (resource["view"] == "attention" && v == "attention")))
+        {
             continue;
         }
         out.insert(k.clone(), v.clone());

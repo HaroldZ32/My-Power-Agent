@@ -40,7 +40,7 @@ def disabled(api, messages, names):
 
 
 def configure(stack, team, plans=True, no_tools=False):
-    lab = Lab(Path(stack.enter_context(TemporaryDirectory(prefix="mpa-team-"))))
+    lab = Lab(Path(stack.enter_context(TemporaryDirectory(prefix="mpa-team-"))), review_reads=True)
     lab.env["TZ"] = "UTC"
     if not plans:
         lab.env["MPA_CHAT_PLANS"] = "off"
@@ -530,7 +530,7 @@ RES_PROJECT = "resbox"
 
 
 def resident_lab(stack, plans):
-    lab = Lab(Path(stack.enter_context(TemporaryDirectory(prefix="mpa-res-"))))
+    lab = Lab(Path(stack.enter_context(TemporaryDirectory(prefix="mpa-res-"))), review_reads=True)
     if not plans:
         lab.env["MPA_CHAT_PLANS"] = "off"
     # The resident and the secretary use separate loopback login sources.

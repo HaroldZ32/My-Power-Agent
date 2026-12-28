@@ -274,6 +274,13 @@ fn local_sources(raw: &str) -> Result<(String, Vec<String>)> {
 }
 
 fn begin(db: &Connection, req: &Value) -> Result<Value> {
+    let business_reads = std::env::var("MPA_SECRETARY_REVIEW_READS").as_deref() != Ok("1");
+    begin_with_read_policy(db, req, business_reads)
+}
+
+// Bind read policy once. Pending turns from earlier releases retain their
+// original permission checks, including after a daemon restart.
+fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) -> Result<Value> {
     models::check_fields(req, &["action", "to", "request_id", "text", "fingerprint"])?;
     let key = field(req, "request_id")?;
     validate_request_id(key)?;
@@ -307,6 +314,7 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     let body = json!({
         "session": session,
         "manager": manager,
+        "business_reads": business_reads && selected["origin"] == "secretary",
         "to": contact.address,
         "name": contact.name,
         "model": selected,
@@ -890,9 +898,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
         turn["to"]["identity"].as_str(),
         turn["seq"].as_i64()
     ])?;
-    let mut call_stmt = db.prepare(
-        "SELECT id,tool,args,result FROM chat_calls WHERE turn=? AND session=? ORDER BY seq ASC LIMIT 24",
-    )?;
+    let mut call_stmt = db.prepare(requests::RECENT_CALLS)?;
     let session = field(turn, "session")?;
     let mut history = Vec::new();
     let mut bytes = 0usize;
@@ -938,8 +944,11 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
         {
             json!({"user": body["prompt"], "reply": body["answer"]})
         } else {
-            let mut disclosed =
-                has_host_records || (calls.is_empty() && body["restricted"] == true);
+            // Omitted evidence may contain a prior disclosure.
+            let mut disclosed = has_host_records
+                || (body["restricted"] == true
+                    && (calls.is_empty()
+                        || body["calls"].as_array().map_or(0, Vec::len) > calls.len()));
             let mut evidence = Vec::new();
             for (cid, tool, args, result) in &calls {
                 let state = result["state"].as_str().unwrap_or_default();
@@ -1316,6 +1325,7 @@ mod tests {
     use super::*;
     mod action_matrix;
     mod briefing_tests;
+    mod secretary_progress;
 
     fn store() -> Store {
         let mut db = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
@@ -1323,6 +1333,11 @@ mod tests {
         assert!(empty["model"].is_null());
         db.secretary(&json!({"action":"profile","role":"secretary","profile":{"harness":"pi","model":"fixture/bench"},"version":0})).unwrap();
         db
+    }
+
+    // Exercise the opt-in scoped-review policy and pre-upgrade resumption.
+    fn reviewed_begin(db: &Connection, req: &Value) -> Result<Value> {
+        begin_with_read_policy(db, req, false)
     }
 
     fn message(db: &Connection, id: &str) -> Value {
@@ -1667,7 +1682,7 @@ mod tests {
     }
 
     fn tool_request(db: &Connection, key: &str, op: &str, args: &Value) -> Value {
-        begin(db, &message(db, key)).unwrap();
+        begin_with_read_policy(db, &message(db, key), op != "chat_lookup").unwrap();
         launch(db, key).unwrap();
         let req = json!({"action":"personal.tool","request_id":key,"actor":secretary_id(db).unwrap(),"tool":op,"args":args});
         let mut forged = req.clone();
@@ -1742,7 +1757,7 @@ mod tests {
                 "to":to,"from":from,"project":"delta","budget":1,"seconds":300,"request_id":"mail-policy"})).unwrap();
             let db = &store.db;
             let key = "investigate";
-            begin(db, &message(db, key)).unwrap();
+            reviewed_begin(db, &message(db, key)).unwrap();
             launch(db, key).unwrap();
             let ask = json!({"request_id":key,"actor":from.id,"tool":"chat_inquiry",
                 "args":{"project":"delta","question":"What happened?","immediate":immediate}});
@@ -2041,7 +2056,7 @@ mod tests {
             } else {
                 json!("给 delta 安排报表导出，参考 /private/input.csv")
             };
-            begin(db, &input).unwrap();
+            reviewed_begin(db, &input).unwrap();
             let turn = launch(db, key).unwrap();
             if read {
                 let lookup = requests::tool(
@@ -2348,7 +2363,7 @@ mod tests {
         let s = store();
         let db = &s.db;
         let key = "deny-directory";
-        begin(db, &message(db, key)).unwrap();
+        reviewed_begin(db, &message(db, key)).unwrap();
         let turn = launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
@@ -2398,7 +2413,7 @@ mod tests {
         let s = store();
         let db = &s.db;
         let key = "concurrent-directory";
-        begin(db, &message(db, key)).unwrap();
+        reviewed_begin(db, &message(db, key)).unwrap();
         launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
@@ -2434,7 +2449,7 @@ mod tests {
         let s = store();
         let db = &s.db;
         let key = "directory";
-        begin(db, &message(db, key)).unwrap();
+        reviewed_begin(db, &message(db, key)).unwrap();
         launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
@@ -3071,13 +3086,13 @@ mod tests {
         // Turn 1: ordinary chat
         let mut m = message(db, "t1");
         m["text"] = json!("CHIT-PROMPT");
-        begin(db, &m).unwrap();
+        reviewed_begin(db, &m).unwrap();
         launch(db, "t1").unwrap();
         finish(db, &json!({"request_id":"t1","answer":"CHIT-REPLY"})).unwrap();
         // Turn 2: direct verified roster lookup with reversed answer display order (zero prompts!)
         let mut m = message(db, "t2");
         m["text"] = json!("ROSTER-PROMPT");
-        begin(db, &m).unwrap();
+        reviewed_begin(db, &m).unwrap();
         launch(db, "t2").unwrap();
         let roster = requests::tool(
             db,
@@ -3093,7 +3108,7 @@ mod tests {
         // Turn 3: unavailable lookup + failed staffing proposal (no restricted facts disclosed)
         let mut m = message(db, "t3");
         m["text"] = json!("FAIL-PROMPT");
-        begin(db, &m).unwrap();
+        reviewed_begin(db, &m).unwrap();
         launch(db, "t3").unwrap();
         let unavail = requests::tool(
             db,
@@ -3115,7 +3130,7 @@ mod tests {
         // Turn 4: denied restricted read (progress still requires permission!)
         let mut m = message(db, "t4");
         m["text"] = json!("DENY-PROMPT");
-        begin(db, &m).unwrap();
+        reviewed_begin(db, &m).unwrap();
         launch(db, "t4").unwrap();
         let deny_req = requests::tool(
             db,
@@ -3135,7 +3150,7 @@ mod tests {
         // Turn 5: inspect assembled history and references
         let mut m = message(db, "t5");
         m["text"] = json!("FOLLOW-UP");
-        begin(db, &m).unwrap();
+        reviewed_begin(db, &m).unwrap();
         let launched = launch(db, "t5").unwrap();
         let hist = launched["history"].as_array().unwrap();
         assert_eq!(hist.len(), 4);
@@ -3170,7 +3185,7 @@ mod tests {
         .unwrap();
         let member = json!(address::person(db, "8382").unwrap().address);
         let fp = list(db, &json!({"to":member})).unwrap()["model"]["fingerprint"].clone();
-        begin(
+        reviewed_begin(
             db,
             &json!({"action":"personal.send","to":member,"request_id":"m1","text":"member q","fingerprint":fp}),
         )
@@ -3193,7 +3208,7 @@ mod tests {
         .unwrap();
         launch(db, "m1").unwrap();
         finish(db, &json!({"request_id":"m1","answer":"PRIVATE-MEMBER"})).unwrap();
-        begin(
+        reviewed_begin(
             db,
             &json!({"action":"personal.send","to":member,"request_id":"m2","text":"next","fingerprint":fp}),
         )
@@ -3210,7 +3225,7 @@ mod tests {
         set_turn_limit(&mut s, "b1", json!(4));
         let db = &s.db;
         let key = "multi";
-        begin(db, &message(db, key)).unwrap();
+        reviewed_begin(db, &message(db, key)).unwrap();
         let first = launch_round(db, key, Some(0)).unwrap();
         assert_eq!(first["starts"], 1);
         // Stale launch with wrong round cannot steal or double-deduct budget.
@@ -3687,7 +3702,7 @@ mod tests {
         let id_8382 = addr_8382.identity.clone();
         let actor = secretary_id(db).unwrap();
         let key = "dir-matrix";
-        begin(db, &message(db, key)).unwrap();
+        reviewed_begin(db, &message(db, key)).unwrap();
         launch(db, key).unwrap();
         for args in [
             json!({"view":"people"}),
@@ -3809,7 +3824,7 @@ mod tests {
         }
         let to = json!(addr_8382);
         let fp = list(db, &json!({"to":to})).unwrap()["model"]["fingerprint"].clone();
-        begin(
+        reviewed_begin(
             db,
             &json!({"action":"personal.send","to":to,"request_id":"nonsec","text":"check","fingerprint":fp}),
         )
@@ -3872,7 +3887,7 @@ mod tests {
         }
         let db = &s.db;
         let gkey = "dir-matrix-group";
-        begin(db, &message(db, gkey)).unwrap();
+        reviewed_begin(db, &message(db, gkey)).unwrap();
         launch(db, gkey).unwrap();
         let with_group = requests::tool(
             db,
@@ -6303,7 +6318,7 @@ mod tests {
         // 1. Single-use grant ("once") on alpha progress: 1st call prompts permission once;
         // in resumed round 1, calls 2..=5 return reference-only reuse without replaying lines
         // or prompting again; 6th identical no-progress call stops the loop!
-        begin(db, &message(db, "v1-once-5x")).unwrap();
+        reviewed_begin(db, &message(db, "v1-once-5x")).unwrap();
         let r0 = launch_round(db, "v1-once-5x", Some(0)).unwrap();
         assert_eq!(r0["starts"], 1);
         let c1 = requests::tool(
@@ -6396,7 +6411,7 @@ mod tests {
         // 2. New turn ("换轮"): prior turn's allowed_once must NOT carry over; must prompt again!
         // Also test Cancel ("取消"): cancelling the prompt leaves status=interrupted, reason=cancelled,
         // and does NOT queue a resume round!
-        begin(db, &message(db, "v1-new-turn-cancel")).unwrap();
+        reviewed_begin(db, &message(db, "v1-new-turn-cancel")).unwrap();
         launch_round(db, "v1-new-turn-cancel", Some(0)).unwrap();
         let next_turn_lookup = requests::tool(
             db,
@@ -6442,7 +6457,7 @@ mod tests {
             )
             .unwrap();
         }
-        begin(db, &message(db, "v1-page-and-project")).unwrap();
+        reviewed_begin(db, &message(db, "v1-page-and-project")).unwrap();
         launch_round(db, "v1-page-and-project", Some(0)).unwrap();
         let d_p1 = requests::tool(
             db,
@@ -6557,7 +6572,7 @@ mod tests {
             &json!({"action":"personal.revoke","session":r3["session"],"to":r3["to"]}),
         )
         .unwrap();
-        begin(db, &message(db, "v1-after-revoke")).unwrap();
+        reviewed_begin(db, &message(db, "v1-after-revoke")).unwrap();
         launch_round(db, "v1-after-revoke", Some(0)).unwrap();
         let after_revoke = requests::tool(
             db,
@@ -6607,7 +6622,7 @@ mod tests {
         .unwrap();
         for view in ["groups", "deliveries", "meetings", "reports"] {
             let tkey = format!("v1-view-{view}");
-            begin(db, &message(db, &tkey)).unwrap();
+            reviewed_begin(db, &message(db, &tkey)).unwrap();
             launch_round(db, &tkey, Some(0)).unwrap();
             let w = requests::tool(
                 db,
@@ -7530,7 +7545,7 @@ mod tests {
         // Grant session read permission on alpha & beta progress so we can inspect 0, 1, 12, 13, 19 orders cleanly.
         let mut t0 = message(&s.db, "c1-perm");
         t0["text"] = json!("查看 alpha 进度");
-        begin(&s.db, &t0).unwrap();
+        reviewed_begin(&s.db, &t0).unwrap();
         launch_round(&s.db, "c1-perm", Some(0)).unwrap();
         let ask_alpha = requests::tool(
             &s.db,
@@ -7616,7 +7631,7 @@ mod tests {
             let tid = format!("c1-count-{target_count}");
             let mut m = message(&s.db, &tid);
             m["text"] = json!(format!("核对 alpha {target_count} 张工单"));
-            begin(&s.db, &m).unwrap();
+            reviewed_begin(&s.db, &m).unwrap();
             launch_round(&s.db, &tid, Some(0)).unwrap();
 
             let mut collected = Vec::new();
@@ -7664,7 +7679,7 @@ mod tests {
         // Verify filter="queued" (18 READY vs 1 DRAFT), order_id detail lookup, and stale cursor invalidation!
         let mut tf = message(&s.db, "c1-filter-detail");
         tf["text"] = json!("按状态过滤与按单补读 alpha 工单");
-        begin(&s.db, &tf).unwrap();
+        reviewed_begin(&s.db, &tf).unwrap();
         launch_round(&s.db, "c1-filter-detail", Some(0)).unwrap();
 
         let queued_p1 = requests::tool(
@@ -7772,7 +7787,7 @@ mod tests {
         // C2: Single-page display ordinal ("第二张") + pre-approval zero writes + concurrent drift replacement + approval & receipt drift!
         let mut tc2 = message(&s.db, "c2-ordinal-cancel");
         tc2["text"] = json!("只取消 alpha 里第二张工单");
-        begin(&s.db, &tc2).unwrap();
+        reviewed_begin(&s.db, &tc2).unwrap();
         launch_round(&s.db, "c2-ordinal-cancel", Some(0)).unwrap();
         let page1 = requests::tool(
             &s.db,
@@ -7893,7 +7908,7 @@ mod tests {
         // Already-cancelled order, active running order, and parent with open child subtask are all blocked cleanly!
         let mut t_guards = message(&s.db, "c2-guards");
         t_guards["text"] = json!("校验取消拦截规则");
-        begin(&s.db, &t_guards).unwrap();
+        reviewed_begin(&s.db, &t_guards).unwrap();
         launch_round(&s.db, "c2-guards", Some(0)).unwrap();
 
         let already = requests::tool(
@@ -8014,7 +8029,7 @@ mod tests {
         // and single-order detail with 300 open children stays well within the 24 KiB record cap!
         let mut t_rel = message(&s.db, "c1-query-and-300-children");
         t_rel["text"] = json!("校验同轮关键词切换与多子单详情体积上限");
-        begin(&s.db, &t_rel).unwrap();
+        reviewed_begin(&s.db, &t_rel).unwrap();
         launch_round(&s.db, "c1-query-and-300-children", Some(0)).unwrap();
 
         // First progress lookup on beta (`query: "SHARED"`) prompts for session read permission
@@ -8099,7 +8114,7 @@ mod tests {
         }
         let mut t_big = message(&s.db, "c1-300-children-detail");
         t_big["text"] = json!("查看有 300 张子单的根目标详情");
-        begin(&s.db, &t_big).unwrap();
+        reviewed_begin(&s.db, &t_big).unwrap();
         launch_round(&s.db, "c1-300-children-detail", Some(0)).unwrap();
         let big_detail = requests::tool(
             &s.db,
@@ -8155,7 +8170,7 @@ mod tests {
         // 0 candidates -> Unavailable("no_matching_goal") / Unavailable("no_open_orders")
         let mut t0 = message(&s.db, "c4-0");
         t0["text"] = json!("运行或取消一个目标");
-        begin(&s.db, &t0).unwrap();
+        reviewed_begin(&s.db, &t0).unwrap();
         launch_round(&s.db, "c4-0", Some(0)).unwrap();
         let g0 = requests::tool(
             &s.db,
@@ -8187,7 +8202,7 @@ mod tests {
             let tid = format!("c4-n-{count}");
             let mut m = message(&s.db, &tid);
             m["text"] = json!(format!("在 {count} 个目标里挑一个开工"));
-            begin(&s.db, &m).unwrap();
+            reviewed_begin(&s.db, &m).unwrap();
             launch_round(&s.db, &tid, Some(0)).unwrap();
             let res = requests::tool(
                 &s.db,
@@ -8337,7 +8352,7 @@ mod tests {
         // Grant session read permission and read both progress list (query="HEAVY-450-DEPS") and order_id detail!
         let mut th = message(&s.db, "c4-heavy-read");
         th["text"] = json!("读取 450 项依赖阻塞的工单");
-        begin(&s.db, &th).unwrap();
+        reviewed_begin(&s.db, &th).unwrap();
         launch_round(&s.db, "c4-heavy-read", Some(0)).unwrap();
         let ask_h = requests::tool(
             &s.db,
@@ -9560,7 +9575,7 @@ mod tests {
          -> Value {
             let mut t = message(db, turn_id);
             t["text"] = json!(text);
-            begin(db, &t).unwrap();
+            reviewed_begin(db, &t).unwrap();
             launch_round(db, turn_id, Some(0)).unwrap();
             let prop = requests::tool(
                 db,
@@ -9678,7 +9693,7 @@ mod tests {
 
         let mut t_auto = message(db, "c6-auto-on");
         t_auto["text"] = json!("开启 alpha 自动执行");
-        begin(db, &t_auto).unwrap();
+        reviewed_begin(db, &t_auto).unwrap();
         launch_round(db, "c6-auto-on", Some(0)).unwrap();
         let auto_prop = requests::tool(
             db,
@@ -9773,7 +9788,7 @@ mod tests {
         };
 
         // `chat_lookup(view="grants")` prompts scoped permission once and returns grant details.
-        begin(db, &message(db, "c6-lookup-grants")).unwrap();
+        reviewed_begin(db, &message(db, "c6-lookup-grants")).unwrap();
         launch_round(db, "c6-lookup-grants", Some(0)).unwrap();
         let gl1 = requests::tool(
             db,
@@ -10004,7 +10019,7 @@ mod tests {
         }
         let mut t_acc_cost = message(db, "c6-accept-cost");
         t_acc_cost["text"] = json!("验收子单 C6-SUB");
-        begin(db, &t_acc_cost).unwrap();
+        reviewed_begin(db, &t_acc_cost).unwrap();
         launch_round(db, "c6-accept-cost", Some(0)).unwrap();
         let acc_prop = requests::tool(
             db,
@@ -10100,7 +10115,7 @@ mod tests {
             }
         }
 
-        begin(db, &message(db, "c6-grants-25")).unwrap();
+        reviewed_begin(db, &message(db, "c6-grants-25")).unwrap();
         launch_round(db, "c6-grants-25", Some(0)).unwrap();
         let gp1_wait = requests::tool(
             db,
@@ -10251,7 +10266,7 @@ mod tests {
         }
         let mut t_int_cost = message(db, "c6-int-cost");
         t_int_cost["text"] = json!("重试失败集成 COMP-C6-1");
-        begin(db, &t_int_cost).unwrap();
+        reviewed_begin(db, &t_int_cost).unwrap();
         launch_round(db, "c6-int-cost", Some(0)).unwrap();
         let int_prop = requests::tool(
             db,
@@ -10326,7 +10341,7 @@ mod tests {
             let tid = format!("c6-cancel-wake-cost-{idx}");
             let mut t_c = message(db, &tid);
             t_c["text"] = json!("取消子单 C6-SUB");
-            begin(db, &t_c).unwrap();
+            reviewed_begin(db, &t_c).unwrap();
             launch_round(db, &tid, Some(0)).unwrap();
             let c_prop = requests::tool(
                 db,
@@ -10368,7 +10383,7 @@ mod tests {
 
             let mut t_draft_sub = message(db, "c6-draft-sub-under-hold");
             t_draft_sub["text"] = json!("在 ROOT-MAIN 下先建一张草稿子单，先别开工");
-            begin(db, &t_draft_sub).unwrap();
+            reviewed_begin(db, &t_draft_sub).unwrap();
             launch_round(db, "c6-draft-sub-under-hold", Some(0)).unwrap();
             let draft_prop = requests::tool(
                 db,
@@ -10535,7 +10550,7 @@ mod tests {
 
             let mut t_tail = message(db, "c6-clear-19-woken");
             t_tail["text"] = json!("批量取消这 19 张子单");
-            begin(db, &t_tail).unwrap();
+            reviewed_begin(db, &t_tail).unwrap();
             launch_round(db, "c6-clear-19-woken", Some(0)).unwrap();
             let tail_prop = requests::tool(
                 db,
@@ -11788,7 +11803,7 @@ mod tests {
         //    and never leaks raw local paths into chat_open_matters or continuation.
         let mut m_loc = message(&s.db, "m68-e1-local-choice");
         m_loc["text"] = json!("把 “/tmp/secret-repo-a” 或 “/tmp/secret-repo-b” 建成项目");
-        begin(&s.db, &m_loc).unwrap();
+        reviewed_begin(&s.db, &m_loc).unwrap();
         launch_round(&s.db, "m68-e1-local-choice", Some(0)).unwrap();
         let ask_loc = requests::tool(
             &s.db,
@@ -11845,7 +11860,7 @@ mod tests {
         // 2. Managed empty project create preview requires project_create_check inspection first.
         let mut m_create = message(&s.db, "m68-e1-empty-create");
         m_create["text"] = json!("新建空白项目 gamma");
-        begin(&s.db, &m_create).unwrap();
+        reviewed_begin(&s.db, &m_create).unwrap();
         launch_round(&s.db, "m68-e1-empty-create", Some(0)).unwrap();
         let need_insp = requests::tool(
             &s.db,
@@ -11955,7 +11970,7 @@ mod tests {
 
         let mut m_hold = message(&s.db, "m68-e1-resume-hold");
         m_hold["text"] = json!("恢复项目 alpha，但先别开工");
-        begin(&s.db, &m_hold).unwrap();
+        reviewed_begin(&s.db, &m_hold).unwrap();
         launch_round(&s.db, "m68-e1-resume-hold", Some(0)).unwrap();
         let blocked_resume = requests::tool(
             &s.db,
@@ -12013,7 +12028,7 @@ mod tests {
 
         let mut m_gops = message(&s.db, "m68-e1-lookups");
         m_gops["text"] = json!("查看 alpha 的 Git 操作和正式版本");
-        begin(&s.db, &m_gops).unwrap();
+        reviewed_begin(&s.db, &m_gops).unwrap();
         launch_round(&s.db, "m68-e1-lookups", Some(0)).unwrap();
         let ask_gops = requests::tool(
             &s.db,
@@ -12098,7 +12113,7 @@ mod tests {
         //    and flags drift on same-name project recreation.
         let mut m_stale_plan = message(&s.db, "m68-e1-pending-pause");
         m_stale_plan["text"] = json!("暂停 alpha");
-        begin(&s.db, &m_stale_plan).unwrap();
+        reviewed_begin(&s.db, &m_stale_plan).unwrap();
         launch_round(&s.db, "m68-e1-pending-pause", Some(0)).unwrap();
         let stale_pause = requests::tool(
             &s.db,
@@ -12121,7 +12136,7 @@ mod tests {
 
         let mut m_del = message(&s.db, "m68-e1-delete");
         m_del["text"] = json!("强制删除项目 alpha");
-        begin(&s.db, &m_del).unwrap();
+        reviewed_begin(&s.db, &m_del).unwrap();
         launch_round(&s.db, "m68-e1-delete", Some(0)).unwrap();
         let unforced = requests::tool(
             &s.db,
@@ -13767,7 +13782,7 @@ mod tests {
             "resident_runtime": {}
         });
         let open_turn = |db: &Connection, tid: &str, text: &str| {
-            begin(
+            reviewed_begin(
                 db,
                 &json!({
                     "action": "personal.send",
@@ -15409,7 +15424,7 @@ mod tests {
         });
 
         let open_turn = |db: &Connection, tid: &str, text: &str| {
-            begin(
+            reviewed_begin(
                 db,
                 &json!({
                     "action": "personal.send",

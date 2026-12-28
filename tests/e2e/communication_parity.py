@@ -25,7 +25,7 @@ def fields(record, *keys):
 class Lane:
     def __init__(self, stack, home):
         self.stack, self.home = stack, home
-        self.lab = Lab(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mpa-v12-com-"))))
+        self.lab = Lab(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mpa-v12-com-"))), review_reads=True)
         self.trace = []
 
     def start(self):

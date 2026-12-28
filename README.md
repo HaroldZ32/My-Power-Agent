@@ -29,7 +29,7 @@ Give a team a goal in plain language. A read-only **Leader** breaks work into at
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 Control &amp; Continuous Secretary</strong><br/>
-      Run <code>mpa</code> for a bilingual 1-on-1 chat UI: the local Secretary directly inspects staff directory, per-appointment configs, and host-discoverable models (even from an empty profile catalog), tracks open matters across restarts, and keeps project content strictly permission-gated. Switch to the project workbench with <code>/desk</code>, or pair a browser/phone over HTTP <code>/desk</code> with scoped device permissions.
+      Run <code>mpa</code> for a bilingual 1-on-1 chat UI: the local Secretary directly inspects staff directory, per-appointment configs, and host-discoverable models (even from an empty profile catalog), tracks open matters across restarts, reads project records directly, and presents secretary-led changes for review. Private memories remain isolated by agent identity. Switch to the project workbench with <code>/desk</code>, or pair a browser/phone over HTTP <code>/desk</code> with scoped device permissions.
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Project Snapshots &amp; Isolated Runs</strong><br/>

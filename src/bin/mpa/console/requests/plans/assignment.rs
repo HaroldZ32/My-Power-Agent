@@ -32,7 +32,10 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
     let level = match policy["level"].as_u64() {
         Some(0) => tr("observe only", "仅观察"),
         Some(1) => tr("advise", "建议"),
-        Some(2) => tr("reorder ready work in project", "可调整项目内就绪顺序"),
+        Some(2) => tr(
+            "manage project work and assign idle members",
+            "项目内排期、派单和调入空闲人员",
+        ),
         _ => tr("limited issue delegation", "限定议题委托"),
     };
     lines.push(format!(
@@ -70,8 +73,12 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
                 n.saturating_sub(used)
             ));
         }
-        lines.push(tr("  Sends the brief, roster, candidates and relevant task to the configured manager. Changes require review. Set 0 to ask each time.",
-            "  当前委托、人员候选和相关工单发给所配总经理。变更另审，改为 0 可逐次确认。").into());
+        lines.push(tr("  Sends the brief, roster, candidates and relevant task to the configured manager. Set 0 to ask before each call.",
+            "  当前委托、人员候选和相关工单发给所配总经理。设为 0 可逐次确认咨询费用。").into());
+        if policy["level"] == 2 {
+            lines.push(tr("  In this scope the manager may assign idle members and organize work directly. Hiring, removal and new run grants require your approval.",
+            "  授权范围内，总经理可直接安排任务、调入空闲成员。新招、删人和新增开工授权需你批准。").into());
+        }
     }
     let d = &policy["delegation"];
     if d.is_object() {

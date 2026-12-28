@@ -315,6 +315,12 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
                 tr("Manager proposal", "总经理建议"),
                 label(&e["coordination"]["binding"]["manager"]["agent"])
             )
+        } else if source == "secretary" {
+            tr(
+                "Secretary plan · manager call allowance spent, no additional call",
+                "秘书拟案 · 总经理的任内咨询已用完，本次不再额外调用",
+            )
+            .into()
         } else {
             tr(
                 "Secretary suggestion requested by you",
@@ -413,6 +419,15 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
+    if actionable {
+        lines.push(
+            tr(
+                "Return result to secretary · up to 1 follow-up turn · price unknown",
+                "结果告知秘书 · 最多续聊一轮 · 金额未知",
+            )
+            .into(),
+        );
+    }
     if r["previous_effect"].is_object() && !r["effect"]["coordination"].is_object() {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
     }
@@ -474,20 +489,6 @@ fn describe(r: &Value, actionable: bool) -> String {
     if r["receipt"].is_object() {
         lines.push(receipt(&r["receipt"]))
     }
-    if actionable {
-        lines.push(
-            tr(
-                "Return result to secretary · up to 1 follow-up turn · price unknown",
-                "结果告知秘书 · 最多续聊一轮 · 金额未知",
-            )
-            .into(),
-        );
-    }
-    lines.push(format!(
-        "{} {}",
-        tr("Review", "核对编号"),
-        label(&r["review_id"])
-    ));
     for diff in r["effect"]["reference_diff"]
         .as_object()
         .map(|_| std::slice::from_ref(&r["effect"]["reference_diff"]))
@@ -503,10 +504,15 @@ fn describe(r: &Value, actionable: bool) -> String {
         }
     }
     effects(&r["effect"], &mut lines);
-    if r["previous_effect"].is_object() {
+    if r["previous_effect"].is_object() && r["previous_effect"]["action"] != "consult_manager" {
         lines.push(tr("Previous effects", "变更前").into());
         effects(&r["previous_effect"], &mut lines);
     }
+    lines.push(format!(
+        "{} {}",
+        tr("Review", "核对编号"),
+        label(&r["review_id"])
+    ));
     lines.join("\n")
 }
 
@@ -523,6 +529,18 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
         state_display,
         label(&b["state"])
     )];
+    if let Some(manager) = b["result"]["managed_by"]["agent"].as_str() {
+        lines.push(format!(
+            "{} #{} · {}",
+            tr("Handled by manager", "总经理已办理"),
+            view::visible(manager),
+            if b["result"]["kind"] == "staffing" {
+                tr("Idle members transferred", "已调入空闲成员")
+            } else {
+                tr("Project work assigned", "项目任务已安排")
+            }
+        ));
+    }
     if b["reconcile_required"] == true {
         lines.push(
             tr(

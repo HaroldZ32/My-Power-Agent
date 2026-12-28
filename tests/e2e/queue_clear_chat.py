@@ -108,7 +108,7 @@ def grant_single_call(lab, project, goal_id, children="none"):
 def run_datasets_1_2_3():
     """Verify Fixed Datasets 1 (empty), 2 (single READY automatic_off + Rows 1/2/3), and 3 (19 orders)."""
     with tempfile.TemporaryDirectory(prefix="mpa-c3-d123-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             obs = {
                 "mode": "empty_clear",
@@ -339,7 +339,7 @@ def run_datasets_1_2_3():
 def run_datasets_4_5_and_rows_4_5_6_7():
     """Verify Fixed Datasets 4 (mixed states) & 5 (cross-project homonyms) + #start Rows 4, 5, 6, 7."""
     with tempfile.TemporaryDirectory(prefix="mpa-c3-d45-rows-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         running_started = threading.Event()
         running_release = threading.Event()
         claim_started = threading.Event()

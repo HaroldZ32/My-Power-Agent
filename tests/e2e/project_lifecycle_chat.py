@@ -53,7 +53,7 @@ def parse_tool_msgs(messages):
 # ---------------------------------------------------------------------------
 def verify_create_status_delete_and_recreation():
     with tempfile.TemporaryDirectory(prefix="m68-e1-lifecycle-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with ExitStack() as stack:
             obs = {}
 
@@ -382,7 +382,7 @@ def verify_create_status_delete_and_recreation():
 # ---------------------------------------------------------------------------
 def verify_project_git_operations():
     with tempfile.TemporaryDirectory(prefix="m68-e1-gitops-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with ExitStack() as stack:
             obs = {}
 
@@ -726,7 +726,7 @@ def verify_snapshot_versions_and_restore():
         print("M68 E1 O47 versions lookup, version_restore v2 -> v3, drift & receipt recheck verified")
 
     with tempfile.TemporaryDirectory(prefix="m68-e1-versions-") as root:
-        integrated(Lab(Path(root)), after_accept=after_promoted)
+        integrated(Lab(Path(root), review_reads=True), after_accept=after_promoted)
 
 
 if __name__ == "__main__":

@@ -194,7 +194,7 @@ def recovery(lab, api):
 
 
 def exercise(home, kind):
-    lab = Lab(home)
+    lab = Lab(home, review_reads=True)
     binary = shutil.which(kind)
     assert binary
     lab.env.update(MPA_AGY_HOOK_SCRIPT=str(REPO / "plugins/agy/mpa-hook.mjs"),

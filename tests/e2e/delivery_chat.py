@@ -400,7 +400,7 @@ def exercise_github(lab, api, tty, pause):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-delivery-") as folder:
-        integrated(Lab(Path(folder)), local)
+        integrated(Lab(Path(folder), review_reads=True), local)
     with tempfile.TemporaryDirectory(prefix="mpa-branch-") as folder:
         integrated(BareSource(Path(folder)), branch)
     with tempfile.TemporaryDirectory(prefix="mpa-remote-") as folder:

@@ -54,22 +54,40 @@ fn seat_line(id: &str, v: &Value) -> String {
 pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     let o = &e["order"];
     let t = &e["target"];
-    lines.push(format!(
-        "{}    {} · {} {} #{}",
-        action(e),
-        label(&t["project"]),
-        tr("Leader", "负责人"),
-        label(&t["name"]),
-        label(&t["leader"])
-    ));
-    if e["action"] == "create"
-        && e["dispatch"] == "queue"
-        && t["managed"] == true
-        && t["automatic"] == false
-    {
-        lines.push(queue_hint().into());
-    }
-    if e["action"] != "create" {
+    if e["action"] == "create" {
+        let owner = if text(&t["name"]).is_empty() {
+            format!("#{}", label(&t["leader"]))
+        } else {
+            format!("{} #{}", label(&t["name"]), label(&t["leader"]))
+        };
+        lines.push(crate::language::msg!(
+            "Execution plan · Create goal · {}\n{} will lead the work on {}.",
+            "执行计划 · 创建目标 · {}\n由 {} 负责，目标是{}。",
+            label(&t["project"]),
+            owner,
+            label(&o["outcome"])
+        ));
+        lines.push(match text(&e["dispatch"]) {
+            "register" => tr("Save as a draft. No work starts.", "批准后保存为草稿，不会开工。").into(),
+            _ if e["grant"].is_object() => crate::language::msg!(
+                "Authorize only this goal for up to {} calls. Work may start immediately and incur charges.",
+                "批准后仅授权此目标，最多调用 {} 次，可能立即开工并计费。",
+                e["grant"]["max_calls"]
+            ),
+            _ if t["managed"] != true => tr("The resident team keeps its assignment policy.", "批准后按常驻团队现有规则分派。").into(),
+            _ if t["automatic"] == true => tr("Auto-run is on. Queuing may start paid work immediately.", "已开启自动执行，批准入队后可能立即开工并计费。").into(),
+            _ => queue_hint().into(),
+        });
+    } else {
+        lines.push(format!(
+            "{}    {} · {} {} #{}",
+            action(e),
+            label(&t["project"]),
+            tr("Leader", "负责人"),
+            label(&t["name"]),
+            label(&t["leader"])
+        ));
+
         lines.push(format!(
             "{} v{} · {}",
             label(&o["id"]),
@@ -77,8 +95,14 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             state(&o["state"])
         ));
     }
+    if e["action"] != "create" {
+        lines.push(format!(
+            "{}  {}",
+            tr("Outcome", "预期结果"),
+            label(&o["outcome"])
+        ));
+    }
     for (k, field) in [
-        ("outcome", tr("Outcome", "预期结果")),
         ("scope", tr("Scope", "范围")),
         ("acceptance", tr("Acceptance", "验收条件")),
     ] {

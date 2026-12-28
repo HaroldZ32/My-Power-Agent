@@ -1151,6 +1151,98 @@ pub(super) fn names_project(turn: &Value, name: &str) -> bool {
         .any(|clause| !clause_has_target_negation(clause) && contains_target_token(clause, name))
 }
 
+/// A business lookup, a quote or a draft offered for review does not
+/// delegate a write. Look only at the authenticated human's own words.
+pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
+    if turn["source"] != "local_human_composer"
+        || turn_holds_execution(turn)
+        || turn_holds_paid_reply(turn)
+        || check_turn_allows_write_proposal(turn).is_some()
+    {
+        return false;
+    }
+    let (outer, _) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
+    let lower = outer.to_lowercase();
+    if lower.contains(['?', '？'])
+        || has_any(
+            &lower,
+            &[
+                "秘书",
+                "先给我",
+                "先让我",
+                "等我",
+                "审批",
+                "确认后",
+                "只看",
+                "建议",
+                "方案",
+                "看看",
+                "查一下",
+                "secretary",
+                "approval",
+                "confirm",
+                "suggest",
+                "propose",
+                "show me",
+                "review first",
+            ],
+        )
+    {
+        return false;
+    }
+    let verbs: &[&str] = match kind {
+        "staffing" => &[
+            "调入",
+            "调配",
+            "调一",
+            "调两",
+            "调个",
+            "调人",
+            "调来",
+            "派一",
+            "派个",
+            "派两",
+            "增派",
+            "补一",
+            "补个",
+            "补充人手",
+            "调派",
+            "transfer ",
+            "assign an idle",
+            "assign a free",
+            "staff ",
+        ],
+        "goal" => &[
+            "新建",
+            "创建",
+            "登记",
+            "建个",
+            "建一",
+            "下个指令",
+            "下达",
+            "安排",
+            "交给",
+            "立项",
+            "排队",
+            "布置",
+            "create ",
+            "register ",
+            "queue ",
+            "schedule ",
+        ],
+        "order" => &[
+            "拆分", "拆出", "拆一", "改派", "转派", "指派", "分配", "安排", "派给", "assign ",
+            "create ", "split ",
+        ],
+        _ => return false,
+    };
+    split_clauses(&lower).iter().any(|clause| {
+        !clause_has_target_negation(clause)
+            && !clause_has_explicit_hold(clause)
+            && has_any(clause, verbs)
+    })
+}
+
 pub(super) fn requests_leadership(turn: &Value) -> bool {
     let raw = turn["prompt"]
         .as_str()

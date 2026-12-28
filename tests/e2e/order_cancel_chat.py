@@ -29,7 +29,7 @@ def order_title(idx, ids):
 def run_manual_control():
     """Control workspace: cancel order #2 via manual user-0 control plane."""
     with tempfile.TemporaryDirectory(prefix="mpa-c2-manual-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             stack.enter_context(lab.serve())
             lab.spawn("8601")
@@ -56,7 +56,7 @@ def run():
     assert manual_states == ["READY", "CANCELLED", "READY"], manual_states
 
     with tempfile.TemporaryDirectory(prefix="mpa-c1c2-home-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             obs = {
                 "mode": "parity_read",

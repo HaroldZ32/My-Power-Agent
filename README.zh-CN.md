@@ -29,7 +29,7 @@
   <tr>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 全局把关与持续跟进的秘书</strong><br/>
-      运行 <code>mpa</code> 打开中英双语一对一首页：本机秘书可直查组织人员、分任职配置与宿主可发现模型（空实例目录亦可走完招聘与选型），跨重启追踪未结事项，同时保持项目正文严格受许可保护。终端内可用 <code>/desk</code> 切入工作台，或通过 HTTP <code>/desk</code> 配对网页与手机远程确认。
+      运行 <code>mpa</code> 打开中英双语一对一首页：本机秘书可直查组织人员、分任职配置与宿主可发现模型（空实例目录亦可走完招聘与选型），跨重启追踪未结事项，直查项目业务资料并合并展示秘书拟办的变更。所有 Agent 仍按原有身份隔离私有记忆。终端内可用 <code>/desk</code> 切入工作台，或通过 HTTP <code>/desk</code> 配对网页与手机远程确认。
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>工程快照与一次性隔离工作区</strong><br/>

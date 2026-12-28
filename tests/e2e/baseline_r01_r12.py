@@ -258,7 +258,7 @@ def parse_tool_msgs(messages):
 # ---------------------------------------------------------------------------
 def run_r03_variant(grant_key):
     with tempfile.TemporaryDirectory(prefix="mpa-a1-r03-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             state = {"calls": 0}
 
@@ -364,7 +364,7 @@ def case_r03():
 # ---------------------------------------------------------------------------
 def run_r04_variant(order_count, test_cursor_and_cancel):
     with tempfile.TemporaryDirectory(prefix="mpa-a1-r04-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             captured = {"progress_orders": 0, "cursor_result": None, "goal_result": None, "has_cancel": False}
 

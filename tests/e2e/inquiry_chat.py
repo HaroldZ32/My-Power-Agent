@@ -155,4 +155,4 @@ def exercise(lab, case):
 if __name__ == "__main__":
     for scenario in ("known", "send", "deny", "delivery", "swap", "revoke"):
         with tempfile.TemporaryDirectory(prefix="mpa-inquiry-") as root:
-            exercise(Lab(Path(root)), scenario)
+            exercise(Lab(Path(root), review_reads=True), scenario)

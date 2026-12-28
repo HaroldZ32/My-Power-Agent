@@ -257,7 +257,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="mpa-blind-") as root:
             ceiling = min(args.max_starts, start + args.read_limit + 1)
-            result.update(evaluate(Lab(Path(root)), args, ledger, ceiling))
+            result.update(evaluate(Lab(Path(root), review_reads=True), args, ledger, ceiling))
     finally:
         result.update(starts=count()-start, cumulative=count(), elapsed=round(time.monotonic()-stamp, 1))
         print(json.dumps(result, sort_keys=True))

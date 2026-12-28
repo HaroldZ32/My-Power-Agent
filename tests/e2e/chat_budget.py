@@ -82,4 +82,4 @@ def exercise(lab):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="turn-limit-") as home:
-        exercise(Lab(Path(home)))
+        exercise(Lab(Path(home), review_reads=True))

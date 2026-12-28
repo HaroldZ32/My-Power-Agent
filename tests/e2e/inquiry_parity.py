@@ -188,7 +188,7 @@ def exercise(case, home_lane):
         return dict(action="reply", text=PRIVATE if case == "member" else REPLY)
 
     with ExitStack() as stack:
-        lab = Lab(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mpa-v12-ask-"))))
+        lab = Lab(Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mpa-v12-ask-"))), review_reads=True)
         for key, agent in (("lead", LEAD), ("member", DEV)):
             lab.account(stack, key, agent, "pi").workflow = answer
         api = setup(lab, stack, script)

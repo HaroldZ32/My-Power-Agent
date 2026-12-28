@@ -18,7 +18,7 @@ from terminal_lab import Terminal
 
 def run():
     with tempfile.TemporaryDirectory(prefix="mpa-b5-v1-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             state = {"mode": "five_x", "calls": 0, "reused_payloads": [], "cursor": None}
 

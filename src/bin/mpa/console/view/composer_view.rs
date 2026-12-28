@@ -87,8 +87,8 @@ impl App {
             Some(if m.is_object() {
                 let scope = if self.personal.secretary() {
                     tr(
-                        " · Directory on demand · project content gated",
-                        " · 人事配置直查 · 工程正文需许可",
+                        " · Business reads · reviewed secretary changes",
+                        " · 业务直查 · 秘书变更需审批",
                     )
                 } else {
                     ""
@@ -543,6 +543,10 @@ impl App {
                         Some("native_input_cancelled") => Some(tr(
                             "Question cancelled or unavailable. No answer sent.",
                             "宿主提问已取消或不可用，未发送答案。",
+                        )),
+                        Some("secretary_no_progress_loop") => Some(tr(
+                            "The same actions kept returning identical results. The secretary stopped the loop. Earlier receipts remain available.",
+                            "秘书重复执行相同操作，结果一直没变，已停止循环。此前的办理回执仍可查看。",
                         )),
                         Some("lookup_no_progress_loop") => Some(tr(
                             "Stopped repeated identical query with no new progress; existing result unchanged or missing filter/page.",
