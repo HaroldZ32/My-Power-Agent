@@ -315,7 +315,12 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         if reply["to"]["identity"] != current.address.identity {
             return conflict("receipt_recipient_changed");
         }
-        if reply["text"] != req["text"] || reply["to"] != json!(current.address) {
+        // A result is a system receipt. An empty composer submission with
+        // its public ID cannot serve as a replay of an old private answer.
+        if reply["result_event"].is_number()
+            || reply["text"] != req["text"]
+            || reply["to"] != json!(current.address)
+        {
             return conflict("request_id_conflict");
         }
         reply["replay"] = json!(true);
@@ -1127,7 +1132,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
         // thread. Explicit local notes and unsubmitted drafts cannot enter it.
-        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' ORDER BY seq DESC LIMIT 12")?;
+        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' AND body->>'result_event' IS NULL ORDER BY seq DESC LIMIT 12")?;
         let mut rows = stmt.query(params![
             turn["to"]["identity"].as_str(),
             turn["seq"].as_i64()
@@ -1183,6 +1188,9 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         }
     }
     if !matches!(turn["status"].as_str(), Some("queued" | "generating")) {
+        // A late interrupt reads the same receipt as personal.receipt.
+        let mut turn = turn;
+        reports::display(db, &mut turn)?;
         return Ok(turn);
     }
     // Ignore stale or duplicate callbacks from an earlier launch attempt or round.

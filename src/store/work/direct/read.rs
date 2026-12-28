@@ -42,8 +42,15 @@ pub(in crate::store::work) fn reference(
             return Ok(None);
         }
     }
+    // Keep the same projected state as the board without copying private
+    // dependency details or the rest of the project into the envelope.
+    let state = if order.state == "READY" && !board.blockers(order, &p).is_empty() {
+        "LOCKED"
+    } else {
+        &order.state
+    };
     Ok(Some(
-        json!({"source":source,"state":order.state,"outcome":order.outcome,"observed_ms":now_ms()}),
+        json!({"source":source,"state":state,"outcome":order.outcome,"observed_ms":now_ms()}),
     ))
 }
 

@@ -12,14 +12,37 @@ struct Source {
     session: Option<String>,
 }
 
-/// None withholds the report. Some(false) permits a local receipt only.
+fn local_created(
+    db: &Connection,
+    project: &str,
+    root: &str,
+    original: Option<&str>,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_log WHERE project=?1 AND actor='0'
+           AND request_id NOT LIKE 'device-%' AND request_id NOT LIKE 'internal:%'
+           AND request->>'_device' IS NULL AND request->>'action'='create'
+           AND response->>'id'=?2 AND (?3 IS NULL OR request_id=?3))",
+        params![project, root, original],
+        |r| r.get(0),
+    )?)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Route {
+    LocalOnly,
+    Secretary,
+}
+
+/// Missing authorization withholds the entire report.
 pub(super) fn access(
     db: &Connection,
     uid: &str,
-    project: &str,
+    p: &ProjectRecord,
     root: &str,
     board: &Board,
-) -> Result<Option<bool>> {
+) -> Result<Option<Route>> {
+    let project = p.name.as_str();
     let origin = db
         .query_row(
             "SELECT d.intent,d.source,s.issuer,s.device,s.request,s.audience,s.session
@@ -46,15 +69,7 @@ pub(super) fn access(
         return Ok(None);
     }
     let Some(source) = origin.filter(|d| d.source.is_some()) else {
-        let local: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_log WHERE project=? AND actor='0'
-            AND request_id NOT LIKE 'device-%' AND request_id NOT LIKE 'internal:%'
-            AND request->>'_device' IS NULL AND request->>'action'='create'
-            AND response->>'id'=?)",
-            params![project, root],
-            |r| r.get(0),
-        )?;
-        return Ok(local.then_some(false));
+        return Ok(local_created(db, project, root, None)?.then_some(Route::LocalOnly));
     };
     let (Some("0"), Some(device), Some(request), Some(target), Some(session)) = (
         source.issuer.as_deref(),
@@ -65,6 +80,11 @@ pub(super) fn access(
     ) else {
         return Ok(None);
     };
+    if device == "local-admin" {
+        let permitted =
+            target == uid && session == uid && local_created(db, project, root, Some(request))?;
+        return Ok(permitted.then_some(Route::LocalOnly));
+    }
     let secretary = peer(db, &Value::Null)?;
     if device != "local" {
         let device_request = format!(
@@ -77,11 +97,13 @@ pub(super) fn access(
         let live: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM conversation_devices d JOIN secretary_requests r
                 ON r.input->>'_device'=d.id WHERE d.id=? AND d.uid=? AND d.expires_ms>?
-                AND r.op=? AND r.request_id=? AND r.input->>'project'=? AND EXISTS (SELECT 1 FROM json_each(d.permissions) WHERE value='read'))",
+                AND r.op=? AND r.request_id=? AND r.input->>'project'=?
+                AND EXISTS (SELECT 1 FROM json_each(d.permissions) WHERE value='read')
+                AND EXISTS (SELECT 1 FROM json_each(d.permissions) WHERE value='delivery_read'))",
             params![device, uid, now_ms(), session, device_request, project],
             |r| r.get(0),
         )?;
-        return Ok(live.then_some(false));
+        return Ok(live.then_some(Route::LocalOnly));
     }
     let original = db
         .query_row(
@@ -92,12 +114,24 @@ pub(super) fn access(
         .optional()?;
     if let Some(mut t) = original {
         t["request_id"] = json!(request);
-        let contact = match peer(db, &t) {
+        // Leader addresses include the observed board version to guard a
+        // new command. Work itself changes that version. A report checks
+        // the original appointment and project, never a new command lease.
+        let leader = t["to"]["role"] == "leader";
+        let resolved = if leader {
+            address::role(db, "0", "leader", Some(project))
+        } else {
+            peer(db, &t)
+        };
+        let contact = match resolved {
             Ok(contact) => contact,
             Err(e @ Error::Storage(_)) => return Err(e),
             Err(_) => return Ok(None),
         };
-        if t["to"]["identity"] != target || contact.address.identity != target {
+        if t["to"]["identity"] != target
+            || contact.address.identity != target
+            || t["to"]["id"] != contact.address.id
+        {
             return Ok(None);
         }
         if let Err(error) = requests::check_session(db, &t) {
@@ -106,18 +140,28 @@ pub(super) fn access(
                 _ => Ok(None),
             };
         }
-        if target != secretary.address.identity {
-            if t["manager"] == true
-                || t["manager_epoch"].is_number()
-                || contact.address.role == "manager"
+        if leader {
+            if t["to"]["project"] != project
+                || t["to"]["instance"] != uid
+                || !t["leader_appointment"].is_string()
+                || t["leader_appointment"] != json!(board.appointments.get(&contact.address.id))
             {
-                let manager = director::appointment(db)?;
-                if manager["agent"] != contact.address.id || t["manager_epoch"] != manager["epoch"]
-                {
-                    return Ok(None);
-                }
-            } else if board.leader.as_deref() != Some(contact.address.id.as_str()) {
                 return Ok(None);
+            }
+        } else if target != secretary.address.identity {
+            let manager = director::appointment(db)?;
+            if !matches!(contact.address.role.as_str(), "manager" | "person")
+                || !t["manager_epoch"].is_number()
+                || manager["agent"] != contact.address.id
+                || t["manager_epoch"] != manager["epoch"]
+                || manager["policy"]["level"] != 2
+            {
+                return Ok(None);
+            }
+            match director::check_scope(db, &manager["policy"], p) {
+                Ok(()) => (),
+                Err(e @ Error::Storage(_)) => return Err(e),
+                Err(_) => return Ok(None),
             }
         }
         let permit = t["reply_protocol"] == 1
@@ -125,7 +169,11 @@ pub(super) fn access(
             && target == secretary.address.identity
             && t["model"]["origin"] == "secretary"
             && !intent::turn_holds_reply(&t);
-        return Ok(Some(permit));
+        return Ok(Some(if permit {
+            Route::Secretary
+        } else {
+            Route::LocalOnly
+        }));
     }
     // Local workbench requests bind their operation ID, not a private
     // session. A deleted private session cannot fall through as a grant.
@@ -141,5 +189,7 @@ pub(super) fn access(
     {
         return Ok(None);
     }
-    Ok(Some(true))
+    // An operation in the compatibility workbench is not permission
+    // to use a model in an unrelated private chat.
+    Ok(Some(Route::LocalOnly))
 }

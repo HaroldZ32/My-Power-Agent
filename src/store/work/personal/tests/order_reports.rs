@@ -1,3 +1,6 @@
+mod authorization;
+mod waits;
+
 use super::*;
 use crate::store::{
     dispatch::{seal, Action, Item, Source},
@@ -153,6 +156,14 @@ fn v16_sealed_dispatch_ends_in_any_order_without_arming_a_timer() {
         })
         .unwrap();
         change(&mut s, |b| {
+            b.orders[0].state = "WAITING".into();
+            b.orders[0].meeting_waits.insert("internal".into());
+        })
+        .unwrap();
+        consume(&mut s, true).unwrap();
+        assert!(reports(&s).is_empty());
+        change(&mut s, |b| {
+            b.orders[0].meeting_waits.clear();
             b.orders[0].state = "READY".into();
             b.orders[2].state = "READY".into();
             b.orders[2].version += 1;
@@ -320,10 +331,24 @@ fn v19_distinct_first_revision_requests_and_terminal_failure_are_delivered_once(
     }
     assert_eq!(reports(&s).len(), 3);
     assert_eq!(count(&s.db, "acked"), 3);
+    let batch = recovery::tick(&s.db, now_ms()).unwrap();
+    let jobs = batch["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    for (i, job) in jobs.iter().enumerate() {
+        let key = field(&job["turn"], "request_id").unwrap();
+        let report = launch(&s.db, key).unwrap();
+        assert_eq!(
+            report["order_report"]["kind"],
+            if i < 2 { "root_scope" } else { "root_failed" }
+        );
+        finish(&s.db,&json!({"action":"personal.finish","request_id":key,"attempt":1,"answer":"Review the decision"})).unwrap();
+    }
+    assert_eq!(recovery::tick(&s.db, now_ms()).unwrap()["jobs"], json!([]));
     s.db.execute("DELETE FROM chat_sessions", []).unwrap();
     for t in reports(&s) {
         assert_eq!(t["order_receipt"], json!({"status":"unavailable"}));
         assert!(!t.to_string().contains("Final failure"));
+        assert!(t["answer"].is_null());
     }
 }
 
@@ -420,83 +445,6 @@ fn v18_retiring_an_open_report_invalidates_the_terminal_and_drops_late_callbacks
 }
 
 #[test]
-fn v19_only_local_human_manual_creations_have_a_local_route() {
-    let mut s = store();
-    team(&mut s, "delta");
-    for key in ["browser", "device-too-late"] {
-        let v = board(&s.db).version;
-        let req = json!({"action":"create","request_id":key,"version":v,"scope":key,"outcome":"Manual","acceptance":"Complete"});
-        s.work_control(WorkCommand::User {
-            project: "delta".into(),
-            request: req,
-        })
-        .unwrap();
-    }
-    change(&mut s, |b| {
-        submit(&mut b.orders[0], "manual");
-        submit(&mut b.orders[1], "no device proof");
-    })
-    .unwrap();
-    consume(&mut s, true).unwrap();
-    let page = reports(&s);
-    assert_eq!(page.len(), 1);
-    assert_eq!(page[0]["order_receipt"]["evidence"], "manual");
-    assert!(page[0]["starts"].is_null());
-    assert_eq!(count(&s.db, "withheld"), 1);
-}
-
-#[test]
-fn v19_device_grants_are_checked_again_before_acknowledgment_and_display() {
-    let mut s = store();
-    dispatch(&mut s, 1);
-    let uid = knowledge::uid(&s.db, "delta").unwrap();
-    let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
-    s.secretary(
-        &json!({"action":"access","version":v,"project":"delta","instance":uid,"enabled":true}),
-    )
-    .unwrap();
-    let request = format!(
-        "device-{}",
-        sha256_hex(&json!(["phone", "issue"]).to_string())
-    );
-    let tx = s.db.transaction().unwrap();
-    tx.execute(
-        "UPDATE dispatch_sources SET device='phone',session='operation' WHERE request='issue'",
-        [],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO conversation_devices VALUES('phone','test',?,'local test','[\"read\"]',?)",
-        params![uid, now_ms() + 100000],
-    )
-    .unwrap();
-    tx.execute(
-        "INSERT INTO secretary_requests VALUES('operation',?,?,'{}',?)",
-        params![
-            request,
-            json!({"project":"delta","_device":"phone"}).to_string(),
-            now_ms()
-        ],
-    )
-    .unwrap();
-    tx.commit().unwrap();
-    change(&mut s, |b| submit(&mut b.orders[0], "private evidence")).unwrap();
-    consume(&mut s, true).unwrap();
-    let page = reports(&s);
-    assert_eq!(page[0]["order_receipt"]["evidence"], "private evidence");
-    assert_eq!(page[0]["status"], "done");
-    s.db.execute("DELETE FROM conversation_devices", [])
-        .unwrap();
-    consume(&mut s, true).unwrap();
-    assert_eq!(count(&s.db, "withheld"), 1);
-    assert_eq!(
-        reports(&s)[0]["order_receipt"],
-        json!({"status":"unavailable"})
-    );
-    assert!(!reports(&s)[0].to_string().contains("private evidence"));
-}
-
-#[test]
 fn v16_old_explicit_order_wait_never_replays_the_issuing_prompt() {
     for enabled in [true, false] {
         let s = store();
@@ -510,4 +458,73 @@ fn v16_old_explicit_order_wait_never_replays_the_issuing_prompt() {
         assert_eq!(receipt(&s.db, "retired").unwrap()["status"], "interrupted");
         assert_eq!(recovery::tick(&s.db, now_ms()).unwrap()["jobs"], json!([]));
     }
+}
+
+#[test]
+fn v19_check_the_original_run_only_when_the_outcome_is_unknown() {
+    let mut s = store();
+    let ids = dispatch(&mut s, 1);
+    change(&mut s, |b| {
+        let child = create(b, Some(&ids[0]), "retry");
+        let i = b.index(&child).unwrap();
+        b.orders[i].note = "transient error".into();
+        b.orders[i].state = "READY".into();
+    })
+    .unwrap();
+    consume(&mut s, true).unwrap();
+    assert!(reports(&s).is_empty());
+    change(&mut s, |b| {
+        b.orders[1].state = "WAITING".into();
+        b.orders[1].reconciliation = Some("unknown-run".into());
+    })
+    .unwrap();
+    consume(&mut s, true).unwrap();
+    let page = reports(&s);
+    assert_eq!(page.len(), 1);
+    let report = &page[0]["order_receipt"];
+    assert_eq!(report["kind"], "root_reconcile");
+    assert_eq!(report["object"], "unknown-run");
+    assert_eq!(report["order_id"], ids[0]);
+    assert_eq!(report["reconcile_required"], true);
+    assert!(report["question"].is_null() && report["failure"].is_null());
+}
+
+#[test]
+fn v17_replay_backlog_respects_the_consumer_page_and_keeps_resident_wakes_separate() {
+    let mut s = store();
+    team(&mut s, "delta");
+    for n in 0..34 {
+        let version = board(&s.db).version;
+        let req = json!({"action":"create","request_id":format!("root-{n}"),"version":version,
+            "scope":format!("input-{n}"),"outcome":"Manual","acceptance":"Complete"});
+        s.work_control(WorkCommand::User {
+            project: "delta".into(),
+            request: req,
+        })
+        .unwrap();
+    }
+    change(&mut s, |b| {
+        for o in &mut b.orders {
+            submit(o, "manual")
+        }
+    })
+    .unwrap();
+    s.db.execute("INSERT INTO order_events(uid,order_id,kind,object,version,audience,created_ms)
+        SELECT uid,order_id,'resident_inbox',object,version,'human:0',created_ms FROM order_events LIMIT 1",[]).unwrap();
+    consume(&mut s, false).unwrap();
+    assert_eq!(count(&s.db, "visible"), 32);
+    for _ in 0..3 {
+        consume(&mut s, false).unwrap();
+    }
+    assert_eq!(count(&s.db, "acked"), 34);
+    assert_eq!(count(&s.db, "pending"), 1);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT count(DISTINCT body->>'result_event') FROM personal_turns",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        34
+    );
 }

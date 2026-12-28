@@ -7,6 +7,7 @@ use crate::store::dispatch::OrderEvent;
 mod audience;
 mod delivery;
 
+use audience::Route;
 pub(in crate::store::work) use delivery::consume;
 
 const USER: &str = "human:0";
@@ -31,6 +32,7 @@ fn reference(order: &Order) -> Option<Fact> {
         return None;
     }
     let root = order.parent.as_ref().unwrap_or(&order.id).to_owned();
+    let revision = order.report_version.unwrap_or(order.version);
     let fact = |kind: &str, object: String, version| Fact {
         root: root.clone(),
         kind: kind.to_owned(),
@@ -41,7 +43,7 @@ fn reference(order: &Order) -> Option<Fact> {
         if let Some(run) = &order.reconciliation {
             // A child may also have an unknown external receipt. Its Leader
             // cannot assert that a provider caused no side effect.
-            return Some(fact(RECONCILE, run.clone(), order.version));
+            return Some(fact(RECONCILE, run.clone(), revision));
         }
     }
     if order.state == "WAITING" && order.scope_request["status"] == "pending" {
@@ -69,8 +71,7 @@ fn reference(order: &Order) -> Option<Fact> {
                 sha256_hex(
                     &json!([
                         order.id,
-                        order.version,
-                        order.owner,
+                        revision,
                         order.result,
                         order.commit,
                         order.snapshot_id,
@@ -79,22 +80,17 @@ fn reference(order: &Order) -> Option<Fact> {
                     .to_string(),
                 )
             });
-            Some(fact(SUBMITTED, id, order.version))
+            Some(fact(SUBMITTED, id, revision))
         }
-        "FAILED" => Some(fact(
-            FAILED,
-            order
-                .delivery_run
-                .clone()
-                .unwrap_or_else(|| order.id.clone()),
-            order.version,
-        )),
+        // delivery_run can still be the *previous* successful submission
+        // after rework. A final failure belongs to this root and revision.
+        "FAILED" => Some(fact(FAILED, order.id.clone(), revision)),
         "WAITING"
             if order.meeting_waits.is_empty()
                 && order.staffing_waits.is_empty()
                 && !order.issue_wait =>
         {
-            let q = order.open_question_summary()?;
+            let q = order.reportable_question()?;
             Some(fact(
                 QUESTION,
                 q["question_id"].as_str()?.to_owned(),
@@ -269,8 +265,7 @@ impl Event {
             return Ok(None);
         };
         let board = Board::load(db, &p)?;
-        let Some(access) = audience::access(db, &self.uid, &project, &self.fact.root, &board)?
-        else {
+        let Some(route) = audience::access(db, &self.uid, &p, &self.fact.root, &board)? else {
             return Ok(None);
         };
         let Some(root) = board
@@ -286,7 +281,7 @@ impl Event {
             report["status"] = json!(self.state);
             return Ok(Some(Report {
                 view: report,
-                model: false,
+                route: Route::LocalOnly,
             }));
         }
         if !matches!(self.state.as_str(), "pending" | "visible" | "acked")
@@ -312,7 +307,7 @@ impl Event {
                 report["submission"] = json!({"run":target.delivery_run,"commit":target.commit,"snapshot":target.snapshot_id});
             }
             QUESTION => {
-                let q = target.open_question_summary().unwrap_or_default();
+                let q = target.reportable_question().unwrap_or_default();
                 report["question"] = json!(excerpt(q["question"].as_str().unwrap_or_default()));
                 let opts = &q["options"];
                 if let Ok(valid) = questions::options(&opts["choices"], opts) {
@@ -338,14 +333,14 @@ impl Event {
         }
         Ok(Some(Report {
             view: report,
-            model: access,
+            route,
         }))
     }
 }
 
 struct Report {
     view: Value,
-    model: bool,
+    route: Route,
 }
 
 fn excerpt(value: &str) -> String {
@@ -361,7 +356,7 @@ pub(super) fn validate(db: &Connection, turn: &Value) -> Result<Value> {
     let Some(event) = Event::load(db, turn)? else {
         return conflict("report_unavailable");
     };
-    let Some(report) = event.resolve(db)?.filter(|r| r.model) else {
+    let Some(report) = event.resolve(db)?.filter(|r| r.route == Route::Secretary) else {
         return conflict("report_unavailable");
     };
     // Summaries never need the issuing instruction, the original

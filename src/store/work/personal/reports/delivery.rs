@@ -26,7 +26,7 @@ fn publish(db: &Connection, e: &Event, models_enabled: bool) -> Result<()> {
         "to":recipient.address,"name":recipient.name,"text":"","prompt":"","manager":false,"business_reads":false});
     let mut status = "done";
     let now = now_ms();
-    if models_enabled && report.model {
+    if models_enabled && report.route == Route::Secretary {
         match profile::selected(db, &recipient.address) {
             Ok((model, _)) => {
                 // Never replace a revoked chat session just to send a report.
