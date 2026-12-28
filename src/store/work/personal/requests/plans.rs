@@ -666,6 +666,7 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
     }
     use crate::store::work::personal::catalog::PlanTool;
     match PlanTool::parse(call.tool)? {
+        PlanTool::Staffing if call.args["standalone"] == true => return None,
         PlanTool::Import | PlanTool::Coordination => return None,
         PlanTool::Project if call.args["action"].as_str() == Some("create") => return None,
         PlanTool::Assignment
@@ -874,6 +875,15 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
             }
             Ok(waiting)
         }
+        // The model supplied incompatible inputs. Keep the correction on the
+        // turn, without opening a failed project hire for a standalone person.
+        Preview::Unavailable(reason @ "manager_requires_standalone_hire") => call.record(
+            &json!({"kind":"plan_guard"}),
+            json!({"state":"unavailable","reason":reason,"next_steps":[
+                "Hire the candidate separately with chat_staffing(mode=hire,standalone=true,count=1). Omit project, group and leader.",
+                "After approval use the receipt person for a separate chat_assignment(action=appoint) review if requested. Staff the project separately."
+            ]}),
+        ),
         Preview::Unavailable(reason) => {
             let topic = effective_plan_topic(call);
             let mut resource = json!({"kind":"plan"});

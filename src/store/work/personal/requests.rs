@@ -1386,6 +1386,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_staffing" => &[
             "mode",
+            "standalone",
             "project",
             "count",
             "names",
