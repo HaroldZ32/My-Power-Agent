@@ -385,6 +385,14 @@ impl Report {
             };
             counts.insert(key, count);
         }
+        for &table in database::dispatch::TABLES {
+            let count = if has_table(db, table)? {
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?
+            } else {
+                0
+            };
+            counts.insert(table, count);
+        }
         // Count the same logical identities on both sides of the upgrade.
         // Every state database also owns one reserved secretary identity.
         if !counts.contains_key("person_profiles") {

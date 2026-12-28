@@ -2154,3 +2154,38 @@ fn chat_progress_upgrade_is_atomic_and_prevents_a_partial_progress_ledger() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn dispatch_upgrade_is_atomic_and_a_lost_fence_is_not_recreated() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 55);
+    db.execute_batch(
+        "CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format
+       WHEN new.min_writer=56 BEGIN SELECT RAISE(ABORT,'stop'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM dispatch_sources").is_err());
+    assert!(db.prepare("SELECT * FROM order_events").is_err());
+    assert_eq!(
+        db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        55
+    );
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["dispatch_actions"], 0);
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch("DROP INDEX order_attempt_live;
+        CREATE INDEX order_attempt_live ON order_attempts(uid,order_id,round) WHERE ended_ms IS NULL;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+}

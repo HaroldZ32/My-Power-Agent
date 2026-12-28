@@ -2,6 +2,7 @@ mod git_operations;
 mod project_imports;
 pub use git_operations::GitCommand;
 pub use project_imports::{ImportCommand, ImportRequest};
+pub mod dispatch;
 mod people;
 mod plan;
 mod work;
@@ -1098,6 +1099,7 @@ impl Store {
         work::initialize_presence(&mut db)?;
         work::initialize_manager_reviews(&mut db)?;
         work::personal::initialize(&mut db)?;
+        database::dispatch::initialize(&mut db)?;
         work::initialize_overview(&db)?;
         Ok(Self {
             db,
