@@ -32,8 +32,13 @@ def manager_candidate(lab):
         return proposed(api, messages, names)
 
     def replay(request, receipt):
-        reply = lab.api("secretary", action="personal.decide", id=request["id"],
-                        revision=request["revision"], review_id=request["review_id"], decision="approve")
+        decision = dict(action="personal.decide", id=request["id"], revision=request["revision"],
+                        review_id=request["review_id"], decision="approve")
+        if request["envelope"]["cost_bound"].get("advice_per_matter"):
+            legacy = lab.request("secretary", decision, code=409)
+            assert legacy["error"] == "explicit_advice_review_required"
+            decision["advice_per_matter"] = True
+        reply = lab.api("secretary", **decision)
         assert reply["replay"] and reply["state"] == "done"
         assert reply["result"] == receipt["result"]
 

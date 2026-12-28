@@ -111,12 +111,44 @@ impl Thread {
         self.set_page(page, false);
     }
 
+    // Esc has a single target. A parked order must never capture the key
+    // or streaming text from a newer running turn.
+    fn active_turn(&self) -> Option<&Value> {
+        self.turns
+            .iter()
+            .filter_map(|v| {
+                let rank = match v["status"].as_str()? {
+                    "generating" => 3,
+                    "queued" => 2,
+                    "waiting"
+                        if v["manager_consulting"] == true
+                            || matches!(
+                                v["progress"]["wait"]["kind"].as_str(),
+                                Some("manager" | "order")
+                            ) =>
+                    {
+                        1
+                    }
+                    _ => return None,
+                };
+                Some((rank, v))
+            })
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, v)| v)
+    }
+
     pub fn active(&self) -> Option<&str> {
-        self.turns.iter().find(|v| {
-            v["manager_consulting"] == true
-                || matches!(v["status"].as_str(), Some("queued" | "generating"))
-        })?["request_id"]
-            .as_str()
+        self.active_turn()?["request_id"].as_str()
+    }
+
+    pub fn ticking(&self) -> bool {
+        self.visible().any(|v| {
+            v["progress"].is_object()
+                && matches!(
+                    v["status"].as_str(),
+                    Some("queued" | "generating" | "waiting")
+                )
+        })
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Value> {
@@ -130,7 +162,11 @@ impl Thread {
     }
 
     pub fn delta(&mut self, event: &Value) {
-        if self.active().is_some_and(|id| event["request_id"] == id) {
+        if self.active_turn().is_some_and(|turn| {
+            turn["status"] == "generating"
+                && event["request_id"] == turn["request_id"]
+                && (event["attempt"].is_null() || event["attempt"] == turn["starts"])
+        }) {
             if let Some(s) = event["text"]
                 .as_str()
                 .filter(|s| self.live.len() + s.len() <= 32768)
@@ -147,10 +183,12 @@ impl Thread {
             self.live.clear();
         }
         if !older
-            && self.active().is_some_and(|key| {
-                !items(&page["items"])
-                    .iter()
-                    .any(|v| v["request_id"] == key && v["status"] == "generating")
+            && self.active_turn().is_some_and(|previous| {
+                !items(&page["items"]).iter().any(|v| {
+                    v["request_id"] == previous["request_id"]
+                        && v["starts"] == previous["starts"]
+                        && v["status"] == "generating"
+                })
             })
         {
             self.live.clear();
@@ -796,5 +834,42 @@ impl App {
             return None;
         }
         Some((Op::Personal(Operation::Send), value))
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn esc_and_live_text_follow_current_attempt_before_parked_orders() {
+        let mut thread = Thread::default();
+        let parked = json!({"seq":1,"request_id":"one","status":"waiting",
+            "progress":{"wait":{"kind":"order"}}});
+        let later = json!({"seq":2,"request_id":"two","status":"waiting",
+            "progress":{"wait":{"kind":"manager"}}});
+        let mut active = json!({"seq":3,"request_id":"three","status":"generating","starts":1});
+        thread.turns = vec![parked.clone(), later.clone(), active.clone()];
+        assert!(thread.ticking());
+        assert_eq!(thread.active(), Some("three"));
+        thread.delta(&json!({"request_id":"one","text":"not live"}));
+        thread.delta(&json!({"request_id":"three","text":"first","attempt":1}));
+        assert_eq!(thread.live, "first");
+        active["starts"] = json!(2);
+        thread.set_page(&json!({"items":[parked,later,active]}), false);
+        assert!(thread.live.is_empty());
+        thread.delta(&json!({"request_id":"three","text":"late","attempt":1}));
+        thread.delta(&json!({"request_id":"three","text":"new","attempt":2}));
+        assert_eq!(thread.live, "new");
+        thread.set_page(&json!({"items":[parked,later]}), false);
+        assert_eq!(thread.active(), Some("two"));
+        assert!(thread.live.is_empty());
+        thread.set_page(&json!({"items":[parked]}), false);
+        assert_eq!(thread.active(), Some("one"));
+        thread.set_page(
+            &json!({"items":[{"status":"done","progress":{"attempt":1}}]}),
+            false,
+        );
+        assert!(!thread.ticking() && thread.active().is_none());
     }
 }

@@ -746,7 +746,14 @@ pub(super) fn advance(
                 &json!({"kind":"manager_sent","operation":id,
                 "review_id":r["review_id"],"revision":r["revision"],"epoch":e["manager"]["epoch"]}),
             )?;
-            return Ok(ControlOutcome::plain(json!({"valid":true})));
+            tx.execute(
+                "UPDATE personal_turns SET body=json_set(body,'$.progress.wait.sent_ms',?)
+                WHERE request_id=? AND status='waiting' AND body->>'$.progress.wait.id'=?",
+                params![now_ms(), field(r, "turn")?, id],
+            )?;
+            return Ok(ControlOutcome::plain(
+                json!({"valid":true,"turn":r["turn"]}),
+            ));
         }
         let Some(result) = result else {
             if reserved || sent.is_some() {

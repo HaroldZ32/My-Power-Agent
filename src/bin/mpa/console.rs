@@ -1152,6 +1152,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         return terminal_input().await;
     }
     let personal = app.personal_home() && app.editing() && app.personal.stream.is_some();
+    // Countdown ticks redraw the current snapshot. Only events reload it.
+    let ticking = personal && app.personal.panel.is_none() && app.personal.ticking();
+    let redraw = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(redraw);
     let source = if personal {
         &mut app.personal.stream
     } else if app.direct.open() {
@@ -1170,6 +1174,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         }
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
+            _=&mut redraw, if ticking=>return Ok(Input::Redraw),
             next=stream.next_event()=>match next{
                 Ok(Some(e)) if personal=>return Ok(Input::Personal(e.payload)),
                 Ok(Some(e)) if overview=>{

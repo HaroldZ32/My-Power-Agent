@@ -55,9 +55,13 @@ def secretary(api, messages, names):
             assert "joined" not in cont_wire
             return "chat_lookup", dict(view="candidates", project=PROJECT)
     if api.stage == "repair" and cont.get("state") != "done":
-        if "submitted_evidence" not in cont_wire:
+        # A secretary with business reads receives the verified report
+        # on the current tool call. The individual tester still needs the
+        # one-use approvals exercised in ask_tester.
+        if "submitted_evidence" not in tools_wire:
             return "chat_lookup", dict(view="reports", project=PROJECT)
-        assert FOUND in cont_wire and SUMMARY in cont_wire and "observed_ms" in cont_wire
+        assert FOUND in tools_wire and SUMMARY in tools_wire and "observed_ms" in tools_wire
+        assert '"verified"' in tools_wire
         return api.tool, api.params
     if api.stage == "load":
         assert SUMMARY not in wire and FOUND not in wire
@@ -192,10 +196,12 @@ def repair(lab, api, tty, engine, leader, dev, qa):
          outcome="Implement lockout", scope="Login and regression test",
          write_paths=["login.py", "verify_login.py"],
          acceptance="Lock for ten minutes after five failures", verification=CHECKS, require_independent=True)
-    tty.wait("已提交工作报告和作者", also=("允许一次", "768"), absent=("本会话同范围允许",), timeout=35)
-    tty.keys("1", "Enter")
     req = pending(lab, tty)
-    tty.wait("要求独立验证", also=("login.py", "verify_login.py", "exact unlock"))
+    turn = turns(lab)["items"][-1]
+    assert turn["starts"] == 1 and turn["request_id"] == req["turn"]
+    assert [c["tool"] for c in turn["calls"]] == ["chat_lookup", "chat_goal"]
+    assert turn["calls"][0]["state"] == "verified"
+    tty.wait("要求独立验证", also=("login.py", "verify_login.py", "exact unlock"), absent=("读取许可",))
     assert len(lab.board(PROJECT)["orders"]) == 2
     goal = approve(lab, api, tty, req)["result"]["goal"]
     before = engine.checked

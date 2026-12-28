@@ -1,5 +1,6 @@
 use super::*;
 mod composer_view;
+mod matter_progress;
 pub(super) use composer_view::visible;
 use ratatui::{
     layout::{Constraint, Layout, Rect},

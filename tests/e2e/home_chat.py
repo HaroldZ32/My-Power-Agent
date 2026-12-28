@@ -114,10 +114,11 @@ def interrupt(lab):
             tty.wait("streamed-fragment", timeout=45)
             tty.type("保留草稿")
             tty.keys("Escape")
-            tty.wait("service_interrupted", also=("保留草稿",), absent=("streamed-fragment",))
+            tty.wait("已停止", also=("已中断", "保留草稿"), absent=("streamed-fragment",))
             api.release.set()
             turns = history()["items"]
             assert len(turns) == 1 and turns[0]["status"] == "interrupted"
+            assert turns[0]["reason"] == "service_interrupted"
             assert "streamed-fragment" not in str(turns)
             assert not lab.api("conversation", action="messages")["messages"]
             print("V1 private Pi whoami, transient delta, Esc interrupt, draft intact")

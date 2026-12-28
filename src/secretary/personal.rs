@@ -11,7 +11,7 @@ pub(super) fn enabled(name: &str) -> bool {
 pub(super) fn recovery_enabled() -> bool {
     matches!(
         std::env::var("MPA_CHAT_RECOVERY").as_deref(),
-        Ok("1" | "on" | "true")
+        Err(std::env::VarError::NotPresent) | Ok("1" | "on" | "true")
     ) && enabled("MPA_PERSONAL_CHAT")
         && enabled("MPA_CHAT_TOOLS")
         && enabled("MPA_CHAT_RESUME")
@@ -447,9 +447,9 @@ impl ControlPlaneHandle {
             .map(|deadline| {
                 deadline
                     .saturating_sub(crate::orchestrator::now_ms())
-                    .clamp(0, 540_000) as u64
+                    .clamp(0, QUEUE_LIMIT_MS) as u64
             })
-            .unwrap_or(540_000);
+            .unwrap_or(QUEUE_LIMIT_MS as u64);
         let (turn, _guard) = tokio::time::timeout(Duration::from_millis(queue), wait)
             .await
             .map_err(|_| invalid("personal_queue_timeout"))??;
@@ -561,8 +561,13 @@ impl ControlPlaneHandle {
                     "instructions":"This is the only recovery attempt for this step. Use authorized evidence and completed receipts. Propose only the missing authorized work or state the precise blocker. Do not repeat an operation or ask for a continue message."});
             }
             if enabled("MPA_CHAT_PLANS") && enabled("MPA_CHAT_TOOLS") {
+                input["read_guidance"] = json!(if turn["business_reads"] == true {
+                    "Use authorized business views directly. A read is not permission to change anything."
+                } else {
+                    "Project business reads require permission. Wait for the user's decision. Do not subscribe to order changes."
+                });
                 input["planning_guidance"] = json!(
-                    "For a clear request for a new project task, resolve the canonical project name (use projects if needed) and propose chat_goal(action=create) directly in this turn. The platform checks the leader, scheduling and manager assignment. Do not survey models, residents, progress, attention or delegations as prerequisites, even after an earlier consultation failure. Include work_kind and minimal write_paths for changes. For requested execution propose dispatch=run with the user's limits for review. Use queue for scheduling only. Correct missing proposal arguments here. Never ask for a 'continue' message to reset tools. Business views are directly readable. Normal private memory ownership still applies to every role. Use secretary_selection=true only for explicit secretary selection or a user-specified assignment. Describe the entire intended change in one proposal."
+                    "For a clear request for a new project task, resolve the canonical project name (use projects if needed) and propose chat_goal(action=create) directly in this turn. The platform checks the leader, scheduling and manager assignment. Do not survey models, residents, progress, attention or delegations as prerequisites, even after an earlier consultation failure. Include work_kind and minimal write_paths for changes. For requested execution propose dispatch=run with the user's limits for review. Use queue for scheduling only. Correct missing proposal arguments here. Never ask for a 'continue' message to reset tools. Normal private memory ownership still applies to every role. Use secretary_selection=true only for explicit secretary selection or a user-specified assignment. Describe the entire intended change in one proposal."
                 );
             }
             if turn["prior_failure"].is_object() {

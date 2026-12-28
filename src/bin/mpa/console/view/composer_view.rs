@@ -423,6 +423,8 @@ impl App {
             return;
         }
         if self.personal_home() {
+            let active = self.personal.active();
+            let now = matter_progress::now();
             for turn in self.personal.visible() {
                 let id = text(&turn["request_id"]);
                 let seq = &turn["seq"];
@@ -437,7 +439,23 @@ impl App {
                     .message(format!("#{seq} {you}")),
                 );
                 let mut logs = Vec::new();
-                for call in items(&turn["calls"]) {
+                // Coalesce identical log lines, keeping other views, requests,
+                // versions and times separate. Evidence keeps every call ID.
+                let logs_at = |call: &Value| {
+                    conversation::time_label(call["observed_ms"].as_i64().unwrap_or_default())
+                };
+                for group in items(&turn["calls"]).chunk_by(|a, b| {
+                    ["tool", "state", "source", "input_version", "request"]
+                        .iter()
+                        .all(|&key| a[key] == b[key])
+                        && logs_at(a) == logs_at(b)
+                }) {
+                    let call = &group[0];
+                    let count = if group.len() > 1 {
+                        format!(" ×{}", group.len())
+                    } else {
+                        String::new()
+                    };
                     let source = &call["source"];
                     let issuer = if call["state"] == "verified" {
                         tr("Verified", "已核实")
@@ -445,12 +463,12 @@ impl App {
                         tr("Tool", "工具")
                     };
                     logs.push(format!(
-                        "{} · {} · {} {} · {}",
+                        "{} · {} · {} {} · {}{count}",
                         issuer,
-                        text(&call["tool"]),
+                        visible(text(&call["tool"])),
                         visible(text(&source["project"])),
-                        requests::topic(text(&source["view"])),
-                        conversation::time_label(call["observed_ms"].as_i64().unwrap_or_default())
+                        visible(requests::topic(text(&source["view"]))),
+                        logs_at(call)
                     ));
                 }
                 if !logs.is_empty() {
@@ -502,30 +520,26 @@ impl App {
                         .message(format!("#{seq} {role} {}", i + 1)),
                     );
                 }
-                let label = match text(&turn["status"]) {
-                    "waiting" if turn["manager_consulting"] == true => tr(
-                        "Consulting manager · Esc to stop",
-                        "总经理拟案中 · Esc 中断",
-                    ),
-                    "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
-                    "queued" => tr(
-                        "Received · queued · Esc to interrupt",
-                        "已收到 · 排队中 · Esc 中断",
-                    ),
-                    "generating" => tr(
-                        "Read · Responding · Esc to interrupt",
-                        "已读 · 正在回复 · Esc 中断",
-                    ),
-                    "interrupted" => tr("Interrupted", "已中断"),
-                    _ if self.personal.secretary() => tr("Secretary", "秘书"),
-                    _ => tr("Reply", "回复"),
-                };
+                let label =
+                    matter_progress::label(turn, active == Some(id), self.personal.secretary());
                 sections.push(Section::new(format!("{id}/status"), label, accent.bold()));
                 if turn["order_receipt"].is_object() {
                     sections.push(Section::new(
                         format!("{id}/order"),
                         requests::order_update(&turn["order_receipt"]),
                         Style::new(),
+                    ));
+                }
+                let details = matter_progress::details(turn, now);
+                if !details.is_empty() {
+                    sections.push(Section::new(
+                        format!("{id}/progress"),
+                        details,
+                        if turn["progress"]["stage"] == "reconcile" {
+                            Style::new().fg(GOLD)
+                        } else {
+                            muted
+                        },
                     ));
                 }
                 let value = turn["answer"]
@@ -543,10 +557,6 @@ impl App {
                             "The host could not apply the requested effort. Check the levels offered for this model and login.",
                             "宿主无法应用指定的推理强度，请核对该账号和模型支持的档位。",
                         )),
-                        Some("empty_service_reply") => Some(tr(
-                            "The host ended this turn without a reply.",
-                            "宿主结束了本轮，未返回答复。",
-                        )),
                         Some("native_input_cancelled") => Some(tr(
                             "Question cancelled or unavailable. No answer sent.",
                             "宿主提问已取消或不可用，未发送答案。",
@@ -559,9 +569,9 @@ impl App {
                             "Stopped repeated identical query with no new progress; existing result unchanged or missing filter/page.",
                             "相同范围与参数的查询连续无进展，已停止重复循环；现有证据未变，如需更多信息请指明页码、筛选条件或范围。",
                         )),
-                        other => other,
+                        other => other.map(matter_progress::reason),
                     })
-                    .unwrap_or(if turn["status"] == "generating" {
+                    .unwrap_or(if turn["status"] == "generating" && active == Some(id) {
                         &self.personal.live
                     } else {
                         ""

@@ -112,7 +112,18 @@ fn snapshot_review() {
             "done" => {
                 let tx = db.transaction().unwrap();
                 let changes = tx.total_changes();
-                let mut replay = requests::decide(&tx, &r["decision"]).unwrap();
+                // The canonical decision omits the presentation ID. A real
+                // replay presents the originally reviewed envelope again.
+                let mut decision = r["decision"].clone();
+                if r["envelope"]["cost_bound"]["advice_per_matter"] == true {
+                    assert_eq!(decision["advice_per_matter"], true);
+                    assert_eq!(
+                        requests::decide(&tx, &decision).unwrap_err().code(),
+                        "explicit_advice_review_required"
+                    );
+                    decision["review_id"] = r["review_id"].clone();
+                }
+                let mut replay = requests::decide(&tx, &decision).unwrap();
                 assert_eq!(replay["replay"], true);
                 replay.as_object_mut().unwrap().remove("replay");
                 assert_eq!(replay, r["receipt"]);

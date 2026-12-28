@@ -134,13 +134,15 @@ def exercise(lab, kind, native):
                 assert not request.get("used_by")
                 before = len(api.outcomes)
                 tty.keys(*action)
-                # AGY 1.6.1 ends a rejected call without another model post.
+                # AGY completes a rejected call without another model post.
                 stopped = kind == "agy" and api.case != "once"
                 if stopped:
-                    tty.wait("已中断", absent=("正在回复", "宿主许可"), timeout=30)
+                    tty.wait("已中断", also=("未返回答复", "未重发"),
+                             absent=("正在回复", "宿主许可", "答复未知"), timeout=30)
                     item = turns(lab)["items"][-1]
                     assert item["status"] == "interrupted", item.get("status")
                     assert item["reason"] == "empty_service_reply", item.get("reason")
+                    assert item["starts"] == 1 and item["progress"]["stage"] == "reported"
                 else:
                     tty.wait("ACP-RESULT-" + api.case, absent=("正在回复", "宿主许可"), timeout=30)
                 receipt = lab.api("secretary", action="personal.request", id=request["id"])

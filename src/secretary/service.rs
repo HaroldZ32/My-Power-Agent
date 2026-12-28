@@ -793,10 +793,14 @@ impl ControlPlaneHandle {
                 if checked["valid"] != true {
                     return Err(invalid("manager_request_expired"));
                 }
+                self.event_bus()
+                    .personal_event(json!({"request_id":checked["turn"]}));
             }
             if monitored {
                 if role == ServiceRole::Secretary {
                     self.secretary_store(json!({"action":"personal.dispatch","request_id":personal,"attempt":turn_attempt})).await?;
+                    self.event_bus()
+                        .personal_event(json!({"request_id":personal}));
                 }
                 self.services.advance(&key)?;
             }
@@ -847,8 +851,9 @@ impl ControlPlaneHandle {
                     HostEvent::Delta { session_id, text }
                         if session_id == sid && personal.is_string() && !text.is_empty() =>
                     {
-                        self.event_bus()
-                            .personal_event(json!({"request_id":personal,"text":text}));
+                        self.event_bus().personal_event(
+                            json!({"request_id":personal,"attempt":turn_attempt,"text":text}),
+                        );
                     }
                     HostEvent::Delta { session_id, text }
                         if session_id == sid && stream.is_object() && !text.is_empty() =>
