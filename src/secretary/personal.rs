@@ -452,18 +452,9 @@ impl ControlPlaneHandle {
                 }
             }
         };
-        // Restarting the daemon must not grant a fresh queue lifetime.
-        let queue = reserved["progress"]["wait"]["check_ms"]
-            .as_i64()
-            .map(|deadline| {
-                deadline
-                    .saturating_sub(crate::orchestrator::now_ms())
-                    .clamp(0, QUEUE_LIMIT_MS) as u64
-            })
-            .unwrap_or(QUEUE_LIMIT_MS as u64);
-        let (turn, _guard) = tokio::time::timeout(Duration::from_millis(queue), wait)
-            .await
-            .map_err(|_| invalid("personal_queue_timeout"))??;
+        // Waiting owns no host. Completion, cancellation, contact changes
+        // and mailbox activity wake the same reservation for revalidation.
+        let (turn, _guard) = wait.await?;
         self.event_bus().personal_event(json!({"request_id":key}));
         let mut preserve_original_turn_seat = false;
         let (role, status) = if secretary {
@@ -580,7 +571,7 @@ impl ControlPlaneHandle {
             if p["stage"] == "rebuilding" {
                 input["recovery"] = json!({"step":p["step"],"last_verified":p["reference"],
                     "version":p["version"],"previous_attempt":p["blocker"],
-                    "instructions":"This is the only recovery attempt for this step. Use authorized evidence and completed receipts. Propose only the missing authorized work or state the precise blocker. Do not repeat an operation or ask for a continue message."});
+                    "instructions":"Recheck the original operation before proceeding. Use authorized evidence and completed receipts. Propose only the missing authorized work or state the precise blocker. Do not repeat an operation or ask for a continue message."});
             }
             if enabled("MPA_CHAT_PLANS") && enabled("MPA_CHAT_TOOLS") {
                 input["read_guidance"] = json!(if turn["business_reads"] == true {

@@ -209,7 +209,8 @@ impl Order {
             self.meeting_review = None;
             self.meeting_proposal = None;
         }
-        if self.state != "WAITING" || self.meeting_review.is_some() {
+        if self.state != "WAITING" || self.meeting_review.is_some() || self.reconciliation.is_some()
+        {
             self.question_id = None;
             return;
         }

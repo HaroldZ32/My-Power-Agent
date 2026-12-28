@@ -25,6 +25,7 @@ fn pending_model_is_applied_at_finish_and_never_changes_the_current_attempt() {
     let board = user(&mut s, "a", json!({"action":"list"}));
     assert_eq!(board["seats"]["1"], job["seat"]);
     assert_eq!(board["pending_runtimes"]["1"]["model"], "local/next");
+    liveness::sent(&mut s, &job);
     drop(s);
     let mut s = f.open();
     let interrupted = internal(&mut s, W::Recover);
@@ -43,8 +44,13 @@ fn pending_model_is_applied_at_finish_and_never_changes_the_current_attempt() {
     let board = user(&mut s, "a", json!({"action":"list"}));
     assert_eq!(board["seats"]["1"]["harness"], "pi");
     assert!(board["pending_runtimes"]["1"].is_null());
-    assert_eq!(board["orders"][0]["state"], "FAILED");
-    write(&mut s, "a", json!({"action":"retry","id":job["order_id"]}));
+    assert_eq!(board["orders"][0]["state"], "WAITING");
+    write(
+        &mut s,
+        "a",
+        json!({"action":"run.reconcile","id":job["order_id"],"expected_instance":uid,
+        "run":job["run"],"no_effect":true,"note":"Verified original operation did not take effect"}),
+    );
     let next = internal(&mut s, W::Next);
     assert_eq!(next["seat"]["model"], "local/next");
     assert_eq!(next["order"]["acceptance"], job["order"]["acceptance"]);
