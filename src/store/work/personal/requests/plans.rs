@@ -69,7 +69,7 @@ fn register(db: &Connection, id: &str, key: &str, body: &Value) -> Result<()> {
 }
 
 fn summary(db: &Connection, id: &str) -> Result<Vec<Value>> {
-    let mut stmt = db.prepare("SELECT body FROM chat_plan_steps WHERE request=? ORDER BY rowid")?;
+    let mut stmt = db.prepare("SELECT body FROM chat_plan_steps WHERE request=? AND step!='manager_result' ORDER BY rowid")?;
     let rows = stmt.query_map([id], |r| stored_json(r.get(0)?))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -3006,6 +3006,13 @@ pub(in crate::store::work) fn perform(
         return conflict("plan_expired");
     }
     let turn = receipt(tx, field(&r, "turn")?)?;
+    if turn["progress"]["wake"].is_string() && turn["waiting"] == id {
+        // A duplicate approval cannot skip a pending reconciliation or
+        // shorten a retry delay. The recovery transaction owns this wake.
+        let mut reply = r["receipt"].clone();
+        reply["replay"] = json!(true);
+        return Ok(ControlOutcome::plain(reply));
+    }
     if let Some(out) = inquiry::invalidate(tx, &r)? {
         return Ok(ControlOutcome::plain(out));
     }

@@ -5,8 +5,10 @@ use tokio::sync::{broadcast, watch};
 
 impl ControlPlaneHandle {
     pub async fn recover_secretary(&self) -> Result<(), ControlError> {
-        self.secretary_store(json!({"action":"recover_turns"}))
-            .await?;
+        self.secretary_store(
+            json!({"action":"recover_turns","recovery":personal::recovery_enabled()}),
+        )
+        .await?;
         Ok(())
     }
 
@@ -14,7 +16,15 @@ impl ControlPlaneHandle {
         self.services.shutdown();
     }
 
-    pub async fn secretary_watch(&self, mut stop: watch::Receiver<bool>) {
+    pub async fn secretary_watch(&self, stop: watch::Receiver<bool>) {
+        if personal::recovery_enabled() {
+            tokio::join!(self.watch_recovery(stop.clone()), self.watch_timeline(stop));
+        } else {
+            self.watch_timeline(stop).await;
+        }
+    }
+
+    async fn watch_timeline(&self, mut stop: watch::Receiver<bool>) {
         // Subscribe before reading durable state so a write racing the initial
         // scan cannot be lost. There is no idle SQLite poll or model turn.
         let mut events = self.subscribe_events();

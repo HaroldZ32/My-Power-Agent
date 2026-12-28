@@ -10,6 +10,8 @@ mod intent;
 mod matters;
 pub(super) mod profile;
 mod progress;
+mod recovery;
+pub(super) use recovery::recover_pending;
 mod requests;
 pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
@@ -52,7 +54,13 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
-    requests::recover(db)?;
+    requests::recover(db, false)?;
+    // With recovery disabled, manual review must remain reachable.
+    db.execute(
+        "UPDATE personal_turns SET body=json_remove(body,'$.progress.wake')
+        WHERE status='waiting' AND body->>'$.progress.wake' IS NOT NULL",
+        [],
+    )?;
     // An interrupted provider call may already have been billed. Recovery
     // publishes a receipt and never re-submits the prompt.
     db.execute(
@@ -378,6 +386,7 @@ fn ready(db: &Connection, key: &str) -> Result<bool> {
 fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Result<bool> {
     let turn = receipt(db, key)?;
     if turn["status"] != "queued"
+        || turn["progress"]["wake"].is_string()
         || expected_round.is_some_and(|r| turn["round"].as_u64().unwrap_or(0) != r)
     {
         return conflict("personal_turn_inactive");
@@ -1144,7 +1153,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {
         let id = field(&turn, "waiting")?;
         let request = requests::get(db, id)?;
-        if request["state"] == "executing" && request["decision"]["decision"] == "manager_advice" {
+        if request["state"] == "executing" && request["effect"]["action"] == "consult_manager" {
             requests::decide(
                 db,
                 &json!({"action":"personal.decide","id":id,
@@ -1213,6 +1222,19 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             reason = json!("empty_service_reply");
         }
     }
+    if req["recovery"] == true
+        && req["action"] == "personal.finish"
+        && turn["status"] == "generating"
+        && turn["progress"]["protocol"] == 1
+        && turn["cancelling"] != true
+        && turn["waiting"].is_null()
+    {
+        if let Some(code) = reason.as_str() {
+            if let Some(done) = recovery::failed(db, &turn, code)? {
+                return Ok(done);
+            }
+        }
+    }
     let status = if reason.is_null() {
         "done"
     } else {
@@ -1253,7 +1275,8 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             requests::native::handle(tx, req)
         }
         "personal.tool" => requests::tool(tx, req),
-        "personal.pause" => requests::plans::pause(tx, req),
+        "personal.pause" => recovery::plan_failed(tx, req),
+        "personal.manager_receipt" => requests::plans::manager::receive(tx, req),
         "personal.request" => requests::inspect(tx, req),
         "personal.evidence" => requests::evidence(tx, req),
         "personal.decide" => {
@@ -1324,6 +1347,8 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             finish(tx, req)
         }
         "personal.activity" => progress::activity(tx, req),
+        "personal.dispatch" => recovery::dispatch(tx, req),
+        "personal.reconcile" => recovery::tick(tx, now_ms()),
         "personal.finish" => finish(tx, req),
         "personal.receipt" => {
             models::check_fields(req, &["action", "request_id"])?;

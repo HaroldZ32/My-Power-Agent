@@ -333,9 +333,18 @@ impl ControlPlaneHandle {
             if !self.services.live(token) {
                 return Some(denied());
             }
-            let failed = if result.is_err() && scope.role == ServiceRole::Secretary {
+            let failed = if let (Err(error), ServiceRole::Secretary) = (&result, scope.role) {
+                let retryable = req["op"] == "chat_lookup"
+                    && matches!(
+                        error.code(),
+                        "chat_page_changed"
+                            | "discovery_changed"
+                            | "local_inspection_failed"
+                            | "internal_error"
+                    );
                 self.secretary_store(json!({"action":"personal.activity","request_id":key,
-                    "attempt":scope.context["personal_attempt"],"failed":true}))
+                    "attempt":scope.context["personal_attempt"],"failed":true,"retryable":retryable,
+                    "code":error.code()}))
                     .await
                     .ok()
             } else {
@@ -777,6 +786,9 @@ impl ControlPlaneHandle {
                 }
             }
             if monitored {
+                if role == ServiceRole::Secretary {
+                    self.secretary_store(json!({"action":"personal.dispatch","request_id":personal,"attempt":turn_attempt})).await?;
+                }
                 self.services.advance(&key)?;
             }
             let opened = host.start_session(&spec).await;
@@ -842,6 +854,14 @@ impl ControlPlaneHandle {
                     } if session_id == sid => {
                         if output.len() > 32768 {
                             return Err(invalid("service_reply_too_large"));
+                        }
+                        if role == ServiceRole::Manager && manager_review.is_string() {
+                            let reply: Value = serde_json::from_str(&output)
+                                .map_err(|_| invalid("invalid_manager_advice"))?;
+                            let saved=self.secretary_store(json!({"action":"personal.manager_receipt","id":manager_review,"reply":reply})).await?;
+                            if saved["recorded"] == true {
+                                self.event_bus().personal_event(json!({"request_id":saved["turn"],"manager_receipt":manager_review}));
+                            }
                         }
                         return Ok(output);
                     }
