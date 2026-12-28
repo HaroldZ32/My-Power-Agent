@@ -2314,10 +2314,14 @@ for line in sys.stdin:
     secretary(json!({"action":"configure","version":0,"policy":{
         "roots":{"app":root},"team":[{"agent":"17","harness":"pi"}],
         "allow":["team","create"],"secretary":{"harness":" CoDeX ","model":"fixture"}}}));
-    assert_eq!(
-        secretary(json!({"action":"send","request_id":"team","text":"接管 app"}))["status"],
-        "done"
-    );
+    let pending = secretary(json!({"action":"send","request_id":"team","text":"接管 app"}));
+    assert_eq!(pending["status"], "confirm");
+    assert_eq!(pending["personnel_changes"][0]["to"], "leader");
+    let decision = json!({"action":"confirm","operation_id":pending["operation_id"],
+        "version":pending["version"],"approve":true});
+    let hired = secretary(decision.clone());
+    assert_eq!(hired["status"], "done");
+    assert_eq!(secretary(decision), hired);
     let req = json!({"action":"send","request_id":"goal","text":"app 交办 补测试","use_host":true});
     let out = secretary(req.clone());
     assert_eq!(out["status"], "done", "{out}");
