@@ -226,16 +226,17 @@ fn still_current(db: &Connection, scope: &Value, chat: bool) -> Result<bool> {
     }
 }
 
-// Only an approved, delivered message in a live session may be answered.
-// A zero historical deadline alone never grants a reply. Old pending
-// authorizations lack the new server-side turn protocol and stay inactive.
-const CHAT_REPLIES: &str = "SELECT i.seq,i.message,i.scope,nullif(i.deadline,0) AS deadline
+// An unanswered pre-upgrade envelope lacks its own permission marker.
+// Do not infer consent from a deadline or a newer decision on its parent.
+const CHAT_REPLIES: &str =
+    "SELECT i.seq,i.message,json_remove(i.scope,'$.reply_protocol') AS scope,
+        nullif(i.deadline,0) AS deadline
     FROM chat_inquiries i
-    JOIN chat_sessions s ON s.session=i.session
     JOIN chat_requests q ON q.id=i.request AND q.session=i.session
-    JOIN personal_turns t ON t.request_id=q.turn
+    JOIN chat_sessions s ON s.session=i.session AND s.identity=q.identity
+    JOIN direct_envelopes d ON d.seq=i.seq AND d.message_id=i.message
     WHERE i.answered_ms IS NULL AND q.state='done' AND q.body->>'$.effect.immediate'=1
-      AND t.body->>'$.reply_protocol'=1";
+      AND i.scope->>'$.reply_protocol'=1";
 
 pub(in crate::store::work) fn next(
     db: &Connection,
