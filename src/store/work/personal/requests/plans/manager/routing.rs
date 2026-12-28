@@ -1,0 +1,207 @@
+//! Persist the dispatcher separately from the proposing speaker and the
+//! project's Leader. Every later phase revalidates the same binding.
+use super::*;
+use crate::store::work::director::authority::{self, Route};
+
+pub(in crate::store::work::personal) fn direct_tool(
+    turn: &Value,
+    tool: &str,
+    args: &Value,
+) -> bool {
+    turn["source"] == "local_human_composer"
+        && (turn["to"]["role"] == "manager"
+            || turn["manager_epoch"].is_number()
+            || turn["to"]["role"] == "leader")
+        && matches!(
+            (tool, args["action"].as_str()),
+            ("chat_goal", Some("create"))
+                | (
+                    "chat_order",
+                    Some("create" | "reassign" | "move" | "priority")
+                )
+        )
+}
+
+pub(super) fn decide(turn: &Value, appointment: &Value, name: &str, uid: &str) -> Result<Route> {
+    let instruction = intent::split_quoted_spans(field(turn, "prompt")?).0;
+    authority::route(turn, appointment, name, uid, &instruction, now_ms())
+        .map_err(|why| Error::Conflict(why.into()))
+}
+
+pub(super) fn binding(
+    db: &Connection,
+    route: Route,
+    target: &Value,
+    b: &Board,
+    appointment: &Value,
+) -> Result<Value> {
+    let leader = b.leader.as_deref();
+    let mut choice = match route {
+        Route::Manager | Route::ManagerChat => {
+            let agent = field(appointment, "agent")?;
+            let identity = address::person(db, agent)?.address.identity;
+            json!({"source":if route==Route::Manager{"manager"}else{"manager_chat"},
+                "manager":{"agent":agent,"identity":identity,"epoch":appointment["epoch"]},
+                "dispatcher":agent})
+        }
+        Route::Leader => json!({"source":"leader","dispatcher":leader}),
+    };
+    choice["target"] = target.clone();
+    if let Some(id) = leader {
+        choice["leader"] = json!({"agent":id,"appointment":b.appointments.get(id),
+            "identity":address::person(db,id)?.address.identity});
+    }
+    Ok(choice)
+}
+
+/// Resolve both the human name and the proposed selector against the same
+/// authenticated project roster. A manager may choose a member only when
+/// the user has not already selected one.
+pub(super) fn owner(
+    call: &Call<'_>,
+    name: &str,
+    uid: &str,
+    b: &Board,
+    previous: Option<&str>,
+) -> PlanCheck<Option<Value>> {
+    let mut members = assignment::roster(call.db, Some(b))?;
+    members.retain(|v| v["role"] == "member" && v["id"].as_str() != previous);
+    let text = intent::split_quoted_spans(field(call.turn, "prompt")?)
+        .0
+        .to_lowercase();
+    let names = members
+        .iter()
+        .filter(|v| {
+            ["id", "name"]
+                .iter()
+                .filter_map(|k| v[*k].as_str())
+                .any(|token| {
+                    !token.trim().is_empty() && intent::contains_target_token(&text, token)
+                })
+        })
+        .collect::<Vec<_>>();
+    let requested = if let Some(value) = call.args["owner"].as_str() {
+        match assignment::select_for_turn(call.db, call.turn, &members, value, Some((name, uid)))? {
+            Ok((selected, None)) => Some(selected),
+            Ok(_) => return Ok(Err(Preview::Unavailable("assignment_changed"))),
+            Err(clarify) => return Ok(Err(clarify)),
+        }
+    } else {
+        None
+    };
+    match names.as_slice() {
+        [] => Ok(Ok(requested)),
+        [person]
+            if requested
+                .as_ref()
+                .is_none_or(|v| v["identity"] == person["identity"]) =>
+        {
+            Ok(Ok(Some((*person).clone())))
+        }
+        [_] => Ok(Err(Preview::Unavailable("owner_outside_user_instruction"))),
+        _ => Ok(Err(clarify(
+            "Which team member? · 请选择项目成员",
+            names
+                .iter()
+                .map(|p| {
+                    format!(
+                        "#{} · {}",
+                        p["id"].as_str().unwrap_or_default(),
+                        p["name"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect(),
+        )?)),
+    }
+}
+
+pub(super) fn annotate(db: &Connection, effect: &mut Value) -> Result<()> {
+    if !matches!(
+        effect["kind"].as_str(),
+        Some("staffing" | "assignment" | "person" | "order" | "goal")
+    ) || gate(effect)
+    {
+        return Ok(());
+    }
+    let people = if let Some(name) = effect["target"]["project"].as_str() {
+        let p = Store::query_project(db, name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let b = Board::load(db, &p)?;
+        if b.enabled {
+            assignment::roster(db, Some(&b))?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let diff = personnel::changes(effect, &people);
+    if !diff.is_empty() {
+        effect["personnel_changes"] = json!(diff);
+    }
+    Ok(())
+}
+
+/// These plans issue only the authenticated human's routine instruction.
+/// Other operations and every change to the roster require their own review.
+pub(super) fn routine(turn: &Value, plan: &Value) -> bool {
+    if !plan["personnel_changes"].is_null()
+        || !plan["grant"].is_null()
+        || plan["reference_diff"].is_object()
+        || plan["reference_diffs"].is_array()
+        || !intent::delegated_change(turn, plan["kind"].as_str().unwrap_or_default())
+    {
+        return false;
+    }
+    match plan["kind"].as_str() {
+        Some("goal") => {
+            plan["action"] == "create" && !matches!(plan["dispatch"].as_str(), Some("run"))
+        }
+        Some("order") => matches!(
+            plan["action"].as_str(),
+            Some("create" | "reassign" | "move" | "priority")
+        ),
+        _ => false,
+    }
+}
+
+/// A direct hand-off can be claimed by this server-side decision only.
+/// Model arguments never provide an office, permission or dispatcher.
+pub(in crate::store::work::personal) fn direct_decision(
+    db: &Connection,
+    turn: &Value,
+    r: &Value,
+) -> Result<Option<Value>> {
+    let effect = &r["effect"];
+    let binding = &effect["coordination"]["binding"];
+    let Some(source) = binding["source"]
+        .as_str()
+        .filter(|s| matches!(*s, "leader" | "manager_chat"))
+    else {
+        return Ok(None);
+    };
+    if !routine(turn, effect) || r["session"] != turn["session"] || r["turn"] != turn["request_id"]
+    {
+        return Ok(None);
+    }
+    let name = field(&effect["target"], "project")?;
+    let uid = field(&effect["target"], "instance")?;
+    let m = director::appointment(db)?;
+    if !(turn["to"]["role"] == "leader" && turn["to"]["instance"] == uid)
+        && !named_project(db, turn, name, &m["policy"])?
+    {
+        return Ok(None);
+    }
+    let route = decide(turn, &m, name, uid)?;
+    let p = Store::query_project(db, name)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let b = Board::load(db, &p)?;
+    let target = json!({"project":name,"instance":knowledge::uid(db,name)?,"version":b.version});
+    if self::binding(db, route, &target, &b, &m)? != *binding || p.status != "active" {
+        return conflict("dispatch_context_changed");
+    }
+    Ok(Some(
+        json!({"decision":"dispatch","source":source,"agent":binding["dispatcher"],
+        "instance":uid,"issuer":"0","epoch":binding["manager"]["epoch"]}),
+    ))
+}
