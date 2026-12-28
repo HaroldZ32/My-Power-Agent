@@ -216,7 +216,13 @@ fn filling_the_gap_keeps_meeting_hold_approval_and_child_dependencies() {
     r["affected"] = json!([child]);
     let result = complete(&mut s, &leader, r);
     assert_eq!(result["state"], "READY", "{result}");
-    let id = needs(&mut s, &q)[0]["id"].clone();
+    let requests = needs(&mut s, &q);
+    assert_eq!(
+        requests.len(),
+        1,
+        "meeting hold must retain the staffing request"
+    );
+    let id = requests[0]["id"].clone();
     write(&mut s, "team", json!({"action":"hold","id":root["id"]}));
     let before = user(&mut s, "team", json!({"action":"list"}));
     let apply = approve(&mut s, &q, fill(&id, "3"), "add");

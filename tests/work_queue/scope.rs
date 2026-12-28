@@ -53,6 +53,33 @@ fn decide(s: &mut Store, request: Value) -> Result<Value, String> {
 }
 
 #[test]
+fn meeting_hold_keeps_an_inflight_members_scope_request_pending() {
+    let (_f, mut s, root) = setup();
+    let run = internal(&mut s, W::Next);
+    assert_eq!(run["owner"], "2");
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let mut spec = json!({"action":"meeting.preview","expected_instance":board["instance"],
+        "goal":root,"affected":[run["order_id"]],"topic":"Parser","question":"Which format?",
+        "impact":"Changes validation","options":["JSON","CSV"]});
+    let preview = user(&mut s, "a", spec.clone());
+    spec["action"] = json!("meeting.open");
+    spec["preview"] = preview["preview"].clone();
+    let meeting = write(&mut s, "a", spec);
+    let result = complete(
+        &mut s,
+        &run,
+        json!({"action":"scope.request","write_paths":["src/parser"],"reason":"fix needs code"}),
+    );
+    assert_eq!(result["state"], "WAITING", "{result}");
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let child = &board["orders"][1];
+    assert_eq!(child["meeting_waits"], json!([meeting["meeting_id"]]));
+    assert_eq!(child["scope_request"]["status"], "pending");
+    assert_eq!(child["scope_request"]["run"], run["run"]);
+    assert!(child["write_paths"].is_null());
+}
+
+#[test]
 fn scope_request_resumes_only_that_child_and_only_within_the_ceiling() {
     let (f, mut s, _) = setup();
     let (board, mut answer) = ask(&mut s, json!(["src/parser"]));

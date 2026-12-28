@@ -447,18 +447,14 @@ pub(super) fn preserve_held_reply(
         // A user requested discussion while this engineering run was live.
         // Preserve its captured candidate and evidence, never apply a plan
         // computed before the hold or treat a pending submission as accepted.
-        if !matches!(
-            reply["action"].as_str(),
-            Some(
-                "submit"
-                    | "wait"
-                    | "meeting.open"
-                    | "meeting.propose"
-                    | "scope.request"
-                    | "staffing.request"
-            )
-        ) {
-            return invalid("invalid_work_reply");
+        match reply["action"].as_str() {
+            // These requests attach independent blockers. Let their handlers
+            // validate the request without allowing an attached plan through.
+            Some("scope.request" | "staffing.request") if reply.get("plan").is_none() => {
+                return Ok(false);
+            }
+            Some("submit" | "wait" | "meeting.open" | "meeting.propose") => {}
+            _ => return invalid("invalid_work_reply"),
         }
         o.state = "READY".into();
         o.pending = false;
