@@ -1075,10 +1075,17 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let action = field(req, "decision")?;
     if action == "edit" {
         models::check_fields(req, &["action", "id", "revision", "decision", "text"])?;
-    } else if action == "approve" && req.get("share_project").is_some() {
+    } else if action == "approve" {
         models::check_fields(
             req,
-            &["action", "id", "revision", "decision", "share_project"],
+            &[
+                "action",
+                "id",
+                "revision",
+                "decision",
+                "share_project",
+                "advice_per_matter",
+            ],
         )?;
     } else if action == "answer" {
         models::check_fields(
@@ -1089,6 +1096,19 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         models::check_fields(req, &["action", "id", "revision", "decision"])?;
     }
     let request = get(db, id)?;
+    // A client that cannot display the new ongoing cost must not approve
+    // it via its generic "approve this revision" button.
+    let per_matter = request["effect"]["action"] == "appoint"
+        && request["effect"]["policy"]["advice_per_matter"] == true;
+    if action == "approve"
+        && per_matter
+        && (req["advice_per_matter"] != true || !review.is_some_and(Value::is_string))
+    {
+        return conflict("explicit_advice_review_required");
+    }
+    if req.get("advice_per_matter").is_some() && !per_matter {
+        return invalid("unexpected_advice_review");
+    }
     if action == "approve"
         && request["effect"]["share_project"] == true
         && req["share_project"] != true
@@ -1545,6 +1565,8 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_assignment" => &[
             "action",
+            "advice_calls",
+            "advice_per_matter",
             "person",
             "project",
             "projects",

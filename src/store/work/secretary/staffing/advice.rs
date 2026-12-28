@@ -78,6 +78,7 @@ impl Review<'_> {
         // This review adds a project, not paid access to a new audience.
         if let Some(fields) = policy.as_object_mut() {
             fields.remove("advice_calls");
+            fields.remove("advice_per_matter");
             fields.remove("advice_used");
         }
         policy["projects"][&self.p.name] = json!(self.uid);

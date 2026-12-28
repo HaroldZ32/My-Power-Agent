@@ -9,6 +9,9 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     if r["effect"]["share_project"] == true {
         approve["share_project"] = json!(true);
     }
+    if r["envelope"]["cost_bound"]["advice_per_matter"] == true {
+        approve["advice_per_matter"] = json!(true);
+    }
     let id = r["id"].as_str().unwrap();
     // The service switch and the MCP catalog must agree for this exact plan.
     // Pass the settings directly, without changing the test process environment.

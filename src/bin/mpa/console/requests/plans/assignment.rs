@@ -56,7 +56,12 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
             lines.push(format!("  {description}"));
         }
     }
-    if let Some(n) = policy["advice_calls"].as_u64() {
+    if policy["advice_per_matter"] == true {
+        lines.push(tr("  One automatic paid consultation per authorized user request. No term cap. Charges may continue until expiry. Price unknown.",
+            "  每项授权委托最多自动咨询一次，任内不设总次数上限。到期前可能持续产生费用，金额未知。").into());
+        lines.push(tr("  Shares the brief, candidates and relevant work. Set 0 calls for per-call approval. Hiring, removal and new run grants require review.",
+            "  转交委托、人员候选和相关工单。设为 0 次可逐次确认。增删人员和新增开工授权仍需审批。").into());
+    } else if let Some(n) = policy["advice_calls"].as_u64() {
         lines.push(format!(
             "  {} {n} {}",
             tr("Automatic manager advice up to", "任内自动咨询总经理最多"),

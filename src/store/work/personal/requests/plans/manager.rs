@@ -76,7 +76,8 @@ pub(in crate::store::work::personal) fn reserve(
     let policy = &m["policy"];
     let limit = policy["advice_calls"].as_i64().unwrap_or(0);
     let name = field(&e["target"], "project")?;
-    if limit == 0
+    let per_matter = policy["advice_per_matter"] == true;
+    if (!per_matter && limit == 0)
         || m["epoch"] != e["manager"]["epoch"]
         || m["agent"] != e["manager"]["agent"]
         || policy["projects"][name] != e["target"]["instance"]
@@ -129,11 +130,23 @@ pub(in crate::store::work::personal) fn reserve(
         }
     }
     let used = policy["advice_used"].as_i64().unwrap_or(0);
-    if used >= limit {
+    if !per_matter && used >= limit {
         return Ok(false);
     }
-    let decision = json!({"decision":"manager_advice","agent":m["agent"],"epoch":m["epoch"],
-        "instance":e["target"]["instance"],"limit":limit});
+    // A changed proposal, host or tool is still the same local instruction.
+    // A second consultation must go through the human review path.
+    if per_matter && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND decision->>'decision'='manager_advice')",
+        [field(turn,"request_id")?],|r|r.get::<_,bool>(0))? {
+        return Ok(false);
+    }
+    let mut decision = json!({"decision":"manager_advice","agent":m["agent"],"epoch":m["epoch"],
+        "instance":e["target"]["instance"]});
+    if per_matter {
+        decision["advice_per_matter"] = json!(true);
+    } else {
+        decision["limit"] = json!(limit);
+    }
     let receipt = json!({"state":"executing","id":id,"turn":r["turn"],"revision":r["revision"],"review_id":r["review_id"]});
     db.execute(
         "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
@@ -156,9 +169,11 @@ fn charge(db: &Connection, r: &Value) -> Result<()> {
     }
     let call: Option<i64> = db.query_row(
         "UPDATE director_manager SET policy=json_set(policy,'$.advice_used',coalesce(policy->>'advice_used',0)+1)
-        WHERE epoch=?1 AND agent=?2 AND policy->>'advice_calls'>coalesce(policy->>'advice_used',0)
+        WHERE epoch=?1 AND agent=?2 AND policy->>'expires_ms'>?3 AND policy->>'level'>0
+          AND ((?4 AND policy->>'advice_per_matter'=1)
+               OR (NOT ?4 AND policy->>'advice_calls'>coalesce(policy->>'advice_used',0)))
         RETURNING policy->>'advice_used'",
-        params![decision["epoch"].as_i64(),decision["agent"].as_str()], |row|row.get(0)).optional()?;
+        params![decision["epoch"].as_i64(),decision["agent"].as_str(),now_ms(),decision["advice_per_matter"]==true], |row|row.get(0)).optional()?;
     let Some(call) = call else {
         return conflict("manager_advice_exhausted");
     };

@@ -264,6 +264,32 @@ def choose_runtime(lab):
 
 
 
+def per_matter_advice(lab):
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        lab.api("director", action="dismiss", epoch=1)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_assignment"
+            send(api, tty, "任命 8531 为总经理，负责 a 七天，授权他安排工作。", action="appoint",
+                 person=MANAGER, projects=["a"], days=7, level=2)
+            appointment = pending(lab, tty)
+            tty.wait("每项授权委托最多自动咨询一次", also=("持续产生费用", "按事项持续计费"))
+            assert appointment["envelope"]["cost_bound"]["advice_per_matter"] is True
+            assert not manager.checked
+            approve(lab, api, tty, appointment)
+            api.tool = "chat_goal"
+            for n in range(1, 6):
+                manager.advice = dict(SPEC, outcome=f"Export pass {n}")
+                send(api, tty, f"给 a 登记一个新的导出目标，第 {n} 批。", project="a", action="create",
+                     dispatch="register", outcome=f"Reports {n}", scope="export", acceptance="x", verification="y")
+                tty.wait("REPORTED-" + str(n + 1), timeout=35)
+                policy = lab.api("director", action="manager")["policy"]
+                assert policy["advice_per_matter"] and "advice_calls" not in policy
+                assert manager.checked == policy["advice_used"] == n and not turns(lab)["pending"]
+                assert len(lab.board()["orders"]) == n
+            print("Per-request review, five distinct instructions, five paid calls and five drafts", flush=True)
+
+
 def delegated_advice(lab):
     """One decision per actual change, never an approval by the secretary."""
     with ExitStack() as stack:
@@ -494,6 +520,8 @@ if __name__ == "__main__":
         recover_goal(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-stop-manager-") as home:
         stop_consultation(Lab(Path(home)))
+    with tempfile.TemporaryDirectory(prefix="mpa-per-matter-") as home:
+        per_matter_advice(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-allowance-") as home:
         delegated_advice(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-manager-model-") as home:
