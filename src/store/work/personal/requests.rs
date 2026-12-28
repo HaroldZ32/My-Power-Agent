@@ -163,6 +163,15 @@ fn release_empty_reservations(db: &Connection) -> Result<()> {
 }
 
 fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
+    let mut pending = db.prepare("SELECT id FROM chat_requests WHERE identity=? AND state='executing'
+        AND body->>'$.effect.action'='consult_manager' AND body->>'$.effect.dispatch_item' IS NOT NULL")?;
+    for id in pending.query_map([identity], |r| r.get::<_, String>(0))? {
+        plans::delegation::interrupt(
+            db,
+            &get(db, &id?)?,
+            plans::delegation::Interruption::Cancelled,
+        )?;
+    }
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
     db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
     release_empty_reservations(db)?;
@@ -219,6 +228,11 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
         release_empty_reservations(db)?;
     }
     for (id, revision) in expired {
+        plans::delegation::interrupt(
+            db,
+            &get(db, &id)?,
+            plans::delegation::Interruption::Cancelled,
+        )?;
         matters::sync_decision(
             db,
             &json!({"id": id, "revision": revision}),
@@ -807,6 +821,17 @@ impl Call<'_> {
                 let purpose = args.as_object_mut().unwrap().remove("after_failure");
                 let reading = self.tool == "chat_follow"
                     && matches!(args["action"].as_str(), Some("status" | "matters"));
+                if self.turn["continuation"]["state"] == "denied"
+                    && !reading
+                    && !(self.tool == "chat_goal" && args["action"] == "create")
+                {
+                    return self.record(
+                        &json!({"kind":"plan_guard"}),
+                        json!({
+                            "state":"unavailable","reason":"only_remaining_dispatch_items"
+                        }),
+                    );
+                }
                 let previous = &self.turn["prior_failure"];
                 if !reading && (previous.is_object() || purpose.is_some()) {
                     // The agent, not the user's phrasing, distinguishes a
@@ -827,6 +852,11 @@ impl Call<'_> {
                             "reason":"clarify_current_request","prior_failure":previous,
                             "next_steps":["Explain the failure using the receipt and read tools. Only if the current user requested action, identify its purpose with after_failure. Do not ask the user for tool parameters."]
                         }));
+                    }
+                }
+                if purpose.as_ref().is_some_and(|v| v == "retry") {
+                    if let Some(result) = plans::delegation::prior(self, previous)? {
+                        return Ok(result);
                     }
                 }
                 let call = Call {
@@ -1005,7 +1035,14 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
 pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "id"])?;
     expire(db)?;
-    get(db, field(req, "id")?)
+    let request = get(db, field(req, "id")?)?;
+    if request["effect"]["dispatch_item"].is_object() {
+        let turn = receipt(db, field(&request, "turn")?)?;
+        if request["requester"]["identity"] != peer(db, &turn)?.address.identity {
+            return conflict("receipt_recipient_changed");
+        }
+    }
+    Ok(request)
 }
 
 fn answer(body: &Value, req: &Value) -> Result<Value> {
@@ -1133,6 +1170,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         return Ok(json!({"state":"deferred","id":id,"turn":request["turn"]}));
     }
     if request["state"] == "executing" && request["kind"] == "plan" && action == "cancel" {
+        plans::delegation::interrupt(db, &request, plans::delegation::Interruption::Cancelled)?;
         let mut result = request["receipt"].clone();
         result["state"] = json!("cancelled");
         result["updated_ms"] = json!(now_ms());
@@ -1155,6 +1193,12 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         }
         if request["state"] == "cancelled" && request["receipt"]["cancel"] == *req {
             return Ok(request["receipt"].clone());
+        }
+        if action == "approve" && review.is_some_and(Value::is_string) {
+            if let Some(mut reply) = plans::delegation::saved(db, &request)? {
+                reply["replay"] = json!(true);
+                return Ok(reply);
+            }
         }
         check_request_match(&request["decision"], req)?;
         let mut receipt = request["receipt"].clone();
@@ -1183,7 +1227,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
     }
-    let reply = match (field(&request, "kind")?, action) {
+    let mut reply = match (field(&request, "kind")?, action) {
         _ if expired => json!({"state":"expired"}),
         (_, "cancel") => json!({"state":"cancelled"}),
         ("permission" | "plan", "deny") => json!({"state":"denied"}),
@@ -1403,7 +1447,18 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             }
         }
     };
-    let resume = matches!(reply["state"].as_str(), Some("answered" | "verified"));
+    let pending = if reply["state"] == "denied" {
+        plans::delegation::decline(db, &request)?
+    } else {
+        Vec::new()
+    };
+    let resume =
+        matches!(reply["state"].as_str(), Some("answered" | "verified")) || !pending.is_empty();
+    if !pending.is_empty() {
+        reply["remaining_items"] = json!(pending);
+        reply["tool"] = request["tool"].clone();
+        reply["request"] = request["id"].clone();
+    }
     let state = match (action, resume) {
         ("edit", true) => "superseded",
         ("once", true) => "allowed_once",
@@ -1691,6 +1746,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_goal" => &[
             "action",
+            "item",
             "project",
             "goal",
             "work_kind",
@@ -2078,7 +2134,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
     let r = get(db, id)?;
     if r["turn"] != turn["request_id"]
         || r["session"] != turn["session"]
-        || !matches!(
+        || !(matches!(
             r["state"].as_str(),
             Some(
                 "answered"
@@ -2088,7 +2144,11 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
                     | "superseded"
                     | "obsolete"
             )
-        )
+        ) || r["state"] == "denied"
+            && r["effect"]["dispatch_item"].is_object()
+            && turn["continuation"]["remaining_items"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty()))
         || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
         return conflict("stale_chat_decision");

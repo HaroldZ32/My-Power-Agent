@@ -307,13 +307,20 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     let key = field(req, "request_id")?;
     validate_request_id(key)?;
     let digest = sha256_hex(&req.to_string());
-    if let Some((saved, mut reply)) = db
-        .query_row(&format!("{SELECT} WHERE request_id=?"), [key], |r| {
-            Ok((r.get::<_, String>(7)?, row(r)?))
-        })
+    if let Some(mut reply) = db
+        .query_row(&format!("{SELECT} WHERE request_id=?"), [key], row)
         .optional()?
     {
-        check_request_match(&saved, &digest)?;
+        // A reused request id must not reveal the previous recipient's
+        // private turn after reassignment. A changed host is not a new task.
+        field(req, "fingerprint")?;
+        let current = peer(db, req)?;
+        if reply["to"]["identity"] != current.address.identity {
+            return conflict("receipt_recipient_changed");
+        }
+        if reply["text"] != req["text"] || reply["to"] != json!(current.address) {
+            return conflict("request_id_conflict");
+        }
         reply["replay"] = json!(true);
         return Ok(reply);
     }
@@ -1375,7 +1382,9 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.finish" => finish(tx, req),
         "personal.receipt" => {
             models::check_fields(req, &["action", "request_id"])?;
-            receipt(tx, field(req, "request_id")?)
+            let turn = receipt(tx, field(req, "request_id")?)?;
+            peer(tx, &turn)?;
+            Ok(turn)
         }
         _ => invalid("invalid_personal_request"),
     }
@@ -2088,7 +2097,13 @@ mod tests {
                 }),
             )
             .unwrap();
-            assert_eq!(ask["state"], "waiting", "{ask}");
+            if key == "beta" {
+                assert_eq!(ask["state"], "unavailable", "{ask}");
+                assert_eq!(ask["reason"], "existing_manager_dispatch");
+                assert_eq!(ask["dispatch_state"], "unknown");
+            } else {
+                assert_eq!(ask["state"], "waiting", "{ask}");
+            }
             let done = json!({"action":"personal.finish","request_id":key,"attempt":if read {2} else {1},"reason":"service_interrupted"});
             let r = finish(db, &done).unwrap();
             assert!(finish(db, &done).unwrap()["manager_consultation"].is_null());
@@ -2127,11 +2142,19 @@ mod tests {
         recover(&s.db).unwrap();
         assert_eq!(receipt(&s.db, "alpha").unwrap()["status"], "interrupted");
         assert!(s.secretary(&run).is_err());
-        let (_, next) = request(&s.db, "beta", false);
+        let (prior, next) = request(&s.db, "beta", false);
+        assert_eq!(prior, id);
         assert!(next["manager_consultation"].is_null());
         let page = list(&s.db, &json!({})).unwrap();
-        assert_eq!(page["pending"].as_array().unwrap().len(), 1);
-        assert_eq!(page["pending"][0]["effect"]["action"], "consult_manager");
+        assert!(page["pending"].as_array().unwrap().is_empty());
+        let sent: i64 =
+            s.db.query_row(
+                "SELECT count(*) FROM dispatch_attempts WHERE action='manager' AND state='unknown'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sent, 1);
     }
 
     #[test]

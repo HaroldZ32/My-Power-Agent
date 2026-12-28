@@ -4,6 +4,7 @@ use super::*;
 use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
+mod delegation;
 pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
 pub(super) mod answers;
@@ -535,6 +536,9 @@ fn lookup(db: &Connection, request_id: &str) -> Result<Option<(Value, Value)>> {
 }
 
 fn public(mut plan: Value) -> Value {
+    if let Some(fields) = plan.as_object_mut() {
+        fields.remove("_dispatch_source");
+    }
     if let Some(pending) = plan.as_object_mut().and_then(|o| o.remove("pending")) {
         if let Some(step) = pending.get(0) {
             plan["next"] = json!({"action":step["action"],"id":step["idempotency_key"]});
@@ -704,6 +708,9 @@ impl Service {
             }
             let targets = board.resident_targets(&p);
             let mut delivery = None;
+            let dispatch = (action == "create")
+                .then(|| delegation::reserve(tx, &plan, key))
+                .transpose()?;
             let mut outcome = match action {
                 "team" => self.set_team(tx, &p, &mut board)?,
                 "answer" if step["question_id"].is_string() && !board.enabled => {
@@ -734,6 +741,12 @@ impl Service {
             board.version += 1;
             outcome["version"] = json!(board.version);
             board.save(tx, &project)?;
+            if let Some(item) = dispatch {
+                item.complete(tx, crate::store::dispatch::Action::Root, key, &json!({
+                    "goal":outcome["id"], "project":project, "operation_id":plan["operation_id"],
+                    "result":outcome
+                }))?;
+            }
             let mut audit = step.clone();
             audit["delegation"] = plan["operation_id"].clone();
             audit["expected_version"] = before.clone();
@@ -802,6 +815,14 @@ impl Store {
     }
 
     pub(super) fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+        Self::secretary_tx_from(tx, req, None)
+    }
+
+    fn secretary_tx_from(
+        tx: &Transaction<'_>,
+        req: &Value,
+        origin: Option<(&str, &str)>,
+    ) -> Result<ControlOutcome> {
         let action = field(req, "action")?;
         if matches!(
             action,
@@ -900,6 +921,7 @@ impl Store {
                     plan["operation_id"] = json!(mint_random_hex(16)?);
                     plan["request_id"] = req["request_id"].clone();
                     plan["agent_id"] = json!(service.id);
+                    delegation::begin(tx, req, &mut plan, origin)?;
                     continuity::begin(tx, req, &mut plan)?;
                     tx.execute(
                         "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",

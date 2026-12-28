@@ -511,7 +511,128 @@ def project_mandate(lab):
             print("Explicit order owners stay in one reviewed plan on create and reassign", flush=True)
 
 
+
+SPAWN = "给 MPA 项目发个需求，spawn 新 Agent 时可以直接配 Harness 和模型，不非得用默认实例。"
+PROJECT = "My-Power-Agent"
+
+
+def dispatch_replay(lab, baseline=False, prompt=SPAWN):
+    """V01. A changed continuation is still the initial human instruction."""
+    from autonomy_lab import HostTrace
+    first = dict(project=PROJECT, action="create", dispatch="queue", goal="Spawn config",
+                 work_kind="change", write_paths=["src"], **SPEC)
+    second = dict(reversed(list(dict(first, goal="Spawn harness selection",
+                                     write_paths=["src", "tests", "docs"]).items())))
+    prior = []
+
+    def script(api, messages, names):
+        if any(m["role"] == "tool" for m in messages):
+            return "REPLAY-CHECKED"
+        continuation = model_input(messages).get("continuation") or {}
+        if continuation.get("state") == "done":
+            presented = continuation["result"]
+            if not prior or presented["goal"] != prior[-1]["goal"]:
+                prior.append(presented)
+            if len(prior) == 1:
+                manager.advice = dict(SPEC, outcome="Spawn with harness and model", scope="src, tests, docs")
+                return "chat_goal", second
+            return "DUPLICATE-RECEIPT"
+        return "chat_goal", first
+
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        lab.new_project(PROJECT)
+        lab.write(PROJECT, action="join", agent=LEADER, harness="pi", profile_id="desk", revision=1)
+        lab.write(PROJECT, action="leader", agent=LEADER)
+        lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=[PROJECT],
+                level=2, expires_ms=4102444800000, advice_calls=4)
+        manager.advice = dict(SPEC, outcome="Spawn options", scope="src")
+        api.script = script
+        wire = stack.enter_context(HostTrace(manager))
+        # Drop the model's first reply after the root has committed. A retry
+        # gets a reordered call and a changed title and scope.
+        desk = stack.enter_context(HostTrace(api, drop_reply=None if baseline else 2))
+        reviews = []
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            say(tty, prompt)
+            while True:
+                page = lab.until(lambda: turns(lab), lambda p: p["items"] and (
+                    p["items"][-1]["status"] in ("done", "interrupted")
+                    or any(row["state"] == "pending" and row["id"] not in reviews
+                           for row in p["pending"])), timeout=40)
+                if page["items"][-1]["status"] in ("done", "interrupted"):
+                    break
+                request, = page["pending"]
+                assert baseline and len(reviews) < 3, (request["effect"]["action"], request["revision"])
+                tty.wait("仅批准本版", timeout=12)
+                reviews.append(request["id"])
+                tty.keys("1", "Enter")
+            turn = page["items"][-1]
+            orders = lab.board(PROJECT)["orders"]
+            db_path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(db_path, uri=True)) as db:
+                if not baseline:
+                    operations = db.execute("""SELECT id FROM chat_requests WHERE turn=?
+                                            ORDER BY seq""", (turn["request_id"],)).fetchall()
+                    assert len(operations) == 2
+                    for (plan,) in operations:
+                        card = lab.api("secretary", action="personal.request", id=plan)
+                        result = lab.api("secretary", action="personal.decide", decision="approve",
+                                         id=plan, revision=card["revision"], review_id=card["review_id"])
+                        assert result["replay"] and result["result"]["goal"] == orders[0]["id"]
+                        assert not result.get("resume")
+                    assert lab.board(PROJECT)["orders"] == orders
+                    receipt, = db.execute("""SELECT result FROM chat_calls WHERE turn=? AND
+                                            result->>'replay'=1""", (turn["request_id"],)).fetchone()
+                    receipt = json.loads(receipt)
+                    assert receipt["result"]["goal"] == orders[0]["id"]
+                    assert receipt["scope_changes"]["write_paths"] == dict(
+                        original=["src"], ignored=["src", "tests", "docs"])
+                    assert any(event == "dropped" for event, *_ in desk.events())
+                ledger = db.execute("""SELECT r.revision, r.body->>'$.effect.action', r.state,
+                                      r.decision->>'decision', r.receipt->>'$.result.goal'
+                                      FROM chat_requests r WHERE r.turn=? ORDER BY r.seq""",
+                                    (turn["request_id"],)).fetchall()
+                steps = db.execute("""SELECT s.step, count(*) FROM chat_plan_steps s
+                                      JOIN chat_requests r ON s.request=r.id WHERE r.turn=?
+                                      GROUP BY s.step ORDER BY s.step""",
+                                   (turn["request_id"],)).fetchall()
+            print("V01", dict(status=turn["status"], reason=turn.get("reason"),
+                              manager_http_posts=wire.posts, manager_confirmed=wire.accepted,
+                              manager_events=wire.events(), secretary_events=desk.events(),
+                              ledger=ledger, steps=steps,
+                              orders=[(o["id"], o["write_paths"]) for o in orders]), flush=True)
+            print("AUTONOMY " + json.dumps(dict(user_actions=1+len(reviews),
+                  model_requests=manager.posts+api.posts, dispatches=manager.checked,
+                  approvals=len(reviews), roots=len(orders), runs=sum(o.get("run") is not None for o in orders))),
+                  flush=True)
+            assert turn["status"] == "done" and not page["pending"]
+            assert wire.accepted == manager.checked == dict(steps)["manager_sent"] == len(orders) == (2 if baseline else 1)
+            assert orders[0]["write_paths"] == ["src"]
+            assert [r[4] for r in ledger if r[4]] == [o["id"] for o in orders]
+            if baseline:
+                assert reviews and len(prior) == 2
+            else:
+                assert not reviews
+
+
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", choices=["V01", "V02", "V03"])
+    parser.add_argument("--baseline", action="store_true")
+    args = parser.parse_args()
+    if args.case:
+        with tempfile.TemporaryDirectory(prefix="mpa-replay-") as home:
+            lab = Lab(Path(home))
+            if args.case == "V01":
+                dispatch_replay(lab, args.baseline)
+            else:
+                assert not args.baseline
+                from dispatch_replay import device_races, independent_goals
+                (independent_goals if args.case == "V02" else device_races)(lab)
+        raise SystemExit(0)
+
     with tempfile.TemporaryDirectory(prefix="mpa-long-turn-") as home:
         long_secretary_turn(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-project-mandate-") as home:

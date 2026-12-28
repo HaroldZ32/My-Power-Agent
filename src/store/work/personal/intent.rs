@@ -185,9 +185,12 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         let mut search_from = 0usize;
         while let Some(rel) = clause[search_from..].find(neg) {
             let abs = search_from + rel;
+            // 分别给/分别做 describes independent items. Its final
+            // character is not an imperative negation.
+            let distributive = neg == "别" && clause[..abs].ends_with('分');
             let is_a_not_a = (neg == "不要" && clause[..abs].ends_with('要'))
                 || (neg == "不用" && clause[..abs].ends_with('用'));
-            if !is_a_not_a {
+            if !distributive && !is_a_not_a {
                 let after = &clause[abs + neg.len()..];
                 // Check within the next few chars for a mutation predicate.
                 let window: String = after.chars().take(6).collect();
@@ -918,7 +921,7 @@ fn text_holds_reply(lower: &str) -> bool {
 fn clause_has_target_negation(clause: &str) -> bool {
     clause_has_explicit_hold(clause)
         || has_any(
-            clause,
+            &clause.replace("分别", "各自"),
             &[
                 "不要给",
                 "别给",
@@ -1187,10 +1190,68 @@ pub(super) fn names_project(turn: &Value, name: &str) -> bool {
         .any(|clause| !clause_has_target_negation(clause) && contains_target_token(clause, name))
 }
 
+/// Polite forms introduce both tasks and requests for information. A
+/// verbal explanation of an existing subject is a conversation, even when
+/// the model chooses a creation tool. An explicit deliverable may itself
+/// contain these words, so inspect the governing phrase, not substrings.
+fn asks_for_explanation(turn: &Value) -> bool {
+    let raw = turn["dispatch_evidence"]
+        .as_str()
+        .or_else(|| turn["prompt"].as_str())
+        .unwrap_or_default();
+    let text = split_quoted_spans(raw).0.to_lowercase();
+    let mut body = text.trim_start();
+    while let Some(rest) = [
+        "秘书",
+        "总经理",
+        "麻烦你",
+        "能不能",
+        "请你",
+        "请",
+        "帮我",
+        "麻烦",
+        "能否",
+        "可以",
+        "secretary",
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "kindly ",
+    ]
+    .iter()
+    .find_map(|prefix| body.strip_prefix(prefix))
+    {
+        body = rest.trim_start_matches([' ', '，', ',', '：', ':']);
+    }
+    [
+        "介绍",
+        "解释",
+        "描述",
+        "说明一下",
+        "告诉我",
+        "讲讲",
+        "讲一下",
+        "解答",
+        "说说",
+        "概述",
+        "简述",
+        "explain ",
+        "describe ",
+        "tell me ",
+        "introduce ",
+        "walk me through ",
+        "summarize ",
+    ]
+    .iter()
+    .any(|prefix| body.starts_with(prefix))
+}
+
 /// A business lookup, a quote or a draft offered for review does not
 /// delegate a write. Look only at the authenticated human's own words.
 pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     if turn["source"] != "local_human_composer"
+        || asks_for_explanation(turn)
         || turn_holds_execution(turn)
         || turn_holds_reply(turn)
         || check_turn_allows_write_proposal(turn).is_some()
@@ -1199,6 +1260,78 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     }
     let (outer, _) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
     let lower = outer.to_lowercase();
+    if kind == "goal" {
+        // The goal tool expresses the interpretation. Authority still
+        // requires a human directive anchored to this project by the caller.
+        // A quoted request, a request for advice, or a conditional question
+        // does not become a delegation by naming a project.
+        if has_evaluation(&lower)
+            || asks_for_opinion(&lower)
+            || has_deliberative_terms(&lower)
+            || has_any(
+                &lower,
+                &[
+                    "审批后",
+                    "确认后",
+                    "先给我",
+                    "先让我",
+                    "等我",
+                    "可行性",
+                    "只看",
+                    "只是问",
+                    "review first",
+                    "after approval",
+                    "once confirmed",
+                    "just asking",
+                ],
+            )
+        {
+            return false;
+        }
+        return split_clauses(&lower).iter().any(|c| {
+            !clause_has_target_negation(c)
+                && !clause_has_explicit_hold(c)
+                && !clause_has_meta_discussion(c)
+                && !has_any(
+                    c,
+                    &[
+                        "进度如何",
+                        "进展如何",
+                        "查一下",
+                        "告诉我",
+                        "汇报一下",
+                        "说一下",
+                        "谁负责",
+                        "有哪些",
+                        "什么情况",
+                        "什么时候",
+                        "tell me",
+                        "show me",
+                        "what is",
+                        "what's",
+                        "how is",
+                        "who is",
+                        "status of",
+                    ],
+                )
+                && (clause_has_positive_delegation(c)
+                    || has_any(
+                        c,
+                        &[
+                            "给",
+                            "把",
+                            "让",
+                            "请",
+                            "帮我",
+                            "麻烦",
+                            "please ",
+                            "could you ",
+                            "can you ",
+                            "i want ",
+                        ],
+                    ))
+        });
+    }
     if lower.contains(['?', '？'])
         || has_any(
             &lower,
@@ -1247,24 +1380,6 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
             "assign an idle",
             "assign a free",
             "staff ",
-        ],
-        "goal" => &[
-            "新建",
-            "创建",
-            "登记",
-            "建个",
-            "建一",
-            "下个指令",
-            "下达",
-            "安排",
-            "交给",
-            "立项",
-            "排队",
-            "布置",
-            "create ",
-            "register ",
-            "queue ",
-            "schedule ",
         ],
         "order" => &[
             "拆分", "拆出", "拆一", "改派", "转派", "指派", "分配", "安排", "派给", "assign ",
@@ -1397,7 +1512,10 @@ pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bo
                 ],
             )
     });
-    (text_holds_run(&lower) && !overrides_run_hold)
+    (turn["dispatch_constraints"]["hold"]
+        .as_bool()
+        .unwrap_or_else(|| text_holds_run(&lower))
+        && !overrides_run_hold)
         || cont_lower.as_deref().is_some_and(text_holds_run)
 }
 
@@ -1413,6 +1531,9 @@ pub(super) fn check_turn_allows_tool_proposal(
         .as_str()
         .or_else(|| turn["text"].as_str())
         .unwrap_or_default();
+    if matches!(tool, "chat_goal" | "chat_order") && asks_for_explanation(turn) {
+        return Some(TurnDisposition::DiscussionOnly);
+    }
     // Positive verbs such as "create" cannot override a file restriction.
     // Evaluate it independently of the general discussion/hold classification.
     let restricted = matches!(tool, "chat_goal" | "chat_order") && investigation::read_only(turn);

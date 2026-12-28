@@ -424,6 +424,7 @@ impl Store {
                 return conflict("secretary_project_changed");
             }
         }
+        let client_key = req["request_id"].as_str().map(str::to_owned);
         if let Some(d) = &device {
             d.authorize(&tx, &mut req)?;
         }
@@ -660,7 +661,11 @@ impl Store {
             }
             "send" | "chat" | "confirm" | "advance" | "matters" | "track" | "revise" | "cancel"
             | "finish" | "subscribe" | "subscriptions" | "context" => {
-                Self::secretary_tx(&tx, &req)?
+                let origin = device
+                    .as_ref()
+                    .zip(client_key.as_deref())
+                    .map(|(d, key)| (d.id.as_str(), key));
+                Self::secretary_tx_from(&tx, &req, origin)?
             }
             _ => return invalid("invalid_conversation_request"),
         };

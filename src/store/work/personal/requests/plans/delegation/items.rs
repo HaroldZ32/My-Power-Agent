@@ -1,0 +1,581 @@
+//! Selectors refer to the human's order of deliverables, including equal
+//! titles. A test, implementation step or additional path is not a new item.
+use super::*;
+
+fn any(text: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|s| text.contains(s))
+}
+
+/// Only a platform-issued picker bound to this same input can authenticate
+/// an ambiguous abbreviation. A free-form model answer is never a selection.
+pub(in crate::store::work::personal::requests::plans) fn chosen(
+    db: &Connection,
+    turn: &Value,
+    project: &str,
+) -> Result<bool> {
+    let (Some(key), Some(session)) = (turn["request_id"].as_str(), turn["session"].as_str()) else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_calls c JOIN project_instances p
+           ON p.uid=c.result->>'instance' AND p.project=c.result->>'project'
+         WHERE c.turn=? AND c.session=? AND c.tool='chat_goal'
+           AND c.result->>'$.source.kind'='selected_project'
+           AND c.result->>'state'='answered' AND p.project=?)",
+        params![key, session, project],
+        |r| r.get(0),
+    )?)
+}
+
+/// A choice resolves only the qualified abbreviation shown by the picker.
+/// It cannot convert an explicit mention of another project into that one.
+pub(in crate::store::work::personal::requests::plans) fn shadowed(
+    db: &Connection,
+    turn: &Value,
+    other: &str,
+    brief: &str,
+) -> Result<bool> {
+    let Some(alias) = manager::initials(other) else {
+        return Ok(false);
+    };
+    let fragment = json!({"prompt":brief});
+    if intent::names_project(&fragment, other) || !manager::qualified(&fragment, &alias) {
+        return Ok(false);
+    }
+    let mut q = db.prepare("SELECT project FROM project_instances WHERE project!=?")?;
+    for row in q.query_map([other], |r| r.get::<_, String>(0))? {
+        let candidate = row?;
+        if manager::initials(&candidate).as_ref() == Some(&alias) && chosen(db, turn, &candidate)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(in crate::store::work::personal::requests::plans) fn clarify_alias(
+    call: &Call<'_>,
+) -> Result<Option<Preview>> {
+    if !create(call) || !call.secretary() {
+        return Ok(None);
+    }
+    let mut stmt = call
+        .db
+        .prepare("SELECT project,uid FROM project_instances ORDER BY project")?;
+    let live = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let requested = call.args["project"].as_str().unwrap_or_default();
+    if !requested.is_empty()
+        && intent::names_project(call.turn, requested)
+        && manager::initials(requested).is_some()
+    {
+        return Ok(None);
+    }
+    for alias in live
+        .iter()
+        .filter_map(|(name, _)| manager::initials(name))
+        .filter(|s| manager::qualified(call.turn, s))
+    {
+        let candidates = live
+            .iter()
+            .filter(|(name, _)| {
+                manager::initials(name).as_ref() == Some(&alias)
+                    || name.to_lowercase().contains(&alias)
+            })
+            .collect::<Vec<_>>();
+        if candidates.len() < 2
+            || (intent::names_project(call.turn, requested)
+                && !candidates.iter().any(|(name, _)| requested == name))
+        {
+            continue;
+        }
+        for (name, _) in &candidates {
+            if chosen(call.db, call.turn, name)? {
+                return Ok((!requested.is_empty() && requested != name)
+                    .then_some(Preview::Unavailable("outside_dispatch_items")));
+            }
+        }
+        let choices = candidates.iter().map(|(name, _)| name.clone()).collect();
+        let objects = candidates
+            .iter()
+            .map(|(name, uid)| json!({"project":name,"instance":uid}))
+            .collect();
+        let question = super::super::super::build_paged_question(
+            "Which project? · 请选择本次指代的项目",
+            choices,
+            Some(objects),
+            0,
+            false,
+        )?;
+        return Ok(Some(Preview::Clarify(question)));
+    }
+    Ok(None)
+}
+
+/// A shared clause may reach a Manager only if the same frozen instruction
+/// names both projects as deliverables and the Manager can handle both.
+pub(in crate::store::work::personal::requests::plans) fn joint_brief(
+    db: &Connection,
+    effect: &Value,
+    policy: &Value,
+    other: &str,
+) -> Result<bool> {
+    let key = &effect["dispatch_item"];
+    let (Some(source), Some(uid)) = (key["source"].as_str(), policy["projects"][other].as_str())
+    else {
+        return Ok(false);
+    };
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dispatch_items a JOIN dispatch_items b
+        ON a.source=b.source AND a.constraints_json->>'clause'=b.constraints_json->>'clause' JOIN project_instances p ON p.uid=b.uid
+        WHERE a.source=? AND a.slot=? AND b.uid=? AND p.project=?)",
+        params![source, key["slot"].as_i64(), uid, other],
+        |r| r.get(0),
+    )?)
+}
+
+fn separate(text: &str) -> bool {
+    any(
+        text,
+        &[
+            "分别",
+            "各自",
+            "各做",
+            "各一",
+            "各交",
+            "各出",
+            "独立",
+            "separately",
+            " each",
+            "independent ",
+            "separate ",
+        ],
+    )
+}
+
+fn quantity(before: &str) -> Option<usize> {
+    let text = before.trim_end();
+    let last = text
+        .rsplit_once(|c: char| !c.is_ascii_alphanumeric())
+        .map_or(text, |(_, v)| v);
+    let value = match last {
+        "two" => 2,
+        "three" => 3,
+        "four" => 4,
+        "five" => 5,
+        "six" => 6,
+        "seven" => 7,
+        "eight" => 8,
+        "nine" => 9,
+        "ten" => 10,
+        "" => {
+            let (_, num) = text
+                .rsplit_once(|c: char| !"一二两三四五六七八九十".contains(c))
+                .unwrap_or(("", text));
+            let digit = |s: &str| {
+                ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
+                    .iter()
+                    .position(|&v| v == s)
+                    .map(|n| n + 1)
+                    .or((s == "两").then_some(2))
+            };
+            if text.strip_suffix(num)?.ends_with('第') {
+                return None;
+            }
+            if let Some((tens, ones)) = num.split_once('十') {
+                let t = if tens.is_empty() { 1 } else { digit(tens)? };
+                let o = if ones.is_empty() { 0 } else { digit(ones)? };
+                t * 10 + o
+            } else {
+                digit(num)?
+            }
+        }
+        _ => {
+            if text.strip_suffix(last)?.ends_with('第') {
+                return None;
+            }
+            last.parse().ok()?
+        }
+    };
+    (value > 1).then_some(value)
+}
+
+// Require a result unit or a distributive group ("one version each").
+// A number of paths, tests, tools or hosts never multiplies the work.
+fn variants(text: &str) -> usize {
+    let text = intent::split_quoted_spans(text)
+        .0
+        .to_lowercase()
+        .replace("分别", "各自");
+    for clause in text.split(['，', ',', '；', ';', '。', '\n']) {
+        if any(
+            clause,
+            &[
+                "不用",
+                "不需要",
+                "不要",
+                "别做",
+                "not ",
+                "instead of",
+                "no need",
+            ],
+        ) {
+            continue;
+        }
+        let clause = clause
+            .replace("独立的", "")
+            .replace("独立", "")
+            .replace("同名的", "")
+            .replace("同名", "")
+            .replace(" separate ", " ")
+            .replace(" independent ", " ")
+            .replace(" identical ", " ");
+        for unit in [
+            "版",
+            "项任务",
+            "个任务",
+            "个目标",
+            "项成果",
+            "份成果",
+            "个成果",
+            "张工单",
+            "项需求",
+            "versions",
+            "variants",
+            "deliverables",
+            "tasks",
+            "goals",
+            "组",
+            "个小组",
+            "支团队",
+            "teams",
+        ] {
+            for (idx, _) in clause.match_indices(unit) {
+                let (before, after) = clause.split_at(idx);
+                if matches!(unit, "组" | "个小组" | "支团队" | "teams")
+                    && !any(
+                        after,
+                        &[
+                            "各做一版",
+                            "各出一版",
+                            "各交一版",
+                            "one each",
+                            "one version each",
+                        ],
+                    )
+                {
+                    continue;
+                }
+                // Compatibility versions describe the subject of the task.
+                // A number attached to an existing product or API is not
+                // the number of outcomes the user asked us to deliver.
+                if unit == "版" && after.starts_with("版本")
+                    || matches!(unit, "versions" | "variants")
+                        && (any(
+                            before,
+                            &[
+                                "support ",
+                                "supports ",
+                                "supporting ",
+                                "compatible ",
+                                "compatibility ",
+                                "with ",
+                                "for ",
+                                "across ",
+                                "existing ",
+                                "available ",
+                                "target ",
+                            ],
+                        ) || after.starts_with("versions of the api"))
+                {
+                    continue;
+                }
+                if let Some(value) = quantity(before) {
+                    return value;
+                }
+            }
+        }
+    }
+    1
+}
+
+fn dependency(text: &str) -> bool {
+    any(
+        text,
+        &[
+            "然后",
+            "再给",
+            "接下来",
+            "完成后",
+            "做完后",
+            "验收后",
+            "在此基础上",
+            "前一项",
+            "after the first",
+            "once complete",
+            "then ",
+        ],
+    )
+}
+
+fn reference(text: &str) -> bool {
+    let s = text.trim_start();
+    [
+        "参考",
+        "参照",
+        "类似",
+        "对照",
+        "比如",
+        "例如",
+        "不涉及",
+        "仿照",
+        "like ",
+        "based on ",
+        "refer to ",
+        "as in ",
+        "for example ",
+    ]
+    .iter()
+    .any(|prefix| s.starts_with(prefix))
+}
+
+struct Named {
+    project: String,
+    uid: String,
+    start: usize,
+}
+
+fn listed(evidence: &str) -> Option<Vec<&str>> {
+    let (heading, body) = evidence.split_once([':', '：'])?;
+    let heading = intent::split_quoted_spans(heading).0.to_lowercase();
+    if !separate(&heading)
+        || !any(
+            &heading,
+            &[
+                "成果",
+                "目标",
+                "任务",
+                "需求",
+                "deliverables",
+                "goals",
+                "tasks",
+            ],
+        )
+    {
+        return None;
+    }
+    let items = body
+        .split([';', '；', '\n'])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>();
+    (items.len() > 1
+        && items
+            .iter()
+            .all(|v| !intent::split_quoted_spans(v).0.trim().is_empty()))
+    .then_some(items)
+}
+
+fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
+    let mut list = Vec::new();
+    let unquoted = intent::split_quoted_spans(original).0.to_lowercase();
+    let mut global_read_only = false;
+    let mut global_hold = false;
+    for clause in unquoted.split(['，', ',', '；', ';', '。', '！', '!', '\n']) {
+        if any(
+            clause,
+            &[
+                "所有", "都", "两项", "全部", "全程", "一律", "均", "both ", "all ", "neither ",
+                "every ",
+            ],
+        ) || !named
+            .iter()
+            .any(|part| intent::contains_target_token(clause, &part.project))
+            && !any(clause, &["项目", "工程", "project "])
+        {
+            let part = json!({"prompt":clause});
+            global_read_only |= intent::investigation::read_only(&part);
+            global_hold |= intent::turn_holds_execution(&part);
+        }
+    }
+    for (index, current) in named.iter().enumerate() {
+        let end = named[index + 1..]
+            .iter()
+            .find(|p| p.start > current.start)
+            .map(|p| p.start)
+            .unwrap_or(original.len());
+        let evidence = original[current.start..end].trim();
+        let part = json!({"prompt":evidence});
+        let previous =
+            original[..current.start].trim_end_matches(['，', ',', '；', ';', '。', '\n', ' ']);
+        let linked = dependency(&intent::split_quoted_spans(evidence).0.to_lowercase())
+            || ["完成后", "做完后", "验收后"]
+                .iter()
+                .any(|ending| previous.ends_with(ending));
+        let shared = named.iter().filter(|p| p.start == current.start).count() > 1;
+        let entries = (!shared).then(|| listed(evidence)).flatten();
+        let count = if shared {
+            1
+        } else {
+            entries
+                .as_ref()
+                .map_or_else(|| variants(evidence), Vec::len)
+        };
+        list.try_reserve(count)
+            .map_err(|_| Error::Request("dispatch_items_too_large".into()))?;
+        for n in 0..count {
+            let evidence = entries.as_ref().map_or(evidence, |v| v[n]);
+            let slot = list.len() as u64;
+            let mut constraints = json!({"project":current.project, "clause":current.start,
+                "hold":intent::turn_holds_execution(&part) || global_hold,
+                "read_only":intent::investigation::read_only(&part) || global_read_only});
+            if slot > 0 && linked {
+                constraints["after"] = json!(slot - 1);
+            }
+            if count > 1 {
+                constraints["variant"] = json!(n + 1);
+            }
+            list.push(FrozenItem {
+                uid: current.uid.clone(),
+                slot,
+                evidence: evidence.into(),
+                constraints,
+            });
+        }
+    }
+    Ok(list)
+}
+
+/// Resolve all named, independent projects up front. A single project with
+/// an ambiguous abbreviation is resolved by the existing project picker.
+/// Never turn a quoted or negated project mention into an extra slot.
+pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<FrozenItem>> {
+    let original = field(call.turn, "text")?;
+    let prompt = field(call.turn, "prompt")?;
+    let (outer, _) = intent::split_quoted_spans(prompt);
+    let lower = outer.to_lowercase();
+    let distributive = separate(&lower);
+    let mut named = Vec::new();
+    let mut stmt = call
+        .db
+        .prepare("SELECT project,uid FROM project_instances")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let project: String = row.get(0)?;
+        if !manager::named_project(call.db, call.turn, &project, &json!({"level":2}))? {
+            continue;
+        }
+        let picked = chosen(call.db, call.turn, &project)?
+            .then(|| manager::initials(&project))
+            .flatten();
+        let mut seen = false;
+        let mut start = 0;
+        for clause in original.split_inclusive(['，', ',', '；', ';', '。', '！', '!', '\n']) {
+            let plain = prompt_text(clause)?;
+            let fragment = json!({"prompt":plain});
+            let visible = intent::split_quoted_spans(&plain).0.to_lowercase();
+            let part = visible.trim_start();
+            // A repeated target is an additional item only under an explicit
+            // distributive instruction. References, negations and verification
+            // of the first result are not additional independent assignments.
+            let repeated = distributive
+                && !any(
+                    part,
+                    &["do not ", "don't ", "not for ", "不要", "不用", "别给"],
+                )
+                && ![
+                    "并验证",
+                    "并测试",
+                    "以及测试",
+                    "and verify ",
+                    "and test ",
+                    "verify it ",
+                ]
+                .iter()
+                .any(|word| part.starts_with(word));
+            let alias = picked
+                .as_deref()
+                .filter(|abbr| manager::qualified(&fragment, abbr));
+            if (!seen || repeated)
+                && !reference(part)
+                && (alias.is_some()
+                    || manager::named_project(call.db, &fragment, &project, &json!({"level":2}))?)
+            {
+                let offset = visible
+                    .find(&project.to_lowercase())
+                    .or_else(|| alias.and_then(|abbr| visible.find(abbr)))
+                    .unwrap_or(0);
+                named.push((
+                    offset,
+                    Named {
+                        project: project.clone(),
+                        uid: row.get(1)?,
+                        start,
+                    },
+                ));
+                seen = true;
+            }
+            start += clause.len();
+        }
+    }
+    named.sort_by_key(|(order, n)| (n.start, *order));
+    // Two project names in one undivided clause are not evidence of two
+    // deliveries by themselves. Pick only the resolved reference.
+    if !distributive
+        && named
+            .windows(2)
+            .any(|pair| pair[0].1.start == pair[1].1.start)
+    {
+        named.retain(|(_, n)| n.uid == uid);
+    }
+    if named.is_empty() {
+        named.push((
+            0,
+            Named {
+                project: name.into(),
+                uid: uid.into(),
+                start: 0,
+            },
+        ));
+    }
+    let first = named[0].1.start;
+    for (_, item) in named.iter_mut().take_while(|(_, n)| n.start == first) {
+        item.start = 0;
+    }
+    let projects = named.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
+    parts(original, &projects)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acceptance_steps_do_not_multiply_deliverables() {
+        for text in [
+            "请实现并测试这个功能",
+            "开发一版并补两项测试",
+            "Implement and test the feature",
+            "别做两版",
+            "做第二版",
+            "不要参考“给团队做两版”",
+        ] {
+            assert_eq!(variants(text), 1, "{text}");
+        }
+        assert_eq!(
+            listed("请分别做这些目标：导出；导入").unwrap(),
+            ["导出", "导入"]
+        );
+        assert!(listed("验收条件：开发；测试").is_none());
+        assert_eq!(variants("请交付 12 份独立成果"), 12);
+        assert_eq!(variants("请交付十一份成果"), 11);
+        for text in [
+            "分别交给甲乙两组各做一版",
+            "同名的两项独立成果",
+            "Two independent versions please",
+            "2 versions",
+        ] {
+            assert_eq!(variants(text), 2, "{text}");
+        }
+    }
+}
