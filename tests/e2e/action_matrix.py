@@ -19,6 +19,7 @@ import tempfile
 import time
 from unittest.mock import patch
 
+from autonomy_matrix import BASELINE, revision
 from roadmap_lab import Lab, REPO
 from terminal_lab import Terminal
 
@@ -90,12 +91,15 @@ def scenario(case, binary, report):
     path = Path(__file__).with_name(case + ".py")
     with patch.object(Terminal, "keys", review), patch.object(Lab, "serve", service), patch.object(sys, "argv", [str(path)]):
         runpy.run_path(str(path), run_name="__main__")
+    report.write_text(json.dumps(distinct_checks(rows)))
+
+
+def distinct_checks(rows):
     # Do not combine an unconfirmed review and a different completed operation.
     pairs = {(code, tool, selector, "both") for code, tool, selector, check, key in rows
              if check == "replay" and (code, tool, selector, "review", key) in rows
              and (code, tool, selector, "deny_replay", key) in rows}
-    distinct = {row[:-1] for row in rows} | pairs
-    report.write_text(json.dumps(sorted(distinct, key=str)))
+    return sorted({row[:-1] for row in rows} | pairs, key=str)
 
 
 def tmux(root, *args):
@@ -183,7 +187,10 @@ def main():
     selection = p.add_mutually_exclusive_group()
     selection.add_argument("--cases", choices=CASES + EXTRA_CASES, nargs="+", default=CASES)
     selection.add_argument("--full", action="store_true", help="also check communication and staffing parity")
+    selection.add_argument("--case", choices=("V26",), help="run the full M71 compatibility matrix")
     args = p.parse_args()
+    if args.case == "V26":
+        args.full = True
     if args.full:
         args.cases = CASES + EXTRA_CASES
     for case in args.cases:
@@ -224,6 +231,7 @@ def compare_operations(complete, retired):
 
 def collect(args):
     args.report.mkdir(mode=0o700, parents=True)
+    candidate = revision()
     binary = build()
     retired = retired_selectors(binary)
     complete, failures = {}, []
@@ -251,7 +259,10 @@ def collect(args):
         print("MISSING", ", ".join(missing))
         failures.append("M71 mapping")
     print(f"{len(mapping) - len(missing)}/{len(mapping)} original operations verified")
-    summary = dict(cases=complete, failures=failures, paired=sorted(paired), operations=mapping,
+    if revision() != candidate:
+        failures.append("working tree changed during matrix")
+    summary = dict(case="V26", baseline=BASELINE, **candidate, full=args.full,
+                   cases=complete, failures=failures, paired=sorted(paired), operations=mapping,
                    retired=sorted(retired), missing=missing)
     (args.report / "summary.json").write_text(json.dumps(summary, indent=2))
     if failures or not complete:

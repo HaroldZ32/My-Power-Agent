@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 
+from action_matrix import compare_operations, distinct_checks
 from autonomy_lab import Gate, HostTrace, abort_write
 from autonomy_matrix import COUNTS, main, metrics
 from harness_profiles import endpoint
@@ -140,6 +141,25 @@ class AutonomyFixtures(unittest.TestCase):
             persistent.with_name("rollout-link.jsonl").symlink_to(persistent)
             for _ in range(2):
                 self.assertEqual(usage.capture(), dict(sessions=2, usage_increases=2, incomplete_records=0))
+
+    def test_compatibility_requires_the_same_operation_and_receipt(self):
+        key = ("O25.manager_appointment", "chat_assignment", "appoint")
+        rows = {(*key, "review", "a"), (*key, "deny_replay", "b"), (*key, "replay", "a")}
+        retired = {"chat_goal.run", "chat_order.grant_stop", "chat_order.grant_pause"}
+        def check():
+            return compare_operations({"assignment_chat": distinct_checks(rows)}, retired)
+        mapping = check()
+        self.assertEqual(len(mapping), 108)
+        self.assertFalse(mapping["chat_assignment.appoint"]["passed"])
+        rows.add((*key, "deny_replay", "a"))
+        rows.add(("O01.create_goal", "chat_goal", "create", "direct", "d"))
+        mapping = check()
+        self.assertTrue(mapping["chat_assignment.appoint"]["passed"])
+        self.assertTrue(mapping["chat_goal.create"]["passed"])
+        self.assertFalse(mapping["chat_order.create"]["passed"])
+        self.assertTrue(mapping["chat_goal.run"]["passed"])
+        rows.add(("old", "chat_goal", "run", "direct", "e"))
+        self.assertFalse(check()["chat_goal.run"]["passed"])
 
     def test_failed_runs_and_untrusted_metrics(self):
         for malformed in ({"roots": -1}, {"runs": False}, {"token": "leak"}, {"intervals": [[2, 1]]}):
