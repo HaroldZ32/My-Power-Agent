@@ -104,6 +104,43 @@ fn overview_hot_page_does_not_read_boards_or_grow_with_unopened_projects() {
 }
 
 #[test]
+fn waiting_delivery_count_follows_the_original_project_and_clears_after_approval() {
+    let mut s = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+    sample(&mut s, 2, 1);
+    let uid = knowledge::uid(&s.db, "proj-001").unwrap();
+    let page = || read(&s.db, &json!({"view":"projects","filter":"decisions"})).unwrap();
+    assert_eq!(page()["items"], json!([]));
+    s.db.execute(
+        "INSERT INTO delivery_orders(uid,id,state,method,body,created_ms)
+        VALUES(?1,'D-1','WAITING_APPROVAL','directory','{}',1),
+              (?1,'D-2','WAITING_APPROVAL','archive','{}',2),
+              (?1,'D-3','SUCCEEDED','directory','{}',3)",
+        [&uid],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let p = page();
+        assert_eq!(p["items"].as_array().unwrap().len(), 1);
+        let row = &p["items"][0];
+        assert_eq!(row["instance"], uid);
+        assert_eq!(row["pending_deliveries"], 2);
+        assert_eq!(row["decisions"], 2);
+    }
+    s.db.execute(
+        "UPDATE delivery_orders SET state='QUEUED' WHERE id='D-1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(page()["items"][0]["pending_deliveries"], 1);
+    s.db.execute(
+        "UPDATE delivery_orders SET state='CANCELLED' WHERE id='D-2'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(page()["items"], json!([]));
+}
+
+#[test]
 fn overview_invalidates_ready_owners_across_projects() {
     let mut s = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
     sample(&mut s, 4, 1);

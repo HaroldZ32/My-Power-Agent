@@ -1215,6 +1215,9 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             }
             .into()
         }
+        // Navigation can restore a saved App without a new work event.
+        // Keep the session's watch authoritative, including an empty inbox.
+        app.personal.ready = reviews.borrow_and_update().clone();
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         listener.drawn(app).await;
@@ -1226,10 +1229,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             None => tokio::select! {
                 input=read_input(app)=>input?,
                 _=listener.changed()=>Input::Redraw,
-                Ok(())=reviews.changed()=>{
-                    app.personal.ready = reviews.borrow_and_update().clone();
-                    Input::Redraw
-                }
+                Ok(())=reviews.changed()=>Input::Redraw
             },
         };
         if matches!(

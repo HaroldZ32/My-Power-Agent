@@ -252,7 +252,11 @@ fn batch(
             let counts = &stats[&row.uid];
             let (mut summary, sources, deadline) =
                 rebuild(db, row, counts.pending, counts.latest, &mut dependencies)?;
-            summary["pending_deliveries"] = json!(counts.deliveries);
+            // As with the phase counts, omit empty buckets. Projects without
+            // a pending delivery keep the existing summary and cache shape.
+            if counts.deliveries > 0 {
+                summary["pending_deliveries"] = json!(counts.deliveries);
+            }
             updates.push(json!([summary, sources, deadline]));
             row.summary = Some(summary);
         }

@@ -53,7 +53,7 @@ pub(super) struct Thread {
     pub reading: reading::Viewport,
     pub next: Option<i64>,
     pub pending: Vec<Value>,
-    pub ready: Vec<Value>,
+    pub ready: handoff::Notices,
     handoff: Option<handoff::Review>,
     pub other_pending: Vec<Value>,
     pub panel: Option<requests::Panel>,

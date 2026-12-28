@@ -1,10 +1,12 @@
 //! A local, read-only notification on the secretary's home screen. No order
 //! text is sent to the chat host. Opening a review pins the existing evidence.
 use super::*;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::watch, time::timeout};
 
 const STALE: &str = "Review changed · 请重新核对当前版本";
+pub(in crate::console) type Notices = Arc<Vec<Value>>;
 
 async fn summaries(client: &AdminClient) -> Result<Vec<Value>> {
     let mut req =
@@ -29,7 +31,7 @@ async fn summaries(client: &AdminClient) -> Result<Vec<Value>> {
     }
 }
 
-async fn connected(client: &AdminClient, tx: &watch::Sender<Vec<Value>>) -> Result<()> {
+async fn connected(client: &AdminClient, tx: &watch::Sender<Notices>) -> Result<()> {
     // Subscribe first, then resnapshot. A reconnect also covers missed events.
     let mut stream = timeout(Duration::from_secs(5), client.subscribe_work_updates())
         .await
@@ -39,10 +41,10 @@ async fn connected(client: &AdminClient, tx: &watch::Sender<Vec<Value>>) -> Resu
             .await
             .map_err(|_| STALE)??;
         tx.send_if_modified(|old| {
-            if current == *old {
+            if current == **old {
                 return false;
             }
-            *old = current;
+            *old = Arc::new(current);
             true
         });
         if stream.next_event().await?.is_none() {
@@ -60,8 +62,8 @@ async fn connected(client: &AdminClient, tx: &watch::Sender<Vec<Value>>) -> Resu
     }
 }
 
-pub(in crate::console) fn listen() -> watch::Receiver<Vec<Value>> {
-    let (tx, rx) = watch::channel(Vec::new());
+pub(in crate::console) fn listen() -> watch::Receiver<Notices> {
+    let (tx, rx) = watch::channel(Notices::default());
     let Ok(opts) = options() else {
         return rx;
     };
@@ -80,7 +82,7 @@ pub(in crate::console) fn listen() -> watch::Receiver<Vec<Value>> {
                     let _ = connected(&client, &tx).await;
                     tx.send_if_modified(|old| {
                         if old.is_empty() {return false;}
-                        old.clear();
+                        *old = Notices::default();
                         true
                     });
                     tokio::time::sleep(Duration::from_secs(4)).await;
