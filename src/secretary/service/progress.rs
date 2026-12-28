@@ -24,6 +24,16 @@ impl Progress {
             ] {
                 fields.remove(key);
             }
+            // Live discovery stamps every source, even when a probe fails.
+            // Only discard observation times on the copy used for comparison.
+            if let Some(sources) = fields
+                .get_mut("discoverable_models")
+                .and_then(Value::as_array_mut)
+            {
+                for source in sources.iter_mut().filter_map(Value::as_object_mut) {
+                    source.remove("observed_ms");
+                }
+            }
         }
         let digest = sha256_bytes(&json!([tool, args, data]).to_string());
         if self.recent.len() == MAX_PERIOD * REPEATS {
@@ -52,6 +62,44 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_refresh_ignores_probe_times_but_keeps_changes_and_failures() {
+        let mut progress = Progress::default();
+        let args = json!({"view":"models","refresh":true});
+        let response = |i: usize, version: usize, model: &str, reason: &str| {
+            json!({
+                "topic":"models","state":"verified","observed_ms":i,"version":version,
+                "discoverable_models":[
+                    {"alias":"desk","harness":"pi","available":true,"observed_ms":i,"models":[{"id":model}]},
+                    {"alias":"other","harness":"dsh","available":false,"observed_ms":i+1,"reason":reason,"models":[]}
+                ]
+            })
+        };
+        for i in 0..REPEATS {
+            assert!(!progress.observe(
+                &json!("chat_lookup"),
+                &args,
+                &mut response(i, i, "first", "timeout")
+            ));
+        }
+        for (model, reason) in [
+            ("first", "timeout"),
+            ("second", "timeout"),
+            ("second", "unavailable"),
+        ] {
+            for i in 0..REPEATS - 1 {
+                let mut r = response(i, REPEATS, model, reason);
+                assert!(!progress.observe(&json!("chat_lookup"), &args, &mut r));
+                assert_eq!(r["discoverable_models"][1]["observed_ms"], i + 1);
+            }
+        }
+        assert!(progress.observe(
+            &json!("chat_lookup"),
+            &args,
+            &mut response(REPEATS, REPEATS, "second", "unavailable")
+        ));
+    }
 
     #[test]
     fn repeated_live_reads_and_errors_but_not_changed_results_or_pages_stop() {

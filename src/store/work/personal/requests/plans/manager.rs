@@ -279,6 +279,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     // The manager must never silently replace people specified by the
     // user or convert an explicit mixed hire into a transfer.
     let direct = direct
+        || (c.tool == "chat_order" && !args["owner"].is_null())
         || (c.tool == "chat_staffing"
             && (args["mode"] == "mixed"
                 || !entries(&args["people"]).is_empty()

@@ -127,7 +127,7 @@ def run(lab):
                                   acceptance="No duplicate rows")
             api.tool = "chat_order"
             send(api, tty, "导出先拆一步，安排个人测重试。", project="a", action="create",
-                 parent=approved["result"]["goal"], owner="SECRETARY-INVENTED",
+                 parent=approved["result"]["goal"],
                  outcome="SECRETARY-INVENTED", scope="secretary scope", acceptance="secretary acceptance")
             gate = pending(lab, tty)
             parent = gate["effect"]["context"]["selected_order"]
@@ -449,6 +449,28 @@ def project_mandate(lab):
             tty.wait("已拒绝")
             assert len(lab.board()["seats"]) == 3 and manager.checked == 3
             print("New identities require a complete human review", flush=True)
+
+            # With no secretary_selection flag, an explicit owner must
+            # still be preserved even if the manager would choose someone else.
+            lab.write("a", action="publish", id=order["id"])
+            api.tool = "chat_order"
+            manager.advice = dict(owner="8534", outcome="Another task", scope="Reports", acceptance="OK")
+            send(api, tty, "给 a 拆一个子单，指派给 " + MEMBER, action="create", project="a",
+                 parent=order["id"], owner=MEMBER, outcome="Check CSV", scope="Report", acceptance="OK")
+            plan = pending(lab, tty)
+            assert plan["effect"]["input"]["owner"] == MEMBER and manager.checked == 3
+            assert plan["revision"] == 1 and len(lab.board()["orders"]) == 1
+            approve(lab, api, tty, plan)
+            child, = [x for x in lab.board()["orders"] if x.get("parent") == order["id"]]
+            assert child["owner"] == MEMBER
+            send(api, tty, "把 a 的子单改派给 8534", action="reassign", project="a",
+                 order=child["id"], owner="8534", note="QA")
+            plan = pending(lab, tty)
+            assert plan["effect"]["input"]["owner"] == "8534" and manager.checked == 3
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            assert next(x for x in lab.board()["orders"] if x["id"] == child["id"])["owner"] == MEMBER
+            print("Explicit order owners stay in one reviewed plan on create and reassign", flush=True)
 
 
 if __name__ == "__main__":

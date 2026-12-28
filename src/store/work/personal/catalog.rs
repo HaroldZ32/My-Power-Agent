@@ -456,7 +456,7 @@ pub fn personal_chat_tools(
                     "include_held":{"type":"boolean"},
                     "include_awaiting_approval":{"type":"boolean"},
                     "parent":{"type":"string","maxLength":256},
-                    "owner":{"type":"string","maxLength":256},
+                    "owner":{"type":"string","maxLength":256,"description":"Supply the specified owner for direct human review. Omit to let the appointed manager select a team member."},
                     "outcome":{"type":"string","maxLength":2048},
                     "scope":{"type":"string","maxLength":2048},
                     "acceptance":{"type":"string","maxLength":4096},
