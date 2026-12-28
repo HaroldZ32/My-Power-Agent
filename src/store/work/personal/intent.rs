@@ -143,6 +143,9 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "组队",
         "组个",
         "组一个",
+        "安排",
+        "开工",
+        "交付",
         "删",
         "取消",
         "清空",
@@ -166,10 +169,13 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "清队列",
         "清掉",
     ];
+    // Accept short retractions (先别组, 别拉团队). Single characters such as
+    // 组 in 项目组 are not action verbs elsewhere in the lookahead window.
+    let starts_team_action = |tail: &str| tail.trim_start().starts_with(['组', '搭', '拉', '做']);
     for p in ZH_NEG_PREFIXES {
         if let Some(pos) = clause.find(p) {
             let tail = &clause[pos + p.len()..];
-            if tail.is_empty() || has_any(tail, ZH_MUTATION_VERBS) {
+            if tail.is_empty() || starts_team_action(tail) || has_any(tail, ZH_MUTATION_VERBS) {
                 return true;
             }
         }
@@ -186,7 +192,7 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
                 let after = &clause[abs + neg.len()..];
                 // Check within the next few chars for a mutation predicate.
                 let window: String = after.chars().take(6).collect();
-                if has_any(&window, ZH_MUTATION_VERBS) {
+                if starts_team_action(after) || has_any(&window, ZH_MUTATION_VERBS) {
                     return true;
                 }
             }
@@ -547,9 +553,23 @@ fn has_deliberative_terms(text: &str) -> bool {
     )
 }
 
-// Recognize an imperative to form a team for an existing project. A
-// reference to a project group (项目组) alone does not delegate staffing.
+// A staffing instruction or a concrete assignment to an existing team
+// qualifies. Merely referring to the project group (项目组) does not.
 fn project_team_request(subject: &str) -> bool {
+    if let Some(assignment) = subject.strip_prefix('让') {
+        let Some((actor, work)) = assignment.split_once('把') else {
+            return false;
+        };
+        return ["负责人", "团队", "小组"]
+            .iter()
+            .any(|role| actor.trim_end().ends_with(role))
+            && ["安排好", "做好", "做完", "完成", "交付"]
+                .iter()
+                .any(|action| {
+                    work.strip_suffix(action)
+                        .is_some_and(|task| !task.trim().is_empty())
+                });
+    }
     let Some(target) = subject.strip_prefix(['给', '为', '替']) else {
         return false;
     };
@@ -1692,6 +1712,40 @@ mod tests {
     }
 
     #[test]
+    fn existing_team_can_take_a_brief_without_mistaking_questions_or_holds_for_work() {
+        for text in [
+            "让 reports 的负责人带现有团队把开发和独立测试安排好，尽量别让我来回操作。",
+            "不要让我重复操作，请让报表小组把导出做完。",
+            "让项目负责人把测试做好，不用让我多次操作。",
+        ] {
+            assert_eq!(
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":text}),
+                    "chat_goal",
+                    &json!({"action":"create","project":"reports","dispatch":"run","max_calls":5}),
+                    Some("reports")
+                ),
+                None,
+                "{text}"
+            );
+        }
+        for text in [
+            "让负责人把进度给我看看，尽量别让我来回操作。",
+            "让负责人把开发安排好了吗，尽量别让我来回操作。",
+            "假如让团队把开发做完，尽量别让我来回操作。",
+            "让现有团队把开发做好，先不要操作，尽量别让我来回操作。",
+            "让负责人把测试安排好，先别办，尽量别让我来回操作。",
+            "让报表团队把测试做好，暂时别安排，尽量别让我来回操作。",
+            "让报表团队把测试做好，先别做，尽量别让我来回操作。",
+        ] {
+            assert!(
+                classify_utterance(text).disposition.blocks_write_proposal(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn project_staffing_can_include_an_effort_preference_without_losing_a_hold() {
         for text in [
             "给 reports 项目组个团队把开发和独立测试安排好，细节你们定，尽量别让我来回操作。",
@@ -1718,6 +1772,10 @@ mod tests {
         for text in [
             "给报表项目组个团队，先别办，尽量别让我来回操作。",
             "给报表项目组个团队，先别组队，尽量别让我来回操作。",
+            "给 reports 项目组个团队，先别组，尽量别让我来回操作。",
+            "给报表项目搭个团队，先别搭，尽量别让我来回操作。",
+            "给报表工程拉个团队，先别拉团队，尽量别让我来回操作。",
+            "给报表工程拉个小组，别拉，尽量别让我来回操作。",
             "尽量别让我来回操作，给报表项目组队，暂时别组个新团队。",
             "如果给报表项目组个团队，别让我来回操作。",
             "给报表项目组个团队，能不能做到，尽量别让我来回操作。",
