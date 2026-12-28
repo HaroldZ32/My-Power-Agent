@@ -144,7 +144,6 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "组个",
         "组一个",
         "安排",
-        "开工",
         "交付",
         "删",
         "取消",
@@ -573,43 +572,43 @@ fn project_team_request(subject: &str) -> bool {
     let Some(target) = subject.strip_prefix(['给', '为', '替']) else {
         return false;
     };
+    // The project name itself may contain either noun (项目管理项目).
+    let target = target.trim_start();
     ["项目", "工程"].iter().any(|kind| {
-        let Some((project, task)) = target.split_once(kind) else {
-            return false;
-        };
-        if project.trim().is_empty() {
-            return false;
-        }
-        let task = task.trim_start();
-        if task == "组队" {
-            return true;
-        }
-        let team = if let Some(object) = task.strip_prefix("组建") {
-            object
-                .strip_prefix("一个")
-                .or_else(|| object.strip_prefix('个'))
-                .unwrap_or(object)
-        } else if let Some(object) = task.strip_prefix(['组', '搭', '拉']) {
-            // A bare 组 may belong to the project name, as in 项目组团队.
-            let Some(team) = object
-                .strip_prefix("一个")
-                .or_else(|| object.strip_prefix('个'))
-            else {
-                return false;
-            };
-            team
-        } else {
-            return false;
-        };
-        ["团队", "小组", "队伍"].iter().any(|noun| {
-            team.strip_prefix(noun).is_some_and(|tail| {
-                tail.is_empty()
-                    || ["把", "来", "负责", "做", "去"]
-                        .iter()
-                        .any(|verb| tail.starts_with(verb))
-            })
-        })
+        target
+            .match_indices(kind)
+            .any(|(at, noun)| at > 0 && requests_staffing(target[at + noun.len()..].trim_start()))
     })
+}
+
+fn requests_staffing(task: &str) -> bool {
+    let action_follows = |tail: &str| {
+        let tail = tail.trim_start();
+        tail.is_empty()
+            || ["把", "来", "负责", "做", "去"]
+                .iter()
+                .any(|verb| tail.starts_with(verb))
+    };
+    if let Some(tail) = task.strip_prefix("组队") {
+        return action_follows(tail);
+    }
+    fn strip_counter(s: &str) -> Option<&str> {
+        s.strip_prefix("一个").or_else(|| s.strip_prefix('个'))
+    }
+    // A bare 组 may belong to a noun, as in 项目组团队.
+    let Some(team) = task
+        .strip_prefix("组建")
+        .map(|s| strip_counter(s).unwrap_or(s))
+        .or_else(|| {
+            task.strip_prefix(['组', '搭', '拉'])
+                .and_then(strip_counter)
+        })
+    else {
+        return false;
+    };
+    ["团队", "小组", "队伍"]
+        .iter()
+        .any(|noun| team.strip_prefix(noun).is_some_and(action_follows))
 }
 
 pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
@@ -1713,6 +1712,18 @@ mod tests {
 
     #[test]
     fn existing_team_can_take_a_brief_without_mistaking_questions_or_holds_for_work() {
+        // A run hold is scoped to execution. Keep the draft available.
+        let turn = json!({"prompt":"让现有团队把测试做好，先别开工，尽量别让我来回操作。"});
+        let propose = |dispatch: &str| {
+            check_turn_allows_tool_proposal(
+                &turn,
+                "chat_goal",
+                &json!({"action":"create","project":"reports","dispatch":dispatch}),
+                Some("reports"),
+            )
+        };
+        assert_eq!(propose("register"), None);
+        assert_eq!(propose("run"), Some(TurnDisposition::ExplicitHold));
         for text in [
             "让 reports 的负责人带现有团队把开发和独立测试安排好，尽量别让我来回操作。",
             "不要让我重复操作，请让报表小组把导出做完。",
@@ -1749,6 +1760,10 @@ mod tests {
     fn project_staffing_can_include_an_effort_preference_without_losing_a_hold() {
         for text in [
             "给 reports 项目组个团队把开发和独立测试安排好，细节你们定，尽量别让我来回操作。",
+            "给 reports 项目组队把开发和独立测试安排好，尽量别让我来回操作。",
+            "给项目管理项目组个团队，尽量别让我来回操作。",
+            "给数据工程工程组队负责测试，不用让我反复操作。",
+            "给工程管理工程搭个团队来做好项目测试，尽量别让我来回操作。",
             "请为报表工程组建一个小组，不要让我重复操作。",
             "不用让我反复操作，帮我给导出项目组队。",
         ] {
@@ -1774,6 +1789,9 @@ mod tests {
             "给报表项目组个团队，先别组队，尽量别让我来回操作。",
             "给 reports 项目组个团队，先别组，尽量别让我来回操作。",
             "给报表项目搭个团队，先别搭，尽量别让我来回操作。",
+            "给报表项目组个团队，先别组团队，尽量别让我来回操作。",
+            "给报表项目搭个团队，先别搭个团队，尽量别让我来回操作。",
+            "给报表项目拉个团队，先别拉个团队，尽量别让我来回操作。",
             "给报表工程拉个团队，先别拉团队，尽量别让我来回操作。",
             "给报表工程拉个小组，别拉，尽量别让我来回操作。",
             "尽量别让我来回操作，给报表项目组队，暂时别组个新团队。",
