@@ -67,13 +67,13 @@ pub(super) fn owner(
     b: &Board,
     previous: Option<&str>,
 ) -> PlanCheck<Option<Value>> {
-    let mut members = assignment::roster(call.db, Some(b))?;
-    members.retain(|v| v["role"] == "member" && v["id"].as_str() != previous);
+    let roster = assignment::roster(call.db, Some(b))?;
     let text = intent::split_quoted_spans(field(call.turn, "prompt")?)
         .0
         .to_lowercase();
-    let names = members
+    let names = roster
         .iter()
+        .filter(|v| v["role"] == "member" && v["id"].as_str() != previous)
         .filter(|v| {
             ["id", "name"]
                 .iter()
@@ -84,7 +84,21 @@ pub(super) fn owner(
         })
         .collect::<Vec<_>>();
     let requested = if let Some(value) = call.args["owner"].as_str() {
-        match assignment::select_for_turn(call.db, call.turn, &members, value, Some((name, uid)))? {
+        // The picker may supply “Name #id”. Verify the immutable identity
+        // against the full roster before checking subtask eligibility.
+        let selector = value
+            .rsplit_once('#')
+            .map(|(_, id)| id.trim())
+            .filter(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+            .unwrap_or(value);
+        match assignment::select_for_turn(call.db, call.turn, &roster, selector, Some((name, uid)))?
+        {
+            Ok((selected, None)) if selected["role"] == "leader" => {
+                return Ok(Err(Preview::Unavailable("subtask_owner_cannot_be_leader")))
+            }
+            Ok((selected, None)) if selected["id"].as_str() == previous => {
+                return Ok(Err(Preview::Unavailable("already_assigned_to_owner")))
+            }
             Ok((selected, None)) => Some(selected),
             Ok(_) => return Ok(Err(Preview::Unavailable("assignment_changed"))),
             Err(clarify) => return Ok(Err(clarify)),
