@@ -15,7 +15,12 @@ def state(lab, ids):
     assert not b["active_runs"] and not b["automatic"]
     assert not lab.work(action="grant.list", expected_instance=b["instance"])["grants"]
     fields = ("outcome", "scope", "acceptance", "owner", "state", "hold", "version", "write_paths")
-    return b["version"], [[o.get(k) for k in fields] for o in b["orders"]]
+    rows = [[o.get(k) for k in fields] for o in b["orders"]]
+    # The two isolated projects allocate independent IDs. Verify the exact
+    # title in each project before comparing the two snapshots.
+    assert rows[1][0] == f"Investigate · {ids[0]}"
+    rows[1][0] = "Investigate · <first order>"
+    return b["version"], rows
 
 
 def exercise(home):
