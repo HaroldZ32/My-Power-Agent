@@ -1,5 +1,6 @@
 //! A fresh restricted host per management turn. Its bearer and startup nonce
 //! live only until the turn ends, including cancellation of the caller.
+mod deadline;
 mod native;
 mod progress;
 use super::*;
@@ -10,10 +11,12 @@ use crate::orchestrator::{
     HostExecutionMode, HostFactory, HostRole, ServiceRole, SessionSpec,
 };
 use crate::store::{mint_random_hex, sha256_bytes};
+use deadline::Window;
 use std::{
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 #[derive(Clone)]
 struct Scope {
@@ -23,7 +26,7 @@ struct Scope {
     harness: HarnessKind,
     nonce: Option<TokenDigest>,
     identified: bool,
-    expires: Instant,
+    window: tokio::sync::watch::Sender<Window>,
     version: Value,
     context: Arc<Value>,
     delegation: Option<String>,
@@ -44,9 +47,12 @@ pub(crate) struct Lease {
 }
 impl Lease {
     pub(crate) fn identified(&self) -> bool {
-        self.services
-            .lookup(&self.key)
-            .is_some_and(|s| s.identified && s.nonce.is_none() && s.expires > Instant::now())
+        self.services.lookup(&self.key).is_some_and(|s| {
+            s.identified
+                && s.nonce.is_none()
+                && s.stop.borrow().is_none()
+                && s.expires() > Instant::now()
+        })
     }
 }
 impl Drop for Lease {
@@ -86,7 +92,7 @@ impl Services {
                 harness,
                 nonce: Some(sha256_bytes(&nonce)),
                 identified: false,
-                expires: Instant::now() + lifetime,
+                window: Window::fixed(lifetime),
                 version: Value::Null,
                 context: Arc::new(json!({"run":run})),
                 delegation: None,
@@ -167,8 +173,9 @@ impl Services {
         }
     }
     pub(super) fn live(&self, token: &TokenDigest) -> bool {
-        self.lookup(token)
-            .is_some_and(|s| s.nonce.is_none() && s.expires > Instant::now())
+        self.lookup(token).is_some_and(|s| {
+            s.nonce.is_none() && s.stop.borrow().is_none() && s.expires() > Instant::now()
+        })
     }
     pub(crate) fn verify(
         &self,
@@ -185,7 +192,8 @@ impl Services {
             || project.is_some_and(|p| !p.is_empty())
             || role.is_some_and(|r| r != "captain")
             || harness.is_some_and(|h| !h.eq_ignore_ascii_case(scope.harness.as_str()))
-            || Instant::now() >= scope.expires
+            || scope.stop.borrow().is_some()
+            || Instant::now() >= scope.expires()
         {
             return Some(Err(invalid("invalid_session_nonce")));
         }
@@ -212,7 +220,7 @@ impl ControlPlaneHandle {
         if scope.role != ServiceRole::Meeting
             || scope.agent != agent
             || scope.nonce.is_some()
-            || Instant::now() >= scope.expires
+            || Instant::now() >= scope.expires()
         {
             return Some(denied());
         }
@@ -268,7 +276,11 @@ impl ControlPlaneHandle {
     ) -> Option<Value> {
         let scope = self.services.lookup(token)?;
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
-        if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
+        if scope.agent != agent
+            || scope.nonce.is_some()
+            || scope.stop.borrow().is_some()
+            || Instant::now() >= scope.expires()
+        {
             return Some(denied());
         }
         if let Some(key) = scope.context["personal_turn"]
@@ -301,6 +313,9 @@ impl ControlPlaneHandle {
             } else {
                 Value::Null
             };
+            if !self.services.live(token) {
+                return Some(denied());
+            }
             let args = Value::Object(args);
             let mut call = json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":&args,"platform":platform});
             if scope.context["personal_attempt"].is_number() {
@@ -313,16 +328,19 @@ impl ControlPlaneHandle {
                     }
                 }
             }
+            call["monitor"] = json!(scope.role == ServiceRole::Secretary);
             let result = self.personal_tool_call(token, call).await;
             if !self.services.live(token) {
                 return Some(denied());
             }
-            if result.is_err() && scope.role == ServiceRole::Secretary {
-                let _ = self
-                    .secretary_store(json!({"action":"personal.activity","request_id":key,
+            let failed = if result.is_err() && scope.role == ServiceRole::Secretary {
+                self.secretary_store(json!({"action":"personal.activity","request_id":key,
                     "attempt":scope.context["personal_attempt"],"failed":true}))
-                    .await;
-            }
+                    .await
+                    .ok()
+            } else {
+                None
+            };
             let mut output = result.unwrap_or_else(|e| {
                 let mut err = json!({"ok":false,"error":e.code()});
                 if e.code() == "chat_page_changed" {
@@ -333,20 +351,32 @@ impl ControlPlaneHandle {
                 }
                 err
             });
+            let signal = output
+                .as_object_mut()
+                .and_then(|v| v.remove("_monitor"))
+                .or(failed)
+                .unwrap_or_default();
             if output["state"] == "waiting" || output["hard_stop_loop"] == true {
-                // Business decisions outlive the bounded provider session, and
-                // runaway identical no-progress loops stop immediately.
                 scope.stop.send_replace(Some("service_interrupted"));
-            } else if scope.role == ServiceRole::Secretary
-                && scope
+            } else if scope.role == ServiceRole::Secretary && signal["advanced"] == true {
+                // The mailbox validated identity, seat, grants and attempt
+                // inside the transaction that recorded this new fact.
+                if self.services.advance(token).is_err() {
+                    return Some(denied());
+                }
+                if let Ok(mut recent) = scope.progress.lock() {
+                    *recent = progress::Progress::default();
+                }
+            } else if scope.role == ServiceRole::Secretary {
+                let cycle = scope
                     .progress
                     .lock()
-                    .is_ok_and(|mut p| p.observe(&req["op"], &args, &mut output))
-            {
-                scope.stop.send_replace(Some("secretary_no_progress_loop"));
-            } else {
-                self.event_bus().personal_event(json!({"request_id":key}));
+                    .is_ok_and(|mut p| p.observe(&req["op"], &args, &mut output));
+                if progress::correct(&signal, &mut output) || cycle {
+                    scope.stop.send_replace(Some("secretary_no_progress_loop"));
+                }
             }
+            self.event_bus().personal_event(json!({"request_id":key}));
             return Some(output);
         }
         if req["op"] == "secretary_team" {
@@ -646,6 +676,8 @@ impl ControlPlaneHandle {
         } else {
             None
         };
+        let window = Window::fixed(Duration::from_secs(120));
+        let clock = window.subscribe();
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
         let manager_review = context["reviewed_manager_request"].clone();
@@ -669,7 +701,7 @@ impl ControlPlaneHandle {
                     harness,
                     nonce: Some(sha256_bytes(&nonce)),
                     identified: false,
-                    expires: Instant::now() + Duration::from_secs(120),
+                    window,
                     version: status["version"].clone(),
                     context: Arc::new(context),
                     delegation,
@@ -686,6 +718,8 @@ impl ControlPlaneHandle {
         let mut rx = host.subscribe_events();
         let unavailable =
             || ControlError::Conflict(format!("{name}_{}_host_unavailable", harness.as_str()));
+        let monitored = (role == ServiceRole::Secretary && personal.is_string())
+            || (role == ServiceRole::Manager && manager_review.is_string());
         let turn = async {
             let info = host.start_host(&config).await.map_err(|_| unavailable())?;
             if info.mode != HostExecutionMode::Multiplexed {
@@ -742,6 +776,9 @@ impl ControlPlaneHandle {
                     return Err(invalid("manager_request_expired"));
                 }
             }
+            if monitored {
+                self.services.advance(&key)?;
+            }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
             if !preserve_turn_seat && (opened.is_ok() || probe.is_some_and(|p| p.observed())) {
@@ -773,17 +810,22 @@ impl ControlPlaneHandle {
             })?;
             let mut next_activity = Instant::now();
             loop {
-                match rx.recv().await.map_err(|_| unavailable())? {
+                let event = rx.recv().await.map_err(|_| unavailable())?;
+                if role == ServiceRole::Secretary
+                    && personal.is_string()
+                    && Instant::now() >= next_activity
+                    && matches!(&event,HostEvent::Delta {session_id,..} | HostEvent::Heartbeat {session_id,..} if *session_id == sid)
+                {
+                    next_activity = Instant::now() + Duration::from_secs(15);
+                    let _ = self
+                        .secretary_store(json!({"action":"personal.activity","request_id":personal,
+                        "attempt":turn_attempt}))
+                        .await;
+                }
+                match event {
                     HostEvent::Delta { session_id, text }
                         if session_id == sid && personal.is_string() && !text.is_empty() =>
                     {
-                        if role == ServiceRole::Secretary && Instant::now() >= next_activity {
-                            next_activity = Instant::now() + Duration::from_secs(15);
-                            let _ = self
-                                .secretary_store(json!({"action":"personal.activity",
-                                "request_id":personal,"attempt":turn_attempt}))
-                                .await;
-                        }
                         self.event_bus()
                             .personal_event(json!({"request_id":personal,"text":text}));
                     }
@@ -818,6 +860,34 @@ impl ControlPlaneHandle {
                 }
             }
         };
+        let probe = || async {
+            if !host.is_alive() {
+                return Err(unavailable());
+            }
+            if personal.is_string() {
+                self.secretary_store(json!({"action":"personal.live","request_id":personal,
+                    "attempt":turn_attempt}))
+                    .await?;
+                self.event_bus()
+                    .personal_event(json!({"request_id":personal,"slow":true}));
+            } else {
+                let current = resolve_role().await?;
+                if current["appointment"] != *appointment {
+                    return Err(invalid("appointment_changed"));
+                }
+                let request = self
+                    .secretary_store(json!({"action":"personal.request","id":manager_review}))
+                    .await?;
+                if request["state"] != "executing"
+                    || request["expires_ms"].as_i64().unwrap_or(0) <= crate::orchestrator::now_ms()
+                {
+                    return Err(invalid("manager_request_expired"));
+                }
+                self.event_bus()
+                    .personal_event(json!({"request_id":request["turn"],"slow":true}));
+            }
+            Ok(())
+        };
         let outcome = tokio::select! {
             biased;
             _=interrupted.changed()=>Err(ControlError::Conflict(interrupted.borrow().unwrap_or("service_interrupted").into())),
@@ -827,7 +897,8 @@ impl ControlPlaneHandle {
                 }
                 std::future::pending::<()>().await
             }=>Err(unavailable()),
-            response=tokio::time::timeout(Duration::from_secs(120),turn)=>response.unwrap_or_else(|_|Err(ControlError::Conflict("service_timeout".into()))),
+            reason=deadline::monitor(clock,probe)=>Err(reason),
+            response=turn=>response,
         };
         drop(binding);
         drop(lease);

@@ -59,9 +59,57 @@ impl Progress {
     }
 }
 
+// A correction concerns this result only. The next call may supply a
+// missing fact, read a receipt or submit a proposal.
+pub(super) fn correct(signal: &Value, result: &mut Value) -> bool {
+    let stage = signal["stage"].as_str();
+    if matches!(stage, Some("remind" | "correct" | "rebuild")) && result.is_object() {
+        result["loop_warning"] = json!(true);
+        result["progress_stage"] = signal["stage"].clone();
+        result["progress_hint"] = json!("No new business facts. Reuse the last verified evidence if still authorized. Check the missing requirement or receipt, correct the invalid input, propose the next authorized change, or report the exact blocker. Never ask for a 'continue' message.");
+        if matches!(stage, Some("correct" | "rebuild"))
+            && result["state"] == "verified"
+            && result["reference_call_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        {
+            // Keep a previously issued reference. Do not echo a cached body
+            // or present the current (suppressed) call as an earlier result.
+            let reference = result["reference_call_id"].clone();
+            *result = json!({"state":"no_new_information","no_new_information":true,
+                "loop_warning":true,"progress_stage":signal["stage"],"progress_hint":result["progress_hint"],
+                "call_id":result["call_id"],"reference_call_id":reference});
+        }
+    }
+    stage == Some("rebuild")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_withholds_duplicates_and_leaves_new_work_available() {
+        let mut repeated =
+            json!({"state":"verified","orders":["private"],"reference_call_id":"read"});
+        assert!(!correct(&json!({"stage":"remind"}), &mut repeated));
+        assert_eq!(repeated["loop_warning"], true);
+        assert!(!correct(&json!({"stage":"correct"}), &mut repeated));
+        assert_eq!(repeated["reference_call_id"], "read");
+        assert!(repeated["orders"].is_null());
+        let mut live = json!({"state":"verified","discoverable_models":["current"]});
+        assert!(!correct(&json!({"stage":"correct"}), &mut live));
+        assert_eq!(live["loop_warning"], true);
+        assert_eq!(live["discoverable_models"][0], "current");
+        assert!(live.get("reference_call_id").is_none());
+        let mut error = json!({"error":"invalid_goal_fields"});
+        assert!(!correct(&json!({"stage":"correct"}), &mut error));
+        assert_eq!(error["error"], "invalid_goal_fields");
+        assert!(correct(&json!({"stage":"rebuild"}), &mut error));
+        let mut done = json!({"state":"waiting"});
+        assert!(!correct(&json!({"stage":"observing"}), &mut done));
+        assert_eq!(done, json!({"state":"waiting"}));
+    }
 
     #[test]
     fn model_refresh_ignores_probe_times_but_keeps_changes_and_failures() {

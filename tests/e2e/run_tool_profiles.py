@@ -33,7 +33,10 @@ class RunTools(Model):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(reply.encode())))
         self.end_headers()
-        self.wfile.write(reply.encode())
+        self.write_events(reply.encode())
+
+    def write_events(self, reply):
+        self.wfile.write(reply)
 
     @staticmethod
     def route(api, req):

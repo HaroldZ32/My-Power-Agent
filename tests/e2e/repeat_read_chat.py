@@ -53,7 +53,7 @@ def run():
                     return "chat_lookup", dict(project="alpha", view="progress")
 
                 if state["mode"] == "runaway":
-                    # Infinite identical loop: platform must stop after repeat_count >= 5!
+                    # Infinite identical loop: the host gets a reminder, then a correction and a bounded stop.
                     return "chat_lookup", dict(project="alpha", view="progress")
 
                 return "IDLE"
@@ -196,13 +196,13 @@ def run():
                     and v["items"][-1]["status"] in ("done", "interrupted"),
                     timeout=35,
                 )
-                tty.wait("已停止重复循环", timeout=15)
+                tty.wait("已停止循环", timeout=15)
                 t4 = turns(lab)["items"][-1]
                 t4_unique_calls = {c["call_id"] for c in t4["calls"]}
                 assert t4["status"] == "interrupted", t4
-                assert t4.get("reason") == "lookup_no_progress_loop", t4
+                assert t4.get("reason") == "secretary_no_progress_loop", t4
                 assert t4["starts"] == 2, t4
-                assert len(t4_unique_calls) == 6, t4["calls"]
+                assert 6 <= len(t4_unique_calls) <= 9, t4["calls"]
                 metrics["runaway_stop"] = dict(
                     model_requests=api.posts - posts_before,
                     host_starts=t4["starts"],

@@ -6253,7 +6253,7 @@ mod tests {
     }
 
     #[test]
-    fn b5_v1_same_continuation_reuse_reference_only_loop_stop_and_scope_invalidation() {
+    fn b5_v1_same_continuation_reference_only_correction_and_scope_invalidation() {
         let mut s = store();
         team(&mut s, "alpha");
         s.execute_control(ControlCommand::CreateProject {
@@ -6331,7 +6331,7 @@ mod tests {
 
         // 1. Single-use grant ("once") on alpha progress: 1st call prompts permission once;
         // in resumed round 1, calls 2..=5 return reference-only reuse without replaying lines
-        // or prompting again; 6th identical no-progress call stops the loop!
+        // or prompting again. A correction leaves a different scope available.
         reviewed_begin(db, &message(db, "v1-once-5x")).unwrap();
         let r0 = launch_round(db, "v1-once-5x", Some(0)).unwrap();
         assert_eq!(r0["starts"], 1);
@@ -6390,37 +6390,31 @@ mod tests {
             }
         }
         // Other project (beta) has zero extra permission under alpha's single-use grant!
-        // Before stopping loop, verify 6th identical call triggers loop_stopped and blocks 7th call.
-        let stop6 = requests::tool(
+        // A repeated read must not block a different scope or bypass
+        // the single-use permission. The host can still ask for beta.
+        for _ in 0..2 {
+            let repeated = requests::tool(
+                db, &json!({"request_id":"v1-once-5x","actor":actor,"attempt":2,
+                  "tool":"chat_lookup","args":{"project":"alpha","view":"progress"},"monitor":true})
+            ).unwrap();
+            assert_eq!(repeated["_monitor"]["stage"], "correct");
+            assert_eq!(repeated["reference_call_id"], orig_call_id);
+            assert!(!repeated.to_string().contains("ALPHA-SECRET-ORDER-1"));
+        }
+        let different = requests::tool(
             db,
-            &json!({
-                "request_id":"v1-once-5x","actor":actor,"attempt":2,"tool":"chat_lookup",
-                "args":{"project":"alpha","view":"progress"}
-            }),
+            &json!({"request_id":"v1-once-5x","actor":actor,"attempt":2,
+            "tool":"chat_lookup","args":{"project":"beta","view":"progress"}}),
         )
         .unwrap();
-        assert_eq!(stop6["state"], "loop_stopped");
-        assert_eq!(stop6["hard_stop_loop"], true);
-        assert_eq!(stop6["reason"], "lookup_no_progress_loop");
-        assert_eq!(
-            requests::tool(
-                db,
-                &json!({
-                    "request_id":"v1-once-5x","actor":actor,"attempt":2,"tool":"chat_lookup",
-                    "args":{"project":"alpha","view":"progress"}
-                }),
-            )
-            .unwrap_err()
-            .code(),
-            "lookup_no_progress_loop"
-        );
+        assert_eq!(different["state"], "waiting");
         let ended = finish(
             db,
             &json!({"request_id":"v1-once-5x","attempt":2,"reason":"service_interrupted"}),
         )
         .unwrap();
-        assert_eq!(ended["status"], "interrupted");
-        assert_eq!(ended["reason"], "lookup_no_progress_loop");
+        assert_eq!(ended["status"], "waiting");
+        requests::decide(db,&json!({"decision":"cancel","id":different["request"],"revision":different["revision"]})).unwrap();
 
         // 2. New turn ("换轮"): prior turn's allowed_once must NOT carry over; must prompt again!
         // Also test Cancel ("取消"): cancelling the prompt leaves status=interrupted, reason=cancelled,

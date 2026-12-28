@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 
 from chat_budget import limit
 from harness_profiles import REPO, endpoint, login
@@ -193,7 +194,20 @@ def recovery(lab, api):
         print(api.kind, "choice, refusal, budget stop and one scoped continuation verified", api.posts, "posts")
 
 
-def exercise(home, kind):
+class SlowDiscovery(PersonalTools):
+    """Delay only the first tool call. AGY also sends a background request without tools."""
+
+    def write_events(self, reply):
+        api = self.server
+        if api.phase == "discovery" and b"call_mcp_tool" in reply and b"whoami" in reply:
+            api.attempts = getattr(api, "attempts", 0) + 1
+            start = time.monotonic()
+            time.sleep(121)
+            api.waited = time.monotonic() - start
+        self.wfile.write(reply)
+
+
+def exercise(home, kind, slow=False):
     lab = Lab(home, review_reads=True)
     binary = shutil.which(kind)
     assert binary
@@ -205,7 +219,7 @@ def exercise(home, kind):
 
     with contextlib.ExitStack() as stack:
         api = lab.apis["local"] = stack.enter_context(endpoint(kind, 0))
-        api.RequestHandlerClass = PersonalTools
+        api.RequestHandlerClass = SlowDiscovery if slow else PersonalTools
         api.script, api.required, api.phase = respond, "whoami", "discovery"
         folder = home / "source"
         login(folder, api)
@@ -220,8 +234,11 @@ def exercise(home, kind):
             tty.keys("Enter")
             turn = lab.until(lambda: lab.api("secretary", action="personal.list"),
                              lambda v: v["items"] and v["items"][-1]["status"] in ("interrupted", "done"),
-                             timeout=115)["items"][-1]
+                             timeout=200 if slow else 115)["items"][-1]
             assert turn["status"] == "done", api.error or turn.get("reason")
+            if slow:
+                assert getattr(api, "waited", 0) >= 121 and api.attempts == turn["starts"] == 1, (api.posts, turn["starts"])
+                print(kind, "first authenticated tool at", int(api.waited), "s, one host, no retry", flush=True)
             tty.wait("IDENTITY-VERIFIED")
             assert api.checked == 1 and api.discovered == set(PERSONAL_TOOLS), (api.checked, api.discovered)
             print(kind, "personal tool discovery", sorted(api.discovered), "verified secretary whoami", api.posts, "posts")
@@ -237,6 +254,9 @@ if __name__ == "__main__":
         raise SystemExit("personal_hosts requires enabled assertions")
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=["pi", "codex", "dsh", "agy"])
+    parser.add_argument("--slow", action="store_true", help="delay the first tool by 121 seconds")
     args = parser.parse_args()
+    if args.slow and args.kind != "agy":
+        parser.error("--slow requires agy")
     with tempfile.TemporaryDirectory(prefix="mpa-private-") as root:
-        exercise(Path(root), args.kind)
+        exercise(Path(root), args.kind, args.slow)
