@@ -151,7 +151,7 @@ On Linux the installer drains a changed, locally managed daemon, verifies a priv
 
 </details>
 
-### 1. Try Without an AI Account (Zero Cost)
+### 1. Try Without an AI Account
 
 You can explore the entire review and approval workflow with **no AI client, account, model calls, or project changes**:
 
@@ -266,7 +266,7 @@ See the [M50–M56 verification report](docs/acceptance-m50-m56.zh-CN.md) for te
 When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 - **Settings → Profiles and batch changes** lets you [select seats and preview a model change](docs/workflows.md#模型实例和团队批次). A busy seat switches after its current Run finishes. Resident hosts and service roles have separate confirmations.
-- **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Press Enter on a model field to pick an ID, `d` to refresh or `e` to enter it manually. Use `Q` for a quick LLM test, `T` to test the selected service with its current settings and `s` to save. Tests can incur charges.
+- **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Press Enter on a model field to pick an ID, `d` to refresh or `e` to enter it manually. Use `Q` for a quick LLM test, `T` to test the selected service with its current settings and `s` to save. Tests send a sample to the configured service.
 - **Meetings** let the team resolve technical issues. Open a goal in `/tasks` and choose **Review in project** for its actions. Use `/meeting` or an authorized paired device to [follow the discussion](docs/meetings.zh-CN.md). You can decide product questions without attending the technical discussion.
 
 ### Run a project queue
@@ -306,7 +306,7 @@ The secretary can propose shared tracking, briefing rules, project access change
 ### Inbox, Secretary & Team
 
 - Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
-- **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
+- **`/ask`** sends your question to the configured host. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
 - In the `/project` workbench for an on-demand team with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or allow it for this terminal session with the same project and configuration. Use `/local` to revoke the session permission. Keep sensitive data out of the input box.
 - **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
@@ -357,7 +357,7 @@ My-Power-Agent provides end-to-end isolation and durability from project intake 
 
 ## MemOS Persistent Memory & Shared Knowledge Base
 
-Inspired by [MemTensor/MemOS](https://github.com/MemTensor/MemOS), the daemon runs a local persistent memory engine with strict per-Agent physical isolation and a shared knowledge base. Run **`mpa memory`** to configure providers, **`mpa memory status`** to inspect model call counts, and **`mpa memory test`** to probe enabled services (optional; model calls may incur charges).
+Inspired by [MemTensor/MemOS](https://github.com/MemTensor/MemOS), the daemon runs a local persistent memory engine with strict per-Agent physical isolation and a shared knowledge base. Run **`mpa memory`** to configure providers, **`mpa memory status`** to inspect model call counts, and **`mpa memory test`** to probe enabled services (optional, sends sample data).
 
 ### Storage Precedence & Layout
 

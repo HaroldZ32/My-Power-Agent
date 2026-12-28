@@ -155,8 +155,8 @@ async fn open(add: bool) -> Result<()> {
             if tools.is_empty() {
                 println!("{}", no_tool());
             } else {
-                println!("{}", tr("Choose a signed-in AI client for the leader and member. This does not start tasks.",
-                    "请选择已登录的 AI 客户端，组建负责人和成员两人团队。这一步不会启动任务。"));
+                println!("{}", tr("Choose a signed-in AI client for the leader and member. New assignments may start when the team is ready.",
+                    "请选择已登录的 AI 客户端，组建负责人和成员两人团队。团队就绪后可以领取新交办。"));
                 for (i, tool) in tools.iter().enumerate() {
                     println!("  {}  {}", i + 1, tool.as_str());
                 }
@@ -175,7 +175,7 @@ async fn open(add: bool) -> Result<()> {
                 println!(
                     "{}",
                     tr(
-                        "Auto-run stays on after you quit. Choose 2 to stop it.",
+                        "The team can claim new work after you quit. Choose 2 to pause claims.",
                         "退出后仍会自动执行。选 2 可停止领取新任务。"
                     )
                 );
@@ -260,8 +260,8 @@ async fn action(client: &AdminClient, name: &str, board: &mut Value, choice: &st
                 println!(
                     "{}",
                     tr(
-                        "Task queued. Check the queue, then choose 2 to start.",
-                        "已加入队列。核对任务后，选 2 开始执行。"
+                        "Task recorded. The project is paused. Choose 2 to resume new claims.",
+                        "已登记。项目已暂停领取，选 2 可恢复领取。"
                     )
                 );
             }

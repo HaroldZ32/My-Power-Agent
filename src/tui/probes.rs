@@ -633,7 +633,7 @@ impl App {
                     .await
             });
             self.set_status(
-                "Testing enabled models on an older service. Charges may apply.",
+                "Testing enabled models on an older service with sample data.",
                 false,
             );
             return;
@@ -669,7 +669,7 @@ impl App {
         }
         if selected {
             self.set_status(
-                "Synthetic test only. Charges may apply. Esc cancels pending requests.",
+                "Sending synthetic input. Esc cancels pending requests.",
                 false,
             )
         } else {
@@ -687,7 +687,7 @@ impl App {
         if !self.probes.confirm_quick {
             self.probes.confirm_quick = true;
             self.set_status(
-                "Q again sends a fixed sample (64 output tokens). Charges may apply. Esc cancels.",
+                "Q again sends a fixed sample (64 output tokens). Esc cancels.",
                 false,
             );
             return;
@@ -717,7 +717,7 @@ impl App {
             KeyCode::Esc => {
                 self.probes.cancel();
                 self.set_status(
-                    "Cancelled pending requests. Sent tests may still incur charges.",
+                    "Cancelled pending requests. Sent tests may still finish.",
                     false,
                 )
             }
@@ -830,13 +830,13 @@ impl App {
         }
         if self.supports("llm_budget_v1") && active == Some(Llm) {
             lines.push(Line::from(
-                "Q Quick · T Configured · t Enabled · charges may apply",
+                "Q Quick · T Configured · t Enabled · sends sample data",
             ));
             if !self.probes.quick_note.is_empty() {
                 lines.push(Line::from(self.probes.quick_note.clone()));
             }
         } else {
-            lines.push(Line::from("T Test current · t Enabled · may incur charges"));
+            lines.push(Line::from("T Test current · t Enabled · sends sample data"));
         }
         lines.push(Line::from(format!(
             "d Refresh · / Search · a Auto {} · Esc Cancel",

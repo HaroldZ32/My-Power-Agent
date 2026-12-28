@@ -88,7 +88,7 @@ Ctrl+E for manual entry. If a highlighted ID disappears, choose again.
 A missing list says nothing about inference support. Use
 `mpa --lang zh memory` for Chinese picker hints.
 
-**Tests may incur charges.** Press `T` for the selected service, even if
+**Tests send sample data to the configured service.** Press `T` for the selected service, even if
 disabled, or `t` for enabled drafts. Each receives one synthetic request.
 Esc cancels pending requests, though a provider may have already received
 the sample. Edits invalidate the affected test. Only `s` validates and saves
@@ -202,7 +202,7 @@ to `POST /api/v1/config/test`.
 With `llm_budget_v1`, **Q** on an LLM field asks for confirmation before
 sending a 64-token sample (`target: "quick_llm"`). **T** uses the configured
 settings. Quick and configured results are separate and expire on edits.
-Both can incur charges. Saving and listing do not submit a sample.
+Both send a sample to the configured service. Saving and listing do not submit a sample.
 
 Positive integer `max_input_tokens`, `context_window` and `max_output_tokens`
 in a catalog row appear under `limits` with `source: "model_list"`. A name
@@ -236,17 +236,21 @@ by `job` and page with `offset`. Each row reports the source IDs, ordinal,
 revision and state. Completed business results remain in the private agent
 database. An identical operation reuses them. Planned batches were never sent.
 Failed or unknown batches require review. A timeout or process interruption can
-mean a charge already occurred. Check provider records before releasing a retry.
+leave a submission without a local result. Check the original request and
+provider records before releasing a retry.
 
-To allow a later attempt, send the following to the same endpoint by local UDS,
+After reconciling the previous attempt, check for the capability
+`llm_batch_reconciliation_v1`. Send the following to the endpoint by local UDS,
 using the observed job, ordinal and revision, and a fresh request ID.
 
     {"action":"release_retry","job":"...","ordinal":1,"revision":3,
-     "request_id":"operator-confirmed-1","accept_possible_charge":true}
+     "request_id":"operator-confirmed-1","reconciled":true}
 
 This releases one batch for the next execution and returns a receipt. It sends
 no request itself. An active attempt cannot be released. Replay the same
-confirmation with the same request ID. Changed parameters conflict.
+confirmation with the same request ID. Changed parameters conflict. Requests
+using the retired billing flag can only read a matching historical receipt.
+For a new release, update the client and verify the original batch first.
 
 ### Per-Agent L1 / L2 / L3 Memories, Conversations, Tasks & Skills
 

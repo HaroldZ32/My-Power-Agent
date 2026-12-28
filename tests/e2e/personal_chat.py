@@ -1,4 +1,4 @@
-"""V2–V3. A delayed real Pi host, independent drafts and explicit chat billing."""
+"""V2–V3. A delayed real Pi host, independent drafts and explicit chat receipts."""
 import contextlib
 from pathlib import Path
 import tempfile

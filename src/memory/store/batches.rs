@@ -131,9 +131,6 @@ impl AgentMemoryStore {
             .as_i64()
             .filter(|v| *v >= 0)
             .ok_or_else(invalid)?;
-        if req["accept_possible_charge"] != true {
-            return Err(invalid());
-        }
         let tx = self.db.transaction()?;
         let digest = sha256_hex(&json!([job, ordinal, rev]).to_string());
         let replay: Option<String> = tx
@@ -148,6 +145,16 @@ impl AgentMemoryStore {
                 return Err(MemoryError::Conflict("request_id_conflict".into()));
             }
         } else {
+            // A prior receipt can be read after upgrading. Only a decision
+            // about the observed batch may reopen an uncertain attempt.
+            if req.get("accept_possible_charge").is_some() {
+                return Err(MemoryError::Invalid(
+                    "upgrade_client_confirm_batch_reconciliation".into(),
+                ));
+            }
+            if req["reconciled"] != true {
+                return Err(invalid());
+            }
             if tx.execute(
                 "UPDATE llm_batches SET state='planned',revision=revision+1,updated_ms=?
                 WHERE job=? AND ordinal=? AND revision=? AND state IN ('unknown','failed')",

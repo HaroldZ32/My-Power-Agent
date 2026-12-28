@@ -76,8 +76,18 @@ async fn restart_after_truncation_preserves_coverage_and_requires_explicit_retry
     assert_eq!(seen.lock().unwrap().len(), 2);
     let mut retry = json!({"action":"release_retry","job":step["job"],"ordinal":1,"revision":step["revision"],"request_id":"confirmed"});
     assert!(client.release_llm_batch("1", retry.clone()).await.is_err());
-    retry["accept_possible_charge"] = true.into();
+    let mut old = retry.clone();
+    old["accept_possible_charge"] = true.into();
+    assert!(client
+        .release_llm_batch("1", old.clone())
+        .await
+        .unwrap_err()
+        .contains("upgrade_client_confirm_batch_reconciliation"));
+    assert_eq!(client.llm_batches("1", 0).await.unwrap(), rows);
+    retry["reconciled"] = true.into();
     let ack = client.release_llm_batch("1", retry.clone()).await.unwrap();
+    assert_eq!(client.release_llm_batch("1", old).await.unwrap(), ack);
+    assert_eq!(seen.lock().unwrap().len(), 2);
     assert_eq!(
         client.release_llm_batch("1", retry.clone()).await.unwrap(),
         ack
@@ -189,7 +199,7 @@ async fn killed_during_a_paid_step_is_unknown_even_if_the_task_grows() {
     let row = &page["batches"][0];
     assert_eq!(row["state"], "unknown");
     let retry = json!({"action":"release_retry","request_id":"reviewed","job":row["job"],
-        "ordinal":0,"revision":row["revision"],"accept_possible_charge":true});
+        "ordinal":0,"revision":row["revision"],"reconciled":true});
     assert!(client
         .release_llm_batch("1", retry)
         .await
@@ -262,7 +272,7 @@ async fn rejected_distillation_is_retryable_before_any_source_is_consumed() {
         f.start(true);
         assert_eq!(f.call("1", request.clone())["ok"], false);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), step);
-        client.release_llm_batch("1",json!({"action":"release_retry","job":batch["job"],"ordinal":0,"revision":batch["revision"],"request_id":format!("retry-{step}"),"accept_possible_charge":true})).await.unwrap();
+        client.release_llm_batch("1",json!({"action":"release_retry","job":batch["job"],"ordinal":0,"revision":batch["revision"],"request_id":format!("retry-{step}"),"reconciled":true})).await.unwrap();
     }
     let done = f.call("1", request);
     assert_eq!(done["ok"], true, "{done}");

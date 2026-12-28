@@ -151,7 +151,7 @@ Linux 安装器会在托管服务程序变化时等待工单收尾、核验备�
 
 </details>
 
-### 1. 无需 AI 账号先体验（零费用）
+### 1. 无需 AI 账号先体验
 
 以下两种方式都不会调用模型或改动你的真实项目：
 
@@ -269,7 +269,7 @@ mpa init --snapshot-store my-app ~/projects/my-app
 从旧版本升级请先完成[存储检查](docs/storage-preflight.zh-CN.md)。
 
 - 在「配置 → 实例与批量配置」[多选席位并预览变更](docs/workflows.md#模型实例和团队批次)。忙碌成员等当前 Run 收尾后切换。常驻成员与服务角色分别确认。
-- 在「配置 → 记忆与检索」[查找和试调模型](docs/memory-api.md#discover-and-test-before-saving)。模型栏按 Enter 选模型，`d` 刷新，`e` 手填。LLM 可按 `Q` 快速测试。`T` 用当前配置单测所选服务，`s` 保存。试调可能产生费用。
+- 在「配置 → 记忆与检索」[查找和试调模型](docs/memory-api.md#discover-and-test-before-saving)。模型栏按 Enter 选模型，`d` 刷新，`e` 手填。LLM 可按 `Q` 快速测试。`T` 用当前配置单测所选服务，`s` 保存。试调会把样例发给所选服务。
 - 团队可以自行召开技术会。在 `/tasks` 打开目标，选「在工程中核对」查看操作。用 `/meeting` 或有权设备[跟进讨论](docs/meetings.zh-CN.md)。遇到产品方向冲突时，可只回答需要你决定的议题。
 
 ### 按工程运行队列
@@ -309,7 +309,7 @@ mpa init --snapshot-store my-app ~/projects/my-app
 ### 收件箱、秘书与团队
 
 - 在 **`/inbox`** 选中待答请示，按 `Enter` 回复常驻负责人。文字回复不会授予 Git 权限。验收工单请用 `/tasks`。
-- **`/ask`** 会调用配置的宿主，可能产生费用。处理待决提案时用 `Enter` 选择批准或拒绝，核对操作后按 `Y`。若提示 `stale_work_version`，刷新后重新发起。
+- **`/ask`** 会把问题发给已配置的宿主。处理待决提案时用 `Enter` 选择批准或拒绝，核对操作后按 `Y`。若提示 `stale_work_version`，刷新后重新发起。
 - 用 `/project` 打开已有负责人的按需工程，在项目工作台试试「请加两名成员，林晓和黄明」。按 `Ctrl+Y` 核对姓名，按 `Y` 确认。用 `@` 选准确编号。遇到本机未识别的原话，可选仅本次允许模型理解，或为同一工程和配置授权到本次终端会话结束。用 `/local` 撤销会话授权。请勿粘贴敏感资料。[了解工作台草案与授权](docs/secretary.zh-CN.md#工作台中的增员草案)
 - 用 **`/team`** 查看工程团队，用 `/staff` 调整按需团队。追问小组情况先打开该组再按 `A`。在个人页追问前，先用 `P` 限定工程。
 
@@ -348,7 +348,7 @@ My-Power-Agent `0.2.0` 打通了从项目接管、隔离验证、外部交付到
 
 ## MemOS 持久化记忆与共享知识库
 
-守护进程参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 实现分层记忆，运行 **`mpa memory`** 打开配置与浏览界面（方向键选择，`Enter` 修改，`t` 连通性测试，`s` 保存热加载，`q` 退出），也可用 `mpa memory status` 查看工单模型调用计数、`mpa memory test` 测试已启用服务（模型默认关闭，测试可能产生费用）。
+守护进程参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 实现分层记忆，运行 **`mpa memory`** 打开配置与浏览界面（方向键选择，`Enter` 修改，`t` 连通性测试，`s` 保存热加载，`q` 退出），也可用 `mpa memory status` 查看工单模型调用计数、`mpa memory test` 测试已启用服务（模型默认关闭，测试会发送样例）。
 
 > [!NOTE]
 > 可填写基础地址或对应的完整接口地址（以 `/chat/completions`、`/embeddings` 或 `/rerank` 结尾）。请先选定地址再填写密钥，切换地址会清除未保存密钥。请求不跟随重定向。

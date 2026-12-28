@@ -125,7 +125,7 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
 <div id="link" hidden><span></span> <button type="button">取消引用</button></div>
 <div class="row">
 <select id="mode" aria-label="发送方式"><option value="send">查询或交办</option><option value="chat">只聊天</option><option value="track">添加待办</option></select>
-<label id="modelOption" hidden><input id="model" type="checkbox">调用模型，可能产生费用</label>
+<label id="modelOption" hidden><input id="model" type="checkbox">将本次输入发送给已配置的模型</label>
 <input id="due" aria-label="提醒时间" type="datetime-local" hidden>
 </div>
 <textarea id="text" required rows="2" maxlength="1200" aria-label="项目消息" placeholder="查询进度，或交办一个明确的目标…" disabled></textarea>
@@ -822,7 +822,7 @@ function meetingControls(s,open,box){
     node('p',safeText(q.text),panel)
     node('b',title,panel)
     if(text)node('p',safeText(text),panel)
-    node('small',action==='decide'?'将以用户 0 的身份决定。复核后可能恢复执行。':'此操作会更新讨论材料。自动执行可能产生费用。',panel)
+    node('small',action==='decide'?'将以用户 0 的身份决定。复核后可能恢复执行。':'此操作会更新讨论材料。满足条件后团队可继续处理。',panel)
     const row=node('div','',panel,'row end')
     const back=node('button','返回修改',row)
     back.onclick=()=>{controls.hidden=false;panel.hidden=true;input.focus()}

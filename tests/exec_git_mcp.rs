@@ -2114,7 +2114,11 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     cli(&["init"], true);
     assert_eq!(cli(&["status"], true), before);
     let output = cli(&["task", "检查启动命令"], true);
-    assert!(output.contains("READY") && output.contains("mpa start"));
+    assert!(
+        output.contains("READY") && output.contains("mpa stop"),
+        "{output}"
+    );
+    assert!(!output.contains("mpa start"), "{output}");
     assert!(cli(&["--lang", "en", "0", "status sample-repo"], true).contains("READY · Queued"));
     assert!(cli(&["start"], true).contains("mpa stop"));
     assert!(cli(&["stop"], true).contains("mpa start"));
@@ -2182,7 +2186,7 @@ fn console(ws: &TempWorkspace, input: &str, client: &str) -> String {
 }
 
 #[test]
-fn mpa_guided_console_switches_language_and_requires_opt_in() {
+fn mpa_guided_console_switches_language_and_respects_explicit_pauses() {
     let ws = TempWorkspace::new("guided");
     let state = ws.state_dir();
     let invoke = |input: &str, client: &str| console(&ws, input, client);
@@ -2197,26 +2201,34 @@ fn mpa_guided_console_switches_language_and_requires_opt_in() {
         local.contains("No projects yet") && local.contains("No AI client found"),
         "{local}"
     );
-    let queued = invoke(
-        "3\n1\n1\n1\nInspect README\n2\n\nL\nb\nq\n",
-        AGENT_CHANNEL_BIN,
-    );
+    let queued = invoke("3\n1\n1\n1\nInspect README\nL\nb\nq\n", AGENT_CHANNEL_BIN);
     assert!(
         queued.contains("Queued  Inspect README") && queued.contains("等待执行  Inspect README"),
         "{queued}"
     );
-    assert!(queued.contains("Charges may apply") && !queued.contains("Auto-run on"));
-    let stopped = invoke(
-        "3\n1\n2\ny\n1\nUnconfirmed\nn\n2\nb\nstatus my-app\n",
-        AGENT_CHANNEL_BIN,
-    );
+    assert!(queued.contains("New assignments enabled") && queued.contains("可领取新交办"));
+    assert!(!queued.contains("Charges may apply"));
+    let stopped = invoke("3\n1\n2\n1\nDeferred\n2\nn\nb\nq\n", AGENT_CHANNEL_BIN);
     assert!(
-        stopped.contains("Auto-run on") && stopped.contains("Running tasks can finish"),
+        stopped.contains("New claims paused") && stopped.contains("Running tasks can finish"),
         "{stopped}"
     );
-    assert!(!stopped.contains("Unconfirmed"));
+    assert!(
+        stopped.contains("Task recorded. The project is paused."),
+        "{stopped}"
+    );
     let reopened = invoke("3\n1\n", AGENT_CHANNEL_BIN);
-    assert!(reopened.contains("Auto-run off") && reopened.contains("Queued  Inspect README"));
+    assert!(
+        reopened.contains("New claims paused")
+            && reopened.contains("Queued  Inspect README")
+            && reopened.contains("Queued  Deferred"),
+        "{reopened}"
+    );
+    let resumed = invoke("3\n1\n2\ny\nb\nq\n", AGENT_CHANNEL_BIN);
+    assert!(
+        resumed.contains("New assignments enabled")
+            && resumed.contains("individual holds still apply")
+    );
 }
 
 #[test]

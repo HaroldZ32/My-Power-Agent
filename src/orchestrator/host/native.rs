@@ -72,7 +72,7 @@ impl Prompt {
                     "staff_config" => "任职与个人配置 · staff runtime config",
                     _ => return None,
                 };
-                let question=format!("chat_lookup · {what}\n为回答当前问题，只读本页，最多 24 项，不启动工单。继续对话可能计费。\nRead this page for the current answer (up to 24 entries). No work runs. Model fees may apply.");
+                let question=format!("chat_lookup · {what}\n为回答当前问题，只读本页，最多 24 项，不启动工单。\nRead this page for the current answer (up to 24 entries). No work runs.");
                 Some(
                     json!({"kind":"permission","question":question,"directory":view,"session_allowed":false}),
                 )

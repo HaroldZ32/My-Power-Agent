@@ -780,6 +780,7 @@ impl MemoryConfig {
                 "llm_protocols_v1".into(),
                 "llm_budget_v1".into(),
                 "llm_batches_v1".into(),
+                "llm_batch_reconciliation_v1".into(),
             ],
             storage: MaskedStorageConfig {
                 data_dir: self.storage.data_dir.clone(),

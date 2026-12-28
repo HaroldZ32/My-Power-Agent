@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal};
 pub(super) async fn run(args: &[&str]) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     if matches!(args, ["--help" | "-h" | "help"]) {
-        println!("{}", tr("mpa memory         Open memory settings or show status in a noninteractive terminal\nmpa memory status  Show configuration and task model usage\nmpa memory test    Test enabled models with sample data. Charges may apply.", "mpa memory         打开记忆设置。非交互终端显示状态\nmpa memory status  查看模型配置和工单调用计数\nmpa memory test    用示例数据测试已启用的模型，可能产生费用"));
+        println!("{}", tr("mpa memory         Open memory settings or show status in a noninteractive terminal\nmpa memory status  Show configuration and task model usage\nmpa memory test    Test enabled models with sample data.", "mpa memory         打开记忆设置。非交互终端显示状态\nmpa memory status  查看模型配置和工单调用计数\nmpa memory test    用示例数据测试已启用的模型"));
         return Ok(());
     }
     if !matches!(args, [] | ["status" | "--check" | "test"]) {
