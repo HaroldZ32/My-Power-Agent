@@ -548,6 +548,9 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         if args["mode"] == "transfer" && candidates.len() < n {
             return Ok(Preview::Unavailable("insufficient_manager_candidates"));
         }
+        if !staffing::hire_rows_fit(n.saturating_sub(candidates.len())) {
+            return Ok(Preview::Unavailable("staffing_review_too_large"));
+        }
         // A reissued public ID or a changed seat invalidates the advice,
         // including advice offered by an L1 appointment.
         candidate_binding = Some(sha256_hex(&json!(candidates).to_string()));

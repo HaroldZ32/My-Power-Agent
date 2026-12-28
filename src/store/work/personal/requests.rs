@@ -369,6 +369,23 @@ pub(super) fn get(db: &Connection, id: &str) -> Result<Value> {
 
 const MAX_TOOL_RESULT_BYTES: usize = 24_576;
 
+// Only the model-facing copy has a tool frame limit. The reviewed plan
+// and the durable receipt retain every identity, position and runtime.
+fn summarize_staffing_receipt(message: &mut Value) {
+    if message["result"]["kind"] != "staffing" || message.to_string().len() <= MAX_TOOL_RESULT_BYTES
+    {
+        return;
+    }
+    let Some(people) = message["result"]["people"].as_array() else {
+        return;
+    };
+    let total = people.len();
+    let result = message["result"].as_object_mut().unwrap();
+    result.remove("people");
+    result.insert("people_total".into(), json!(total));
+    result.insert("people_in_local_receipt".into(), json!(true));
+}
+
 // Only disclose the outcome of a consultation already in this secretary's
 // visible history. Never copy the manager prompt, reply or project contents.
 pub(super) fn prior_failure(db: &Connection, turn: &Value, history: &[Value]) -> Result<Value> {
@@ -516,6 +533,7 @@ impl Call<'_> {
             // An appointment is part of the local permission, not a model input.
             source.remove("membership");
         }
+        summarize_staffing_receipt(&mut result);
         if result.to_string().len() > MAX_TOOL_RESULT_BYTES {
             return invalid("tool_result_too_large");
         }
