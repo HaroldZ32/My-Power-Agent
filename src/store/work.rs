@@ -902,7 +902,9 @@ impl Board {
                     && self.dispatch.allowed.is_some()
                     && (planning || !write_paths.is_empty())
             },
-            |parent| parent.bound_to_policy && !write_paths.is_empty(),
+            // A read-only child can later receive paths through scope.decide.
+            // Revocation must still fence that child and its immutable Run claim.
+            |parent| parent.bound_to_policy,
         );
         if bound_to_policy && planning && write_paths.is_empty() {
             // A later project expansion cannot retroactively extend a
