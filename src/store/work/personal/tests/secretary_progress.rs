@@ -358,7 +358,7 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
             run.as_object_mut().unwrap().remove("phase");
             s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"}})).unwrap();
         } else {
-            assert_eq!(waiting["progress"]["wait"]["kind"], "plan");
+            assert_eq!(waiting["progress"]["wait"]["kind"], "operation");
             let r = requests::get(&s.db, id.as_str().unwrap()).unwrap();
             assert_eq!(r["decision"]["decision"], "dispatch");
             assert_eq!(r["decision"]["source"], "leader");

@@ -17,6 +17,15 @@ SPEC = dict(outcome="Review the team plan", scope="Leader organizes independent 
             acceptance="Test the export separately", verification="Offline browser")
 
 
+def pause_claims(lab, project="a"):
+    # The desk and manager accounts are real Pi hosts. Neither is a worker
+    # fixture. Keep the dispatched orders available for inspection until the
+    # separate execution scenarios exercise worker claims and receipts.
+    if "stopped" in lab.board(project):
+        lab.write(project, action="automatic", on=False)
+        assert lab.board(project)["stopped"]
+
+
 def initial(lab, stack):
     def answer(api, request, identity):
         prompt = json.dumps(request["messages"], ensure_ascii=False)
@@ -147,6 +156,7 @@ def recover_goal(lab):
     """Exercise the actual MCP bridge. Only the two model replies are scripted."""
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
+        pause_claims(lab)
         # Native model names are opaque on the default login. A suffix alone
         # cannot establish support for a separate reasoning level.
         native = dict(harness="agy", model="gemini-4-carbon-high", effort="high")
@@ -403,8 +413,9 @@ def long_secretary_turn(lab):
                 return "REPORTED-1"
             if views:
                 return "chat_lookup", views.pop(0)
-            return "chat_goal", dict(project="a", action="create", dispatch="register",
-                                     secretary_selection=True, **SPEC)
+            if any("chat_goal" in str(m) for m in messages if m["role"] == "tool"):
+                return "DRAFT-NOT-CREATED"
+            return "chat_goal", dict(project="a", action="create", dispatch="register", **SPEC)
 
         api.script = script
         api.number = 1

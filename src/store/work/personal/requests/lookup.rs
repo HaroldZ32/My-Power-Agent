@@ -172,6 +172,19 @@ impl Call<'_> {
         Ok(())
     }
 
+    /// Choosing a dispatch project does not grant read access to its
+    /// board. Recheck the authenticated office on selection and resumption.
+    pub(super) fn check_project_choice(&self, selected: &Value) -> Result<()> {
+        if self.secretary() || self.tool != "chat_goal" {
+            return self.can_read(selected);
+        }
+        let name = field(selected, "project")?;
+        let uid = field(selected, "instance")?;
+        project_ref(self.db, name, uid)?;
+        plans::manager::routing::decide(self.turn, &director::appointment(self.db)?, name, uid)?;
+        Ok(())
+    }
+
     pub(super) fn lookup(&self, granted: Option<&Value>, platform: &Value) -> Result<Value> {
         models::check_fields(
             self.args,

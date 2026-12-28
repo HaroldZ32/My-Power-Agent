@@ -20,7 +20,12 @@ pub(in crate::store::work::personal) fn direct_tool(
         )
 }
 
-pub(super) fn decide(turn: &Value, appointment: &Value, name: &str, uid: &str) -> Result<Route> {
+pub(in crate::store::work::personal::requests) fn decide(
+    turn: &Value,
+    appointment: &Value,
+    name: &str,
+    uid: &str,
+) -> Result<Route> {
     let instruction = intent::split_quoted_spans(field(turn, "prompt")?).0;
     authority::route(turn, appointment, name, uid, &instruction, now_ms())
         .map_err(|why| Error::Conflict(why.into()))

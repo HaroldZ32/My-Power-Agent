@@ -107,7 +107,7 @@ pub(in crate::store::work::personal::requests) fn goal_target(
 ) -> Result<Option<Value>> {
     if call.tool != "chat_goal"
         || call.args["action"] != "create"
-        || !call.secretary()
+        || (!call.secretary() && !routing::direct_tool(call.turn, call.tool, call.args))
         || call.turn["source"] != "local_human_composer"
     {
         return Ok(None);
@@ -132,7 +132,11 @@ pub(in crate::store::work::personal::requests) fn goal_target(
             if found.is_some() {
                 return Ok(None);
             }
-            found = Some(json!({"project":name,"instance":row.get::<_,String>(1)?}));
+            let uid: String = row.get(1)?;
+            if !call.secretary() {
+                routing::decide(call.turn, &director::appointment(call.db)?, &name, &uid)?;
+            }
+            found = Some(json!({"project":name,"instance":uid}));
         }
     }
     Ok(found)
@@ -255,6 +259,19 @@ fn project(c: &Call<'_>) -> Result<Option<(String, String)>> {
         return Ok(Some((p.to_owned(), knowledge::uid(c.db, p)?)));
     }
     let refs = c.targets()?;
+    // A direct chat can only present options that belong to this office.
+    // Check this before the ordinary project picker sees a partial match.
+    if !c.secretary() {
+        let office = director::appointment(c.db)?;
+        for project in &refs {
+            routing::decide(
+                c.turn,
+                &office,
+                field(project, "project")?,
+                field(project, "instance")?,
+            )?;
+        }
+    }
     if refs.len() != 1 || lookup::needs_project_clarification(&refs) {
         return Ok(None);
     }
@@ -403,8 +420,14 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     let target = json!({"project":name,"instance":uid,"version":b.version});
     let user = field(c.turn, "prompt")?;
     let staffing = c.tool == "chat_staffing";
+    // A manager's reviewed recommendation contains the selected people
+    // and sometimes the first Leader. They are the result of the original
+    // consultation, not a second request for direct user selection. Keep
+    // the dispatcher pinned and re-check the live term and scope below.
+    let recommended =
+        applying && reviewed["request"].is_string() && reviewed["binding"]["source"] == "manager";
     let route = if staffing
-        && (named_staffing
+        && ((named_staffing && !recommended)
             || !m["agent"].is_string()
             || !matches!(m["policy"]["level"].as_u64(), Some(1 | 2))
             || director::check_scope(c.db, &m["policy"], &p).is_err())

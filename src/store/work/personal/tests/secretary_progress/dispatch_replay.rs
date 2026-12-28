@@ -265,7 +265,19 @@ fn denied_item_and_project_without_leader_do_not_block_independent_work() {
         assert_eq!(p["state"], "waiting", "{p}");
         stop(&s.db, "long");
         let id = p["request"].as_str().unwrap();
-        late(&mut s, id);
+        let item = requests::get(&s.db, id).unwrap();
+        if denied {
+            // The user asked to see both plans. Declining the first must
+            // preserve the second review as a separate decision.
+            assert_eq!(item["state"], "pending", "{item}");
+            late(&mut s, id);
+        } else {
+            // Missing leadership on omega cannot turn ordinary delegation
+            // on delta into a request for human approval.
+            assert_eq!(item["state"], "executing", "{item}");
+            assert_eq!(item["decision"]["decision"], "dispatch");
+            assert_eq!(item["decision"]["source"], "leader");
+        }
         let done = s
             .secretary(&json!({"action":"personal.perform","id":id}))
             .unwrap()

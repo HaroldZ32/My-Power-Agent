@@ -13,7 +13,11 @@ fn appoint(s: &Store, level: i64) {
 fn officer(level: i64) -> Store {
     let s = appointment_store();
     appoint(&s, level);
-    let db = &s.db;
+    bind_chat(&s.db);
+    s
+}
+
+fn bind_chat(db: &Connection) {
     models::write_model(db,&json!({"action":"create","request_id":"desk","profile_id":"desk",
         "name":"desk","version":models::version(db).unwrap(),"harness":"pi","model":"fixture/chat"})).unwrap();
     profile::bind(
@@ -22,7 +26,6 @@ fn officer(level: i64) -> Store {
         "version":0,"binding":{"profile_id":"desk","revision":1}}),
     )
     .unwrap();
-    s
 }
 
 fn talk(db: &Connection, key: &str, text: &str, to: Value) {
@@ -332,6 +335,75 @@ fn roadmap_alias_belongs_to_the_human_not_to_the_managers_level() {
             assert_eq!(board.orders.len(), 1);
             assert_eq!(board.orders[0].owner, "8381");
         }
+    }
+}
+
+#[test]
+fn manager_chat_resolves_only_visible_project_aliases_without_board_access() {
+    for other in [None, Some(false), Some(true)] {
+        let mut s = store();
+        let name = "My-Power-Agent";
+        let second = "Mobile-Photo-Album";
+        manager(&mut s, name);
+        bind_chat(&s.db);
+        if let Some(visible) = other {
+            s.execute_control(ControlCommand::CreateProject {
+                name: second.into(),
+                location: "/second".into(),
+                hub_git_path: "/second".into(),
+            })
+            .unwrap();
+            if visible {
+                let mut policy = director::appointment(&s.db).unwrap()["policy"].clone();
+                policy["projects"][second] = json!(knowledge::uid(&s.db, second).unwrap());
+                director::replace_appointment(&s.db, Some("8921"), &policy).unwrap();
+            }
+        }
+        let peer = address::role(&s.db, "0", "manager", None).unwrap().address;
+        talk(
+            &s.db,
+            "long",
+            "请给 MPA 项目登记一个导出任务。",
+            json!(peer),
+        );
+        let args = json!({"action":"create","project":"MPA","outcome":"Verify export"});
+        let ask =
+            |db: &Connection| proposal(db, "long", "8921", "chat_goal", args.clone()).unwrap();
+        let mut request = ask(&s.db);
+        if other == Some(false) {
+            assert_eq!(request["reason"], "narrow_project_reference", "{request}");
+            assert!(!request.to_string().contains(second));
+            assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_items"), 0);
+            continue;
+        }
+        if other == Some(true) {
+            let q = requests::get(&s.db, field(&request, "request").unwrap()).unwrap();
+            assert_eq!(q["kind"], "question");
+            assert_eq!(q["choices"], json!([second, name]));
+            assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_items"), 0);
+            resume(&s.db, &request, json!({"decision":"answer", "choices":[2]}));
+            let changed = proposal(
+                &s.db,
+                "long",
+                "8921",
+                "chat_goal",
+                json!({"action":"create","project":second,"outcome":"Verify export"}),
+            )
+            .unwrap();
+            assert_eq!(changed["reason"], "outside_dispatch_items");
+            request = ask(&s.db);
+        }
+        end_chat(&s.db, "long");
+        let done = apply(&mut s, &request).unwrap();
+        assert_eq!(done["result"]["project"], name, "{done}");
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 1);
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            0
+        );
     }
 }
 
