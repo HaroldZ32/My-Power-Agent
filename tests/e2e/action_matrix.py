@@ -1,4 +1,4 @@
-"""Opt-in V12 matrix over real default-home scenarios and temporary SQLite copies.
+"""V26 matrix over real default-home scenarios and temporary SQLite copies.
 
 Run from the repository root. Build release binaries first. No live provider,
 login, or non-fixture database path is accepted by this runner.
@@ -85,13 +85,15 @@ def scenario(case, binary, report):
         with serve(lab, *args, **kwargs) as child:
             yield child
             capture(lab, "done")
+            capture(lab, "denied")
 
     path = Path(__file__).with_name(case + ".py")
     with patch.object(Terminal, "keys", review), patch.object(Lab, "serve", service), patch.object(sys, "argv", [str(path)]):
         runpy.run_path(str(path), run_name="__main__")
     # Do not combine an unconfirmed review and a different completed operation.
     pairs = {(code, tool, selector, "both") for code, tool, selector, check, key in rows
-             if check == "replay" and (code, tool, selector, "review", key) in rows}
+             if check == "replay" and (code, tool, selector, "review", key) in rows
+             and (code, tool, selector, "deny_replay", key) in rows}
     distinct = {row[:-1] for row in rows} | pairs
     report.write_text(json.dumps(sorted(distinct, key=str)))
 
@@ -190,9 +192,40 @@ def main():
     collect(args)
 
 
+def retired_selectors(binary):
+    name = TEST.rsplit("::", 1)[0] + "::v26_retired_selectors_have_no_schema_or_write_path"
+    output = subprocess.check_output([binary, "--exact", name, "--nocapture"], text=True, timeout=30)
+    rows, = (line.split("retired-selectors ", 1)[1] for line in output.splitlines() if "retired-selectors " in line)
+    return set(json.loads(rows))
+
+
+def compare_operations(complete, retired):
+    """Every original selector needs evidence of its own, never a count of similar cards."""
+    mapping = json.loads(Path(__file__).with_name("m71_operations.json").read_text())
+    if len(mapping) != 108:
+        raise ValueError("Expected all 108 operations captured on M71")
+    for op, spec in mapping.items():
+        observed = {}
+        for case, rows in complete.items():
+            checks = sorted({check for _, tool, selector, check in rows
+                             if op == (f"{tool}.{selector}" if selector else tool)})
+            if checks:
+                observed[case] = checks
+        proof = {check for checks in observed.values() for check in checks}
+        expected = spec["expected"]
+        spec["observed"] = observed
+        if expected == "retired":
+            spec["passed"] = op in retired and not proof
+        else:
+            spec["passed"] = op not in retired and {"direct": "direct", "review": "both",
+                                                      "denied": "denied"}[expected] in proof
+    return mapping
+
+
 def collect(args):
     args.report.mkdir(mode=0o700, parents=True)
     binary = build()
+    retired = retired_selectors(binary)
     complete, failures = {}, []
     with ThreadPoolExecutor(args.jobs) as pool:
         tasks = {pool.submit(run, c, binary, args.report.resolve()): c for c in dict.fromkeys(args.cases)}
@@ -205,16 +238,23 @@ def collect(args):
             rows = complete[case] = json.loads((args.report / case).read_text())
             if not rows:
                 failures.append(case)
-                print("NO REVIEW", case, flush=True)
+                print("NO RECEIPTS", case, flush=True)
             else:
                 print("PASS", case, len(rows), "distinct checks", flush=True)
     # Catalog O31 names the same runtime selector twice. Count its transport once.
     paired = {f"{tool}.{selector}" if selector else tool for rows in complete.values()
               for _, tool, selector, check in rows if check == "both"}
     print(len(paired), "distinct tool operations with review and replay on the same request")
-    summary = dict(cases=complete, failures=failures, paired=sorted(paired))
+    mapping = compare_operations(complete, retired)
+    missing = [name for name, spec in mapping.items() if not spec["passed"]]
+    if args.full and missing:
+        print("MISSING", ", ".join(missing))
+        failures.append("M71 mapping")
+    print(f"{len(mapping) - len(missing)}/{len(mapping)} original operations verified")
+    summary = dict(cases=complete, failures=failures, paired=sorted(paired), operations=mapping,
+                   retired=sorted(retired), missing=missing)
     (args.report / "summary.json").write_text(json.dumps(summary, indent=2))
-    if failures or not paired:
+    if failures or not complete:
         raise SystemExit("incomplete action matrix")
 
 

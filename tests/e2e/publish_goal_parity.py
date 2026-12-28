@@ -1,4 +1,4 @@
-"""O02. Publish a top-level draft without granting a run or publishing another draft."""
+"""O02. Publishing one draft preserves a project stop and the other draft."""
 from contextlib import ExitStack
 from pathlib import Path
 import tempfile
@@ -12,8 +12,8 @@ from terminal_lab import Terminal
 def state(lab, ids):
     b = lab.board()
     assert [o["id"] for o in b["orders"]] == ids
-    assert not b["active_runs"] and not b["automatic"]
-    assert not lab.work(action="grant.list", expected_instance=b["instance"])["grants"]
+    assert not b["active_runs"] and b["stopped"]
+    assert all(o["dispatch_blocker"]=="project_stopped" for o in b["orders"])
     fields = ("outcome", "scope", "acceptance", "owner", "state", "hold", "version", "write_paths")
     rows = [[o.get(k) for k in fields] for o in b["orders"]]
     # The two isolated projects allocate independent IDs. Verify the exact
@@ -32,11 +32,12 @@ def exercise(home):
         lab.spawn("8491")
         lab.write(action="join", agent="8491", harness="pi")
         lab.write(action="leader", agent="8491")
-        other = lab.write(action="create", outcome="Other", scope="app", acceptance="report", draft=True)["id"]
+        lab.write(action="automatic",on=False)
+        other = lab.write(action="create", outcome="Other", scope="app", acceptance="report", dispatch_intent="draft")["id"]
         # A title can end in another real order ID. Only a complete displayed
         # choice or the ID itself may select that other order.
         title = f"Investigate · {other}"
-        ids = [other, lab.write(action="create", outcome=title, scope="app", acceptance="report", draft=True)["id"]]
+        ids = [other, lab.write(action="create", outcome=title, scope="app", acceptance="report", dispatch_intent="draft")["id"]]
         before = state(lab, ids)
         if home:
             with Terminal(lab).open("zh", 124, 40) as tty:
@@ -61,4 +62,4 @@ def exercise(home):
 
 if __name__ == "__main__":
     assert exercise(False) == exercise(True)
-    print("O02 top-level publish: same two order records, no grant, no claim")
+    print("O02 top-level publish: same two order records, project stop preserved, no claim")

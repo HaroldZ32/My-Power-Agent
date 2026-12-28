@@ -43,14 +43,14 @@ fn example() -> &'static str {
     )
 }
 
-fn cost() -> &'static str {
-    tr("Tasks and project context go to your model provider. Charges may apply. Future tasks also run until you turn this off.",
-       "任务和相关项目内容会发送给模型服务，可能产生费用。开启后新任务也会自动执行，直到你关闭它。")
+fn scheduling_notice() -> &'static str {
+    tr("Eligible tasks can continue after you leave. Project permissions and individual holds still apply.",
+       "退出后仍可领取符合条件的任务。项目权限和单项暂缓继续有效。")
 }
 
 fn guide() {
     let goal = example();
-    let warning = cost();
+    let warning = scheduling_notice();
     println!(
         "{}",
         msg!(
@@ -78,13 +78,19 @@ From your project directory
   1  mpa doctor          Check the project and installed AI clients
   2  mpa init            Import committed files or start in an empty directory
                          Choose a client with mpa init codex or use --local for just a queue
-  3  mpa task "{goal}"
+  3  mpa task "{goal}" --read-only
   4  mpa status          Review progress and results
-  5  mpa start           Turn on automatic execution immediately
+  5  mpa stop            Pause new claims if needed
      {warning}
 
 Manage tasks
-  mpa stop               Stop claiming tasks. Current work can finish
+  mpa task "goal" [--read-only | --write src,tests] [--hold]
+                         Dispatch now unless held. The Leader plans missing details
+  mpa stop               Pause new claims. Current work can finish
+  mpa start              Resume the project. Historical holds remain in place
+  mpa release ID         Lift an individual hold
+  mpa resume ID "note" [--reconciled]   Release a historical order after inspection
+  mpa merge-history ID INTO "note"      Link a duplicate to its surviving order
   mpa answer ID "reply"  Answer a question
   mpa accept ID "note"   Accept work without merging code
                          For integrated goals, open mpa → Tasks and evidence
@@ -127,13 +133,19 @@ More commands
   1  mpa doctor          检查项目和可用的 AI 客户端
   2  mpa init            导入已提交的版本，或在空目录创建项目
                          mpa init codex 指定客户端，--local 只创建本地队列
-  3  mpa task "{goal}"
+  3  mpa task "{goal}" --read-only
   4  mpa status          查看任务进度和结果
-  5  mpa start           立即开启自动执行
+  5  mpa stop            需要时暂停领取
      {warning}
 
 管理任务
+  mpa task "目标" [--read-only | --write src,tests] [--hold]
+                         默认派发，负责人补全计划。--hold 只暂缓这一项
   mpa stop               停止领取新任务，正在执行的任务可收尾
+  mpa start              恢复项目，历史暂缓继续有效
+  mpa release ID         解除单项暂缓
+  mpa resume ID "说明" [--reconciled]   核实旧回执后恢复指定历史工单
+  mpa merge-history ID 目标ID "说明"    归并历史重复项，保留原证据
   mpa answer ID "答复"   回复提问
   mpa accept ID "意见"   验收交付，代码不会自动合并
                          需联合验收的目标请打开 mpa → 工单和证据
@@ -463,6 +475,30 @@ fn details(order: &Value) {
             println!("  {label}  {}", text(&order[key]));
         }
     }
+    if let Some(cause) = order["dispatch_blocker"].as_str().filter(|_| {
+        !matches!(
+            text(&order["state"]),
+            "ACCEPTED" | "CANCELLED" | "SUBMITTED"
+        )
+    }) {
+        let reason = match cause {
+            "write_permission_changed" => {
+                tr("Recheck the authorized project paths", "请复核项目写入范围")
+            }
+            "project_stopped" => tr("Project claims paused", "项目暂停领取"),
+            "pending_reconciliation" => tr(
+                "Check the previous attempt and its receipt",
+                "请核对之前的尝试和回执",
+            ),
+            "historical_hold" => tr("Historical assignment on hold", "历史工单暂缓"),
+            "historical_merged" => tr("Merged assignment", "已归并的工单"),
+            "queued" => tr("Earlier request asked only to queue", "旧请求只排队"),
+            "draft" => tr("Draft", "草稿"),
+            "manual" => tr("Individual hold", "单项暂缓"),
+            other => other,
+        };
+        println!("  {}  {reason}", tr("Scheduling", "调度"));
+    }
     for blocker in order["blockers"].as_array().into_iter().flatten() {
         let reason = match text(blocker) {
             "missing_leader" => tr("No leader assigned", "尚未指定负责人"),
@@ -476,21 +512,26 @@ fn details(order: &Value) {
     }
 }
 
-fn dispatched(board: &Value) -> bool {
-    board["stopped"] == false
-        && board["orders"].as_array().into_iter().flatten().any(|o| {
-            o["dispatch_intent"] == "execute"
+fn needs_resume(board: &Value) -> bool {
+    !claims_enabled(board)
+        || (board["queued_delivery"] == true && board["automatic"] != true)
+        || board["orders"].as_array().into_iter().flatten().any(|o| {
+            o["dispatch_intent"] == "queued"
                 && !matches!(text(&o["state"]), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
         })
 }
 
+fn claims_enabled(board: &Value) -> bool {
+    board["stopped"]
+        .as_bool()
+        .map_or(board["automatic"] == true, |stop| !stop)
+}
+
 fn automatic(board: &Value) -> &'static str {
-    if dispatched(board) && board["automatic"] != true {
-        tr("Dispatched tasks enabled", "已派发任务可领取")
-    } else if board["automatic"] == true {
-        tr("Auto-run on", "自动执行已开启")
+    if claims_enabled(board) {
+        tr("New assignments enabled", "可领取新交办")
     } else {
-        tr("Auto-run off", "自动执行已关闭")
+        tr("New claims paused", "已暂停领取")
     }
 }
 
@@ -534,6 +575,37 @@ fn show(name: &str, board: &Value, named: bool) {
             text(&order["outcome"])
         );
         details(order);
+        if let Some(into) = order["merged_into"].as_str() {
+            println!("  {}  {into}", tr("Merged into", "已归并到"));
+            continue;
+        }
+        if order["parent"].is_null() && !matches!(state, "ACCEPTED" | "CANCELLED") {
+            let note = tr("Prior receipts checked", "已核对原回执");
+            match order["dispatch_intent"].as_str() {
+                Some("historical") => println!(
+                    "  {}  {cli} resume {id} \"{note}\" · {cli} merge-history {id} INTO \"{note}\"",
+                    tr("Historical hold", "历史暂缓")
+                ),
+                Some("reconcile") => println!(
+                    "  {}  {cli} resume {id} \"{note}\" --reconciled",
+                    tr(
+                        "Check prior effects before resuming",
+                        "恢复前请核实旧操作的实际结果"
+                    )
+                ),
+                Some("queued") => println!(
+                    "  {}  {cli} start",
+                    tr("Earlier queue request", "旧协议排队项")
+                ),
+                _ => {}
+            }
+            if order["hold"] == true && matches!(state, "READY" | "LOCKED") {
+                println!(
+                    "  {}  {cli} release {id}",
+                    tr("Individual hold", "单项暂缓")
+                );
+            }
+        }
         match state {
             "SUBMITTED" if order["parent"].is_null() => {
                 let review = if order["integration"]["kind"] == "goal" {
@@ -569,19 +641,13 @@ fn show(name: &str, board: &Value, named: bool) {
                 "本地队列已就绪，尚未组队。检查可用客户端，然后组队。"
             )
         );
-    } else if board["automatic"] == true || dispatched(board) {
+    } else if claims_enabled(board) {
         println!(
             "{}  {cli} stop",
             tr("Stop picking up tasks", "停止领取新任务")
         );
-    } else if orders.iter().any(|o| {
-        o["state"] == "READY"
-            && matches!(
-                o["dispatch_intent"].as_str(),
-                None | Some("execute" | "queued")
-            )
-    }) {
-        println!("{}\n  {cli} start", cost());
+    } else if board["stopped"] == true {
+        println!("{}  {cli} start", tr("Resume new claims", "恢复领取"));
     } else if orders
         .iter()
         .all(|o| matches!(text(&o["state"]), "ACCEPTED" | "CANCELLED"))
@@ -650,22 +716,15 @@ async fn project(args: &[&str], named: Option<&str>) -> Result<()> {
         show(&name, &board, named.is_some());
         return Ok(());
     }
-    if board["leader"].is_null() && matches!(args[0], "task" | "start") {
-        return Err(tr(
-            "No team yet. Run mpa doctor to check clients, then mpa init to set up a team.",
-            "项目尚未组队。请先用 mpa doctor 查看可用工具，再用 mpa init 组队。",
-        )
-        .into());
-    }
     change(&client, &name, &mut board, args).await?;
     if args[0] == "start" {
         println!(
             "{}\n{}  mpa -p {name} status",
-            cost(),
+            scheduling_notice(),
             tr("Check progress", "查看进度")
         );
     }
-    if args[0] == "start" && is_host_mode_off_env() {
+    if matches!(args[0], "start" | "task" | "resume" | "release") && is_host_mode_off_env() {
         println!(
             "{}",
             tr(
@@ -684,17 +743,57 @@ fn default_acceptance() -> &'static str {
     tr("Meet the stated requirements. Provide evidence, verification results and unresolved issues.","满足任务中列出的要求，提供可复核的依据、验证结果及未解决的问题。")
 }
 
+fn task_request(board: &Value, outcome: &str, mut options: &[&str]) -> Result<Value> {
+    if board["dispatch_protocol"] != "order.dispatch.v1" || !board["instance"].is_string() {
+        return Err(tr(
+            "Update agent-channel before dispatching a new task.",
+            "请先更新 agent-channel，再派发新任务。",
+        )
+        .into());
+    }
+    let mut paths: Option<Vec<&str>> = None;
+    let (mut hold, mut read_only) = (false, false);
+    let bad = tr(
+        "Use --read-only or --write PATHS and optionally --hold.",
+        "请选择 --read-only 或 --write 路径，可另加 --hold。",
+    );
+    while !options.is_empty() {
+        match options {
+            ["--hold", rest @ ..] if !hold => {
+                hold = true;
+                options = rest;
+            }
+            ["--read-only", rest @ ..] if !read_only && paths.is_none() => {
+                read_only = true;
+                options = rest;
+            }
+            ["--write", value, rest @ ..] if !read_only && paths.is_none() => {
+                let list: Vec<_> = value.split(',').map(str::trim).collect();
+                if list.iter().any(|p| p.is_empty() || p.starts_with("--")) {
+                    return Err(bad.into());
+                }
+                paths = Some(list);
+                options = rest;
+            }
+            _ => return Err(bad.into()),
+        }
+    }
+    Ok(
+        json!({"action":"create","dispatch_protocol":board["dispatch_protocol"],
+        "outcome":outcome,"planning":true,"work_kind":if read_only{"read_only"}else{"change"},
+        "write_paths":paths.unwrap_or_default(),"hold":hold}),
+    )
+}
+
 async fn change(client: &AdminClient, name: &str, board: &mut Value, args: &[&str]) -> Result<()> {
     let request = match args {
-        ["task", outcome] | ["task", outcome, "--write", _] => {
-            let paths: Vec<_> = args
-                .get(3)
-                .filter(|_| args.get(2) == Some(&"--write"))
-                .into_iter()
-                .flat_map(|v| v.split(','))
-                .map(str::trim)
-                .collect();
-            json!({"action":"create","outcome":outcome,"scope":"project","acceptance":default_acceptance(),"write_paths":paths})
+        ["task", outcome, flags @ ..] => task_request(board, outcome, flags)?,
+        ["release", id] => json!({"action":"release","id":id}),
+        ["resume", id, note, "--reconciled"] => {
+            json!({"action":"resume","id":id,"note":note,"reconciled":true})
+        }
+        ["merge-history", id, into, note] => {
+            json!({"action":"merge_history","id":id,"into":into,"note":note})
         }
         ["start" | "stop"] => json!({"action":"automatic","on":args[0]=="start"}),
         ["retry", id] => json!({"action":"retry","id":id}),
@@ -767,9 +866,11 @@ async fn project_command(args: &[&str], named: Option<&str>) -> Result<()> {
     match args {
         ["init", rest @ ..] => setup::initialize(rest, named).await,
         ["status" | "start" | "stop" | "knowledge"]
-        | ["task" | "retry" | "knowledge", _]
-        | ["task", _, "--write", _]
-        | ["answer" | "accept" | "rework", _, _]
+        | ["release" | "retry" | "knowledge", _]
+        | ["task", _, ..]
+        | ["merge-history", _, _, _]
+        | ["resume", _, _, "--reconciled"]
+        | ["answer" | "accept" | "rework" | "resume", _, _]
             if args.iter().all(|s| !s.trim().is_empty()) =>
         {
             project(args, named).await

@@ -1,8 +1,8 @@
-"""Opt in with --live --max-calls N. Uses a logged-in Codex and model quota.
+"""Opt in with --live. Uses a logged-in Codex on a fictional project.
 
-Create a fictional local countdown example. No prompts are sent after goal
-admission. The grant is the hard execution limit. The observer only reads
-disposable records, never selects a reply or writes an acceptance decision.
+One direct assignment exercises independent verification. The observer
+records progress without answering questions or approving transitions.
+Use live_home.py separately for the independent Home trial.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 import time
 
-from roadmap_lab import Lab, REPO, nonce
+from roadmap_lab import Lab, REPO
 
 TEAM = ("8541", "8542", "8543")
 FILES = {
@@ -144,7 +144,7 @@ def observe_sessions(folder):
     return calls
 
 
-def observe_receipts(root, cap):
+def observe_receipts(root):
     dbpath = root / "state/mailbox.sqlite3"
     with contextlib.closing(sqlite3.connect(dbpath.as_uri()+"?mode=ro", uri=True)) as db:
         runs = db.execute("""
@@ -166,12 +166,11 @@ def observe_receipts(root, cap):
         ).fetchall()
         print("Inspection receipts", [fingerprint(r[0]) for r in inspections])
         print("Work receipts", confirmations)
-        print("Host claims", len(runs), "of at most", cap)
-        assert len(runs) <= cap
+        print("Host claims", len(runs))
         return len(inspections), runs
 
 
-def admit(lab, limit):
+def admit(lab):
     lab.new_project("a", FILES)
     for agent in TEAM:
         lab.spawn(agent)
@@ -179,41 +178,28 @@ def admit(lab, limit):
     lab.write(action="leader", agent=TEAM[0])
     goal = lab.write(action="create", scope="Offline sign-in display", outcome=GOAL,
                      acceptance=CRITERIA, write_paths=["login.py", "test_login.py"],
-                     require_independent=True, draft=True)
+                     require_independent=True, dispatch_protocol="order.dispatch.v1")
     board = lab.board()
-    assert not board["automatic"] and not board.get("runtime_errors")
-    params = dict(expected_instance=board["instance"], goal=goal["id"], max_calls=limit,
-                  deadline_ms=int(time.time()*1000)+1_800_000, children="scope", meetings=False)
-    plan = lab.work(action="grant.preview", **params)
-    assert plan["step"] == "authorize" and plan["max_calls"] == limit
-    grant = lab.work(action="grant.apply", request_id=nonce(), review_id=plan["review_id"], **params)
-    assert grant["state"] == "active"
-    print("Admitted temporary project. One goal, scoped children, no meetings,", limit, "claims maximum.",
-          flush=True)
+    assert goal["id"] == board["orders"][0]["id"] and not board.get("runtime_errors")
+    print("Dispatched one isolated assignment for independent review.", flush=True)
     return board["instance"]
 
 
 def watch(lab, instance):
-    deadline = time.monotonic() + 2100
-    last, quiet = None, None
-    while time.monotonic() < deadline:
-        grant = lab.work(action="grant.list", expected_instance=instance)["grants"][0]
-        b = lab.board()
-        state = [(o["owner"], o["state"]) for o in b["orders"]]
-        summary = grant["state"], grant["remaining"], state
-        if summary != last:
-            print("Observed", *summary, flush=True)
-            last = summary
-        if b["active_runs"] or grant["in_flight"]:
-            quiet = None
-        elif grant["state"] != "active":
-            return b
-        elif quiet is None:
-            quiet = time.monotonic()
-        elif time.monotonic()-quiet > 30:
-            return b
+    last = None
+    while True:
+        board = lab.board()
+        assert board["instance"] == instance
+        state = [(o["owner"], o["state"]) for o in board["orders"]]
+        if state != last:
+            print("Observed", *state, flush=True)
+            last = state
+        if not board["active_runs"]:
+            if state[0][1] in ("SUBMITTED", "FAILED", "CANCELLED"):
+                return board
+            if not any(row[1] in ("READY", "RUNNING") for row in state):
+                return board
         time.sleep(2)
-    return lab.board()
 
 
 def audit(b, runs, opened, calls):
@@ -248,8 +234,10 @@ def audit(b, runs, opened, calls):
     print("J5 verified. The leader submitted this goal. No user decision was supplied by the script.")
 
 
-def run(home, cap):
+def run(home):
     lab = Lab(home)
+    lab.env.pop("MPA_HOST_MODE", None)
+    lab.env.pop("MPA_WORK_CONCURRENCY", None)
     codex = shutil.which("codex")
     assert codex, "install Codex first"
     source = Path(os.getenv("CODEX_HOME") or Path.home()/".codex")
@@ -259,9 +247,9 @@ def run(home, cap):
     lab.env.update(MPA_CODEX_BIN=codex, MPA_CODEX_SOURCE_HOME=str(source.resolve()),
                    MPA_CODEX_HOOK_SCRIPT=str(REPO / "plugins/codex/hooks/mpa-hook.mjs"))
     with lab.serve():
-        instance = admit(lab, cap)
+        instance = admit(lab)
         board = watch(lab, instance)
-    opened, runs = observe_receipts(home, cap)
+    opened, runs = observe_receipts(home)
     calls = observe_sessions(home / "data/work-hosts")
     audit(board, runs, opened, calls)
 
@@ -269,9 +257,8 @@ def run(home, cap):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True)
-    parser.add_argument("--max-calls", type=int, choices=range(1, 21), required=True)
     args = parser.parse_args()
     if not __debug__:
         parser.error("The live exercise requires Python assertions. Run without -O.")
     with tempfile.TemporaryDirectory(prefix="mpa-team-") as folder:
-        run(Path(folder), args.max_calls)
+        run(Path(folder))

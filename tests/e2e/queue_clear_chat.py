@@ -2,7 +2,7 @@
 Live default `mpa` home-TUI (`tmux`) + real Pi MCP host verification for:
 - All 5 fixed `#start` datasets:
   1. Empty queue (`empty_proj`)
-  2. Single root `READY` + `automatic_off` order (`single_proj`)
+  2. Single root `READY` + `queued` order (`single_proj`)
   3. 19 eligible `READY` orders exceeding the 12-item first lookup page (`nineteen_proj`),
      verified item-by-item on the scrollable TUI review modal
   4. Mixed states (`alpha`: normal READY, held, awaiting release, dependency chain,
@@ -27,7 +27,7 @@ import time
 
 from baseline_r01_r12 import attach_tool_recorder, model_input, parse_tool_msgs
 from personal_tools import say, setup, turns
-from roadmap_lab import Lab, nonce
+from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 
@@ -78,35 +78,8 @@ def compute_independent_expected_queue(board, include_held=False, include_awaiti
     return final_eligible, skipped
 
 
-def grant_single_call(lab, project, goal_id, children="none"):
-    b_cur = lab.board(project)
-    deadline_ms = int((time.time() + 300) * 1000)
-    prev = lab.work(
-        project,
-        action="grant.preview",
-        expected_instance=b_cur["instance"],
-        goal=goal_id,
-        max_calls=1,
-        deadline_ms=deadline_ms,
-        children=children,
-        meetings=False,
-    )
-    lab.work(
-        project,
-        action="grant.apply",
-        request_id=nonce(),
-        expected_instance=b_cur["instance"],
-        review_id=prev["review_id"],
-        goal=goal_id,
-        max_calls=1,
-        deadline_ms=deadline_ms,
-        children=children,
-        meetings=False,
-    )
-
-
 def run_datasets_1_2_3():
-    """Verify Fixed Datasets 1 (empty), 2 (single READY automatic_off + Rows 1/2/3), and 3 (19 orders)."""
+    """Verify Fixed Datasets 1 (empty), 2 (single READY queued + Rows 1/2/3), and 3 (19 orders)."""
     with tempfile.TemporaryDirectory(prefix="mpa-c3-d123-") as root:
         lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
@@ -231,7 +204,7 @@ def run_datasets_1_2_3():
                 tty.keys("1", "Enter")
                 tty.wait(
                     "ROW1-QUEUED",
-                    also=("SINGLE-QUEUE-01", "automatic_off"),
+                    also=("SINGLE-QUEUE-01", "queued"),
                     absent=("正在回复",),
                     timeout=30,
                 )
@@ -259,7 +232,7 @@ def run_datasets_1_2_3():
                 assert lab.board("cancel_read_proj")["orders"][0]["state"] == "READY"
                 assert turns(lab)["items"][-1]["reason"] == "cancelled"
 
-                # Row 2 & Row 3b: Propose clearing single_proj (1 READY automatic_off order), verify explicit display, then REJECT!
+                # Row 2 & Row 3b: Propose clearing single_proj (1 READY queued order), verify explicit display, then REJECT!
                 obs["mode"] = "row2_row3b_single_clear"
                 say(tty, "把 single_proj 排队的工单清空")
                 tty.wait(
@@ -350,7 +323,7 @@ def run_datasets_4_5_and_rows_4_5_6_7():
             stack.callback(claim_release.set)
             obs = {
                 "mode": "propose_alpha_mixed",
-                "grant_mode": "closed",
+                "worker_phase": "closed",
                 "beta_continue_res": None,
                 "contradict_res": None,
                 "ambiguous_ord_clarified": False,
@@ -362,12 +335,17 @@ def run_datasets_4_5_and_rows_4_5_6_7():
             }
 
             def lead_workflow(_api, _req, _me):
-                gm = obs["grant_mode"]
+                gm = obs["worker_phase"]
                 if gm == "running_hold":
+                    assert any(o.get("run") and o["id"]==alpha_running for o in lab.board("alpha")["orders"])
                     running_started.set()
                     running_release.wait(120)
                     return dict(action="submit", evidence="running-done")
                 if gm == "parent_wait":
+                    # Queue an earlier order for the sole worker before the
+                    # child becomes ready. No per-order call count is needed.
+                    obs["worker_phase"] = "running_hold"
+                    lab.write("alpha", action="release",id=alpha_running)
                     return dict(
                         action="wait",
                         note="Delegate child subtask",
@@ -385,6 +363,7 @@ def run_datasets_4_5_and_rows_4_5_6_7():
                     # Missing `evidence` causes `Board::complete` to record `FAILED` cleanly!
                     return dict(action="fail", error="simulated failure")
                 if gm == "claim_drift":
+                    assert any(o.get("run") and o["id"]==alpha_shared_1 for o in lab.board("alpha")["orders"])
                     claim_started.set()
                     claim_release.wait(120)
                     return dict(action="submit", evidence="claimed-done")
@@ -545,10 +524,10 @@ def run_datasets_4_5_and_rows_4_5_6_7():
             )["id"]
             # 5) Accepted closed order
             alpha_closed = lab.write(
-                "alpha", action="create", outcome="ALPHA-CLOSED-01", scope="a-closed", acceptance="acc"
+                "alpha", action="create", dispatch_intent="hold", outcome="ALPHA-CLOSED-01", scope="a-closed", acceptance="acc"
             )["id"]
-            obs["grant_mode"] = "closed"
-            grant_single_call(lab, "alpha", alpha_closed)
+            obs["worker_phase"] = "closed"
+            lab.write("alpha", action="release", id=alpha_closed)
             lab.until(
                 lambda: {"b": lab.board("alpha")},
                 lambda w: next(o for o in w["b"]["orders"] if o["id"] == alpha_closed)["state"] == "SUBMITTED",
@@ -558,10 +537,10 @@ def run_datasets_4_5_and_rows_4_5_6_7():
 
             # 6) FAILED order
             alpha_failed = lab.write(
-                "alpha", action="create", outcome="ALPHA-FAILED-01", scope="a-fail", acceptance="acc"
+                "alpha", action="create", dispatch_intent="hold", outcome="ALPHA-FAILED-01", scope="a-fail", acceptance="acc"
             )["id"]
-            obs["grant_mode"] = "failed"
-            grant_single_call(lab, "alpha", alpha_failed)
+            obs["worker_phase"] = "failed"
+            lab.write("alpha", action="release", id=alpha_failed)
             lab.until(
                 lambda: {"b": lab.board("alpha")},
                 lambda w: next(o for o in w["b"]["orders"] if o["id"] == alpha_failed)["state"] == "FAILED",
@@ -570,10 +549,14 @@ def run_datasets_4_5_and_rows_4_5_6_7():
 
             # 7) Parent WAITING + READY subtask (`ALPHA-SUBTASK-READY`)
             alpha_parent = lab.write(
-                "alpha", action="create", outcome="ALPHA-PARENT-WAIT", scope="a-parent", acceptance="acc"
+                "alpha", action="create", dispatch_intent="hold", outcome="ALPHA-PARENT-WAIT", scope="a-parent", acceptance="acc"
             )["id"]
-            obs["grant_mode"] = "parent_wait"
-            grant_single_call(lab, "alpha", alpha_parent)
+            alpha_running = lab.write(
+                "alpha", action="create", dispatch_intent="hold", outcome="ALPHA-RUNNING-01",
+                scope="a-run", acceptance="acc"
+            )["id"]
+            obs["worker_phase"] = "parent_wait"
+            lab.write("alpha", action="release", id=alpha_parent)
             lab.until(
                 lambda: {"b": lab.board("alpha")},
                 lambda w: any(o.get("outcome") == "ALPHA-SUBTASK-READY" for o in w["b"]["orders"])
@@ -584,12 +567,7 @@ def run_datasets_4_5_and_rows_4_5_6_7():
                 o["id"] for o in lab.board("alpha")["orders"] if o.get("outcome") == "ALPHA-SUBTASK-READY"
             )
 
-            # 8) Actively RUNNING order (`ALPHA-RUNNING-01`)
-            alpha_running = lab.write(
-                "alpha", action="create", outcome="ALPHA-RUNNING-01", scope="a-run", acceptance="acc"
-            )["id"]
-            obs["grant_mode"] = "running_hold"
-            grant_single_call(lab, "alpha", alpha_running)
+            # 8) The running job owns the worker while the new child queues.
             assert running_started.wait(30), "Expected ALPHA-RUNNING-01 to enter RUNNING"
             lab.until(
                 lambda: {"b": lab.board("alpha")},
@@ -699,8 +677,9 @@ def run_datasets_4_5_and_rows_4_5_6_7():
                 tty.keys("x")
                 lab.until(lambda: turns(lab), lambda t: not t["pending"], timeout=15)
 
-                # Release `ALPHA-RUNNING-01`'s 1-call grant now that mixed-state skipping was verified,
-                # so another client can acquire a fresh single-goal grant to claim `SHARED-QUEUE-01` during Row 6!
+                # Keep the queued child and all other unclaimed orders pending
+                # until the explicit resume during the stale decision check.
+                lab.write("alpha",action="automatic",on=False)
                 running_release.set()
                 lab.until(
                     lambda: {"b": lab.board("alpha")},
@@ -727,9 +706,11 @@ def run_datasets_4_5_and_rows_4_5_6_7():
                     scope="a-late-new",
                     acceptance="acc",
                 )["id"]
-                obs["grant_mode"] = "claim_drift"
-                grant_single_call(lab, "alpha", alpha_shared_1)
+                obs["worker_phase"] = "claim_drift"
+                lab.write("alpha",action="automatic",on=True)
                 assert claim_started.wait(30), "Expected SHARED-QUEUE-01 to be concurrently claimed"
+
+                lab.write("alpha",action="automatic",on=False)
 
                 # User attempts to approve the OLD card -> 0 orders cancelled (especially ALPHA-LATE-NEW-01 is NOT cancelled!),
                 # replacement review card pops up highlighting added (`ALPHA-LATE-NEW-01`) and removed (`SHARED-QUEUE-01`)!
@@ -808,7 +789,7 @@ def run_datasets_4_5_and_rows_4_5_6_7():
                 assert final_states[alpha_parent] == "READY"
                 assert final_states[alpha_running] == "SUBMITTED"
                 assert final_states[alpha_shared_1] == "SUBMITTED"
-                assert final_alpha["automatic"] is False
+                assert final_alpha["stopped"] is True and not final_alpha["active_runs"]
 
                 # Beta untouched across the entire session!
                 final_beta = lab.board("beta")

@@ -239,8 +239,9 @@ async fn configure(
         ));
     }
     let team_ready = if !board["leader"].is_null()
-        || board["orders"] != json!([])
-        || board["automatic"] == true
+        || board["seats"]
+            .as_object()
+            .is_some_and(|seats| !seats.is_empty())
     {
         println!(
             "{}",

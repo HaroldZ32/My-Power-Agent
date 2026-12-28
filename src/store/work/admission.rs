@@ -83,8 +83,17 @@ impl Gate {
         let mode = match r.get("dispatch_intent") {
             Some(v) => v
                 .as_str()
-                .filter(|m| matches!(*m, "execute" | "hold" | "draft"))
+                .filter(|m| matches!(*m, "execute" | "hold" | "draft" | "queued"))
                 .ok_or_else(|| Error::Request("invalid_dispatch_intent".into()))?,
+            None if r["dispatch_protocol"] == protocol::DISPATCH => {
+                if flag(r, "draft")? {
+                    "draft"
+                } else if flag(r, "hold")? {
+                    "hold"
+                } else {
+                    "execute"
+                }
+            }
             None if managed && !automatic => "queued",
             None => "execute",
         };
@@ -151,6 +160,9 @@ impl Gate {
         o.planning || permits(self.allowed.as_deref(), &o.write_paths, o.bound_to_policy)
     }
     pub(super) fn reason(&self, o: &Order) -> Option<&'static str> {
+        if o.merged_into.is_some() {
+            return Some("historical_merged");
+        }
         if o.reconciliation.is_some() {
             return Some("pending_reconciliation");
         }

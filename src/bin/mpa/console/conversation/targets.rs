@@ -427,9 +427,9 @@ impl App {
         };
         let board = &self.data["board"];
         let scheduling = if board["automatic"] == true {
-            tr("Automatic runs enabled", "已开启自动执行")
+            tr("Approved deliveries can run", "已授权的交付可执行")
         } else {
-            tr("Waiting for automatic runs", "等待开启自动执行")
+            tr("Waiting for delivery scheduling", "等待启动交付调度")
         };
         let mut lines = vec![
             format!(

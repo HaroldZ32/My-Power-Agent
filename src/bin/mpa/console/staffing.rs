@@ -609,7 +609,7 @@ impl Panel {
                         "先按 g 填目标 和 a 填验收",
                     ));
                 }
-                return self.preview(json!({"kind":"goal","draft":key==Char('d'),"outcome":self.outcome,"acceptance":self.acceptance,
+                return self.preview(json!({"kind":"goal","dispatch_protocol":"order.dispatch.v1","draft":key==Char('d'),"outcome":self.outcome,"acceptance":self.acceptance,
                     "write_paths":self.paths,"meeting_first":self.meeting}));
             }
             _ => {}

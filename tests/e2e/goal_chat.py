@@ -9,7 +9,7 @@ from first_project import PROJECT, login_workflow
 from goal_grants import history
 from model_meeting import CHECK, CHECKS, DEV, QA
 from personal_tools import setup, turns
-from plan_lab import approve, pending, proposed, send
+from plan_lab import approve, dispatched, pending, proposed, send
 from roadmap_lab import Lab
 from terminal_lab import Terminal
 
@@ -28,8 +28,8 @@ def investigation_scope(lab):
         seats(lab)
         lab.write(action="create", outcome="Other task", scope="Code", acceptance="Tests",
                   write_paths=["README.md"])
-        original = lab.board()
-        uid = original["instance"]
+        uid = lab.board()["instance"]
+        engine.workflow = lambda *_: dict(action="submit", evidence="READ-ONLY-COMPLETE")
         inspect = dict(REPORT, project="a", dispatch="execute", work_kind="read_only")
         with Terminal(lab).open("zh", 130, 43) as tty:
             for text in [
@@ -39,12 +39,19 @@ def investigation_scope(lab):
                 "帮我查查哪里的输入不对，代码先别动。",
             ]:
                 send(api, tty, text, **inspect)
-                draft = pending(lab, tty)["effect"]
+                draft = dispatched(lab, text)["effect"]
                 assert "budget" not in draft and draft["dispatch"] == "execute"
                 assert not draft["order"]["write_paths"]
-                tty.wait("只读", also=("条件满足后领取",))
-                tty.keys("n")
-                lab.until(lambda: turns(lab), lambda p: not p["pending"])
+                final = lab.until(lab.board, lambda b: b["orders"][-1]["state"] == "SUBMITTED"
+                                  and not b["active_runs"])
+                assert final["orders"][-1]["result"] == "READ-ONLY-COMPLETE"
+                n = len(final["orders"]) - 1
+                lab.until(lambda: turns(lab), lambda p: sum(
+                    t.get("source") == "order_result" and t["status"] == "done"
+                    for t in p["items"]) == n)
+            original = lab.board()
+            requests = engine.posts
+            assert engine.checked == 4 and original["orders"][0]["state"] == "READY"
             for text, args in [
                 ("给我创建一个登录排查工单，别改代码。", dict(inspect, write_paths=["README.md"])),
                 ("帮我查一下登录失败的原因，只读。", dict(inspect, write_paths=["README.md"])),
@@ -59,7 +66,7 @@ def investigation_scope(lab):
                                    (p["pending"] or p["items"][-1]["status"] == "done"), timeout=30)
                 assert not result["pending"], text
                 assert result["items"][-1]["calls"][-1]["state"] == "blocked_by_turn_intent", text
-            assert lab.board() == original and not history(lab, uid) and engine.posts == 0
+            assert lab.board() == original and not history(lab, uid) and engine.posts == requests
     print("Read-only scope, existing writable goal and withdrawal verified")
 
 
@@ -86,20 +93,22 @@ def chat(lab, combined):
         uid = initial["instance"]
         with Terminal(lab).open("zh", 130, 43) as tty:
             if combined:
-                send(api, tty, "先查 a 登录失败的输入，只读。", project="a",
-                     dispatch="execute", work_kind="read_only", **REPORT)
+                prompt = "先查 a 登录失败的输入，只读。"
+                send(api, tty, prompt, project="a", work_kind="read_only", **REPORT)
+                result = dispatched(lab, prompt)["receipt"]["result"]
             else:
-                send(api, tty, "a 登记登录排查目标，先别开工。", project="a", dispatch="register", **REPORT)
-                draft = pending(lab, tty)
-                tty.wait("保存为草稿", also=("只读", "Public login form", "List failing inputs"))
-                result = approve(lab, api, tty, draft)["result"]
+                prompt = "a 登记登录排查目标，先别开工。"
+                send(api, tty, prompt, project="a", dispatch="register", work_kind="read_only", **REPORT)
+                saved = dispatched(lab, prompt)
+                assert saved["effect"]["order"]["scope"] == REPORT["scope"]
+                result = saved["receipt"]["result"]
                 assert result["state"] == "DRAFT" and not result["claimed"] and engine.posts == 0
                 assert not history(lab, uid)
                 send(api, tty, "发布刚才登记的登录排查目标，开始排查。", action="publish",
                      project="a", goal="Login failure")
-            draft = pending(lab, tty)
-            tty.wait("只读")
-            result = approve(lab, api, tty, draft)["result"]
+                draft = pending(lab, tty)
+                tty.wait("只读")
+                result = approve(lab, api, tty, draft)["result"]
             assert result["state"] == "READY" and not result["claimed"]
             assert working.wait(30)
             first, order = lab.board()["orders"]
@@ -143,15 +152,17 @@ def integrated(lab, after_accept=None, *, home_review=None):
             lab.write(PROJECT, action="join", agent=agent, harness="pi", profile_id="engineering", revision=1)
         lab.write(PROJECT, action="leader", agent=LEAD)
         with Terminal(lab).open("zh", 145, 52) as tty:
-            send(api, tty, "给 my-app 排个登录锁定的任务，只改 login.py，独立验证。", project=PROJECT,
+            stages, evidence = login_workflow(lab, engine, None, LEAD, DEV, QA)
+            prompt = "给 my-app 排个登录锁定的任务，只改 login.py，独立验证。"
+            send(api, tty, prompt, project=PROJECT,
                  action="create", outcome="Implement lockout", scope="Login only", write_paths=["login.py"],
                  acceptance="Lock for ten minutes after five failures", verification=CHECKS,
                  require_independent=True, dispatch="execute", work_kind="change")
-            req = pending(lab, tty)
-            tty.wait("要求独立验证", also=("login.py", "Lock for ten minutes", "exact unlock"))
-            assert engine.posts == 0
-            stages, evidence = login_workflow(lab, engine, None, LEAD, DEV, QA)
-            goal = approve(lab, api, tty, req)["result"]["goal"]
+            req = dispatched(lab, prompt)
+            spec = req["effect"]["input"]
+            assert spec["require_independent"] and spec["write_paths"] == ["login.py"]
+            assert "exact unlock" in spec["acceptance"]
+            goal = req["receipt"]["result"]["goal"]
             assert lab.board(PROJECT)["orders"][0]["id"] == goal
             if home_review:
                 home_review(lab, api, tty)

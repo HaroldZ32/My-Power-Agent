@@ -19,6 +19,15 @@ pub(in crate::store) use requests::plans::project::{
 pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::tool_with_capacity;
 
+// Local CLI and admin tasks must observe the same constraints as a home turn.
+pub(super) fn task_limits(outcome: &str) -> (bool, bool) {
+    let turn = json!({"prompt":outcome});
+    (
+        intent::investigation::read_only(&turn),
+        intent::turn_holds_execution(&turn),
+    )
+}
+
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
         profile::initialize(db)?;
@@ -8855,6 +8864,31 @@ mod tests {
                 .value;
             let root=s.work_request("alpha","0",&json!({"action":"create","scope":"reader","outcome":"audit",
                 "acceptance":"verified","dispatch_intent":"execute","version":board["version"],"request_id":"long"})).unwrap().value;
+            // Reproduce a long-lived project in the same exercise as
+            // rework, a failed member and the sixty-minute boundary.
+            let mut body: Value =
+                s.db.query_row(
+                    "SELECT body FROM work_boards WHERE project='alpha'",
+                    [],
+                    |row| stored_json(row.get(0)?),
+                )
+                .unwrap();
+            let live = body["orders"][0].take();
+            let mut archived: Vec<Value> = (0..1025)
+                .map(|n| {
+                    let mut entry = live.clone();
+                    entry["id"] = json!(format!("WO-prior-{n}"));
+                    entry["state"] = json!("ACCEPTED");
+                    entry
+                })
+                .collect();
+            archived.push(live);
+            body["orders"] = json!(archived);
+            s.db.execute(
+                "UPDATE work_boards SET body=? WHERE project='alpha'",
+                [body.to_string()],
+            )
+            .unwrap();
             for i in 0..7 {
                 let next = s.next_work(None).unwrap().value;
                 assert_eq!(next["order_id"], root["id"]);
@@ -8871,8 +8905,39 @@ mod tests {
                     "WAITING"
                 );
                 test_clock::advance(std::time::Duration::from_secs(601));
-                let check = s.next_work(None).unwrap().value;
+                let mut check = s.next_work(None).unwrap().value;
                 assert_eq!(check["order"]["parent"], root["id"]);
+                if i == 3 {
+                    let failed = field(&check, "run").unwrap().to_owned();
+                    s.work_control(WorkCommand::Stage {
+                        run: failed.clone(),
+                        result: json!({"error":"member failure"}),
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        s.finish_work(&failed, false).unwrap().value["state"],
+                        "FAILED"
+                    );
+                    let leader = s.next_work(None).unwrap().value;
+                    assert_eq!(leader["order_id"], root["id"]);
+                    let actor = field(&leader, "run").unwrap().to_owned();
+                    s.work_control(WorkCommand::Stage {
+                        run: actor.clone(),
+                        result: json!({
+                            "action":"wait","note":"recover",
+                            "actions":[{"action":"retry","id":check["order_id"]}]
+                        }),
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        s.finish_work(&actor, false).unwrap().value["state"],
+                        "WAITING"
+                    );
+                    let retry = s.next_work(None).unwrap().value;
+                    assert_eq!(retry["order_id"], check["order_id"]);
+                    assert_ne!(retry["run"], failed);
+                    check = retry;
+                }
                 let run = field(&check, "run").unwrap().to_owned();
                 s.work_control(WorkCommand::Stage {
                     run: run.clone(),
@@ -8899,8 +8964,26 @@ mod tests {
                 }
             }
             let (n,elapsed):(i64,i64)=s.db.query_row("SELECT count(*),max(ended_ms)-min(started_ms) FROM order_attempts WHERE state='completed' OR state='waiting'", [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
-            assert_eq!(n, 21);
+            assert_eq!(n, 22);
             assert!(elapsed > 3_600_000);
+            let failed: i64 =
+                s.db.query_row(
+                    "SELECT count(*) FROM order_attempts WHERE state='failed'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(failed, 1);
+            let retained: i64 =
+                s.db.query_row(
+                    "SELECT count(*) FROM work_boards, json_each(body,'$.orders') AS o
+                WHERE project='alpha' AND o.value->>'id' GLOB 'WO-prior-*'
+                AND o.value->>'state'='ACCEPTED'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(retained, 1025);
         })
     }
 

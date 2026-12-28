@@ -307,8 +307,8 @@ impl App {
                     let b = &self.data["board"];
                     let queue_action = b["instance"].is_string()
                         && match op {
-                            Op::Start => b["stopped"] == true || b["automatic"] == false,
-                            Op::Stop => b["stopped"] == false,
+                            Op::Start => needs_resume(b),
+                            Op::Stop => claims_enabled(b),
                             _ => false,
                         };
                     if queue_action || self.rows.iter().any(|row| row.ops.contains(&op)) {

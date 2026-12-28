@@ -11,6 +11,7 @@ pub(super) mod direct;
 mod environment;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
+mod history;
 pub(super) mod interaction;
 mod liveness;
 mod meetings;
@@ -18,6 +19,7 @@ pub(in crate::store) mod migration;
 mod models;
 pub(super) mod personal;
 mod planning;
+mod protocol;
 pub use personal::catalog::{
     is_personal_chat_tool, is_personal_plan_tool, personal_chat_tools, ActorScope,
     ExcludedSurfaceSpec, HomeRoute, UserActionSpec, EXCLUDED_NON_USER0_SURFACES,
@@ -273,6 +275,8 @@ struct Order {
     planning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reconciliation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_into: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -454,7 +458,10 @@ impl Board {
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
-            if o.parent.is_none() && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
+            if o.parent.is_none()
+                && o.merged_into.is_none()
+                && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+            {
                 o.owner = self.leader.clone().unwrap_or_default();
             }
         }
@@ -473,7 +480,9 @@ impl Board {
             delivery::invalidate(db, p, None)?;
             board.automatic = false;
             for order in &mut board.orders {
-                if order.run.is_none() && !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
+                if order.run.is_none()
+                    && order.merged_into.is_none()
+                    && !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
                 {
                     order.state = "CANCELLED".into();
                     order.version += 1;
@@ -651,9 +660,15 @@ impl Board {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let scope = knowledge::uid(db, &p.name)?;
         view["instance"] = json!(scope);
+        view["dispatch_protocol"] = json!(protocol::DISPATCH);
         if p.snapshot_id.is_some() {
             view["project_version"] = promotion::head(db, &scope)?;
             view["deliveries"] = delivery::brief(db, &scope)?;
+            view["queued_delivery"] = json!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM delivery_orders WHERE uid=? AND state='QUEUED')",
+                [&scope],
+                |row| row.get::<_, bool>(0)
+            )?);
             secretary::followups::annotate(db, &scope, &mut view)?;
             delivery::plan::annotate(db, &scope, view["orders"].as_array_mut().unwrap())?;
         }
@@ -818,13 +833,17 @@ impl Board {
         if r.get("assistant_limit").is_some() {
             return invalid("assistant_limit_retired_upgrade_client");
         }
+        if r.get("parent").is_none() {
+            protocol::check_create(r)?;
+        }
         // An explicit root may wait for a real appointment. Never bind it
         // to the user or to whichever member happens to be available.
         let leader = match &self.leader {
             Some(id) => id.clone(),
             None if self.enabled
                 && r.get("parent").is_none()
-                && r.get("dispatch_intent").is_some() =>
+                && (r.get("dispatch_intent").is_some()
+                    || r["dispatch_protocol"] == protocol::DISPATCH) =>
             {
                 String::new()
             }
@@ -836,6 +855,9 @@ impl Board {
             }
             let pid = field(r, "parent")?;
             let root = &self.orders[self.index(pid)?];
+            if root.merged_into.is_some() {
+                return conflict("historical_order_merged");
+            }
             if root.meeting_first || !root.meeting_waits.is_empty() {
                 return conflict("meeting_required");
             }
@@ -862,6 +884,7 @@ impl Board {
         for d in &deps {
             let dep = &self.orders[self.index(d)?];
             if dep.state == "CANCELLED"
+                || dep.merged_into.is_some()
                 || dep.resolution.is_some()
                 || dep.integration_check.is_some()
                 || dep.parent != parent
@@ -949,6 +972,7 @@ impl Board {
             issuer: actor.into(),
             planning,
             reconciliation: None,
+            merged_into: None,
             read_only,
             bound_to_policy,
             scope: scope.into(),
@@ -1186,6 +1210,7 @@ impl Board {
                         self.leader = Some(id.into());
                         for o in &mut self.orders {
                             if o.parent.is_none()
+                                && o.merged_into.is_none()
                                 && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
                             {
                                 if !o.owned_by(id) {
@@ -1227,6 +1252,9 @@ impl Board {
         let id = field(r, "id")?;
         let i = self.index(id)?;
         let o = &self.orders[i];
+        if o.merged_into.is_some() {
+            return conflict("historical_order_merged");
+        }
         let manager = user || (o.parent.is_some() && self.leader(actor));
         let owner = o.owned_by(actor);
         if o.run.is_some() && !(user && op == "cancel") {
@@ -1309,14 +1337,6 @@ impl Board {
         let o = &mut self.orders[i];
         let mut wake = None;
         match op {
-            "resume"
-                if user
-                    && o.parent.is_none()
-                    && matches!(self.dispatch.intent(o), "historical" | "reconcile")
-                    && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") =>
-            {
-                field(r, "note")?;
-            }
             "publish" if manager && o.state == "DRAFT" => o.state = "READY".into(),
             "hold" | "release" if manager && o.state == "READY" => o.hold = op == "hold",
             "approve" if user && o.state == "READY" => o.approval = false,
@@ -1734,7 +1754,11 @@ impl Store {
         installed: Option<&[&str]>,
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let out = Self::work_tx(&tx, project, actor, req, installed)?;
+        let out = if req.get("dispatch_protocol").is_some() {
+            protocol::direct(&tx, project, actor, req, installed)?
+        } else {
+            Self::work_tx(&tx, project, actor, req, installed)?
+        };
         tx.commit()?;
         if matches!(
             req["action"].as_str(),
@@ -1930,7 +1954,7 @@ impl Store {
         if let Some(response) = replay(tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
-        if action == "resume"
+        if matches!(action, "resume" | "merge_history")
             && (actor != "0" || req["expected_instance"] != knowledge::uid(tx, project)?)
         {
             return conflict("resume_requires_local_instance");
@@ -2033,6 +2057,10 @@ impl Store {
             relation::edit(tx, &p, actor, req)?
         } else if action == "issue." || action.starts_with("issue.") {
             issue::edit(tx, &p, &mut b, actor, req, None)?
+        } else if action == "create" && req["dispatch_protocol"] == protocol::DISPATCH {
+            b.apply(&p, actor, &protocol::task(req)?)?
+        } else if matches!(action, "resume" | "merge_history") {
+            history::decide(tx, &p, &mut b, req)?
         } else if action == "cancel.batch" {
             b.cancel_batch(tx, &p, actor, req)?
         } else {

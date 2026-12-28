@@ -38,7 +38,7 @@ class LegacyLab(UpgradeLab):
         return super().spawn(agent, bins or self.bins)
 
 
-def capture(lab, old, stack):
+def capture(lab, old, stack, *, prepare_work=False):
     """Return a paused, verified backup and stable references for comparison."""
     lab.select(old)
     assert lab.invoke("mpa", "--version").strip() == b"mpa 0.7.1"
@@ -53,11 +53,15 @@ def capture(lab, old, stack):
     assert version in (54, 55), version
     lab.profile("director")
     lab.service("manager", "director")
+    if prepare_work:
+        lab.account(stack, "labor", "8692", "pi")
+        lab.profile("labor")
     for agent in ("8691", "8692"):
         lab.spawn(agent)
     for project in ("a", "paused"):
         lab.new_project(project)
-        lab.write(project, action="join", agent="8692", harness="pi", profile_id="desk", revision=1)
+        lab.write(project, action="join", agent="8692", harness="pi",
+                  profile_id="labor" if prepare_work else "desk", revision=1)
         lab.write(project, action="leader", agent="8692")
     old_order = dict(action="create", outcome="Same title", scope="Old", acceptance="Old")
     lab.write("paused", **old_order)

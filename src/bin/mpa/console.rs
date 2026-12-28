@@ -683,7 +683,6 @@ impl App {
                             matches!(
                                 op,
                                 Op::Ask
-                                    | Op::New
                                     | Op::Send
                                     | Op::Reply
                                     | Op::Accept
@@ -691,13 +690,23 @@ impl App {
                                     | Op::Add
                                     | Op::Answer
                                     | Op::Rework
-                            ) || self.data["board"]["automatic"] == true
+                            )
                         }
                     };
                     if confirm {
                         dialog = Dialog::Confirm(*op, value);
                     } else {
                         return Some((*op, value));
+                    }
+                }
+                (Dialog::Write(Op::New, editor), Char('w' | 'W'))
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && self.staffing_supported()
+                        && self.data["board"]["enabled"] == true
+                        && !editor.text.trim().is_empty() =>
+                {
+                    if let Some(next) = self.edit_goal_scope(Op::New, editor.text.trim()) {
+                        return Some(next);
                     }
                 }
                 (Dialog::Write(_, editor), code) => editor.edit(code),
@@ -1576,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn billed_actions_cancel_and_editor_keys_are_literal() {
+    fn project_resume_can_be_cancelled_and_plain_tasks_dispatch_once() {
         let mut app = project();
         press(&mut app, Down);
         press(&mut app, Enter);
@@ -1593,9 +1602,7 @@ mod tests {
         press(&mut app, KeyCode::Left);
         press(&mut app, KeyCode::Backspace);
         press(&mut app, Char('原'));
-        assert!(press(&mut app, Enter).is_none());
-        assert!(matches!(app.dialog,Some(Dialog::Confirm(Op::New,ref s)) if s=="ql原文"));
-        assert!(press(&mut app, Char('n')).is_none());
+        assert!(matches!(press(&mut app, Enter), Some((Op::New,ref s)) if s=="ql原文"));
         assert!(!app.quit && app.dialog.is_none());
     }
 

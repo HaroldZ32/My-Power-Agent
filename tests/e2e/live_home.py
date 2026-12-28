@@ -1,0 +1,198 @@
+"""V28. Set up a disposable Home for an independent operator.
+
+Requires an already logged-in Codex and an operator who may use the real
+service. Uses the stock host adapter. Only synthetic projects are provisioned.
+The observer never types in Home, answers a question, chooses a tool or
+modifies a task. Use tmux to interact with the displayed socket. The separate
+observer prompt accepts 'open', 'record' or 'finish' only.
+"""
+import argparse
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+
+from roadmap_lab import Lab, REPO, nonce
+from terminal_lab import Terminal
+
+PROJECTS = {
+    "Orchid": {
+        "factory.py": 'def spawn(name):\n    return dict(name=name, harness="local", model="default")\n',
+        "test_factory.py": '''import unittest
+from factory import spawn
+
+
+class FactoryTests(unittest.TestCase):
+    def test_new(self):
+        self.assertEqual(spawn("A"), dict(name="A", harness="local", model="default"))
+''',
+    },
+    "Kestrel": {
+        "units.py": "def days(hours):\n    return hours / 24\n",
+        "test_units.py": '''import unittest
+from units import days
+
+
+class UnitTests(unittest.TestCase):
+    def test_day(self):
+        self.assertEqual(days(24), 1)
+''',
+    },
+}
+
+
+def configure(lab):
+    source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    codex = shutil.which("codex")
+    if not (codex and (source / "auth.json").is_file()):
+        raise SystemExit("This exercise requires the normal, signed-in Codex CLI.")
+    for key in ("MPA_HOST_MODE", "MPA_WORK_CONCURRENCY"):
+        lab.env.pop(key, None)
+    lab.env.update(MPA_CODEX_BIN=codex, MPA_CODEX_SOURCE_HOME=str(source.resolve()),
+                   MPA_CODEX_HOOK_SCRIPT=str(REPO / "plugins/codex/hooks/mpa-hook.mjs"))
+    return subprocess.check_output([codex, "--version"], env=lab.env, cwd=lab.home,
+                                   text=True, timeout=10).strip()
+
+
+def provision(lab):
+    def models(action, **fields):
+        lab.api("models", action=action, request_id=nonce(), harness="codex",
+                version=lab.api("models", action="list")["version"], profile_id="team", **fields)
+
+    models("create", name="Team", model=None)
+    models("default.set", revision=1)
+    lab.service("secretary", "team")
+    lab.service("manager", "team")
+    seats = [str(i) for i in secrets.SystemRandom().sample(range(81000, 89999), 7)]
+    for agent in seats:
+        lab.spawn(agent)
+    projects = {}
+    for i, (label, files) in enumerate(PROJECTS.items()):
+        project = label + "-" + secrets.token_hex(2)
+        team = seats[i * 3:i * 3 + 3]
+        lab.new_project(project, files)
+        if not lab.board(project)["enabled"]:
+            lab.write(project, action="enable")
+        for agent in team:
+            lab.write(project, action="join", agent=agent, harness="codex", profile_id="team", revision=1)
+        lab.write(project, action="leader", agent=team[0])
+        projects[project] = dict(team=team, sources=list(files))
+    lab.api("director", action="appoint", epoch=0, agent=seats[-1], projects=list(projects), level=2)
+    return dict(projects=projects, manager=seats[-1])
+
+
+def counts(home):
+    # Distinct positive usage updates are evidence of completed model replies.
+    # Do not guess the number of network retries from a process count.
+    sessions, completed, unreadable = 0, 0, 0
+    for path in home.glob("data/**/sessions/**/rollout-*.jsonl"):
+        if path.is_symlink() or not path.resolve().is_relative_to(home):
+            continue
+        sessions += 1
+        previous = 0
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line).get("payload") or {}
+                except ValueError:
+                    unreadable += 1
+                    continue
+                if item.get("type") != "token_count":
+                    continue
+                usage = (item.get("info") or {}).get("total_token_usage") or {}
+                total = usage.get("total_tokens", 0)
+                if total > previous:
+                    completed += 1
+                    previous = total
+    return dict(sessions=sessions, usage_increases=completed, incomplete_records=unreadable)
+
+
+def snapshot(home):
+    path = home / "state/mailbox.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+
+        def rows(query):
+            return [dict(r) for r in db.execute(query)]
+
+        # Whitelist business metadata only. Keep transcripts, request arguments,
+        # storage paths, provider data and bearer credentials out of the report.
+        return dict(
+            turns=rows("""SELECT seq,status,created_ms,updated_ms,body->>'source' AS source,
+                         body->>'starts' AS starts FROM personal_turns ORDER BY seq"""),
+            approvals=rows("""SELECT seq,kind,state,body->>'tool' AS tool,
+                             decision->>'decision' AS decision FROM chat_requests ORDER BY seq"""),
+            dispatch=rows("""SELECT action,state,created_ms,updated_ms FROM dispatch_attempts
+                            ORDER BY created_ms"""),
+            roots=rows("""SELECT order_id,slot,intent,created_ms,updated_ms FROM order_dispatch
+                         ORDER BY created_ms"""),
+            orders=rows("""SELECT project,o.value->>'id' AS id,o.value->>'parent' AS parent,
+                          o.value->>'owner' AS owner,o.value->>'version' AS version,
+                          o.value->>'state' AS state,o.value->>'snapshot_id' AS snapshot,
+                          o.value->>'commit' AS git_commit,
+                          o.value->>'$.integration.verification.passed' AS passed
+                          FROM work_boards b,json_each(b.body,'$.orders') o"""),
+            runs=rows("""SELECT project,owner,order_id,started_ms,ended_ms,
+                        result->>'action' AS result FROM work_runs ORDER BY started_ms"""),
+            reports=rows("""SELECT seq,order_id,kind,version,state,created_ms,ack_ms,
+                           visible_ref IS NOT NULL AS delivered FROM order_events ORDER BY seq"""),
+            provider=counts(home))
+
+
+def trial(home, report):
+    lab = Lab(home)
+    version = configure(lab)
+    with lab.serve():
+        setup = provision(lab)
+        info = dict(case="V28", cli=version, **setup)
+        (report / "setup.json").write_text(json.dumps(info, indent=2) + "\n")
+        tty = Terminal(lab)
+        print(json.dumps(info), flush=True)
+        index = 0
+
+        def record():
+            nonlocal index
+            data = snapshot(home)
+            with (report / f"observation-{index:03d}.json").open("x") as out:
+                json.dump(data, out, indent=2)
+                out.write("\n")
+            index += 1
+            print("Saved", {k: len(v) for k, v in data.items() if isinstance(v, list)}, flush=True)
+
+        while True:
+            with tty.open(lang=None, width=144, height=45, clear_language=True) as ui:
+                print("Home ready. tmux -S", ui.args[2], "attach", flush=True)
+                while True:
+                    try:
+                        command = input("Observer [open after exit / record / finish] ").strip()
+                    except EOFError:
+                        command = "finish"
+                    if command == "record":
+                        record()
+                    elif command == "finish":
+                        record()
+                        return
+                    elif command == "open":
+                        if tty.run("list-sessions", check=False).strip():
+                            print("Close Home before reopening.", flush=True)
+                            continue
+                        record()
+                        break
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", required=True)
+    parser.add_argument("--case", choices=["V28"], default="V28")
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    args.report.mkdir(mode=0o700, parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix="home-") as root:
+        trial(Path(root).resolve(), args.report.resolve())

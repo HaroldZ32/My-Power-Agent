@@ -191,8 +191,10 @@ class Lab:
             for item in value.get("orders", []):
                 if item["state"] == "FAILED":
                     raise AssertionError((item["scope"], item.get("note"), item.get("result")))
-            if value.get("stopped") or value.get("failures"):
-                raise AssertionError((value["phase"], value.get("stopped"), value.get("failures")))
+            # A work board can legitimately pause new claims while an existing
+            # Run finishes. Only a stopped workflow indicates a failed wait.
+            if value.get("failures") or (value.get("stopped") and "orders" not in value):
+                raise AssertionError((value.get("phase"), value.get("stopped"), value.get("failures")))
             time.sleep(0.2)
         if not isinstance(value, dict):
             raise AssertionError(("timeout", type(value).__name__))

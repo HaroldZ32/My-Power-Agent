@@ -63,13 +63,13 @@ impl Stage<'_> {
     fn matches(&self, filter: &str, order: &Order) -> bool {
         match filter {
             "all" => true,
-            "included" => self.phase != "cancelled",
+            "included" => !matches!(self.phase, "cancelled" | "merged"),
             "goals" => order.parent.is_none(),
             "attention" => self.attention,
             "decisions" => self.decision,
             "blocked" => !self.blockers.is_empty(),
             "active" => matches!(self.phase, "running" | "starting" | "finishing"),
-            "open" => !matches!(self.phase, "accepted" | "cancelled"),
+            "open" => !matches!(self.phase, "accepted" | "cancelled" | "merged"),
             phase => phase == self.phase,
         }
     }
@@ -258,6 +258,9 @@ impl Project<'_> {
             "phase":stage.phase,"next":stage.next,"actor":stage.actor,"blockers":stage.blockers,
             "decision":stage.decision,"attention":stage.attention,"accepted":child.accepted,
             "children":child.total,"cancelled":child.cancelled,"updated_ms":updated});
+        if let Some(survivor) = &o.merged_into {
+            card["merged_into"] = json!(survivor);
+        }
         // A closed order can link to its verified participant without
         // implying a live seat or projecting the person's current role.
         if detail && closed {

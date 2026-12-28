@@ -17,6 +17,7 @@ pub(in crate::console) fn label(code: &str) -> &str {
         "leader_review" => tr("Awaiting leader review", "待负责人审核"),
         "unverified" => tr("Status unverified", "状态待核实"),
         "project_stopped" => tr("New claims paused", "项目已停止领取"),
+        "historical_merged" => tr("Merged into another order", "已归并到其他工单"),
         "historical_hold" => tr("Old order held for review", "旧工单暂缓"),
         "pending_reconciliation" => tr("Receipt unknown", "原回执待核对"),
         "write_conflict" => tr("Overlapping writes", "写入范围冲突"),

@@ -171,7 +171,7 @@ async fn open(add: bool) -> Result<()> {
                     )
                 );
             }
-            if board["automatic"] == true {
+            if claims_enabled(&board) {
                 println!(
                     "{}",
                     tr(
@@ -196,10 +196,10 @@ async fn open(add: bool) -> Result<()> {
             println!(
                 "\n  1  {}    2  {}",
                 tr("Add task", "添加任务"),
-                if board["automatic"] == true {
-                    tr("Stop auto-run", "停止自动执行")
+                if claims_enabled(&board) {
+                    tr("Pause new claims", "暂停领取")
                 } else {
-                    tr("Enable auto-run", "开启自动执行")
+                    tr("Resume the project", "恢复项目")
                 }
             );
             if !orders.is_empty() {
@@ -246,7 +246,7 @@ async fn open(add: bool) -> Result<()> {
 }
 
 async fn action(client: &AdminClient, name: &str, board: &mut Value, choice: &str) -> Result<()> {
-    let auto = board["automatic"] == true;
+    let auto = claims_enabled(board);
     let orders = board["orders"].as_array().unwrap();
     match choice {
         "1" => {
@@ -254,12 +254,6 @@ async fn action(client: &AdminClient, name: &str, board: &mut Value, choice: &st
             let goal = field(tr("What should the team do?", "希望团队做什么？"))?;
             if goal.is_empty() {
                 return Ok(());
-            }
-            if auto {
-                println!("{}", cost());
-                if !confirm(tr("Add and run this task?", "添加并自动执行这项任务？"))? {
-                    return Ok(());
-                }
             }
             change(client, name, board, &["task", &goal]).await?;
             if !auto {
@@ -283,10 +277,10 @@ async fn action(client: &AdminClient, name: &str, board: &mut Value, choice: &st
             );
         }
         "2" => {
-            println!("{}", cost());
+            println!("{}", scheduling_notice());
             if confirm(tr(
-                "Enable auto-run for this project?",
-                "为此项目开启自动执行？",
+                "Resume new claims for this project?",
+                "恢复此项目的新任务领取？",
             ))? {
                 change(client, name, board, &["start"]).await?;
             }
@@ -342,9 +336,6 @@ async fn action(client: &AdminClient, name: &str, board: &mut Value, choice: &st
                 "FAILED" => ("retry", ""),
                 _ => return Ok(()),
             };
-            if auto && op != "accept" {
-                println!("{}", cost());
-            }
             if op == "retry" {
                 if confirm(tr(
                     "Retry after checking the workspace?",

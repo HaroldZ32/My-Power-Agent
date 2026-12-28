@@ -485,9 +485,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "affected_dispatch": active_dispatch,
                     "irreversible": action == "abort",
                     "scope_distinction": match action {
-                        "pause" => "pauses_project_and_residents_distinct_from_grant_pause",
+                        "pause" => "pauses_project_and_residents_distinct_from_stopping_claims",
                         "resume" => "resumes_paused_project_to_active",
-                        _ => "irreversibly_aborts_project_cancels_open_orders_stops_residents_distinct_from_grant_stop_or_agent_kill",
+                        _ => "irreversibly_aborts_project_cancels_open_orders_stops_residents",
                     },
                 },
                 "execution_impact": {

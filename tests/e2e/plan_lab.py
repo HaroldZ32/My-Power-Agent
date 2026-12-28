@@ -1,8 +1,16 @@
 """Drive reviewed actions through the real console. Model choices are scripted."""
+from contextlib import closing
+import sqlite3
+
 from personal_tools import model_input, say, turns
 
 
 def proposed(api, messages, names):
+    data = model_input(messages)
+    if "order_report" in data:
+        assert all(key not in data for key in ("history", "continuation", "user"))
+        assert not any("chat_" in name for name in names)
+        return "REPORT-" + data["order_report"]["kind"]
     assert api.tool in str(names)
     tool = [m for m in messages if m["role"] == "tool"]
     if tool:
@@ -20,6 +28,26 @@ def send(api, tty, utterance, **params):
     api.number = getattr(api, "number", 0) + 1
     api.params = params
     say(tty, utterance)
+
+
+def dispatched(lab, prompt, tool="chat_goal", action="create"):
+    """Require an actual delegated write, with no user decision or fake approval."""
+    page = lab.until(lambda: turns(lab), lambda p: any(
+        t.get("text") == prompt and t["status"] in ("waiting", "done", "interrupted")
+        for t in p["items"]), timeout=55)
+    turn = next(t for t in reversed(page["items"]) if t.get("text") == prompt)
+    assert not page["pending"] and turn["status"] == "done", (
+        turn["status"], turn.get("reason"), [p["kind"] for p in page["pending"]])
+    path = lab.root / "state/mailbox.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        (request, decision), = conn.execute("""SELECT id,decision->>'decision' FROM chat_requests
+            WHERE turn=? AND state='done' AND body->>'tool'=? AND body->>'$.effect.action'=?""",
+            (turn["request_id"], tool, action))
+    assert decision in ("dispatch", "manager_execute"), decision
+    plan = lab.api("secretary", action="personal.request", id=request)
+    assert plan["effect"]["action"] == action and plan["state"] == "done"
+    assert plan["receipt"]["confirmed"] and plan["receipt"]["result"]["action"] == action
+    return plan
 
 
 def pending(lab, tty):

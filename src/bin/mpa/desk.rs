@@ -22,7 +22,7 @@ Use the full WO-… task ID when running shell commands.
 
 For integrated goals, open mpa and choose Tasks and evidence to review.
 Acceptance does not merge code. Replies, rework and retries can run again
-while auto-run is on. Check status before start app. Charges may apply.
+unless paused. Use start app to resume new claims.
 
 For a pending proposal #7, review the operation before approve app 7 or
 reject app 7. For a resident leader's question use mpa_project answer
@@ -46,8 +46,8 @@ R 刷新，Esc 返回，L 切换语言，Q 退出。mpa --legacy 打开旧版面
   FAILED      重试 app WO-…    先排查失败原因。
 
 需联合验收的目标请打开 mpa，在「工单和证据」中核对并验收。
-验收不会合并代码。开启自动执行时，答复、退回和重试后可能立即执行。
-重新启动前先核对队列，启动 app 会开启自动执行，可能产生费用。
+验收不会合并代码。未暂停时，答复、退回和重试后可以继续执行。
+启动 app 恢复项目领取，不解除历史暂缓或单项挂起。
 
 遇到 pending 提案 #7，核对操作后输入 批准 app 7 或 拒绝 app 7。
 常驻负责人的请示需在终端用 mpa_project answer 和请示号回复。
@@ -67,9 +67,9 @@ const GUIDE_EN: &str = r#"MPA · Local console
   task app Add a search box   Add a task
   status app                  Review tasks and results
   knowledge app WORD          Search published project knowledge
-  start app / stop app        Toggle auto-run. Model calls may incur charges
+  start app / stop app        Resume or pause new claims
   answer app ID TEXT          Reply to a WAITING task. Also accept, rework or retry
-  ask app List blockers       Ask Codex. Charges may apply. Proposals need approval
+  ask app List blockers       Ask Codex about progress and decisions
   inbox app                   Read reports, questions and proposals
   approve app NUMBER          Approve a proposal, or use reject
   memory / memory-status      Configure models or check usage
@@ -84,9 +84,9 @@ const GUIDE_ZH: &str = r#"MPA · 0 号指挥台    本机管理员
   下单 app 给首页添加搜索框   添加工单
   状态 app                    查看队列和交付
   知识 app 关键词             查已发布的项目知识
-  启动 app / 停止 app         开关自动执行，开启后会调用模型，可能产生费用
+  启动 app / 停止 app         恢复或暂停项目领取
   答复 app 工单号 答复内容    也可使用 验收、退回、重试
-  秘书 app 汇总阻塞项         调用 Codex，可能产生费用。提案需要另行批准
+  秘书 app 汇总阻塞项         请 Codex 整理进展与待决事项
   收件箱 app                  查看报告、请示和提案
   批准 app 提案号             或使用 拒绝
   记忆设置 / 记忆状态         配置模型或查看实际调用

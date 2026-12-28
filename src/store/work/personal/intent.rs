@@ -1664,7 +1664,7 @@ pub(super) fn check_turn_allows_tool_proposal(
         }
         if tool == "chat_goal" {
             let action = args["action"].as_str().unwrap_or_default();
-            let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
+            let effective_dispatch = args["dispatch"].as_str().unwrap_or("execute");
             // An explicit hold can only create a draft or a held goal.
             // Neither may become runnable when another order starts.
             let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")

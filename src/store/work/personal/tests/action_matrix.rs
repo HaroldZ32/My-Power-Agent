@@ -1,4 +1,4 @@
-//! Run by the opt-in V12 runner against isolated SQLite backups. Never start
+//! Run by the V26 compatibility matrix against isolated SQLite backups. Never start
 //! workers, open external destinations or execute a plan in a copied lab.
 use super::*;
 use crate::control_plane::ControlPlaneHandle;
@@ -8,9 +8,6 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
         "id":r["id"],"revision":r["revision"],"review_id":r["review_id"]});
     if r["effect"]["share_project"] == true {
         approve["share_project"] = json!(true);
-    }
-    if r["effect"]["policy"]["advice_per_matter"] == true {
-        approve["advice_per_matter"] = json!(true);
     }
     let id = r["id"].as_str().unwrap();
     // The service switch and the MCP catalog must agree for this exact plan.
@@ -109,21 +106,53 @@ fn snapshot_review() {
         assert_eq!(r["kind"], "plan");
         let check = match r["state"].as_str().unwrap() {
             "pending" => check_pending(&mut db, &r),
+            // A manager consultation alone does not prove delivery. Capture
+            // and replay the business action it produced, on its own id.
+            "done" if r["effect"]["action"] == "consult_manager" => continue,
+            "done"
+                if matches!(
+                    r["decision"]["decision"].as_str(),
+                    Some("dispatch" | "manager_execute")
+                ) =>
+            {
+                let tx = db.transaction().unwrap();
+                let before = tx.total_changes();
+                let receipt = &r["receipt"];
+                assert_eq!(receipt["state"], "done", "{id}");
+                assert!(receipt["result"].is_object(), "{id}");
+                if r["effect"]["kind"] == "goal" && r["effect"]["action"] == "create" {
+                    let order = receipt["result"]["goal"].as_str().unwrap();
+                    let instance = r["effect"]["target"]["instance"].as_str().unwrap();
+                    let n:i64=tx.query_row("SELECT count(*) FROM order_dispatch d JOIN dispatch_actions a
+                         USING(uid,source,slot) JOIN dispatch_attempts t USING(action,attempt,operation)
+                         WHERE d.uid=? AND d.order_id=? AND a.action='root' AND t.state='completed'
+                         AND t.receipt->>'goal'=d.order_id",params![instance,order], |row|row.get(0)).unwrap();
+                    assert_eq!(n, 1, "{id}");
+                }
+                let replay =
+                    perform(&tx, &json!({"action":"personal.perform","id":id}), 16).unwrap();
+                assert_eq!(replay.value, *receipt, "{id}");
+                assert_eq!(before, tx.total_changes());
+                tx.rollback().unwrap();
+                "direct"
+            }
+            "denied" => {
+                let tx = db.transaction().unwrap();
+                let before = tx.total_changes();
+                let mut replay = requests::decide(&tx, &r["decision"]).unwrap();
+                assert_eq!(replay["state"], "denied");
+                assert_eq!(replay["replay"], true);
+                replay.as_object_mut().unwrap().remove("replay");
+                assert_eq!(replay, r["receipt"]);
+                assert_eq!(before, tx.total_changes());
+                tx.rollback().unwrap();
+                "denied"
+            }
             "done" => {
                 let tx = db.transaction().unwrap();
                 let changes = tx.total_changes();
-                // The canonical decision omits the presentation ID. A real
-                // replay presents the originally reviewed envelope again.
-                let mut decision = r["decision"].clone();
-                if r["effect"]["policy"]["advice_per_matter"] == true {
-                    assert_eq!(decision["advice_per_matter"], true);
-                    assert_eq!(
-                        requests::decide(&tx, &decision).unwrap_err().code(),
-                        "explicit_advice_review_required"
-                    );
-                    decision["review_id"] = r["review_id"].clone();
-                }
-                let mut replay = requests::decide(&tx, &decision).unwrap();
+                let decision = &r["decision"];
+                let mut replay = requests::decide(&tx, decision).unwrap();
                 assert_eq!(replay["replay"], true);
                 replay.as_object_mut().unwrap().remove("replay");
                 assert_eq!(replay, r["receipt"]);
@@ -149,6 +178,11 @@ fn snapshot_review() {
                     continue;
                 }
                 results.push(json!([spec.code, tool, selector, check, id]));
+                if check == "review" {
+                    // check_pending denied this exact review, replayed the denial,
+                    // tried stale approval and rolled back the disposable copy.
+                    results.push(json!([spec.code, tool, selector, "deny_replay", id]));
+                }
             }
         }
     }
@@ -157,4 +191,56 @@ fn snapshot_review() {
         serde_json::to_vec(&results).unwrap(),
     )
     .unwrap();
+}
+
+/// The matrix reads the emitted selectors only after exercising the real tool
+/// dispatcher. An old write must not even allocate a new decision or receipt.
+#[test]
+fn v26_retired_selectors_have_no_schema_or_write_path() {
+    let s = store();
+    let start = message(&s.db, "legacy-tools");
+    begin(&s.db, &start).unwrap();
+    launch(&s.db, "legacy-tools").unwrap();
+    let schemas = catalog::personal_chat_tools("personal_secretary", true, true);
+    let changes = s.db.total_changes();
+    let mut checked = Vec::new();
+    for (tool, action) in [
+        ("chat_goal", "run"),
+        ("chat_order", "grant_pause"),
+        ("chat_order", "grant_stop"),
+    ] {
+        let schema = schemas.iter().find(|item| item["name"] == tool).unwrap();
+        let props = &schema["inputSchema"]["properties"];
+        assert!(!props["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == action));
+        for key in [
+            "max_calls",
+            "minutes",
+            "grant_id",
+            "meetings",
+            "children",
+            "assistant_limit",
+        ] {
+            assert!(props.get(key).is_none(), "{tool}.{key}");
+        }
+        for args in [
+            json!({"action":action,"project":"alpha","goal":"WO-old"}),
+            json!({"action":action,"project":"alpha","order":"WO-old","grant_id":"G-old","max_calls":12,"minutes":60}),
+        ] {
+            let req = json!({"request_id":"legacy-tools","actor":start["to"]["id"],"attempt":1,"tool":tool,"args":args,"platform":{}});
+            assert_eq!(
+                requests::tool(&s.db, &req).unwrap_err().code(),
+                "goal_execution_grants_retired_upgrade_client"
+            );
+            assert_eq!(s.db.total_changes(), changes);
+        }
+        checked.push(format!("{tool}.{action}"));
+    }
+    println!(
+        "retired-selectors {}",
+        serde_json::to_string(&checked).unwrap()
+    );
 }

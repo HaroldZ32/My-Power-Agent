@@ -189,7 +189,9 @@ impl Store {
                     .roots
                     .get(root)
                     .ok_or_else(|| Error::Conflict("missing_order_root".into()))?;
-                let (group, reason) = if matches!(order.state.as_str(), "CANCELLED" | "ACCEPTED") {
+                let (group, reason) = if order.merged_into.is_some() {
+                    ("closed", "historical_merged")
+                } else if matches!(order.state.as_str(), "CANCELLED" | "ACCEPTED") {
                     ("closed", order.state.as_str())
                 } else if decision.intent == "reconcile" || order.reconciliation.is_some() {
                     ("reconcile", decision.reason.as_str())

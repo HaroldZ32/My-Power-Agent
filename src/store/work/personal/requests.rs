@@ -904,6 +904,24 @@ pub(in crate::store::work) fn tool_with_capacity(
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
+    if matches!(tool, "chat_order" | "chat_goal")
+        && (matches!(
+            args["action"].as_str(),
+            Some("grant_pause" | "grant_stop" | "run")
+        ) || args["dispatch"] == "run"
+            || [
+                "max_calls",
+                "minutes",
+                "meetings",
+                "children",
+                "assistant_limit",
+                "grant_id",
+            ]
+            .iter()
+            .any(|key| args.get(*key).is_some()))
+    {
+        return invalid("goal_execution_grants_retired_upgrade_client");
+    }
     let call = Call {
         db,
         turn: &turn,

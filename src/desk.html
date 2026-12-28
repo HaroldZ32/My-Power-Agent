@@ -279,7 +279,7 @@ async function run(op){
       if(page.history.cursor)data.history.cursor=page.history.cursor
     }
     render(data)
-    status.textContent=data.board.project+' · v'+data.board.version+' · '+(data.board.automatic?'自动调度':'手动调度')+' · '+new Date().toLocaleTimeString()
+    status.textContent=data.board.project+' · v'+data.board.version+' · '+(data.board.stopped?'暂停领取':'可领取新交办')+' · '+new Date().toLocaleTimeString()
   }catch(err){status.textContent=err.message;status.className='alert'}
   finally{busy=false;controls.forEach(n=>n.disabled=false)}
 }
@@ -445,7 +445,7 @@ function inspectPlan(s,v,box){
   add('内容摘要',plan.digest)
   add('授权截止',when(v.expires_ms))
   if(s.expires)add('设备到期或撤权即停止后续步骤',when(s.expires))
-  node('p',(v.automatic?'当前开启自动调度，授权后可立即执行。':'当前为手动调度，授权后进入队列。')+
+  node('p',(v.automatic?'已开启交付调度，本次授权后可执行交付。':'本次授权后进入交付队列。需明确启动交付调度。')+
     (typeof d==='string'?'':'不包含合并或部署。')+' 拒绝将取消此单尚未执行的步骤。',box,'notice')
   details(box,'查看完整计划及校验值',v)
 }

@@ -465,13 +465,13 @@ impl App {
             lines.push(
                 if d["may_start"] == true {
                     tr(
-                        "Existing authorization may start paid work immediately.",
-                        "现有授权可能立即启动工作并计费。",
+                        "Eligible assignments may resume after this change.",
+                        "本次变更后，符合条件的任务可继续执行。",
                     )
                 } else {
                     tr(
-                        "Auto-run off · no new goal or grant",
-                        "自动执行关闭 · 不新增工单或授权",
+                        "No new assignment or permission from this change",
+                        "本次变更不新增工单或授权",
                     )
                 }
                 .into(),

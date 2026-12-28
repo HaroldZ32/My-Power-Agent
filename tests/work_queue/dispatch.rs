@@ -783,3 +783,196 @@ fn v10_cancelling_resident_work_cannot_restore_unrestricted_push() {
     let mut s = f.open();
     assert_eq!(scope(&mut s)["order"]["write_paths"], json!([]));
 }
+
+#[test]
+fn v25_history_requires_the_current_local_user_and_retains_both_orders() {
+    let (f, mut s) = setup();
+    let source = write(&mut s, "a", goal());
+    let target = write(&mut s, "a", goal());
+    f.db().execute("DELETE FROM order_dispatch", []).unwrap();
+    let original = board(&mut s);
+    let uid = &original["instance"];
+    let mut req = json!({"action":"merge_history","id":source["id"],"into":target["id"],
+        "note":"confirmed duplicate in backup", "version":original["version"], "expected_instance":"wrong","request_id":"collapse"});
+    assert_eq!(
+        call(&mut s, req.clone()).unwrap_err(),
+        "stale_project_instance"
+    );
+    req["expected_instance"] = uid.clone();
+    for (key, bad, code) in [
+        ("into", source["id"].clone(), "invalid_history_target"),
+        ("into", json!("WO-foreign"), "unknown_work_order"),
+        ("version", json!(0), "stale_work_version"),
+    ] {
+        let mut forged = req.clone();
+        forged[key] = bad;
+        assert_eq!(call(&mut s, forged).unwrap_err(), code);
+    }
+    assert_eq!(board(&mut s)["version"], original["version"]);
+    let receipt = call(&mut s, req.clone()).unwrap();
+    assert_eq!(receipt["merged_into"], target["id"]);
+    assert_eq!(call(&mut s, req).unwrap(), receipt);
+    let after = board(&mut s);
+    assert_eq!(after["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(after["orders"][1], original["orders"][1]);
+    let alias = &after["orders"][0];
+    assert_eq!(alias["id"], source["id"]);
+    assert_eq!(alias["state"], original["orders"][0]["state"]);
+    assert_eq!(alias["outcome"], original["orders"][0]["outcome"]);
+    assert_eq!(alias["dispatch_blocker"], "historical_merged");
+    assert_eq!(alias["merged_into"], target["id"]);
+    let retry = json!({"action":"resume","id":source["id"],"note":"old alias","version":after["version"],
+        "expected_instance":uid,"request_id":"resume-old"});
+    assert_eq!(call(&mut s, retry).unwrap_err(), "not_pending_history");
+    assert!(next(&mut s).is_null());
+    write(
+        &mut s,
+        "a",
+        json!({"action":"resume","id":target["id"],"expected_instance":uid,"note":"selected survivor"}),
+    );
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], target["id"]);
+    submit(&mut s, &job);
+    assert!(next(&mut s).is_null());
+    assert_eq!(
+        count(
+            &f,
+            "SELECT COUNT(*) FROM work_log WHERE request_id='collapse'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn v25_history_requires_checked_receipts_and_never_clears_other_locks() {
+    let (f, mut s) = setup();
+    let source = write(&mut s, "a", goal());
+    let mut dep = goal();
+    dep["depends_on"] = json!([source["id"]]);
+    let target = write(&mut s, "a", dep);
+    let limited = write(&mut s, "a", task("formerly metered"));
+    let uid = board(&mut s)["instance"].clone();
+    f.db().execute("DELETE FROM order_dispatch", []).unwrap();
+    f.db()
+        .execute(
+            "INSERT INTO goal_grants VALUES(?1,'old',?2,'exhausted',0,'{}',0)",
+            params![uid.as_str(), limited["id"].as_str()],
+        )
+        .unwrap();
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let version = board(&mut s)["version"].clone();
+    let decision = json!({"action":"merge_history","id":source["id"],"into":target["id"],
+        "note":"has dependents","version":version,"expected_instance":uid,"request_id":"merge-with-deps"});
+    assert_eq!(
+        call(&mut s, decision).unwrap_err(),
+        "historical_order_in_use"
+    );
+    let mut resume = json!({"action":"resume","id":limited["id"],"note":"reviewed effects",
+        "version":version,"expected_instance":uid,"request_id":"check"});
+    assert_eq!(
+        call(&mut s, resume.clone()).unwrap_err(),
+        "check_prior_receipts_before_resume"
+    );
+    resume["reconciled"] = json!(true);
+    call(&mut s, resume).unwrap();
+    assert!(next(&mut s).is_null());
+    assert_eq!(board(&mut s)["stopped"], true);
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], limited["id"]);
+    submit(&mut s, &job);
+    assert!(next(&mut s).is_null());
+}
+
+#[test]
+fn v26_negotiated_dispatch_is_atomic_and_older_queue_requests_never_mean_execute() {
+    let (f, mut s) = setup();
+    let legacy = write(&mut s, "a", goal());
+    assert!(next(&mut s).is_null());
+    let view = board(&mut s);
+    assert_eq!(view["dispatch_protocol"], "order.dispatch.v1");
+    assert_eq!(view["orders"][0]["id"], legacy["id"]);
+    assert_eq!(view["orders"][0]["dispatch_intent"], "queued");
+    let request = json!({"action":"create","dispatch_protocol":view["dispatch_protocol"],"expected_instance":view["instance"],
+        "version":view["version"],"request_id":"operator-1","outcome":"Add a project search filter"});
+    for (key, bad, code) in [
+        (
+            "dispatch_protocol",
+            json!("order.dispatch.future"),
+            "unsupported_dispatch_protocol_upgrade_client",
+        ),
+        ("expected_instance", Value::Null, "stale_project_instance"),
+        (
+            "dispatch",
+            json!("queue"),
+            "legacy_queue_request_upgrade_client_use_hold_or_draft",
+        ),
+        (
+            "max_calls",
+            json!(0),
+            "goal_execution_grants_retired_upgrade_client",
+        ),
+        (
+            "minutes",
+            json!(60),
+            "goal_execution_grants_retired_upgrade_client",
+        ),
+        ("version", json!(0), "stale_work_version"),
+    ] {
+        let mut forged = request.clone();
+        forged[key] = bad;
+        assert_eq!(call(&mut s, forged).unwrap_err(), code);
+    }
+    f.db()
+        .execute_batch(
+            "CREATE TRIGGER fail_dispatch BEFORE UPDATE OF source ON order_dispatch
+       WHEN NEW.source IS NOT NULL BEGIN SELECT RAISE(ABORT,'fault'); END",
+        )
+        .unwrap();
+    assert!(call(&mut s, request.clone()).is_err());
+    assert_eq!(board(&mut s)["version"], view["version"]);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT COUNT(*) FROM dispatch_sources WHERE request='operator-1'"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &f,
+            "SELECT COUNT(*) FROM work_log WHERE request_id='operator-1'"
+        ),
+        0
+    );
+    f.db().execute_batch("DROP TRIGGER fail_dispatch").unwrap();
+    let issued = call(&mut s, request.clone()).unwrap();
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], issued["id"]);
+    assert_eq!(job["order"]["planning"], true);
+    assert_eq!(call(&mut s, request.clone()).unwrap(), issued);
+    let mut wider = request.clone();
+    wider["write_paths"] = json!(["."]);
+    assert!(call(&mut s, wider).is_err());
+    assert_eq!(count(&f,"SELECT COUNT(*) FROM dispatch_sources s JOIN dispatch_items i ON i.source=s.id
+       JOIN order_dispatch d USING(source,slot,uid) JOIN dispatch_actions a USING(source,slot,uid)
+       WHERE s.request='operator-1' AND s.device='local-admin' AND d.intent='execute' AND a.action='root' AND EXISTS(SELECT 1 FROM dispatch_attempts t WHERE t.action=a.action AND t.attempt=a.attempt AND t.state='completed')"),1);
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn v10_direct_cli_constraints_do_not_release_held_work_or_expand_read_only() {
+    let (_f, mut s) = setup();
+    let view = board(&mut s);
+    let mut req = json!({"action":"create","dispatch_protocol":view["dispatch_protocol"],"expected_instance":view["instance"],
+        "outcome":"Build search, do not start yet","work_kind":"change"});
+    let held = write(&mut s, "a", req.clone());
+    assert!(next(&mut s).is_null());
+    assert_eq!(board(&mut s)["orders"][0]["dispatch_intent"], "hold");
+    req["outcome"] = json!("只读检查启动脚本，不要改代码");
+    let inspect = write(&mut s, "a", req);
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], inspect["id"]);
+    assert_eq!(job["order"]["read_only"], true);
+    assert_ne!(job["order_id"], held["id"]);
+}

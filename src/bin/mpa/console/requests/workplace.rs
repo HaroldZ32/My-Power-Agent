@@ -14,8 +14,8 @@ impl Subject {
         match self {
             Self::Resident=>tr("Reply to this leader only. May wake their client. Grants no Git permissions.",
                 "答复当前负责人，可能唤醒其客户端。不授予 Git 权限。"),
-            Self::Order=>tr("Returns this order to the queue. Existing scheduling can incur charges. Adds no permissions.",
-                "原工单恢复排队。已有调度可能计费。不会增加授权。"),
+            Self::Order=>tr("Returns this order to the queue with its existing permissions.",
+                "原工单按原有权限恢复排队。"),
             Self::Test=>tr("Review the task or team next. No changes until approval. Enter your own test goal if needed.",
                 "接着核对工单或人员。批准前无变更。也可自填测试目标。"),
         }

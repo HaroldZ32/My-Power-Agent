@@ -295,13 +295,18 @@ impl<'a> Review<'a> {
                 "scope",
                 "write_paths",
                 "meeting_first",
+                "dispatch_protocol",
             ],
         )?;
         let team = self.roster(b)?;
         let draft = plan["draft"]
             .as_bool()
             .ok_or_else(|| Error::Request("staffing_choose_draft_or_queue".into()))?;
-        if !b.enabled || b.leader.is_none() || (!draft && !ready(&team)) {
+        let modern = plan.get("dispatch_protocol").is_some();
+        if modern && plan["dispatch_protocol"] != protocol::DISPATCH {
+            return invalid("unsupported_dispatch_protocol_upgrade_client");
+        }
+        if !b.enabled || (!modern && (b.leader.is_none() || (!draft && !ready(&team)))) {
             return conflict("staffing_incomplete_team");
         }
         let scope = plan
@@ -309,12 +314,34 @@ impl<'a> Review<'a> {
             .map(|_| field(plan, "scope"))
             .transpose()?
             .unwrap_or("project");
-        let request = json!({"action":"create","scope":scope,"outcome":field(plan,"outcome")?,
+        let mut request = json!({"action":"create","scope":scope,"outcome":field(plan,"outcome")?,
             "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?,
             "meeting_first":meetings::requested(plan)?});
+        if modern {
+            request["dispatch_protocol"] = json!(protocol::DISPATCH);
+            request["dispatch_intent"] = json!(if draft { "draft" } else { "execute" });
+            request["work_kind"] = json!(if request["write_paths"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                "read_only"
+            } else {
+                "change"
+            });
+            request = protocol::task(&request)?;
+            planning::validate_create(&request, None, &runs::grants(&request, None)?)?;
+        }
+        let may_start = !draft
+            && !b.dispatch.paused()
+            && b.leader.is_some()
+            && (if modern {
+                request["dispatch_intent"] == "execute"
+            } else {
+                b.automatic
+            });
         Ok(
             json!({"kind":"goal","team":team,"owner":b.leader,"ready":ready(&team),
-            "create":request,"may_start":!draft&&b.automatic}),
+            "create":request,"may_start":may_start}),
         )
     }
 }
@@ -682,6 +709,23 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     if effect["need"].is_object() {
         shortages::settle(tx, project, &mut b, &mut effect)?;
+    }
+    if kind == "goal" && effect["create"]["dispatch_protocol"] == protocol::DISPATCH {
+        let mut request = effect["create"].clone();
+        request["request_id"] = input["request_id"].clone();
+        request["expected_instance"] = json!(uid);
+        request["version"] = json!(b.version);
+        let mut out = protocol::direct(tx, project, "0", &request, None)?;
+        let id = field(&out.value, "id")?;
+        let board = Board::load(tx, &p)?;
+        let order = &board.orders[board.index(id)?];
+        effect["state"] = json!(order.state);
+        effect["id"] = json!(id);
+        effect["version"] = json!(board.version);
+        effect["dispatch_intent"] = json!(board.dispatch.intent(order));
+        record(tx, &uid, input, &effect)?;
+        out.value = effect;
+        return Ok(out);
     }
     if kind == "goal" {
         let create = &effect["create"];

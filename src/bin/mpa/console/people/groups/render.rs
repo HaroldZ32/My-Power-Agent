@@ -365,8 +365,8 @@ impl Groups {
         }
         lines.push(
             tr(
-                "Project permissions and execution limits stay unchanged.",
-                "工程权限和执行额度保持不变。",
+                "Project permissions and individual holds stay unchanged.",
+                "工程权限和单项暂缓保持不变。",
             )
             .into(),
         );

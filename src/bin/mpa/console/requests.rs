@@ -162,8 +162,9 @@ pub(in crate::console) fn unified_state_label(code: &str) -> &str {
 pub(super) fn title(r: &Value) -> String {
     match text(&r["kind"]) {
         "plan" => format!(
-            "{} · {} · v{}",
+            "{} · {} · {} · v{}",
             tr("Review", "方案核对"),
+            plans::proposer(r),
             view::visible(text(&r["original"])),
             r["revision"]
         ),
@@ -513,12 +514,16 @@ impl Panel {
         } else {
             tr("Question", "提问")
         };
-        let title = format!(
-            " {caption} · {} #{} · v{} ",
-            view::visible(text(&r["name"])),
-            text(&r["requester"]["id"]),
-            r["revision"]
-        );
+        let proposer = if self.plan() {
+            plans::proposer(r)
+        } else {
+            format!(
+                "{} #{}",
+                view::visible(text(&r["name"])),
+                text(&r["requester"]["id"])
+            )
+        };
+        let title = format!(" {caption} · {proposer} · v{} ", r["revision"]);
         let border = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title.bold())

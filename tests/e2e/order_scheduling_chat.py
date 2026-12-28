@@ -9,12 +9,11 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
-import time
 
 from baseline_r01_r12 import model_input, parse_tool_msgs
 from personal_tools import say, setup, turns
-from plan_lab import approve, proposed, send
-from roadmap_lab import Lab, nonce
+from plan_lab import approve, dispatched, proposed, send
+from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 
@@ -47,83 +46,22 @@ def make_idle_git_project(lab, name="idle-proj"):
     )
 
 
-def stop_open_grant(lab, project="alpha"):
-    b = lab.board(project)
-    grants = lab.work(
-        project, action="grant.list", expected_instance=b["instance"]
-    )["grants"]
-    for g in grants:
-        if g.get("closed_ms") is None:
-            lab.work(
-                project,
-                action="grant.stop",
-                grant_id=g["grant_id"],
-                expected_instance=b["instance"],
-                request_id=nonce(),
-            )
-
-
-def issue_grant(lab, goal_id, max_calls=1, children="scope", project="alpha"):
-    stop_open_grant(lab, project)
-    b = lab.board(project)
-    deadline_ms = int((time.time() + 300) * 1000)
-    prev = lab.work(
-        project,
-        action="grant.preview",
-        expected_instance=b["instance"],
-        goal=goal_id,
-        max_calls=max_calls,
-        deadline_ms=deadline_ms,
-        children=children,
-        meetings=False,
-    )
-    return lab.work(
-        project,
-        action="grant.apply",
-        expected_instance=b["instance"],
-        goal=goal_id,
-        max_calls=max_calls,
-        deadline_ms=deadline_ms,
-        children=children,
-        meetings=False,
-        review_id=prev["review_id"],
-        request_id=nonce(),
-    )["grant_id"]
-
-
-def park_root_waiting(lab, r1, project="alpha"):
-    b = lab.board(project)
-    r_row = next(o for o in b["orders"] if o["id"] == r1)
-    if r_row["state"] == "READY":
-        issue_grant(lab, r1, max_calls=1, children="none", project=project)
-        lab.until(
-            lambda: {"b": lab.board(project)},
-            lambda w: any(
-                o["id"] == r1 and o["state"] == "WAITING"
-                for o in w["b"]["orders"]
-            )
-            and not w["b"]["active_runs"],
-        )
-        stop_open_grant(lab, project)
-
-
 def capture(lab):
     board = lab.board("alpha")
     return {
         "alpha": board,
         "idle-proj": lab.board("idle-proj"),
         "questions": lab.request("projects/alpha/questions")["questions"],
-        "grants": lab.work("alpha", action="grant.list", expected_instance=board["instance"])["grants"],
     }
 
 
 def comparable(snapshot, ids):
     # Names are fixed by the fixture, not inferred from the order titles returned
     # by either path. Keep order links, queue ordering, version numbers, worker
-    # evidence, decision text, scope and budget. Local IDs and times will differ.
-    aliases = {ids[k]: k for k in ("r1", "r2", "s1", "s2", "active_gid") if ids[k]}
+    # evidence, decision text, scope and project stop. Local IDs and times will differ.
+    aliases = {ids[k]: k for k in ("r1", "r2", "s1", "s2") if ids[k]}
     opaque = {"run", "delivery_run", "snapshot", "snapshot_id", "snapshot_base", "appointment",
-              "checkpoint", "root_revision", "instance", "question_id", "scope_id", "grant_id",
+              "checkpoint", "root_revision", "instance", "question_id", "scope_id",
               "request_id", "submission_id"}
 
     def stable(value, key=None):
@@ -140,17 +78,9 @@ def comparable(snapshot, ids):
 
     def board(name):
         return {k: snapshot[name][k] for k in ("project", "version", "enabled", "priority",
-                                               "automatic", "leader", "orders", "active_runs")}
+                                               "stopped", "leader", "orders", "active_runs")}
 
-    grants = []
-    for grant in snapshot["grants"]:
-        row = {k: grant[k] for k in ("goal", "grant_id", "state", "leader", "grantor", "max_calls",
-                                     "remaining", "meetings", "children", "write_paths", "in_flight")}
-        row["approved"] = sorted(aliases[k] for k in grant["approved"])
-        row["claims"] = [(c["kind"], aliases[c["target"]]) for c in grant["claims"]]
-        grants.append(row)
-    return stable(dict(alpha=board("alpha"), idle=board("idle-proj"), grants=grants,
-                       questions=snapshot["questions"]))
+    return stable(dict(alpha=board("alpha"), idle=board("idle-proj"),questions=snapshot["questions"]))
 
 
 def check_answer_delivery(lab, project, board, reply):
@@ -174,14 +104,6 @@ def control(lab, project, args, board):
         reply = lab.request(f"projects/{project}/questions/{args['question_id']}/answer",
                             dict(answer=args["answer_text"], expected_instance=board["instance"]))
         check_answer_delivery(lab, project, board, reply)
-    elif action in ("grant.pause", "grant.stop"):
-        req = dict(args, expected_instance=board["instance"])
-        if action == "grant.pause":
-            req["deadline_ms"] = int((time.time() + 3600) * 1000)
-            req["review_id"] = lab.work(project, **dict(req, action="grant.preview"))["review_id"]
-        reply = lab.work(project, request_id=nonce(), **req)
-        assert reply["state"] == ("paused_queue" if action == "grant.pause" else "revoked")
-        assert not reply["in_flight"]
     else:
         reply = lab.write(project, **args)
     assert reply["ok"]
@@ -304,7 +226,7 @@ def stored_state(order):
     return order["state"]
 
 
-def check_receipt(lab, plan, project, args, before, after):
+def check_receipt(lab, plan, project, args, before, after, *, direct=False):
     receipt = saved(lab, plan)["receipt"]
     assert receipt["confirmed"] and receipt["unified_state"] == "completed"
     assert receipt["review_id"] == plan["review_id"] and receipt["revision"] == plan["revision"]
@@ -320,11 +242,6 @@ def check_receipt(lab, plan, project, args, before, after):
     if action == "answer_question":
         assert result["question_id"] == args["question_id"] and result["status"] == "answered"
         check_answer_delivery(lab, project, board, result)
-    elif action in ("grant.pause", "grant.stop"):
-        if action == "grant.pause":
-            assert result["goal"] == args["goal"] and result["grant_state"] == "paused_queue"
-        else:
-            assert result["grant_id"] == args["grant_id"] and result["grant_state"] == "revoked"
     if "id" in args or action == "create":
         oid = result["order_id"]
         if action == "create":
@@ -344,8 +261,13 @@ def check_receipt(lab, plan, project, args, before, after):
     elif action != "answer_question":
         for key in ("enabled", "priority", "automatic"):
             assert result[key] == board[key]
-    replay = lab.api("secretary", **decision(plan))
-    assert replay["replay"] and replay["result"] == result and replay["completed"] == receipt["completed"]
+    if direct and "dispatch_item" not in plan["effect"]:
+        # These actions have no approval step. A forged user decision cannot
+        # supersede the original dispatcher, even with the genuine review id.
+        assert lab.request("secretary", decision(plan), code=409)["error"] == "request_id_conflict"
+    else:
+        replay = lab.api("secretary", **decision(plan))
+        assert replay["replay"] and replay["result"] == result and replay["completed"] == receipt["completed"]
     assert saved(lab, plan)["receipt"] == receipt and capture(lab) == after
     return result.get("order_id")
 
@@ -366,7 +288,7 @@ def retry_integration(home):
             lab.spawn(agent)
             lab.write(PROJECT, action="join", agent=agent, harness="pi", profile_id="engineering", revision=1)
         lab.write(PROJECT, action="leader", agent=lead)
-        goal = lab.write(PROJECT, action="create", outcome="Implement lockout", scope="Login only",
+        goal = lab.write(PROJECT, action="create", dispatch_intent="hold",outcome="Implement lockout", scope="Login only",
                          acceptance="Verify independently", write_paths=["login.py"], require_independent=True)["id"]
         stages, evidence = login_workflow(lab, engine, goal, lead, DEV, QA)
         db = stack.enter_context(contextlib.closing(sqlite3.connect(lab.root / "state/mailbox.sqlite3")))
@@ -374,7 +296,7 @@ def retry_integration(home):
         # disturbing the independent worker's earlier submission or its review.
         db.execute("""CREATE TRIGGER pause_build BEFORE UPDATE OF state ON snapshot_compositions
                     WHEN new.state='building' BEGIN SELECT RAISE(ABORT,'test interruption'); END""")
-        grant = issue_grant(lab, goal, max_calls=5, project=PROJECT)
+        lab.write(PROJECT,action="release",id=goal)
 
         def board():
             return lab.board(PROJECT)
@@ -398,12 +320,13 @@ def retry_integration(home):
             return lab.work(PROJECT, action="integration.get", id=iid)
 
         def current():
-            return board(), inspect(), lab.work(PROJECT, action="grant.list", expected_instance=queued["instance"])
+            return board(), inspect()
 
-        before, failed, grants = current()
+        before, failed = current()
         assert failed["step"] == 0 and failed["detail"]["reason"] and failed["plan"]["target"] == goal
         assert failed["plan"]["selected"] == [before["orders"][1]["id"]]
-        assert grants["grants"][0]["grant_id"] == grant and grants["grants"][0]["remaining"] == 2
+        assert not before["stopped"] and before["orders"][0]["dispatch_intent"]=="execute"
+        assert len(stages)==3
         if home:
             api.tool = "chat_order"
             with Terminal(lab).open("zh", 128, 40) as tty:
@@ -418,10 +341,10 @@ def retry_integration(home):
                     assert effect["work_order"]["id"] == goal
                     assert effect["input"] == dict(action="integration.retry", id=iid)
                     assert effect["integration"]["reason"] == failed["detail"]["reason"]
-                    assert current() == (before, failed, grants)
+                    assert current() == (before, failed)
                     return plan
 
-                check_rejections(lab, stack, api, tty, propose, (before, failed, grants), current)
+                check_rejections(lab, stack, api, tty, propose, (before, failed), current)
                 plan = propose()
                 result = approve(lab, api, tty, plan)["result"]
                 assert result["integration_id"] == iid and result["integration_state"] == "queued"
@@ -430,28 +353,24 @@ def retry_integration(home):
             result = lab.write(PROJECT, action="integration.retry", id=iid)
             assert result["id"] == iid and result["state"] == "queued"
             assert result["version"] == before["version"] + 1
-        # A failed composition closes its grant. Retrying only queues the exact
-        # selection. Even replaying approval must not spend the unused two calls.
-        waiting, pending_job, closed = current()
-        assert pending_job["plan"] == failed["plan"] and pending_job["state"] == "queued"
-        assert closed["grants"] == grants["grants"] and closed["grants"][0]["state"] == "failed"
+        # The exact original selection resumes immediately. No new authority
+        # or extra project-start action is needed for either path.
+        lab.until(board, lambda b: b["orders"][0]["state"] == "SUBMITTED" and not b["active_runs"], timeout=60)
+        after, done = current()
         if home:
             replay = lab.api("secretary", **decision(plan))
-            assert replay["replay"] and replay["result"] == result and current() == (waiting, pending_job, closed)
-        renewed = issue_grant(lab, goal, max_calls=2, project=PROJECT)
-        lab.until(board, lambda b: b["orders"][0]["state"] == "SUBMITTED" and not b["active_runs"], timeout=60)
-        after, done, budget = current()
-        assert budget["grants"][0]["grant_id"] == renewed and budget["grants"][1] == grants["grants"][0]
+            assert replay["replay"] and replay["result"] == result and current() == (after,done)
+        assert not after["stopped"] and not after["automatic"]
         assert done["plan"] == failed["plan"] and done["step"] == 1 and done["state"] == "ready"
         assert after["orders"][0]["result"] == evidence and len(stages) == 5
-        assert budget["grants"][0]["remaining"] == 0
+        assert db.execute("SELECT count(*) FROM work_runs WHERE ended_ms IS NOT NULL").fetchone() == (5,)
         assert db.execute("SELECT count(*) FROM snapshots WHERE purpose='integration'").fetchone() == (1,)
         return [(b["version"], [(o["outcome"], o["state"], o["version"], o["owner"], o["result"])
-                                for o in b["orders"]]) for b in (before, waiting, after)]
+                                for o in b["orders"]]) for b in (before, after)]
 
 
 def registration_and_cancellation(truth, home):
-    """O01 / O14 / O12 on an independent queue with two same-titled orders."""
+    """O01 / O02 / O12 on an independent queue with two same-titled orders."""
     with tempfile.TemporaryDirectory(prefix="mpa-goals-") as root, contextlib.ExitStack() as stack:
         lab = Lab(Path(root), review_reads=True)
         engine = lab.account(stack, "lead", "8601", "pi")
@@ -464,7 +383,7 @@ def registration_and_cancellation(truth, home):
             lab.spawn(agent)
             lab.write("alpha", action="join", agent=agent, harness="pi", profile_id="lead", revision=1)
         lab.write("alpha", action="leader", agent="8601")
-        ids = dict(r1=None, active_gid=None)
+        ids = dict(r1=None)
         for key, title in (("r2", "Cancel only me"), ("s1", "Repeated"), ("s2", "Repeated")):
             ids[key] = lab.write("alpha", action="create", outcome=title, scope="README", acceptance="ok")["id"]
         tty = stack.enter_context(Terminal(lab).open("zh", 128, 40)) if home else None
@@ -490,31 +409,35 @@ def registration_and_cancellation(truth, home):
                 target = effect["target"]
                 assert target["project"] == "alpha" and target["instance"] == before["alpha"]["instance"]
                 assert target["version"] == before["alpha"]["version"]
-                actual = effect["budget"] if params["action"] == "run" else effect["input"]
+                actual = effect["input"]
                 for key, value in expected.items():
                     assert actual[key] == value, (key, actual, expected)
                 assert capture(lab) == before
                 return plan
 
-            check_rejections(lab, stack, api, tty, propose, before)
-            plan = propose()
-            receipt = approve(lab, api, tty, plan)
+            if tool == "chat_goal" and params["action"] == "create":
+                send(api, tty, prompt, project="alpha", **params)
+                plan = dispatched(lab, prompt)
+                receipt = plan["receipt"]
+                assert receipt["result"]["state"] == "DRAFT"
+            else:
+                check_rejections(lab, stack, api, tty, propose, before)
+                plan = propose()
+                receipt = approve(lab, api, tty, plan)
             step, = receipt["completed"]
             result = receipt["result"]
             assert receipt["confirmed"] and receipt["unified_state"] == "completed"
             assert step["instance"] == before["alpha"]["instance"]
             for row in (step, result):
                 assert row["project"] == "alpha" and row["action"] == params["action"]
-            if params["action"] == "run":
-                assert result["goal"] == ids["r1"] and result["state"] == "READY" and not result["claimed"]
-                assert result["execution"] == "goal" and result["remaining"] == 1
-                assert step["grant_id"] and result["deadline_ms"] == plan["effect"]["budget"]["deadline_ms"]
+            if params["action"] == "publish":
+                assert result["goal"]==ids["r1"] and result["execution"]=="execute"
                 wait_for_worker()
             after = capture(lab)
             replay = lab.api("secretary", **decision(plan))
             assert replay["replay"] and replay["completed"] == [step] and replay["result"] == result
             assert saved(lab, plan)["receipt"] == receipt and capture(lab) == after
-            print(tool, params["action"], "refusal, stale review, revocation and replay OK", flush=True)
+            print(tool, params["action"], "receipt and replay OK", flush=True)
             return step, result
 
         def wait_for_worker():
@@ -522,14 +445,14 @@ def registration_and_cancellation(truth, home):
                 o["id"] == ids["r1"] and o["state"] == "WAITING" for o in b["orders"]))
 
         compare("initial")
-        create = dict(action="create", outcome="Check login", scope="form", draft=True,
+        create = dict(action="create", outcome="Check login", scope="form", draft=True, dispatch_intent="draft",
                       acceptance="list failures\nVerification · 验证  empty user", write_paths=[])
         if home:
             step, result = reviewed(
                 "在 alpha 登记登录排查草稿，先别开工", "已登记草稿", "chat_goal",
                 dict(action="create", dispatch="register", outcome="Check login", scope="form",
                      acceptance="list failures", verification="empty user"), create)
-            assert result["state"] == "DRAFT" and not result["claimed"] and result["execution"] == "unchanged"
+            assert result["state"] == "DRAFT" and not result["claimed"] and result["execution"] == "draft"
             assert step["id"] == result["goal"]
             ids["r1"] = result["goal"]
         else:
@@ -538,17 +461,13 @@ def registration_and_cancellation(truth, home):
         compare("registered")
 
         if home:
-            step, _ = reviewed(
-                "启动 alpha 那张登录排查，最多一次，五分钟内", "单目标", "chat_goal",
-                dict(action="run", goal="Check login", max_calls=1, minutes=5, children="none"),
-                dict(action="grant.preview", goal=ids["r1"], max_calls=1, children="none", meetings=False))
-            ids["active_gid"] = step["grant_id"]
+            reviewed("把 alpha 的 Check login 草稿发布到队列","草稿入队","chat_goal",
+                     dict(action="publish",goal=ids["r1"]),dict(action="publish",id=ids["r1"]))
         else:
-            ids["active_gid"] = issue_grant(lab, ids["r1"], max_calls=1, children="none")
+            lab.write("alpha",action="publish",id=ids["r1"])
             wait_for_worker()
-        grant, = capture(lab)["grants"]
-        assert engine.checked == 1 and grant["grant_id"] == ids["active_gid"]
-        assert grant["goal"] == ids["r1"] and grant["remaining"] == 0 and len(grant["claims"]) == 1
+        assert engine.checked==1
+        assert all(o["state"]=="READY" for o in lab.board("alpha")["orders"] if o["id"]!=ids["r1"])
         compare("ran once")
 
         single = dict(action="cancel", id=ids["r2"])
@@ -589,12 +508,6 @@ def scripted_order(obs, messages, names):
             obs["dup_publish_reason"] = replies[-1].get("reason")
             return "C5-PUBLISH-DUP-REJECTED"
         return "chat_order", dict(action="publish", project="alpha", order=obs["s1"])
-    if mode == "lookup_and_stop_grant":
-        if not cont and not replies:
-            return "chat_lookup", dict(project="alpha", view="grants")
-        if cont.get("topic") == "grants" and not replies:
-            obs["grants_seen"] = cont
-            return "chat_order", dict(action="grant_stop", project="alpha", grant_id=obs["active_gid"])
     if cont or replies:
         # Never report the fixture's success token for a rejected tool call.
         if cont.get("state") != "done" or not cont.get("result"):
@@ -628,7 +541,6 @@ def scripted_order(obs, messages, names):
         "priority_75": dict(action="priority", priority=75),
         "hold_s2": dict(action="hold", order=second),
         "auto_on": dict(action="automatic", automatic=True),
-        "grant_pause": dict(action="grant_pause", order=obs["r1"], max_calls=5, minutes=60, children="none"),
     }
     return "chat_order", dict(project="alpha", **inputs[mode])
 
@@ -645,8 +557,6 @@ def exercise(truth, home):
                 "s1": None,
                 "s2": None,
                 "dup_publish_reason": None,
-                "grants_seen": None,
-                "active_gid": None,
             }
 
             def script(_api, messages, names):
@@ -661,6 +571,9 @@ def exercise(truth, home):
             )
 
             def dev_workflow(_api, _req, _me):
+                # Stop new claims while the user inspects each transition.
+                # A real member claim, not an exhausted allowance, owns the work.
+                lab.write("alpha",action="automatic",on=False)
                 step = worker_mode["step"]
                 if step == "question":
                     return dict(
@@ -718,10 +631,11 @@ def exercise(truth, home):
             )
             lab.write("alpha", action="leader", agent="8601")
 
+            lab.write("alpha",action="automatic",on=False)
             obs["r1"] = lab.write(
                 "alpha",
                 action="create",
-                outcome="ROOT-LIVE-01",
+                outcome="ROOT-LIVE-01",dispatch_intent="execute",
                 scope="README.md",
                 acceptance="verified",
                 write_paths=["README.md"],
@@ -751,33 +665,35 @@ def exercise(truth, home):
 
                     def propose():
                         say(tty, prompt)
-                        if mode == "lookup_and_stop_grant":
-                            tty.wait("读取许可", also=("alpha",), timeout=25)
-                            tty.keys("1", "Enter")
                         tty.wait(title_hint, also=("仅批准本版",), timeout=30)
                         assert capture(lab) == before
                         return pending(lab, project, args, before[project])
 
-                    if tty:
-                        check_rejections(lab, stack, api, tty, propose, before)
-                        plan = propose()
+                    direct = args["action"] in ("create", "reassign", "priority", "move")
                     if mode == "move_sub1":
-                        # A concurrent user reorders another goal on both paths.
+                        # Use a competing move before dispatch. The old board
+                        # version must be refused on both sides of the parity test.
+                        stale = before[project]
                         lab.write("alpha", action="move", id=obs["r2"], position=1)
                         before = capture(lab)
-                        if tty:
-                            old = plan
-                            tty.keys("1", "Enter")
-                            tty.wait("前提已变", also=("仅批准本版",), timeout=30)
-                            plan = pending(lab, project, args, before[project])
-                            assert plan["id"] != old["id"] and plan["review_id"] != old["review_id"]
-                            assert saved(lab, old)["state"] == "replaced" and capture(lab) == before
+                        attempt = dict(**args, request_id="stale-schedule",
+                                       expected_instance=stale["instance"], version=stale["version"])
+                        assert lab.request("projects/alpha/work", attempt, code=409)["error"] == "stale_work_version"
+                        assert before == capture(lab)
 
                     if tty:
-                        tty.keys("1", "Enter")
+                        if direct:
+                            say(tty, prompt)
+                            plan = dispatched(lab, prompt, "chat_order", args["action"])
+                            assert plan["effect"]["target"]["version"] == before[project]["version"]
+                            assert not plan["effect"].get("personnel_changes")
+                        else:
+                            check_rejections(lab, stack, api, tty, propose, before)
+                            plan = propose()
+                            tty.keys("1", "Enter")
                         tty.wait(done_token, absent=("正在回复",), timeout=30)
                         after = capture(lab)
-                        oid = check_receipt(lab, plan, project, args, before[project], after)
+                        oid = check_receipt(lab, plan, project, args, before[project], after, direct=direct)
                     else:
                         oid = control(lab, project, args, before[project])
                         after = capture(lab)
@@ -795,7 +711,8 @@ def exercise(truth, home):
                         else:
                             truth[mode, label] = state
                     if tty:
-                        print(mode, "parity, refusal, stale review, revocation and replay OK", flush=True)
+                        print(mode, "direct parity and late approval" if direct else
+                              "parity, refusal, stale review, revocation and replay", "OK", flush=True)
 
 
                 # 1. O16 enable idle-proj
@@ -897,9 +814,8 @@ def exercise(truth, home):
                 )
 
                 # 7. O08 answer waiting order + O09 answer_question
-                park_root_waiting(lab, obs["r1"])
                 worker_mode["step"] = "question"
-                issue_grant(lab, obs["r1"], max_calls=1, children="scope")
+                lab.write("alpha",action="automatic",on=True)
                 lab.until(
                     lambda: {"b": lab.board("alpha")},
                     lambda w: any(
@@ -908,7 +824,7 @@ def exercise(truth, home):
                     )
                     and not w["b"]["active_runs"],
                 )
-                stop_open_grant(lab)
+                assert lab.board("alpha")["stopped"]
                 approve_plan(
                     "answer_sub1",
                     "答复 SUB-LIVE-01 选择第一项 JSON",
@@ -931,9 +847,8 @@ def exercise(truth, home):
                 ), q_rows
 
                 # 8. O04 rework + O03 accept
-                park_root_waiting(lab, obs["r1"])
                 worker_mode["step"] = "submit_v1"
-                issue_grant(lab, obs["r1"], max_calls=1, children="scope")
+                lab.write("alpha",action="automatic",on=True)
                 lab.until(
                     lambda: {"b": lab.board("alpha")},
                     lambda w: any(
@@ -942,7 +857,7 @@ def exercise(truth, home):
                     )
                     and not w["b"]["active_runs"],
                 )
-                stop_open_grant(lab)
+                assert lab.board("alpha")["stopped"]
                 approve_plan(
                     "rework_sub1",
                     "退回 SUB-LIVE-01 补充 v2 校验",
@@ -951,9 +866,8 @@ def exercise(truth, home):
                     action="rework", id=obs["s1"], note="add v2 check",
                 )
 
-                park_root_waiting(lab, obs["r1"])
                 worker_mode["step"] = "submit_v2"
-                issue_grant(lab, obs["r1"], max_calls=1, children="scope")
+                lab.write("alpha",action="automatic",on=True)
                 lab.until(
                     lambda: {"b": lab.board("alpha")},
                     lambda w: any(
@@ -962,7 +876,7 @@ def exercise(truth, home):
                     )
                     and not w["b"]["active_runs"],
                 )
-                stop_open_grant(lab)
+                assert lab.board("alpha")["stopped"]
                 approve_plan(
                     "accept_sub1",
                     "验收通过 SUB-LIVE-01",
@@ -980,9 +894,8 @@ def exercise(truth, home):
                     action="create", parent=obs["r1"], owner="8602", outcome="SUB-LIVE-02",
                     scope="README.md-part2", acceptance="scope check", write_paths=["README.md"],
                 )
-                park_root_waiting(lab, obs["r1"])
                 worker_mode["step"] = "fail"
-                issue_grant(lab, obs["r1"], max_calls=1, children="scope")
+                lab.write("alpha",action="automatic",on=True)
                 lab.until(
                     lambda: {"b": lab.board("alpha")},
                     lambda w: any(
@@ -991,7 +904,7 @@ def exercise(truth, home):
                     )
                     and not w["b"]["active_runs"],
                 )
-                stop_open_grant(lab)
+                assert lab.board("alpha")["stopped"]
                 approve_plan(
                     "retry_sub2",
                     "重试失败的 SUB-LIVE-02",
@@ -1000,9 +913,8 @@ def exercise(truth, home):
                     action="retry", id=obs["s2"],
                 )
 
-                park_root_waiting(lab, obs["r1"])
                 worker_mode["step"] = "scope"
-                issue_grant(lab, obs["r1"], max_calls=1, children="scope")
+                lab.write("alpha",action="automatic",on=True)
                 lab.until(
                     lambda: {"b": lab.board("alpha")},
                     lambda w: any(
@@ -1013,7 +925,7 @@ def exercise(truth, home):
                     )
                     and not w["b"]["active_runs"],
                 )
-                stop_open_grant(lab)
+                assert lab.board("alpha")["stopped"]
                 approve_plan(
                     "scope_sub2",
                     "批准 SUB-LIVE-02 扩展写入路径到 spec.md",
@@ -1024,7 +936,7 @@ def exercise(truth, home):
                                   if o["id"] == obs["s2"]),
                 )
 
-                # 10. O17 priority + hold s2 + automatic + O15 grant_pause + chat_lookup(view="grants") + grant_stop
+                # 10. O17 priority, individual hold and project resume.
                 approve_plan(
                     "priority_75",
                     "把 alpha 调度优先级设为 75",
@@ -1039,6 +951,9 @@ def exercise(truth, home):
                     "C5-HOLD-S2-DONE",
                     action="hold", id=obs["s2"],
                 )
+                root=next(o for o in lab.board("alpha")["orders"] if o["id"]==obs["r1"])
+                if root["state"]=="READY":
+                    lab.write("alpha",action="hold",id=root["id"])
                 approve_plan(
                     "auto_on",
                     "开启 alpha 自动执行",
@@ -1047,38 +962,7 @@ def exercise(truth, home):
                     action="automatic", on=True,
                 )
                 assert lab.board("alpha")["automatic"] is True
-                approve_plan(
-                    "grant_pause",
-                    "暂停 alpha 自动队列调度",
-                    "暂停项目自动调度",
-                    "C6-GRANT-PAUSE-DONE",
-                    action="grant.pause", goal=obs["r1"], max_calls=5, children="none", meetings=False,
-                )
-                assert lab.board("alpha")["automatic"] is False
-
-                # Issue active grant (while r1 is WAITING and children="none", so 0 runs execute),
-                # read via chat_lookup(view="grants"), then stop via grant_stop!
-                obs["active_gid"] = issue_grant(
-                    lab, obs["r1"], max_calls=4, children="none"
-                )
-                approve_plan(
-                    "lookup_and_stop_grant",
-                    "查看 alpha 当前运行授权并停止该单目标授权",
-                    "停止单目标执行授权",
-                    "C6-GRANT-STOP-DONE",
-                    action="grant.stop", grant_id=obs["active_gid"],
-                )
-                if tty:
-                    assert obs["grants_seen"] and obs["grants_seen"]["total"] >= 1
-                g_list = lab.work(
-                    "alpha",
-                    action="grant.list",
-                    expected_instance=lab.board("alpha")["instance"],
-                )["grants"]
-                stopped_row = next(
-                    g for g in g_list if g["grant_id"] == obs["active_gid"]
-                )
-                assert stopped_row["state"] == "revoked", stopped_row
+                assert not lab.board("alpha")["stopped"] and not lab.board("alpha")["active_runs"]
 
 
 def run():
@@ -1088,16 +972,16 @@ def run():
     retry = retry_integration(home=False)
     retried = retry_integration(home=True)
     assert retry == retried
-    print("integration_retry parity, original selection, separate grant and one verified build OK", flush=True)
+    print("integration_retry parity, original selection, automatic recovery and one verified build OK", flush=True)
     truth = {}
     registration_and_cancellation(truth, home=False)
     registration_and_cancellation(truth, home=True)
     assert not truth
     exercise(truth, home=False)
-    assert len(truth) == 40
+    assert len(truth) == 36
     exercise(truth, home=True)
     assert not truth
-    print("PASS: V12 order and scheduling parity at 25 decisions", flush=True)
+    print("PASS V26 order scheduling, cancellation and integration parity", flush=True)
 
 
 if __name__ == "__main__":

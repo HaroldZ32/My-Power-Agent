@@ -189,8 +189,10 @@ pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
     } else if ek == "meeting" {
         !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true
     } else if ek == "goal"
-        && (matches!(effect["dispatch"].as_str(), Some("register" | "hold"))
-            || effect["order"]["next_state"] == "DRAFT"
+        && (matches!(
+            effect["dispatch"].as_str(),
+            Some("register" | "hold" | "queue")
+        ) || effect["order"]["next_state"] == "DRAFT"
             || effect["target"]["stopped"] == true)
     {
         false

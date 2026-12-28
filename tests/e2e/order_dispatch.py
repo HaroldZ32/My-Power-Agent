@@ -21,9 +21,9 @@ from workbench_upgrade import readonly
 LEAD, AUTHOR, PEER, OTHER = "8961", "8962", "8963", "8964"
 
 
-def sandbox(stack):
+def sandbox(stack, lab_type=Lab):
     root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="orders-")))
-    lab = Lab(root)
+    lab = lab_type(root)
     lab.env.pop("MPA_WORK_CONCURRENCY", None)
     lab.env.update(GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
                    GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_EMAIL="test@example.invalid",
@@ -46,8 +46,8 @@ def setup(lab, stack, agents, script):
         lab.spawn(agent)
 
 
-def project(lab, name, people, git=False):
-    files = {"answer.py": "value = 0\n",
+def project(lab, name, people, git=False, files=None):
+    files = files or {"answer.py": "value = 0\n",
              "check.py": "import answer\nassert answer.value == 42\nprint('peer verified')\n"}
     if git:
         source = lab.home / ("source-" + name)
@@ -66,7 +66,7 @@ def project(lab, name, people, git=False):
         profile = next(key for key, api in lab.apis.items() if api.owner == agent)
         lab.write(name, action="join", agent=agent, harness="pi", profile_id=profile, revision=1)
     lab.write(name, action="leader", agent=people[0])
-    assert not lab.board(name)["stopped"]
+    assert not lab.board(name).get("stopped", False)
 
 
 def issue(lab, project, title, **fields):

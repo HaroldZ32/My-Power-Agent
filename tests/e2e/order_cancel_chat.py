@@ -13,11 +13,10 @@ import contextlib
 import json
 from pathlib import Path
 import tempfile
-import time
 
 from baseline_r01_r12 import attach_tool_recorder, model_input, parse_tool_msgs
 from personal_tools import say, setup, turns
-from roadmap_lab import Lab, nonce
+from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 
@@ -190,19 +189,14 @@ def run():
                 return "OK"
 
             lead_api = lab.account(stack, "lead_beta", "8602", "pi")
-            lead_api.workflow = lambda _api, _req, _me: dict(
-                action="wait",
-                note="Delegate subtask",
-                actions=[
-                    dict(
-                        action="create",
-                        owner="8603",
-                        scope="README.md",
-                        outcome="BETA-CHILD-01",
-                        acceptance="child-a",
-                    )
-                ],
-            )
+            def delegate(_api, _req, _me):
+                # Protect all further claims after this actual Leader call.
+                # A project stop lets the already-claimed order finish.
+                lab.write("beta", action="automatic",on=False)
+                return dict(action="wait", note="Delegate subtask",
+                            actions=[dict(action="create",owner="8603",scope="README.md",
+                                          outcome="BETA-CHILD-01",acceptance="child-a")])
+            lead_api.workflow = delegate
             api = setup(lab, stack, script)
             attach_tool_recorder(api)
             lab.profile("lead_beta")
@@ -316,31 +310,8 @@ def run():
                 assert obs["v3_detail"]["order"]["cancellable"] is True
 
                 # 6. Concurrent change on beta invalidates saved_cursor with chat_page_changed + recovery_hint!
-                # Grant 1 leader call (children="none") on beta_ids[0] so real Pi leader 8602 delegates BETA-CHILD-01
-                b_cur = lab.board("beta")
-                deadline_ms = int((time.time() + 300) * 1000)
-                g_prev = lab.work(
-                    "beta",
-                    action="grant.preview",
-                    expected_instance=b_cur["instance"],
-                    goal=beta_ids[0],
-                    max_calls=1,
-                    deadline_ms=deadline_ms,
-                    children="none",
-                    meetings=False,
-                )
-                lab.work(
-                    "beta",
-                    action="grant.apply",
-                    request_id=nonce(),
-                    expected_instance=b_cur["instance"],
-                    review_id=g_prev["review_id"],
-                    goal=beta_ids[0],
-                    max_calls=1,
-                    deadline_ms=deadline_ms,
-                    children="none",
-                    meetings=False,
-                )
+                # Resume the legacy queue; its first worker stops new claims.
+                lab.write("beta",action="automatic",on=True)
                 lab.until(
                     lambda: lab.board("beta"),
                     lambda b: any(
@@ -350,6 +321,7 @@ def run():
                     and not any(o.get("run") for o in b["orders"]),
                     timeout=35,
                 )
+                assert lab.board("beta")["stopped"]
                 obs["mode"] = "v3_stale_cursor"
                 say(tty, "用旧游标继续翻页试试")
                 tty.wait("V3-STALE-CURSOR-HANDLED", absent=("正在回复",), timeout=25)

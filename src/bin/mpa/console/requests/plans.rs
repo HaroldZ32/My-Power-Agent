@@ -2,6 +2,8 @@
 //! an operation from labels, user edits or the provider's response.
 use super::*;
 mod assignment;
+mod attribution;
+pub(super) use attribution::proposer;
 mod briefing;
 mod delivery;
 mod goal;
@@ -301,45 +303,6 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         );
         return;
     }
-    if let Some(source) = e["coordination"]["source"].as_str() {
-        lines.push(if source == "manager" {
-            format!(
-                "{} #{}",
-                tr("Manager proposal", "总经理建议"),
-                label(&e["coordination"]["binding"]["manager"]["agent"])
-            )
-        } else if source == "secretary" {
-            tr(
-                "Secretary plan · manager call allowance spent, no additional call",
-                "秘书拟案 · 总经理的任内咨询已用完，本次不再额外调用",
-            )
-            .into()
-        } else {
-            tr(
-                "Secretary suggestion requested by you",
-                "按你的指定由秘书提名",
-            )
-            .to_owned()
-        });
-    }
-    let mandate = &e["coordination"]["mandate"];
-    if mandate["advice_per_matter"] == true {
-        lines.push(format!(
-            "{} {}",
-            tr(
-                "Advice for this request · term total",
-                "按事项咨询 · 任内已用"
-            ),
-            mandate["call"]
-        ));
-    } else if mandate.is_object() {
-        lines.push(format!(
-            "{} {}/{}",
-            tr("Term advice calls", "任内咨询已用"),
-            mandate["call"],
-            mandate["limit"]
-        ));
-    }
     let rec = &e["coordination"]["recommendation"];
     if rec.is_object() {
         lines.push(format!(
@@ -421,15 +384,7 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
-    if actionable {
-        lines.push(
-            tr(
-                "Return this operation’s result to the secretary",
-                "本次操作的结果将告知秘书",
-            )
-            .into(),
-        );
-    }
+    attribution::describe(r, actionable, &mut lines);
     if r["previous_effect"].is_object() && !r["effect"]["coordination"].is_object() {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
     }

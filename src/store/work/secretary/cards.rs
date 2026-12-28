@@ -88,6 +88,10 @@ impl Activity {
         order: &Order,
         blockers: &mut Vec<String>,
     ) -> (&'static str, &'static str) {
+        if order.merged_into.is_some() {
+            blockers.clear();
+            return ("merged", "view_survivor");
+        }
         match order.state.as_str() {
             "READY" => {
                 if let Some(reason) = self.execution.reason(order) {
@@ -163,7 +167,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
             .get(&o.owner)
             .filter(|(_, identity)| board.owner_verified(o, identity))
             .map(|(name, _)| name);
-        cards.push(json!({"id":o.id,"parent":o.parent,"version":o.version,"outcome":o.outcome,"owner":o.owner,
+        cards.push(json!({"id":o.id,"parent":o.parent,"version":o.version,"outcome":o.outcome,"owner":o.owner,"merged_into":o.merged_into,
             "display_name":name,"phase":stage.phase,"accepted":accepted,"children":total,
             "blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"attention":stage.attention,
             "decision":stage.decision,"updated_ms":updated}));
@@ -178,7 +182,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
     }
     Ok(
         json!({"status":"done","project":project,"instance":uid,"version":board.version,
-        "automatic":board.automatic,"executor":!crate::orchestrator::is_host_mode_off_env(),"cards":cards}),
+        "stopped":board.dispatch.paused(),"automatic":board.automatic,"executor":!crate::orchestrator::is_host_mode_off_env(),"cards":cards}),
     )
 }
 
@@ -221,6 +225,7 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
     });
     let execution = admission::Gate::load(tx, project, &board)?;
     card["automatic"] = json!(board.automatic);
+    card["stopped"] = json!(execution.paused());
     card["may_start"] = json!(if card["action"] == "automatic" {
         card["on"] == true
     } else {

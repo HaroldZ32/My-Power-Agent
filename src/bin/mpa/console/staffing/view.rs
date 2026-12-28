@@ -624,11 +624,14 @@ impl Panel {
                         tr("DRAFT · cannot be claimed", "DRAFT · 仅登记，不能领取")
                     } else if v["may_start"] == true {
                         tr(
-                            "Queue · automatic is ON · calls may start immediately",
-                            "排队 · 自动执行已开启 · 可能立即调用",
+                            "Dispatch when the Leader is ready",
+                            "派发 · 负责人就绪后可领取",
                         )
                     } else {
-                        tr("Queue · automatic stays OFF", "排队 · 保持关闭自动执行")
+                        tr(
+                            "Awaiting release or an eligible Leader",
+                            "暂缓 · 等待恢复或负责人就绪",
+                        )
                     }
                     .into(),
                 );
@@ -710,8 +713,8 @@ impl Panel {
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
             Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nv Suggest · n New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nv 推荐 · n 新建 · i 回执 · PgDn 详情"),
-            Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  N Batch  i History  g Goal  a Verify  w Scope  b Meeting\nv Suggest  d Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
-                "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 N 批量 i 回执 g 目标 a 验收 w 范围 b 先开会\nv 推荐 d 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
+            Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  N Batch  i History  g Goal  a Verify  w Scope  b Meeting\nv Suggest  d Draft  q Dispatch  PgDn Details  F5 Reload  Esc Later",
+                "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 N 批量 i 回执 g 目标 a 验收 w 范围 b 先开会\nv 推荐 d 登记 q 派发 PgDn 详情 F5 刷新 Esc 稍后"),
             Page::Review=>tr("Y Apply · ↑↓ Details · Esc Back","Y 确认 · ↑↓ 详情 · Esc 返回"),
             Page::Receipt if self.view["kind"]=="advice" && self.view["status"]=="done"=>tr("t Review team · Esc Manual","t 核对建议名单 · Esc 自选"),
             Page::Receipt=>tr("Enter Team · ↑↓ Details","回车返回组队 · ↑↓ 详情"),

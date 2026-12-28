@@ -156,13 +156,13 @@ impl App {
                     ),
                 ));
             }
-            Tab::Tasks if board["enabled"] == true && !board["leader"].is_null() => {
+            Tab::Tasks if board["enabled"] == true => {
                 rows.push(Row::action(
                     Op::New,
                     tr("Describe your goal", "描述目标"),
                     example(),
                 ));
-                if board["automatic"] == true || dispatched(board) {
+                if claims_enabled(board) {
                     rows.push(Row::action(
                         Op::Stop,
                         tr("Running tasks can finish", "进行中的任务可收尾"),
@@ -172,7 +172,7 @@ impl App {
                         ),
                     ));
                 }
-                if board["automatic"] == false {
+                if needs_resume(board) {
                     rows.push(Row::action(
                         Op::Start,
                         tr("Resume eligible queued tasks", "恢复可执行的排队任务"),
@@ -187,7 +187,7 @@ impl App {
             Tab::Tasks => rows.extend(items(&board["orders"]).iter().map(|o| order_row(board, o))),
             Tab::Team if board["enabled"] == true && board["leader"].is_null() => {
                 for tool in &self.tools {
-                    rows.push(Row::action(Op::Join(*tool),tr("Set up team","组建团队"),tr("Choose an AI client you have signed in to. Creates a leader and a member. Tasks will not start yet.","请选择已登录的 AI 客户端。将创建一名负责人和一名成员，暂不启动任务。")));
+                    rows.push(Row::action(Op::Join(*tool),tr("Set up team","组建团队"),tr("Choose an AI client you have signed in to. Creates a leader and a member. Eligible assignments can then begin.","请选择已登录的 AI 客户端。将创建一名负责人和一名成员，随后可领取符合条件的工单。")));
                 }
             }
             Tab::Team => {
@@ -286,10 +286,10 @@ impl App {
                 }
                 rows.push(Row::action(
                     Op::Ask,
-                    tr("Codex · Charges may apply", "Codex · 可能收费"),
+                    tr("Ask Codex", "咨询 Codex"),
                     tr(
-                        "Ask about project progress or blockers. Proposals require your approval.",
-                        "让秘书整理进展或阻塞项。秘书提案需你批准才会执行。",
+                        "Ask about progress, blockers and decisions that need you.",
+                        "请秘书整理项目进展、阻塞项和需要你决定的事项。",
                     ),
                 ));
             }
@@ -1061,6 +1061,19 @@ impl App {
                             "Enter 继续  ↑ 上一项  Esc 取消",
                         ),
                     ),
+                    Dialog::Write(Op::New, editor)
+                        if self.staffing_supported() && self.data["board"]["enabled"] == true =>
+                    {
+                        (
+                            Op::New.prompt().unwrap_or_default().to_owned(),
+                            editor,
+                            2,
+                            tr(
+                                "Enter Dispatch   Ctrl+W Scope   Esc Cancel",
+                                "Enter 派发   Ctrl+W 范围   Esc 取消",
+                            ),
+                        )
+                    }
                     Dialog::Write(op, editor) => (
                         op.prompt().unwrap_or_default().to_owned(),
                         editor,
@@ -1096,19 +1109,19 @@ impl App {
             Dialog::Confirm(op, value) => {
                 let warning = match op {
                     Op::Talk(a)=>a.warning(),
-                    Op::Start => cost(),
-                    Op::ApproveOrder | Op::ReleaseOrder => tr("Remove this task lock? Existing scheduling can start paid work.","解除此工单的限制？现有调度授权可能启动付费任务。"),
-                    Op::Answer | Op::Rework => tr("Send this response? Work may resume and incur charges.","发送这条答复？可能恢复执行并计费。"),
+                    Op::Start => scheduling_notice(),
+                    Op::ApproveOrder | Op::ReleaseOrder => tr("Remove this lock? Eligible work may resume.","解除此限制后，符合条件的任务可以继续。"),
+                    Op::Answer | Op::Rework => tr("Send this response and let the team continue?","发送答复并让团队继续工作？"),
                     Op::Stop => tr("Current tasks can finish.","当前任务仍会收尾。"),
-                    Op::Ask => tr("Codex receives project context, reports and questions. Charges may apply.","项目上下文、报告和请示将发送给 Codex，可能产生费用。"),
+                    Op::Ask => tr("Codex receives project context, reports and questions.","项目上下文、报告和请示将发送给 Codex。"),
                     Op::Join(_) => tr("Use this signed-in client to set up a leader and a member?","使用此已登录的客户端组建团队？"),
                     Op::Add => tr("New or empty folders get an initial Git commit. Only committed files are imported.","新建或空目录会创建首次 Git 提交。已有仓库只导入已提交的文件。"),
-                    Op::Approve => tr("Apply the reviewed operation? This can start billable work.","确认应用已核对的提案？可能触发付费执行。"),
+                    Op::Approve => tr("Apply the decision shown here?","确认应用当前决定？"),
                     Op::Reject => tr("Reject this proposal? This decision is final.","拒绝此提案？决定后无法反向操作。"),
                     Op::Send | Op::Reply => tr("Send to the resident leader? This may wake the AI client.","发送给常驻负责人？可能唤醒 AI 客户端。"),
                     Op::Promote => tr("Accept this goal and advance the MPA project version? No external delivery or merge is authorized.", "确认验收目标并推进 MPA 正式版本？本次不授权对外交付或合并。"),
                     Op::Accept => tr("Accept this delivery without merging code?","确认验收本次交付？不会合并代码。"),
-                    _ if self.data["board"]["automatic"]==true => cost(),
+                    Op::New => scheduling_notice(),
                     _ => tr("Check the workspace before retrying.","重试前请检查工作区。"),
                 };
                 let preview = if matches!(
@@ -1126,13 +1139,8 @@ impl App {
                     } else {
                         ""
                     };
-                    let charge = if self.data["board"]["automatic"] == true {
-                        cost()
-                    } else {
-                        ""
-                    };
                     format!(
-                        "{} · {value}\n{}\n{hint}\n{charge}",
+                        "{} · {value}\n{}\n{hint}",
                         self.project,
                         scope::description(&json!([]), value)
                     )
@@ -1170,16 +1178,8 @@ impl App {
                         models::team_preview(&self.data["board"], h.as_str())
                     )
                 } else if *op == Op::Promote {
-                    let auto = if self.data["board"]["automatic"] == true {
-                        tr(
-                            "\nAuto-run is on. Follow-up tasks may incur charges.",
-                            "\n自动执行已开启，后续任务可能产生费用。",
-                        )
-                    } else {
-                        ""
-                    };
                     format!(
-                        "{warning}{auto}\n\n{} {value:?}\n\n{}",
+                        "{warning}\n\n{} {value:?}\n\n{}",
                         tr("Review note", "验收意见"),
                         self.rows[self.selected].detail
                     )

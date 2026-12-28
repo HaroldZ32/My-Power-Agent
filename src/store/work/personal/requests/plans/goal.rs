@@ -94,6 +94,9 @@ fn create(a: &Value, dispatch: &str) -> Result<Value> {
     match dispatch {
         "execute" | "hold" => input["dispatch_intent"] = json!(dispatch),
         "register" => input["dispatch_intent"] = json!("draft"),
+        // A pre-upgrade caller explicitly asked only to queue. Never
+        // reinterpret that intent even if project scheduling was enabled.
+        "queue" => input["dispatch_intent"] = json!("queued"),
         _ => {}
     }
     Ok(input)
@@ -114,7 +117,7 @@ fn checked_dispatch(a: &Value) -> Result<&str> {
             .get("dispatch")
             .map(|_| field(a, "dispatch"))
             .transpose()?
-            .unwrap_or("queue"),
+            .unwrap_or("execute"),
         _ => "",
     };
     let mut allowed = vec!["action", "project"];
@@ -231,6 +234,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut result;
     if op == "create" {
         input = create(a, dispatch)?;
+        let read_only = intent::investigation::read_only(call.turn);
+        if read_only && a["work_kind"] != "change" {
+            input["work_kind"] = json!("read_only");
+        } else if input["planning"] == true && a.get("work_kind").is_none() {
+            input["work_kind"] = json!("change");
+        }
         b.apply(&p, "0", &input)?;
         // A disposable ID makes the preview stable. The actual
         // work order ID is allocated only in the final write transaction.

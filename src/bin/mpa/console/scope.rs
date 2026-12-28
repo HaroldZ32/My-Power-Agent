@@ -118,8 +118,8 @@ impl App {
             )
         });
         preview.push_str(tr(
-            "\nExisting scheduling can start paid work.",
-            "\n现有调度可能启动付费工作。",
+            "\nEligible assignments may resume.",
+            "\n符合条件的任务可以继续执行。",
         ));
         self.dialog = Some(Dialog::Confirm(Op::Scope(index, approve), preview));
     }
