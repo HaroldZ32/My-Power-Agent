@@ -7248,6 +7248,17 @@ mod tests {
             assert_eq!(replaced["state"], "replaced");
             assert_eq!(replaced["unified_state"], "invalidated");
             let repl_id = replaced["replacement"].as_str().unwrap().to_owned();
+            let fresh = requests::get(&tx, &repl_id).unwrap();
+            let live = Board::load(&tx, &p).unwrap();
+            assert_eq!(live.orders.len(), 1);
+            assert_eq!(fresh["state"], "pending");
+            assert_ne!(fresh["review_id"], card1["review_id"]);
+            let binding = &fresh["effect"]["coordination"]["binding"];
+            assert_eq!(binding["target"]["version"], live.version);
+            assert_eq!(
+                binding["leader"],
+                card1["effect"]["coordination"]["binding"]["leader"]
+            );
             tx.commit().unwrap();
 
             // Approve and execute the fresh replacement card!
@@ -9616,6 +9627,14 @@ mod tests {
         )
         .unwrap();
 
+        let unchanged = run_order_plan(
+            db,
+            "c5-reassign-same",
+            "子单仍交给原成员",
+            json!({"action": "reassign", "project": "alpha", "order": sub1_id, "owner": "#8382"}),
+        );
+        assert_eq!(unchanged["state"], "unavailable");
+        assert_eq!(unchanged["reason"], "already_assigned_to_owner");
         // Reassign sub1 from 8382 to 8383, and verify bound verifier subtask cannot be reassigned (`reissue_verification_required`)!
         let reas_done = run_order_plan(
             db,

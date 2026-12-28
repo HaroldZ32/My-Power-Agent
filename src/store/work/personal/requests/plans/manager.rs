@@ -367,7 +367,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         return ordinary(&clean, env, prior, capacity);
     }
     let m = director::appointment(c.db)?;
-    let reviewed = &prior["effect"]["coordination"];
+    let mut reviewed = prior["effect"]["coordination"].clone();
     let applying =
         (prior["state"] == "executing" || delegation::revising(c, prior)) && reviewed.is_object();
     if c.tool == "chat_goal" {
@@ -444,6 +444,18 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         binding["dispatcher"] = json!("0");
     }
     let source = binding["source"].clone();
+    // Only a human-approved local plan may return to the normal drift
+    // review on a board edit. Its new effect must carry the live version
+    // so perform invalidates the old decision before writing anything.
+    // The office, appointment, project instance and dispatcher still have
+    // to match. Automatic dispatches and manager advice stay fully pinned.
+    if applying
+        && prior["decision"]["decision"] == "approve"
+        && source == "leader"
+        && reviewed["binding"]["target"]["version"].is_number()
+    {
+        reviewed["binding"]["target"]["version"] = target["version"].clone();
+    }
     if applying && reviewed["binding"] != binding {
         return conflict("manager_context_changed");
     }
@@ -490,7 +502,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
                 return conflict("manager_context_changed");
             }
             e["coordination"] = if applying {
-                reviewed.clone()
+                reviewed
             } else {
                 json!({"source":source,"binding":binding})
             };
