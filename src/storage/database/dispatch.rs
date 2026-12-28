@@ -68,14 +68,18 @@ const DEFINITIONS: &[(&str, &str)] = &[
     ("order_events_pending", "CREATE INDEX order_events_pending ON order_events(state,seq)"),
 ];
 
+const WAIT_INDEX:&str="CREATE INDEX IF NOT EXISTS order_attempt_wait ON order_attempts(uid,order_id,retry_ms) WHERE state='unknown' OR retry_ms IS NOT NULL";
+
 pub(crate) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if has_table(db, "dispatch_sources")? {
+        db.execute(WAIT_INDEX, [])?;
         return Ok(());
     }
     let tx = db.transaction()?;
     for (_, stmt) in DEFINITIONS {
         tx.execute(stmt, [])?;
     }
+    tx.execute(WAIT_INDEX, [])?;
     tx.execute(
         "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
         [DISPATCH_WRITER],

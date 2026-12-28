@@ -14,7 +14,7 @@ def step(api, req, turns):
     if n == 1:
         return "project_context", dict(action="continuation")
     if n == 2:
-        assert "Inspect assigned source" in prior and "assistant_limit" in prior
+        assert "Inspect assigned source" in prior and "assistant_limit" not in prior
         return "project_context", dict(action="skills", query="test")
     if n == 3:
         assert "items" in prior
@@ -22,16 +22,16 @@ def step(api, req, turns):
     if n == 4:
         assert "candidate_not_in_run" in prior
         return "project_context", ask
-    if n in (5, 6):
+    if n in (5, 6, 7):
         assert "isolated-helper-finding" in prior and "completed" in prior
         assert "source_ref" not in prior
-        return "project_context", ask if n == 5 else dict(ask, request_id="another")
-    assert "assistant_budget_exhausted" in prior
-    return dict(action="submit", evidence="checked private context and limited read-only assistant")
+        return "project_context", ask if n == 5 else dict(ask, request_id=f"reader-{n}")
+    assert "isolated-helper-finding" in prior and "completed" in prior
+    return dict(action="submit", evidence="checked private context and three read-only excerpts")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=list(MODELS))
     with tempfile.TemporaryDirectory(prefix="context-") as work:
-        exercise(Path(work), parser.parse_args().kind, "project_context", step, assistant_limit=1)
+        exercise(Path(work), parser.parse_args().kind, "project_context", step, expected_helpers=3)

@@ -46,8 +46,8 @@ class Guard(unittest.TestCase):
         people = [dict(create=True, id=str(i), role="member", runtime=dict(
             harness="codex", binding=dict(profile_id="team", revision=1))) for i in (1237, 1238)]
         self.req["effect"]["target"]["leader"] = AGENTS[0]
-        self.verify("hire2", "chat_staffing", dict(mode="hire", people=people, create=2, transfer=0, runs=0),
-                    [dict(runs=1), dict(transfer=1), dict(people=[people[0]] * 2),
+        self.verify("hire2", "chat_staffing", dict(mode="hire", people=people, create=2, transfer=0),
+                    [dict(runs=0), dict(runs=1), dict(transfer=1), dict(people=[people[0]] * 2),
                      dict(target=dict(self.req["effect"]["target"], group={"name": "unrequested"})),
                      dict(people=[people[0], dict(people[1], id=AGENTS[1])]),
                      dict(people=[people[0], dict(people[1], role="leader")])])

@@ -1,7 +1,8 @@
-//! Durable, opt-in work orders. All decisions run on the mailbox actor.
+//! Durable work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
 pub(super) mod address;
+mod admission;
 pub(super) mod availability;
 mod composition;
 pub(super) mod continuation;
@@ -11,9 +12,11 @@ mod environment;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
 pub(super) mod interaction;
+mod liveness;
 mod meetings;
 mod models;
 pub(super) mod personal;
+mod planning;
 pub use personal::catalog::{
     is_personal_chat_tool, is_personal_plan_tool, personal_chat_tools, ActorScope,
     ExcludedSurfaceSpec, HomeRoute, UserActionSpec, EXCLUDED_NON_USER0_SURFACES,
@@ -26,6 +29,7 @@ pub(super) use environment::initialize_environments;
 pub(super) use models::initialize_models;
 mod promotion;
 mod questions;
+mod resident;
 mod resolution;
 pub(super) use composition::initialize_compositions;
 pub(super) use delivery::plan::initialize_delivery_plans;
@@ -137,6 +141,10 @@ pub enum WorkCommand {
         agent: String,
         project: String,
     },
+    ResidentScope {
+        agent: String,
+        project: String,
+    },
     ResidentPending {
         agent: String,
         project: String,
@@ -194,9 +202,11 @@ pub enum WorkCommand {
         request: Value,
     },
     MeetingDeadline,
+    RetryDeadline,
     MeetingExpire,
     Next,
     Schedule {
+        installed: Vec<&'static str>,
         deferred: Vec<String>,
         reserved: Option<String>,
     },
@@ -223,6 +233,8 @@ pub(super) struct Board {
     priority: i64,
     pub(super) version: u64,
     automatic: bool,
+    #[serde(skip)]
+    dispatch: admission::Gate,
     enabled: bool,
     leader: Option<String>,
     seats: BTreeMap<String, Seat>,
@@ -257,6 +269,14 @@ struct Seat {
 struct Order {
     id: String,
     issuer: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    planning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciliation: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    read_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bound_to_policy: bool,
     owner: String,
     #[serde(skip)]
     owner_verified: bool,
@@ -279,8 +299,6 @@ struct Order {
     technical_meeting: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_independent: bool,
-    #[serde(default)]
-    assistant_limit: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     feedback: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +439,7 @@ impl Board {
                 })
                 .collect();
         }
+        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
         board.hydrate_runtimes(db, &project.name)?;
         board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
         Self::verify_stored_owners(db, std::iter::once(&mut board))?;
@@ -474,11 +493,12 @@ impl Board {
         if self.orders.iter().any(|o| !o.staffing_waits.is_empty()) {
             shortages::reconcile(db, project, self)?;
         }
-        grants::reconcile(db, project, self)?;
+        self.dispatch.save(db, project)?;
         for order in &mut self.orders {
             order.reconcile_question(false);
         }
         self.record_assignments(db)?;
+        resident::sync(db, project, self)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -513,18 +533,24 @@ impl Board {
         if self.leader.is_none() {
             b.push("missing_leader".into());
         }
+        let unassigned = o.parent.is_none() && self.leader.is_none() && o.owner.is_empty();
         if self.needs_transfer(o) {
             b.push("needs_reassignment".into());
-        } else if !o.owner_verified
-            || !self.seats.contains_key(&o.owner)
-            || (o.parent.is_some() && self.leader(&o.owner))
+        } else if !unassigned
+            && (!o.owner_verified
+                || !self.seats.contains_key(&o.owner)
+                || (o.parent.is_some() && self.leader(&o.owner)))
         {
             b.push("invalid_owner".into());
         }
         if o.parent.as_deref().is_some_and(|pid| {
-            self.orders
-                .iter()
-                .any(|root| root.id == pid && (root.hold || root.approval || root.state == "DRAFT"))
+            self.orders.iter().any(|root| {
+                root.id == pid
+                    && (root.hold
+                        || root.approval
+                        || root.state == "DRAFT"
+                        || root.reconciliation.is_some())
+            })
         }) {
             b.push("parent_locked".into());
         }
@@ -543,6 +569,23 @@ impl Board {
                 b.push(format!("dependency:{id}"));
             }
         }
+        if o.parent.is_some()
+            && !o.write_paths.is_empty()
+            && self.orders.iter().any(|a| {
+                a.id != o.id
+                    && a.state == "RUNNING"
+                    && a.parent.is_some()
+                    && (a
+                        .write_paths
+                        .iter()
+                        .any(|path| crate::snapshot::includes(&o.write_paths, path))
+                        || o.write_paths
+                            .iter()
+                            .any(|path| crate::snapshot::includes(&a.write_paths, path)))
+            })
+        {
+            b.push("write_conflict".into());
+        }
         b.extend(o.snapshot_blockers.clone());
         b
     }
@@ -554,6 +597,9 @@ impl Board {
             return targets;
         }
         for o in &self.orders {
+            if self.dispatch.reason(o).is_some() {
+                continue;
+            }
             if o.state == "READY" && self.blockers(o, p).is_empty() {
                 targets.insert(o.id.clone(), o.owner.clone());
             } else if o.parent.is_some()
@@ -615,9 +661,6 @@ impl Board {
             view["migration_paused"] = json!(true);
         }
         if self.enabled {
-            if let Some(active) = grants::Gate::load(db, &p.name, self)?.summary() {
-                view["goal_execution"] = active;
-            }
             view["staffing_needs"] = json!(shortages::list(db, &scope)?);
             view["issues"] = json!(issue::list(db, &scope)?);
             view["relations"] = json!(relation::list(db, &scope)?);
@@ -633,7 +676,7 @@ impl Board {
                 "staffing.requests.v1",
                 "leader.handover.v1",
                 "meetings.receipts.v1",
-                "execution.grants.v1"
+                "order.dispatch.v1"
             ]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
@@ -688,6 +731,10 @@ impl Board {
             .filter(|o| all || o.owned_by(actor))
             .map(|o| {
                 let mut value = json!(o);
+                value["dispatch_intent"] = json!(self.dispatch.intent(o));
+                if let Some(reason) = self.dispatch.reason(o) {
+                    value["dispatch_blocker"] = json!(reason);
+                }
                 if all && self.needs_transfer(o) {
                     value["assignment_required"] = self.transfer_task(o, &o.owner);
                 }
@@ -715,18 +762,74 @@ impl Board {
                 seat.as_object_mut().unwrap().remove("source_ref");
             }
         }
-        json!({"project":p.name,"status":p.status,"priority":self.priority,"version":self.version,"enabled":self.enabled,"automatic":self.automatic,
+        json!({"project":p.name,"status":p.status,"priority":self.priority,"version":self.version,"enabled":self.enabled,"automatic":self.automatic,"stopped":self.dispatch.paused(),
                "leader":self.leader,"seats":seats,"orders":orders})
     }
 
-    fn create(&mut self, actor: &str, r: &Value) -> Result<String> {
-        if self.orders.len() >= 1024 {
-            return conflict("work_queue_full");
+    // Agent prompts and tool results carry a bounded page, not a lifetime
+    // cap. Page the already authorized view so a cursor cannot reveal a
+    // different member's work. A changed board requires a fresh first page.
+    fn agent_page(&self, p: &ProjectRecord, actor: &str, request: &Value) -> Result<Value> {
+        let mut view = self.view(p, actor);
+        let mut orders = std::mem::take(&mut view["orders"]);
+        let list = orders.as_array_mut().unwrap();
+        let total = list.len();
+        if total > 64 {
+            list.sort_by_key(|item| {
+                matches!(item["state"].as_str(), Some("ACCEPTED" | "CANCELLED"))
+            });
         }
-        let leader = self
-            .leader
-            .clone()
-            .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
+        let start = if let Some(cursor) = request.get("after") {
+            let Some((v, id)) = cursor.as_str().and_then(|s| s.split_once(':')) else {
+                return invalid("invalid_order_cursor");
+            };
+            if v != self.version.to_string() {
+                return conflict("stale_order_cursor");
+            }
+            list.iter()
+                .position(|o| o["id"] == id)
+                .ok_or_else(|| Error::Conflict("stale_order_cursor".into()))?
+                + 1
+        } else {
+            0
+        };
+        let mut size = 0;
+        let mut len = 0;
+        for o in list.iter().skip(start).take(64) {
+            size += o.to_string().len();
+            if size > 48 * 1024 && len > 0 {
+                break;
+            }
+            len += 1;
+        }
+        if start + len < total {
+            view["next_after"] = json!(format!(
+                "{}:{}",
+                self.version,
+                field(&list[start + len - 1], "id")?
+            ));
+        }
+        view["total_orders"] = json!(total);
+        view["orders"] = Value::Array(list.drain(start..start + len).collect());
+        Ok(view)
+    }
+
+    fn create(&mut self, actor: &str, r: &Value) -> Result<String> {
+        if r.get("assistant_limit").is_some() {
+            return invalid("assistant_limit_retired_upgrade_client");
+        }
+        // An explicit root may wait for a real appointment. Never bind it
+        // to the user or to whichever member happens to be available.
+        let leader = match &self.leader {
+            Some(id) => id.clone(),
+            None if self.enabled
+                && r.get("parent").is_none()
+                && r.get("dispatch_intent").is_some() =>
+            {
+                String::new()
+            }
+            None => return conflict("missing_leader"),
+        };
         let (owner, parent) = if r.get("parent").is_some() {
             if actor != leader && actor != "0" {
                 return invalid("only_leader_can_delegate");
@@ -779,10 +882,28 @@ impl Board {
                 break;
             }
         }
-        let scope = field(r, "scope")?;
+        let root = parent
+            .as_deref()
+            .and_then(|id| self.orders.iter().find(|o| o.id == id));
+        let mut write_paths = runs::grants(r, root)?;
+        let (planning, read_only) = planning::validate_create(r, root, &write_paths)?;
+        let bound_to_policy = root.map_or_else(
+            || {
+                !read_only
+                    && self.dispatch.allowed.is_some()
+                    && (planning || !write_paths.is_empty())
+            },
+            |parent| parent.bound_to_policy && !write_paths.is_empty(),
+        );
+        if bound_to_policy && planning && write_paths.is_empty() {
+            // A later project expansion cannot retroactively extend a
+            // delegation made while the project permission was narrower.
+            write_paths = self.dispatch.allowed.clone().unwrap_or_default();
+        }
+        let scope = planning::details(r, "scope", planning)?;
         if parent.is_some()
             && self.orders.iter().any(|o| {
-                o.parent.is_some()
+                o.parent == parent
                     && o.scope == scope
                     && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED")
                     && !ancestors.contains(&o.id)
@@ -791,12 +912,6 @@ impl Board {
             return conflict("unordered_task_scope");
         }
         let id = format!("WO-{}", mint_random_hex(10)?);
-        let write_paths = runs::grants(
-            r,
-            parent
-                .as_deref()
-                .and_then(|id| self.orders.iter().find(|o| o.id == id)),
-        )?;
         let git_check = self.git_check(r, &owner, parent.as_deref(), &write_paths)?;
         let require_independent = flag(r, "require_independent")?;
         if require_independent && (parent.is_some() || !self.enabled) {
@@ -805,6 +920,12 @@ impl Board {
         let meeting_first = actor == "0" && parent.is_none() && meetings::requested(r)?;
         if meeting_first && !self.enabled {
             return invalid("meeting_requires_on_demand");
+        }
+        if parent.is_none() {
+            self.dispatch
+                .register(&id, r, self.enabled, self.automatic)?;
+        } else if r.get("dispatch_intent").is_some() {
+            return invalid("child_inherits_dispatch");
         }
         self.orders.push(Order {
             meeting_waits: BTreeSet::new(),
@@ -817,29 +938,31 @@ impl Board {
                 .transpose()?,
             prior_authors: BTreeSet::new(),
             require_independent,
-            assistant_limit: if r.get("assistant_limit").is_none() {
-                0
-            } else if actor == "0" {
-                integer(r.get("assistant_limit"), 0, 2, "invalid_assistant_limit")? as u8
-            } else {
-                return invalid("only_user_can_authorize_assistants");
-            },
             feedback: vec![],
             git_check,
             technical_meeting: actor == "0" && parent.is_none() && flag(r, "technical_meeting")?,
             meeting_first,
             id: id.clone(),
+            owner_verified: !owner.is_empty(),
             owner,
-            owner_verified: true,
             parent,
             issuer: actor.into(),
+            planning,
+            reconciliation: None,
+            read_only,
+            bound_to_policy,
             scope: scope.into(),
             outcome: field(r, "outcome")?.into(),
-            acceptance: field(r, "acceptance")?.into(),
+            acceptance: planning::details(r, "acceptance", planning)?.into(),
             depends_on: deps,
-            hold: flag(r, "hold")?,
+            hold: flag(r, "hold")? || r["dispatch_intent"] == "hold",
             approval: flag(r, "approval")?,
-            state: if flag(r, "draft")? { "DRAFT" } else { "READY" }.into(),
+            state: if flag(r, "draft")? || r["dispatch_intent"] == "draft" {
+                "DRAFT"
+            } else {
+                "READY"
+            }
+            .into(),
             note: String::new(),
             question_id: None,
             questions: vec![],
@@ -945,11 +1068,11 @@ impl Board {
     }
 
     fn wake_parent(&mut self, parent: &str) {
-        if let Some(o) = self
-            .orders
-            .iter_mut()
-            .find(|o| o.id == parent && matches!(o.state.as_str(), "WAITING" | "RUNNING"))
-        {
+        if let Some(o) = self.orders.iter_mut().find(|o| {
+            o.id == parent
+                && o.reconciliation.is_none()
+                && matches!(o.state.as_str(), "WAITING" | "RUNNING")
+        }) {
             if o.state == "RUNNING" {
                 o.pending = true;
             } else {
@@ -966,7 +1089,26 @@ impl Board {
         actor: &str,
         r: &Value,
     ) -> Result<()> {
+        if r.get("id").is_some()
+            && matches!(
+                r["action"].as_str(),
+                Some("answer" | "reassign" | "start" | "retry" | "revise" | "release")
+            )
+        {
+            let o = &self.orders[self.index(field(r, "id")?)?];
+            if o.reconciliation.is_some() {
+                return conflict("work_receipt_requires_reconciliation");
+            }
+        }
         delivery::plan::guard(db, p, r)?;
+        if r["action"] == "cancel" && actor == "0" {
+            let order = &self.orders[self.index(field(r, "id")?)?];
+            if let Some(run) = &order.run {
+                // Revoke this attempt now. The worker retains the resource
+                // slot until its host has actually stopped and sealed.
+                dispatch::end(db, run, "cancelled")?;
+            }
+        }
         if r["action"] == "accept" {
             issue::review(db, p, &self.orders[self.index(field(r, "id")?)?], actor)?;
         }
@@ -1063,10 +1205,11 @@ impl Board {
                     self.priority = integer(r.get("priority"), 0, 100, "invalid_priority")?;
                     return Ok(json!({}));
                 }
-                "automatic" if self.enabled => {
+                "automatic" => {
                     self.automatic = r["on"]
                         .as_bool()
                         .ok_or_else(|| Error::Request("invalid_flag".into()))?;
+                    self.dispatch.project(self.automatic);
                     return Ok(json!({}));
                 }
                 _ => {}
@@ -1086,7 +1229,7 @@ impl Board {
         let o = &self.orders[i];
         let manager = user || (o.parent.is_some() && self.leader(actor));
         let owner = o.owned_by(actor);
-        if o.run.is_some() {
+        if o.run.is_some() && !(user && op == "cancel") {
             return conflict("active_work_run");
         }
         if !o.meeting_waits.is_empty()
@@ -1143,6 +1286,9 @@ impl Board {
         {
             return conflict("agent_already_running");
         }
+        if op == "start" && self.dispatch.reason(o).is_some() {
+            return conflict("work_dispatch_stopped");
+        }
         if op == "start" && owner && o.state == "READY" && !self.blockers(o, p).is_empty() {
             return conflict("work_order_locked");
         }
@@ -1163,6 +1309,14 @@ impl Board {
         let o = &mut self.orders[i];
         let mut wake = None;
         match op {
+            "resume"
+                if user
+                    && o.parent.is_none()
+                    && matches!(self.dispatch.intent(o), "historical" | "reconcile")
+                    && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") =>
+            {
+                field(r, "note")?;
+            }
             "publish" if manager && o.state == "DRAFT" => o.state = "READY".into(),
             "hold" | "release" if manager && o.state == "READY" => o.hold = op == "hold",
             "approve" if user && o.state == "READY" => o.approval = false,
@@ -1275,6 +1429,9 @@ impl Board {
             _ => return invalid("forbidden_or_invalid_transition"),
         }
         o.version += 1;
+        if user && o.parent.is_none() {
+            self.dispatch.release(&o.id, op);
+        }
         if op == "wait" {
             o.attach_options(r)?;
         }
@@ -1342,7 +1499,7 @@ impl Board {
             if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
                 return conflict("closed_work_order");
             }
-            if o.run.is_some() || live_runs.contains(oid) {
+            if live_runs.contains(oid) && o.run.is_none() {
                 return conflict("active_work_run");
             }
             initial_snapshots.insert(oid.to_owned(), (o.state.clone(), o.version));
@@ -1688,7 +1845,7 @@ impl Store {
             let mut view = if actor == "0" {
                 b.user_view(tx, &p)?
             } else {
-                b.view(&p, actor)
+                b.agent_page(&p, actor, req)?
             };
             interaction::progress(tx, &mut view)?;
             return Ok(ControlOutcome::plain(view));
@@ -1773,6 +1930,11 @@ impl Store {
         if let Some(response) = replay(tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
+        if action == "resume"
+            && (actor != "0" || req["expected_instance"] != knowledge::uid(tx, project)?)
+        {
+            return conflict("resume_requires_local_instance");
+        }
         if action == "start" && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)
               OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)",
@@ -1813,7 +1975,33 @@ impl Store {
             }
         }
         let before = b.resident_targets(&p);
-        let mut result = if action == "runtime.set" {
+        let mut attempt = None;
+        if action == "start" {
+            let o = &b.orders[b.index(field(req, "id")?)?];
+            attempt = Some(resident::claim(tx, &p, &b, actor, o)?);
+        } else if !b.enabled && actor != "0" && matches!(action, "submit" | "wait" | "plan") {
+            let id = field(req, "id")?;
+            let o = &b.orders[b.index(id)?];
+            resident::verify(tx, &p, actor, o, req)?;
+            if !b.dispatch.permits(o) {
+                return conflict("write_permission_changed");
+            }
+            if req.get("commit").is_some_and(|v| !v.is_null())
+                && (o.read_only || o.planning || o.write_paths.is_empty())
+            {
+                return conflict("read_only_assignment");
+            }
+            b.plan(tx, &p, actor, id, req)?;
+        }
+        let mut result = if action == "plan" && actor != "0" && !b.enabled {
+            if req.get("plan").is_none() {
+                return invalid("technical_plan_required");
+            }
+            let id = field(req, "id")?;
+            let i = b.index(id)?;
+            b.orders[i].version += 1;
+            json!({"id":id,"planned":true})
+        } else if action == "runtime.set" {
             b.set_runtime(tx, &p, req)?
         } else if action == "runtime.batch" {
             b.runtime_batch(tx, &p, req, true, installed)?
@@ -1850,6 +2038,9 @@ impl Store {
         } else {
             b.apply(&p, actor, req)?
         };
+        if let Some(id) = attempt {
+            result["attempt"] = json!(id);
+        }
         if action != "cancel.batch" {
             b.after_action(tx, &p, actor, req)?;
         }
@@ -1922,27 +2113,34 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
                 JOIN project_instances i ON i.project=work_boards.project
-                WHERE status='active' AND (json_extract(body,'$.automatic')
-                    OR EXISTS(SELECT 1 FROM goal_grants g WHERE g.uid=i.uid AND g.state='active' AND g.expires_ms>?1))
+                WHERE status='active' AND json_extract(body,'$.enabled')
+                AND NOT EXISTS(SELECT 1 FROM project_pauses z WHERE z.uid=i.uid)
                 AND (hub_git_path!='' OR EXISTS(SELECT 1 FROM snapshot_projects s WHERE s.uid=i.uid))
                 AND NOT EXISTS(SELECT 1 FROM snapshot_migrations m WHERE m.uid=i.uid
                     AND m.state IN ('paused','prepared')) ORDER BY work_boards.project",
             )?;
-            let mut rows = stmt.query([now_ms()])?;
+            let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let project: String = row.get(0)?;
                 let p = Self::query_project(&tx, &project)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 let board = Board::load(&tx, &p)?;
-                let gate = grants::Gate::load(&tx, &project, &board)?;
-                if let Some((task, last)) = meetings::candidate(&tx, &p, &board, &gate)?
-                    .filter(|(_, last)| (-board.priority, *last) < best)
+                let uid = knowledge::uid(&tx, &project)?;
+                let gate = &board.dispatch;
+                // Each project priority point advances a candidate by one
+                // completed turn. The lead is bounded, unlike strict priority.
+                let rank_for = |last: i64| (last.saturating_sub(board.priority), last);
+                if let Some((task, last)) = meetings::candidate(&tx, &p, &board, gate)?
+                    .filter(|(_, last)| rank_for(*last) < best)
                 {
-                    best = (-board.priority, last);
+                    best = rank_for(last);
                     meeting = Some((p.clone(), board.clone(), task));
                 }
                 for (idx, o) in board.orders.iter().enumerate() {
-                    if o.state != "READY" || !gate.order(&board, o) {
+                    if o.state != "READY"
+                        || !gate.order(&board, o)
+                        || !liveness::due(&tx, &uid, &o.id)?
+                    {
                         continue;
                     }
                     let blockers = board.blockers(o, &p);
@@ -1951,6 +2149,7 @@ impl Store {
                     }
                     if tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+                        OR EXISTS(SELECT 1 FROM order_attempts WHERE owner=?1 AND ended_ms IS NULL)
                         OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)
                         OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
                         [&o.owner],
@@ -1966,7 +2165,7 @@ impl Store {
                     // A nonzero rowid identifies a single owner and project.
                     // On that exact tie alternate ordinary work and attendance,
                     // so a Leader can finish an independent order mid-round.
-                    let rank = (-board.priority, last);
+                    let rank = rank_for(last);
                     let ordinary_turn = meeting.is_some() && rank == best && last > 0
                         && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN meeting_runs m ON m.run=w.id WHERE w.rowid=?)",
@@ -1976,6 +2175,8 @@ impl Store {
                         meeting = None;
                         selected = Some((p, board, idx));
                     }
+                    // Keep the user's queue order within this project. Fair
+                    // turns arbitrate between projects and meetings.
                     break;
                 }
             }
@@ -1990,7 +2191,7 @@ impl Store {
             tx.commit()?;
             return Ok(ControlOutcome::plain(next));
         };
-        let gate = grants::Gate::load(&tx, &p.name, &b)?;
+        let gate = admission::Gate::load(&tx, &p.name, &b)?;
         if !gate.order(&b, &b.orders[idx]) {
             return Ok(ControlOutcome::plain(Value::Null));
         }
@@ -2070,7 +2271,7 @@ impl Store {
         let knowledge = knowledge::briefing(&tx, &p, &b, o, true)?;
         let mut result = json!({"knowledge":knowledge,"memory_key":knowledge::memory_key(&tx,&p.name)?,"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"owner":o.owner,
             "seat":b.seats[&o.owner],"leader":b.leader(&o.owner),"order":o,"dependencies":dependencies,
-            "board":b.view(&p,&o.owner)});
+            "board":b.agent_page(&p,&o.owner,&Value::Null)?});
         if o.verifying.is_some() {
             result["order"]["verifying"] = issue::verification(&tx, &p.name, o)?
                 .ok_or_else(|| Error::Conflict("verification_requires_coordination".into()))?;
@@ -2086,7 +2287,6 @@ impl Store {
                 delivery::plan::annotate(&tx, &uid, std::slice::from_mut(&mut result["order"]))?;
             }
         }
-        gate.record(&tx, &mut result, "work", &o.id)?;
         if o.parent.is_none() {
             result["questions"] = questions::claim(&b, o);
             result["reviews"] = if p.snapshot_id.is_some() {
@@ -2099,6 +2299,7 @@ impl Store {
         result["receipts"] = interaction::history(&tx, &p.name, &o.id, &o.owner)?;
         result["continuation"] = continuation::context(&tx, &p, &b, o)?;
         environment::claim(&tx, &p, &result)?;
+        admission::begin(&tx, &p, o, &run)?;
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
         log(
@@ -2131,6 +2332,33 @@ impl Store {
             return conflict("stale_run");
         }
         b.orders[i].run = None;
+        if b.orders[i].state == "CANCELLED" {
+            // The staged result may have raced the cancellation. Do not
+            // import artifacts, commit actions or capture the stale text.
+            b.version += 1;
+            let mut res =
+                json!({"id":id,"state":"CANCELLED","version":b.version,"error":"work_cancelled"});
+            b.promote_runtime(&actor, run, &mut res);
+            if p.snapshot_id.is_some() {
+                runs::finish(&tx, run, &mut res)?;
+            }
+            tx.execute(
+                "UPDATE work_runs SET ended_ms=? WHERE id=?",
+                params![now_ms(), run],
+            )?;
+            interaction::finalize(&tx, run, &res, &b.orders[i])?;
+            b.save(&tx, &project)?;
+            log(
+                &tx,
+                &project,
+                &actor,
+                &format!("internal:finish-{run}"),
+                &json!({"action":"cancelled"}),
+                &res,
+            )?;
+            tx.commit()?;
+            return Ok(changed(&project, res));
+        }
         let reply: Value = decode(raw)?;
         let mut candidate = b.clone();
         let retired = resolution::superseded(&b, &b.orders[i])?;
@@ -2146,7 +2374,9 @@ impl Store {
             completion_project.status = "active".into();
         }
         tx.execute_batch("SAVEPOINT completion")?;
-        let decision = if detached {
+        let decision = if !b.dispatch.permits(&b.orders[i]) {
+            conflict("write_permission_changed")
+        } else if detached {
             conflict("stale_integration")
         } else if retired && b.orders[i].integration_check.is_some() {
             conflict("superseded_integration_check")
@@ -2194,8 +2424,7 @@ impl Store {
                 } else if detached
                     || matches!(err.code(), "stale_child_review" | "stale_child_question")
                 {
-                    // The next claim still goes through the scheduler and the
-                    // original budget. Do not charge a stale review as failure.
+                    // A stale review needs a new claim with fresh inputs.
                     o.pending = false;
                     "READY"
                 } else {
@@ -2209,15 +2438,15 @@ impl Store {
                     .take(1024)
                     .collect();
                 o.version += 1;
-                let parent = o.parent.clone();
-                if let Some(pid) = parent {
-                    b.wake_parent(&pid);
-                }
                 json!({"id":id,"error":err.code(),"state":b.orders[i].state})
             }
         };
-        if res["state"] == "FAILED" {
-            grants::failed(&tx, &project, run)?;
+        liveness::finish(&tx, run, &reply, &mut b.orders[i])?;
+        res["state"] = json!(b.orders[i].state);
+        if res["error"].is_string() && res["state"] != "READY" {
+            if let Some(parent) = b.orders[i].parent.clone() {
+                b.wake_parent(&parent);
+            }
         }
         b.promote_runtime(&actor, run, &mut res);
         b.version += 1;
@@ -2337,6 +2566,9 @@ impl Store {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
             }
+            WorkCommand::ResidentScope { agent, project } => Ok(ControlOutcome::plain(
+                resident::scope(&self.db, &project, &agent)?,
+            )),
             WorkCommand::ResidentPending { agent, project } => {
                 validate_project_name(&project)?;
                 validate_ai_agent_id(&agent)?;
@@ -2352,14 +2584,7 @@ impl Store {
                 let board = Board::load(db, &p)?;
                 // A crash while working does not put a resident order back
                 // into READY. Its owner must resume without a second start.
-                let pending = !board.enabled
-                    && (board.resident_targets(&p).values().any(|id| id == &agent)
-                        || board.orders.iter().any(|o| {
-                            o.state == "RUNNING"
-                                && o.run.is_none()
-                                && o.owner == agent
-                                && board.blockers(o, &p).is_empty()
-                        }));
+                let pending = resident::pending(db, &p, &board, &agent)?;
                 let plan = if !board.enabled {
                     let leader = p.leader_id.as_ref() == Some(&agent);
                     let queue = self.work_queue(&project, (!leader).then_some(agent.as_str()))?;
@@ -2477,10 +2702,16 @@ impl Store {
                 crate::storage::maintenance::begin(&mut self.db, *pause)?;
                 Ok(ControlOutcome::plain(Value::Null))
             }
+            WorkCommand::RetryDeadline => liveness::deadline(&self.db),
             WorkCommand::MeetingDeadline => meetings::deadline(&self.db),
             WorkCommand::MeetingExpire => meetings::expire(&mut self.db),
             WorkCommand::Next => self.next_work(None),
-            WorkCommand::Schedule { deferred, reserved } => {
+            WorkCommand::Schedule {
+                deferred,
+                reserved,
+                installed,
+            } => {
+                environment::observe_installed(&self.db, &installed)?;
                 self.next_work(Some((&deferred, reserved.as_deref())))
             }
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
@@ -2491,17 +2722,19 @@ impl Store {
                 if let Some(active) = meetings::active(&self.db, &run)? {
                     return Ok(ControlOutcome::plain(json!(active)));
                 }
-                let active: bool = self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM work_runs r JOIN projects p ON p.name=r.project
-                     WHERE r.id=? AND ended_ms IS NULL AND status IN ('paused','active'))",
-                    [run],
-                    |r| r.get(0),
-                )?;
+                let active = admission::active(&self.db, &run)?;
                 Ok(ControlOutcome::plain(json!(active)))
             }
             WorkCommand::Stage { run, mut result } => {
                 if let Some(out) = meetings::stage(&self.db, &run, &result)? {
                     return Ok(out);
+                }
+                if self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE run=? AND state='cancelled')",
+                    [&run],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    result = json!({"error":"work_cancelled"});
                 }
                 runs::sanitize(&self.db, &run, &mut result)?;
                 let project: Option<String> = self.db.query_row(
@@ -2526,6 +2759,7 @@ impl Store {
                 roles::recover(&mut self.db)?;
                 meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;
+                liveness::recover(&self.db)?;
                 runs::interrupt(&mut self.db)?;
                 self.db.execute(
                     "UPDATE snapshot_compositions SET state='queued' WHERE state='building'",
@@ -2591,7 +2825,21 @@ impl Board {
         reply: &Value,
     ) -> Result<()> {
         let run = completion.run();
-        grants::validate_reply(db, self, run, reply)?;
+        admission::validate_reply(db, run, reply)?;
+        if !self.dispatch.permits(&self.orders[self.index(id)?]) {
+            return conflict("write_permission_changed");
+        }
+        let continuing = flag(reply, "continue")?;
+        if continuing
+            && (!self.leader(actor)
+                || reply["action"] != "wait"
+                || reply.get("integrate").is_some()
+                || reply.get("options").is_some())
+        {
+            return invalid("invalid_batch_continuation");
+        }
+        let prior_len = self.orders.len();
+        self.plan(db, p, actor, id, reply)?;
         if reply["_scope_stale"] == true && reply["action"] == "wait" {
             let index = self.index(id)?;
             let o = &mut self.orders[index];
@@ -2620,14 +2868,13 @@ impl Board {
             && self.leader(actor)
             && delivery::plan::complete(db, p, self, actor, id, reply)?;
         if let Some(actions) = reply["actions"].as_array().filter(|_| !planned) {
-            if (!self.leader(actor)
+            if !self.leader(actor)
                 && actions.iter().any(|a| {
                     !matches!(
                         a["action"].as_str(),
                         Some("knowledge.submit" | "knowledge.flag")
                     )
-                }))
-                || actions.len() > 128
+                })
             {
                 return invalid("invalid_leader_actions");
             }
@@ -2734,6 +2981,16 @@ impl Board {
                 }
             }
         }
+        if continuing {
+            // A repeated prompt, note or no-op may never wake its own Run.
+            // Each accepted batch must add a real assignment or finish the
+            // previously missing technical plan.
+            if self.orders.len() == prior_len && reply.get("plan").is_none() {
+                return conflict("continuation_requires_new_work");
+            }
+            let index = self.index(id)?;
+            self.orders[index].pending = true;
+        }
         let mut r = reply.clone();
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
@@ -2751,6 +3008,14 @@ impl Board {
         composition::complete(db, p, self, actor, id, completion, reply)?;
         Ok(())
     }
+}
+
+pub(super) fn restricted_worker(db: &Connection, project: &str, agent: &str) -> Result<bool> {
+    let scope = resident::scope(db, project, agent)?;
+    Ok(!scope.is_null()
+        && !scope["order"]["write_paths"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|path| path == ".")))
 }
 
 pub(super) fn check_resident(db: &Connection, agent: &str, project: &str) -> Result<()> {

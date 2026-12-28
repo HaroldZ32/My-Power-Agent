@@ -12,7 +12,7 @@ fn project(db: &Connection, name: &str) -> Result<(ProjectRecord, Board, Value)>
         return invalid("requires_work_project");
     }
     let scope = json!({"project":name,"instance":knowledge::uid(db,name)?,"version":b.version,
-        "status":p.status,"automatic":b.automatic,"grant":grants::Gate::load(db,name,&b)?.summary()});
+        "status":p.status,"automatic":b.automatic,"active_dispatch":b.dispatch.summary(&b)});
     Ok((p, b, scope))
 }
 
@@ -265,7 +265,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
     let may_run = action.starts_with("issue_")
         && [&target, &counterpart]
             .iter()
-            .any(|p| p["automatic"] == true || p["grant"].is_object());
+            .any(|p| p["automatic"] == true || p["active_dispatch"].is_object());
     // A seed, a grant, a report and an authorized repair mint new IDs on
     // execution. Never bind preview-generated identifiers or timestamps.
     let preview = dry_run(db, || {
@@ -304,7 +304,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
     }
     let mut effect = json!({"kind":"governance","action":action,"target":target,"counterpart":counterpart,
         "relation":link,"before":before,"review":review,"input":cmd,"expected":expected,
-        "execution_impact":{"may_trigger_paid_runs":may_run,"new_execution_grant":false}});
+        "execution_impact":{"may_start_work":may_run,"new_execution_grant":false}});
     if matches!(action, "kb_seed" | "kb_approve") {
         // The savepoint has rolled back. Only existing document revisions
         // belong in the review, never the random ID of a new seed.

@@ -1,0 +1,785 @@
+//! A dispatch is for one root and its descendants. No test turns on
+//! project-wide execution as a prerequisite for the first claim.
+use super::*;
+
+fn project(s: &mut Store, p: &str, leader: &str) {
+    s.execute_control(ControlCommand::CreateProject {
+        name: p.into(),
+        location: "/tmp".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    write(s, p, json!({"action":"enable"}));
+    for id in ["1", "2", "3"] {
+        write(s, p, json!({"action":"join","agent":id,"harness":"codex"}));
+    }
+    write(s, p, json!({"action":"leader","agent":leader}));
+}
+fn setup() -> (Fixture, Store) {
+    let f = Fixture::new();
+    f.db()
+        .execute_batch("DELETE FROM project_members; UPDATE projects SET leader_id=NULL;")
+        .unwrap();
+    let mut s = f.open();
+    project(&mut s, "a", "1");
+    (f, s)
+}
+fn board(s: &mut Store) -> Value {
+    user(s, "a", json!({"action":"list"}))
+}
+fn task(outcome: &str) -> Value {
+    json!({"action":"create","outcome":outcome,"scope":"app","acceptance":"checks","dispatch_intent":"execute","write_paths":["src","tests"]})
+}
+fn next(s: &mut Store) -> Value {
+    internal(s, W::Next)
+}
+fn submit(s: &mut Store, job: &Value) {
+    let receipt = complete(
+        s,
+        job,
+        json!({"action":"submit","evidence":"reproduced and verified"}),
+    );
+    assert_eq!(receipt["state"], "SUBMITTED", "{receipt}");
+}
+fn call(s: &mut Store, request: Value) -> Result<Value, String> {
+    s.execute_control(ControlCommand::Work(W::User {
+        project: "a".into(),
+        request,
+    }))
+    .map(|o| o.value)
+    .map_err(|e| e.code().to_owned())
+}
+fn count(f: &Fixture, sql: &str) -> i64 {
+    f.db().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn v09_claim_lands_with_the_attempt_and_does_not_enable_the_project() {
+    let (f, mut s) = setup();
+    let before = board(&mut s);
+    assert_eq!(before["automatic"], false);
+    assert_eq!(before["stopped"], false);
+    let mut request = task("new work");
+    request["request_id"] = json!("once");
+    request["version"] = before["version"].clone();
+    let issued = call(&mut s, request.clone()).unwrap();
+    assert_eq!(issued, call(&mut s, request).unwrap());
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+    f.db().execute_batch("CREATE TRIGGER abort_claim BEFORE INSERT ON order_attempts BEGIN SELECT RAISE(ABORT,'disk fault'); END").unwrap();
+    assert!(s.execute_control(ControlCommand::Work(W::Next)).is_err());
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+    assert_eq!(count(&f, "SELECT count(*) FROM run_environments"), 0);
+    f.db().execute_batch("DROP TRIGGER abort_claim").unwrap();
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], issued["id"]);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_attempts a JOIN work_runs w ON w.id=a.run
+        JOIN run_environments e ON e.run=w.id WHERE a.order_id=w.order_id AND a.owner=w.owner
+        AND e.claim->>'owner_identity'=a.identity AND e.claim->>'order_version'=a.input_version
+        AND a.state='claimed' AND a.ended_ms IS NULL"
+        ),
+        1
+    );
+    assert!(next(&mut s).is_null());
+    submit(&mut s, &job);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_attempts WHERE state='completed' AND ended_ms IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(board(&mut s)["automatic"], false);
+    assert!(next(&mut s).is_null());
+}
+
+#[test]
+fn v04_leader_completes_a_read_only_plan_before_authorizing_any_writes() {
+    for (kind, ceiling, chosen, ok) in [
+        ("change", json!([]), json!(["src/app"]), true),
+        ("change", json!(["src"]), json!(["src/lib"]), true),
+        ("change", json!(["src"]), json!(["tests"]), false),
+        ("read_only", json!([]), json!(["src"]), false),
+        ("read_only", json!([]), json!([]), true),
+    ] {
+        let (_f, mut s) = setup();
+        write(
+            &mut s,
+            "a",
+            json!({"action":"create","outcome":"inspect the parser","work_kind":kind,"planning":true,
+            "write_paths":ceiling,"dispatch_intent":"execute"}),
+        );
+        let leader = next(&mut s);
+        assert_eq!(leader["order"]["planning"], true);
+        let reply = json!({"action":"wait","note":"member work",
+            "plan":{"scope":"parser","acceptance":"two cases","verification":"cargo test","write_paths":chosen},
+            "actions":[{"action":"create","owner":"2","outcome":"evidence","scope":"fixture","acceptance":"report","write_paths":chosen}]});
+        let result = complete(&mut s, &leader, reply);
+        if ok {
+            assert_eq!(result["state"], "WAITING", "{result}");
+            let job = next(&mut s);
+            assert_eq!(job["owner"], "2");
+            assert_eq!(job["order"]["parent"], leader["order_id"]);
+            let root = &board(&mut s)["orders"][0];
+            assert!(root.get("planning").is_none());
+            assert!(root["acceptance"].as_str().unwrap().contains("cargo test"));
+            if kind == "read_only" {
+                assert!(job["order"]["write_paths"].is_null());
+                let denied = complete(
+                    &mut s,
+                    &job,
+                    json!({"action":"scope.request","reason":"expand","write_paths":["."]}),
+                );
+                assert_eq!(denied["error"], "read_only_assignment");
+            }
+        } else {
+            assert_eq!(result["state"], "FAILED", "{result}");
+            assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+            assert!(next(&mut s).is_null());
+        }
+    }
+}
+
+#[test]
+fn v04_planning_never_grants_implicit_writes_or_ignores_a_configured_empty_allowlist() {
+    for supplied in [false, true] {
+        let (f, mut s) = setup();
+        f.db()
+            .execute(
+                "UPDATE secretary_service SET policy=json_set(policy,'$.snapshots.a',json(?))",
+                [json!({"digest":"ro","write_paths":[]}).to_string()],
+            )
+            .unwrap();
+        write(
+            &mut s,
+            "a",
+            json!({"action":"create","outcome":"inspect the parser","work_kind":"change","planning":true,
+            "write_paths":["src"],"dispatch_intent":"execute"}),
+        );
+        let job = next(&mut s);
+        let mut r = json!({"action":"wait","note":"new work","actions":[{"action":"create","owner":"2",
+            "outcome":"work","scope":"new","acceptance":"proof","write_paths":["src"]}]});
+        if supplied {
+            r["plan"] =
+                json!({"scope":"x","acceptance":"ok","verification":"test","write_paths":["src"]});
+        }
+        assert_eq!(complete(&mut s, &job, r)["state"], "FAILED");
+        assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn v10_project_stop_and_manual_holds_are_independent_across_restarts() {
+    let (f, mut s) = setup();
+    let a = write(&mut s, "a", task("in flight"));
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], a["id"]);
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    submit(&mut s, &job);
+    let b = write(&mut s, "a", task("ordinary"));
+    for intent in ["draft", "hold"] {
+        let mut r = task(intent);
+        r["dispatch_intent"] = json!(intent);
+        write(&mut s, "a", r);
+    }
+    let c = write(&mut s, "a", task("cancelled"));
+    write(&mut s, "a", json!({"action":"cancel","id":c["id"]}));
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(board(&mut s)["stopped"], true);
+    assert!(next(&mut s).is_null());
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let ordinary = next(&mut s);
+    assert_eq!(ordinary["order_id"], b["id"]);
+    submit(&mut s, &ordinary);
+    assert!(next(&mut s).is_null());
+    let board = board(&mut s);
+    assert_eq!(board["orders"][2]["state"], "DRAFT");
+    assert_eq!(board["orders"][3]["blockers"], json!(["manual"]));
+    assert_eq!(board["orders"][4]["state"], "CANCELLED");
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 2);
+}
+
+#[test]
+fn v11_conflicting_subtrees_queue_while_distinct_members_can_finish_out_of_order() {
+    for path in ["src/mod", "tests"] {
+        let (f, mut s) = setup();
+        write(&mut s, "a", task("concurrent"));
+        let leader = next(&mut s);
+        let result = complete(
+            &mut s,
+            &leader,
+            json!({"action":"wait","note":"building","actions":[
+                {"action":"create","owner":"2","outcome":"A","scope":"A","acceptance":"evidence","write_paths":["src"]},
+                {"action":"create","owner":"3","outcome":"B","scope":"B","acceptance":"evidence","write_paths":[path]}
+            ]}),
+        );
+        assert_eq!(result["state"], "WAITING");
+        let a = next(&mut s);
+        assert_eq!(a["owner"], "2");
+        let mut b = next(&mut s);
+        if path == "tests" {
+            assert_eq!(b["owner"], "3");
+            submit(&mut s, &b);
+            assert_eq!(count(&f,"SELECT count(*) FROM work_runs a,work_runs b WHERE a.owner='2' AND b.owner='3' AND a.ended_ms IS NULL AND b.ended_ms IS NOT NULL"),1);
+            submit(&mut s, &a);
+        } else {
+            assert!(b.is_null(), "{b}");
+            assert_eq!(
+                board(&mut s)["orders"][2]["blockers"],
+                json!(["write_conflict"])
+            );
+            submit(&mut s, &a);
+            b = next(&mut s);
+            if b["owner"] == "1" {
+                b = next(&mut s);
+            }
+            assert_eq!(b["owner"], "3");
+        }
+    }
+}
+
+#[test]
+fn v11_an_occupied_owner_cannot_hide_a_different_project_or_starve_it() {
+    let (_f, mut s) = setup();
+    project(&mut s, "b", "1");
+    project(&mut s, "c", "3");
+    write(&mut s, "a", json!({"action":"priority","priority":3}));
+    for i in 0..8 {
+        write(&mut s, "a", task(&format!("high-{i}")));
+    }
+    write(&mut s, "b", task("low"));
+    write(&mut s, "c", task("independent"));
+    let a = next(&mut s);
+    assert_eq!(a["project"], "a");
+    let c = next(&mut s);
+    assert_eq!(c["project"], "c");
+    assert_eq!(c["owner"], "3");
+    submit(&mut s, &c);
+    assert!(next(&mut s).is_null());
+    submit(&mut s, &a);
+    let mut seen = false;
+    for _ in 0..5 {
+        let job = next(&mut s);
+        if job["project"] == "b" {
+            seen = true;
+            break;
+        }
+        submit(&mut s, &job);
+    }
+    assert!(seen);
+}
+
+#[test]
+fn v12_rework_and_verified_subtasks_continue_beyond_old_limits() {
+    let (f, mut s) = setup();
+    let id = write(&mut s, "a", task("long"))["id"].clone();
+    for n in 0..7 {
+        let job = next(&mut s);
+        assert_eq!(job["order_id"], id);
+        let wait = complete(
+            &mut s,
+            &job,
+            json!({"action":"wait","note":"review the evidence","actions":[
+                {"action":"create","outcome":format!("step {n}"),"owner":"2","scope":format!("work {n}"),"acceptance":"test"}
+            ]}),
+        );
+        assert_eq!(wait["state"], "WAITING", "{wait}");
+        let member = next(&mut s);
+        assert_eq!(member["owner"], "2");
+        if n == 3 {
+            assert_eq!(
+                complete(&mut s, &member, json!({"error":"member failure"}))["state"],
+                "FAILED"
+            );
+            let lead = next(&mut s);
+            let retry = complete(
+                &mut s,
+                &lead,
+                json!({"action":"wait","note":"recover","actions":[{"action":"retry","id":member["order_id"]}]}),
+            );
+            assert_eq!(retry["state"], "WAITING", "{retry}");
+            let retry = next(&mut s);
+            assert_eq!(retry["order_id"], member["order_id"]);
+            submit(&mut s, &retry);
+        } else {
+            submit(&mut s, &member);
+        }
+        let review = next(&mut s);
+        assert_eq!(review["owner"], "1");
+        let accepted = complete(
+            &mut s,
+            &review,
+            json!({"action":"submit","evidence":"verified","actions":[
+                {"action":"accept","id":member["order_id"],"note":"verified","delivery_run":member["run"],"version":2}
+            ]}),
+        );
+        assert_eq!(accepted["state"], "SUBMITTED", "{accepted}");
+        if n < 6 {
+            write(
+                &mut s,
+                "a",
+                json!({"action":"rework","id":id,"note":"next case"}),
+            );
+        }
+    }
+    assert!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_attempts WHERE ended_ms IS NOT NULL"
+        ) > 12
+    );
+    assert_eq!(count(&f, "SELECT count(*) FROM goal_grants"), 0);
+}
+
+#[test]
+fn v12_a_long_history_is_preserved_and_does_not_displace_the_next_claim() {
+    let (f, mut s) = setup();
+    write(&mut s, "a", task("seed"));
+    let mut raw: Value = serde_json::from_str(
+        &f.db()
+            .query_row("SELECT body FROM work_boards WHERE project='a'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    let mut seed = raw["orders"][0].clone();
+    seed["state"] = json!("ACCEPTED");
+    let mut rows = Vec::new();
+    for i in 0..1025 {
+        seed["id"] = json!(format!("WO-legacy-{i}"));
+        rows.push(seed.clone());
+    }
+    raw["orders"] = json!(rows);
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=? WHERE project='a'",
+            [raw.to_string()],
+        )
+        .unwrap();
+    let created = write(&mut s, "a", task("fresh"));
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], created["id"]);
+    submit(&mut s, &job);
+    let current = board(&mut s);
+    assert_eq!(current["orders"].as_array().unwrap().len(), 1026);
+    assert_eq!(current["orders"][1024]["id"], "WO-legacy-1024");
+}
+
+#[test]
+fn v25_historical_pauses_survive_new_work_and_a_project_resume() {
+    let (f, mut s) = setup();
+    let old = write(&mut s, "a", goal());
+    let limited = write(&mut s, "a", task("previous limited approval"));
+    let uid = board(&mut s)["instance"].clone();
+    f.db().execute_batch("DELETE FROM order_dispatch;").unwrap();
+    f.db()
+        .execute(
+            "INSERT INTO goal_grants VALUES(?1,'legacy',?2,'exhausted',0,'{}',0)",
+            params![uid.as_str(), limited["id"].as_str()],
+        )
+        .unwrap();
+    let new = write(&mut s, "a", task("fresh"));
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], new["id"]);
+    submit(&mut s, &job);
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    assert!(next(&mut s).is_null());
+    assert_eq!(
+        board(&mut s)["orders"][0]["dispatch_blocker"],
+        "historical_hold"
+    );
+    assert_eq!(
+        board(&mut s)["orders"][1]["dispatch_blocker"],
+        "pending_reconciliation"
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"resume","expected_instance":uid,"id":old["id"],"note":"user selected this one"}),
+    );
+    let resumed = next(&mut s);
+    assert_eq!(resumed["order_id"], old["id"]);
+    submit(&mut s, &resumed);
+    assert!(next(&mut s).is_null());
+}
+
+#[test]
+fn v26_only_old_read_receipts_survive_and_no_client_can_mint_a_grant() {
+    let (f, mut s) = setup();
+    let uid = board(&mut s)["instance"].clone();
+    let grant = json!({"action":"grant.apply","expected_instance":uid,"goal":"old","max_calls":12,"request_id":"old"});
+    for action in [
+        "grant.list",
+        "grant.preview",
+        "grant.apply",
+        "grant.stop",
+        "grant.pause",
+    ] {
+        let mut request = grant.clone();
+        request["action"] = json!(action);
+        assert_eq!(
+            call(&mut s, request).unwrap_err(),
+            "goal_execution_grants_retired_upgrade_client"
+        );
+    }
+    f.db().execute("INSERT INTO work_log(project,actor,request_id,request,response,created_ms) VALUES('a','0','old',?,'{\"receipt\":\"historical\"}',1)",
+        [grant.to_string()]).unwrap();
+    assert_eq!(
+        call(&mut s, grant.clone()).unwrap()["receipt"],
+        "historical"
+    );
+    let command = json!({"op":"project_plan","action":"work","project":"a","request":grant});
+    assert!(s.execute("1", &command).is_err());
+    let pair = internal(
+        &mut s,
+        W::Conversation {
+            request: json!({"action":"pair","project":"a","label":"create and confirm",
+        "permissions":["read","create","confirm"]}),
+            device: None,
+        },
+    );
+    let device = Some(sha256_hex(pair["token"].as_str().unwrap()));
+    let mut request = grant;
+    request["project"] = json!("a");
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Conversation { request, device }))
+        .is_err());
+    assert_eq!(count(&f, "SELECT count(*) FROM goal_grants"), 0);
+    assert!(next(&mut s).is_null());
+}
+
+#[test]
+fn v09_resident_inbox_survives_missed_wakeup_and_uses_exactly_one_claim() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = write(&mut s, "demo", goal())["id"].clone();
+    let pending = |s: &mut Store| {
+        internal(
+            s,
+            W::ResidentPending {
+                project: "demo".into(),
+                agent: "1".into(),
+            },
+        )["work"]
+            .clone()
+    };
+    assert_eq!(pending(&mut s), true);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox' AND state='pending'"
+        ),
+        1
+    );
+    write(&mut s, "demo", json!({"action":"automatic","on":false}));
+    assert_eq!(pending(&mut s), false);
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(pending(&mut s), false);
+    let receipt = write(&mut s, "demo", json!({"action":"automatic","on":true}));
+    assert_eq!(pending(&mut s), true);
+    let work = |r: Value| json!({"op":"project_plan","action":"work","request":r});
+    let start =
+        work(json!({"action":"start","id":id,"version":receipt["version"],"request_id":"r1"}));
+    f.db().execute_batch("CREATE TRIGGER fail_resident_receipt BEFORE INSERT ON work_log WHEN NEW.actor='1' BEGIN SELECT RAISE(ABORT,'fault'); END").unwrap();
+    assert!(s.execute("1", &start).is_err());
+    assert_eq!(count(&f, "SELECT count(*) FROM order_attempts"), 0);
+    assert_eq!(pending(&mut s), true);
+    f.db()
+        .execute_batch("DROP TRIGGER fail_resident_receipt")
+        .unwrap();
+    let claim = s.execute("1", &start).unwrap().0;
+    assert!(claim["attempt"].as_str().unwrap().starts_with("resident-"));
+    assert_eq!(claim, s.execute("1", &start).unwrap().0);
+    assert_eq!(count(&f,"SELECT count(*) FROM order_events e JOIN order_attempts a ON a.run=e.visible_ref WHERE e.state='claimed' AND a.state='running' AND a.ended_ms IS NULL"),1);
+    assert!(next(&mut s).is_null());
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    assert_eq!(pending(&mut s), true);
+    let submit = |attempt: Value| {
+        work(
+            json!({"action":"submit","id":id,"version":claim["version"],"request_id":"r2","evidence":"read-only observations","attempt":attempt}),
+        )
+    };
+    assert!(s.execute("1", &submit(json!("stale"))).is_err());
+    let req = submit(claim["attempt"].clone());
+    let done = s.execute("1", &req).unwrap().0;
+    assert_eq!(done, s.execute("1", &req).unwrap().0);
+    assert_eq!(pending(&mut s), false);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_attempts WHERE state='completed' AND ended_ms IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+}
+
+#[test]
+fn v10_cancellation_fences_before_and_after_staging_until_resource_cleanup() {
+    for staged in [false, true] {
+        let (f, mut s) = setup();
+        let id = write(&mut s, "a", task("cancel me"))["id"].clone();
+        let job = next(&mut s);
+        let run = job["run"].as_str().unwrap().to_owned();
+        let stage = || W::Stage {
+            run: run.clone(),
+            result: json!({"action":"wait","note":"too late","actions":[{"action":"create","outcome":"late","scope":"src","acceptance":"test","owner":"2"}]}),
+        };
+        if staged {
+            internal(&mut s, stage());
+        }
+        write(&mut s, "a", json!({"action":"cancel","id":id}));
+        assert_eq!(internal(&mut s, W::Active { run: run.clone() }), false);
+        assert_eq!(count(&f,"SELECT count(*) FROM order_attempts WHERE state='cancelled' AND ended_ms IS NOT NULL"),1);
+        write(&mut s, "a", task("waiting for host exit"));
+        assert!(next(&mut s).is_null());
+        if !staged {
+            internal(&mut s, stage());
+        }
+        let closed = internal(&mut s, W::Finish { run: run.clone() });
+        assert_eq!(closed["state"], "CANCELLED");
+        assert_eq!(closed["error"], "work_cancelled");
+        assert!(s.execute_control(ControlCommand::Work(stage())).is_err());
+        assert_eq!(
+            count(&f, "SELECT count(*) FROM work_runs WHERE ended_ms IS NULL"),
+            0
+        );
+        let b = board(&mut s);
+        assert_eq!(b["orders"].as_array().unwrap().len(), 2);
+        assert_eq!(b["orders"][0]["state"], "CANCELLED");
+        assert_eq!(next(&mut s)["order"]["outcome"], "waiting for host exit");
+    }
+}
+
+#[test]
+fn v10_progress_and_overview_agree_on_the_reason_owner_and_recovery() {
+    let (_f, mut s) = setup();
+    let id = write(&mut s, "a", task("停下这项"))["id"].clone();
+    let uid = board(&mut s)["instance"].clone();
+    for (op, reason, recovery) in [
+        (json!({"action":"hold","id":id}), "manual", "release_hold"),
+        (
+            json!({"action":"automatic","on":false}),
+            "project_stopped",
+            "resume_project",
+        ),
+        (
+            json!({"action":"automatic","on":true}),
+            "manual",
+            "release_hold",
+        ),
+    ] {
+        write(&mut s, "a", op);
+        let v = internal(
+            &mut s,
+            W::Conversation {
+                request: json!({"action":"progress","project":"a","expected_instance":uid}),
+                device: None,
+            },
+        );
+        let c = &v["cards"][0];
+        let detail = super::overview::overview(
+            &mut s,
+            json!({"view":"order","project":"a","instance":uid,"order_id":id}),
+        );
+        for field in ["phase", "next", "actor", "blockers"] {
+            assert_eq!(c[field], detail["order"][field], "{field}: {detail}");
+        }
+        assert_eq!(c["actor"], "user");
+        assert_eq!(c["next"], recovery);
+        assert!(c["blockers"].as_array().unwrap().contains(&json!(reason)));
+        assert!(next(&mut s).is_null());
+    }
+}
+
+#[test]
+fn v12_continuation_needs_new_work_and_survives_restart_across_large_batches() {
+    let (f, mut s) = setup();
+    let id = write(&mut s, "a", task("partition"))["id"].clone();
+    for (start, end) in [(0, 129), (129, 154)] {
+        let job = next(&mut s);
+        assert_eq!(job["order_id"], id);
+        let actions = (start..end)
+            .map(|i| {
+                json!({"action":"create","owner":"2",
+            "outcome":format!("case {i}"),"scope":format!("file-{i}"),"acceptance":"observed"})
+            })
+            .collect::<Vec<_>>();
+        let reply = json!({"action":"wait","continue":true,"note":format!("next batch at {end}"),"actions":actions});
+        assert!(reply.to_string().len() < 65_536);
+        let result = complete(&mut s, &job, reply);
+        assert_eq!(result["state"], "READY", "{result}");
+        drop(s);
+        s = f.open();
+        assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), end + 1);
+    }
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], id);
+    let mut page = job["board"].clone();
+    let mut seen = std::collections::BTreeSet::new();
+    let read = |cursor: Value| W::Interact {
+        run: job["run"].as_str().unwrap().to_owned(),
+        actor: "1".into(),
+        request: json!({"action":"read","after":cursor}),
+        observed: Value::Null,
+    };
+    let old = page["next_after"].clone();
+    loop {
+        assert_eq!(page["total_orders"], 155);
+        for item in page["orders"].as_array().unwrap() {
+            assert!(seen.insert(item["id"].as_str().unwrap().to_owned()));
+        }
+        if page["next_after"].is_null() {
+            break;
+        }
+        page = internal(&mut s, read(page["next_after"].clone()));
+    }
+    assert_eq!(seen.len(), 155);
+    write(&mut s, "a", task("unrelated new work"));
+    assert!(s.execute_control(ControlCommand::Work(read(old))).is_err());
+    let rejected = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","continue":true,"note":"no progress"}),
+    );
+    assert_eq!(rejected["error"], "continuation_requires_new_work");
+    assert_ne!(next(&mut s)["order_id"], id);
+}
+
+#[test]
+fn v10_current_project_permissions_fence_running_and_queued_writes() {
+    let (f, mut s) = setup();
+    let permission = |paths: Value| {
+        f.db()
+            .execute(
+                "UPDATE secretary_service SET policy=json_set(policy,'$.snapshots.a',json(?))",
+                [json!({"digest":"scope","write_paths":paths}).to_string()],
+            )
+            .unwrap();
+    };
+    permission(json!(["."]));
+    write(&mut s, "a", task("make a constrained edit"));
+    let lead = next(&mut s);
+    assert_eq!(
+        complete(
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"building","actions":[
+                {"action":"create","owner":"2","outcome":"A","scope":"A","acceptance":"evidence","write_paths":["src"]}
+            ]})
+        )["state"],
+        "WAITING"
+    );
+    permission(json!(["tests"]));
+    assert!(next(&mut s).is_null());
+    assert_eq!(
+        board(&mut s)["orders"][1]["dispatch_blocker"],
+        "write_permission_changed"
+    );
+    permission(json!(["src", "tests"]));
+    let job = next(&mut s);
+    let run = job["run"].as_str().unwrap().to_owned();
+    assert_eq!(internal(&mut s, W::Active { run: run.clone() }), true);
+    f.db()
+        .execute(
+            "UPDATE secretary_service SET policy=json_remove(policy,'$.snapshots.a')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(internal(&mut s, W::Active { run: run.clone() }), false);
+    let denied = s.execute_control(ControlCommand::Work(W::Interact {
+        run,
+        actor: "2".into(),
+        request: json!({"action":"writable"}),
+        observed: Value::Null,
+    }));
+    assert!(matches!(denied,Err(e) if e.code()=="write_permission_changed"));
+    let done = complete(
+        &mut s,
+        &job,
+        json!({"action":"submit","evidence":"late evidence"}),
+    );
+    assert_eq!(done["state"], "FAILED", "{done}");
+    assert!(board(&mut s)["orders"][1]
+        .to_string()
+        .contains("write_permission_changed"));
+}
+
+#[test]
+fn v10_missing_host_is_a_blocker_until_the_host_is_installed() {
+    let (f, mut s) = setup();
+    write(&mut s, "a", task("wait for host"));
+    let schedule = |installed| W::Schedule {
+        installed,
+        deferred: vec![],
+        reserved: None,
+    };
+    assert!(internal(&mut s, schedule(vec!["pi"])).is_null());
+    assert_eq!(
+        board(&mut s)["orders"][0]["blockers"],
+        json!(["host_unavailable"])
+    );
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+    assert_eq!(internal(&mut s, schedule(vec!["codex"]))["owner"], "1");
+}
+
+#[test]
+fn v10_a_goal_without_a_leader_waits_for_an_explicit_appointment() {
+    let (f, mut s) = setup();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "empty".into(),
+        location: "/tmp".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    write(&mut s, "empty", json!({"action":"enable"}));
+    let id = write(&mut s, "empty", task("wait for a leader"))["id"].clone();
+    assert_eq!(
+        user(&mut s, "empty", json!({"action":"list"}))["orders"][0]["blockers"],
+        json!(["missing_leader"])
+    );
+    write(
+        &mut s,
+        "empty",
+        json!({"action":"join","agent":"2","harness":"codex"}),
+    );
+    assert!(next(&mut s).is_null());
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+    write(&mut s, "empty", json!({"action":"leader","agent":"2"}));
+    let job = next(&mut s);
+    assert_eq!((job["owner"].as_str(), &job["order_id"]), (Some("2"), &id));
+}
+
+#[test]
+fn v10_cancelling_resident_work_cannot_restore_unrestricted_push() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let scope = |s: &mut Store| {
+        internal(
+            s,
+            W::ResidentScope {
+                project: "demo".into(),
+                agent: "1".into(),
+            },
+        )
+    };
+    assert!(scope(&mut s).is_null());
+    let goal = write(&mut s, "demo", goal());
+    let claim=s.execute("1",&json!({"op":"project_plan","action":"work","request":{"action":"start","id":goal["id"],"version":goal["version"],"request_id":"r1"}})).unwrap().0;
+    assert_eq!(scope(&mut s)["run"], claim["attempt"]);
+    write(
+        &mut s,
+        "demo",
+        json!({"action":"cancel","id":goal["id"],"note":"cancel"}),
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(scope(&mut s)["order"]["write_paths"], json!([]));
+}

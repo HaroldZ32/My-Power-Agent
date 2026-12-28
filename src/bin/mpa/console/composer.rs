@@ -266,7 +266,6 @@ impl App {
                     ("pending", Pending),
                     ("revoke", Revoke),
                     ("receipts", Records),
-                    ("budget", Budget),
                     ("switch", Contacts),
                     ("profile", Profiles),
                     ("org-chat", Defaults),
@@ -305,13 +304,17 @@ impl App {
             add("track", Op::Talk(Action::Track));
             if !self.project.is_empty() {
                 for (alias, op) in [("start", Op::Start), ("stop", Op::Stop), ("task", Op::New)] {
-                    if self.rows.iter().any(|row| row.ops.contains(&op)) {
+                    let b = &self.data["board"];
+                    let queue_action = b["instance"].is_string()
+                        && match op {
+                            Op::Start => b["stopped"] == true || b["automatic"] == false,
+                            Op::Stop => b["stopped"] == false,
+                            _ => false,
+                        };
+                    if queue_action || self.rows.iter().any(|row| row.ops.contains(&op)) {
                         add(alias, op);
                     }
                 }
-            }
-            if grants::supported(&self.data["board"]) {
-                add("run", Op::GoalGrant);
             }
             if self.staffing_supported() && self.data["board"]["instance"].is_string() {
                 add("staff", Op::Staffing);
@@ -417,9 +420,14 @@ impl App {
                     && !menu.mention
                     && menu.query.eq_ignore_ascii_case("run")
                 {
-                    // Do not let substring search turn /run into /start
-                    // against a daemon that only supports the whole queue.
-                    return self.begin(Op::GoalGrant);
+                    self.dialog = Some(Dialog::Notice(
+                        tr(
+                            "This command was retired. Update the client and dispatch a goal.",
+                            "此命令已退役。请升级客户端后直接交办目标。",
+                        )
+                        .into(),
+                    ));
+                    return None;
                 }
                 if let Some((_, choice)) = menu.matches().get(menu.selected) {
                     match choice.clone() {
@@ -599,9 +607,6 @@ impl App {
                 {
                     return self.begin(Op::Delegations);
                 }
-                if action == Action::Write && grants::explicit(&value) {
-                    return self.begin(Op::GoalGrant);
-                }
                 if action == Action::Write && intake::explicit(&value) {
                     return self.start_intake(&value);
                 }
@@ -644,10 +649,6 @@ impl App {
             return;
         }
         if self.appearance.showing() {
-            return;
-        }
-        if let Some(panel) = &mut self.grant {
-            panel.paste(value);
             return;
         }
         if let Some(panel) = &mut self.models {
@@ -884,6 +885,21 @@ mod tests {
         let pending = app.key(KeyEvent::new(Enter, KeyModifiers::NONE));
         assert!(pending.is_some() && app.dialog.is_none());
         assert_eq!(app.composer.draft.editor.text, "补上登录测试");
+    }
+
+    #[test]
+    fn retired_turn_settings_are_absent_and_cannot_dispatch_commands() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.budget.v1"]});
+        app.personal.model = json!({"harness":"pi","model":"fixture"});
+        press(&mut app, Char('/'));
+        app.paste("budget");
+        assert!(app.composer.menu.as_ref().unwrap().matches().is_empty());
+        assert!(app.key(KeyEvent::from(Enter)).is_none());
+        assert!(app.dialog.is_none() && app.composer.draft.editor.text.is_empty());
     }
 
     #[test]

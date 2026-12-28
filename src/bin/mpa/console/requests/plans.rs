@@ -157,22 +157,15 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
                 label(&t["group"]["name"])
             ))
         }
-        lines.push(if t["automatic"] == true || t["grant"].is_object() {
-            format!(
-                "{} {}",
+        if let Some(count) = t["active_dispatch"]["count"].as_u64() {
+            lines.push(format!(
+                "{}  {count}",
                 tr(
-                    "Existing scheduling or goal grant may start paid runs immediately.",
-                    "已有调度或单目标授权可能立即触发付费运行。"
-                ),
-                label(&t["grant"]["goal"])
-            )
-        } else {
-            tr(
-                "Effective on approval · no new execution grant · 0 runs",
-                "批准后生效 · 不新增执行授权 · 0 次工程运行",
-            )
-            .into()
-        })
+                    "Dispatched goals that may resume",
+                    "可能恢复执行的已派发目标"
+                )
+            ));
+        }
     }
     let mut ranges = pages.iter().peekable();
     for (index, p) in items(&e["people"]).iter().enumerate() {
@@ -243,8 +236,8 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         ));
         lines.push(
             tr(
-                "One paid call · unknown price · no work starts. Review the result separately.",
-                "总经理调用 1 次 · 金额未知 · 不开工，收到建议后另行核对",
+                "Ask the manager for advice. Work waits for a separate decision.",
+                "请总经理提供建议 · 暂不开工，收到建议后另行核对",
             )
             .into(),
         );
@@ -405,8 +398,8 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "intake" => {
             lines.push(
                 tr(
-                    "Local import · no checkout writes or paid execution",
-                    "本机接入 · 不写源目录，不启动付费执行",
+                    "Local import · no checkout writes or work starts",
+                    "本机接入 · 不写源目录，不启动执行",
                 )
                 .into(),
             );
@@ -452,8 +445,8 @@ fn describe(r: &Value, actionable: bool) -> String {
     if actionable {
         lines.push(
             tr(
-                "Return result to secretary · up to 1 follow-up turn · price unknown",
-                "结果告知秘书 · 最多续聊一轮 · 金额未知",
+                "Return this operation’s result to the secretary",
+                "本次操作的结果将告知秘书",
             )
             .into(),
         );

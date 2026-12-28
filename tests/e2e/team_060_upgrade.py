@@ -1,4 +1,4 @@
-"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to writer 56."""
+"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to writer 57."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -204,7 +204,7 @@ def verify_upgraded(lab, old, ctx, stack):
         page = turns(lab)
         assert len(page["pending"]) == 1 and page["pending"][0]["id"] == ctx["deferred_id"]
         assert page["pending"][0]["state"] == "deferred"
-        assert page["budget"]["turns"] == 50 and page["budget"]["started"] > 0
+        assert "budget" not in page
 
         # Old v0.6.0 client can still connect cleanly in read-only/compatible view.
         with Terminal(lab).open("zh", 118, 36, bins=old) as old_tty:
@@ -240,20 +240,20 @@ def exercise(lab, old, stack):
     lab.roots(primary)
     doctor(lab, "--resume", ctx["pause"]["id"])
     lab.select(BINS)
-    # Idempotent upgrade 53 -> 56.
+    # Idempotent upgrade 53 -> 57.
     r1 = lab.cli("agent-channel", "storage-migrate")
     r2 = lab.cli("agent-channel", "storage-migrate")
     assert r1["writable"] and r1["counts"] == r2["counts"]
     assert r1["counts"]["chat_open_matters"] == 0
     box = primary / "state/mailbox.sqlite3"
-    assert writer(box) == 56
-    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 56!
+    assert writer(box) == 57
+    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 57!
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
     verify_upgraded(lab, old, ctx, stack)
     # Restore the pre-upgrade v0.6.0 backup with the current binary.
-    restore_isolated(lab, BINS, ctx, "dispatch-from-v060", 56)
+    restore_isolated(lab, BINS, ctx, "dispatch-from-v060", 57)
 
 
 if __name__ == "__main__":

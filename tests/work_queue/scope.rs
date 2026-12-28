@@ -112,12 +112,16 @@ fn scope_request_decline_preserves_read_only_and_cannot_be_reused_after_revision
 }
 
 #[test]
-fn scope_request_cannot_repurpose_an_existing_locked_goal_grant() {
-    let (_f, mut s, root) = setup();
-    write(&mut s, "a", json!({"action":"automatic","on":false}));
-    grants::allow(&mut s, &root, 4, "current", false);
-    let (board, answer) = ask(&mut s, json!(["src"]));
+fn v10_releasing_a_project_pause_does_not_expand_the_requested_scope() {
+    let (_f, mut s, _) = setup();
+    let (board, mut answer) = ask(&mut s, json!(["tests"]));
     assert_eq!(board["orders"][1]["scope_request"]["requires_user"], true);
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    answer["version"] = user(&mut s, "a", json!({"action":"list"}))["version"].clone();
+    answer["extend_goal"] = json!(true);
     decide(&mut s, answer).unwrap();
     assert!(internal(&mut s, W::Next).is_null());
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["write_paths"], json!(["tests"]));
 }

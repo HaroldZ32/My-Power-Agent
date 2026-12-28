@@ -23,9 +23,10 @@ def send(api, tty, utterance, **params):
 
 
 def pending(lab, tty):
-    tty.wait("方案核对", also=("仅批准本版", "修改方案", "拒绝", "金额未知"), timeout=30)
+    tty.wait("方案核对", also=("批准本版", "修改方案", "拒绝", "结果将告知秘书"), timeout=30)
     request, = turns(lab)["pending"]
     assert request["kind"] == "plan"
+    assert {"paid_runs", "cost_bound"}.isdisjoint(request["envelope"])
     return request
 
 

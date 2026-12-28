@@ -1,4 +1,5 @@
 """Real default composer, real Pi, synthetic model. No external model usage."""
+import argparse
 import contextlib
 import json
 import tempfile
@@ -12,6 +13,7 @@ from terminal_lab import Terminal
 class Dialogue(Model):
     def do_POST(self):
         api = self.server
+        api.posts += 1
         assert self.headers.get("Authorization") == "Bearer " + api.secret
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = data["messages"]
@@ -20,7 +22,11 @@ class Dialogue(Model):
         name = next(t["function"]["name"] for t in data["tools"]
                     if t["function"]["name"].endswith("secretary_team"))
         api.calls += 1
-        if not replies:
+        if api.calls > 6:
+            assert "project_query" in str(messages) and not replies
+            api.checked += 1
+            result = pi_events(None, f"ANSWER-{api.checked:02}")
+        elif not replies:
             assert "project_query" in str(messages)
             result = pi_events(dict(name=name, args={"view": "roster"}), "")
         elif len(replies) == 1:
@@ -67,9 +73,18 @@ def exercise(lab):
         lab.api("conversation", action="private", project="a", text="DO-NOT-SHARE",
                 expected_instance=before["instance"], request_id=nonce())
 
+        # Count completed inputs and decisions. Cursor moves and dismissing
+        # a local notice do not send a new instruction.
+        actions = 0
+
+        def respond(*keys):
+            nonlocal actions
+            actions += 1
+            tty.keys(*keys)
+
         def say(text):
             tty.type(text)
-            tty.keys("Enter")
+            respond("Enter")
 
         with tty.open("zh", 112, 36):
             tty.project_view()
@@ -82,9 +97,9 @@ def exercise(lab):
             tty.keys("Down", "Down", "Down")
             tty.wait("与秘书对话并查项目")
             tty.keys("Enter")
-            tty.wait("最多 15 分钟", also=("pi", "20", "/local"))
+            tty.wait("项目共享历史", also=("pi", "/local"))
             assert api.calls == 0
-            tty.keys("Y")
+            respond("Y")
             tty.wait("FIRST-FACT", timeout=45, also=("试试",))
             say("能给我两个处理思路嘛")
             tty.wait("TWO-PROPOSALS", timeout=45, also=("尚未执行",))
@@ -95,7 +110,7 @@ def exercise(lab):
             assert lab.board() == before
             tty.keys("Enter")
             tty.wait("新建目标", also=("核实登录重试次数",))
-            tty.keys("n")
+            respond("n")
             assert lab.board() == before
             tty.keys(*(["BSpace"] * 40))
             say("先不做")
@@ -103,29 +118,37 @@ def exercise(lab):
             tty.keys("Enter")
             say("那给他加个测试")
             tty.wait("测试用例，还是加一名测试人员", also=("自填答案",))
-            tty.keys("1", "Enter")
+            respond("1", "Enter")
             tty.wait("给出运行方法", also=("Y 确认",))
-            tty.keys("n")
+            respond("n")
             assert lab.board() == before
             say("加一个测试")
             tty.wait("测试用例，还是加一名测试人员")
             tty.keys("e")
             tty.paste("验证密码输入长度限制")
-            tty.keys("Enter")
+            respond("Enter")
             tty.wait("验证密码输入长度限制", also=("Y 确认",))
-            tty.keys("n")
+            respond("n")
             assert lab.board() == before
+            for turn in range(3, 23):
+                say(f"那再聊聊第 {turn} 种情况好吗")
+                tty.wait(f"ANSWER-{turn:02}", timeout=35, also=("试试",))
+                assert api.checked == turn and api.calls == turn + 4
             say("关闭会话授权")
             tty.wait("已关闭会话授权")
             tty.keys("Enter")
             say("能再解释一遍刚才的原因嘛")
             tty.wait("仅本机处理")
-            assert api.calls == 6
+            assert api.calls == api.posts == 26
         assert lab.board() == before and lab.api("secretary", action="status") == policy
         assert not lab.work(action="run.history")["items"]
-        print("Pi dialogue, two turns, four tool reads, scoped choices and revocation, zero writes")
+        print("V07 Pi dialogue, 22 turns, four tool reads, scoped choices and revocation, zero writes")
+        print("AUTONOMY " + json.dumps(dict(user_actions=actions, model_requests=api.posts, dispatches=0, approvals=0, roots=0, runs=0)))
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", choices=["V07"], default="V07")
+    parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="c2-") as folder:
         exercise(Lab(Path(folder)))

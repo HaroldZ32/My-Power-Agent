@@ -42,13 +42,8 @@ pub(super) fn order_line(o: &Value) -> String {
 
 pub(super) fn order_update(o: &Value) -> String {
     let mut line = format!("{} · {}", tr("Order update", "工单有变化"), order_line(o));
-    match text(&o["resume_skipped"]) {
-        "chat_budget_exhausted" => line.push_str(tr(
-            "\nNo follow-up turn left · /budget",
-            "\n续答轮次已用完 · /budget",
-        )),
-        "paid_reply_held" => line.push_str(tr("\nPaid replies paused", "\n已暂停付费续答")),
-        _ => {}
+    if o["resume_skipped"] == "reply_held" {
+        line.push_str(tr("\nReplies paused", "\n已暂停续答"));
     }
     line
 }
@@ -545,10 +540,7 @@ impl Panel {
         pointer.add(self.area, pointer::Target::Question);
         self.choices = options;
         self.footer = footer;
-        let cost = tr(
-            "Reply resumes one model turn · charges may apply",
-            "提交后续办一轮模型对话，可能计费",
-        );
+        let follow_up = tr("Reply to continue this conversation", "提交后继续本次对话");
         let body = if let Some(subject) = self.subject {
             format!(
                 "{}\n{}",
@@ -578,7 +570,7 @@ impl Panel {
             plans::review(r)
         } else if self.permission() {
             format!(
-                "{}  {}\n{} · {} · {}\n{cost}",
+                "{}  {}\n{} · {} · {}\n{follow_up}",
                 view::visible(text(&r["resource"]["project"])),
                 read_scope(r),
                 text(&r["tool"]),
@@ -589,7 +581,7 @@ impl Panel {
             )
         } else {
             format!(
-                "{} · {}\n{}\n{cost} · {}",
+                "{} · {}\n{}\n{follow_up} · {}",
                 category_label(r),
                 unified_state_label(r["unified_state"].as_str().unwrap_or("pending")),
                 view::visible(text(&r["question"])),

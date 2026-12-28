@@ -265,6 +265,12 @@ fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
     assert_eq!(after["seats"]["2"]["model"], "Y");
     assert_eq!(after["seats"]["1"], before["seats"]["1"]);
     assert_eq!(after["seats"]["3"], before["seats"]["3"]);
+    // A project setting alone is not a dispatch. Exercise the warning
+    // against actual work awaiting its first claim.
+    let mut assignment = goal();
+    assignment["dispatch_intent"] = json!("execute");
+    write(&mut s, "demo", assignment);
+    write(&mut s, "demo", json!({"action":"automatic","on":false}));
     let d = staff(
         &mut s,
         turn(&q, &Value::Null, "add", "@3 的模型换 Y，账号照旧"),

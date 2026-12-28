@@ -39,7 +39,7 @@ pub(in crate::store::work) fn candidate(
     db: &Connection,
     p: &ProjectRecord,
     b: &Board,
-    gate: &grants::Gate,
+    gate: &admission::Gate,
 ) -> Result<Option<(Task, i64)>> {
     if !b.enabled || p.status != "active" {
         return Ok(None);
@@ -268,7 +268,7 @@ pub(in crate::store::work) fn claim(
 ) -> Result<ControlOutcome> {
     let uid = knowledge::uid(db, &p.name)?;
     let mut m = Meeting::load(db, &uid, &t.meeting)?;
-    let gate = grants::Gate::load(db, &p.name, b)?;
+    let gate = admission::Gate::load(db, &p.name, b)?;
     if !gate.meeting(b, &m.goal, m.targets.keys()) {
         return Ok(ControlOutcome::plain(Value::Null));
     }
@@ -293,7 +293,7 @@ pub(in crate::store::work) fn claim(
     let run = mint_random_hex(16)?;
     m.calls += 1;
     let brief = m.brief(db, &t)?;
-    let mut job = json!({"run":run,"owner":t.owner,"order_id":t.cell,"project":p.name,
+    let job = json!({"run":run,"owner":t.owner,"order_id":t.cell,"project":p.name,
         "instance":uid,"seat":seat,"service_version":version,"meeting":brief,"deadline_ms":m.deadline_ms,
         "timeout_seconds":m.policy.timeout_seconds});
     db.execute(
@@ -304,7 +304,6 @@ pub(in crate::store::work) fn claim(
         "INSERT INTO meeting_runs VALUES(?,?,?,?,?,?,?,?,NULL)",
         params![run, uid, m.id, t.cell, m.round, t.stage, t.owner, m.material],
     )?;
-    gate.record(db, &mut job, "meeting", &m.id)?;
     environment::claim(db, p, &job)?;
     m.event(
         db,
@@ -466,9 +465,6 @@ pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Optio
         m.save(db)?;
         receipt
     };
-    if matches!(receipt["state"].as_str(), Some("failed" | "timed_out")) {
-        grants::failed(db, &p.name, run)?;
-    }
     receipt["run"] = json!(run);
     receipt["meeting_id"] = json!(t.id);
     receipt["round"] = json!(t.round);
@@ -494,7 +490,7 @@ pub(in crate::store::work) fn deadline(db: &Connection) -> Result<ControlOutcome
     let t:Option<i64>=db.query_row("SELECT min(due_ms) FROM (
         SELECT min(m.due_ms) AS due_ms FROM requirement_meetings m JOIN project_instances i ON i.uid=m.uid
         JOIN projects p ON p.name=i.project WHERE m.due_ms IS NOT NULL AND p.status IN ('active','paused')
-        UNION ALL SELECT min(expires_ms) FROM goal_grants WHERE state='active')",[],|r|r.get(0))?;
+)",[],|r|r.get(0))?;
     Ok(ControlOutcome::plain(json!(
         t.map(|v| v.saturating_sub(now_ms()).max(0))
     )))
@@ -504,8 +500,7 @@ pub(in crate::store::work) fn expire(db: &mut Connection) -> Result<ControlOutco
     let now = now_ms();
     let mut st=tx.prepare("SELECT DISTINCT i.project FROM requirement_meetings m JOIN project_instances i ON i.uid=m.uid
         JOIN projects p ON p.name=i.project WHERE m.due_ms<=?1 AND p.status IN ('active','paused')
-        UNION SELECT i.project FROM goal_grants g JOIN project_instances i ON g.uid=i.uid
-        WHERE g.state='active' AND g.expires_ms<=?1")?;
+")?;
     let projects = st
         .query_map([now], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
@@ -518,7 +513,6 @@ pub(in crate::store::work) fn expire(db: &mut Connection) -> Result<ControlOutco
         let uid = knowledge::uid(&tx, &project)?;
         let mut b = Board::load(&tx, &p)?;
         let mut updated = reconcile(&tx, &p, &mut b)?;
-        updated |= grants::reconcile(&tx, &project, &b)?;
         for id in open_ids(&tx, &uid)? {
             let mut m = Meeting::load(&tx, &uid, &id)?;
             if m.phase != WaitingUser && m.stopped.is_none() && m.deadline_ms <= now {

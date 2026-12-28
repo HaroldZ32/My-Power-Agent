@@ -172,9 +172,9 @@ pub(in crate::store::work) fn review(
         return conflict("meeting_participant_unavailable");
     }
     review["names"] = json!(m.display_names);
-    let gate = grants::Gate::load(db, &p.name, b)?;
+    let gate = admission::Gate::load(db, &p.name, b)?;
     review["eligible"] = json!(gate.meeting(b, &m.goal, m.targets.keys()));
-    review["grant"] = json!(gate.summary());
+    review["active_dispatch"] = json!(gate.impact(|id| id == m.goal));
     review["automatic"] = json!(b.automatic);
     review["eligible_state"] = json!(eligible_state_code(&op));
 

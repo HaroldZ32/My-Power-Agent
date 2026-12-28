@@ -161,14 +161,63 @@ impl Project<'_> {
             };
             next = "scope_review";
         }
+        // A lock is an independent fact. Keep the other blockers visible
+        // when selecting the first actionable recovery step.
+        if matches!(phase, "queued" | "waiting") {
+            let has = |key: &str| blockers.iter().any(|v| v == key);
+            if o.reconciliation.is_some() || has("pending_reconciliation") {
+                actor = "user";
+                next = "reconcile";
+                if !has("pending_reconciliation") {
+                    blockers.push("pending_reconciliation".into());
+                }
+            } else if o.approval {
+                actor = "user";
+                next = "approval";
+            } else if has("historical_hold") {
+                actor = "user";
+                next = "review_history";
+            } else if has("project_stopped") || has("project_paused") {
+                actor = "user";
+                next = "resume_project";
+            } else if has("write_permission_changed") {
+                actor = "user";
+                next = "check_permission";
+            } else if has("manual") {
+                actor = "user";
+                next = "release_hold";
+            } else if has("parent_locked") {
+                actor = "user";
+                next = "check_parent";
+            } else if has("missing_leader") {
+                actor = "user";
+                next = "appoint_leader";
+            } else if has("verification_requires_coordination") {
+                actor = "leader";
+                next = "reissue_verification";
+            } else if next == "resolve_blockers" {
+                if has("executor_off") || self.board.runtime_errors.contains_key(&o.owner) {
+                    actor = "user";
+                    next = "restore_executor";
+                } else if has("write_conflict") || has("owner_busy") {
+                    next = "wait_for_resource";
+                } else if has("queued") {
+                    actor = "user";
+                    next = "review_queue";
+                }
+            }
+        }
         let decision = phase == "user_review"
             || next == "add_member"
             || (o.approval && phase == "queued")
             || (phase == "waiting" && actor == "user" && matches!(next, "answer" | "scope_review"));
         let attention = matches!(phase, "failed" | "waiting" | "unverified")
-            || blockers
-                .iter()
-                .any(|v| !matches!(v.as_str(), "automatic_off" | "executor_off" | "owner_busy"));
+            || blockers.iter().any(|v| {
+                !matches!(
+                    v.as_str(),
+                    "write_conflict" | "owner_busy" | "queued" | "project_stopped"
+                )
+            });
         Stage {
             phase,
             next,
@@ -254,7 +303,7 @@ impl Project<'_> {
         json!({"project":name,"instance":uid,"version":self.board.version,"status":self.status,
             "mode":if self.board.enabled{"on_demand"}else{"resident"},"members":self.board.seats.len(),
             "leader":leader,"goals":goals,"goal":goal,"highlight":highlight,
-            "automatic":self.board.automatic,"goal_execution":self.activity.execution.summary(),
+            "automatic":self.board.automatic,"stopped":self.activity.execution.paused(),"active_dispatch":self.activity.execution.summary(self.board),
             "executor":!crate::orchestrator::is_host_mode_off_env(),
             "counts":counts,"total":self.board.orders.len(),"attention":attention,
             "decisions":decisions,"updated_ms":self.updated.max(latest)})

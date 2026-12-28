@@ -92,7 +92,12 @@ pub(crate) const CHAT_MATTER_WRITER: i64 = 54;
 pub(crate) const CHAT_PROGRESS_WRITER: i64 = 55;
 pub(crate) mod dispatch;
 pub(crate) const DISPATCH_WRITER: i64 = 56;
-pub(crate) const MAILBOX_WRITER: i64 = DISPATCH_WRITER;
+/// Standing replies require an explicit, current, sender-bound permission.
+pub(crate) const REPLY_SCOPE_WRITER: i64 = 57;
+pub(crate) const REPLY_SCOPE_SCHEMA: &str = "CREATE TABLE direct_reply_scopes(
+    identity TEXT PRIMARY KEY NOT NULL, agent TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+    body TEXT CHECK(body IS NULL OR json_valid(body)), deadline INTEGER, through_seq INTEGER NOT NULL)";
+pub(crate) const MAILBOX_WRITER: i64 = REPLY_SCOPE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -311,6 +316,7 @@ impl Database {
                 (DIRECT_WRITER,"direct_parties","identity,seq,recipient,read_ms"),
                 (DIRECT_WRITER,"direct_receipts","identity,request_id,digest,response"),
                 (DIALOGUE_WRITER,"direct_permissions","identity,agent,version,body,budget,deadline,through_seq"),
+                (REPLY_SCOPE_WRITER,"direct_reply_scopes","identity,agent,version,body,deadline,through_seq"),
                 (DIALOGUE_WRITER,"direct_turns","id,identity,seq,version,status,body,created_ms"),
                 (INTERACTION_WRITER,"work_interactions","run,request_id,ticket,kind,digest,body,receipt,created_ms"),
                 (CAPTURE_WRITER,"work_captures","run,state,attempts,retry_ms,reason,final,updated_ms"),
@@ -378,6 +384,12 @@ impl Database {
                     [],|r|r.get::<_,bool>(0))?
             ) {
                 return Err(incompatible("invalid secretary_deferred_drafts ledger"));
+            }
+            if min_writer >= REPLY_SCOPE_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='direct_reply_scopes' AND sql=?1)
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='direct_reply_scopes' COLLATE NOCASE)",
+                [REPLY_SCOPE_SCHEMA],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("invalid direct reply scopes"));
             }
             if min_writer >= CHAT_PROGRESS_WRITER && !db.query_row(
                 "SELECT coalesce((SELECT group_concat(name,',' ORDER BY pk) FROM pragma_table_info('chat_progress_facts') WHERE pk>0),'')='turn,digest'

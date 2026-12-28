@@ -2642,7 +2642,7 @@ impl CaptainWakeupDispatcher {
                 }
                 if v["work"] == true {
                     hints.push(format!(
-                r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Leader: inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
+                r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Use action=start with the order id to claim it, action=submit with evidence or action=wait with a note to yield. Preserve the returned attempt id. Leader: if planning is true, inspect read-only and send action=plan with id and plan containing scope, acceptance, verification and write_paths. Create children with parent, owner, scope, outcome, acceptance and only permitted write_paths. Inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
             ));
                 }
                 Some(hints.join("\n"))
@@ -2688,8 +2688,9 @@ impl CaptainWakeupDispatcher {
             }
             "work_inbox" => {
                 if let Some(id) = &ev.agent_id {
-                    dispatches.push((id.clone(),format!(
-                        r#"Work changed in project '{}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Only start your own READY order. Use that same tool with request fields action, id, current version and fresh request_id to start, submit (evidence) or wait (note). Leader: create child orders with parent, owner, outcome, scope and acceptance. Review submitted children with accept or rework and a note. Refresh after writes. Do not duplicate orders via project_assign."#,ev.project_name)));
+                    if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {
+                        dispatches.push((id.clone(), prompt));
+                    }
                 }
             }
             "human_message" => {

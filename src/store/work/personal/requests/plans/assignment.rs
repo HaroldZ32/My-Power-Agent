@@ -607,9 +607,7 @@ fn preview_staffing_delegation(
     target["status"] = json!(p.status);
     target["version"] = json!(b.version);
     target["automatic"] = json!(b.automatic);
-    target["grant"] = grants::Gate::load(db, &name, b)?
-        .summary()
-        .unwrap_or_default();
+    target["active_dispatch"] = b.dispatch.summary(b).unwrap_or_default();
 
     let map_staffing_err = |e: Error| -> Result<Preview> {
         match e.code() {
@@ -1088,9 +1086,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     target["status"] = json!(p.status);
     target["version"] = json!(b.version);
     target["automatic"] = json!(b.automatic);
-    target["grant"] = grants::Gate::load(db, &name, &b)?
-        .summary()
-        .unwrap_or_default();
+    target["active_dispatch"] = b.dispatch.summary(&b).unwrap_or_default();
     match action {
         "leader" => {
             models::check_fields(a, &["action", "project", "person", "transfers"])?;

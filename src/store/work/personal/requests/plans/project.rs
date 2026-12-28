@@ -430,9 +430,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             };
             let b = Board::load(db, &p)?;
             let active_runs = count_active_runs(db, &proj_name)?;
-            let active_grant = grants::Gate::load(db, &proj_name, &b)?
-                .summary()
-                .unwrap_or(Value::Null);
+            let active_dispatch = b.dispatch.summary(&b).unwrap_or(Value::Null);
             let open_orders = b
                 .orders
                 .iter()
@@ -450,9 +448,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             let in_flight_git_ops = count_in_flight_git_ops(db, &uid)?;
             let note = opt_trimmed(a, "note", "invalid_project_note")?.map(str::to_owned);
 
-            let may_trigger_paid_runs = action == "resume"
-                && (b.automatic || active_grant.is_object() || !p.members.is_empty());
-            if may_trigger_paid_runs
+            let may_start_work = action == "resume"
+                && (b.automatic || active_dispatch.is_object() || !p.members.is_empty());
+            if may_start_work
                 && crate::store::work::personal::intent::turn_holds_execution(call.turn)
             {
                 return Ok(Preview::BlockedByIntent(
@@ -470,7 +468,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "version": b.version,
                     "project_kind": if p.snapshot_id.is_some() { "snapshot" } else { "git_hub" },
                     "automatic": if action == "resume" { b.automatic } else { false },
-                    "grant": if action == "resume" { active_grant.clone() } else { Value::Null },
+                    "active_dispatch": if action == "resume" { active_dispatch.clone() } else { Value::Null },
                 },
                 "before_status": p.status,
                 "after_status": next_status,
@@ -484,7 +482,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "unsettled_deliveries_count": unsettled_deliveries,
                     "in_flight_git_ops_count": in_flight_git_ops,
                     "automatic_scheduling": b.automatic,
-                    "active_goal_grant": active_grant,
+                    "affected_dispatch": active_dispatch,
                     "irreversible": action == "abort",
                     "scope_distinction": match action {
                         "pause" => "pauses_project_and_residents_distinct_from_grant_pause",
@@ -493,7 +491,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     },
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": may_trigger_paid_runs,
+                    "may_start_work": may_start_work,
                 },
             });
             if let Some(n) = note {
@@ -852,9 +850,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             dry_run(db, || {
                 promotion::execute(db, &proj_name, &uid, &check_req, None)
             })?;
-            let active_grant = grants::Gate::load(db, &proj_name, &b)?
-                .summary()
-                .unwrap_or(Value::Null);
+            let active_dispatch = b.dispatch.summary(&b).unwrap_or(Value::Null);
 
             Ok(Preview::Plan(json!({
                 "kind": "project",
@@ -866,7 +862,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     "version": b.version,
                     "project_kind": "snapshot",
                     "automatic": b.automatic,
-                    "grant": active_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "restore": {
                     "current_revision": cur_rev,

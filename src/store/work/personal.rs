@@ -2,11 +2,9 @@
 //! secretary timeline, a shared project, or a legacy DM is model context.
 use super::*;
 use rusqlite::Transaction;
-mod budget;
-const DEFAULT_GOAL_CALLS: u64 = 12;
-const DEFAULT_GOAL_MINUTES: u64 = 60;
 pub(in crate::store) mod catalog;
 mod intent;
+mod legacy;
 mod matters;
 mod orders;
 pub(super) mod profile;
@@ -26,7 +24,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     if database::has_table(db, "personal_turns")? {
         profile::initialize(db)?;
         requests::initialize(db)?;
-        budget::initialize(db)?;
+        legacy::initialize(db)?;
         matters::initialize(db)?;
         return progress::initialize(db);
     }
@@ -50,7 +48,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     tx.commit()?;
     profile::initialize(db)?;
     requests::initialize(db)?;
-    budget::initialize(db)?;
+    legacy::initialize(db)?;
     matters::initialize(db)?;
     progress::initialize(db)
 }
@@ -69,7 +67,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
         WHERE status='waiting' AND body->>'$.progress.wake' IS NOT NULL",
         [],
     )?;
-    // An interrupted provider call may already have been billed. Recovery
+    // An interrupted request may already have reached the host. Recovery
     // publishes a receipt and never re-submits the prompt.
     db.execute(
         "UPDATE personal_turns SET status='interrupted', updated_ms=?,
@@ -210,7 +208,6 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         Ok((m, _)) => view["model"] = m,
         Err(e) => view["unavailable"] = json!(e.code()),
     }
-    view["budget"] = budget::view(db, &contact.address.identity)?;
     requests::page(db, &mut view)?;
     Ok(view)
 }
@@ -333,11 +330,6 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     if !profile::fingerprint_matches(&selected, &seat, field(req, "fingerprint")?) {
         return conflict("personal_model_changed");
     }
-    budget::require(db, &contact.address.identity)?;
-    let pending:i64=db.query_row("SELECT count(*) FROM personal_turns WHERE identity=? AND status IN ('queued','generating')", [&contact.address.identity], |r|r.get(0))?;
-    if pending >= 4 {
-        return conflict("personal_queue_full");
-    }
     let office = director::appointment(db)?;
     let manager = office["agent"] == contact.address.id;
     let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
@@ -345,6 +337,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     let turn_intent = classified.to_json(&prompt, "local_human_composer");
     let mut body = json!({
         "session": session,
+        "reply_protocol": 1,
         "manager": manager,
         "business_reads": business_reads && selected["origin"] == "secretary",
         "to": contact.address,
@@ -428,6 +421,9 @@ fn ready(db: &Connection, key: &str) -> Result<bool> {
 
 fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Result<bool> {
     let turn = receipt(db, key)?;
+    if turn["reply_protocol"] != 1 {
+        return conflict("review_required_after_upgrade");
+    }
     if turn["status"] != "queued"
         || turn["progress"]["wake"].is_string()
         || expected_round.is_some_and(|r| turn["round"].as_u64().unwrap_or(0) != r)
@@ -1126,7 +1122,6 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     if progress::queue_expired(&turn["progress"]["wait"], now_ms()) {
         return conflict("personal_queue_timeout");
     }
-    budget::acquire(db, field(&turn["to"], "identity")?)?;
     if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
@@ -1347,7 +1342,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.contacts" => contacts(tx, req),
         "personal.profiles" => profile::options(tx, req),
         "personal.bind" => profile::bind(tx, req),
-        "personal.budget" => budget::set(tx, req),
+        "personal.budget" => legacy::receipt(tx, req),
         "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
         "personal.send" => begin(tx, req),
@@ -1422,6 +1417,7 @@ mod tests {
     use super::*;
     mod action_matrix;
     mod briefing_tests;
+    mod reply_scope;
     mod secretary_progress;
 
     fn store() -> Store {
@@ -1441,125 +1437,6 @@ mod tests {
         let page = list(db, &json!({})).unwrap();
         json!({"action":"personal.send","text":"first","request_id":id,
             "to":page["peer"]["address"],"fingerprint":page["model"]["fingerprint"]})
-    }
-
-    fn set_turn_limit(store: &mut Store, id: &str, limit: Value) -> Value {
-        let page = list(&store.db, &json!({})).unwrap();
-        let request = json!({"action":"personal.budget","request_id":id,"to":page["peer"]["address"],
-            "expected":page["budget"],"turns":limit});
-        store.secretary(&request).unwrap();
-        request
-    }
-
-    #[test]
-    fn chat_budget_is_durable_and_counts_each_actual_start_at_most_once() {
-        let mut s = store();
-        let limit = set_turn_limit(&mut s, "limit", json!(1));
-        let req = message(&s.db, "first");
-        let first = begin(&s.db, &req).unwrap();
-        assert_eq!(begin(&s.db, &req).unwrap()["replay"], true);
-        let budget = || list(&s.db, &json!({})).unwrap()["budget"].clone();
-        assert_eq!(budget()["remaining"], 0);
-        assert_eq!(budget()["started"], 0);
-        assert_eq!(
-            begin(&s.db, &message(&s.db, "another")).unwrap_err().code(),
-            "chat_budget_exhausted"
-        );
-        finish(
-            &s.db,
-            &json!({"action":"personal.interrupt","request_id":"first"}),
-        )
-        .unwrap();
-        assert_eq!(budget()["remaining"], 1);
-        let second = message(&s.db, "second");
-        begin(&s.db, &second).unwrap();
-        launch(&s.db, "second").unwrap();
-        assert!(launch(&s.db, "second").is_err());
-        assert_eq!(budget()["started"], 1);
-        recover(&s.db).unwrap();
-        assert_eq!(budget()["remaining"], 0);
-        assert_eq!(receipt(&s.db, "second").unwrap()["status"], "interrupted");
-        requests::revoke(
-            &s.db,
-            &json!({"action":"personal.revoke","session":first["session"],"to":first["to"]}),
-        )
-        .unwrap();
-        s.secretary(&limit).unwrap();
-        assert_eq!(
-            begin(&s.db, &message(&s.db, "after")).unwrap_err().code(),
-            "chat_budget_exhausted"
-        );
-        let mut stale = limit.clone();
-        stale["request_id"] = json!("another");
-        assert!(s.secretary(&stale).is_err());
-        stale["request_id"] = limit["request_id"].clone();
-        stale["turns"] = json!(20);
-        assert!(s.secretary(&stale).is_err());
-        people::insert(&s.db, "8141", "Alex").unwrap();
-        let page = list(
-            &s.db,
-            &json!({"to":address::person(&s.db,"8141").unwrap().address}),
-        )
-        .unwrap();
-        assert!(page["budget"]["turns"].is_null());
-        set_turn_limit(&mut s, "reset", Value::Null);
-        assert!(begin(&s.db, &message(&s.db, "after")).is_ok());
-    }
-
-    #[test]
-    fn chat_budget_holds_the_original_read_without_granting_or_losing_it() {
-        let mut s = store();
-        team(&mut s, "delta");
-        set_turn_limit(&mut s, "one", json!(1));
-        let waiting = tool_request(
-            &s.db,
-            "lookup-budget",
-            "chat_lookup",
-            &json!({"view":"progress","project":"delta"}),
-        );
-        let req = json!({"action":"personal.decide","id":waiting["request"],"revision":1,"decision":"session"});
-        assert_eq!(
-            requests::decide(&s.db, &req).unwrap_err().code(),
-            "chat_budget_exhausted"
-        );
-        let page = list(&s.db, &json!({})).unwrap();
-        assert_eq!(page["pending"][0]["id"], waiting["request"]);
-        assert_eq!(page["pending"][0]["state"], "pending");
-        assert!(page["pending"][0]["decision"].is_null());
-        set_turn_limit(&mut s, "another", json!(1));
-        let resumed = requests::decide(&s.db, &req).unwrap();
-        assert_eq!(resumed["state"], "allowed_session");
-        assert_eq!(requests::decide(&s.db, &req).unwrap()["replay"], true);
-        launch(&s.db, "lookup-budget").unwrap();
-        let budget = &list(&s.db, &json!({})).unwrap()["budget"];
-        assert_eq!(budget["remaining"], 0);
-        assert_eq!(budget["started"], 1);
-    }
-
-    #[test]
-    fn chat_budget_keeps_a_business_receipt_without_an_unfunded_followup() {
-        let mut s = store();
-        set_turn_limit(&mut s, "one", json!(1));
-        people::insert(&s.db, "8141", "Alex").unwrap();
-        director::replace_appointment(&s.db, Some("8141"), &json!({"level":1})).unwrap();
-        let r = tool_request(
-            &s.db,
-            "last",
-            "chat_assignment",
-            &json!({"action":"dismiss"}),
-        );
-        let id = &r["request"];
-        s.secretary(&json!({"action":"personal.decide","id":id,"revision":1,"decision":"approve"}))
-            .unwrap();
-        let run = json!({"action":"personal.perform","id":id,"resume":true});
-        let done = s.secretary(&run).unwrap().value;
-        assert_eq!(done["state"], "done");
-        assert_eq!(done["resume_skipped"], "chat_budget_exhausted");
-        assert!(done["resume"].is_null());
-        assert_eq!(s.secretary(&run).unwrap().value, done);
-        let turn = receipt(&s.db, "last").unwrap();
-        assert_eq!(turn["business"], done);
-        assert_eq!(turn["status"], "done");
     }
 
     #[test]
@@ -1832,8 +1709,9 @@ mod tests {
     }
 
     #[test]
-    fn inquiry_needs_a_current_read_and_cannot_spend_the_standing_mail_budget() {
-        for immediate in [false, true] {
+    fn inquiry_needs_a_current_read_and_does_not_advance_the_standing_mail_cursor() {
+        for scenario in ["delivery", "expired", "revoked", "legacy"] {
+            let immediate = scenario != "delivery";
             let mut store = store();
             team(&mut store, "delta");
             let uid = knowledge::uid(&store.db, "delta").unwrap();
@@ -1850,8 +1728,13 @@ mod tests {
                 )
                 .unwrap()
                 .value;
-            store.direct_messages("0",&json!({"action":"policy.set","scope":pre["scope"],"version":pre["version"],
-                "to":to,"from":from,"project":"delta","budget":1,"seconds":300,"request_id":"mail-policy"})).unwrap();
+            store
+                .direct_messages(
+                    "0",
+                    &json!({"action":"policy.set","scope":pre["scope"],"version":pre["version"],
+                "to":to,"from":from,"project":"delta","seconds":300,"request_id":"mail-policy"}),
+                )
+                .unwrap();
             let db = &store.db;
             let key = "investigate";
             reviewed_begin(db, &message(db, key)).unwrap();
@@ -1892,9 +1775,11 @@ mod tests {
                     &json!({"action":"personal.decide","id":id,"revision":2,"decision":"approve"}),
                 )
                 .unwrap();
-            let perform = json!({"action":"personal.perform","id":id});
+            let perform = json!({"action":"personal.perform","id":id,"resume":scenario=="legacy"});
             let sent = store.secretary(&perform).unwrap().value;
-            assert_eq!(store.secretary(&perform).unwrap().value, sent);
+            if scenario != "legacy" {
+                assert_eq!(store.secretary(&perform).unwrap().value, sent);
+            }
             let db = &store.db;
             assert_eq!(
                 db.query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
@@ -1902,22 +1787,66 @@ mod tests {
                     .unwrap(),
                 1
             );
+            if scenario == "legacy" {
+                // Writer 56 could park another decision on the same turn
+                // while the first delivery still awaited its own reply.
+                launch(db, key).unwrap();
+                let follow = requests::tool(
+                    db,
+                    &json!({"request_id":key,"actor":from.id,
+                    "tool":"chat_question","args":{"question":"Which time?","choices":[]}}),
+                )
+                .unwrap();
+                finish(
+                    db,
+                    &json!({"request_id":key,"reason":"service_interrupted"}),
+                )
+                .unwrap();
+                db.execute("UPDATE personal_turns SET body=json_remove(body,'$.reply_protocol') WHERE request_id=?", [key]).unwrap();
+                let deadline = now_ms() + 60_000;
+                db.execute("UPDATE chat_inquiries SET scope=json_remove(scope,'$.reply_protocol'),deadline=?", [deadline]).unwrap();
+                assert!(direct::dialogue::next(db, None).unwrap().is_null());
+                let pending = requests::get(db, field(&follow, "request").unwrap()).unwrap();
+                requests::decide(
+                    db,
+                    &json!({"id":pending["id"],"revision":pending["revision"],
+                    "decision":"answer","text":"07:45"}),
+                )
+                .unwrap();
+                assert_eq!(receipt(db, key).unwrap()["reply_protocol"], 1);
+                assert!(
+                    direct::dialogue::next(db, None).unwrap().is_null(),
+                    "a later answer revived the earlier message"
+                );
+                assert_eq!(
+                    db.query_row("SELECT deadline FROM chat_inquiries", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    deadline
+                );
+            }
             let run = direct::dialogue::next(db, None).unwrap();
-            assert_eq!(run.is_object(), immediate);
-            if immediate {
+            assert_eq!(run.is_object(), immediate && scenario != "legacy");
+            if run.is_object() {
+                assert!(run["deadline_ms"].is_null());
                 let run = field(&run, "run").unwrap();
                 assert!(direct::dialogue::active(db, run).unwrap().is_some());
-                db.execute("UPDATE chat_inquiries SET deadline=0", [])
-                    .unwrap();
+                if scenario == "revoked" {
+                    let turn = receipt(db, key).unwrap();
+                    requests::revoke(db,&json!({"action":"personal.revoke","to":turn["to"],"session":turn["session"]})).unwrap();
+                } else {
+                    db.execute("UPDATE chat_inquiries SET deadline=1", [])
+                        .unwrap();
+                }
                 assert!(direct::dialogue::active(db, run).unwrap().is_none());
                 direct::dialogue::interrupt(db).unwrap();
                 assert!(direct::dialogue::next(db, None).unwrap().is_null());
             }
             assert_eq!(
-                db.query_row("SELECT budget FROM direct_permissions", [], |r| r
+                db.query_row("SELECT through_seq FROM direct_reply_scopes", [], |r| r
                     .get::<_, i64>(0))
                     .unwrap(),
-                1
+                0
             );
         }
     }
@@ -1987,11 +1916,11 @@ mod tests {
     }
 
     #[test]
-    fn goal_and_single_grant_commit_or_roll_back_together() {
+    fn v09_goal_and_dispatch_commit_or_roll_back_together() {
         let mut store = store();
         team(&mut store, "delta");
-        let args = json!({"project":"delta","action":"create","dispatch":"run","outcome":"Check form",
-            "scope":"login","acceptance":"no regressions","verification":"repeat the old input","max_calls":2});
+        let args = json!({"project":"delta","action":"create","dispatch":"execute","outcome":"Check form",
+            "scope":"login","acceptance":"no regressions","verification":"repeat the old input","work_kind":"read_only"});
         let r = tool_request(&store.db, "register", "chat_goal", &args);
         let p = Store::query_project(&store.db, "delta").unwrap().unwrap();
         let run = json!({"action":"personal.perform","id":r["request"]});
@@ -2005,19 +1934,22 @@ mod tests {
         store
             .db
             .execute_batch(
-                "CREATE TEMP TRIGGER reject_grant BEFORE INSERT ON goal_grants
-            BEGIN SELECT RAISE(ABORT,'grant_unavailable'); END;",
+                "CREATE TEMP TRIGGER reject_dispatch BEFORE INSERT ON order_dispatch
+            BEGIN SELECT RAISE(ABORT,'dispatch_unavailable'); END;",
             )
             .unwrap();
         let failure = store.secretary(&run).err().unwrap();
         assert!(
-            failure.to_string().contains("grant_unavailable"),
+            failure.to_string().contains("dispatch_unavailable"),
             "{failure}"
         );
         assert!(Board::load(&store.db, &p).unwrap().orders.is_empty());
-        store.db.execute_batch("DROP TRIGGER reject_grant").unwrap();
+        store
+            .db
+            .execute_batch("DROP TRIGGER reject_dispatch")
+            .unwrap();
         let done = store.secretary(&run).unwrap().value;
-        assert_eq!(done["result"]["remaining"], 2);
+        assert_eq!(done["result"]["execution"], "execute");
         assert_eq!(store.secretary(&run).unwrap().value, done);
         let b = Board::load(&store.db, &p).unwrap();
         assert_eq!(b.orders.len(), 1);
@@ -2071,7 +2003,7 @@ mod tests {
         bad_run["max_calls"] = json!(0);
         assert_eq!(
             tool("first", "chat_goal", &bad_run).unwrap_err().code(),
-            "invalid_grant_budget"
+            "goal_execution_grants_retired_upgrade_client"
         );
         a["unexpected"] = json!(true);
         assert_eq!(
@@ -3339,13 +3271,12 @@ mod tests {
     fn same_turn_evidence_revalidates_permissions_freshness_and_duplicate_callbacks() {
         let mut s = store();
         team(&mut s, "delta");
-        set_turn_limit(&mut s, "b1", json!(4));
         let db = &s.db;
         let key = "multi";
         reviewed_begin(db, &message(db, key)).unwrap();
         let first = launch_round(db, key, Some(0)).unwrap();
         assert_eq!(first["starts"], 1);
-        // Stale launch with wrong round cannot steal or double-deduct budget.
+        // A stale attempt cannot consume another launch.
         assert!(launch_round(db, key, Some(0)).is_err());
         // Direct people lookup returns verified immediately with zero permission prompts.
         let p1 = requests::tool(
@@ -3460,8 +3391,7 @@ mod tests {
                 && e["reason"] == "one_time_read_not_replayed"
                 && e.get("result").is_none()
         }));
-        // Budget was charged exactly once per actual launch (4 starts total).
-        assert_eq!(list(db, &json!({})).unwrap()["budget"]["started"], 4);
+        assert_eq!(receipt(db, key).unwrap()["starts"], 4);
     }
 
     #[test]
@@ -6190,7 +6120,7 @@ mod tests {
                     "0",
                     &json!({
                         "action":"create","version":ver,"request_id":format!("b-clarify-{idx}"),
-                        "outcome":format!("BETA-GOAL-{idx}"),"scope":"s","acceptance":"a"
+                        "outcome":format!("BETA-GOAL-{idx}"),"scope":"s","acceptance":"a","draft":true
                     }),
                     None,
                 )
@@ -6202,7 +6132,7 @@ mod tests {
             &s.db,
             &json!({
                 "request_id":"v2-provenanced","actor":actor,"tool":"chat_goal",
-                "args":{"action":"run","project":"beta"}
+                "args":{"action":"publish","project":"beta"}
             }),
         )
         .unwrap();
@@ -6248,7 +6178,7 @@ mod tests {
             &s.db,
             &json!({
                 "request_id":"v2-omitted-clarify","actor":actor,"tool":"chat_goal",
-                "args":{"action":"run"}
+                "args":{"action":"publish"}
             }),
         )
         .unwrap();
@@ -8278,7 +8208,7 @@ mod tests {
                     "action": "create",
                     "version": Board::load(&tx, &p).unwrap().version,
                     "request_id": format!("c4-g-{idx}"),
-                    "outcome": format!("C4-GOAL-{idx:02}"),
+                    "outcome": format!("C4-GOAL-{idx:02}"),"draft":true,
                     "scope": format!("c4-scope-{idx}"),
                     "acceptance": "a",
                 }),
@@ -8296,7 +8226,7 @@ mod tests {
         launch_round(&s.db, "c4-0", Some(0)).unwrap();
         let g0 = requests::tool(
             &s.db,
-            &json!({"request_id": "c4-0", "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "run", "project": "alpha"}}),
+            &json!({"request_id": "c4-0", "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "publish", "project": "alpha"}}),
         )
         .unwrap();
         assert_eq!(g0["state"], "unavailable");
@@ -8328,7 +8258,7 @@ mod tests {
             launch_round(&s.db, &tid, Some(0)).unwrap();
             let res = requests::tool(
                 &s.db,
-                &json!({"request_id": tid, "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "run", "project": "alpha"}}),
+                &json!({"request_id": tid, "actor": actor, "attempt": 1, "tool": "chat_goal", "args": {"action": "publish", "project": "alpha"}}),
             )
             .unwrap();
             assert_eq!(res["state"], "waiting", "count={count}: {res}");
@@ -8412,7 +8342,7 @@ mod tests {
                 // Feeding chosen_label directly back to chat_goal resolves goal #10 cleanly!
                 let prop10 = requests::tool(
                     &s.db,
-                    &json!({"request_id": tid, "actor": actor, "attempt": 2, "tool": "chat_goal", "args": {"action": "run", "project": "alpha", "goal": chosen_label}}),
+                    &json!({"request_id": tid, "actor": actor, "attempt": 2, "tool": "chat_goal", "args": {"action": "publish", "project": "alpha", "goal": chosen_label}}),
                 )
                 .unwrap();
                 assert_eq!(prop10["state"], "waiting");
@@ -8974,6 +8904,91 @@ mod tests {
         assert_eq!(batch2_done["result"]["next_batch_required"], false);
     }
 
+    // Managed orders must use the scheduler; a resident start on this
+    // project would exercise a different (and unauthorized) transport.
+    fn run_member(store: &mut Store, id: &str, expected_owner: &str, reply: Value) {
+        let b = store
+            .work_request("alpha", "0", &json!({"action":"list"}))
+            .unwrap()
+            .value;
+        if b["orders"][0]["id"] != id {
+            store.work_request("alpha","0",&json!({"action":"move","id":id,"position":1,"version":b["version"],"request_id":mint_random_hex(8).unwrap()})).unwrap();
+        }
+        let job = store.next_work(None).unwrap().value;
+        assert_eq!(job["order_id"], id, "{job}");
+        assert_eq!(job["owner"], expected_owner);
+        let run = job["run"].as_str().unwrap().to_string();
+        store
+            .work_control(WorkCommand::Stage {
+                run: run.clone(),
+                result: reply,
+            })
+            .unwrap();
+        let result = store.finish_work(&run, false).unwrap().value;
+        assert!(result.get("error").is_none(), "{result}");
+    }
+
+    #[test]
+    fn v12_verified_assignments_continue_after_sixty_minutes_and_twelve_runs() {
+        use crate::store::test_clock;
+        test_clock::at(1_800_000_000_000, || {
+            let mut s = store();
+            team(&mut s, "alpha");
+            let board = s
+                .work_request("alpha", "0", &json!({"action":"list"}))
+                .unwrap()
+                .value;
+            let root=s.work_request("alpha","0",&json!({"action":"create","scope":"reader","outcome":"audit",
+                "acceptance":"verified","dispatch_intent":"execute","version":board["version"],"request_id":"long"})).unwrap().value;
+            for i in 0..7 {
+                let next = s.next_work(None).unwrap().value;
+                assert_eq!(next["order_id"], root["id"]);
+                let run = field(&next, "run").unwrap().to_owned();
+                let reply = json!({"action":"wait","note":"independent checks","actions":[
+                    {"action":"create","scope":format!("part {i}"),"outcome":"verify","acceptance":"read","owner":"8382"}]});
+                s.work_control(WorkCommand::Stage {
+                    run: run.clone(),
+                    result: reply,
+                })
+                .unwrap();
+                assert_eq!(
+                    s.finish_work(&run, false).unwrap().value["state"],
+                    "WAITING"
+                );
+                test_clock::advance(std::time::Duration::from_secs(601));
+                let check = s.next_work(None).unwrap().value;
+                assert_eq!(check["order"]["parent"], root["id"]);
+                let run = field(&check, "run").unwrap().to_owned();
+                s.work_control(WorkCommand::Stage {
+                    run: run.clone(),
+                    result: json!({"action":"submit","evidence":"verified"}),
+                })
+                .unwrap();
+                assert_eq!(
+                    s.finish_work(&run, false).unwrap().value["state"],
+                    "SUBMITTED"
+                );
+                let lead = s.next_work(None).unwrap().value;
+                let actor = field(&lead, "run").unwrap().to_owned();
+                let reply = json!({"action":"submit","evidence":"reviewed","actions":[
+                    {"action":"accept","id":check["order_id"],"note":"confirmed","delivery_run":run,"version":2}]});
+                s.work_control(WorkCommand::Stage {
+                    run: actor.clone(),
+                    result: reply,
+                })
+                .unwrap();
+                let result = s.finish_work(&actor, false).unwrap().value;
+                assert_eq!(result["state"], "SUBMITTED", "{result}");
+                if i < 6 {
+                    s.work_request("alpha","0",&json!({"action":"rework","version":result["version"],"request_id":format!("more-{i}"),"id":root["id"],"note":"next case"})).unwrap();
+                }
+            }
+            let (n,elapsed):(i64,i64)=s.db.query_row("SELECT count(*),max(ended_ms)-min(started_ms) FROM order_attempts WHERE state='completed' OR state='waiting'", [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(n, 21);
+            assert!(elapsed > 3_600_000);
+        })
+    }
+
     #[test]
     fn c5_order_lifecycle_controls_parity_and_invariants() {
         let mut s = store();
@@ -9014,7 +9029,7 @@ mod tests {
                     "action": "create",
                     "version": Board::load(&tx, &p).unwrap().version,
                     "request_id": "root-1",
-                    "outcome": "ROOT-MAIN",
+                    "outcome": "ROOT-MAIN","dispatch_intent":"execute",
                     "scope": "src",
                     "acceptance": "tests pass",
                     "write_paths": ["src"]
@@ -9308,31 +9323,13 @@ mod tests {
         assert_eq!(Board::load(db, &p_alpha).unwrap().orders[0].id, sub1_id);
 
         // O08 `answer`: start sub1 as 8382, transition to WAITING with structured question, reject stale question_id, then answer!
-        {
-            let tx = db.transaction().unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({"action": "start", "id": sub1_id, "version": ver, "request_id": "sub1-start"}),
-                None,
-            )
-            .unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({
-                    "action": "wait", "id": sub1_id, "version": ver, "request_id": "sub1-wait",
-                    "note": "Which format?", "options": ["JSON", "TOML"], "multiple": false
-                }),
-                None,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-        }
+        run_member(
+            &mut s,
+            &sub1_id,
+            "8382",
+            json!({"action":"wait","note":"Which format?","options":["JSON","TOML"],"multiple":false}),
+        );
+        let db = &mut s.db;
         let stale_ans = run_order_plan(
             db,
             "c5-ans-stale",
@@ -9386,28 +9383,13 @@ mod tests {
         assert_eq!(hq_dup["reason"], "question_already_answered");
 
         // O03 `accept` & O04 `rework`: submit sub1, replace submission before old rework approval -> `replaced` with `version_changed`!
-        {
-            let tx = db.transaction().unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({"action": "start", "id": sub1_id, "version": ver, "request_id": "sub1-start-2"}),
-                None,
-            )
-            .unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({"action": "submit", "id": sub1_id, "version": ver, "request_id": "sub1-sub-1", "evidence": "draft-v1"}),
-                None,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-        }
+        run_member(
+            &mut s,
+            &sub1_id,
+            "8382",
+            json!({"action":"submit","evidence":"draft-v1"}),
+        );
+        let db = &mut s.db;
         let mut t_rw = message(db, "c5-rw-stale");
         t_rw["text"] = json!("把 SUB-ONE 退回返工补充边界测试");
         begin(db, &t_rw).unwrap();
@@ -9437,26 +9419,15 @@ mod tests {
                 None,
             )
             .unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({"action": "start", "id": sub1_id, "version": ver, "request_id": "sub1-start-3"}),
-                None,
-            )
-            .unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({"action": "submit", "id": sub1_id, "version": ver, "request_id": "sub1-sub-2", "evidence": "draft-v2"}),
-                None,
-            )
-            .unwrap();
             tx.commit().unwrap();
         }
+        run_member(
+            &mut s,
+            &sub1_id,
+            "8382",
+            json!({"action":"submit","evidence":"draft-v2"}),
+        );
+        let db = &mut s.db;
         requests::decide(
             db,
             &json!({"id": rw_prop["request"], "revision": rw_prop["revision"], "decision": "approve"}),
@@ -9514,26 +9485,15 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        run_member(
+            &mut s,
+            &sub2_id,
+            "8383",
+            json!({"action":"submit","evidence":"done"}),
+        );
+        let db = &mut s.db;
         {
             let tx = db.transaction().unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8383",
-                &json!({"action": "start", "id": sub2_id, "version": ver, "request_id": "sub2-st"}),
-                None,
-            )
-            .unwrap();
-            let ver = Board::load(&tx, &p_alpha).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8383",
-                &json!({"action": "submit", "id": sub2_id, "version": ver, "request_id": "sub2-sub", "evidence": "done"}),
-                None,
-            )
-            .unwrap();
             let ver = Board::load(&tx, &p_alpha).unwrap().version;
             Store::work_tx(
                 &tx,
@@ -9664,7 +9624,7 @@ mod tests {
     }
 
     #[test]
-    fn c6_scheduling_grants_scope_and_integration_retry() {
+    fn c6_dispatch_scope_and_integration_retry() {
         let mut s = store();
         team(&mut s, "alpha");
         // Create idle unmanaged project `idle_proj` and resident project `res_proj`.
@@ -9838,7 +9798,7 @@ mod tests {
             &json!({"action": "personal.request", "id": auto_prop["request"]}),
         )
         .unwrap();
-        assert_eq!(auto_card["envelope"]["cost_bound"]["paid_runs"], true);
+        assert!(requests::plans::may_start_work(&auto_card["effect"]));
         assert_eq!(auto_card["effect"]["claimable_orders_total"], 2);
         finish(
             db,
@@ -9862,168 +9822,36 @@ mod tests {
             assert_eq!(out.value["result"]["automatic"], true);
         }
 
-        // O15 `grant_pause` pauses automatic queue via `grant.pause` (`paused_queue`, `automatic=false`).
-        let pause_done = run_order_plan(
-            db,
-            "c6-grant-pause",
-            "暂停 alpha 的自动调度",
-            json!({"action": "grant_pause", "project": "alpha", "order": root_id}),
-        );
-        assert_eq!(pause_done["state"], "done");
-        assert_eq!(pause_done["result"]["automatic"], false);
-        assert_eq!(pause_done["result"]["grant_state"], "paused_queue");
-
-        // Issue a single-goal grant on `root_id`, inspect via `chat_lookup(view="grants")`, verify `automatic(true)` blocked, then `grant_stop`!
         let alpha_uid = knowledge::uid(db, "alpha").unwrap();
-        let grant_id = {
-            let tx = db.transaction().unwrap();
-            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
-            let mut b = Board::load(&tx, &p).unwrap();
-            let prev = grants::request(
-                &tx,
-                &p,
-                &mut b,
-                &json!({
-                    "action": "grant.preview",
-                    "expected_instance": alpha_uid,
-                    "goal": root_id,
-                    "max_calls": 6,
-                    "deadline_ms": now_ms() + 600_000,
-                    "children": "scope",
-                    "meetings": false
-                }),
-            )
-            .unwrap()
-            .value;
-            let applied = grants::request(
-                &tx,
-                &p,
-                &mut b,
-                &json!({
-                    "action": "grant.apply",
-                    "expected_instance": alpha_uid,
-                    "goal": root_id,
-                    "max_calls": 6,
-                    "deadline_ms": prev["deadline_ms"],
-                    "children": "scope",
-                    "meetings": false,
-                    "review_id": prev["review_id"],
-                    "request_id": "c6-grant-apply"
-                }),
-            )
-            .unwrap()
-            .value;
-            tx.commit().unwrap();
-            applied["grant_id"].as_str().unwrap().to_owned()
-        };
-
-        // `chat_lookup(view="grants")` prompts scoped permission once and returns grant details.
-        reviewed_begin(db, &message(db, "c6-lookup-grants")).unwrap();
-        launch_round(db, "c6-lookup-grants", Some(0)).unwrap();
-        let gl1 = requests::tool(
+        let pause = run_order_plan(
             db,
-            &json!({"request_id": "c6-lookup-grants", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "grants"}}),
-        )
-        .unwrap();
-        assert_eq!(gl1["state"], "waiting");
-        finish(
-            db,
-            &json!({"request_id": "c6-lookup-grants", "attempt": 1, "reason": "service_interrupted"}),
-        )
-        .unwrap();
-        let gl_dec = requests::decide(
-            db,
-            &json!({"id": gl1["request"], "revision": 1, "decision": "once"}),
-        )
-        .unwrap();
-        let gl_cont = &gl_dec["resume"]["continuation"];
-        assert_eq!(gl_cont["topic"], "grants");
-        assert_eq!(gl_cont["total"], 1);
-        assert_eq!(gl_cont["items"][0]["grant_id"], grant_id);
-        assert_eq!(gl_cont["items"][0]["remaining"], 6);
-        launch_round(db, "c6-lookup-grants", Some(1)).unwrap();
-        let gl_dup = requests::tool(
-            db,
-            &json!({"request_id": "c6-lookup-grants", "actor": actor, "attempt": 2, "tool": "chat_lookup", "args": {"project": "alpha", "view": "grants"}}),
-        )
-        .unwrap();
-        assert_eq!(gl_dup["reused"], true);
-        finish(
-            db,
-            &json!({"request_id": "c6-lookup-grants", "attempt": 2, "text": "grants checked"}),
-        )
-        .unwrap();
-
-        let auto_blocked = run_order_plan(
-            db,
-            "c6-auto-blocked",
-            "在单目标授权有效时开启自动执行",
-            json!({"action": "automatic", "project": "alpha", "automatic": true}),
+            "c6-pause",
+            "暂停 alpha 调度",
+            json!({"action":"automatic","project":"alpha","automatic":false}),
         );
-        assert_eq!(auto_blocked["state"], "unavailable");
-        assert_eq!(auto_blocked["reason"], "active_goal_grant_stop_first");
-
-        let stop_done = run_order_plan(
+        assert_eq!(pause["result"]["automatic"], false);
+        let resumed = run_order_plan(
             db,
-            "c6-grant-stop",
-            "停止当前单目标运行授权",
-            json!({"action": "grant_stop", "project": "alpha", "grant_id": grant_id}),
+            "c6-resume",
+            "恢复 alpha 调度",
+            json!({"action":"automatic","project":"alpha","automatic":true}),
         );
-        assert_eq!(stop_done["state"], "done");
-        assert_eq!(stop_done["result"]["grant_state"], "revoked");
-
-        let stop_again = run_order_plan(
-            db,
-            "c6-grant-stop-again",
-            "再次停止已撤销的授权",
-            json!({"action": "grant_stop", "project": "alpha", "grant_id": grant_id}),
-        );
-        assert_eq!(stop_again["state"], "unavailable");
-        assert_eq!(stop_again["reason"], "inactive_goal_grant");
+        assert_eq!(resumed["result"]["automatic"], true);
 
         // O19 `scope_decide`: start `sub_id`, record a pending `scope.request` expanding write_paths to `tests/c6.rs` (extends root goal).
-        let scope_id = {
-            let tx = db.transaction().unwrap();
-            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
-            let ver = Board::load(&tx, &p).unwrap().version;
-            Store::work_tx(
-                &tx,
-                "alpha",
-                "8382",
-                &json!({"action": "start", "id": sub_id, "version": ver, "request_id": "c6-sub-st"}),
-                None,
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms) VALUES('run-c6-1','alpha','8382',?1,100,200)",
-                [&sub_id],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO run_environments(run,claim,host) VALUES('run-c6-1','{}','{}')",
-                [],
-            )
-            .unwrap();
-            let mut b = Board::load(&tx, &p).unwrap();
-            scope::request(
-                &tx,
-                &p,
-                &mut b,
-                "8382",
-                &sub_id,
-                "run-c6-1",
-                &json!({"write_paths": ["tests/c6.rs"], "reason": "add integration test"}),
-            )
-            .unwrap();
-            let sid = b.orders[b.index(&sub_id).unwrap()].scope_request["scope_id"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            b.version += 1;
-            b.save(&tx, "alpha").unwrap();
-            tx.commit().unwrap();
-            sid
-        };
+        run_member(
+            &mut s,
+            &sub_id,
+            "8382",
+            json!({"action":"scope.request","write_paths":["tests/c6.rs"],"reason":"add integration test"}),
+        );
+        let db = &mut s.db;
+        let p = Store::query_project(db, "alpha").unwrap().unwrap();
+        let b = Board::load(db, &p).unwrap();
+        let scope_id = b.orders[b.index(&sub_id).unwrap()].scope_request["scope_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
 
         let stale_sc = run_order_plan(
             db,
@@ -10135,8 +9963,7 @@ mod tests {
         assert_eq!(int_dup["reason"], "integration_not_failed");
 
         // Regression 1 (Codex P2): accepting a submitted child subtask while `automatic == true`
-        // (or while an active single-goal grant covers the parent goal) sets `paid_runs == true`
-        // and records `active_goal_grant` because `Board::apply` calls `wake_parent`.
+        // Waking a dispatched parent can immediately make it eligible for a new claim.
         {
             let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
             let mut b_cur = Board::load(db, &p_cur).unwrap();
@@ -10147,14 +9974,14 @@ mod tests {
             b_cur.version += 1;
             b_cur.save(db, "alpha").unwrap();
         }
-        let mut t_acc_cost = message(db, "c6-accept-cost");
-        t_acc_cost["text"] = json!("验收子单 C6-SUB");
-        reviewed_begin(db, &t_acc_cost).unwrap();
-        launch_round(db, "c6-accept-cost", Some(0)).unwrap();
+        let mut t_acc_wake = message(db, "c6-accept-wake");
+        t_acc_wake["text"] = json!("验收子单 C6-SUB");
+        reviewed_begin(db, &t_acc_wake).unwrap();
+        launch_round(db, "c6-accept-wake", Some(0)).unwrap();
         let acc_prop = requests::tool(
             db,
             &json!({
-                "request_id": "c6-accept-cost",
+                "request_id": "c6-accept-wake",
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_order",
@@ -10169,138 +9996,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(acc_card["effect"]["impact"]["wakes_parent"], true);
-        assert_eq!(acc_card["envelope"]["cost_bound"]["paid_runs"], true);
+        assert!(requests::plans::may_start_work(&acc_card["effect"]));
         finish(
             db,
-            &json!({"request_id": "c6-accept-cost", "attempt": 1, "reason": "service_interrupted"}),
+            &json!({"request_id": "c6-accept-wake", "attempt": 1, "reason": "service_interrupted"}),
         )
         .unwrap();
         requests::decide(
             db,
             &json!({"id": acc_prop["request"], "revision": acc_prop["revision"], "decision": "deny"}),
-        )
-        .unwrap();
-
-        // Regression 2 (Codex P2): `chat_lookup(view="grants")` preserves upstream pagination
-        // beyond 20 historical grants (e.g. 25 grants -> 12 + 12 + 1 = 25 across 3 chat pages).
-        {
-            let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
-            let mut b_cur = Board::load(db, &p_cur).unwrap();
-            b_cur.automatic = false;
-            b_cur.version += 1;
-            b_cur.save(db, "alpha").unwrap();
-
-            for idx in 1..=24 {
-                let tx = db.transaction().unwrap();
-                let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
-                let mut b_tx = Board::load(&tx, &p_tx).unwrap();
-                let dl = now_ms() + 600_000 + idx;
-                let prev = grants::request(
-                    &tx,
-                    &p_tx,
-                    &mut b_tx,
-                    &json!({
-                        "action": "grant.preview",
-                        "expected_instance": alpha_uid,
-                        "goal": root_id,
-                        "max_calls": 2,
-                        "deadline_ms": dl,
-                        "children": "none",
-                        "meetings": false
-                    }),
-                )
-                .unwrap()
-                .value;
-                let applied = grants::request(
-                    &tx,
-                    &p_tx,
-                    &mut b_tx,
-                    &json!({
-                        "action": "grant.apply",
-                        "expected_instance": alpha_uid,
-                        "goal": root_id,
-                        "max_calls": 2,
-                        "deadline_ms": dl,
-                        "children": "none",
-                        "meetings": false,
-                        "review_id": prev["review_id"],
-                        "request_id": format!("c6-hist-grant-{idx}")
-                    }),
-                )
-                .unwrap()
-                .value;
-                grants::request(
-                    &tx,
-                    &p_tx,
-                    &mut b_tx,
-                    &json!({
-                        "action": "grant.stop",
-                        "expected_instance": alpha_uid,
-                        "grant_id": applied["grant_id"],
-                        "request_id": format!("c6-hist-stop-{idx}")
-                    }),
-                )
-                .unwrap();
-                tx.commit().unwrap();
-            }
-        }
-
-        reviewed_begin(db, &message(db, "c6-grants-25")).unwrap();
-        launch_round(db, "c6-grants-25", Some(0)).unwrap();
-        let gp1_wait = requests::tool(
-            db,
-            &json!({"request_id": "c6-grants-25", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "grants"}}),
-        )
-        .unwrap();
-        finish(
-            db,
-            &json!({"request_id": "c6-grants-25", "attempt": 1, "reason": "service_interrupted"}),
-        )
-        .unwrap();
-        let gp1_dec = requests::decide(
-            db,
-            &json!({"id": gp1_wait["request"], "revision": 1, "decision": "session"}),
-        )
-        .unwrap();
-        let gp1 = &gp1_dec["resume"]["continuation"];
-        assert_eq!(gp1["total"], 25);
-        assert_eq!(gp1["shown"], 12);
-        assert!(gp1["cursor"].is_object());
-
-        launch_round(db, "c6-grants-25", Some(1)).unwrap();
-        let gp2 = requests::tool(
-            db,
-            &json!({
-                "request_id": "c6-grants-25",
-                "actor": actor,
-                "attempt": 2,
-                "tool": "chat_lookup",
-                "args": {"project": "alpha", "view": "grants", "cursor": gp1["cursor"]}
-            }),
-        )
-        .unwrap();
-        assert_eq!(gp2["total"], 25);
-        assert_eq!(gp2["shown"], 12);
-        assert!(gp2["cursor"].is_object());
-
-        let gp3 = requests::tool(
-            db,
-            &json!({
-                "request_id": "c6-grants-25",
-                "actor": actor,
-                "attempt": 2,
-                "tool": "chat_lookup",
-                "args": {"project": "alpha", "view": "grants", "cursor": gp2["cursor"]}
-            }),
-        )
-        .unwrap();
-        assert_eq!(gp3["total"], 25);
-        assert_eq!(gp3["shown"], 1);
-        assert!(gp3["cursor"].is_null());
-        assert_eq!(gp3["items"][0]["grant_id"], grant_id);
-        finish(
-            db,
-            &json!({"request_id": "c6-grants-25", "attempt": 2, "text": "all 25 grants paged"}),
         )
         .unwrap();
 
@@ -10329,8 +10033,7 @@ mod tests {
             assert_eq!(out["blocked_by_intent"], true, "case {idx}: {out}");
         }
 
-        // Regression 4 (Codex P2): `integration_retry` includes `impact.active_goal_grant` and
-        // sets `cost_bound.paid_runs == true` when `automatic == false` and a single-goal grant is active!
+        // Integration retry still tracks its dispatched root when the previous default is off.
         {
             db.execute(
                 "UPDATE snapshot_compositions SET state='failed', detail='{\"reason\":\"worker_interrupted\"}' WHERE id='COMP-C6-1'",
@@ -10354,54 +10057,15 @@ mod tests {
                 [r_ver as i64],
             )
             .unwrap();
-
-            let tx = db.transaction().unwrap();
-            let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
-            let mut b_tx = Board::load(&tx, &p_tx).unwrap();
-            let dl = now_ms() + 900_000;
-            let prev = grants::request(
-                &tx,
-                &p_tx,
-                &mut b_tx,
-                &json!({
-                    "action": "grant.preview",
-                    "expected_instance": alpha_uid,
-                    "goal": root_id,
-                    "max_calls": 3,
-                    "deadline_ms": dl,
-                    "children": "scope",
-                    "meetings": false
-                }),
-            )
-            .unwrap()
-            .value;
-            grants::request(
-                &tx,
-                &p_tx,
-                &mut b_tx,
-                &json!({
-                    "action": "grant.apply",
-                    "expected_instance": alpha_uid,
-                    "goal": root_id,
-                    "max_calls": 3,
-                    "deadline_ms": dl,
-                    "children": "scope",
-                    "meetings": false,
-                    "review_id": prev["review_id"],
-                    "request_id": "c6-int-grant-active"
-                }),
-            )
-            .unwrap();
-            tx.commit().unwrap();
         }
-        let mut t_int_cost = message(db, "c6-int-cost");
-        t_int_cost["text"] = json!("重试失败集成 COMP-C6-1");
-        reviewed_begin(db, &t_int_cost).unwrap();
-        launch_round(db, "c6-int-cost", Some(0)).unwrap();
+        let mut t_int_wake = message(db, "c6-int-wake");
+        t_int_wake["text"] = json!("重试失败集成 COMP-C6-1");
+        reviewed_begin(db, &t_int_wake).unwrap();
+        launch_round(db, "c6-int-wake", Some(0)).unwrap();
         let int_prop = requests::tool(
             db,
             &json!({
-                "request_id": "c6-int-cost",
+                "request_id": "c6-int-wake",
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_order",
@@ -10415,11 +10079,11 @@ mod tests {
             &json!({"action": "personal.request", "id": int_prop["request"]}),
         )
         .unwrap();
-        assert!(int_card["effect"]["impact"]["active_goal_grant"].is_object());
-        assert_eq!(int_card["envelope"]["cost_bound"]["paid_runs"], true);
+        assert!(int_card["effect"]["impact"]["active_dispatch"].is_object());
+        assert!(requests::plans::may_start_work(&int_card["effect"]));
         finish(
             db,
-            &json!({"request_id": "c6-int-cost", "attempt": 1, "reason": "service_interrupted"}),
+            &json!({"request_id": "c6-int-wake", "attempt": 1, "reason": "service_interrupted"}),
         )
         .unwrap();
         requests::decide(
@@ -10452,7 +10116,7 @@ mod tests {
         );
 
         // Regression 6 (Codex P2): `cancel` and `clear_queue` on a child subtask whose parent
-        // survives under an active goal grant (or `automatic == true`) account for `paid_runs == true`!
+        // survives under an active goal grant (or `automatic == true`) account for `may_start_work == true`!
         {
             let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
             let mut b_cur = Board::load(db, &p_cur).unwrap();
@@ -10468,7 +10132,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let tid = format!("c6-cancel-wake-cost-{idx}");
+            let tid = format!("c6-cancel-wake-{idx}");
             let mut t_c = message(db, &tid);
             t_c["text"] = json!("取消子单 C6-SUB");
             reviewed_begin(db, &t_c).unwrap();
@@ -10484,8 +10148,8 @@ mod tests {
                 &json!({"action": "personal.request", "id": c_prop["request"]}),
             )
             .unwrap();
-            assert_eq!(
-                c_card["envelope"]["cost_bound"]["paid_runs"], true,
+            assert!(
+                requests::plans::may_start_work(&c_card["effect"]),
                 "case {idx}"
             );
             finish(
@@ -10501,7 +10165,7 @@ mod tests {
         }
 
         // Regression 7 (Codex P2): creating a `draft=true` child subtask (or registering a `dispatch="register"`
-        // draft goal) on an automatically scheduled / goal-granted project has `paid_runs == false`
+        // draft goal) on an automatically scheduled / goal-granted project has `may_start_work == false`
         // and is permitted under an explicit execution hold ("先别开工")!
         {
             let p_cur = Store::query_project(db, "alpha").unwrap().unwrap();
@@ -10542,7 +10206,7 @@ mod tests {
                 &json!({"action": "personal.request", "id": draft_prop["request"]}),
             )
             .unwrap();
-            assert_eq!(draft_card["envelope"]["cost_bound"]["paid_runs"], false);
+            assert!(!requests::plans::may_start_work(&draft_card["effect"]));
             finish(
                 db,
                 &json!({"request_id": "c6-draft-sub-under-hold", "attempt": 1, "reason": "service_interrupted"}),
@@ -10555,9 +10219,7 @@ mod tests {
             .unwrap();
         }
 
-        // Regression 8 (Codex P2): when `clear_queue` wakes >16 surviving parents (`PREVIEW_IMPACT_CAP = 16`)
-        // and the actively granted goal sorts beyond the first 16 entries in `woken_parents`,
-        // `wakes_granted_parent` and `cost_bound.paid_runs` are still `true`!
+        // A truncated preview must account for every dispatched parent it wakes.
         {
             let mut batch_children = vec![sub_id.clone()];
             let mut extra_root_ids = Vec::new();
@@ -10572,7 +10234,7 @@ mod tests {
                         "action": "create",
                         "version": Board::load(&tx, &p_tx).unwrap().version,
                         "request_id": format!("c6-extra-root-{idx}"),
-                        "outcome": format!("EXTRA-ROOT-{idx}"),
+                        "outcome": format!("EXTRA-ROOT-{idx}"),"dispatch_intent":"execute",
                         "scope": format!("extra/r{idx}"),
                         "acceptance": "ok"
                     }),
@@ -10613,70 +10275,7 @@ mod tests {
             let mut all_woken_roots = extra_root_ids;
             all_woken_roots.push(root_id.clone());
             all_woken_roots.sort();
-            let tail_granted_root = all_woken_roots.last().unwrap().clone();
-
-            {
-                let tx = db.transaction().unwrap();
-                let p_tx = Store::query_project(&tx, "alpha").unwrap().unwrap();
-                let mut b_tx = Board::load(&tx, &p_tx).unwrap();
-                if let Some(open_id) = tx
-                    .query_row(
-                        "SELECT id FROM goal_grants WHERE uid=?1 AND state='active'",
-                        [&alpha_uid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-                    .unwrap()
-                {
-                    grants::request(
-                        &tx,
-                        &p_tx,
-                        &mut b_tx,
-                        &json!({
-                            "action": "grant.stop",
-                            "expected_instance": alpha_uid,
-                            "grant_id": open_id,
-                            "request_id": "c6-stop-before-tail"
-                        }),
-                    )
-                    .unwrap();
-                }
-                let dl = now_ms() + 900_000;
-                let prev = grants::request(
-                    &tx,
-                    &p_tx,
-                    &mut b_tx,
-                    &json!({
-                        "action": "grant.preview",
-                        "expected_instance": alpha_uid,
-                        "goal": tail_granted_root,
-                        "max_calls": 3,
-                        "deadline_ms": dl,
-                        "children": "scope",
-                        "meetings": false
-                    }),
-                )
-                .unwrap()
-                .value;
-                grants::request(
-                    &tx,
-                    &p_tx,
-                    &mut b_tx,
-                    &json!({
-                        "action": "grant.apply",
-                        "expected_instance": alpha_uid,
-                        "goal": tail_granted_root,
-                        "max_calls": 3,
-                        "deadline_ms": dl,
-                        "children": "scope",
-                        "meetings": false,
-                        "review_id": prev["review_id"],
-                        "request_id": "c6-tail-grant-apply"
-                    }),
-                )
-                .unwrap();
-                tx.commit().unwrap();
-            }
+            let tail_root = all_woken_roots.last().unwrap().clone();
 
             let mut t_tail = message(db, "c6-clear-19-woken");
             t_tail["text"] = json!("批量取消这 19 张子单");
@@ -10708,9 +10307,12 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|w| w["id"] == tail_granted_root));
-            assert_eq!(tail_card["effect"]["impact"]["wakes_granted_parent"], true);
-            assert_eq!(tail_card["envelope"]["cost_bound"]["paid_runs"], true);
+                .any(|w| w["id"] == tail_root));
+            assert_eq!(
+                tail_card["effect"]["impact"]["wakes_dispatched_parent"],
+                true
+            );
+            assert!(requests::plans::may_start_work(&tail_card["effect"]));
             finish(
                 db,
                 &json!({"request_id": "c6-clear-19-woken", "attempt": 1, "reason": "service_interrupted"}),
@@ -11666,7 +11268,7 @@ mod tests {
         // 12. Round-7 Codex P1 regression:
         //     `profile_enable` on a disabled profile referenced by a project with `automatic == false`
         //     but an active goal grant blocks under `turn_holds_execution` ("先别开工") and reports
-        //     `cost_bound.paid_runs == true` in its approval envelope when proposed normally.
+        //     `may_start_work == true` in its approval envelope when proposed normally.
         {
             let p_tx = Store::query_project(&s.db, "alpha").unwrap().unwrap();
             let mut b_tx = Board::load(&s.db, &p_tx).unwrap();
@@ -11690,19 +11292,17 @@ mod tests {
         }
         let goal_prop = run_tool(
             &mut s,
-            "m67-seed-granted-goal",
-            "给 alpha 建目标并授权运行：核对单目标授权守卫",
+            "m67-seed-dispatch",
+            "给 alpha 派发目标并核对执行约束",
             "chat_goal",
             json!({
                 "action": "create",
                 "project": "alpha",
-                "outcome": "Verify goal grant guard",
-                "scope": "grant-hold-goal",
+                "outcome": "Verify dispatch guard",
+                "scope": "dispatch-hold-goal",
                 "acceptance": "checked",
                 "verification": "unit test",
-                "dispatch": "run",
-                "max_calls": 4,
-                "minutes": 30
+                "dispatch": "execute"
             }),
         );
         assert_eq!(goal_prop["state"], "waiting", "{goal_prop}");
@@ -11736,7 +11336,7 @@ mod tests {
         .unwrap();
         let enable_held = run_tool(
             &mut s,
-            "m67-enable-blocked-by-goal-grant-hold",
+            "m67-enable-blocked-by-dispatch-hold",
             "把 BaseP1 重新启用，但先别开工",
             "chat_model_config",
             json!({
@@ -11752,7 +11352,7 @@ mod tests {
 
         let enable_ok = run_tool(
             &mut s,
-            "m67-enable-with-goal-grant-envelope",
+            "m67-enable-with-dispatch",
             "现在把 BaseP1 重新启用",
             "chat_model_config",
             json!({
@@ -11766,13 +11366,12 @@ mod tests {
             &json!({"action": "personal.request", "id": enable_ok["request"]}),
         )
         .unwrap();
-        assert_eq!(
-            enable_card["envelope"]["cost_bound"]["paid_runs"],
-            json!(true),
+        assert!(
+            requests::plans::may_start_work(&enable_card["effect"]),
             "{enable_card}"
         );
         assert_eq!(
-            enable_card["effect"]["execution_impact"]["may_trigger_paid_runs"],
+            enable_card["effect"]["execution_impact"]["may_start_work"],
             json!(true)
         );
         requests::decide(
@@ -12037,7 +11636,7 @@ mod tests {
         assert_eq!(create_plan["state"], "waiting", "{create_plan}");
         let create_req = requests::get(&s.db, create_plan["request"].as_str().unwrap()).unwrap();
         assert_eq!(create_req["effect"]["workspace_mode"], "managed_empty");
-        assert_eq!(create_req["envelope"]["cost_bound"]["paid_runs"], false);
+        assert!(!requests::plans::may_start_work(&create_req["effect"]));
         finish(
             &s.db,
             &json!({"request_id": "m68-e1-empty-create", "attempt": 1, "reason": "service_interrupted"}),
@@ -15714,7 +15313,7 @@ mod tests {
             out.value
         };
 
-        // 1. `chat_message` negative guards: self, own secretary, paid-reply hold, contrast negation!
+        // 1. `chat_message` negative guards: self, own secretary, reply hold, contrast negation!
         open_turn(&s.db, "e4-msg-self", "发私信给 0 号");
         let self_res = requests::tool(
             &s.db,
@@ -15759,13 +15358,13 @@ mod tests {
 
         open_turn(
             &s.db,
-            "e4-msg-hold-paid",
-            "给 Dev Zhou 发私信提醒看单，仅投递，不要付费回复",
+            "e4-msg-hold-reply",
+            "给 Dev Zhou 发私信提醒看单，仅投递，不要回复",
         );
-        let paid_blocked = requests::tool(
+        let reply_blocked = requests::tool(
             &s.db,
             &json!({
-                "request_id": "e4-msg-hold-paid",
+                "request_id": "e4-msg-hold-reply",
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_message",
@@ -15774,11 +15373,11 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(paid_blocked["state"], "blocked_by_turn_intent");
+        assert_eq!(reply_blocked["state"], "blocked_by_turn_intent");
         let delivery_only_ok = requests::tool(
             &s.db,
             &json!({
-                "request_id": "e4-msg-hold-paid",
+                "request_id": "e4-msg-hold-reply",
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_message",
@@ -15790,7 +15389,7 @@ mod tests {
         assert_eq!(delivery_only_ok["state"], "waiting");
         finish(
             &s.db,
-            &json!({"request_id": "e4-msg-hold-paid", "attempt": 1, "reason": "service_interrupted"}),
+            &json!({"request_id": "e4-msg-hold-reply", "attempt": 1, "reason": "service_interrupted"}),
         )
         .unwrap();
         requests::decide(
@@ -15928,9 +15527,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        // Zero standing `direct_permissions` rows created (`O49`)!
+        // Zero standing `direct_reply_scopes` rows created (`O49`)!
         let standing_policies: i64 =
-            s.db.query_row("SELECT count(*) FROM direct_permissions", [], |r| r.get(0))
+            s.db.query_row("SELECT count(*) FROM direct_reply_scopes", [], |r| r.get(0))
                 .unwrap();
         assert_eq!(standing_policies, 0);
 
@@ -16048,8 +15647,8 @@ mod tests {
             assert_eq!(no_h["state"], "unavailable");
             assert_eq!(no_h["reason"], "recipient_harness_unavailable");
 
-            // Delivery-only multiline message (`immediate: false`) succeeds and inserts `chat_inquiries(deadline=0)`
-            // so even an active standing `direct_permissions` policy cannot schedule a paid reply!
+            // A message explicitly marked for delivery only is excluded
+            // from standing reply permissions for the same recipient.
             let zhou_contact = address::person(&s.db, "7502").unwrap();
             let pol_prev = s
                 .direct_messages(
@@ -16072,7 +15671,6 @@ mod tests {
                     "project": "alpha",
                     "scope": pol_prev["scope"],
                     "version": pol_prev["version"],
-                    "budget": 3,
                     "seconds": 600,
                     "request_id": "e4-zhou-standing-pol"
                 }),
@@ -16120,7 +15718,7 @@ mod tests {
             let scheduled = direct::dialogue::next(&s.db, None).unwrap();
             assert!(
                 scheduled.is_null(),
-                "delivery-only chat_message must never consume standing direct_permissions: {scheduled}"
+                "delivery-only chat_message must never consume standing direct_reply_scopes: {scheduled}"
             );
             let cur_pol_ver = pol_prev["version"].as_i64().unwrap() + 1;
             s.direct_messages(
@@ -16518,7 +16116,7 @@ mod tests {
         assert_eq!(speak_rec["result"]["meeting"], mtg_2);
 
         // Propose `takeover` on `mtg_2` while `automatic` is temporarily enabled so releasing `root_goal`
-        // reports `eligible == true` and `cost_bound.paid_runs == true`, then concurrently `amend` `mtg_2`'s
+        // reports `eligible == true` and `may_start_work == true`, then concurrently `amend` `mtg_2`'s
         // question before approval so the stale `takeover` is replaced (`state == "replaced"`):
         work_write(&mut s, "alpha", json!({"action": "automatic", "on": true}));
         open_turn(
@@ -16549,7 +16147,7 @@ mod tests {
         let take_req_1 = take_plan["request"].as_str().unwrap().to_owned();
         let take_req_1_doc = requests::get(&s.db, &take_req_1).unwrap();
         assert_eq!(take_req_1_doc["effect"]["review"]["eligible"], true);
-        assert_eq!(take_req_1_doc["envelope"]["cost_bound"]["paid_runs"], true);
+        assert!(requests::plans::may_start_work(&take_req_1_doc["effect"]));
         work_write(&mut s, "alpha", json!({"action": "automatic", "on": false}));
 
         // Concurrently amend `mtg_2`'s question via user-0 work API:

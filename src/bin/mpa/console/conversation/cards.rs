@@ -16,7 +16,37 @@ pub(in crate::console) fn label(code: &str) -> &str {
         "user_review" => tr("Awaiting your review", "待用户验收"),
         "leader_review" => tr("Awaiting leader review", "待负责人审核"),
         "unverified" => tr("Status unverified", "状态待核实"),
-        "automatic_off" => tr("Auto-run off", "自动执行关闭"),
+        "project_stopped" => tr("New claims paused", "项目已停止领取"),
+        "historical_hold" => tr("Old order held for review", "旧工单暂缓"),
+        "pending_reconciliation" => tr("Receipt unknown", "原回执待核对"),
+        "write_conflict" => tr("Overlapping writes", "写入范围冲突"),
+        "verification_requires_coordination" => {
+            tr("Independent reviewer required", "缺少独立验证人")
+        }
+        "reconcile" => tr(
+            "Check the original attempt and its effects",
+            "核对原尝试、回执和已发生的操作",
+        ),
+        "review_history" => tr(
+            "Check this order before resuming it",
+            "核对该旧工单后单独恢复",
+        ),
+        "resume_project" => tr("Resume new claims for this project", "恢复本项目的新领取"),
+        "release_hold" => tr("Release this order's hold", "解除这张工单的暂缓"),
+        "check_parent" => tr("Check the parent order's locks", "核对上级工单的锁定原因"),
+        "appoint_leader" => tr("Choose a project leader", "为项目指定负责人"),
+        "restore_executor" => tr(
+            "Restore the host and model connection",
+            "恢复宿主与模型连接",
+        ),
+        "wait_for_resource" => tr("Starts when the resource is free", "资源释放后自动领取"),
+        "review_queue" => tr("Review queued work", "核对待执行任务"),
+        "host_unavailable" => tr("Host not installed", "宿主未安装"),
+        "write_permission_changed" => tr("Project permission changed", "工程权限已变更"),
+        "check_permission" => tr(
+            "Check the permitted paths for this order",
+            "核对工单的可写路径",
+        ),
         "executor_off" => tr("Executor disabled", "执行器关闭"),
         "owner_busy" => tr("Owner busy", "负责人占用中"),
         "project_paused" => tr("Project paused", "项目暂停"),
@@ -76,11 +106,23 @@ fn progress_with_owner(v: &Value, owner: &str) -> String {
         tr("subtasks accepted", "子单已验收")
     );
     for blocker in items(&v["blockers"]) {
-        out.push_str(&format!(" · {}", label(text(blocker))));
+        out.push_str(&format!(
+            " · {}",
+            crate::console::work::reason(text(blocker))
+        ));
+    }
+    let actor = text(&v["actor"]);
+    if !actor.is_empty() {
+        let who = if actor.bytes().all(|c| c.is_ascii_digit()) {
+            format!("#{actor}")
+        } else {
+            crate::console::work::label(actor).to_owned()
+        };
+        out.push_str(&format!(" · {} {who}", tr("Next up", "待处理人")));
     }
     out.push_str(&format!(
         "\n{}  {}",
-        label(text(&v["next"])),
+        crate::console::work::label(text(&v["next"])),
         time_label(v["updated_ms"].as_i64().unwrap_or_default())
     ));
     out
@@ -92,8 +134,8 @@ pub(super) fn detail(v: &Value) -> String {
     let scope = if c["action"] == "automatic" {
         if c["on"] == true {
             tr(
-                "Enable the entire project queue. Other ready work can start too.",
-                "开启整个项目队列。其他就绪任务也可能开始执行。",
+                "Resume new claims. Drafts and orders on hold stay locked.",
+                "恢复新领取。草稿和暂缓的工单继续保持锁定。",
             )
         } else {
             tr(
@@ -101,21 +143,18 @@ pub(super) fn detail(v: &Value) -> String {
                 "暂停新领取。已经开始的工作继续。",
             )
         }
-    } else if c["mode"] == "resident" {
+    } else if c["mode"] == "resident" && c["may_start"] == true {
         tr(
             "Resident team. Confirmation can notify the owner and start work immediately.",
             "常驻团队。确认后可能立即通知负责人并开始工作。",
         )
-    } else if c["automatic"] == true {
+    } else if c["may_start"] == true {
         tr(
-            "After confirmation, this project can claim work immediately.",
-            "确认后本项目可以立即领取。",
+            "After confirmation, this order can be claimed.",
+            "确认后这张工单可被领取。",
         )
     } else {
-        tr(
-            "Auto-run off. New orders stay queued.",
-            "自动执行关闭。新建的工单将保持排队。",
-        )
+        tr("No new claims for this order.", "暂不领取这张工单。")
     };
     let mut lines = vec![
         format!(
@@ -127,9 +166,6 @@ pub(super) fn detail(v: &Value) -> String {
         ),
         format!("{} · {} {}", scope, c["queued"], tr("ready", "张就绪")),
     ];
-    if c["may_charge"] == true {
-        lines.push(tr("Model charges may apply.", "模型调用可能产生费用。").into());
-    }
     if c["executor"] == false {
         lines.push(label("executor_off").into());
     }
@@ -378,7 +414,7 @@ impl App {
                 "order_version",
                 "scope",
                 "acceptance",
-                "may_charge",
+                "may_start",
             ] {
                 let before = &old["card"][k];
                 let after = &new["card"][k];

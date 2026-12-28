@@ -123,8 +123,8 @@ def verify_project(lab, old, ctx):
     b = lab.board()
     assert b["instance"] == uid and b["leader"] == LEAD and b["seats"] == original["seats"]
     for before, after in zip(original["orders"], b["orders"], strict=True):
-        assert after["assistant_limit"] == 0
-        expected = dict(before, assistant_limit=0)
+        assert "assistant_limit" not in after
+        expected = dict(before)
         if before["state"] == "WAITING" and before["note"]:
             q, = after["questions"]
             assert q["id"] == after["question_id"] and q["question"] == before["note"]
@@ -221,7 +221,7 @@ def exercise(lab, old, stack, version="0.4.0"):
     for _ in range(2):
         assert lab.cli("agent-channel", "storage-migrate")["writable"]
     current = writer(primary / "state/mailbox.sqlite3")
-    assert current == 56 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    assert current == 57 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
     with lab.serve():

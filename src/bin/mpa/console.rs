@@ -7,7 +7,6 @@ mod composer;
 mod conversation;
 mod coordination;
 mod direct;
-mod grants;
 mod intake;
 mod models;
 mod navigation;
@@ -70,7 +69,6 @@ enum Op {
     Work,
     People,
     Talk(Action),
-    GoalGrant,
     Staffing,
     StaffingNeed,
     Delegations,
@@ -146,9 +144,6 @@ impl Op {
             Self::Personal(personal::Operation::DeliverLocal) => {
                 tr("Review local delivery", "核对本机交付")
             }
-            Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
-                tr("Chat turn limit", "对话轮次上限")
-            }
             Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
             Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
@@ -156,7 +151,6 @@ impl Op {
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
-            Self::GoalGrant => tr("Run one goal", "单目标执行"),
             Self::Delegations => tr("Staffing delegation", "补员委托"),
             Self::StaffingNeed => tr("Review request", "核对缺员"),
             Self::Staffing => tr("Project team", "项目组队"),
@@ -168,14 +162,11 @@ impl Op {
                 "仅本机处理 · 撤销会话授权",
             ),
             Self::Dialogue => tr(
-                "Chat with project access · 15 min",
-                "与秘书对话并查项目 · 15 分钟",
+                "Chat with project access this session",
+                "本次会话与秘书对话并查项目",
             ),
             Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
-            Self::Interpret(true) => tr(
-                "Allow here this session · 15 min",
-                "本工程本次会话允许 · 15 分钟",
-            ),
+            Self::Interpret(true) => tr("Allow here this session", "本工程本次会话允许"),
             Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
@@ -191,8 +182,8 @@ impl Op {
             Self::Memory => tr("Memory settings", "记忆设置"),
             Self::Join(tool) => tool.as_str(),
             Self::New => tr("New task", "添加任务"),
-            Self::Start => tr("Enable auto-run", "开启自动执行"),
-            Self::Stop => tr("Stop auto-run", "停止自动执行"),
+            Self::Start => tr("Resume project queue", "恢复项目队列"),
+            Self::Stop => tr("Pause new claims", "暂停领取新任务"),
             Self::Answer => tr("Answer task", "答复任务"),
             Self::ApproveOrder => tr("Approve task", "批准工单"),
             Self::ReleaseOrder => tr("Release hold", "解除暂停"),
@@ -324,7 +315,6 @@ struct App {
     personal: personal::Thread,
     inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
-    grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
     intake: Option<intake::Panel>,
     imports: std::collections::BTreeMap<String, Value>,
@@ -492,16 +482,6 @@ impl App {
             }
             Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
-            Op::Start if self.data["board"]["goal_execution"].is_object() => {
-                self.dialog = Some(Dialog::Notice(
-                    tr(
-                        "Stop the active grant in /run before enabling the entire queue.",
-                        "请用 /run 停止当前单目标授权，再核对整个项目队列。",
-                    )
-                    .into(),
-                ))
-            }
-            Op::GoalGrant => return self.open_goal_grant(),
             Op::Delegations => return self.open_delegations(),
             Op::ScopeMenu => self.scope_menu(),
             Op::Scope(i, approve) => self.review_scope(i, approve),
@@ -590,9 +570,6 @@ impl App {
                 self.reset();
             }
             return None;
-        }
-        if self.grant.is_some() {
-            return self.grant_key(key.code);
         }
         if let Some(panel) = &mut self.models {
             let action = panel.input(key)?;
@@ -932,7 +909,6 @@ impl App {
                 self.composer.draft.sent(Action::Write, &raw);
                 return Ok(());
             }
-            Op::GoalGrant => return self.grant_action(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
@@ -1141,7 +1117,6 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         // listening for closure without replacing an active selection.
         || app.personal.panel.as_ref().is_some_and(|p|p.request["native"]!=true)
         || app.appearance.showing()
-        || app.grant.is_some()
         || app.staffing.as_ref().is_some_and(|s| !s.waiting())
         || app.intake.is_some()
         || app.models.is_some()
@@ -1403,13 +1378,10 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into())
             }) {
                 app.composer.locating = false;
-                let e = if matches!(op, Op::Personal(_)) && e.contains("chat_budget_exhausted") {
-                    tr("Turn limit reached. Set a new limit with /budget. Reopen the original request with Ctrl+O.",
-                        "对话轮次已用完。用 /budget 调整上限，Ctrl+O 回到原请求。").to_owned()
-                } else if matches!(op, Op::Personal(_)) && e.contains("chat_budget_changed") {
+                let e = if e.contains("review_required_after_upgrade") {
                     tr(
-                        "Usage or limit changed. Refresh and review /budget again.",
-                        "用量或上限已变化，请刷新后重新核对 /budget。",
+                        "Review the original receipt and submit a new request if needed.",
+                        "请核对升级前的原始回执。如需继续，请重新提出请求。",
                     )
                     .to_owned()
                 } else {
@@ -1433,9 +1405,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                     app.composer.disconnected = true;
                 }
                 app.notice.clear();
-                if let Some(panel) = &mut app.grant {
-                    panel.failed(e);
-                } else if let Some(panel) = &mut app.models {
+                if let Some(panel) = &mut app.models {
                     panel.message = e;
                 } else if let Some(panel) = &mut app.staffing {
                     panel.failed(e);

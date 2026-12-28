@@ -1,6 +1,6 @@
 //! Bounded restart and notification handling for local secretary instructions.
 //! All transitions run on the mailbox worker. A wakeup is a hint, never proof
-//! of payment, completion, permission or a change in the approved plan.
+//! of completion, permission or a change in the approved plan.
 use super::*;
 
 const BACKOFF_MS: i64 = 1_000;
@@ -11,6 +11,9 @@ pub(super) fn dispatch(db: &Connection, req: &Value) -> Result<Value> {
     let turn = receipt(db, key)?;
     current(db, &turn)?;
     let p = &turn["progress"];
+    if turn["reply_protocol"] != 1 {
+        return conflict("review_required_after_upgrade");
+    }
     if turn["status"] != "generating"
         || turn["cancelling"] == true
         || turn["waiting"].is_string()
@@ -101,20 +104,23 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
         return complete_locally(db, key).map(Some);
     }
     // A completed host can return an empty answer after a native
-    // refusal. Preserve that outcome without retrying a billable call.
+    // refusal. Preserve that outcome without calling the host again.
     if empty {
         return stop(reason);
     }
     let unsent = p["dispatch"]["phase"] == "reserved" && p["dispatch"]["attempt"] == turn["starts"];
     // A live host was stopped by the platform after verified tool replies,
     // or startup failed before sending the prompt. Silence after send is
-    // ambiguous. A billed provider request must never be replayed on faith.
+    // ambiguous. Never replay a request without evidence it was unsent.
     if !stalled && !unsent {
         return stop("personal_result_unknown");
     }
+    if turn["reply_protocol"] != 1 {
+        return stop("review_required_after_upgrade");
+    }
     if p["rebuilt"] == true
         || p["failed"] == true
-        || intent::turn_holds_paid_reply(turn)
+        || intent::turn_holds_reply(turn)
         || turn["continuation"]["reconcile_required"] == true
         || (stalled && p["stalls"].as_i64().unwrap_or(0) < 5)
     {
@@ -126,9 +132,6 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
            OR (kind='permission' AND decision->>'decision'='once')))",[key],|r|r.get(0))?;
     if restricted {
         return stop(reason);
-    }
-    if !budget::available(db, field(&turn["to"], "identity")?)? {
-        return stop("chat_budget_exhausted");
     }
     let now = now_ms();
     let wait = json!({"kind":"backoff","since_ms":now,"check_ms":now+BACKOFF_MS});
@@ -313,6 +316,23 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
     for t in turns {
         let key = field(&t, "request_id")?;
         let p = &t["progress"];
+        if t["reply_protocol"] != 1 {
+            // Legacy automatic waits and reservations never imply consent
+            // to a new invocation. Keep pending decisions available for an
+            // explicit answer, denial or cancellation. Preserve issued steps.
+            if t["status"] == "waiting" && t["waiting"].is_string() {
+                let req = requests::get(db, field(&t, "waiting")?)?;
+                if matches!(req["state"].as_str(), Some("pending" | "deferred")) {
+                    continue;
+                }
+            }
+            if matches!(t["status"].as_str(), Some("queued" | "generating")) && confirmed(db, &t)? {
+                complete_locally(db, key)?;
+            } else {
+                report(db, key, "review_required_after_upgrade")?;
+            }
+            continue;
+        }
         if p["protocol"] != 1 || t["model"]["origin"] != "secretary" {
             db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
                 WHERE request_id=? AND status IN ('queued','generating')",params![now_ms(),key])?;
@@ -356,7 +376,7 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
 pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut stmt = db.prepare(&format!(
         "{SELECT} WHERE status IN ('queued','waiting')
-        AND body->>'$.progress.wake' IS NOT NULL ORDER BY seq"
+        AND body->>'$.reply_protocol'=1 AND body->>'$.progress.wake' IS NOT NULL ORDER BY seq"
     ))?;
     let turns = stmt
         .query_map([], row)?

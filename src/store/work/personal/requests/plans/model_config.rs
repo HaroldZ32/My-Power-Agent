@@ -7,8 +7,7 @@
 //! - `secretary` / `manager` service role model & timezone updates (`O34`)
 //!
 //! Enforces the `O34` field boundary table: never exposes or accepts raw
-//! `source_ref.source_id`, private paths, API keys, OAuth tokens, or self-budget
-//! raises, and explains local-retained controls when a boundary is hit.
+//! `source_ref.source_id`, private paths, API keys, or OAuth tokens, and explains local-retained controls when a boundary is hit.
 use super::super::lookup::models_view::{
     build_discovery_plan_for, check_effort, is_installed, match_tier_with_aliases,
     normalize_reason, platform_sources, source_incomplete, source_still_available, EffortCheck,
@@ -26,7 +25,6 @@ fn local_retained_summary() -> Value {
     json!({
         "local_only": [
             {"field": "model-sources (auth.json / API key / OAuth / base_url)", "entrypoint": "mpa models source import <harness> <alias> <dir>"},
-            {"field": "secretary turn budget (/budget)", "entrypoint": "/budget"},
             {"field": "immediate 15-minute read permission revoke (/revoke)", "entrypoint": "/revoke"},
             {"field": "paired device bearer tokens", "entrypoint": "local pairing panel"}
         ],
@@ -913,7 +911,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             let mut execution_impact = Value::Null;
             if action == "profile_enable" {
                 let mut wakes_automatic = false;
-                let mut active_grants = Vec::new();
+                let mut active_dispatches = Vec::new();
                 for proj in ref_summary["affected_projects"]
                     .as_array()
                     .into_iter()
@@ -925,13 +923,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         if b.automatic {
                             wakes_automatic = true;
                         }
-                        if let Some(g) = grants::Gate::load(db, proj, &b)?.summary() {
-                            active_grants.push(json!({"project": proj, "grant": g}));
+                        if let Some(g) = b.dispatch.summary(&b) {
+                            active_dispatches.push(json!({"project": proj, "active_dispatch": g}));
                         }
                     }
                 }
-                let may_trigger_paid_runs = wakes_automatic || !active_grants.is_empty();
-                if may_trigger_paid_runs
+                let may_start_work = wakes_automatic || !active_dispatches.is_empty();
+                if may_start_work
                     && crate::store::work::personal::intent::turn_holds_execution(call.turn)
                 {
                     return Ok(Preview::BlockedByIntent(
@@ -940,8 +938,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 }
                 execution_impact = json!({
                     "automatic_projects": wakes_automatic,
-                    "active_grants": active_grants,
-                    "may_trigger_paid_runs": may_trigger_paid_runs,
+                    "active_dispatches": active_dispatches,
+                    "may_start_work": may_start_work,
                 });
             }
             let spec = json!({
@@ -998,9 +996,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         let b = Board::load(db, &pr)?;
                         t["version"] = json!(b.version);
                         t["automatic"] = json!(b.automatic);
-                        t["grant"] = grants::Gate::load(db, &pname, &b)?
-                            .summary()
-                            .unwrap_or(Value::Null);
+                        t["active_dispatch"] = b.dispatch.summary(&b).unwrap_or(Value::Null);
                     }
                 }
                 let r = a
@@ -1125,9 +1121,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             let want_person = field(a, "person")?;
             let mut b = Board::load(db, &p)?;
-            let active_grant = grants::Gate::load(db, &proj_name, &b)?
-                .summary()
-                .unwrap_or(Value::Null);
+            let active_dispatch = b.dispatch.summary(&b).unwrap_or(Value::Null);
             if b.enabled {
                 let roster = assignment::roster(db, Some(&b))?;
                 let (who, ref_diff) = match assignment::select_for_turn(
@@ -1183,7 +1177,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
-                                "grant": active_grant,
+                                "active_dispatch": active_dispatch,
                             },
                             "person": who,
                             "harness": h,
@@ -1229,7 +1223,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
-                                "grant": active_grant,
+                                "active_dispatch": active_dispatch,
                             },
                             "person": who,
                             "cancelled_pending": pending_seat,
@@ -1276,7 +1270,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
-                                "grant": active_grant,
+                                "active_dispatch": active_dispatch,
                             },
                             "person": who,
                             "harness": h,

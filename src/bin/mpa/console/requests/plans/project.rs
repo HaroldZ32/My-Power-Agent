@@ -61,14 +61,14 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 }
             } else if e["workspace_mode"] == "managed_snapshot" {
                 lines.push(tr(
-                    "  Empty baseline · 0 paid runs · review local export after version acceptance",
-                    "  空白基线 · 不开工、不计费 · 验收正式版本后另行核对本机导出",
+                    "  Empty baseline · no work starts · review local export after version acceptance",
+                    "  空白基线 · 不开工 · 验收正式版本后另行核对本机导出",
                 ).into());
             } else {
                 lines.push(
                     tr(
-                        "  Creates isolated managed repository · 0 paid runs on approval",
-                        "  仅建立受管空白仓库与队列底座 · 批准不触发付费运行",
+                        "  Creates isolated managed repository · no work starts on approval",
+                        "  仅建立受管空白仓库与队列底座 · 批准时不开工",
                     )
                     .into(),
                 );
@@ -120,15 +120,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 lines.push(
                     tr(
                         "  Pauses project & resident hosts (distinct from grant_pause which only pauses automatic queue)",
-                        "  暂停整个项目与常驻宿主（区别于仅暂停自动队列的 grant_pause）",
+                        "  暂停整个项目与常驻宿主",
                     )
                     .into(),
                 );
-            } else if e["execution_impact"]["may_trigger_paid_runs"] == true {
+            } else if e["execution_impact"]["may_start_work"] == true {
                 lines.push(
                     tr(
-                        "  Existing automatic scheduling, goal grant, or residents may resume paid execution",
-                        "  已有自动调度、单目标授权或常驻成员在恢复后可能继续付费运行",
+                        "  Eligible orders and resident work may resume",
+                        "  恢复后，符合条件的工单和常驻任务可继续执行",
                     )
                     .into(),
                 );

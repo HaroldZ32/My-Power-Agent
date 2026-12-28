@@ -85,7 +85,7 @@ def exercise(lab):
             tty.wait("开工")
             tty.keys("Enter")
             view = tty.wait("整个项目队列")
-            assert "费用" in view and "2 张就绪" in view
+            assert "现有调度可能启动工作" in view and "2 张就绪" in view
             tty.keys("n")
             assert not lab.board()["automatic"]
             assert lab.api("secretary", action="status")["version"] == grant["version"]
@@ -101,7 +101,7 @@ def exercise(lab):
             tty.wait("Try")
             assert "local-note" not in str(messages())
             assert "local-note" in str(lab.api("secretary", action="messages", project="a"))
-    print("Reviewed create, stale confirmation, evidence, cost, cancellation and local note OK")
+    print("Reviewed create, stale confirmation, evidence, execution impact, cancellation and local note OK")
 
 
 if __name__ == "__main__":

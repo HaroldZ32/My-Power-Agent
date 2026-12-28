@@ -127,8 +127,13 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             "inspect" | "publish" | "retry" | "reconcile"
         )
     {
-        lines.push(tr("GitHub · access this repository with the configured adapter. Remote costs unknown.",
-            "GitHub · 使用已配置账号核实此仓库，外部费用未知。").into());
+        lines.push(
+            tr(
+                "GitHub · access this repository with the configured adapter.",
+                "GitHub · 使用已配置账号核实此仓库。",
+            )
+            .into(),
+        );
     }
     let plan = &v["plan"];
     if plan["bytes"].is_number() {
@@ -179,7 +184,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     lines.push(
         tr(
             "No merge or deployment · no engineering Run",
-            "不合并、不部署 · 0 次工程运行",
+            "不合并、不部署 · 不启动工程任务",
         )
         .into(),
     );

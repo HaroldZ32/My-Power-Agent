@@ -6,7 +6,7 @@ fn digest(v: &Value) -> String {
     sha256_hex(&v.to_string())
 }
 
-fn mandates(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Value> {
+fn mandates(db: &Connection, uid: &str, b: &Board) -> Result<Value> {
     let delegation = db
         .query_row(
             "SELECT body,expires_ms FROM staffing_delegations WHERE uid=? AND state='active'",
@@ -18,9 +18,7 @@ fn mandates(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<
         json!({"term":digest(&director::authority::recommendation(body.clone())),
             "active":director::authority::nomination_in_term(&body,expiry,now_ms())})
     });
-    Ok(
-        json!({"automatic":b.automatic,"goal":grants::Gate::load(db,&p.name,b)?.summary(),"staffing":pool}),
-    )
+    Ok(json!({"automatic":b.automatic,"goal":b.dispatch.summary(b),"staffing":pool}))
 }
 
 fn stamp(db: &Connection, m: &Value, row: &Value, checked: &Value) -> Result<Value> {
@@ -89,7 +87,7 @@ pub(super) fn observation(
             .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
         relevant.insert(leader.clone());
         state["leaders"][name] = json!([leader, b.appointments.get(leader)]);
-        state["mandates"][name] = mandates(db, &p, &uid, &b)?;
+        state["mandates"][name] = mandates(db, &uid, &b)?;
         for id in [
             Some(field(row, "agent")?),
             Some(leader),
@@ -194,7 +192,7 @@ fn move_order(tx: &Transaction<'_>, m: &Value, plan: &Value, auto: bool) -> Resu
     }
     let op = json!({"action":"move","id":c["order"],"position":c["position"]});
     let o = &b.orders[b.index(field(c, "order")?)?];
-    let gate = grants::Gate::load(tx, name, &b)?;
+    let gate = admission::Gate::load(tx, name, &b)?;
     if !can_delegate(&b, &p, &op)
         || o.owner != field(c, "owner")?
         || c["version"] != o.version

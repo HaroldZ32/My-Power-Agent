@@ -17,7 +17,7 @@ fn classification(card: &Value) -> &'static str {
     }
 }
 
-fn runnable(b: &Board, p: &ProjectRecord, gate: &grants::Gate, o: &Order) -> bool {
+fn runnable(b: &Board, p: &ProjectRecord, gate: &admission::Gate, o: &Order) -> bool {
     o.state == "READY" && gate.order(b, o) && o.run.is_none() && {
         let blockers = b.blockers(o, p);
         blockers.is_empty() || blockers == ["requires_integration"]
@@ -77,7 +77,7 @@ impl Scan {
             .map(|o| o.id.clone())
             .collect();
         let cards = secretary::current_cards(db, p, &b, &open, profiles)?;
-        let gate = grants::Gate::load(db, &p.name, &b)?;
+        let gate = admission::Gate::load(db, &p.name, &b)?;
         let active = b.enabled
             && p.status == "active"
             && !migration_pending(db, &p.name)?

@@ -1,8 +1,6 @@
 //! A prohibition on editing files is a constraint on an investigation, not
-//! permission to start it. Only a reviewed, bounded goal can request a grant.
+//! permission to change the project.
 use super::*;
-
-use super::super::{DEFAULT_GOAL_CALLS, DEFAULT_GOAL_MINUTES};
 
 const FILE_HOLDS: &[&str] = &[
     "别改",
@@ -184,25 +182,4 @@ pub(in crate::store::work::personal) fn permits_review(text: &str) -> bool {
         }
     }
     investigation && restricted
-}
-
-pub(super) fn exceeds_limits(turn: &Value, args: &Value) -> bool {
-    let calls = args["max_calls"].as_u64().unwrap_or(DEFAULT_GOAL_CALLS);
-    let minutes = args["minutes"].as_u64().unwrap_or(DEFAULT_GOAL_MINUTES);
-    if calls == 0 || minutes == 0 || args["meetings"] == true {
-        return true;
-    }
-    let mut calls_limit = None;
-    let mut minutes_limit = None;
-    for clause in instructions(turn) {
-        if let Some(n) = cap(&clause, "次") {
-            calls_limit = Some(calls_limit.unwrap_or(n).min(n));
-        } else if let Some(n) = cap(&clause, "分钟") {
-            minutes_limit = Some(minutes_limit.unwrap_or(n).min(n));
-        } else if has_any(&clause, &["最多", "至多", "不超过", "上限", "以内"]) {
-            return true;
-        }
-    }
-    calls > calls_limit.unwrap_or(DEFAULT_GOAL_CALLS)
-        || minutes > minutes_limit.unwrap_or(DEFAULT_GOAL_MINUTES)
 }

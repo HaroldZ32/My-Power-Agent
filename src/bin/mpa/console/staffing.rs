@@ -86,7 +86,6 @@ pub(super) struct Panel {
     delegating: bool,
     nomination: delegations::Recommendations,
     wanted: Option<i64>,
-    budget: Value,
     page: Page,
     help: Option<u16>,
     pin: String,
@@ -139,15 +138,6 @@ impl Panel {
     }
 
     fn preview(&mut self, mut plan: Value) -> Dispatch {
-        if plan["kind"] == "team" && self.budget.is_object() {
-            if plan.get("add").is_none() {
-                return self.error(tr(
-                    "v then Delete to clear your price cap",
-                    "按 v 再按 Delete 清除价格上限",
-                ));
-            }
-            plan["budget"] = self.budget.clone();
-        }
         if self.need["id"].is_string() && plan["kind"] == "team" {
             plan["need_id"] = self.need["id"].clone();
             if items(&plan["add"]).len()
@@ -399,7 +389,7 @@ impl Panel {
                 self.filter = s;
                 self.selection = 0;
             }
-            "target" | "cap" | "quote" => return self.adjust(key, &s),
+            "target" => return self.adjust_target(&s),
             "id" => {
                 let s = if s.is_empty() {
                     match mint_random_hex(6) {
@@ -850,14 +840,6 @@ impl App {
             }
             return Some((Op::Models, String::new()));
         }
-        if key == KeyCode::Char('r')
-            && panel.page == Page::Receipt
-            && panel.view["kind"] == "goal"
-            && panel.view["grant_supported"] == true
-        {
-            let v = panel.view.clone();
-            return self.review_goal_receipt(&v);
-        }
         let back = key == KeyCode::Esc
             && panel.editor.is_none()
             && (panel.page == Page::Delegations || !panel.delegating && panel.page == Page::Team);
@@ -976,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_preserves_the_exact_review_and_paid_request_key_until_a_new_review() {
+    fn retry_preserves_the_exact_review_and_request_key_until_a_new_review() {
         let mut p = Panel {
             project: "app".into(),
             instance: "first".into(),

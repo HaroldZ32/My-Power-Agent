@@ -516,8 +516,8 @@ function meetingProgress(host,m){
   node('small',progressText(m),host)
   if(!archived(m)){
     if(m.project_status==='paused')node('small','项目已暂停',host)
-    else if(m.goal_execution)node('small','当前单目标授权包含本会',host)
-    else if(!m.automatic)node('small','手动队列 · 在终端核对执行授权',host)
+    else if(m.dispatched)node('small','关联工单已派发',host)
+    else if(!m.automatic)node('small','关联工单尚不可领取',host)
   }
   if(m.waiting_for.length)node('small','等待 '+m.waiting_for.map(id=>'#'+id).join('、'),host)
   for(const f of m.failures)node('small','#'+f.agent+' 执行失败 · '+safeText(f.reason||f.run),host,'alert')
@@ -534,7 +534,7 @@ function meetingReceipt(box,r,archivedAt=false){
   }else if(r.pending)node('b','未决事项 · '+safeText(r.pending.question),host)
   const labels={queued:'已排队',starting:'正在启动',running:'执行中',finishing:'正在收尾',waiting:'等待中',
     user_review:'待验收',leader_review:'待 Leader 复核',draft:'草稿',accepted:'已验收',failed:'失败',cancelled:'已取消'}
-  const blockers={automatic_off:'自动执行关闭',executor_off:'执行器关闭',manual:'人工暂停',owner_busy:'负责人忙碌',
+  const blockers={project_stopped:'项目已停止领取',executor_off:'执行器关闭',manual:'人工暂停',owner_busy:'负责人忙碌',
     approval:'等待审批',project_paused:'项目暂停'}
   for(const t of r.targets||[]){
     const parts=[t.id,t.claimable?'可领取':labels[t.phase]||'刷新核对']
@@ -641,7 +641,7 @@ async function loadMeetings(s){
   const current=cards.find(m=>m.meeting_id===open.id)
   if(!current||!sameQuestion(open.card,current)){
     invalidateMeeting(s,open,'问题或决定已更新。请重新核对。')
-  }else if(current.revision!==open.card.revision||current.automatic!==open.card.automatic||current.goal_execution!==open.card.goal_execution||current.project_status!==open.card.project_status){
+  }else if(current.revision!==open.card.revision||current.automatic!==open.card.automatic||current.dispatched!==open.card.dispatched||current.project_status!==open.card.project_status){
     el('meetingNote').textContent='进度有更新。重新打开可查看最新材料。'
     open.card=current
     open.progress.replaceChildren()

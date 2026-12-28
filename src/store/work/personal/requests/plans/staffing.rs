@@ -326,7 +326,7 @@ impl Profiles<'_> {
                 })
                 .collect();
             let prompt = if source_conflict {
-                "Which billing source? · 请选用哪个账号和模型实例"
+                "Which account and model profile? · 请选用哪个账号和模型实例"
             } else {
                 "Which effort profile? · 请选用哪个档位的模型实例"
             };
@@ -713,9 +713,7 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
     target["version"] = json!(b.version);
     target["automatic"] = json!(b.automatic);
     target["snapshot"] = json!(p.snapshot_id.is_some());
-    target["grant"] = grants::Gate::load(db, &name, &b)?
-        .summary()
-        .unwrap_or_default();
+    target["active_dispatch"] = b.dispatch.summary(&b).unwrap_or_default();
     if let Some(leader) = b.leader.as_ref() {
         let active = address::role(db, "0", "leader", Some(&name))?;
         if input
@@ -1696,7 +1694,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         person["runtime"] = runtime;
     }
     let mut effect = json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
-        "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null});
+        "create":n-existing.len(),"transfer":existing.len()});
     if n > REVIEW_ROWS {
         effect["review_pages"] = json!(review_pages(n));
     }

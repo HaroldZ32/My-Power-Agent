@@ -511,8 +511,10 @@ fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_ano
     result=call("project_context",**req)
     assert result.get("status")=="completed" and "excerpt checked" in result["answer"],result
     assert call("project_context",**req)==result and "seat" not in result
-    assert call("project_context",**dict(req, request_id="twice"))["error"]=="assistant_budget_exhausted"
-    return dict(action="submit",evidence="one isolated review")
+    for key in ("twice", "third"):
+        new = call("project_context",**dict(req, request_id=key, question="read " + key))
+        assert new["status"]=="completed" and new["ticket"] != result["ticket"],new
+    return dict(action="submit",evidence="three isolated reviews")
 "#);
     let host = p.ws.root.join("stub-bin/codex");
     let script=fs::read_to_string(&host).unwrap().replace("def assignment():",r#"def assignment():
@@ -526,7 +528,7 @@ fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_ano
     fs::write(&host, script).unwrap();
     let _daemon = p.start();
     p.setup("one");
-    p.write(json!({"action":"create","outcome":"probe","scope":"reader","assistant_limit":1,"acceptance":"identity"}));
+    p.write(json!({"action":"create","outcome":"probe","scope":"reader","acceptance":"identity"}));
     p.write(json!({"action":"automatic","on":true}));
     let board = p.until(|b| {
         matches!(
@@ -535,7 +537,7 @@ fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_ano
         )
     });
     assert_eq!(
-        board["orders"][1]["result"], "one isolated review",
+        board["orders"][1]["result"], "three isolated reviews",
         "{board}"
     );
     let count: i64 = p
@@ -546,7 +548,7 @@ fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_ano
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 3);
 }
 
 #[test]
@@ -578,7 +580,7 @@ fn reviewer_receives_the_selected_child_evidence_without_a_review_capability() {
     fs::write(&host, script).unwrap();
     let _daemon = p.start();
     p.setup("setup");
-    p.write(json!({"action":"create","outcome":"check evidence","scope":"validate","assistant_limit":1,"acceptance":"read the measurement"}));
+    p.write(json!({"action":"create","outcome":"check evidence","scope":"validate","acceptance":"read the measurement"}));
     p.write(json!({"action":"automatic","on":true}));
     let b = p.until(|b| {
         matches!(

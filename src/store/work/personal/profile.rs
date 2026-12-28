@@ -1,5 +1,5 @@
 //! The human selects a versioned chat profile. A project appointment never
-//! selects a billing source, even if the agent has exactly one seat.
+//! selects a model account, even if the agent has exactly one seat.
 use super::*;
 
 const DEFAULT: &str = "organization";
