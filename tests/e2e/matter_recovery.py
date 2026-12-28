@@ -147,7 +147,7 @@ def unknown(lab):
         assert turn["reason"] == "personal_result_unknown" and turn["starts"] == 1
         assert turn["progress"]["dispatch"]["phase"] == "sent"
         restart(lab, stack, api)
-        for lang, label in (("zh", "可能已计费"), ("en", "provider bill")):
+        for lang, label in (("zh", "原始回执"), ("en", "original receipt")):
             with Terminal(lab).open(lang, 58, 22) as tty:
                 tty.wait(label, also=(turn["request_id"],), absent=("REPLY-LOST",))
         assert wait(lab, "interrupted")["request_id"] == turn["request_id"]

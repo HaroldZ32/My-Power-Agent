@@ -7,7 +7,7 @@ verification for:
        requirement meeting decisions (`chat_meeting action=decide`, O36);
      - refusal (`n`), user edit (`e` / change) switching recipient without stale
        pinning, private direct message with verified work-order reference and
-       1-shot paid reply grant (`immediate=True`) waking real recipient Pi host
+       per-message reply grant (`immediate=True`) waking real recipient Pi host
        while keeping 1-on-1 `/dm` reply text strictly out of secretary turns &
        prompts (O49);
      - shared resident project channel message (`audience="project"`).
@@ -277,7 +277,7 @@ def verify_messages_order_questions_and_meetings():
                 )
 
             with Terminal(lab).open("zh", 136, 45) as tty:
-                # --- 1. `chat_message` (O35, O49): refusal, edit recipient, direct send + 1-shot paid reply ---
+                # --- 1. `chat_message` (O35, O49): refusal, edit recipient, direct send + per-message reply ---
                 api.step = "plan_call"
                 api.plan_tool = "chat_message"
                 api.plan_args = dict(
@@ -291,7 +291,7 @@ def verify_messages_order_questions_and_meetings():
                 tty.paste("给 alpha 的周开发发私信，引用 Verifier Subtask：请核对验证器边界，允许一次回复。")
                 tty.keys("Enter")
                 req_refuse = pending(lab, tty)
-                tty.wait("代拟发送私信", also=("周开发 #7702", "引用工单", "最多一次付费回复", "不代替正式答复等待工单"))
+                tty.wait("代拟发送私信", also=("周开发 #7702", "引用工单", "允许回复这条消息", "不代替正式答复等待工单"))
                 refuse_plan(lab, tty, req_refuse)
                 with database(lab) as db:
                     assert db.execute("SELECT count(*) FROM direct_envelopes").fetchone()[0] == 0
@@ -342,7 +342,7 @@ def verify_messages_order_questions_and_meetings():
                 lab.until(inquiry_answered_ms, lambda v: v is not None, timeout=30)
                 with database(lab) as db:
                     env_cnt = db.execute("SELECT count(*) FROM direct_envelopes").fetchone()[0]
-                    pol_cnt = db.execute("SELECT count(*) FROM direct_permissions").fetchone()[0]
+                    pol_cnt = db.execute("SELECT count(*) FROM direct_reply_scopes").fetchone()[0]
                 assert env_cnt == 2 and pol_cnt == 0
                 assert PRIVATE_DM_REPLY not in json.dumps(turns(lab), ensure_ascii=False)
                 # User 0's own `/dm` inbox has the private reply unread!

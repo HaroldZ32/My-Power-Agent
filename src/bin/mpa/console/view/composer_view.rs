@@ -59,14 +59,13 @@ impl App {
         }
         let draft = &self.composer.draft;
         let mode = match draft.action() {
-            Action::ModelChat => tr("Send to model · charges may apply", "发送给模型 · 可能计费"),
+            Action::ModelChat => tr("Send to model", "发送给模型"),
             Action::Private => tr("Local only · no model", "仅本机 · 不调用模型"),
             Action::Chat => tr("Shared message · no model", "共享原话 · 不调用模型"),
             Action::Track => tr("Track a shared matter", "共享待办"),
-            _ if self.dialogue_permitted() => tr(
-                "Project chat · may charge · /local to revoke",
-                "项目对话 · 可能计费 · /local 撤销",
-            ),
+            _ if self.dialogue_permitted() => {
+                tr("Project chat · /local to revoke", "项目对话 · /local 撤销")
+            }
             _ if self.session_permission() => tr(
                 "Interpret text only · /local to revoke",
                 "仅解释原话 · /local 撤销",
@@ -86,22 +85,15 @@ impl App {
             let m = &self.personal.model;
             Some(if m.is_object() {
                 let scope = if self.personal.secretary() {
-                    tr(
-                        " · Business reads · reviewed secretary changes",
-                        " · 业务直查 · 秘书变更需审批",
-                    )
+                    tr(" · Business reads", " · 业务直查")
                 } else {
                     ""
                 };
                 format!(
-                    "{}{} · {} · {}{scope}",
-                    self.personal.budget["remaining"]
-                        .as_u64()
-                        .map(|n| format!("{} {n} · ", tr("Turns left", "剩余轮次")))
-                        .unwrap_or_default(),
+                    "{} · {} · {}{scope}",
                     text(&m["harness"]),
                     m["model"].as_str().unwrap_or(tr("default", "默认")),
-                    tr("One turn · charges may apply", "每条一轮 · 可能计费")
+                    tr("Private", "一对一")
                 )
             } else {
                 tr("Private · model unavailable", "一对一 · 模型不可用").into()
@@ -491,16 +483,6 @@ impl App {
                         )
                         .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),
                     );
-                    if turn["business"]["resume_skipped"] == "chat_budget_exhausted" {
-                        sections.push(Section::new(
-                            format!("{id}/budget"),
-                            tr(
-                                "Receipt saved · no follow-up turn left",
-                                "已保存回执 · 续答轮次已用完",
-                            ),
-                            Style::new().fg(GOLD),
-                        ));
-                    }
                 }
                 for (i, item) in items(&turn["inquiry_answers"]).iter().enumerate() {
                     let role = tr("Leader reply", "负责人答复");
@@ -550,9 +532,9 @@ impl App {
                 let value = turn["answer"]
                     .as_str()
                     .or_else(|| match turn["reason"].as_str() {
-                        Some("chat_budget_exhausted") => Some(tr(
-                            "Turn limit reached · /budget",
-                            "对话轮次已用完 · /budget",
+                        Some("review_required_after_upgrade") => Some(tr(
+                            "Review the original receipt. No automatic retry after upgrade.",
+                            "升级后未重发，请核对原始回执。",
                         )),
                         Some("agy_effort_requires_gemini") => Some(tr(
                             "AGY host login requires default effort. Keep the model ID and clear the separate effort setting.",

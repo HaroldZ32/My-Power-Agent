@@ -313,10 +313,10 @@ impl Panel {
                 ];
             }
             return vec![
-                if self.request["envelope"]["cost_bound"]["advice_per_matter"] == true {
+                if self.request["effect"]["policy"]["advice_per_matter"] == true {
                     tr(
-                        "Approve this revision and ongoing per-request charges",
-                        "仅批准本版及按事项持续计费",
+                        "Approve this revision and allow consultation on future requests",
+                        "批准本版并允许对后续事项进行咨询",
                     )
                 } else if self.request["effect"]["share_project"] == true {
                     tr(
@@ -365,7 +365,7 @@ impl Panel {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
         if choice == "approve" && self.request["envelope"].is_object() {
             req["review_id"] = self.request["review_id"].clone();
-            if self.request["envelope"]["cost_bound"]["advice_per_matter"] == true {
+            if self.request["effect"]["policy"]["advice_per_matter"] == true {
                 req["advice_per_matter"] = json!(true);
             }
         }
@@ -580,10 +580,7 @@ impl Panel {
         pointer.add(self.area, pointer::Target::Question);
         self.choices = options;
         self.footer = footer;
-        let cost = tr(
-            "Reply resumes one model turn · charges may apply",
-            "提交后续办一轮模型对话，可能计费",
-        );
+        let follow_up = tr("Reply to continue this conversation", "提交后继续本次对话");
         let body = if let Some(subject) = self.subject {
             format!(
                 "{}\n{}",
@@ -613,7 +610,7 @@ impl Panel {
             plans::review(r)
         } else if self.permission() {
             format!(
-                "{}  {}\n{} · {} · {}\n{cost}",
+                "{}  {}\n{} · {} · {}\n{follow_up}",
                 view::visible(text(&r["resource"]["project"])),
                 read_scope(r),
                 text(&r["tool"]),
@@ -624,7 +621,7 @@ impl Panel {
             )
         } else {
             format!(
-                "{} · {}\n{}\n{cost} · {}",
+                "{} · {}\n{}\n{follow_up} · {}",
                 category_label(r),
                 unified_state_label(r["unified_state"].as_str().unwrap_or("pending")),
                 view::visible(text(&r["question"])),

@@ -310,7 +310,7 @@ impl Profiles<'_> {
                 })
                 .collect();
             let prompt = if source_conflict {
-                "Which billing source? · 请选用哪个账号和模型实例"
+                "Which account and model profile? · 请选用哪个账号和模型实例"
             } else {
                 "Which effort profile? · 请选用哪个档位的模型实例"
             };
@@ -1773,7 +1773,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         person["runtime"] = runtime;
     }
     let mut effect = json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
-        "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null});
+        "create":n-existing.len(),"transfer":existing.len()});
     if let Some(split) = batch_split {
         effect["batch_split"] = split;
     }

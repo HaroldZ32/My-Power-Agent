@@ -120,10 +120,11 @@ pub(super) fn access(
                 return Ok(None);
             }
         }
-        let permit = t["business_reads"] == true
+        let permit = t["reply_protocol"] == 1
+            && t["business_reads"] == true
             && target == secretary.address.identity
             && t["model"]["origin"] == "secretary"
-            && !intent::turn_holds_paid_reply(&t);
+            && !intent::turn_holds_reply(&t);
         return Ok(Some(permit));
     }
     // Local workbench requests bind their operation ID, not a private

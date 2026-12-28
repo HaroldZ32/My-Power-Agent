@@ -539,7 +539,7 @@ fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
         &json!({"action":"appoint","person":"8921","projects":["delta"],"days":7,"level":2}),
     );
     let r = requests::get(&s.db, offer["request"].as_str().unwrap()).unwrap();
-    assert_eq!(r["envelope"]["cost_bound"]["advice_per_matter"], true);
+    assert_eq!(r["effect"]["policy"]["advice_per_matter"], true);
     let mut approval = json!({"action":"personal.decide","id":r["id"],"revision":1,"decision":"approve","review_id":r["review_id"]});
     assert_eq!(
         s.secretary(&approval).unwrap_err().code(),
@@ -683,18 +683,8 @@ fn stall_survives_restart_with_one_rebuild_and_no_duplicate_wakeup() {
 
 #[test]
 fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
-    for phase in [
-        "reserved",
-        "sent",
-        "empty",
-        "cancelled",
-        "budget",
-        "invalid",
-    ] {
-        let mut s = store();
-        if phase == "budget" {
-            set_turn_limit(&mut s, "limit", json!(1));
-        }
+    for phase in ["reserved", "sent", "empty", "cancelled", "invalid"] {
+        let s = store();
         let db = &s.db;
         start(db);
         if phase != "reserved" {
@@ -716,12 +706,10 @@ fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
             .unwrap();
             assert_eq!(ended["progress"]["stage"], "reported");
         }
-        if phase == "budget" || phase == "invalid" {
+        if phase == "invalid" {
             repeated_page(db);
-            if phase == "invalid" {
-                progress::activity(db, &json!({"request_id":"long","attempt":1,"failed":true}))
-                    .unwrap();
-            }
+            progress::activity(db, &json!({"request_id":"long","attempt":1,"failed":true}))
+                .unwrap();
             fail(db, 1, "secretary_no_progress_loop");
         }
         recovery::recover_pending(db).unwrap();
@@ -743,7 +731,6 @@ fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
                     "sent" => "personal_result_unknown",
                     "empty" => "empty_service_reply",
                     "cancelled" => "service_interrupted",
-                    "budget" => "chat_budget_exhausted",
                     _ => "secretary_no_progress_loop",
                 }
             );
@@ -790,6 +777,44 @@ fn send_manager(s: &mut Store, run: &Value) -> Value {
 fn advice_receipt(run: &Value) -> Value {
     json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock",
         "acceptance":"Correct date","verification":"Test clock"}})
+}
+
+#[test]
+fn old_consultations_keep_their_step_records_and_cannot_relaunch() {
+    for dispatched in [false, true] {
+        let mut s = store();
+        let run = pending_manager(&mut s);
+        if dispatched {
+            send_manager(&mut s, &run);
+        }
+        let count = |s: &Store| {
+            s.db.query_row(
+                "SELECT count(*) FROM chat_plan_steps WHERE request=?",
+                [run["id"].as_str().unwrap()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let steps = count(&s);
+        s.db.execute(
+            "UPDATE personal_turns SET body=json_remove(body,'$.reply_protocol')",
+            [],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            recovery::recover_pending(&s.db).unwrap();
+            assert_eq!(
+                recovery::tick(&s.db, now_ms() + 2000).unwrap()["jobs"],
+                json!([])
+            );
+            assert_eq!(
+                receipt(&s.db, "long").unwrap()["reason"],
+                "review_required_after_upgrade"
+            );
+            assert!(s.secretary(&run).is_err());
+            assert_eq!(count(&s), steps);
+        }
+    }
 }
 
 #[test]
@@ -995,13 +1020,11 @@ fn manager_before_send_and_timeout_reconcile_under_the_original_id() {
 }
 
 #[test]
-fn queued_and_backoff_deadlines_survive_restarts_and_precede_charging() {
+fn queued_and_backoff_deadlines_survive_restarts_and_precede_launch() {
     for phase in ["armed", "launch", "backoff", "resume"] {
-        let mut s = store();
-        set_turn_limit(&mut s, "cap", json!(3));
+        let s = store();
         let db = &s.db;
         let original = begin(db, &message(db, "long")).unwrap();
-        let identity = field(&original["to"], "identity").unwrap();
         if phase == "armed" || phase == "launch" {
             recovery::recover_pending(db).unwrap();
             let deadline = original["progress"]["wait"]["check_ms"].as_i64().unwrap();
@@ -1031,7 +1054,10 @@ fn queued_and_backoff_deadlines_survive_restarts_and_precede_charging() {
                     "personal_queue_timeout"
                 );
             }
-            assert_eq!(budget::view(db, identity).unwrap()["started"], 0);
+            assert_eq!(
+                receipt(db, "long").unwrap()["starts"].as_u64().unwrap_or(0),
+                0
+            );
             continue;
         }
         launch(db, "long").unwrap();
@@ -1052,6 +1078,9 @@ fn queued_and_backoff_deadlines_survive_restarts_and_precede_charging() {
                 deadline
             );
         }
-        assert_eq!(budget::view(db, identity).unwrap()["started"], 1);
+        assert_eq!(
+            receipt(db, "long").unwrap()["starts"].as_u64().unwrap_or(0),
+            1
+        );
     }
 }

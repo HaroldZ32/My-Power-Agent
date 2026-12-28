@@ -14,7 +14,6 @@ pub(super) fn recovery_enabled() -> bool {
         Err(std::env::VarError::NotPresent) | Ok("1" | "on" | "true")
     ) && enabled("MPA_PERSONAL_CHAT")
         && enabled("MPA_CHAT_TOOLS")
-        && enabled("MPA_CHAT_RESUME")
         && enabled("MPA_CHAT_PLANS")
         && !is_host_mode_off_env()
 }
@@ -77,8 +76,7 @@ impl ControlPlaneHandle {
                 if matches!(
                     req["decision"].as_str(),
                     Some("answer" | "once" | "session" | "edit")
-                ) && (!enabled("MPA_CHAT_RESUME")
-                    || !enabled("MPA_PERSONAL_CHAT")
+                ) && (!enabled("MPA_PERSONAL_CHAT")
                     || !enabled("MPA_CHAT_TOOLS")
                     || is_host_mode_off_env())
                 {
@@ -143,7 +141,8 @@ impl ControlPlaneHandle {
                     .personal_event(json!({"request_id":reply["turn"],"recover":reply["recover"]}));
                 Ok(reply)
             }
-            Some("personal.bind" | "personal.budget") => {
+            Some("personal.budget") => self.secretary_store(req).await,
+            Some("personal.bind") => {
                 let changed = self.secretary_store(req).await?;
                 self.event_bus().personal_event(json!({"settings":true}));
                 Ok(changed)
@@ -223,7 +222,7 @@ impl ControlPlaneHandle {
         for _ in 0..=96 {
             let guard = self.lifecycle_lock.lock().await;
             let mut request = json!({"action":"personal.perform","id":id,"platform":self.plan_platform().await,
-                "confirmed":confirmed,"resume":enabled("MPA_CHAT_RESUME") && enabled("MPA_PERSONAL_CHAT") && !is_host_mode_off_env()});
+                "confirmed":confirmed,"resume":enabled("MPA_CHAT_TOOLS") && enabled("MPA_PERSONAL_CHAT") && !is_host_mode_off_env()});
             request["platform"]["inspection"] = inspection.take();
             request["imported"] = imported.take();
             request["project_done"] = project_done.take();
@@ -239,7 +238,7 @@ impl ControlPlaneHandle {
                     return Err(invalid("discovery_changed"));
                 }
                 // Revalidate the candidate with the manager's actual selection.
-                // Never repeat the paid consultation or hold the lock during I/O.
+                // Never repeat the consultation or hold the lock during I/O.
                 discovery = Some(self.run_chat_model_discovery(plan).await);
                 continue;
             }

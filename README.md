@@ -225,9 +225,9 @@ Review the paths and exclusions. To confirm, repeat the command and append `--co
 
 Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation**, [**Work**](docs/work-overview.md), [**People**](docs/people.md) and **Settings**. Press **G** from a project or team to open [project groups](docs/groups.md). Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
 
-Choose a secretary model in **Settings**, then type a message and press Enter. You can talk before creating a project. The heading shows the recipient. Their model receives your words and eligible recent history. A turn may incur fees. Project records, work orders and old direct messages stay separate.
+Choose a secretary model in **Settings**, then type a message and press Enter. You can talk before creating a project. The heading shows the recipient. Their model receives your words and eligible recent history. Project records, work orders and old direct messages stay separate.
 
-Try **“Hire two new developers for the login project. Use Codex for both and keep the other defaults.”** Review the proposed people, accounts, roles and cost implications together. You can change or decline the plan. If a model cannot use the relevant tool, its text alone cannot create an approval or change your team.
+Try **“Hire two new developers for the login project. Use Codex for both and keep the other defaults.”** Review the proposed people, accounts, roles and work that could start immediately. You can change or decline the plan. If a model cannot use the relevant tool, its text alone cannot create an approval or change your team.
 
 | Keys | Action |
 | --- | --- |
@@ -238,7 +238,6 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 | Ctrl+O / `/pending` | Reopen a question, a request for permission or a proposed change. Choose with the mouse or a number and confirm with Enter. Esc defers |
 | Ctrl+L / `/history` | Hide earlier messages in this conversation / bring them back. Pending requests remain available |
 | `/profile` / `/org-chat` | Choose a personal chat profile or an organization default for contacts without their own profile |
-| `/budget` | Set a separate turn limit for this person. Queued messages hold places. Follow-up turns count. This does not cap the provider’s bill |
 | `/receipts` | Search this person’s recorded tool results and decisions by message or tool name. Viewing a receipt makes no new call |
 | `/revoke` | End this chat session’s permissions |
 | F8 | Toggle terminal selection and copy. Set `MPA_MOUSE=off` before starting to disable mouse capture |
@@ -263,7 +262,7 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 
 A question settles a missing detail. It grants no permission. A read request shows the tool, model and scope. Allow once or, where available, allow the same scope in this session for 15 minutes. A refusal blocks repeat requests for that scope. An approval covers only the displayed revision. Review the additional calls and destination before you start work or publish a delivery. **Stop remaining steps** blocks pending writes under that delivery approval. Check the receipt for any operation already sent. [See a full example](docs/conversation.zh-CN.md#从排查到交付).
 
-Use `/project` for shared project activity. Paired devices can access only the projects and operations granted to them. `/chat` shares the text, `/private` records a local note and `/ask` requests a separate model response with shared context. The local project workbench retains the optional 15-minute, 20-turn shared chat mode. Use `/local` to end that permission.
+Use `/project` for shared project activity. Paired devices can access only the projects and operations granted to them. `/chat` shares the text, `/private` records a local note and `/ask` requests a separate model response with shared context. Shared chat in the workbench requires your permission for this terminal session, project, policy and model. Use `/local` to revoke it.
 
 For manual controls, use `/new` to review a directory, `/drafts` to resume a saved intake and `/staff` to choose a team. Use `/run` to approve one goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
 
@@ -313,7 +312,7 @@ The secretary can propose shared tracking, briefing rules, project access change
 
 - Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
 - **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
-- In the `/project` workbench for an on-demand team with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or grant up to 15 minutes for this project and configuration. Use `/local` to revoke the session permission. Calls can incur charges. Keep sensitive data out of the input box.
+- In the `/project` workbench for an on-demand team with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or allow it for this terminal session with the same project and configuration. Use `/local` to revoke the session permission. Keep sensitive data out of the input box.
 - **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
 <details>

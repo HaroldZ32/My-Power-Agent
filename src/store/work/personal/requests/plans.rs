@@ -125,6 +125,83 @@ fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Re
     }
 }
 
+// Derive whether this change can release work from the reviewed effect.
+// Explicit user holds apply even when an existing queue enables execution.
+pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
+    let ek = effect["kind"].as_str().unwrap_or("plan");
+    let ea = effect["action"].as_str();
+    if manager::gate(effect) {
+        false
+    } else if ek == "governance" {
+        effect["execution_impact"]["may_start_work"] == true
+    } else if ek == "order" {
+        let scheduling_live = effect["target"]["automatic"] == true
+            || effect["impact"]["active_dispatch"].is_object();
+        let clear_wakes_dispatched_parent = effect["impact"]["wakes_dispatched_parent"] == true;
+        let order_unheld_and_released =
+            effect["work_order"]["hold"] != true && effect["work_order"]["approval"] != true;
+        match ea {
+            Some("automatic") => effect["after_automatic"] == true,
+            Some("create") => {
+                effect["subtask"]["draft"] != true
+                    && effect["subtask"]["hold"] != true
+                    && effect["subtask"]["approval"] != true
+                    && scheduling_live
+            }
+            Some("publish") => order_unheld_and_released && scheduling_live,
+            Some("release") => effect["keeps_approval_flag"] != true && scheduling_live,
+            Some("approve") => effect["keeps_hold_flag"] != true && scheduling_live,
+            Some("revise") => {
+                let target_runnable =
+                    effect["after_fields"]["next_state"] != "DRAFT" && order_unheld_and_released;
+                let reopens_deps = effect["impact"]["reopened_dependents_total"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0;
+                (target_runnable || reopens_deps) && scheduling_live
+            }
+            Some("retry" | "rework" | "answer" | "reassign" | "scope_decide") => {
+                order_unheld_and_released && scheduling_live
+            }
+            Some("integration_retry") => scheduling_live,
+            Some("accept") => {
+                (effect["impact"]["wakes_parent"] == true
+                    || effect["impact"]["unblocks_dependents"] == true)
+                    && scheduling_live
+            }
+            Some("cancel") => effect["impact"]["wakes_parent"] == true && scheduling_live,
+            Some("clear_queue") => {
+                effect["impact"]["wakes_parent"] == true
+                    && (effect["target"]["automatic"] == true || clear_wakes_dispatched_parent)
+            }
+            _ => false,
+        }
+    } else if matches!(
+        ek,
+        "project" | "person" | "group_plan" | "message" | "delivery"
+    ) || (ek == "assignment"
+        && matches!(
+            ea,
+            Some("staffing_delegate" | "staffing_delegate_stop" | "shortage_decline")
+        ))
+    {
+        effect["execution_impact"]["may_start_work"] == true
+    } else if ek == "meeting" {
+        !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true
+    } else if ek == "goal"
+        && (matches!(effect["dispatch"].as_str(), Some("register" | "hold"))
+            || effect["order"]["next_state"] == "DRAFT"
+            || effect["target"]["stopped"] == true)
+    {
+        false
+    } else {
+        (ek == "goal" && effect["dispatch"] == "execute")
+            || effect["target"]["automatic"] == true
+            || effect["target"]["active_dispatch"].is_object()
+            || effect["execution_impact"]["may_start_work"] == true
+    }
+}
+
 fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     let ek = effect["kind"].as_str().unwrap_or("plan");
     let ea = effect["action"].as_str();
@@ -393,89 +470,6 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         ("inquiry" | "meeting" | "goal" | "order" | "coordination", _) => "project_shared",
         _ => "local_control_plane",
     };
-    let paid_runs = if manager::gate(effect) {
-        ea == Some("consult_manager")
-    } else if ek == "governance" {
-        effect["execution_impact"]["may_trigger_paid_runs"] == true
-    } else if ek == "order" {
-        let scheduling_live = effect["target"]["automatic"] == true
-            || effect["impact"]["active_dispatch"].is_object();
-        let clear_wakes_dispatched_parent = effect["impact"]["wakes_dispatched_parent"] == true;
-        let order_unheld_and_released =
-            effect["work_order"]["hold"] != true && effect["work_order"]["approval"] != true;
-        match ea {
-            Some("automatic") => effect["after_automatic"] == true,
-            Some("create") => {
-                effect["subtask"]["draft"] != true
-                    && effect["subtask"]["hold"] != true
-                    && effect["subtask"]["approval"] != true
-                    && scheduling_live
-            }
-            Some("publish") => order_unheld_and_released && scheduling_live,
-            Some("release") => effect["keeps_approval_flag"] != true && scheduling_live,
-            Some("approve") => effect["keeps_hold_flag"] != true && scheduling_live,
-            Some("revise") => {
-                let target_runnable =
-                    effect["after_fields"]["next_state"] != "DRAFT" && order_unheld_and_released;
-                let reopens_deps = effect["impact"]["reopened_dependents_total"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    > 0;
-                (target_runnable || reopens_deps) && scheduling_live
-            }
-            Some("retry" | "rework" | "answer" | "reassign" | "scope_decide") => {
-                order_unheld_and_released && scheduling_live
-            }
-            Some("integration_retry") => scheduling_live,
-            Some("accept") => {
-                (effect["impact"]["wakes_parent"] == true
-                    || effect["impact"]["unblocks_dependents"] == true)
-                    && scheduling_live
-            }
-            Some("cancel") => effect["impact"]["wakes_parent"] == true && scheduling_live,
-            Some("clear_queue") => {
-                effect["impact"]["wakes_parent"] == true
-                    && (effect["target"]["automatic"] == true || clear_wakes_dispatched_parent)
-            }
-            _ => false,
-        }
-    } else if matches!(
-        ek,
-        "project" | "person" | "group_plan" | "message" | "delivery"
-    ) || (ek == "assignment"
-        && matches!(
-            ea,
-            Some("staffing_delegate" | "staffing_delegate_stop" | "shortage_decline")
-        ))
-    {
-        effect["execution_impact"]["may_trigger_paid_runs"] == true
-    } else if ek == "meeting" {
-        !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true
-    } else if ek == "goal"
-        && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
-    {
-        false
-    } else {
-        (ek == "goal" && (effect["dispatch"] == "execute" && effect["target"]["stopped"] != true))
-            || effect["target"]["automatic"] == true
-            || effect["target"]["active_dispatch"].is_object()
-            || effect["execution_impact"]["may_trigger_paid_runs"] == true
-    };
-    let mut cost_bound = json!({
-        "paid_runs": paid_runs,
-        "runs": effect.get("runs").cloned().unwrap_or_else(|| json!(i32::from(paid_runs))),
-        "follow_up_turns_max": 1,
-        "price": "unknown",
-    });
-
-    if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_calls"].is_number() {
-        cost_bound["term_advice_calls"] = effect["policy"]["advice_calls"].clone();
-    }
-    if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_per_matter"] == true
-    {
-        cost_bound["advice_per_matter"] = json!(true);
-    }
-
     let mut changed_fields = serde_json::Map::new();
     changed_fields.insert("kind".into(), json!(ek));
     if let Some(a) = ea {
@@ -549,7 +543,6 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "pre_versions": Value::Object(pre_versions),
         "changed_fields": Value::Object(changed_fields),
         "audience": audience,
-        "cost_bound": cost_bound,
         "dependencies": dependencies,
         "impact_set": impact_set,
     })
@@ -838,9 +831,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
     match proposal {
         Preview::Plan(effect) => {
             if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
-                let env_check = plan_envelope(call, &effect);
-                let enables_execution = (!manager::gate(&effect)
-                    && env_check["cost_bound"]["paid_runs"] == true)
+                let enables_execution = may_start_work(&effect)
                     || (effect["kind"] == "order"
                         && effect["action"] == "accept"
                         && (effect["impact"]["wakes_parent"] == true
@@ -2740,7 +2731,7 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                     details.insert("reply_attempt_recorded".into(), json!(turn_attempted));
                     details.insert(
                         "reply_grant_expired".into(),
-                        json!(!grant_used && dl_ms <= now_ms()),
+                        json!(!grant_used && dl_ms > 0 && dl_ms <= now_ms()),
                     );
                 }
             }
@@ -2932,14 +2923,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     let turn = field(r, "turn")?;
     delegation::finish_root(db, r, &mut outcome.value)?;
     let resume = resume && !orders::handed_off(db, r, &outcome.value)?;
-    // Finishing approved work must never depend on a further paid turn.
-    let mut report = json!({"state":"done","result":outcome.value});
-    let resume = if resume && !budget::available(db, field(&r["requester"], "identity")?)? {
-        report["resume_skipped"] = json!("chat_budget_exhausted");
-        false
-    } else {
-        resume
-    };
+    let report = json!({"state":"done","result":outcome.value});
     let mut result = publish(db, r, report)?;
     matters::sync_decision(db, r, "done", &result)?;
     // The reviewed audience receives the minimal result and receipt_ref. No credential,
@@ -3011,6 +2995,19 @@ pub(in crate::store::work) fn perform(
         }
         return conflict("inactive_plan");
     }
+    let turn = receipt(tx, field(&r, "turn")?)?;
+    if turn["reply_protocol"] != 1 {
+        return conflict("review_required_after_upgrade");
+    }
+    // A local receipt remains available even when the user declined a follow-up.
+    let mut held;
+    let req = if req["resume"] == true && intent::turn_holds_reply(&turn) {
+        held = req.clone();
+        held["resume"] = json!(false);
+        &held
+    } else {
+        req
+    };
     if !issuing {
         if let Some(out) = handover::resume(tx, &r, req, false)? {
             return Ok(out);
@@ -3019,7 +3016,6 @@ pub(in crate::store::work) fn perform(
     if r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
         return conflict("plan_expired");
     }
-    let turn = receipt(tx, field(&r, "turn")?)?;
     if turn["progress"]["wake"].is_string() && turn["waiting"] == id {
         // A duplicate approval cannot skip a pending reconciliation or
         // shorten a retry delay. The recovery transaction owns this wake.
@@ -3113,8 +3109,7 @@ pub(in crate::store::work) fn perform(
             let planned = r["effect"]["scope"]["planned_count"]
                 .as_u64()
                 .unwrap_or_else(|| u64::from(r["effect"]["work_order"]["id"].is_string()));
-            let resume = req["resume"] == true
-                && budget::available(tx, field(&r["requester"], "identity")?)?;
+            let resume = req["resume"] == true;
             let mut result = publish(
                 tx,
                 &r,

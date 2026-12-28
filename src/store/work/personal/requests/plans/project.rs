@@ -448,9 +448,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             let in_flight_git_ops = count_in_flight_git_ops(db, &uid)?;
             let note = opt_trimmed(a, "note", "invalid_project_note")?.map(str::to_owned);
 
-            let may_trigger_paid_runs = action == "resume"
+            let may_start_work = action == "resume"
                 && (b.automatic || active_dispatch.is_object() || !p.members.is_empty());
-            if may_trigger_paid_runs
+            if may_start_work
                 && crate::store::work::personal::intent::turn_holds_execution(call.turn)
             {
                 return Ok(Preview::BlockedByIntent(
@@ -491,7 +491,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     },
                 },
                 "execution_impact": {
-                    "may_trigger_paid_runs": may_trigger_paid_runs,
+                    "may_start_work": may_start_work,
                 },
             });
             if let Some(n) = note {

@@ -33,7 +33,6 @@
 | `MPA_PERSONAL_CHAT=off` | 新个人消息的模型调用 |
 | `MPA_CHAT_TOOLS=off` | 个人会话工具和原生转交 |
 | `MPA_CHAT_PLANS=off` | 新的秘书拟办和方案执行 |
-| `MPA_CHAT_RESUME=off` | 回答、授权后的对话接续与原生转交 |
 | `MPA_NATIVE_REQUESTS=off` | 宿主实时提问和许可的转交 |
 
 - 先回到原对话，用 Ctrl+O 查看请求和已办步骤。核实后再继续有效的原请求。过期、换任或版本变化时重新核对。关闭弹窗只暂缓。

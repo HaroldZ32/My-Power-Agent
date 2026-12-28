@@ -93,7 +93,7 @@ def run(lab):
             tty.wait("发送给模型")
             tty.type("摊开花名册报一下今天的阵容")
             tty.keys("Enter")
-            tty.wait("可能产生费用")
+            tty.wait("发送共享上下文和问题")
             tty.keys("Y")
             tty.wait("three-current-appointments", timeout=45, also=("试试",))
             assert api.checked == 1 and api.calls == 2
