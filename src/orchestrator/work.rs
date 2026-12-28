@@ -460,7 +460,7 @@ impl ControlPlaneHandle {
                 }
             }
             Some("project_context") => self
-                .context_tool(&lease, r)
+                .context_tool(lease, r)
                 .await
                 .unwrap_or_else(|e| json!({"ok":false,"error":e})),
             Some("project_question") => match interaction::question(r) {
