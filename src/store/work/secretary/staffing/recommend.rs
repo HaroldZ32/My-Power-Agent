@@ -218,9 +218,6 @@ impl Review<'_> {
             let ids = ids
                 .as_array()
                 .ok_or_else(|| Error::Request("invalid_reserved_seats".into()))?;
-            if ids.len() > 64 {
-                return invalid("invalid_reserved_seats");
-            }
             for id in ids {
                 let id = id
                     .as_str()
@@ -247,7 +244,13 @@ impl Review<'_> {
             let need = shortages::review(self.tx, b, self.uid, field(plan, "need_id")?)?;
             need["remaining"].as_u64().unwrap_or(0) as usize
         } else {
-            let count = integer(plan.get("members"), 0, 16, "invalid_member_count")? as usize;
+            let count = usize::try_from(integer(
+                plan.get("members"),
+                0,
+                i64::MAX,
+                "invalid_member_count",
+            )?)
+            .map_err(|_| Error::Request("invalid_member_count".into()))?;
             count.saturating_sub(
                 existing
                     .iter()
@@ -256,7 +259,9 @@ impl Review<'_> {
             )
         };
         let members = members.saturating_sub(reserved.len() - usize::from(staged.is_some()));
-        let wanted = members + usize::from(leader_needed);
+        let wanted = members
+            .checked_add(usize::from(leader_needed))
+            .ok_or_else(|| Error::Request("invalid_member_count".into()))?;
         let budget = Budget::parse(plan)?;
         let (models, tracks) = self.runtimes(plan, budget.as_ref())?;
         let mut excluded = vec![];

@@ -2,6 +2,7 @@
 //! message or change the policy. A model may never construct a command.
 mod continuity;
 mod conversation;
+pub(crate) const MAX_DRAFT_BYTES: usize = 512 * 1024;
 mod drafts;
 pub(crate) mod intent;
 mod person;
@@ -213,8 +214,7 @@ fn invalid(code: &str) -> ControlError {
 
 impl Policy {
     fn validate(&mut self) -> Result<Value, ControlError> {
-        if self.team.len() > 32
-            || self.roots.len() > 128
+        if self.roots.len() > 128
             || self.allow.iter().any(|a| {
                 !matches!(
                     a.as_str(),

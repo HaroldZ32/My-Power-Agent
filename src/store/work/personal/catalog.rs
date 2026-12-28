@@ -101,7 +101,7 @@ pub fn personal_chat_tools(
                     "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
                     "standalone":{"type":"boolean","description":"For independent hires including a general manager candidate. Prevents project inheritance immediately after creation or import. Omit project, group and leader. Does not appoint anyone."},
                     "project":{"type":"string"},
-                    "count":{"type":"integer","minimum":1,"maximum":64},
+                    "count":{"type":"integer","minimum":1},
                     "names":{"type":"array","description":"Explicit names for new people only","items":{"type":"string"}},
                     "people":{"type":"array","description":"Selected existing names or IDs","items":{"type":"string"}},
                     "exclude":{"type":"array","items":{"type":"string"}},
@@ -173,7 +173,6 @@ pub fn personal_chat_tools(
                     "delegation":{"type":"object","properties":{"relation":{"type":"string"},"provider":{"type":"string"},"category":{"type":"string"}},"required":["relation","provider","category"],"additionalProperties":false},
                     "transfers":{
                         "type":"array",
-                        "maxItems":64,
                         "description":"Optional child subtask transfers for action=leader when the incoming leader currently owns open non-SUBMITTED subtasks.",
                         "items":{
                             "type":"object",
@@ -325,7 +324,7 @@ pub fn personal_chat_tools(
                         "additionalProperties":false,
                         "properties":{
                             "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
-                            "count":{"type":"integer","minimum":1,"maximum":64},
+                            "count":{"type":"integer","minimum":1},
                             "names":{"type":"array","items":{"type":"string"}},
                             "people":{"type":"array","items":{"type":"string"}},
                             "exclude":{"type":"array","items":{"type":"string"}},
@@ -378,7 +377,7 @@ pub fn personal_chat_tools(
                         "additionalProperties":false,
                         "properties":{
                             "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
-                            "count":{"type":"integer","minimum":1,"maximum":64},
+                            "count":{"type":"integer","minimum":1},
                             "names":{"type":"array","items":{"type":"string"}},
                             "people":{"type":"array","items":{"type":"string"}},
                             "exclude":{"type":"array","items":{"type":"string"}},

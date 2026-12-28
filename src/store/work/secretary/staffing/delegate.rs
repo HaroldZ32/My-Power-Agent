@@ -107,6 +107,7 @@ fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
     } else if appointment["agent"] != d["agent"]
         || appointment["epoch"] != d["epoch"]
         || appointment["policy"]["projects"][project] != uid
+        || !matches!(appointment["policy"]["level"].as_u64(), Some(1 | 2))
         || !director::authority::in_term(&appointment["policy"], now_ms())
     {
         "appointment_changed"

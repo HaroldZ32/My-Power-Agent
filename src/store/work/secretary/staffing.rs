@@ -208,7 +208,7 @@ impl<'a> Review<'a> {
         let leader = leader
             .or_else(|| original.clone())
             .ok_or_else(|| Error::Request("missing_leader".into()))?;
-        if additions.len() > 64 || additions.is_empty() && original.is_some() {
+        if additions.is_empty() && original.is_some() {
             return invalid("invalid_team_size");
         }
         if migration_pending(self.tx, &self.p.name)? {

@@ -92,7 +92,7 @@ impl Review<'_> {
             return conflict("manager_unavailable_choose_manually");
         }
         current(self.tx, self.p, &manager["epoch"], &manager["agent"])?;
-        let count = integer(plan.get("count"), 1, 16, "invalid_staffing_count")?;
+        let count = integer(plan.get("count"), 1, i64::MAX, "invalid_staffing_count")?;
         let h = models::harness(plan)?;
         let mut options = BTreeMap::<String, Value>::new();
         for role in ["leader", "member"] {
@@ -124,7 +124,7 @@ impl Review<'_> {
         }
         let context = json!({"project":self.p.name,"goal":field(plan,"goal")?,
             "need_leader":b.leader.is_none(),"members_needed":count,
-            "candidates":options.into_values().take(64).collect::<Vec<_>>()});
+            "candidates":options.into_values().collect::<Vec<_>>()});
         Ok(
             json!({"kind":"advice","agent":manager["agent"],"epoch":manager["epoch"],
             "expires_ms":manager["expires_ms"],"host":manager["host"],"harness":h,"context":context,
@@ -215,10 +215,7 @@ fn parse(effect: &Value, v: &Value) -> Result<Value> {
         .as_array()
         .ok_or_else(|| Error::Request("invalid_suggestion".into()))?;
     let needed = context["members_needed"].as_u64().unwrap_or_default() as usize;
-    if members.len() > needed
-        || !v["alternatives"].is_array()
-        || rows(&v["alternatives"]).len() > 16
-    {
+    if members.len() > needed || !v["alternatives"].is_array() {
         return invalid("invalid_suggestion_size");
     }
     for id in members {

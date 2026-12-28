@@ -85,7 +85,7 @@ pub(super) struct Panel {
     recommendations: bool,
     delegating: bool,
     nomination: delegations::Recommendations,
-    wanted: Option<u8>,
+    wanted: Option<i64>,
     budget: Value,
     page: Page,
     help: Option<u16>,
@@ -416,8 +416,8 @@ impl Panel {
                 self.edit("name", String::new());
             }
             "batch" => {
-                let Ok(n @ 1..=16) = s.parse::<u64>() else {
-                    return self.error(tr("Choose 1–16", "请输入 1 至 16"));
+                let Ok(n @ 1..) = s.parse::<i64>() else {
+                    return self.error(tr("Enter a positive number of people", "请输入正整数人数"));
                 };
                 let id = match mint_random_hex(6) {
                     Ok(id) => (u64::from_str_radix(&id, 16).unwrap() + 1).to_string(),
@@ -445,8 +445,8 @@ impl Panel {
                     .collect()
             }
             "count" => {
-                let Ok(n @ 1..=16) = s.parse::<u64>() else {
-                    return self.error(tr("Choose 1–16", "请输入 1 至 16"));
+                let Ok(n @ 1..) = s.parse::<i64>() else {
+                    return self.error(tr("Enter a positive number of people", "请输入正整数人数"));
                 };
                 self.assigning = json!({"kind":"advice","count":n,"goal":self.outcome});
                 self.selection = 0;

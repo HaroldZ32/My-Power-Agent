@@ -2352,7 +2352,7 @@ mod tests {
         begin(db, &message(db, "first-batch")).unwrap();
         launch(db, "first-batch").unwrap();
         let mut tool = json!({"action":"personal.tool","request_id":"first-batch","actor":secretary_id(db).unwrap(),
-          "platform":platform,"tool":"chat_staffing","args":{"mode":"hire","harness":"pi","count":2,"approve":true}});
+          "platform":platform,"tool":"chat_staffing","args":{"mode":"hire","harness":"pi","count":18,"approve":true}});
         assert!(requests::tool(db, &tool).is_err());
         tool["args"].as_object_mut().unwrap().remove("approve");
         let r = requests::tool(db, &tool).unwrap();
@@ -2375,7 +2375,7 @@ mod tests {
         wrong["decision"] = json!("deny");
         assert!(store.secretary(&wrong).is_err());
         let mut ids = vec![];
-        for _ in 0..2 {
+        for index in 0..18 {
             let issue = store.secretary(&advance).unwrap().value;
             let id = issue["issue"]["id"].clone();
             assert!(id.is_string() && !ids.contains(&id));
@@ -2388,6 +2388,18 @@ mod tests {
             assert_eq!(p["id"], id);
             assert!(store.secretary(&staged).is_err());
             recover(&store.db).unwrap();
+            if index == 16 {
+                let status = requests::inspect(
+                    &store.db,
+                    &json!({"action":"personal.request","id":r["request"]}),
+                )
+                .unwrap();
+                assert_eq!(status["state"], "executing");
+                assert_eq!(status["receipt"]["unified_state"], "partially_completed");
+                let issued = status["receipt"]["completed"].as_array().unwrap();
+                assert_eq!(issued.len(), index + 1);
+                assert!(issued.iter().any(|p| p["id"] == id));
+            }
             assert_eq!(store.secretary(&req).unwrap().value["replay"], true);
             assert_eq!(store.secretary(&advance).unwrap().value["confirm"], id);
             ids.push(id);
@@ -2395,7 +2407,7 @@ mod tests {
         }
         let result = store.secretary(&advance).unwrap().value;
         assert_eq!(result["state"], "done");
-        assert_eq!(result["completed"].as_array().unwrap().len(), 2);
+        assert_eq!(result["completed"].as_array().unwrap().len(), 18);
         assert_eq!(store.secretary(&advance).unwrap().value, result);
         assert_eq!(
             store.secretary(&req).unwrap().value["result"],
@@ -11248,7 +11260,7 @@ mod tests {
 
         // 8. Round-3 Codex & Copilot regressions:
         //    (a) `service_set` checks discovered effort capability (`effort.kind == "none"` rejects `effort: "high"`).
-        //    (b) `split_staffing_batch` preserves `exclude` (and `candidate_ref`) in `remaining_plan`.
+        //    (b) Long staffing reviews retain every person and exclusion in one decision.
         //    (c) Legacy `[version, seat]` secretary fingerprint upgrades without `personal_model_changed` or session revocation.
         let svc_eff_rej = run_tool(
             &mut s,
@@ -11287,9 +11299,18 @@ mod tests {
             &json!({"action": "personal.request", "id": split_excl["request"]}),
         )
         .unwrap();
+        let effect = &split_card["effect"];
+        assert_eq!(effect["exclude"], json!(["8382"]));
+        assert_eq!(effect["people"].as_array().unwrap().len(), 20);
+        assert!(effect["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != "8382"));
+        assert!(effect["batch_split"].is_null());
         assert_eq!(
-            split_card["effect"]["batch_split"]["remaining_plan"]["exclude"],
-            json!(["8382"])
+            effect["review_pages"],
+            json!([{"first":1,"last":16},{"first":17,"last":20}])
         );
         requests::decide(
             &s.db,

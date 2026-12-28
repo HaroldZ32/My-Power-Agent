@@ -183,7 +183,14 @@ fn a_missing_term_changed_runtime_or_overbroad_review_never_grants_authority() {
 
 #[test]
 fn an_unauthorized_role_or_insufficient_idle_candidates_is_returned_without_a_manager_call() {
-    for mode in ["role", "count", "cross_project", "expiry", "revoked"] {
+    for mode in [
+        "role",
+        "count",
+        "large_shortage",
+        "cross_project",
+        "expiry",
+        "revoked",
+    ] {
         let (f, mut s, q, plan) = configure();
         enable(&mut s, &q, plan);
         if mode == "cross_project" {
@@ -205,7 +212,11 @@ fn an_unauthorized_role_or_insufficient_idle_candidates_is_returned_without_a_ma
             } else {
                 "tester"
             },
-            if mode == "count" { 3 } else { 1 },
+            match mode {
+                "count" => 3,
+                "large_shortage" => 65,
+                _ => 1,
+            },
         );
         if mode == "expiry" {
             f.db()
@@ -471,4 +482,59 @@ fn a_leader_transfer_closes_the_approved_term_even_if_the_original_leader_return
             2
         );
     }
+}
+
+#[test]
+fn large_nominations_keep_all_reviewed_identities_including_the_last_seat() {
+    let (f, mut s, q, mut plan) = configure();
+    let mut pool = Vec::new();
+    let mut ids = Vec::new();
+    for index in 100..165 {
+        let id = index.to_string();
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: id.clone(),
+            name: format!("Reviewer {id}"),
+            token_hash: sha256_hex(&id),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+        pool.push(json!({"agent":id,"harness":"pi"}));
+        ids.push(id);
+    }
+    plan["pool"] = json!(pool);
+    let delegation = enable(&mut s, &q, plan);
+    assert_eq!(delegation["pool"].as_array().unwrap().len(), ids.len());
+    let need = request(&mut s, &q, "tester", ids.len());
+    let ticket = take(&mut s);
+    assert_eq!(
+        ticket["context"]["candidates"].as_array().unwrap().len(),
+        ids.len()
+    );
+    let answer = json!({"members":ids});
+    let nomination = finish(&mut s, &ticket, answer.clone());
+    assert_eq!(nomination["state"], "proposed", "{nomination}");
+    assert_eq!(nomination["members"], json!(ids));
+    assert_eq!(finish(&mut s, &ticket, answer), nomination);
+    let before = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(before["seats"].as_object().unwrap().len(), 2);
+    let request = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","need_id":need["id"],"add":pool}),
+        "accept-all",
+    );
+    let mut switched = request.clone();
+    switched["plan"]["add"][64]["agent"] = json!("6");
+    assert!(staff(&mut s, switched).is_err());
+    assert_eq!(before, user(&mut s, "demo", json!({"action":"list"})));
+    let receipt = staff(&mut s, request.clone()).unwrap();
+    let added = receipt["added"].as_array().unwrap();
+    assert_eq!(added.len(), ids.len());
+    assert!(ids.iter().all(|id| added.contains(&json!(id))));
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(staff(&mut s, request).unwrap(), receipt);
+    let current = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(current["seats"].as_object().unwrap().len(), 67);
+    assert!(ids.iter().all(|id| current["seats"][id]["harness"] == "pi"));
 }

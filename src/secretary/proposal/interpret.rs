@@ -135,7 +135,7 @@ pub(crate) fn extract(raw: &str, reply: &str, active: bool) -> Option<Turn> {
     let e: Extraction = serde_json::from_str(reply).ok()?;
     let lower = raw.to_ascii_lowercase();
     if e.negative
-        || e.count.is_some_and(|n| !(1..=16).contains(&n))
+        || e.count.is_some_and(|n| n == 0 || i64::try_from(n).is_err())
         || e.count
             .zip(super::count(&lower))
             .is_some_and(|(reported, stated)| reported != stated)

@@ -287,12 +287,8 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
         }
         req["agent"] = person["id"].clone();
         if let Some(projects) = a.get("projects") {
-            let list = projects
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| Error::Request("projects_required".into()))?;
-            if list.len() > 32 {
-                return invalid("narrow_project_reference");
+            if projects.as_array().is_none_or(Vec::is_empty) {
+                return invalid("projects_required");
             }
             req["projects"] = projects.clone();
         } else if renewal {
@@ -662,7 +658,7 @@ fn preview_staffing_delegation(
             let mgr_level = mgr["policy"]["level"].as_i64().unwrap_or(0);
             if !director::authority::in_term(&mgr["policy"], now_ms())
                 || mgr["policy"]["projects"][&name].as_str() != Some(uid.as_str())
-                || mgr_level < 1
+                || !matches!(mgr_level, 1 | 2)
             {
                 return Ok(Preview::Unavailable("manager_not_authorized"));
             }
@@ -1140,7 +1136,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             if let Some(raw_transfers) = a.get("transfers").filter(|v| !v.is_null()) {
                 let list = raw_transfers
                     .as_array()
-                    .filter(|l| l.len() <= 64)
+                    .filter(|l| l.len() <= b.orders.len())
                     .ok_or_else(|| Error::Request("invalid_leader_transfers".into()))?;
                 let mut seen_orders = BTreeSet::new();
                 for entry in list {

@@ -4,7 +4,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 fn entry(person: &Value, role: &str) -> Value {
-    json!({"id":person["id"],"identity":person["identity"],"role":role})
+    let identity = person["identity"]
+        .as_str()
+        .or_else(|| person["reference"].as_str());
+    json!({"id":person["id"],"identity":identity,"role":role})
 }
 
 /// The input is a server-side dry run plus the live, project-local roster.

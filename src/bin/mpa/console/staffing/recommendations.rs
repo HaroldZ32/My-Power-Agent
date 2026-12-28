@@ -68,8 +68,11 @@ impl Panel {
     pub(super) fn adjust(&mut self, key: &str, raw: &str) -> Dispatch {
         match key {
             "target" => {
-                let Ok(n @ 0..=16) = raw.parse::<u8>() else {
-                    return self.error(tr("Enter 0–16", "请输入 0 至 16"));
+                let Ok(n @ 0..) = raw.parse::<i64>() else {
+                    return self.error(tr(
+                        "Enter a nonnegative number of people",
+                        "人数请输入非负整数",
+                    ));
                 };
                 self.wanted = Some(n);
             }

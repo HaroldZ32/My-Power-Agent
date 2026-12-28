@@ -16,16 +16,16 @@ fn prompt(k: &str) -> &'static str {
         ),
         "cap" => tr("Max/call · e.g. CNY 0.25", "单次上限 · 例如 CNY 0.25"),
         "quote" => tr("Quoted cost per call", "该实例每次调用报价"),
-        "target" => tr("Team members · 0–16", "执行成员总数 · 0–16"),
+        "target" => tr("Team members", "执行成员总数"),
         "name" => tr("Display name · blank for auto", "显示姓名 · 留空自动生成"),
-        "batch" => tr("New contacts · 1–16", "新建人数 · 1 至 16"),
+        "batch" => tr("New contacts", "新建人数"),
         "outcome" => tr("Goal text", "目标描述"),
         "acceptance" => tr("How to verify", "验收方法"),
         "paths" => tr(
             "Write paths · commas · blank read-only · . whole copy",
             "写入范围 · 逗号分隔 · 空白只读 · . 整工程副本",
         ),
-        "count" => tr("Members needed · 1–16", "还需成员数 · 1 至 16"),
+        "count" => tr("Members needed", "还需成员数"),
         _ => "",
     }
 }

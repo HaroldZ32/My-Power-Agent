@@ -367,6 +367,8 @@ pub(super) fn get(db: &Connection, id: &str) -> Result<Value> {
         .ok_or_else(|| Error::NotFound("unknown_chat_request".into()))
 }
 
+const MAX_TOOL_RESULT_BYTES: usize = 24_576;
+
 // Only disclose the outcome of a consultation already in this secretary's
 // visible history. Never copy the manager prompt, reply or project contents.
 pub(super) fn prior_failure(db: &Connection, turn: &Value, history: &[Value]) -> Result<Value> {
@@ -514,7 +516,7 @@ impl Call<'_> {
             // An appointment is part of the local permission, not a model input.
             source.remove("membership");
         }
-        if result.to_string().len() > 24576 {
+        if result.to_string().len() > MAX_TOOL_RESULT_BYTES {
             return invalid("tool_result_too_large");
         }
         self.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,?,?,?,?)
