@@ -14,6 +14,7 @@ import unittest
 from autonomy_lab import Gate, HostTrace, abort_write
 from autonomy_matrix import COUNTS, main, metrics
 from harness_profiles import endpoint
+from live_home import observe
 
 
 class AutonomyFixtures(unittest.TestCase):
@@ -119,6 +120,26 @@ class AutonomyFixtures(unittest.TestCase):
             totals[key] += sample[key]
         self.assertEqual(totals["model_requests"], 4)
         self.assertIsNone(metrics(totals)["reviewed_joins"])
+
+    def test_usage_survives_service_cleanup_and_deduplicates_updates(self):
+        with tempfile.TemporaryDirectory() as tmp, observe(Path(tmp).resolve()) as usage:
+            home = Path(tmp).resolve()
+            session = "runtime/codex/8333/captain/sessions/2026/01/02/rollout-test.jsonl"
+            file = home / "state/service-hosts/personal/call" / session
+            file.parent.mkdir(parents=True)
+            record = json.dumps(dict(payload=dict(type="token_count", info=dict(
+                total_token_usage=dict(total_tokens=42)))))
+            file.write_text(record[:5])
+            self.assertEqual(usage.capture()["usage_increases"], 0)
+            with file.open("a") as out:
+                out.write(record[5:] + "\n" + record + "\n")
+            file.unlink()
+            persistent = home / "data" / session
+            persistent.parent.mkdir(parents=True)
+            persistent.write_text(record + "\n")
+            persistent.with_name("rollout-link.jsonl").symlink_to(persistent)
+            for _ in range(2):
+                self.assertEqual(usage.capture(), dict(sessions=2, usage_increases=2, incomplete_records=0))
 
     def test_failed_runs_and_untrusted_metrics(self):
         for malformed in ({"roots": -1}, {"runs": False}, {"token": "leak"}, {"intervals": [[2, 1]]}):

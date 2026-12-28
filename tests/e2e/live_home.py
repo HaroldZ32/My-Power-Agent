@@ -9,7 +9,8 @@ observer prompt accepts 'open', 'record', 'inspect' or 'finish' only.
 import argparse
 import hashlib
 import time
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 
 from autonomy_matrix import revision
 from roadmap_lab import Lab, REPO, nonce
@@ -89,33 +91,84 @@ def provision(lab):
     return dict(projects=projects, manager=seats[-1])
 
 
-def counts(home):
-    # Distinct positive usage updates are evidence of completed model replies.
-    # Do not guess the number of network retries from a process count.
-    sessions, completed, unreadable = 0, 0, 0
-    for path in home.glob("data/**/sessions/**/rollout-*.jsonl"):
-        if path.is_symlink() or not path.resolve().is_relative_to(home):
-            continue
-        sessions += 1
-        previous = 0
-        with path.open() as stream:
-            for line in stream:
-                try:
-                    item = json.loads(line).get("payload") or {}
-                except ValueError:
-                    unreadable += 1
-                    continue
-                if item.get("type") != "token_count":
-                    continue
+class Usage:
+    """Count completed provider replies, without guessing network retries."""
+
+    def __init__(self, home):
+        self.home = home
+        self.lock = threading.Lock()
+        self.active = {}
+        self.total = dict(sessions=0, usage_increases=0, incomplete_records=0)
+
+    def _read(self, path, stream, previous):
+        # A service removes its private directory on exit. Reading the open
+        # descriptor to EOF once more then captures its last completed turn.
+        ended = os.fstat(stream.fileno()).st_nlink == 0
+        while line := stream.readline():
+            if not line.endswith(b"\n") and not ended:
+                stream.seek(-len(line), os.SEEK_CUR)
+                break
+            try:
+                item = json.loads(line).get("payload") or {}
+            except ValueError:
+                self.total["incomplete_records"] += 1
+                continue
+            if item.get("type") == "token_count":
                 usage = (item.get("info") or {}).get("total_token_usage") or {}
                 total = usage.get("total_tokens", 0)
                 if total > previous:
-                    completed += 1
+                    self.total["usage_increases"] += 1
                     previous = total
-    return dict(sessions=sessions, usage_increases=completed, incomplete_records=unreadable)
+        if ended:
+            self.active.pop(path)
+            stream.close()
+        else:
+            self.active[path] = stream, previous
+
+    def capture(self):
+        with self.lock:
+            # Search only host directories. Never traverse an assigned project.
+            roots = ("state/service-hosts/*/*", "data/work-hosts/*/*", "data")
+            for root in roots:
+                for prefix in ("", "model-sources/*/*/"):
+                    pattern = f"{root}/{prefix}runtime/codex/*/*/sessions/**/rollout-*.jsonl"
+                    for path in self.home.glob(pattern):
+                        if path in self.active or path.resolve() != path:
+                            continue
+                        try:
+                            stream = path.open("rb")
+                        except FileNotFoundError:
+                            continue
+                        self.active[path] = stream, 0
+                        self.total["sessions"] += 1
+            for path, (stream, previous) in list(self.active.items()):
+                self._read(path, stream, previous)
+            return dict(self.total)
 
 
-def snapshot(home):
+@contextmanager
+def observe(home):
+    usage = Usage(home)
+    stop = threading.Event()
+
+    def follow():
+        while not stop.wait(.1):
+            usage.capture()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        observer = pool.submit(follow)
+        try:
+            yield usage
+        finally:
+            stop.set()
+            try:
+                observer.result()
+            finally:
+                for stream, _ in usage.active.values():
+                    stream.close()
+
+
+def snapshot(home, provider):
     path = home / "state/mailbox.sqlite3"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -147,7 +200,7 @@ def snapshot(home):
                         CASE WHEN json_valid(result) THEN result ELSE '{}' END->>'action' AS result FROM work_runs ORDER BY started_ms"""),
             reports=rows("""SELECT seq,uid,order_id,kind,object,version,state,created_ms,ack_ms,
                            visible_ref IS NOT NULL AS delivered FROM order_events ORDER BY seq"""),
-            provider=counts(home))
+            provider=provider)
 
 
 def artifacts(lab, setup, observation):
@@ -186,7 +239,7 @@ def artifacts(lab, setup, observation):
 def trial(home, report):
     lab = Lab(home)
     version = configure(lab)
-    with lab.serve():
+    with lab.serve(), observe(home) as usage:
         setup = provision(lab)
         info = dict(case="V28", cli=version, **revision(), **setup)
         (report / "setup.json").write_text(json.dumps(info, indent=2) + "\n")
@@ -196,7 +249,7 @@ def trial(home, report):
 
         def record(inspect=False):
             nonlocal index
-            data = snapshot(home)
+            data = snapshot(home, usage.capture())
             if inspect:
                 data["artifacts"] = artifacts(lab, setup, data)
             with (report / f"observation-{index:03d}.json").open("x") as out:
