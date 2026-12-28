@@ -28,6 +28,31 @@ pub(super) struct Panel {
     pub footer: Rect,
 }
 
+pub(super) fn order_line(o: &Value) -> String {
+    let project = view::visible(text(&o["project"]));
+    let id = view::visible(text(&o["order_id"]));
+    let state = view::visible(text(&o["status"]));
+    let version = &o["version"];
+    let mut line = format!("{project} · {id} v{version} · {state}");
+    if let Some(owner) = o["owner"].as_str().filter(|s| !s.is_empty()) {
+        line.push_str(&format!(" · #{}", view::visible(owner)));
+    }
+    line
+}
+
+pub(super) fn order_update(o: &Value) -> String {
+    let mut line = format!("{} · {}", tr("Order update", "工单有变化"), order_line(o));
+    match text(&o["resume_skipped"]) {
+        "chat_budget_exhausted" => line.push_str(tr(
+            "\nNo follow-up turn left · /budget",
+            "\n续答轮次已用完 · /budget",
+        )),
+        "paid_reply_held" => line.push_str(tr("\nPaid replies paused", "\n已暂停付费续答")),
+        _ => {}
+    }
+    line
+}
+
 pub(super) fn topic(s: &str) -> &str {
     match s {
         "deliveries" => tr("Delivery IDs, revisions and states", "交付编号、版本与状态"),

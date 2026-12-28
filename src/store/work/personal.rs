@@ -8,6 +8,7 @@ const DEFAULT_GOAL_MINUTES: u64 = 60;
 pub(in crate::store) mod catalog;
 mod intent;
 mod matters;
+mod orders;
 pub(super) mod profile;
 mod progress;
 mod recovery;
@@ -55,6 +56,12 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
     requests::recover(db, false)?;
+    db.execute(
+        "UPDATE personal_turns SET status='interrupted',updated_ms=?,
+        body=json_set(json_remove(body,'$.progress.wake'),'$.reason','order_wait_disabled')
+        WHERE status='waiting' AND body->>'$.progress.wake'='order'",
+        [now_ms()],
+    )?;
     // With recovery disabled, manual review must remain reachable.
     db.execute(
         "UPDATE personal_turns SET body=json_remove(body,'$.progress.wake')
@@ -365,6 +372,12 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
     let contact = peer(db, turn)?;
     requests::check_session(db, turn)?;
     requests::check_continuation(db, turn)?;
+    if let Some(o) = turn.get("order_receipt") {
+        if turn["business_reads"] != true {
+            return conflict("order_wait_unavailable");
+        }
+        requests::project_ref(db, field(o, "project")?, field(o, "instance")?)?;
+    }
     if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
         return conflict("contact_changed");
     }
@@ -1151,6 +1164,9 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
     if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {
+        if turn["progress"]["wait"]["kind"] == "order" {
+            return recovery::report(db, key, "cancelled");
+        }
         let id = field(&turn, "waiting")?;
         let request = requests::get(db, id)?;
         if request["state"] == "executing" && request["effect"]["action"] == "consult_manager" {
@@ -1183,6 +1199,13 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         // The reservation stays held until host teardown has completed.
         db.execute("UPDATE personal_turns SET body=json_set(body,'$.cancelling',json('true')) WHERE request_id=?",[key])?;
         return receipt(db, key);
+    }
+    if req["action"] == "personal.finish"
+        && req["recovery"] == true
+        && turn["cancelling"] != true
+        && turn["progress"]["wait"]["kind"] == "order"
+    {
+        return orders::park(db, &turn);
     }
     if let Some(id) = turn["waiting"].as_str() {
         let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred'))",[id],|r|r.get(0))?;

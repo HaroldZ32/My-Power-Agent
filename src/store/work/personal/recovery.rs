@@ -33,7 +33,7 @@ pub(super) fn dispatch(db: &Connection, req: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-fn report(db: &Connection, key: &str, reason: &str) -> Result<Value> {
+pub(super) fn report(db: &Connection, key: &str, reason: &str) -> Result<Value> {
     let stage = if reason.ends_with("_unknown") {
         "reconcile"
     } else {
@@ -287,7 +287,9 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
             report(db, key, "service_interrupted")?;
             continue;
         }
-        if t["status"] == "waiting" {
+        if t["status"] == "generating" && p["wait"]["kind"] == "order" {
+            orders::park(db, &t)?;
+        } else if t["status"] == "waiting" {
             if let Some(id) = t["waiting"].as_str() {
                 if unfinished.contains(key)
                     && current(db, &t).is_ok()
@@ -332,11 +334,26 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut jobs = Vec::new();
     let mut changed = false;
     let mut next = None::<i64>;
+    let mut projects = std::collections::BTreeSet::new();
     for t in turns {
         let p = &t["progress"];
         let key = field(&t, "request_id")?;
         let wait = &p["wait"];
         let wake = field(p, "wake")?;
+        if wake == "order" {
+            match orders::reconcile(db, &t, now)? {
+                orders::Check::Sleep(due) => {
+                    projects.insert(field(&wait["order"], "project")?.to_owned());
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+                orders::Check::Resume(turn) => {
+                    jobs.push(json!({"turn":turn}));
+                    changed = true;
+                }
+                orders::Check::Done => changed = true,
+            }
+            continue;
+        }
         let due = if wait["kind"] == "queue" {
             now
         } else {
@@ -405,5 +422,5 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"jobs":jobs,"changed":changed,"next_ms":next}))
+    Ok(json!({"jobs":jobs,"changed":changed,"next_ms":next,"projects":projects}))
 }

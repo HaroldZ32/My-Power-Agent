@@ -301,6 +301,12 @@ impl ControlPlaneHandle {
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
             }
+            if req["op"] == "chat_follow"
+                && req["wait_for_change"] == true
+                && !personal::recovery_enabled()
+            {
+                return Some(json!({"ok":false,"error":"order_wait_disabled"}));
+            }
             let needs_platform = planning
                 || (req["op"] == "chat_lookup"
                     && scope.role == ServiceRole::Secretary
@@ -365,7 +371,10 @@ impl ControlPlaneHandle {
                 .and_then(|v| v.remove("_monitor"))
                 .or(failed)
                 .unwrap_or_default();
-            if output["state"] == "waiting" || output["hard_stop_loop"] == true {
+            if output["state"] == "waiting"
+                || output["state"] == "waiting_for_order"
+                || output["hard_stop_loop"] == true
+            {
                 scope.stop.send_replace(Some("service_interrupted"));
             } else if scope.role == ServiceRole::Secretary && signal["advanced"] == true {
                 // The mailbox validated identity, seat, grants and attempt
