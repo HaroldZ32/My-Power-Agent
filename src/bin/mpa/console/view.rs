@@ -349,7 +349,7 @@ impl App {
             if self.dialog.is_some() {
                 self.briefing.visible = matches!(self.dialog, Some(Dialog::Briefing(_)))
                     && self.briefing.read.is_some();
-            } else if self.briefing.badge && self.notice.is_empty() {
+            } else if self.briefing.badge.is_some() && self.notice.is_empty() {
                 let hint = Rect::new(area.x, area.bottom() - 2, area.width, 1);
                 f.render_widget(Block::new().bg(INK), hint);
                 f.render_widget(
