@@ -59,43 +59,12 @@ impl Gate {
     // user receipt and active project execution are required to keep running.
     // Old finite permissions and ambiguous requests require reconciliation.
     fn legacy(&mut self, db: &Connection, project: &str, uid: &str, b: &Board) -> Result<()> {
-        let mut st = db.prepare("SELECT goal FROM goal_grants WHERE uid=?")?;
-        let limited = st
-            .query_map([uid], |r| r.get(0))?
-            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
-        let mut st = db.prepare("SELECT response->>'id' FROM work_log
-            WHERE project=? AND actor='0' AND request->>'action'='create' AND response->>'id' IS NOT NULL")?;
-        let known = st
-            .query_map([project], |r| r.get(0))?
-            .collect::<rusqlite::Result<BTreeSet<String>>>()?;
-        let mut same = BTreeMap::new();
-        for o in b
-            .orders
-            .iter()
-            .filter(|o| o.parent.is_none() && !self.roots.contains_key(&o.id))
-        {
-            *same
-                .entry((&o.outcome, &o.scope, &o.acceptance))
-                .or_insert(0_usize) += 1;
-        }
-        for root in b.orders.iter().filter(|o| o.parent.is_none()) {
-            if self.roots.contains_key(&root.id) {
-                continue;
+        let plan = migration::Inventory::read(db, project, uid, b)?;
+        self.paused |= plan.stopped;
+        for (id, decision) in plan.roots {
+            if !self.roots.contains_key(&id) {
+                self.put(&id, &decision.intent);
             }
-            let intent = if limited.contains(&root.id) {
-                "reconcile"
-            } else if (b.automatic || !b.enabled)
-                && known.contains(&root.id)
-                && same[&(&root.outcome, &root.scope, &root.acceptance)] == 1
-                && !root.approval
-                && !root.hold
-                && root.state != "DRAFT"
-            {
-                "execute"
-            } else {
-                "historical"
-            };
-            self.put(&root.id, intent);
         }
         Ok(())
     }
@@ -156,7 +125,7 @@ impl Gate {
             if self.paused {
                 db.execute("INSERT OR IGNORE INTO project_pauses(uid,actor,reason,created_ms) VALUES(?,'0','explicit_stop',?)",params![uid,at])?;
             } else {
-                db.execute("DELETE FROM project_pauses WHERE uid=? AND actor='0' AND reason='explicit_stop'",[&uid])?;
+                db.execute("DELETE FROM project_pauses WHERE uid=? AND actor='0' AND reason IN ('explicit_stop','backfill:explicit_stop')",[&uid])?;
             }
             self.stop_changed = false;
         }

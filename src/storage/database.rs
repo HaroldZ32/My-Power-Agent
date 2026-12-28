@@ -97,7 +97,9 @@ pub(crate) const REPLY_SCOPE_WRITER: i64 = 57;
 pub(crate) const REPLY_SCOPE_SCHEMA: &str = "CREATE TABLE direct_reply_scopes(
     identity TEXT PRIMARY KEY NOT NULL, agent TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
     body TEXT CHECK(body IS NULL OR json_valid(body)), deadline INTEGER, through_seq INTEGER NOT NULL)";
-pub(crate) const MAILBOX_WRITER: i64 = REPLY_SCOPE_WRITER;
+/// Freeze the disposition of older tasks before enabling per-order execution.
+pub(crate) const AUTONOMY_WRITER: i64 = 58;
+pub(crate) const MAILBOX_WRITER: i64 = AUTONOMY_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;

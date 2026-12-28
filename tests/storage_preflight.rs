@@ -2231,3 +2231,107 @@ fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
     drop(db);
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn v25_dispatch_inventory_and_stop_are_read_only_atomic_and_replayable() {
+    for version in [54, 55, 56, 57] {
+        let f = Fixture::new();
+        f.report("storage-migrate");
+        let db = Connection::open(&f.mailbox).unwrap();
+        db.execute_batch("DELETE FROM order_dispatch; DELETE FROM project_pauses;")
+            .unwrap();
+        previous_writer(&db, version);
+        db.execute_batch(r#"UPDATE projects SET status='active' WHERE name='app';
+            INSERT INTO work_log(project,actor,request_id,request,response,created_ms)
+                VALUES('app','0','stop-uid','{"action":"automatic","on":false,"expected_instance":"app-instance"}','{"version":5}',9);
+            INSERT INTO goal_grants VALUES('app-instance','finite','WO-2','exhausted',10,'{}',1);"#).unwrap();
+        let original: String = db
+            .query_row("SELECT body FROM work_boards", [], |r| r.get(0))
+            .unwrap();
+        let mut b: Value = serde_json::from_str(&original).unwrap();
+        for i in 2..=6 {
+            let id = format!("WO-{i}");
+            let item = serde_json::json!({"id":id,"issuer":"0","owner":"801","state":"READY","note":"",
+                "outcome":"private user instruction","scope":if i<5 {"tests"} else {"src"},"acceptance":"ok",
+                "depends_on":[],"hold":i==5,"approval":i==6,"version":1});
+            b["orders"].as_array_mut().unwrap().push(item);
+            db.execute(
+                "INSERT INTO work_log(project,actor,request_id,request,response,created_ms)
+                VALUES('app','0',?,'{\"action\":\"create\"}',?,8)",
+                [&id, &serde_json::json!({"id":id}).to_string()],
+            )
+            .unwrap();
+        }
+        db.execute("UPDATE work_boards SET body=?", [b.to_string()])
+            .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format
+                WHEN new.min_writer=58 BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .unwrap();
+        drop(db);
+        let before = f.snapshot();
+        let report = f.report("storage-check");
+        assert_eq!(before, f.snapshot());
+        let group = &report["dispatch_inventory"][0];
+        assert_eq!(group["instance"], "app-instance");
+        assert_eq!(group["project_stopped"], true);
+        assert_eq!(group["reconcile"].as_array().unwrap().len(), 2);
+        assert_eq!(group["held"].as_array().unwrap().len(), 4);
+        assert_eq!(group["retired"]["finite_goal_permissions"][0], "WO-2");
+        assert!(!group.to_string().contains("private user instruction"));
+        assert!(!f.run("storage-migrate").status.success());
+        let db = Connection::open(&f.mailbox).unwrap();
+        assert_eq!(
+            db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            57
+        );
+        for table in ["order_dispatch", "project_pauses"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        db.execute("DROP TRIGGER stop", []).unwrap();
+        drop(db);
+        let after = f.report("storage-migrate");
+        assert_eq!(after["dispatch_inventory"], report["dispatch_inventory"]);
+        assert_eq!(after, f.report("storage-migrate"));
+        assert_eq!(after["counts"], report["counts"]);
+        let db = Connection::open(&f.mailbox).unwrap();
+        assert_eq!(
+            db.query_row("SELECT body FROM work_boards", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            b.to_string()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM order_dispatch WHERE intent='reconcile'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM project_pauses WHERE uid='app-instance'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM order_attempts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

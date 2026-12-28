@@ -14,6 +14,7 @@ pub(super) mod groups;
 pub(super) mod interaction;
 mod liveness;
 mod meetings;
+pub(in crate::store) mod migration;
 mod models;
 pub(super) mod personal;
 mod planning;
