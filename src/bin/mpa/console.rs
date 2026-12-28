@@ -1476,6 +1476,7 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
         listener.stop().await;
         result.map_err(|e| e.to_string())?;
         if app.quit {
+            language::save();
             return Ok(());
         }
         if let Err(e) = memory::run(&[]).await {

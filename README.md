@@ -257,6 +257,7 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 | ↑ ↓ / Enter while browsing | Select an item and inspect its actions |
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
+| `/exit` | Type it in the empty home prompt and press Enter, or select it from Ctrl+K. This closes the console and leaves background work running. Pasting the command or entering a partial match won't quit |
 
 ### Permissions and project work
 
@@ -282,7 +283,8 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 ### Deliveries and settings
 - For **snapshot deliveries**, choose `/delivery`, inspect the version, destination and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
-- Open **Settings** to pick hosts and models for the secretary and manager, edit memory settings or pair devices. Chinese locales default to Simplified Chinese. Other locales default to English. Override with `mpa --lang en|zh` or `MPA_LANG=en|zh`. Use `mpa --legacy` to open the classic console.
+- Open **Settings** to pick hosts and models for the secretary and manager, edit memory settings or pair devices. Use `mpa --legacy` to open the classic console.
+- Press **L** while browsing to switch languages. On normal exit the console saves its final language in `$XDG_CONFIG_HOME/mpa/language` or `~/.config/mpa/language`. Startup uses `--lang en|zh`, then `MPA_LANG`, then the saved choice, then the system locale. Chinese locales default to Simplified Chinese and others to English. Noninteractive commands leave this setting unchanged.
 
 ---
 

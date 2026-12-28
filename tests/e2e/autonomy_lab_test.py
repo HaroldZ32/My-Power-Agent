@@ -1,0 +1,117 @@
+"""Offline checks for M72–M78 evidence collection. No installed host required."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import http.client
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from autonomy_lab import Gate, HostTrace, abort_write
+from autonomy_matrix import main, metrics
+from harness_profiles import endpoint
+
+
+class AutonomyFixtures(unittest.TestCase):
+    def test_post_discovery_authenticated_callback_and_lost_reply(self):
+        with endpoint("pi", 0) as api:
+            api.workflow = lambda *_: {"answer": "private fixture data"}
+            api.barrier = threading.Barrier(1)
+            callback, handler = api.workflow, api.RequestHandlerClass
+
+            def post(messages):
+                with closing(http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)) as client:
+                    tools = [dict(name="whoami")]
+                    client.request("POST", "/", json.dumps(dict(messages=messages, tools=tools)),
+                                   {"Authorization": "Bearer " + api.secret})
+                    response = client.getresponse()
+                    response.read()
+                    return response.status
+
+            with HostTrace(api, drop_reply=1) as trace:
+                self.assertEqual(post([]), 200)
+                self.assertEqual((trace.posts, trace.accepted), (1, 0))
+                identified = [dict(role="tool", content=json.dumps(dict(agent_id=api.owner)))]
+                with self.assertRaises(http.client.RemoteDisconnected):
+                    post(identified)
+                self.assertEqual((trace.posts, trace.accepted), (2, 1))
+                self.assertEqual(post(identified), 200)
+                self.assertEqual((trace.posts, trace.accepted), (3, 2))
+                events = trace.events()
+                self.assertEqual([row[0] for row in events],
+                                 ["post", "post", "accepted", "dropped", "post", "accepted"])
+                self.assertNotIn(api.secret, str(events))
+                self.assertNotIn("private fixture data", str(events))
+            self.assertIs(api.workflow, callback)
+            self.assertIs(api.RequestHandlerClass, handler)
+            self.assertFalse(api.error)
+
+    def test_commit_failure_leaves_no_orphan_and_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.db"
+            with closing(sqlite3.connect(path)) as control, closing(sqlite3.connect(path)) as db:
+                control.executescript("CREATE TABLE orders(id INTEGER); CREATE TABLE receipts(id INTEGER);")
+
+                def commit():
+                    with db:
+                        db.execute("INSERT INTO orders VALUES(1)")
+                        db.execute("INSERT INTO receipts VALUES(1)")
+
+                with abort_write(control, "receipts"):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "fixture interrupted write"):
+                        commit()
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM orders").fetchone(), (0,))
+                commit()
+                for table in ("orders", "receipts"):
+                    self.assertEqual(db.execute(f"SELECT id FROM {table}").fetchall(), [(1,)])
+
+    def test_parallel_worker_finishes_before_release(self):
+        gate = Gate(timeout=5)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(gate.hold)
+            try:
+                self.assertTrue(gate.entered.wait(5))
+                second = pool.submit(lambda: (time.monotonic_ns(), time.monotonic_ns()))
+                start, end = second.result(timeout=5)
+                self.assertFalse(first.done())
+            finally:
+                gate.release.set()
+            first.result(timeout=5)
+        begin, finish = gate.interval()
+        self.assertLess(begin, start)
+        self.assertLess(end, finish)
+
+    def test_partial_or_baseline_results_never_certify_acceptance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "first"
+            args = ["--case", "V28", "--report", str(dest), "--kind", "baseline",
+                    "--", sys.executable, "-c", """print('AUTONOMY {"roots":0}'); # private-arg"""]
+            self.assertEqual(main(args), 0)
+            report = (dest / "V28.json").read_text()
+            self.assertNotIn("private-arg", report)
+            data = json.loads(report)
+            self.assertEqual(data["acceptance"], "pending")
+            self.assertEqual(data["metrics"]["roots"], 0)
+            self.assertIsNone(data["metrics"]["approvals"])
+            with self.assertRaises(FileExistsError):
+                main(args)
+            self.assertEqual((dest / "V28.json").read_text(), report)
+
+    def test_failed_runs_and_untrusted_metrics(self):
+        for malformed in ({"roots": -1}, {"runs": False}, {"token": "leak"}, {"intervals": [[2, 1]]}):
+            with self.assertRaises(ValueError):
+                metrics(malformed)
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, code in (("V01", """print('AUTONOMY {"bad":"private"}')"""),
+                               ("V11", "raise SystemExit(3)")):
+                dest = Path(tmp) / case
+                status = main(["--case", case, "--report", str(dest), "--kind", "loopback",
+                               "--", sys.executable, "-c", code])
+                self.assertNotEqual(status, 0)
+                report = (dest / (case + ".json")).read_text()
+                self.assertNotIn("private", report)
+                self.assertEqual(json.loads(report)["acceptance"], "failed")

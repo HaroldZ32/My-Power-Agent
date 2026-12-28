@@ -172,7 +172,14 @@ pub fn name<'a>(value: Option<&'a Value>, error: &str) -> Result<&'a str> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod test_clock;
+
 fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(now) = test_clock::current() {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
