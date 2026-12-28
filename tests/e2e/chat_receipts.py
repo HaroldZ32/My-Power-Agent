@@ -54,6 +54,11 @@ def exercise(lab):
             say(tty, "/revoke")
             tty.wait("已撤权")
             before = turns(lab)
+            turn = before["items"][-1]
+            lookup = dict(action="personal.evidence", to=turn["to"], request_id=turn["request_id"],
+                          call_id=turn["calls"][-1]["call_id"])
+            saved = lab.api("secretary", **lookup)
+            assert "RECEIPT-TASK-8746" in str(saved["result"])
             click(tty, "回执")
             tty.wait("回执记录", also=("项目进度和工单摘要", "请核实项目进度"))
             click(tty, "请核实项目进度", last=True)
@@ -85,13 +90,18 @@ def exercise(lab):
             tty.wait("Receipts ", also=("chat_lookup",))
             tty.type("请核实项目进度")
             tty.keys("Enter")
-            tty.wait("Read-only receipt")
-            seen = ""
-            for _ in range(15):
-                seen += tty.run("capture-pane", "-p")
+            frame = tty.wait("Read-only receipt", also=("↑↓ Read",))
+            # tmux can accept several keystrokes between redraws. Wait
+            # for each scroll so a narrow viewport cannot skip the title.
+            for _ in range(25):
+                assert "RECEIPT-TASK-8747" not in frame
+                if "RECEIPT-TASK-8746" in frame:
+                    break
                 tty.keys("Down")
-            seen += tty.run("capture-pane", "-p")
-            assert "RECEIPT-TASK-8746" in seen and "RECEIPT-TASK-8747" not in seen, seen[-2000:]
+                frame = lab.until(lambda: tty.run("capture-pane", "-p"),
+                                  lambda view: view != frame and "↑↓ Read" in view, timeout=4)
+            assert "RECEIPT-TASK-8746" in frame and "RECEIPT-TASK-8747" not in frame, frame
+            assert lab.api("secretary", **lookup) == saved
             assert api.posts == direct_posts + 3
         print("V4/V8 direct directory receipt, restricted read after revoke/restart, denied receipt withheld data", api.posts)
 

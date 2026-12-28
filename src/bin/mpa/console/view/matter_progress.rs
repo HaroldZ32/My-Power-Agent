@@ -143,7 +143,7 @@ pub(super) fn details(t: &Value, now: i64) -> String {
             }
             if matches!(
                 t["reason"].as_str(),
-                Some("personal_result_unknown" | "manager_result_unknown")
+                Some("personal_result_unknown" | "manager_result_unknown" | "empty_service_reply")
             ) {
                 let id = if t["reason"] == "manager_result_unknown" {
                     t["business"]["id"].as_str()
@@ -255,6 +255,10 @@ pub(super) fn details(t: &Value, now: i64) -> String {
 
 pub(super) fn reason(code: &str) -> &str {
     match code {
+        "empty_service_reply" => tr(
+            "The host finished without a reply. This call may be billed. No retry.",
+            "宿主已结束本轮，未返回答复。本次调用可能已计费，未重发。",
+        ),
         "personal_result_unknown" => tr(
             "Check the provider bill. Reply unknown, request not resent.",
             "待核对 · 答复未知，可能已计费。请核对供应方账单，未重发。",
@@ -360,6 +364,8 @@ mod tests {
         let secretarial = details(&t, 61_000);
         assert!(secretarial.contains("secretary-request"));
         assert!(!secretarial.contains("original-manager-request"));
+        assert!(reason("empty_service_reply").contains(tr("without a reply", "未返回答复")));
+        assert!(reason("empty_service_reply").contains(tr("No retry", "未重发")));
         assert_ne!(reason("denied"), "denied");
         let expired = reason("personal_queue_timeout");
         assert!(expired.contains(tr("queued attempt", "本次排队")));

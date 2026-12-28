@@ -88,9 +88,9 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     let lost = reason == "service_timeout"
         || reason == "service_probe_failed"
         || reason.ends_with("_host_unavailable")
-        || reason == "service_restarted"
-        || reason == "empty_service_reply";
-    if !stalled && !lost {
+        || reason == "service_restarted";
+    let empty = reason == "empty_service_reply";
+    if !stalled && !lost && !empty {
         return Ok(None);
     }
     let stop = |why| report(db, key, why).map(Some);
@@ -99,6 +99,11 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     }
     if confirmed(db, turn)? {
         return complete_locally(db, key).map(Some);
+    }
+    // A completed host can return an empty answer after a native
+    // refusal. Preserve that outcome without retrying a billable call.
+    if empty {
+        return stop(reason);
     }
     let unsent = p["dispatch"]["phase"] == "reserved" && p["dispatch"]["attempt"] == turn["starts"];
     // A live host was stopped by the platform after verified tool replies,

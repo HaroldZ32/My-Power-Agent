@@ -682,7 +682,14 @@ fn stall_survives_restart_with_one_rebuild_and_no_duplicate_wakeup() {
 
 #[test]
 fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
-    for phase in ["reserved", "sent", "cancelled", "budget", "invalid"] {
+    for phase in [
+        "reserved",
+        "sent",
+        "empty",
+        "cancelled",
+        "budget",
+        "invalid",
+    ] {
         let mut s = store();
         if phase == "budget" {
             set_turn_limit(&mut s, "limit", json!(1));
@@ -698,6 +705,15 @@ fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
                 &json!({"action":"personal.interrupt","request_id":"long"}),
             )
             .unwrap();
+        }
+        if phase == "empty" {
+            let ended = finish(
+                db,
+                &json!({"action":"personal.finish","request_id":"long",
+                "attempt":1,"answer":"","recovery":true}),
+            )
+            .unwrap();
+            assert_eq!(ended["progress"]["stage"], "reported");
         }
         if phase == "budget" || phase == "invalid" {
             repeated_page(db);
@@ -724,6 +740,7 @@ fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
                 t["reason"],
                 match phase {
                     "sent" => "personal_result_unknown",
+                    "empty" => "empty_service_reply",
                     "cancelled" => "service_interrupted",
                     "budget" => "chat_budget_exhausted",
                     _ => "secretary_no_progress_loop",

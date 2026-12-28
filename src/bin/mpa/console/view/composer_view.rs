@@ -557,10 +557,6 @@ impl App {
                             "The host could not apply the requested effort. Check the levels offered for this model and login.",
                             "宿主无法应用指定的推理强度，请核对该账号和模型支持的档位。",
                         )),
-                        Some("empty_service_reply") => Some(tr(
-                            "The host ended this turn without a reply.",
-                            "宿主结束了本轮，未返回答复。",
-                        )),
                         Some("native_input_cancelled") => Some(tr(
                             "Question cancelled or unavailable. No answer sent.",
                             "宿主提问已取消或不可用，未发送答案。",

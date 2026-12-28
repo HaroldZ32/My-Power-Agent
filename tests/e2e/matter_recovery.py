@@ -149,7 +149,7 @@ def unknown(lab):
         restart(lab, stack, api)
         for lang, label in (("zh", "可能已计费"), ("en", "provider bill")):
             with Terminal(lab).open(lang, 58, 22) as tty:
-                tty.wait(label, absent=("REPLY-LOST",))
+                tty.wait(label, also=(turn["request_id"],), absent=("REPLY-LOST",))
         assert wait(lab, "interrupted")["request_id"] == turn["request_id"]
         assert api.posts == 1 and not turns(lab)["pending"]
         print("V6 original provider prompt accepted, no receipt, two restarts, posts=1, replays=0")
@@ -211,7 +211,7 @@ def consult(lab, missing_reply=False):
             assert not lab.board()["orders"] and manager.checked == 1 and api.posts == posts
             assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
             with Terminal(lab).open("zh", 58, 22) as tty:
-                tty.wait("待核对", also=("总经理答复未知",))
+                tty.wait("待核对", also=("总经理答复未知", pending["id"]))
             print("V5/V6 missing manager reply, original deadline retained, charges=1, replays=0, goals=0")
             return
         # Simulate a verified provider receipt reaching the original durable
