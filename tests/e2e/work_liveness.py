@@ -65,6 +65,44 @@ def start_run(lab, stack, api, legacy=False):
     return item
 
 
+def local_results(lab, kind, accepted=()):
+    """Check one durable local receipt per Run, including across a restart."""
+    from order_results import cards
+
+    path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(path, uri=True)) as db:
+        runs = dict(db.execute("SELECT id,order_id FROM work_runs WHERE ended_ms IS NOT NULL"))
+
+        def events():
+            return db.execute("""SELECT kind,state,order_id,object,version,visible_ref
+                                 FROM order_events WHERE kind GLOB 'root_*' ORDER BY seq""").fetchall()
+
+        rows = lab.until(events, lambda values: len(values) >= len(runs) and all(
+            row[1] not in ("pending", "visible") for row in values), timeout=25)
+        assert runs and len(rows) == len(runs)
+        assert {target: root for _, _, root, target, _, _ in rows} == runs
+        count, = db.execute("SELECT count(*) FROM personal_turns WHERE body->>'source'='order_result'").fetchone()
+        assert count == len(runs)
+    page = {card["request_id"]: card for card in cards(lab)}
+    assert len(page) == len(rows)
+    for event, state, root, run, version, key in rows:
+        assert event == kind and state == ("accepted" if root in accepted else "acked")
+        card = page[key]
+        # A manual work order cannot borrow a private model session.
+        assert card["status"] == "done" and not card.get("starts") and not card.get("answer")
+        receipt = card["order_receipt"]
+        if root in accepted:
+            assert receipt["status"] == "accepted" and "evidence" not in receipt
+            continue
+        assert receipt["status"] == "current" and receipt["result_ref"] == dict(
+            kind=kind, order_id=root, object=run, revision=version)
+        if kind == "root_reconcile":
+            assert receipt["reconcile_required"] and "question" not in receipt and "failure" not in receipt
+        else:
+            assert receipt["submission"]["run"] == run
+    return set(page)
+
+
 def long_run(lab, duration, legacy):
     with ExitStack() as stack:
         api = lab.account(stack, "reader", "8167", "pi")
@@ -120,7 +158,8 @@ def long_run(lab, duration, legacy):
             assert observed["elapsed_seconds"] >= duration and phase == "SUBMITTED", observed
             assert counts["progress"] == api.acknowledged and counts["confirm"] == 1
             assert board["orders"][0]["result"] == "Checked each batch in the isolated reader."
-        print("AUTONOMY " + json.dumps(dict(user_actions=2 if legacy else 1,
+        notices = None if legacy else len(local_results(lab, "root_submitted"))
+        print("AUTONOMY " + json.dumps(dict(user_actions=2 if legacy else 1, notifications=notices,
             model_requests=api.posts, roots=len(board["orders"]), runs=len(runs),
             approvals=approvals, dispatches=dispatches,
             intervals=[[begin * 1_000_000, end * 1_000_000]])), flush=True)
@@ -213,6 +252,8 @@ def dependency_experiment():
         waiting = lab.write(outcome="Depends on accepted source", depends_on=[first], **create)["id"]
         side = lab.write(outcome="Independent check", **create)["id"]
         submitted(side)
+        delivered = local_results(lab, "root_submitted")
+        assert len(delivered) == 2
         before = api.posts
         api.process.terminate()
         api.process.wait(15)
@@ -221,6 +262,7 @@ def dependency_experiment():
         item, = [o for o in board["orders"] if o["id"] == waiting]
         assert not board["active_runs"] and f"dependency:{first}" in item["blockers"]
         assert api.posts == before and not lab.work(action="run.history", order_id=waiting)["items"]
+        assert local_results(lab, "root_submitted") == delivered
         lab.write(action="accept", id=first, note="Reviewed and accepted the source")
         submitted(waiting)
         rows = lab.work(action="run.history")["items"]
@@ -233,7 +275,10 @@ def dependency_experiment():
             assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
         print(json.dumps(dict(mode="dependency", requests=api.posts, blocked_runs=0,
                               independent_completions=1, resumed_runs=1)), flush=True)
-        return api.posts, [[r["started_ms"] * 1_000_000, r["ended_ms"] * 1_000_000] for r in rows]
+        current = local_results(lab, "root_submitted", accepted={first})
+        assert delivered < current and len(current) == 3
+        intervals = [[r["started_ms"] * 1_000_000, r["ended_ms"] * 1_000_000] for r in rows]
+        return api.posts, intervals, len(current)
 
 
 def experiment(mode):
@@ -305,7 +350,9 @@ def experiment(mode):
             assert db.execute("SELECT count(*) FROM order_dispatch").fetchone() == (1,)
             assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (1,)
             assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
-        return before, [row["started_ms"] * 1_000_000, row["ended_ms"] * 1_000_000]
+        notices = local_results(lab, "root_reconcile")
+        assert len(notices) == 1 and api.posts == before
+        return before, [row["started_ms"] * 1_000_000, row["ended_ms"] * 1_000_000], len(notices)
 
 
 if __name__ == "__main__":
@@ -332,13 +379,16 @@ if __name__ == "__main__":
         modes = ["stream", "lookup", "exit", "limit"] if args.case == "V21" else ["crash"]
         with ThreadPoolExecutor(len(modes)) as pool:
             results = list(pool.map(experiment, modes))
-        posts = sum(n for n, _ in results)
-        intervals = [span for _, span in results]
+        posts = sum(n for n, _, _ in results)
+        intervals = [span for _, span, _ in results]
+        notices = sum(count for _, _, count in results)
         actions = len(modes)
         if args.case == "V21":
-            dependency_posts, dependency_intervals = dependency_experiment()
+            dependency_posts, dependency_intervals, dependency_notices = dependency_experiment()
             posts += dependency_posts
+            notices += dependency_notices
             intervals.extend(dependency_intervals)
             actions += 4  # three assignments and the explicit upstream acceptance
         print("AUTONOMY " + json.dumps(dict(user_actions=actions, roots=len(intervals), runs=len(intervals),
-            approvals=0, dispatches=len(intervals), model_requests=posts, intervals=intervals)), flush=True)
+            approvals=0, dispatches=len(intervals), notifications=notices,
+            model_requests=posts, intervals=intervals)), flush=True)
