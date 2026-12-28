@@ -105,8 +105,15 @@ def run(lab, stack):
         b = lab.until(latest, lambda v: v.get("delivered_ms"), timeout=8)
         assert b["read_ms"] is None and "private-marker" not in str(b)
         assert sorted(item["category"] for item in b["items"]) == ["complete", "decision", "unread"]
+        # Check both unread badges before either terminal marks the shared
+        # briefing read. A draft edit forces a redraw alongside the F6 alert.
         for tty in (first, second):
-            tty.wait("查看上线简报")
+            tty.wait("查看上线简报", also=["待你验收"])
+            tty.type("probe")
+            tty.wait("probe", also=["查看上线简报", "待你验收"])
+            tty.keys(*(["BSpace"] * 5))
+        assert latest()["read_ms"] is None
+        for tty in (first, second):
             tty.project_view()
             tty.type("我不在的时候发生了什么")
             tty.keys("Enter")
