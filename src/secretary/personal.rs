@@ -78,6 +78,11 @@ impl ControlPlaneHandle {
                 } else {
                     self.secretary_store(req).await?
                 };
+                if reply["state"] == "cancelled" {
+                    if let Some(id) = reply["id"].as_str() {
+                        self.services.interrupt_manager_request(id);
+                    }
+                }
                 if let Some(dispatch) = reply
                     .as_object_mut()
                     .and_then(|v| v.remove("native_dispatch"))
@@ -126,6 +131,9 @@ impl ControlPlaneHandle {
             }
             Some("personal.interrupt") => {
                 let reply = self.secretary_store(req).await?;
+                if let Some(id) = reply["stop_manager"].as_str() {
+                    self.services.interrupt_manager_request(id);
+                }
                 if let Some(key) = reply["request_id"].as_str() {
                     self.services.interrupt_personal(key);
                     self.event_bus().personal_event(json!({"request_id":key}));
@@ -222,10 +230,10 @@ impl ControlPlaneHandle {
             }
             if result["manager_job"].is_object() {
                 drop(guard);
-                let _manager = self
-                    .manager_lock
-                    .try_lock()
-                    .map_err(|_| invalid("manager_busy"))?;
+                let _manager =
+                    tokio::time::timeout(Duration::from_secs(120), self.manager_lock.lock())
+                        .await
+                        .map_err(|_| invalid("manager_busy"))?;
                 let job = &result["manager_job"];
                 let status = self.secretary_store(json!({"action":"status"})).await?;
                 if status["version"] != job["version"] {
@@ -349,7 +357,21 @@ impl ControlPlaneHandle {
                 Ok(answer) => store["answer"] = json!(answer),
                 Err(error) => store["reason"] = json!(error.code()),
             }
-            if cp.secretary_store(store).await.is_ok() {
+            if let Ok(done) = cp.secretary_store(store).await {
+                if let Some(id) = done.get("manager_consultation") {
+                    cp.event_bus().personal_event(json!({"request_id":key}));
+                    let result = if enabled("MPA_CHAT_PLANS") && enabled("MPA_CHAT_TOOLS") {
+                        cp.perform_plan(id).await
+                    } else {
+                        Err(invalid("chat_plans_disabled"))
+                    };
+                    if let Err(error) = result {
+                        let _ = cp
+                            .secretary_store(json!({"action":"personal.pause",
+                            "id":id,"reason":error.code()}))
+                            .await;
+                    }
+                }
                 cp.event_bus().personal_event(json!({"request_id":key}));
                 cp.event_bus().direct_changed(&[]);
             }

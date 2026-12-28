@@ -341,6 +341,28 @@ impl Store {
                 "invalid_expiry",
             )?;
             policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
+            // A level-only edit starts a new epoch, but it neither revokes
+            // nor refills the allowance for the same person, term and scope.
+            let previous = &m["policy"];
+            let same_term = m["agent"] == agent
+                && previous["expires_ms"] == until
+                && previous["projects"] == projects;
+            if let Some(n) = req.get("advice_calls").or_else(|| {
+                previous
+                    .get("advice_calls")
+                    .filter(|_| same_term && level > 0)
+            }) {
+                let limit = integer(Some(n), 0, 64, "invalid_advice_limit")?;
+                if limit > 0 {
+                    if level == 0 {
+                        return invalid("advice_requires_adviser");
+                    }
+                    policy["advice_calls"] = json!(limit);
+                    if same_term && previous["advice_used"].is_number() {
+                        policy["advice_used"] = previous["advice_used"].clone();
+                    }
+                }
+            }
             if flag(req, "contact")? {
                 if level == 0 {
                     return invalid("contact_requires_adviser");

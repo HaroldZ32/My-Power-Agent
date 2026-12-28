@@ -125,6 +125,17 @@ impl Services {
         });
         before != sessions.len()
     }
+    pub(super) fn interrupt_manager_request(&self, id: &str) {
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|_, s| {
+                if s.role == ServiceRole::Manager && s.context["reviewed_manager_request"] == id {
+                    s.stop.send_replace(true);
+                    return false;
+                }
+                true
+            });
+        }
+    }
     pub(super) fn interrupt_personal(&self, id: &str) {
         if let Ok(mut sessions) = self.0.lock() {
             sessions.retain(|_, s| {
@@ -686,15 +697,6 @@ impl ControlPlaneHandle {
                     return Err(invalid("secretary_turn_expired"));
                 }
             }
-            if role == ServiceRole::Manager && manager_review.is_string() {
-                let checked = self
-                    .secretary_store(json!({"action":"personal.perform","id":manager_review,
-                    "phase":"manager_check","platform":self.plan_platform().await}))
-                    .await?;
-                if checked["valid"] != true {
-                    return Err(invalid("manager_request_expired"));
-                }
-            }
             if let Some(context) = staffing {
                 self.secretary_store(json!({"action":"staffing_check","context":context,"installed":Self::installed_harnesses()}))
                     .await?;
@@ -713,6 +715,15 @@ impl ControlPlaneHandle {
             let current = resolve_role().await?;
             if current["appointment"] != *appointment {
                 return Err(ControlError::Conflict("appointment_changed".into()));
+            }
+            if role == ServiceRole::Manager && manager_review.is_string() {
+                let checked = self
+                    .secretary_store(json!({"action":"personal.perform","id":manager_review,
+                    "phase":"manager_check","platform":self.plan_platform().await}))
+                    .await?;
+                if checked["valid"] != true {
+                    return Err(invalid("manager_request_expired"));
+                }
             }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();

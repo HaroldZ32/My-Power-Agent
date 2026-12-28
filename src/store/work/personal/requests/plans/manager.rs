@@ -1,7 +1,125 @@
 //! Route project staffing and work allocation to the appointed manager.
-//! The secretary can ask for a human override, never grant one. The first
-//! review can spend one advisory call, the second alone can change the project.
+//! A term allowance pays for bounded advice only. The secretary cannot grant
+//! one, approve a proposal, or release a reserved consultation as a write.
 use super::*;
+
+// Runs in the finish transaction after the secretary host has stopped. A
+// reservation survives a crash or lost reply. Never retry a paid call on boot.
+pub(in crate::store::work::personal) fn reserve(
+    db: &Connection,
+    turn: &Value,
+    id: &str,
+) -> Result<bool> {
+    if turn["model"]["origin"] != "secretary"
+        || intent::turn_holds_execution(turn)
+        || intent::turn_holds_paid_reply(turn)
+    {
+        return Ok(false);
+    }
+    let r = get(db, id)?;
+    let e = &r["effect"];
+    if r["kind"] != "plan"
+        || r["state"] != "pending"
+        || e["action"] != "consult_manager"
+        || r["session"] != turn["session"]
+        || r["turn"] != turn["request_id"]
+        || r["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+    {
+        return Ok(false);
+    }
+    let m = director::appointment(db)?;
+    let policy = &m["policy"];
+    let limit = policy["advice_calls"].as_i64().unwrap_or(0);
+    let name = field(&e["target"], "project")?;
+    if limit == 0
+        || m["epoch"] != e["manager"]["epoch"]
+        || m["agent"] != e["manager"]["agent"]
+        || policy["projects"][name] != e["target"]["instance"]
+        || policy["level"].as_u64().unwrap_or(0) == 0
+        || policy["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+    {
+        return Ok(false);
+    }
+    // A model's project argument alone cannot authorize forwarding the text
+    // of a conversation. Require the user to identify this project or a
+    // verified same-turn result to anchor it, and review mixed briefs.
+    let uid = field(&e["target"], "instance")?;
+    // Only a live grant or this turn's single-use read identifies a scope.
+    // Its payload never becomes part of the manager prompt.
+    let anchored = intent::names_project(turn, name)
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_calls c WHERE c.turn=?1 AND c.session=?2
+            AND c.result->>'$.source.project'=?3 AND c.result->>'$.source.instance'=?4
+            AND (c.result->>'confirmed'=1 OR (c.tool='chat_lookup' AND c.result->>'state'='verified'
+             AND (SELECT CASE WHEN r.state='allowed_once' THEN r.turn=c.turn
+                          WHEN r.state='allowed_session' THEN r.expires_ms>?5 ELSE 0 END
+                  FROM chat_requests r WHERE r.kind='permission' AND r.scope=c.scope
+                  AND r.session=c.session AND r.identity=?6 ORDER BY r.seq DESC LIMIT 1))))",
+            params![
+                field(turn, "request_id")?,
+                field(turn, "session")?,
+                name,
+                uid,
+                now_ms(),
+                field(&turn["to"], "identity")?
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
+    if !anchored {
+        return Ok(false);
+    }
+    let brief = format!(
+        "{}\n{}",
+        field(&e["context"], "user")?,
+        e["context"]["change"].as_str().unwrap_or_default()
+    )
+    .to_lowercase();
+    let mut other = db.prepare("SELECT name FROM projects WHERE name!=?")?;
+    for row in other.query_map([name], |r| r.get::<_, String>(0))? {
+        if intent::contains_target_token(&brief, &row?) {
+            return Ok(false);
+        }
+    }
+    let used = policy["advice_used"].as_i64().unwrap_or(0);
+    if used >= limit {
+        return Ok(false);
+    }
+    let decision = json!({"decision":"manager_advice","agent":m["agent"],"epoch":m["epoch"],
+        "instance":e["target"]["instance"],"limit":limit});
+    let receipt = json!({"state":"executing","id":id,"turn":r["turn"],"revision":r["revision"],"review_id":r["review_id"]});
+    db.execute(
+        "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
+        params![decision.to_string(), receipt.to_string(), id],
+    )?;
+    Ok(true)
+}
+
+// Called under the manager lock at the final pre-launch check. A queued,
+// busy, cancelled or unconfigured service has not spent a call. Once charged,
+// even a crash or a lost provider response must not replay the dispatch.
+fn charge(db: &Connection, r: &Value) -> Result<()> {
+    let mut decision = r["decision"].clone();
+    if decision["decision"] != "manager_advice" {
+        return Ok(());
+    }
+    if decision["call"].is_number() {
+        return conflict("manager_already_started");
+    }
+    let call: Option<i64> = db.query_row(
+        "UPDATE director_manager SET policy=json_set(policy,'$.advice_used',coalesce(policy->>'advice_used',0)+1)
+        WHERE epoch=?1 AND agent=?2 AND policy->>'advice_calls'>coalesce(policy->>'advice_used',0)
+        RETURNING policy->>'advice_used'",
+        params![decision["epoch"].as_i64(),decision["agent"].as_str()], |row|row.get(0)).optional()?;
+    let Some(call) = call else {
+        return conflict("manager_advice_exhausted");
+    };
+    decision["call"] = json!(call);
+    db.execute(
+        "UPDATE chat_requests SET decision=? WHERE id=?",
+        params![decision.to_string(), field(r, "id")?],
+    )?;
+    Ok(())
+}
 
 fn applies(c: &Call<'_>) -> bool {
     match c.tool {
@@ -161,15 +279,12 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         }
     }
     let target = json!({"project":name,"instance":uid,"version":b.version});
-    let user = field(c.turn, "text")?;
+    let user = field(c.turn, "prompt")?;
     let bypass = if applying {
         reviewed["source"] == "user"
     } else {
+        // Filling a name or ID is not evidence of a human exception.
         direct
-            || (c.tool == "chat_staffing"
-                && (!entries(&args["names"]).is_empty()
-                    || !entries(&args["people"]).is_empty()
-                    || args["mode"] == "mixed"))
     };
     let mut manager =
         json!({"agent":m["agent"],"epoch":m["epoch"],"expires_ms":m["policy"]["expires_ms"]});
@@ -387,6 +502,7 @@ pub(super) fn advance(
             if !reserved {
                 return conflict("manager_dispatch_missing");
             }
+            charge(tx, r)?;
             return Ok(ControlOutcome::plain(json!({"valid":true})));
         }
         if req.get("manager_reply").is_none() {
@@ -405,7 +521,9 @@ pub(super) fn advance(
                 json!({"manager_job":{"context":e["context"],"version":e["manager"]["version"]}}),
             ));
         }
-        if !reserved {
+        if !reserved
+            || (r["decision"]["decision"] == "manager_advice" && !r["decision"]["call"].is_number())
+        {
             return conflict("manager_dispatch_missing");
         }
     }
@@ -453,6 +571,9 @@ pub(super) fn advance(
     register(tx, id, kind, &receipt)?;
     plan["coordination"] =
         json!({"request":id,"source":e["binding"]["source"],"binding":e["binding"]});
+    if r["decision"]["decision"] == "manager_advice" {
+        plan["coordination"]["mandate"] = r["decision"].clone();
+    }
     if managed && e["kind"] == "staffing" {
         let r = &req["manager_reply"];
         plan["coordination"]["recommendation"] = json!({"reason":r["reason"],"impact":r["impact"],"alternatives":r["alternatives"],"openings":plan["create"]});

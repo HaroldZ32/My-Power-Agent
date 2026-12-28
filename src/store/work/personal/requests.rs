@@ -368,6 +368,17 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
             obj.remove("paged_all_choice_options");
         }
     }
+    if let Some(turns) = view["items"].as_array_mut() {
+        for turn in turns {
+            if pending.iter().any(|r| {
+                r["turn"] == turn["request_id"]
+                    && r["state"] == "executing"
+                    && r["decision"]["decision"] == "manager_advice"
+            }) {
+                turn["manager_consulting"] = json!(true);
+            }
+        }
+    }
     view["pending"] = json!(pending);
     // Only local navigation data crosses thread boundaries. Do not project
     // prompts, arguments, decisions or previous model inputs here.
@@ -630,12 +641,15 @@ impl Call<'_> {
         details["resource"] = resource.clone();
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
-        let version = self.db.query_row(
-            "SELECT count(*)+1 FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
+        // Keep unique revisions for the audit trail. Only human decisions
+        // consume the per-turn decision limit.
+        let (version, human) = self.db.query_row(
+            "SELECT count(*)+1, count(*) FILTER (WHERE decision->>'decision' IS NOT 'manager_advice')
+             FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
             [self.key()],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?)),
         )?;
-        if version > 8 {
+        if human >= 8 {
             return conflict("chat_decision_limit");
         }
         self.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
@@ -1319,6 +1333,16 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare("SELECT id FROM chat_requests WHERE state='executing' AND decision->>'decision'='manager_advice'")?;
+    let interrupted = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in interrupted {
+        plans::pause(
+            db,
+            &json!({"id":id,"reason":"manager_consultation_interrupted"}),
+        )?;
+    }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND

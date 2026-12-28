@@ -495,6 +495,10 @@ impl App {
                     );
                 }
                 let label = match text(&turn["status"]) {
+                    "waiting" if turn["manager_consulting"] == true => tr(
+                        "Consulting manager · Esc to stop",
+                        "总经理拟案中 · Esc 中断",
+                    ),
                     "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
                     "queued" => tr(
                         "Received · queued · Esc to interrupt",

@@ -246,6 +246,12 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
+            if self.executing() && self.request["decision"]["decision"] == "manager_advice" {
+                return vec![
+                    tr("Continue in background", "继续在后台咨询").into(),
+                    tr("Stop consultation", "中断咨询").into(),
+                ];
+            }
             if self.executing() {
                 return vec![
                     tr("Resume remaining steps", "续办未完成部分").into(),
@@ -361,6 +367,12 @@ impl Panel {
         let index = self.selection?;
         let len = self.options().len();
         if self.plan() {
+            if index == 0
+                && self.executing()
+                && self.request["decision"]["decision"] == "manager_advice"
+            {
+                return Some(self.send("defer"));
+            }
             if index == 0 {
                 return Some(self.send("approve"));
             }
