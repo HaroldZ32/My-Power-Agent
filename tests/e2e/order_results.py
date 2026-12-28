@@ -63,7 +63,7 @@ def issue(lab, legacy, tty=None):
     state = lab.until(read, lambda t: t["status"] in ("waiting", "done", "interrupted"), timeout=45)
     approvals = 0
     if state["status"] == "waiting":
-        # A review policy can require a decision before dispatch.
+        assert legacy, "an ordinary handoff must not require user approval"
         approvals += 1
         plan, = turns(lab)["pending"]
         assert plan["tool"] == "chat_goal" and plan["kind"] == "plan"
