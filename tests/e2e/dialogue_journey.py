@@ -286,7 +286,7 @@ def restore_chat(lab, process, pending_id):
     assert not any((state / "credentials").glob("agent-*.json"))
     assert not any((state / "model-sources").glob("*"))
     box = state / "mailbox.sqlite3"
-    assert writer(box) == 54
+    assert writer(box) == 55
     with readonly(original / "state/mailbox.sqlite3") as source, readonly(box) as copy:
         assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         for table in ["personal_turns", "chat_profiles", "chat_sessions", "chat_calls",
@@ -294,6 +294,8 @@ def restore_chat(lab, process, pending_id):
                       "chat_open_matters"]:
             query = f"SELECT * FROM {table} ORDER BY rowid"
             assert source.execute(query).fetchall() == copy.execute(query).fetchall(), table
+        query = "SELECT turn,digest FROM chat_progress_facts ORDER BY turn,digest"
+        assert source.execute(query).fetchall() == copy.execute(query).fetchall()
         cap, started = copy.execute("SELECT turns,started FROM chat_budgets").fetchone()
         assert cap == 50 and 0 < started < cap
         pending = copy.execute("SELECT state,decision,receipt FROM chat_requests WHERE id=?", (pending_id,))
@@ -306,7 +308,7 @@ def restore_chat(lab, process, pending_id):
     assert b"maintenance_active" in lab.invoke("agent-channel", "serve", fail=True, timeout=10)
     lab.roots(original)
     doctor(lab, "--resume", pause["id"])
-    print("V12 writer 54 backup restored in isolation, private turns, steps and deferred question preserved")
+    print("V12 writer 55 backup restored in isolation, private turns, steps and deferred question preserved")
 
 
 def journey(lab, old=None):
@@ -319,7 +321,7 @@ def journey(lab, old=None):
         assert writer(box) == 47
     lab.select(BINS)
     if old:
-        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 54
+        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 55
         lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
     with ExitStack() as stack:
         source = lab.home / ("input-" + PROJECT)

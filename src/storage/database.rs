@@ -89,7 +89,8 @@ pub(crate) const CHAT_PLAN_WRITER: i64 = 51;
 pub(crate) const CHAT_INQUIRY_WRITER: i64 = 52;
 pub(crate) const CHAT_BUDGET_WRITER: i64 = 53;
 pub(crate) const CHAT_MATTER_WRITER: i64 = 54;
-pub(crate) const MAILBOX_WRITER: i64 = CHAT_MATTER_WRITER;
+pub(crate) const CHAT_PROGRESS_WRITER: i64 = 55;
+pub(crate) const MAILBOX_WRITER: i64 = CHAT_PROGRESS_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -316,6 +317,7 @@ impl Database {
                 (PRESENCE_WRITER,"presence_state","slot,epoch,left_ms,after_seq"),
                 (PRESENCE_WRITER,"briefings","id,epoch,since_ms,returned_ms,after_seq,through_seq,delivered_ms,read_ms"),
                 (PRESENCE_WRITER,"briefing_entries","briefing,seq,changes"),
+                (CHAT_PROGRESS_WRITER,"chat_progress_facts","turn,digest"),
                 (CHAT_MATTER_WRITER,"chat_open_matters","seq,id,identity,revision,state,kind,project,instance,source_turn,request_id,secretary_matter_id,body,created_ms,updated_ms"),
                 (CHAT_BUDGET_WRITER,"chat_budgets","seq,identity,request_id,digest,turns,started,created_ms"),
                 (CHAT_INQUIRY_WRITER,"chat_inquiries","seq,request,session,message,scope,deadline,answered_ms"),
@@ -373,6 +375,12 @@ impl Database {
                     [],|r|r.get::<_,bool>(0))?
             ) {
                 return Err(incompatible("invalid secretary_deferred_drafts ledger"));
+            }
+            if min_writer >= CHAT_PROGRESS_WRITER && !db.query_row(
+                "SELECT coalesce((SELECT group_concat(name,',' ORDER BY pk) FROM pragma_table_info('chat_progress_facts') WHERE pk>0),'')='turn,digest'
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='chat_progress_facts')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("invalid chat progress ledger"));
             }
             if min_writer >= CHAT_MATTER_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('chat_open_matters') WHERE name='chat_open_matter_owner')

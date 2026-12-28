@@ -64,7 +64,9 @@ def exercise(lab, old, stack):
     lab.roots(original)
     check = lab.cli("agent-channel", "storage-migrate")
     assert check["writable"] and check["counts"] == lab.cli("agent-channel", "storage-migrate")["counts"]
-    assert writer(original / "state/mailbox.sqlite3") == 54
+    assert writer(original / "state/mailbox.sqlite3") == 55
+    assert check["counts"]["chat_progress_facts"] == 0
+    assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     api.case = "current"
     with lab.serve(), Terminal(lab).open("zh", 120, 38) as tty:
         tty.wait("V070-OLD-HISTORY")

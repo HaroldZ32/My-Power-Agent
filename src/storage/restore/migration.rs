@@ -349,6 +349,7 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
             "chat_inquiries",
             "chat_budgets",
             "chat_open_matters",
+            "chat_progress_facts",
             "personal_turns",
             "work_group_receipts",
             "meeting_policy",
@@ -394,7 +395,14 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
 }
 
 fn fingerprint(db: &Connection, table: &str, width: usize) -> Result<String> {
-    let mut stmt = db.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
+    // The progress index is a WITHOUT ROWID table. Hash its rows in the
+    // same stable primary-key order on both sides of a migration.
+    let order = if table == "chat_progress_facts" {
+        "turn,digest"
+    } else {
+        "rowid"
+    };
+    let mut stmt = db.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
     let mut rows = stmt.query([])?;
     let mut digest = Sha256::new();
     while let Some(row) = rows.next()? {

@@ -674,6 +674,9 @@ impl Call<'_> {
                 }
             }
         }
+        if self.secretary() {
+            progress::observe(self.db, self.key(), &result)?;
+        }
         Ok(result)
     }
 
@@ -1291,6 +1294,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     &next_details,
                                 )?;
                                 let mut next_req = get(db, &next_id)?;
+                                progress::waiting(db, &next_req, "question")?;
                                 if let Some(obj) = next_req.as_object_mut() {
                                     obj.remove("paged_all_choices");
                                     obj.remove("paged_all_objects");
@@ -1417,6 +1421,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     db.execute("UPDATE personal_turns SET body=json_remove(?1,'$.waiting','$.seq','$.status','$.request_id','$.created_ms','$.updated_ms','$.seen_ms'),status=?2,updated_ms=?3,seen_ms=NULL WHERE request_id=?4",
         params![body.to_string(),next,now_ms(),key])?;
     if resume {
+        progress::completed(db, key, id, true)?;
         result["resume"] = receipt(db, key)?;
     }
     Ok(result)

@@ -9,6 +9,7 @@ pub(in crate::store) mod catalog;
 mod intent;
 mod matters;
 pub(super) mod profile;
+mod progress;
 mod requests;
 pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
@@ -22,7 +23,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
         profile::initialize(db)?;
         requests::initialize(db)?;
         budget::initialize(db)?;
-        return matters::initialize(db);
+        matters::initialize(db)?;
+        return progress::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -45,7 +47,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     profile::initialize(db)?;
     requests::initialize(db)?;
     budget::initialize(db)?;
-    matters::initialize(db)
+    matters::initialize(db)?;
+    progress::initialize(db)
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
@@ -148,6 +151,11 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     body["created_ms"] = json!(r.get::<_, i64>(4)?);
     body["updated_ms"] = json!(r.get::<_, i64>(5)?);
     body["seen_ms"] = json!(r.get::<_, Option<i64>>(6)?);
+    if body["progress"].is_object()
+        && matches!(body["status"].as_str(), Some("done" | "interrupted"))
+    {
+        body["progress"]["wait"] = Value::Null;
+    }
     Ok(body)
 }
 
@@ -311,7 +319,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
     let classified = intent::classify_utterance(&prompt);
     let turn_intent = classified.to_json(&prompt, "local_human_composer");
-    let body = json!({
+    let mut body = json!({
         "session": session,
         "manager": manager,
         "business_reads": business_reads && selected["origin"] == "secretary",
@@ -324,6 +332,9 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "turn_intent": turn_intent,
     });
     let time = now_ms();
+    if selected["origin"] == "secretary" {
+        body["progress"] = progress::initial(time);
+    }
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
          VALUES(?,?,?,'queued',?,?,?) ON CONFLICT DO NOTHING",
@@ -1068,6 +1079,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
     turn["status"] = json!("generating");
     if turn["model"]["origin"] == "secretary" {
+        progress::launched(db, &mut turn)?;
         let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
         if turn["starts"] == 1 {
             turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;
@@ -1176,6 +1188,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             {
                 // A one-shot instruction for the controller, never persisted in
                 // the turn returned to a model or on a duplicate finish.
+                waiting = receipt(db, key)?;
                 waiting["manager_consultation"] = json!(id);
             }
             return Ok(waiting);
@@ -1310,6 +1323,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             models::check_fields(req, &["action", "request_id"])?;
             finish(tx, req)
         }
+        "personal.activity" => progress::activity(tx, req),
         "personal.finish" => finish(tx, req),
         "personal.receipt" => {
             models::check_fields(req, &["action", "request_id"])?;

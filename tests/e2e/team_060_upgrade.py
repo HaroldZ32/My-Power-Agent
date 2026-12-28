@@ -1,4 +1,4 @@
-"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to v0.7.0 (writer 54)."""
+"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to M71 (writer 55)."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -152,6 +152,8 @@ def restore_isolated(lab, bins, ctx, label, expected_writer):
         assert db.execute("SELECT state FROM chat_requests WHERE id=?", (ctx["deferred_id"],)).fetchone() == ("deferred",)
         cap, started = db.execute("SELECT turns,started FROM chat_budgets").fetchone()
         assert cap == 50 and 0 < started < cap
+        if expected_writer >= 55:
+            assert db.execute("SELECT count(*) FROM chat_progress_facts").fetchone() == (0,)
         if expected_writer >= 54:
             # Upgrading v0.6.0 must NOT fabricate open matters from old failed calls!
             assert db.execute("SELECT count(*) FROM chat_open_matters").fetchone() == (0,)
@@ -238,20 +240,20 @@ def exercise(lab, old, stack):
     lab.roots(primary)
     doctor(lab, "--resume", ctx["pause"]["id"])
     lab.select(BINS)
-    # Idempotent upgrade 53 -> 54.
+    # Idempotent upgrade 53 -> 55.
     r1 = lab.cli("agent-channel", "storage-migrate")
     r2 = lab.cli("agent-channel", "storage-migrate")
     assert r1["writable"] and r1["counts"] == r2["counts"]
     assert r1["counts"]["chat_open_matters"] == 0
     box = primary / "state/mailbox.sqlite3"
-    assert writer(box) == 54
-    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 54!
+    assert writer(box) == 55
+    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 55!
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
     verify_upgraded(lab, old, ctx, stack)
-    # Also verify restoring the pre-upgrade v0.6.0 backup with the new v0.7.0 binary!
-    restore_isolated(lab, BINS, ctx, "v070-from-v060", 54)
+    # Restore the pre-upgrade v0.6.0 backup with the current binary.
+    restore_isolated(lab, BINS, ctx, "m71-from-v060", 55)
 
 
 if __name__ == "__main__":

@@ -139,6 +139,7 @@ pub(in crate::store::work::personal) fn reserve(
         "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
         params![decision.to_string(), receipt.to_string(), id],
     )?;
+    progress::waiting(db, &r, "manager")?;
     Ok(true)
 }
 

@@ -27,6 +27,7 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
     for (section, table) in [
         ("migration_counts", "work_groups"),
         ("migration_counts_v47", "briefing_entries"),
+        ("migration_counts_v55", "chat_progress_facts"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -45,6 +46,23 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
             &format!("restore_count_changed: {table}"),
         );
     }
+}
+
+#[test]
+fn restore_preserves_progress_keys_and_digests() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    Connection::open(&f.mailbox).unwrap().execute_batch(
+        "INSERT INTO chat_progress_facts VALUES ('later',zeroblob(32)),('earlier',zeroblob(32))"
+    ).unwrap();
+    let saved = save(&f, &f.root.join("bundle"));
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    assert_eq!(report["audit"]["counts"]["chat_progress_facts"], 2);
+    let copy = target(&dest);
+    let db = Connection::open(&copy.mailbox).unwrap();
+    let count:i64=db.query_row("SELECT count(*) FROM chat_progress_facts WHERE turn IN ('later','earlier') AND digest=zeroblob(32)",[],|r|r.get(0)).unwrap();
+    assert_eq!(count, 2);
 }
 
 #[test]
