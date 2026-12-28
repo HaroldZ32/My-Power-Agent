@@ -724,15 +724,68 @@ fn record_intent_block(
     )
 }
 
+/// Only a recorded single choice can supply a scope. A text answer or a
+/// different question cannot authorize the next proposal.
+fn scope_answer_index(request: &Value, tool: &str, action: &str, args: &Value) -> Option<usize> {
+    let decision = &request["decision"];
+    if request["kind"] != "question"
+        || request["tool"] != tool
+        || request["state"] != "answered"
+        || request["input"]["action"] != action
+        || args["action"] != action
+        || request["input"]["project"] != args["project"]
+        || decision["decision"] != "answer"
+        || !decision["text"].is_null()
+    {
+        return None;
+    }
+    let [index] = entries(&decision["choices"]) else {
+        return None;
+    };
+    usize::try_from(index.as_u64()?).ok()?.checked_sub(1)
+}
+
+fn answered_scope(call: &Call<'_>, id: &str, uid: &str) -> bool {
+    let Ok(request) = get(call.db, id) else {
+        return false;
+    };
+    request["turn"] == call.key()
+        && request["session"] == call.session()
+        && request["resource"]["topic_instance"] == uid
+        && request["resource"]["topic_project"] == call.args["project"]
+        && match call.tool {
+            "chat_order" => order::matches_clear_scope(&request, call.args),
+            "chat_delivery" => handover::matches_archive_source(&request, call.args),
+            _ => false,
+        }
+}
+
 pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Value> {
+    use crate::store::work::personal::intent;
     let resolved_topic = effective_plan_topic(call);
-    if let Some(disp) = crate::store::work::personal::intent::check_turn_allows_tool_proposal(
-        call.turn,
-        call.tool,
-        call.args,
-        resolved_topic.as_ref().map(|(p, _)| p.as_str()),
-    ) {
-        return record_intent_block(call, resolved_topic, disp);
+    let project = resolved_topic.as_ref().map(|(p, _)| p.as_str());
+    if let Some(disp) =
+        intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)
+    {
+        if disp != intent::TurnDisposition::ExplicitHold
+            || !intent::scoped::permits_review(
+                call.turn,
+                call.tool,
+                call.args,
+                project,
+                |name| {
+                    matches!(matters::match_live_project(call.db, name),
+                    Ok(matters::LiveProjectMatch::Exact(found, _)) if found.to_lowercase() == name)
+                },
+                |id| {
+                    resolved_topic
+                        .as_ref()
+                        .is_some_and(|(_, uid)| answered_scope(call, id, uid))
+                },
+            )
+        {
+            return record_intent_block(call, resolved_topic, disp);
+        }
     }
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,

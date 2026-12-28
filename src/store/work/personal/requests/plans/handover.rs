@@ -20,6 +20,30 @@ fn details(order: &Value) -> Value {
         "expires_ms":order["authorization"]["expires_ms"]})
 }
 
+const ACCEPTED_GOAL_QUESTION: &str = "Which accepted goal? · 请选择已验收的目标";
+
+pub(super) fn matches_archive_source(request: &Value, args: &Value) -> bool {
+    let Some(index) = super::scope_answer_index(request, "chat_delivery", "publish", args) else {
+        return false;
+    };
+    let question = request.get("base_question").unwrap_or(&request["question"]);
+    if question != ACCEPTED_GOAL_QUESTION
+        || request["input"]["method"] != "archive"
+        || args["method"] != "archive"
+        || request["input"].get("output").is_some()
+        || args.get("output").is_some()
+    {
+        return false;
+    }
+    // Use the server-generated label on the selected page. The final field
+    // is always the immutable goal ID, even if the title contains delimiters.
+    entries(&request["choices"])
+        .get(index)
+        .and_then(Value::as_str)
+        .and_then(|label| label.rsplit_once(" · "))
+        .is_some_and(|(_, id)| !id.is_empty() && args["goal"] == id)
+}
+
 fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order, Preview>> {
     let query = a.get("goal").map(|_| field(a, "goal")).transpose()?;
     let choices = b
@@ -39,7 +63,7 @@ fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order
         [] => Ok(Err(Preview::Unavailable("no_accepted_version"))),
         [o] => Ok(Ok(o)),
         _ => Ok(Err(clarify(
-            "Which accepted goal? · 请选择已验收的目标",
+            ACCEPTED_GOAL_QUESTION,
             choices
                 .iter()
                 .map(|o| {
@@ -415,4 +439,38 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         return recovery(call, &p, &b, &order, effect);
     }
     existing(call, env, prior, &target, &order)
+}
+
+#[cfg(test)]
+mod scope_answer_tests {
+    use super::*;
+
+    #[test]
+    fn archive_choice_binds_the_selected_goal_and_default_location() {
+        let mut question = json!({
+            "kind":"question","tool":"chat_delivery","state":"answered",
+            "question":ACCEPTED_GOAL_QUESTION,"input":{"action":"publish","method":"archive","project":"demo"},
+            "choices":["login · v2 · first","report · v4 · first · v3 · second"],
+            "decision":{"decision":"answer","choices":[2]}
+        });
+        let args = json!({"action":"publish","method":"archive","project":"demo","goal":"second"});
+        assert!(matches_archive_source(&question, &args));
+        for (key, value) in [
+            ("goal", "first"),
+            ("output", "/elsewhere"),
+            ("method", "git"),
+            ("project", "other"),
+            ("action", "prepare"),
+        ] {
+            let mut changed = args.clone();
+            changed[key] = json!(value);
+            assert!(!matches_archive_source(&question, &changed));
+        }
+        question["question"] = json!("Which delivery?");
+        assert!(!matches_archive_source(&question, &args));
+        question["base_question"] = json!(ACCEPTED_GOAL_QUESTION);
+        assert!(matches_archive_source(&question, &args));
+        question["decision"]["text"] = json!("先别办");
+        assert!(!matches_archive_source(&question, &args));
+    }
 }

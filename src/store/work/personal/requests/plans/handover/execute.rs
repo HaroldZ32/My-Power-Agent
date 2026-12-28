@@ -28,6 +28,21 @@ fn outcome(o: &Value, action: &Value) -> Value {
     if uncertain {
         out["reconcile_required"] = json!(true);
     }
+    // The operator sees the destination in the local receipt. The model can
+    // identify a standard archive using only already reviewed public fields.
+    if o["method"] == "archive" && o["state"] == "SUCCEEDED" && confirmed {
+        if let (Some(project), Some(revision), Some(path)) = (
+            o["project"].as_str(),
+            o["source"]["revision"].as_u64(),
+            o["destination"].as_str(),
+        ) {
+            let name = format!("{project}-v{revision}.tar");
+            if Path::new(path).file_name().and_then(|n| n.to_str()) == Some(&name) {
+                out["archive_file"] = json!(name);
+                out["full_path_in_local_receipt"] = json!(true);
+            }
+        }
+    }
     out
 }
 
@@ -303,6 +318,24 @@ mod tests {
         saved["authorization"] = Value::Null;
         order["authorization"] = Value::Null;
         assert!(!can_stop(&saved, &order));
+    }
+
+    #[test]
+    fn completed_archive_identifies_only_the_standard_filename() {
+        let mut order = json!({"method":"archive","project":"demo","source":{"revision":7},
+            "state":"SUCCEEDED","destination":"/private/area/demo-v7.tar"});
+        let publish = json!("publish");
+        let result = outcome(&order, &publish);
+        assert_eq!(result["archive_file"], "demo-v7.tar");
+        assert_eq!(result["full_path_in_local_receipt"], true);
+        assert!(!result.to_string().contains("/private"));
+        for state in ["QUEUED", "ISSUED", "UNCERTAIN", "FAILED", "REVOKED"] {
+            order["state"] = json!(state);
+            assert!(outcome(&order, &publish).get("archive_file").is_none());
+        }
+        order["state"] = json!("SUCCEEDED");
+        order["destination"] = json!("/private/area/custom.tar");
+        assert!(outcome(&order, &publish).get("archive_file").is_none());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
 pub(super) mod investigation;
+pub(super) mod scoped;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnDisposition {
@@ -133,9 +134,34 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "无需",
     ];
     const ZH_MUTATION_VERBS: &[&str] = &[
-        "办", "动", "改", "建", "招", "聘", "删", "取消", "清空", "执行", "提交", "操作", "发",
-        "下单", "立项", "处理", "调整", "变更", "派", "创建", "新增", "排查", "调查", "诊断",
+        "办",
+        "动",
+        "改",
+        "建",
+        "招",
+        "聘",
+        "删",
+        "取消",
+        "清空",
+        "执行",
+        "提交",
+        "操作",
+        "发",
+        "下单",
+        "立项",
+        "处理",
+        "调整",
+        "变更",
+        "派",
+        "创建",
+        "新增",
+        "排查",
+        "调查",
+        "诊断",
         "复现",
+        "撤",
+        "清队列",
+        "清掉",
     ];
     for p in ZH_NEG_PREFIXES {
         if let Some(pos) = clause.find(p) {
@@ -168,6 +194,8 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         clause,
         &[
             "暂缓办理",
+            "那边别碰",
+            "那边不要碰",
             "暂停办理",
             "先停",
             "停在这里",
@@ -254,6 +282,10 @@ fn clause_has_turn_retraction(clause: &str) -> bool {
 fn clause_has_strict_readonly_meta(clause: &str) -> bool {
     const STRICT_ZH: &[&str] = &[
         "只是讨论",
+        "只想讨论",
+        "只想聊聊",
+        "只想了解",
+        "只想评估",
         "仅讨论",
         "纯讨论",
         "只是聊聊",
@@ -300,42 +332,18 @@ fn clause_has_meta_discussion(clause: &str) -> bool {
     // Meta-framing indicating the user is only discussing/consulting, not delegating writes.
     // Note: intentionally excludes "先问问负责人" / "问一下负责人" (which delegates chat_inquiry).
     const META_ZH: &[&str] = &[
-        "只是讨论",
-        "仅讨论",
-        "纯讨论",
         "先讨论",
         "讨论一下",
         "探讨一下",
-        "只是聊聊",
-        "随便聊聊",
         "先聊聊",
-        "光聊聊",
-        "只是问问",
-        "随便问问",
-        "光问问",
-        "仅咨询",
-        "只是咨询",
         "先咨询",
-        "只是了解",
         "先了解",
-        "只是评估",
         "先评估一下",
         "做个测算",
         "算一下账",
     ];
-    const META_EN: &[&str] = &[
-        "just discussing",
-        "for discussion",
-        "discussion only",
-        "let's discuss",
-        "only asking",
-        "just asking",
-        "just curious",
-        "just wondering",
-        "brainstorming",
-        "evaluating options",
-    ];
-    has_any(clause, META_ZH) || has_any(clause, META_EN)
+    const META_EN: &[&str] = &["let's discuss", "brainstorming", "evaluating options"];
+    clause_has_strict_readonly_meta(clause) || has_any(clause, META_ZH) || has_any(clause, META_EN)
 }
 
 fn clause_has_positive_delegation(clause: &str) -> bool {
@@ -435,6 +443,61 @@ fn clause_has_positive_delegation(clause: &str) -> bool {
         "change to ",
     ];
     has_any(clause, POS_ZH) || has_any(clause, POS_EN)
+}
+
+fn has_evaluation(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "会怎样",
+            "会怎么样",
+            "怎么样",
+            "如何",
+            "成本",
+            "多少钱",
+            "费用",
+            "什么影响",
+            "有何影响",
+            "有什么风险",
+            "可行吗",
+            "合适吗",
+            "够吗",
+            "够不够",
+            "what would happen",
+            "how much",
+            "what impact",
+            "would that",
+            "cost",
+            "feasible",
+        ],
+    )
+}
+
+fn asks_for_opinion(text: &str) -> bool {
+    has_any(
+        text,
+        &["你觉得", "你怎么看", "有什么建议", "what do you think"],
+    )
+}
+
+fn has_deliberative_terms(text: &str) -> bool {
+    has_any(
+        text,
+        &[
+            "要不要",
+            "该不该",
+            "是不是该",
+            "是否应该",
+            "好不好",
+            "有没有必要",
+            "值不值得",
+            "should we ",
+            "should i ",
+            "would you recommend",
+            "is it worth",
+            "do we need to",
+        ],
+    )
 }
 
 pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
@@ -585,8 +648,39 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     }
 
     // 4. Hypothetical / counterfactual / cost-impact inquiry without an imperative execution clause.
-    let has_conditional = has_any(
-        &outer_lower,
+    let has_conditional = conditional(&outer_lower);
+    let is_question_or_eval = trimmed.ends_with(['?', '？'])
+        // Spoken requests often omit punctuation.
+        || has_evaluation(&outer_lower);
+    if has_conditional && is_question_or_eval && !trailing_override {
+        signals.push("hypothetical_condition");
+        return TurnIntent {
+            disposition: TurnDisposition::HypotheticalInquiry,
+            signals,
+        };
+    }
+
+    // 5. Non-committal consultation ("要不要加一个人？", "是不是该取消？", "你觉得该不该换模型？").
+    let has_deliberative_question = (trimmed.ends_with(['?', '？'])
+        || asks_for_opinion(&outer_lower))
+        && has_deliberative_terms(&outer_lower);
+    if has_deliberative_question && !trailing_override {
+        signals.push("deliberative_consultation");
+        return TurnIntent {
+            disposition: TurnDisposition::AmbiguousConsultation,
+            signals,
+        };
+    }
+
+    TurnIntent {
+        disposition: TurnDisposition::ActionOrOpen,
+        signals,
+    }
+}
+
+fn conditional(text: &str) -> bool {
+    has_any(
+        text,
         &[
             "如果",
             "假如",
@@ -602,76 +696,7 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
             "assuming ",
             "hypothetically",
         ],
-    );
-    let is_question_or_eval = trimmed.ends_with(['?', '？'])
-        || has_any(
-            &outer_lower,
-            &[
-                "会怎样",
-                "会怎么样",
-                "怎么样",
-                "如何",
-                "成本",
-                "多少钱",
-                "费用",
-                "什么影响",
-                "有何影响",
-                "有什么风险",
-                "可行吗",
-                "合适吗",
-                "够吗",
-                "够不够",
-                "what would happen",
-                "how much",
-                "what impact",
-                "would that",
-                "cost",
-                "feasible",
-            ],
-        );
-    if has_conditional && is_question_or_eval && !trailing_override {
-        signals.push("hypothetical_condition");
-        return TurnIntent {
-            disposition: TurnDisposition::HypotheticalInquiry,
-            signals,
-        };
-    }
-
-    // 5. Non-committal consultation ("要不要加一个人？", "是不是该取消？", "你觉得该不该换模型？").
-    let has_deliberative_question = (trimmed.ends_with(['?', '？'])
-        || has_any(
-            &outer_lower,
-            &["你觉得", "你怎么看", "有什么建议", "what do you think"],
-        ))
-        && has_any(
-            &outer_lower,
-            &[
-                "要不要",
-                "该不该",
-                "是不是该",
-                "是否应该",
-                "好不好",
-                "有没有必要",
-                "值不值得",
-                "should we ",
-                "should i ",
-                "would you recommend",
-                "is it worth",
-                "do we need to",
-            ],
-        );
-    if has_deliberative_question && !trailing_override {
-        signals.push("deliberative_consultation");
-        return TurnIntent {
-            disposition: TurnDisposition::AmbiguousConsultation,
-            signals,
-        };
-    }
-
-    TurnIntent {
-        disposition: TurnDisposition::ActionOrOpen,
-        signals,
-    }
+    )
 }
 
 fn text_holds_publish(lower: &str) -> bool {
@@ -1128,6 +1153,33 @@ pub(super) fn check_turn_allows_tool_proposal(
     });
     let holds_publish = (text_holds_publish(&lower) && !overrides_publish_hold)
         || cont_lower.as_deref().is_some_and(text_holds_publish);
+    // A reference to an accepted version can itself contain an action word.
+    // Keep an explicit local-only restriction independent of that classification.
+    if tool == "chat_delivery"
+        && args["action"] == "publish"
+        && matches!(args["method"].as_str(), Some("git" | "github"))
+        && std::iter::once(lower.as_str())
+            .chain(cont_lower.as_deref())
+            .any(|s| {
+                has_any(
+                    s,
+                    &[
+                        "别动服务器",
+                        "不要动服务器",
+                        "别动远端",
+                        "不要动远端",
+                        "远端别碰",
+                        "别碰远端",
+                        "不要碰远端",
+                        "别往远端传",
+                        "不要上传",
+                        "别上传",
+                    ],
+                )
+            })
+    {
+        return Some(TurnDisposition::ExplicitHold);
+    }
     if holds_publish
         && ((tool == "chat_delivery"
             && matches!(args["action"].as_str(), Some("publish" | "retry")))
@@ -1377,6 +1429,14 @@ mod tests {
                 TurnDisposition::DiscussionOnly,
             ),
             ("只是讨论开会的成本。", TurnDisposition::DiscussionOnly),
+            (
+                "我只想讨论再加一个目标的利弊",
+                TurnDisposition::DiscussionOnly,
+            ),
+            (
+                "再招两个人，我只想了解会多花多少钱",
+                TurnDisposition::DiscussionOnly,
+            ),
             ("先讨论一下开会的成本。", TurnDisposition::DiscussionOnly),
             (
                 "开个会的事，我只是讨论一下",
