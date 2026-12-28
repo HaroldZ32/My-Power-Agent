@@ -423,16 +423,18 @@ impl App {
             for turn in self.personal.visible() {
                 let id = text(&turn["request_id"]);
                 let seq = &turn["seq"];
-                let you = tr("You", "你");
-                sections.push(Section::new(format!("{id}/user"), you, accent.bold()));
-                sections.push(
-                    Section::new(
-                        format!("{id}/text"),
-                        visible(text(&turn["text"])),
-                        Style::new(),
-                    )
-                    .message(format!("#{seq} {you}")),
-                );
+                if !turn["result_event"].is_number() {
+                    let you = tr("You", "你");
+                    sections.push(Section::new(format!("{id}/user"), you, accent.bold()));
+                    sections.push(
+                        Section::new(
+                            format!("{id}/text"),
+                            visible(text(&turn["text"])),
+                            Style::new(),
+                        )
+                        .message(format!("#{seq} {you}")),
+                    );
+                }
                 let mut logs = Vec::new();
                 // Coalesce identical log lines, keeping other views, requests,
                 // versions and times separate. Evidence keeps every call ID.

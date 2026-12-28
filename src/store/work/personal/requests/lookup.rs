@@ -839,7 +839,7 @@ impl Call<'_> {
         };
         let mut stmt = self.db.prepare(
             "SELECT seq,request_id,status,body,created_ms FROM personal_turns
-             WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')
+             WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted') AND body->>'result_event' IS NULL
                AND (?3 IS NULL OR request_id=?3)
              ORDER BY seq DESC LIMIT ?4",
         )?;
@@ -963,7 +963,7 @@ impl Call<'_> {
                 Some(lowest_seq) => self.db.query_row(
                     "SELECT EXISTS(
                         SELECT 1 FROM personal_turns
-                        WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')
+                        WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted') AND body->>'result_event' IS NULL
                     )",
                     params![identity, lowest_seq],
                     |r| r.get::<_, bool>(0),
@@ -4055,7 +4055,7 @@ fn history_version_and_count(
     let (cnt, max_seq, max_upd): (i64, i64, i64) = db.query_row(
         "SELECT count(*), coalesce(max(seq),0), coalesce(max(updated_ms),0)
          FROM personal_turns
-         WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')",
+         WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted') AND body->>'result_event' IS NULL",
         params![identity, ceiling_seq],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;

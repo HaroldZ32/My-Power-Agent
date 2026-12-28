@@ -350,6 +350,10 @@ struct Order {
     pending: bool,
     #[serde(default)]
     delivery_run: Option<String>,
+    // Handover changes the order version without a new submission,
+    // failure or unknown receipt. A new execution clears this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_version: Option<u64>,
     #[serde(default)]
     handover: Option<Value>,
     #[serde(default)]
@@ -367,6 +371,16 @@ struct Order {
 impl Order {
     pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
+    }
+
+    fn capture_report_version(&mut self) {
+        if matches!(self.state.as_str(), "SUBMITTED" | "FAILED")
+            || (self.state == "WAITING" && self.reconciliation.is_some())
+        {
+            self.report_version.get_or_insert(self.version);
+        } else {
+            self.report_version = None;
+        }
     }
 
     fn owned_by(&self, actor: &str) -> bool {
@@ -459,6 +473,8 @@ impl Board {
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
         for o in &mut self.orders {
+            // Bind results from older boards before the first mutation.
+            o.capture_report_version();
             o.reconcile_question(true);
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
@@ -508,9 +524,10 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         self.dispatch.save(db, project)?;
-        for order in &mut self.orders {
-            order.reconcile_question(false);
+        for o in &mut self.orders {
+            o.capture_report_version();
         }
+        self.reconcile_questions(db, project)?;
         self.record_assignments(db)?;
         resident::sync(db, project, self)?;
         secretary::board_changes(db, project, self)?;
@@ -1020,6 +1037,7 @@ impl Board {
             run: None,
             pending: false,
             delivery_run: None,
+            report_version: None,
             handover: None,
             issues: BTreeSet::new(),
             issue_wait: false,

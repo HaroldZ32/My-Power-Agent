@@ -221,11 +221,7 @@ pub(super) fn observe(db: &Connection, key: &str, result: &Value) -> Result<Valu
     let now = now_ms();
     p["last_activity_ms"] = json!(now);
     let n = new_facts(db, key, result)?;
-    if result["state"] == "waiting_for_order" {
-        advance(&mut p, now, "order", &result["call_id"]);
-        p["wait"] = json!({"kind":"order","since_ms":now,"id":result["request"],"revision":result["revision"],
-            "order":result["order"],"check_ms":now+orders::CHECK_MS,"expires_ms":now+orders::EXPIRY_MS});
-    } else if result["state"] == "waiting" {
+    if result["state"] == "waiting" {
         let request = requests::get(db, field(result, "request")?)?;
         advance(&mut p, now, "submitted", &result["call_id"]);
         p["wait"] = json!({"kind":request["kind"],"id":request["id"],"revision":request["revision"],

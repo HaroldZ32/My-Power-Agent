@@ -204,7 +204,7 @@ def meetings(lane):
 def messages(lane):
     lane.start()
     lab = lane.lab
-    lab.write(action="create", outcome="Login", scope="Account", acceptance="Check")
+    lab.write(action="create", dispatch_intent="hold", outcome="Login", scope="Account", acceptance="Check")
     board = lab.board()
     order, = board["orders"]
     ref = dict(project="a", instance=lane.uid, order_id=order["id"], version=order["version"])
@@ -487,7 +487,7 @@ def briefing(lane):
         session = nonce() + nonce()
         secretary("presence.open", session=session, client="terminal")
         secretary("presence.close", session=session)
-    lab.write(action="create", outcome="Check login", scope="Login", acceptance="Test")
+    lab.write(action="create", dispatch_intent="hold", outcome="Check login", scope="Login", acceptance="Test")
     board = lab.board()
     order, = board["orders"]
     time.sleep(13)

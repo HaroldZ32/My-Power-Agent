@@ -283,6 +283,9 @@ impl ControlPlaneHandle {
         {
             return Some(denied());
         }
+        if scope.context["order_report"].is_object() && req["op"] != "whoami" {
+            return Some(denied());
+        }
         if let Some(key) = scope.context["personal_turn"]
             .as_str()
             .filter(|_| req["op"] != "whoami")
@@ -303,12 +306,6 @@ impl ControlPlaneHandle {
             let mut args = req.as_object()?.clone();
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
-            }
-            if req["op"] == "chat_follow"
-                && req["wait_for_change"] == true
-                && !personal::recovery_enabled()
-            {
-                return Some(json!({"ok":false,"error":"order_wait_disabled"}));
             }
             let needs_platform = planning
                 || (req["op"] == "chat_lookup"
@@ -374,10 +371,7 @@ impl ControlPlaneHandle {
                 .and_then(|v| v.remove("_monitor"))
                 .or(failed)
                 .unwrap_or_default();
-            if output["state"] == "waiting"
-                || output["state"] == "waiting_for_order"
-                || output["hard_stop_loop"] == true
-            {
+            if output["state"] == "waiting" || output["hard_stop_loop"] == true {
                 scope.stop.send_replace(Some("service_interrupted"));
             } else if scope.role == ServiceRole::Secretary && signal["advanced"] == true {
                 // The mailbox validated identity, seat, grants and attempt
@@ -573,6 +567,7 @@ impl ControlPlaneHandle {
             return Err(invalid("host_mode_off"));
         }
         let version = status["version"].as_i64();
+        let report = context["order_report"].is_object();
         let turn_key = context["personal_turn"].clone();
         let turn_attempt = context["personal_attempt"].clone();
         let preserve_turn_seat =
@@ -658,7 +653,7 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_CHAT_TOOLS".into(),
-                    if personal::enabled("MPA_CHAT_TOOLS") {
+                    if !report && personal::enabled("MPA_CHAT_TOOLS") {
                         "on"
                     } else {
                         "off"
@@ -667,7 +662,7 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_CHAT_PLANS".into(),
-                    if personal::enabled("MPA_CHAT_PLANS") {
+                    if !report && personal::enabled("MPA_CHAT_PLANS") {
                         "on"
                     } else {
                         "off"
@@ -697,7 +692,8 @@ impl ControlPlaneHandle {
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(None);
         let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
-        let binding = if turn_key.is_string()
+        let binding = if !report
+            && turn_key.is_string()
             && personal::enabled("MPA_NATIVE_REQUESTS")
             && personal::enabled("MPA_CHAT_TOOLS")
         {
@@ -867,7 +863,10 @@ impl ControlPlaneHandle {
                 }
                 match event {
                     HostEvent::Delta { session_id, text }
-                        if session_id == sid && personal.is_string() && !text.is_empty() =>
+                        if session_id == sid
+                            && !report
+                            && personal.is_string()
+                            && !text.is_empty() =>
                     {
                         self.event_bus().personal_event(
                             json!({"request_id":personal,"attempt":turn_attempt,"text":text}),

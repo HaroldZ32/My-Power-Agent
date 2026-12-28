@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 
-from autonomy_lab import HostTrace
+from autonomy_lab import Gate, HostTrace
 from manager_handoff import initial, LEADER, MANAGER, MEMBER, PROJECT, SPEC
 from personal_tools import model_input, say, turns
 from roadmap_lab import nonce
@@ -25,7 +25,11 @@ def independent_goals(lab):
     state = {}
 
     def script(api, messages, names):
-        reply = model_input(messages).get("continuation") or {}
+        payload = model_input(messages)
+        if "order_report" in payload:
+            assert payload["order_report"]["kind"] == "root_submitted" and "chat_goal" not in names
+            return "Review the result"
+        reply = payload.get("continuation") or {}
         if any(m["role"] == "tool" for m in messages):
             return "REPLAY-CHECKED"
         if reply.get("state") == "done":
@@ -39,7 +43,15 @@ def independent_goals(lab):
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         worker = lab.account(stack, "eng", LEADER, "pi")
-        worker.workflow = lambda engine, *_: dict(action="submit", evidence="CHECKED-" + str(engine.checked))
+        gate = Gate(timeout=60)
+        stack.callback(gate.release.set)
+
+        def submit(engine, *_):
+            if engine.checked == 1:
+                gate.hold()
+            return dict(action="submit", evidence="CHECKED-" + str(engine.checked))
+
+        worker.workflow = submit
         lab.profile("eng")
         lab.new_project(PROJECT)
         lab.write(PROJECT, action="join", agent=LEADER, harness="pi", profile_id="eng", revision=1)
@@ -51,6 +63,7 @@ def independent_goals(lab):
         with Terminal(lab).open("zh", 144, 48) as tty:
             for text, expected in [(two, 2), (one, 1)]:
                 state.update(expected=expected, orders=[])
+                prior = api.posts
                 say(tty, text)
                 page = lab.until(lambda: turns(lab), lambda p: p["items"] and p["items"][-1]["text"] == text
                                  and ((any(r["state"] == "pending" for r in p["pending"]) and p["items"][-1]["status"] == "waiting") or p["items"][-1]["status"] in ("done", "interrupted")),
@@ -59,23 +72,44 @@ def independent_goals(lab):
                 assert not page["pending"] and last["status"] == "done", (
                     last["status"], last.get("reason"), last.get("progress"), [(p["effect"]["action"],p["effect"].get("dispatch_item"),p["state"]) for p in page["pending"]])
                 orders = lab.board(PROJECT)["orders"]
-                assert len(set(state["orders"])) == expected, (state, last.get("calls"))
-                assert state["orders"] == [o["id"] for o in orders[-expected:]]
+                if expected == 2:
+                    assert len(set(state["orders"])) == expected
+                    assert state["orders"] == [o["id"] for o in orders[-expected:]]
+                else:
+                    assert not state["orders"] and api.posts == prior + 1
+                    assert read_rows(lab, """SELECT body->>'$.continuation.result.goal',status
+                                     FROM personal_turns WHERE body->>'source'='local_human_composer'
+                                     ORDER BY seq DESC LIMIT 1""") == [(orders[-1]["id"], "done")]
                 assert len(orders) == trace.accepted == (2 if expected == 2 else 3)
                 assert orders[0]["outcome"] == orders[1]["outcome"]
         slots = read_rows(lab, """SELECT i.slot, o.order_id FROM dispatch_items i
             JOIN order_dispatch o USING(uid,source,slot) JOIN dispatch_sources s ON i.source=s.id
             ORDER BY s.created_ms,i.slot""")
         assert slots == list(zip([0, 1, 0], [o["id"] for o in orders]))
-        # This compatibility queue is explicitly started for the rework test
-        # only. V09 and the joint fixture exercise the eventual default.
-        lab.write(PROJECT, action="automatic", on=True)
+        # A first submission cannot race the check for a separate
+        # issuing-turn continuation above, even under immediate dispatch.
+        legacy_queue = orders[-1]["dispatch_intent"] == "queued"
+        if legacy_queue:
+            lab.write(PROJECT, action="automatic", on=True)
+        else:
+            assert orders[-1]["dispatch_intent"] == "execute"
+        assert gate.entered.wait(40)
+        gate.release.set()
 
         def submitted():
             return lab.until(lambda: lab.board(PROJECT),
                              lambda b: b["orders"][2]["state"] == "SUBMITTED")["orders"][2]
 
+        def reports():
+            return read_rows(lab, """SELECT e.order_id,e.version,e.state,p.status FROM order_events e
+                              JOIN personal_turns p ON p.request_id=e.visible_ref
+                              WHERE e.kind='root_submitted' ORDER BY e.seq""")
+
+        def delivered(count):
+            return lab.until(reports, lambda rows: len(rows) == count and rows[-1][2:] == ("acked", "done"))
+
         original = submitted()
+        delivered(1)
         lab.write(PROJECT, action="rework", id=original["id"], note="Repeat with another example")
         revised = submitted()
         assert original["id"] == revised["id"] and original["version"] < revised["version"]
@@ -83,10 +117,17 @@ def independent_goals(lab):
         assert revised["feedback"][-1]["version"] == original["version"]
         assert len(lab.board(PROJECT)["orders"]) == 3 and worker.checked == 2
         assert trace.accepted == 3 and not turns(lab)["pending"]
+        notices = delivered(2)
+        assert notices == [(original["id"], original["version"], "superseded", "done"),
+                           (revised["id"], revised["version"], "acked", "done")]
+        runs = read_rows(lab, "SELECT order_id,started_ms,ended_ms FROM work_runs ORDER BY started_ms")
+        assert len(runs) == worker.checked and runs[0][2] <= runs[1][1]
+        assert all(order == original["id"] and start < end for order, start, end in runs)
         print("V02", dict(steps=slots, manager_events=trace.events(), reworked=revised["id"],
                           runs=[(o["delivery_run"], o["version"]) for o in (original, revised)]))
-        print("AUTONOMY " + json.dumps(dict(user_actions=4, model_requests=trace.posts+api.posts+worker.posts,
-              dispatches=trace.accepted, approvals=0, roots=len(slots), runs=worker.checked)))
+        print("AUTONOMY " + json.dumps(dict(user_actions=3+int(legacy_queue), model_requests=trace.posts+api.posts+worker.posts,
+              dispatches=trace.accepted, approvals=0, roots=len(slots), runs=len(runs), notifications=len(notices),
+              intervals=[[start*1_000_000, end*1_000_000] for _, start, end in runs])))
 
 
 def device_races(lab):

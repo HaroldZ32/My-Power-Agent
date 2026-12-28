@@ -41,9 +41,73 @@ pub(super) fn order_line(o: &Value) -> String {
 }
 
 pub(super) fn order_update(o: &Value) -> String {
-    let mut line = format!("{} · {}", tr("Order update", "工单有变化"), order_line(o));
-    if o["resume_skipped"] == "reply_held" {
-        line.push_str(tr("\nReplies paused", "\n已暂停续答"));
+    let title = match text(&o["status"]) {
+        "unavailable" => return tr("Report unavailable", "报告已不可用").into(),
+        "accepted" => tr("Accepted", "已验收"),
+        "cancelled" => tr("Cancelled", "已撤销"),
+        "superseded" => tr("Replaced by a newer revision", "已有新修订"),
+        "current" => match text(&o["kind"]) {
+            "root_submitted" => tr("Submitted · awaiting acceptance", "已提交 · 待验收"),
+            "root_failed" => tr("Failed · review needed", "执行失败 · 需核对"),
+            "root_reconcile" => tr("Check the original receipt", "请核对原回执"),
+            "root_scope" => tr("Review the requested write scope", "请核对写入范围"),
+            _ => tr("Your answer is needed", "需要你答复"),
+        },
+        _ => return format!("{} · {}", tr("Order update", "工单有变化"), order_line(o)),
+    };
+    let mut line = format!(
+        "{} · {} · {} v{}",
+        title,
+        view::visible(text(&o["project"])),
+        view::visible(text(&o["order_id"])),
+        o["revision"]
+    );
+    if o["status"] != "current" {
+        return line;
+    }
+    if let Some(target) = o["target"].as_str().filter(|id| *id != o["order_id"]) {
+        line.push_str(&format!(" · {}", view::visible(target)));
+    }
+    if o["kind"] == "root_reconcile" {
+        line.push_str(&format!(
+            "\n{} · {}",
+            tr("Original Run", "原始 Run"),
+            view::visible(text(&o["object"]))
+        ));
+    } else if o["kind"] == "root_scope" {
+        let bounds = &o["scope_change"];
+        if let (Some(previous), Some(requested)) = (
+            bounds["previous_count"].as_u64(),
+            bounds["requested_count"].as_u64(),
+        ) {
+            line.push_str(&format!(
+                "\n{} · {previous} → {requested}",
+                tr("Writable paths", "可写路径数")
+            ));
+            if bounds["extends_goal"] == true {
+                line.push_str(tr(" · Extends the goal scope", " · 超出原目标范围"));
+            }
+        }
+    }
+    for key in ["outcome", "question", "evidence", "failure"] {
+        if let Some(value) = o[key].as_str().filter(|v| !v.is_empty()) {
+            line.push('\n');
+            line.push_str(&view::visible(value));
+        }
+    }
+    if o["options"]["multiple"] == true {
+        line.push_str(tr("\nMultiple selections allowed", "\n可多选"));
+    }
+    for (i, option) in o["options"]["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        line.push_str(&format!("\n{}. {}", i + 1, view::visible(text(option))));
+        if o["options"]["recommended"].as_u64() == Some((i + 1) as u64) {
+            line.push_str(tr(" · Recommended", " · 建议"));
+        }
     }
     line
 }
@@ -682,6 +746,28 @@ impl Panel {
         }
         f.render_widget(Line::from(label).fg(GOLD), footer);
     }
+}
+
+#[test]
+fn show_only_current_decision_details_and_the_original_run() {
+    let mut receipt = json!({"status":"current","kind":"root_reconcile","object":"original-24",
+        "order_id":"WO-1","revision":2,"project":"alpha"});
+    assert!(order_update(&receipt).contains("original-24"));
+    receipt["kind"] = json!("root_scope");
+    receipt["scope_change"] = json!({"previous_count":1,"requested_count":3,"extends_goal":true});
+    let scope = order_update(&receipt);
+    assert!(
+        scope.contains("1 → 3") && scope.contains(tr("Extends the goal scope", "超出原目标范围"))
+    );
+    receipt["kind"] = json!("root_question");
+    receipt["options"] = json!({"multiple":true,"choices":["A","B"],"recommended":2});
+    let choices = order_update(&receipt);
+    assert!(choices.contains(tr("Multiple selections allowed", "可多选")));
+    assert!(choices.contains(tr("2. B · Recommended", "2. B · 建议")));
+    receipt["status"] = json!("superseded");
+    assert!(!order_update(&receipt).contains("2. B"));
+    receipt["status"] = json!("unavailable");
+    assert!(!order_update(&receipt).contains("alpha"));
 }
 
 #[test]

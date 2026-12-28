@@ -87,6 +87,9 @@ fn complete_locally(db: &Connection, key: &str) -> Result<Value> {
 pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Option<Value>> {
     let key = field(turn, "request_id")?;
     let p = &turn["progress"];
+    if turn["result_event"].is_number() {
+        return reports::finish(db, turn, &Value::Null).map(Some);
+    }
     let stalled = reason == "secretary_no_progress_loop";
     let lost = reason == "service_timeout"
         || reason == "service_probe_failed"
@@ -299,6 +302,7 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
 }
 
 pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
+    orders::retire_legacy(db)?;
     // Only these reservations were still awaiting host teardown when
     // the process exited. Never reclassify an existing human decision.
     let mut pending=db.prepare("SELECT request_id FROM personal_turns WHERE status='generating'
@@ -342,9 +346,7 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
             report(db, key, "service_interrupted")?;
             continue;
         }
-        if t["status"] == "generating" && p["wait"]["kind"] == "order" {
-            orders::park(db, &t)?;
-        } else if t["status"] == "waiting" {
+        if t["status"] == "waiting" {
             if let Some(id) = t["waiting"].as_str() {
                 if unfinished.contains(key)
                     && current(db, &t).is_ok()
@@ -384,36 +386,11 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut jobs = Vec::new();
     let mut changed = false;
     let mut next = None::<i64>;
-    let mut projects = std::collections::BTreeSet::new();
     for t in turns {
         let p = &t["progress"];
         let key = field(&t, "request_id")?;
         let wait = &p["wait"];
         let wake = field(p, "wake")?;
-        if wake == "order" {
-            match orders::reconcile(db, &t, now)? {
-                orders::Check::Sleep(due) => {
-                    // A new check time must reach already-open home screens.
-                    changed |= wait["check_ms"].as_i64() != Some(due);
-                    projects.insert(field(&wait["order"], "project")?.to_owned());
-                    next = Some(next.map_or(due, |n| n.min(due)));
-                }
-                orders::Check::Resume(turn) => {
-                    jobs.push(json!({"turn":turn}));
-                    changed = true;
-                }
-                orders::Check::Done => changed = true,
-            }
-            continue;
-        }
-        if wake == "manager_service" && !requests::plans::manager::service::changed(db, wait, now)?
-        {
-            projects.insert(field(wait, "project")?.to_owned());
-            if let Some(due) = wait["check_ms"].as_i64() {
-                next = Some(next.map_or(due, |n| n.min(due)));
-            }
-            continue;
-        }
         if wake == "turn" && progress::queue_expired(wait, now) {
             report(db, key, "personal_queue_timeout")?;
             changed = true;
@@ -488,5 +465,5 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"jobs":jobs,"changed":changed,"next_ms":next,"projects":projects}))
+    Ok(json!({"jobs":jobs,"changed":changed,"next_ms":next}))
 }
