@@ -180,6 +180,9 @@ pub(in crate::store::work::personal) fn check_effort(
     let Some(req) = requested else {
         return EffortCheck::Compatible;
     };
+    if harness == "agy" && (capability["kind"] != "variant" || capability["level"] != req) {
+        return EffortCheck::Unsupported;
+    }
     if let Ok(kind) = HarnessKind::parse(harness) {
         if !environment::valid_effort(kind, req) {
             return EffortCheck::Unsupported;
@@ -2101,6 +2104,20 @@ mod tests {
         );
         assert_eq!(check_effort("pi", None, &none), EffortCheck::Compatible);
         let unknown = json!({"kind":"unknown","levels":[]});
+        let variant = json!({"kind":"variant","level":"high","levels":["low","high"]});
+        assert_eq!(check_effort("agy", None, &unknown), EffortCheck::Compatible);
+        assert_eq!(
+            check_effort("agy", Some("high"), &unknown),
+            EffortCheck::Unsupported
+        );
+        assert_eq!(
+            check_effort("agy", Some("low"), &variant),
+            EffortCheck::Unsupported
+        );
+        assert_eq!(
+            check_effort("agy", Some("high"), &variant),
+            EffortCheck::Compatible
+        );
         assert_eq!(
             check_effort("pi", Some("high"), &unknown),
             EffortCheck::Unverified

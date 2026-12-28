@@ -176,6 +176,9 @@ impl<'a> Evidence<'a> {
         if snapshot && !seat.snapshot_allowed() {
             return Some("agy_snapshot_requires_gemini");
         }
+        if seat.effort.is_some() && !seat.snapshot_allowed() {
+            return Some("agy_effort_requires_gemini");
+        }
         if self
             .installed
             .is_some_and(|list| !list.contains(&seat.harness.as_str()))

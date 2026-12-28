@@ -891,6 +891,13 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         }
         // The model supplied incompatible inputs. Keep the correction on the
         // turn, without opening a failed project hire for a standalone person.
+        Preview::Unavailable(reason @ ("goal_write_paths_required" | "specify_goal_work_kind" | "read_only_goal_has_writes")) => call.record(
+            &json!({"kind":"plan_guard"}),
+            json!({"state":"unavailable","reason":reason,"next_steps":[
+                "Infer the deliverable from the current request. For changes use work_kind=change with minimal relative write_paths for review. For investigation use work_kind=read_only without writes. If the scope is unknown, clarify or offer a separate investigation. Never silently downgrade a requested change.",
+                "Queueing does not start a stopped scheduler. For requested execution propose a bounded single-goal run for separate human approval."
+            ]}),
+        ),
         Preview::Unavailable(reason @ "manager_requires_standalone_hire") => call.record(
             &json!({"kind":"plan_guard"}),
             json!({"state":"unavailable","reason":reason,"next_steps":[

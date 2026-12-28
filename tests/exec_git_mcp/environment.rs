@@ -140,10 +140,12 @@ async fn service_effort_failure_supersedes_previous_verification_without_a_promp
             assert_eq!(reply.unwrap()["status"], "report");
         } else {
             let error = reply.unwrap_err();
-            assert!(
-                error.contains("secretary_codex_host_unavailable"),
-                "{error}"
-            );
+            let reason = if expected == "mismatch" {
+                "host_effort_mismatch"
+            } else {
+                "host_effort_not_offered"
+            };
+            assert_eq!(error, format!("HTTP 409: {reason}"));
         }
         let state = c.models(json!({"action":"service.list"})).await.unwrap();
         let obs = &state["runtime_observations"]["secretary"];

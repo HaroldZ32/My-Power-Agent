@@ -145,6 +145,20 @@ pub(super) fn effort(harness: &str, model: Option<&str>, value: &Value) -> Resul
     Ok(Some(level.into()))
 }
 
+// A native AGY model ID (including a "-high" suffix) works on its own.
+// A separate effort contract requires Gemini ACP, just like AGY snapshots.
+// Check the selected login mode only. Never read credentials on this worker.
+pub(super) fn check_effort_login(
+    harness: &str,
+    effort: Option<&str>,
+    source: Option<&SourceRef>,
+) -> Result<()> {
+    if harness == "agy" && effort.is_some() && !crate::orchestrator::agy::snapshot_enabled(source) {
+        return invalid("agy_effort_requires_gemini");
+    }
+    Ok(())
+}
+
 pub(super) fn version(db: &Connection) -> Result<i64> {
     Ok(
         db.query_row("SELECT coalesce(max(seq),0) FROM model_receipts", [], |r| {
@@ -211,6 +225,11 @@ impl Binding {
 
 impl Profile {
     fn check_source(&self, db: &Connection) -> Result<()> {
+        check_effort_login(
+            &self.harness,
+            self.effort.as_deref(),
+            self.source_ref.as_ref(),
+        )?;
         if let Some(s) = &self.source_ref {
             if !crate::orchestrator::sources::supports_private_sources() {
                 return conflict("model_source_requires_managed_session");

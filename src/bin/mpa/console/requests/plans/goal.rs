@@ -23,6 +23,13 @@ fn state(v: &Value) -> &'static str {
     }
 }
 
+fn queue_hint() -> &'static str {
+    tr(
+        "Queue only. Auto-run is off. Use /run to authorize this goal.",
+        "仅排队，自动执行已关闭。可用 /run 单独授权此目标开工。",
+    )
+}
+
 fn seat_line(id: &str, v: &Value) -> String {
     let p = &v["profile"];
     format!(
@@ -55,6 +62,13 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         label(&t["name"]),
         label(&t["leader"])
     ));
+    if e["action"] == "create"
+        && e["dispatch"] == "queue"
+        && t["managed"] == true
+        && t["automatic"] == false
+    {
+        lines.push(queue_hint().into());
+    }
     if e["action"] != "create" {
         lines.push(format!(
             "{} v{} · {}",
@@ -263,6 +277,13 @@ pub(super) fn receipt(v: &Value) -> String {
             tr("Remaining", "剩余次数"),
             v["remaining"]
         ));
+    }
+    if v["queue_only"] == true {
+        s.push('\n');
+        s.push_str(queue_hint());
+    }
+    if v["read_only"] == true && v["action"] == "create" {
+        s.push_str(tr("\nRead only · no file writes", "\n只读 · 不写文件"));
     }
     if v["revision"].is_number() {
         s.push_str(&format!(

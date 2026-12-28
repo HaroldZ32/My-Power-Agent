@@ -342,6 +342,49 @@ pub(super) fn get(db: &Connection, id: &str) -> Result<Value> {
         .ok_or_else(|| Error::NotFound("unknown_chat_request".into()))
 }
 
+// Only disclose the outcome of a consultation already in this secretary's
+// visible history. Never copy the manager prompt, reply or project contents.
+pub(super) fn prior_failure(db: &Connection, turn: &Value, history: &[Value]) -> Result<Value> {
+    let Some(last) = history
+        .last()
+        .filter(|v| v["outcome"]["status"] == "interrupted")
+    else {
+        return Ok(Value::Null);
+    };
+    let request = db
+        .query_row(
+            &format!(
+                "{REQUEST} WHERE turn=?1 AND session=?2 AND identity=?3
+            AND kind='plan' AND state='obsolete' ORDER BY seq DESC LIMIT 1"
+            ),
+            params![
+                last["turn"].as_str(),
+                turn["session"].as_str(),
+                turn["to"]["identity"].as_str()
+            ],
+            read,
+        )
+        .optional()?;
+    let Some(r) = request.filter(|r| r["effect"]["action"] == "consult_manager") else {
+        return Ok(Value::Null);
+    };
+    let mut failure = json!({
+        "stage":"consult_manager","tool":r["tool"],"action":r["input"]["action"],
+        "request":r["id"],"reason":r["receipt"]["reason"],"project_action_executed":false,
+        "advice_counted":r["decision"]["call"].is_number(),
+    });
+    // Older builds reported a generic model error for this invalid create
+    // selector. Do not advise changing the login on that evidence.
+    if failure["reason"] == "invalid_model_setting"
+        && r["tool"] == "chat_goal"
+        && r["input"]["action"] == "create"
+        && r["input"]["goal"].is_string()
+    {
+        failure["detail"] = json!("legacy_create_goal_title_rejected");
+    }
+    Ok(failure)
+}
+
 pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
     let identity = field(&view["peer"]["address"], "identity")?.to_owned();
     let session = db
@@ -750,8 +793,44 @@ impl Call<'_> {
         match PersonalTool::parse(self.tool) {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
-            Some(PersonalTool::Plan(_)) => plans::propose(self, platform, capacity),
-            Some(PersonalTool::Follow) => plans::follow(self),
+            Some(PersonalTool::Plan(_) | PersonalTool::Follow) => {
+                let mut args = self.args.clone();
+                let purpose = args.as_object_mut().unwrap().remove("after_failure");
+                let reading = self.tool == "chat_follow"
+                    && matches!(args["action"].as_str(), Some("status" | "matters"));
+                let previous = &self.turn["prior_failure"];
+                if !reading && (previous.is_object() || purpose.is_some()) {
+                    // The agent, not the user's phrasing, distinguishes a
+                    // question from an explicit retry or a different task.
+                    // This never substitutes for a policy or approval check.
+                    let settings = self.tool == "chat_model_config";
+                    let actionable = match purpose.as_ref().and_then(Value::as_str) {
+                        Some("retry") => {
+                            previous["tool"] == self.tool && previous["action"] == args["action"]
+                        }
+                        Some("change_settings") => settings,
+                        Some("new_request") => !settings,
+                        _ => false,
+                    };
+                    if !actionable {
+                        return self.record(&json!({"kind":"plan_guard"}), json!({
+                            "state":"blocked_by_turn_intent","blocked_by_intent":true,
+                            "reason":"clarify_current_request","prior_failure":previous,
+                            "next_steps":["Explain the failure using the receipt and read tools. Only if the current user requested action, identify its purpose with after_failure. Do not ask the user for tool parameters."]
+                        }));
+                    }
+                }
+                let call = Call {
+                    args: &args,
+                    id: self.id.clone(),
+                    ..*self
+                };
+                if self.tool == "chat_follow" {
+                    plans::follow(&call)
+                } else {
+                    plans::propose(&call, platform, capacity)
+                }
+            }
             None => invalid("tool_not_available"),
         }
     }
@@ -1549,6 +1628,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "action",
             "project",
             "goal",
+            "work_kind",
             "dispatch",
             "max_calls",
             "minutes",

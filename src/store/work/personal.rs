@@ -1060,14 +1060,18 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     turn["status"] = json!("generating");
     if turn["model"]["origin"] == "secretary" {
         let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
+        if turn["starts"] == 1 {
+            turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;
+        }
         turn["history"] = json!(history);
         turn["recent_references"] = recent_references.clone();
         db.execute(
-            "UPDATE personal_turns SET body=json_set(body,'$.recent_references',json(?1),'$.reference_name_digests',json(?2)) WHERE request_id=?3",
+            "UPDATE personal_turns SET body=json_set(body,'$.recent_references',json(?1),'$.reference_name_digests',json(?2),'$.prior_failure',json(?4)) WHERE request_id=?3",
             params![
                 recent_references.to_string(),
                 json!(name_digests).to_string(),
-                key
+                key,
+                turn["prior_failure"].to_string()
             ],
         )?;
         turn["reference_name_digests"] = json!(name_digests);
@@ -1910,6 +1914,112 @@ mod tests {
     }
 
     #[test]
+    fn goal_scope_is_resolved_before_advice_and_the_title_is_not_a_selector() {
+        let mut s = store();
+        team(&mut s, "delta");
+        s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
+        people::insert(&s.db, "8921", "Alex").unwrap();
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        director::replace_appointment(
+            &s.db,
+            Some("8921"),
+            &json!({
+                "level":1,"projects":{"delta":uid},"expires_ms":now_ms()+60000,"advice_calls":4
+            }),
+        )
+        .unwrap();
+        let start = |key: &str, text: &str| {
+            let mut msg = message(&s.db, key);
+            msg["text"] = json!(text);
+            begin(&s.db, &msg).unwrap();
+            launch(&s.db, key).unwrap()
+        };
+        let tool = |key: &str, tool: &str, args: &Value| {
+            requests::tool(
+                &s.db,
+                &json!({"actor":secretary_id(&s.db).unwrap(),"tool":tool,
+                "request_id":key,"args":args,"platform":{"installed":["pi"]}}),
+            )
+        };
+        start("first", "让 delta 里的助手随时知道今天是哪天");
+        let mut a =
+            json!({"action":"create","project":"delta","dispatch":"queue","goal":"日期与时区"});
+        assert_eq!(
+            tool("first", "chat_goal", &a).unwrap()["reason"],
+            "specify_goal_work_kind"
+        );
+        a["write_paths"] = json!([]);
+        assert_eq!(
+            tool("first", "chat_goal", &a).unwrap()["reason"],
+            "specify_goal_work_kind"
+        );
+        a["work_kind"] = json!("change");
+        assert_eq!(
+            tool("first", "chat_goal", &a).unwrap()["reason"],
+            "goal_write_paths_required"
+        );
+        a["write_paths"] = json!(["src"]);
+        let mut bad_run = a.clone();
+        bad_run["dispatch"] = json!("run");
+        bad_run["max_calls"] = json!(0);
+        assert_eq!(
+            tool("first", "chat_goal", &bad_run).unwrap_err().code(),
+            "invalid_grant_budget"
+        );
+        a["unexpected"] = json!(true);
+        assert_eq!(
+            tool("first", "chat_goal", &a).unwrap_err().code(),
+            "invalid_goal_fields"
+        );
+        a.as_object_mut().unwrap().remove("unexpected");
+        assert!(list(&s.db, &json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let ask = tool("first", "chat_goal", &a).unwrap();
+        let id = &ask["request"];
+        let done = finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":"first","attempt":1}),
+        )
+        .unwrap();
+        assert_eq!(done["manager_consultation"], *id);
+        requests::plans::pause(&s.db, &json!({"id":id,"reason":"invalid_model_setting"})).unwrap();
+        let turn = start("second", "¿Qué ocurrió con lo de antes?");
+        assert_eq!(
+            turn["prior_failure"]["detail"],
+            "legacy_create_goal_title_rejected"
+        );
+        assert_eq!(turn["prior_failure"]["project_action_executed"], false);
+        for (name, args) in [
+            (
+                "chat_model_config",
+                json!({"action":"service_set","service_role":"manager"}),
+            ),
+            ("chat_goal", a.clone()),
+            ("chat_follow", json!({"action":"dismiss","request":id})),
+        ] {
+            assert_eq!(
+                tool("second", name, &args).unwrap()["blocked_by_intent"],
+                true
+            );
+        }
+        assert!(tool(
+            "second",
+            "chat_follow",
+            &json!({"action":"status","request":id})
+        )
+        .is_ok());
+        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
+        assert!(list(&s.db, &json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        assert!(Board::load(&s.db, &p).unwrap().orders.is_empty());
+    }
+
+    #[test]
     fn manager_advice_reserves_once_without_authorizing_the_project() {
         let mut s = store();
         team(&mut s, "delta");
@@ -1932,7 +2042,7 @@ mod tests {
                 json!("给 delta 安排报表导出，参考 /private/input.csv")
             };
             begin(db, &input).unwrap();
-            launch(db, key).unwrap();
+            let turn = launch(db, key).unwrap();
             if read {
                 let lookup = requests::tool(
                     db,
@@ -1953,11 +2063,20 @@ mod tests {
                 assert_eq!(read["state"], "allowed_once");
                 launch_round(db, key, Some(1)).unwrap();
             }
-            let ask = requests::tool(db,&json!({
-                "action":"personal.tool","actor":secretary_id(db).unwrap(),"tool":"chat_goal",
-                "request_id":key,"args":{"action":"create","project":"delta","dispatch":"register"},
-                "platform":{"installed":["pi"]}
-            })).unwrap();
+            let mut args = json!({"action":"create","project":"delta","dispatch":"register"});
+            if key == "beta" {
+                assert_eq!(turn["prior_failure"]["advice_counted"], true);
+                args["after_failure"] = json!("retry");
+            }
+            let ask = requests::tool(
+                db,
+                &json!({
+                    "action":"personal.tool","actor":secretary_id(db).unwrap(),"tool":"chat_goal",
+                    "request_id":key,"args":args,
+                    "platform":{"installed":["pi"]}
+                }),
+            )
+            .unwrap();
             assert_eq!(ask["state"], "waiting", "{ask}");
             let done = json!({"action":"personal.finish","request_id":key,"attempt":if read {2} else {1},"reason":"service_interrupted"});
             let r = finish(db, &done).unwrap();

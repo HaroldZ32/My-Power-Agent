@@ -3,8 +3,7 @@
 //! intended outcomes, never an actor, approval, command, or byte-level proof.
 use super::*;
 
-fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
-    let a = call.args;
+fn run_options(a: &Value) -> Result<(i64, i64, &str, bool)> {
     let count = integer(
         a.get("max_calls").or(Some(&json!(DEFAULT_GOAL_CALLS))),
         1,
@@ -17,18 +16,26 @@ fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
         525600,
         "invalid_grant_deadline",
     )?;
-    let deadline = call.turn["created_ms"]
-        .as_i64()
-        .ok_or_else(|| Error::Request("missing_start_time".into()))?
-        + minutes * 60_000;
     let children = a
         .get("children")
         .map(|_| field(a, "children"))
         .transpose()?
         .unwrap_or("scope");
+    if !matches!(children, "none" | "current" | "scope") {
+        return invalid("invalid_child_scope");
+    }
+    Ok((count, minutes, children, flag(a, "meetings")?))
+}
+
+fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
+    let (count, minutes, children, meetings) = run_options(call.args)?;
+    let deadline = call.turn["created_ms"]
+        .as_i64()
+        .ok_or_else(|| Error::Request("missing_start_time".into()))?
+        + minutes * 60_000;
     Ok(
         json!({"action":"grant.preview","expected_instance":uid,"goal":id,"max_calls":count,
-        "deadline_ms":deadline,"children":children,"meetings":flag(a,"meetings")?}),
+        "deadline_ms":deadline,"children":children,"meetings":meetings}),
     )
 }
 
@@ -99,9 +106,9 @@ fn create(a: &Value, dispatch: &str) -> Result<Value> {
     Ok(result)
 }
 
-pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
-    let a = call.args;
-    let db = call.db;
+// The manager supplies the four work specification fields. Validate the
+// caller's selectors and permissions before reserving that consultation.
+fn checked_dispatch(a: &Value) -> Result<&str> {
     let op = field(a, "action")?;
     let dispatch = match op {
         "create" => a
@@ -115,6 +122,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut allowed = vec!["action", "project"];
     match op {
         "create" if matches!(dispatch, "queue" | "run" | "register") => allowed.extend([
+            // Older clients also send a short title. It never selects an
+            // existing order or overrides the reviewed outcome on create.
+            "goal",
+            "work_kind",
             "outcome",
             "scope",
             "acceptance",
@@ -130,7 +141,56 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     if dispatch == "run" {
         allowed.extend(["max_calls", "minutes", "children", "meetings"])
     }
-    models::check_fields(a, &allowed)?;
+    if !a
+        .as_object()
+        .is_some_and(|m| m.keys().all(|key| allowed.contains(&key.as_str())))
+    {
+        return invalid("invalid_goal_fields");
+    }
+    if op == "create" {
+        if a.get("goal").is_some() {
+            let title = field(a, "goal")?.trim();
+            if title.chars().any(char::is_control)
+                || title.starts_with("WO-")
+                || title.starts_with("[目标] ")
+            {
+                return invalid("invalid_goal_title");
+            }
+        }
+        match a.get("work_kind").map(Value::as_str) {
+            None | Some(Some("change" | "read_only")) => (),
+            _ => return invalid("invalid_goal_work_kind"),
+        }
+    }
+    Ok(dispatch)
+}
+
+pub(super) fn preflight(a: &Value, consulting: bool) -> Result<Option<Preview>> {
+    let dispatch = checked_dispatch(a)?;
+    let paths = runs::grants(a, None)?;
+    flag(a, "require_independent")?;
+    if dispatch == "run" {
+        run_options(a)?;
+    }
+    if a["work_kind"] == "change" && paths.is_empty() {
+        return Ok(Some(Preview::Unavailable("goal_write_paths_required")));
+    }
+    if a["work_kind"] == "read_only" && !paths.is_empty() {
+        return Ok(Some(Preview::Unavailable("read_only_goal_has_writes")));
+    }
+    // Avoid spending a consultation to discover that the work cannot
+    // write. The agent can resolve this on the same turn, in any language.
+    if consulting && dispatch != "register" && paths.is_empty() && a.get("work_kind").is_none() {
+        return Ok(Some(Preview::Unavailable("specify_goal_work_kind")));
+    }
+    Ok(None)
+}
+
+pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
+    let a = call.args;
+    let db = call.db;
+    let op = field(a, "action")?;
+    let dispatch = checked_dispatch(a)?;
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
         return clarify(
@@ -298,13 +358,17 @@ fn receipt(
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     let b = Board::load(tx, &p)?;
     let o = &b.orders[b.index(order)?];
+    let queue_only =
+        e["action"] == "create" && e["dispatch"] == "queue" && b.enabled && !b.automatic;
     let step = json!({"kind":"goal","project":project,"instance":e["target"]["instance"],"id":order,
         "action":e["action"],"version":o.version,"state":o.state,"run":o.run,"delivery_run":o.delivery_run,
+        "queue_only":queue_only,"read_only":o.write_paths.is_empty(),
         "board_version":b.version,"grant_id":out.value["grant_id"],"remaining":out.value["remaining"],
         "deadline_ms":out.value["deadline_ms"],"revision":promoted["revision"],"receipt_id":out.value["receipt_id"]});
     register(tx, field(r, "id")?, "goal", &step)?;
     out.value = json!({"kind":"goal","action":e["action"],"project":project,"goal":order,"version":o.version,
         "state":o.state,"claimed":o.run.is_some(),"execution":if b.automatic{"automatic"}else if e["grant"].is_object(){"goal"}else{"unchanged"},
+        "queue_only":queue_only,"read_only":o.write_paths.is_empty(),
         "approved_revision":step["revision"],"remaining":step["remaining"],"deadline_ms":step["deadline_ms"]});
     Ok(out)
 }

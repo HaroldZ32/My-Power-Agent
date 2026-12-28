@@ -344,13 +344,25 @@ fn reusing_an_agent_number_does_not_inherit_another_persons_model_history() {
 
 #[test]
 fn verified_acp_current_level_counts_without_an_unnecessary_set_request() {
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    use std::{fs, os::unix::fs::PermissionsExt};
     for (h, model) in [("dsh", "fixture/same"), ("agy", "gemini-3.1-pro-high")] {
         let (f, mut s, q) = setup();
+        let source = (h == "agy").then(|| {
+            let root = f.0.parent().unwrap();
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+            let key = root.join("gemini.key");
+            fs::write(&key, "fixture-only").unwrap();
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+            import_source(root, SourceKind::AgyGemini, "test", root, None)
+                .unwrap()
+                .source_ref
+        });
         internal(
             &mut s,
             W::Models {
                 request: json!({"action":"create","profile_id":"native","name":"native",
-            "harness":h,"model":model,"effort":"high","version":0,"request_id":"create"}),
+            "harness":h,"model":model,"effort":"high","source_ref":source,"version":0,"request_id":"create"}),
             },
         );
         let secretary = |s: &mut Store, input: &Value| {
