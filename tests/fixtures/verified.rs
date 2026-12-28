@@ -2,7 +2,13 @@ const VERIFY: &str = r#"    if info["is_leader"]:
         children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
         if not children:
             key=job["outcome"]
-            return wait(create(key,write_paths=["src/"+key]))
+            child=create(key,write_paths=["src/"+key])
+            reply=wait(child)
+            if job.get("planning"):
+                assert not snap["write_paths"]
+                reply["plan"]=dict(scope="update "+key,acceptance="verified "+key,
+                    verification="combined suite",write_paths=child["write_paths"])
+            return reply
         actions=[dict(action="accept",id=o["id"],note="reviewed") for o in children if o["state"]=="SUBMITTED"]
         if job.get("integration"):
             g=job["integration"]
