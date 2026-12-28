@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import tempfile
 import threading
-import time
 
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
@@ -73,15 +72,11 @@ def exercise(lab, revoke):
 
             assert staff("delegations")["active"] is None
             lab.write(action="create", outcome="Unrelated", scope="audit", acceptance="No work yet")
-            selected = lab.write(action="create", outcome="Coverage", scope="test", acceptance="Both platforms")
-            deadline = int(time.time() * 1000) + 3600000
             permission = approve(dict(kind="delegate", agent=MANAGER, epoch=1, roles=["tester"],
                                       pool=[dict(agent=RESERVE, harness="pi")]))
             assert not manager.calls and not leader.calls
-            g = dict(expected_instance=params["expected_instance"], goal=selected["id"], children="scope",
-                     meetings=False, deadline_ms=deadline, max_calls=4)
-            review = lab.work(action="grant.preview", **g)
-            lab.work(action="grant.apply", request_id=nonce(), review_id=review["review_id"], **g)
+            selected = lab.write(action="create", outcome="Coverage", scope="test",
+                                 acceptance="Both platforms", dispatch_intent="execute")
             try:
                 def pending():
                     data = staff("delegations")
@@ -113,6 +108,7 @@ def exercise(lab, revoke):
                 assert joined["need"]["state"] == "filled" and joined["added"] == [RESERVE]
                 b = lab.until(lab.board, lambda b: b["orders"][1]["state"] == "SUBMITTED")
                 assert RESERVE in b["seats"] and not b["staffing_needs"] and leader.checked == 2
+            assert b["orders"][1]["id"] == selected["id"]
             assert b["orders"][0]["state"] == "READY" and b["leader"] == LEADER and not b["automatic"]
             assert manager.checked == 1 and not manager.error and not leader.error
         with lab.serve():
