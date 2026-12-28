@@ -195,6 +195,37 @@ mod tests {
     }
 
     #[test]
+    fn v20_namespaced_reader_counts_distinct_results_without_credit_for_replays() {
+        let mut progress = Progress::new(0);
+        let update = |name: &str, status: &str, text: &str| HostEvent::ToolUpdate {
+            session_id: "reader".into(),
+            call_id: None,
+            tool_name: name.into(),
+            status: status.into(),
+            observation: text.into(),
+        };
+        let read = |text| update("mcp__mpa_read__read_file", "completed", text);
+        assert!(progress.event(100, &read("first document")));
+        assert!(progress.event(350, &read("second document")));
+        assert_eq!(progress.assess(500, 100), State::Working);
+        assert!(!progress.event(600, &update("read_file", "completed", "first document")));
+        assert!(!progress.event(
+            650,
+            &update("mcp_mpa_read_read_file", "failed", "unreadable")
+        ));
+        assert!(!progress.event(
+            700,
+            &update("mcp__unknown__read_file", "completed", "other")
+        ));
+        assert_eq!(progress.assess(700, 100), State::Probe);
+        assert_eq!(progress.assess(850, 100), State::Stalled);
+        assert!(progress.event(
+            900,
+            &update("commandExecution", "completed", "tests passed")
+        ));
+    }
+
+    #[test]
     fn connection_activity_does_not_hide_stalls_and_real_evidence_advances() {
         let mut p = Progress::new(0);
         let read = |text: &str| HostEvent::ToolUpdate {
