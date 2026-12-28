@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 BASELINE = "9eea83d6adfa1e5710e3ef0aaa9cf7c97a3742a2"
 CASES = tuple(f"V{i:02}" for i in range(1, 29))
 COUNTS = ("user_actions", "model_requests", "dispatches", "approvals",
-          "roots", "runs", "notifications")
+          "roots", "runs", "notifications", "denials", "reviewed_joins",
+          "declined_needs", "mandates")
 OWNERS = ((3, "fix/dispatch-replay"), (6, "feature/manager-routing"),
           (8, "feature/chat-without-quotas"), (12, "feature/order-dispatch"),
           (15, "feature/team-meetings"), (19, "feature/order-notifications"),

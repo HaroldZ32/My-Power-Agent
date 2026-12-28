@@ -101,6 +101,16 @@ class AutonomyFixtures(unittest.TestCase):
                 main(args)
             self.assertEqual((dest / "V28.json").read_text(), report)
 
+    def test_appointments_and_denials_do_not_count_as_new_approvals(self):
+        counted = metrics(dict(approvals=4, reviewed_joins=1, declined_needs=2, mandates=1))
+        self.assertEqual(counted["approvals"], 4)
+        self.assertIsNone(counted["denials"])
+        refused = metrics(dict(approvals=0, denials=4))
+        self.assertEqual(refused["denials"], 4)
+        self.assertEqual(refused["approvals"], 0)
+        with self.assertRaises(ValueError):
+            metrics(dict(reviewed_joins="member"))
+
     def test_failed_runs_and_untrusted_metrics(self):
         for malformed in ({"roots": -1}, {"runs": False}, {"token": "leak"}, {"intervals": [[2, 1]]}):
             with self.assertRaises(ValueError):

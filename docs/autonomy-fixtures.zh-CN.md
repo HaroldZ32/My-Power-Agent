@@ -28,7 +28,8 @@ python3 -B tests/e2e/autonomy_matrix.py --case V25 --kind baseline \
 
 | 字段 | 取数依据 |
 |---|---|
-| `user_actions`、`approvals` | 实际输入与已批准的业务决定，排除准备环境的操作 |
+| `user_actions`、`approvals`、`denials` | 操作、批准与拒绝分列。排除准备环境的操作。批准一项拒绝补员的方案计为一项已经办理的决定 |
+| `reviewed_joins`、`declined_needs`、`mandates` | 已核对加入、明确不补员和签发委托的明细。与已办决定重合，不得再次累加 |
 | `model_requests`、`dispatches` | 宿主收到的 HTTP POST 总数与已核实的业务派发分别计数。一次 Manager 会话可先调用 whoami 再给出答复 |
 | `roots`、`runs`、`notifications` | 已提交的根单、Run 及通知回执 |
 | `intervals` | 同机单调时钟的 `[[start_ns,end_ns], ...]`，附实际尝试归属和事务记录供复核 |
