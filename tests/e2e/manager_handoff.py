@@ -112,14 +112,14 @@ def run(lab):
 
             send(api, tty, "这次就你帮我物色一个做界面的，先给我瞅瞅。", mode="hire", count=1,
                  project="a", profile="desk", harness="pi", secretary_selection=True, position="UI")
-            gate = pending(lab, tty)
-            second = proceed(lab, tty, gate, "跳过总经理")
+            second = pending(lab, tty)
+            assert second["revision"] == 1 and second["effect"]["people"][0]["position"] == "UI"
             tty.wait("按你的指定由秘书提名", also=("UI",))
             assert second["effect"]["coordination"]["source"] == "user" and manager.checked == 2
             tty.keys("3", "Enter")
             tty.wait("已拒绝")
             assert len(lab.board()["seats"]) == 3
-            print("User-directed exception still requires a separate staffing decision", flush=True)
+            print("User-directed staffing needs only one complete review", flush=True)
             assert approved["result"]["state"] == "DRAFT"
             # Separate setup for child selection. The draft itself was never runnable.
             lab.write("a", action="publish", id=approved["result"]["goal"])
@@ -322,7 +322,8 @@ def delegated_advice(lab):
             api.tool = "chat_staffing"
             send(api, tty, "给 a 再补一位吧。", **args)
             gate = pending(lab, tty)
-            assert gate["effect"]["action"] == "consult_manager" and manager.checked == 2
+            assert gate["effect"]["coordination"]["source"] == "secretary" and manager.checked == 2
+            assert gate["effect"]["create"] == 1 and gate["revision"] == 1
             tty.keys("3", "Enter")
             tty.wait("已拒绝")
             print("Two in-term consultations, only concrete changes require decisions. Mixed scope and exhausted allowance stop before dispatch.", flush=True)
@@ -378,7 +379,83 @@ def stop_consultation(lab):
             print("Paid reply hold, Esc stops the running manager with no project writes", flush=True)
 
 
+def long_secretary_turn(lab):
+    # Reproduce the old 24-call cutoff with the same business views and
+    # distinct queries. A direct assignment must go straight to one plan.
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        views = [dict(project="a", view=v) for v in ("progress", "attention", "delegations", "reports")]
+        views += [dict(view="history", query=f"earlier-request-{n}") for n in range(21)]
+
+        def script(api, messages, names):
+            if (model_input(messages).get("continuation") or {}).get("state") == "done":
+                return "REPORTED-1"
+            if views:
+                return "chat_lookup", views.pop(0)
+            return "chat_goal", dict(project="a", action="create", dispatch="register",
+                                     secretary_selection=True, **SPEC)
+
+        api.script = script
+        api.number = 1
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            say(tty, "请秘书核对 a 的项目记录，登记一个测试草稿。")
+            tty.wait("执行计划", also=("创建目标", SPEC["outcome"], SPEC["verification"]), timeout=60)
+            plan = pending(lab, tty)
+            turn = turns(lab)["items"][-1]
+            assert turn["starts"] == 1 and not manager.checked and not lab.board()["orders"]
+            assert plan["revision"] == 1 and plan["effect"]["action"] == "create"
+            assert sum(c["state"] == "verified" for c in turn["calls"]) == 25
+            assert approve(lab, api, tty, plan)["result"]["state"] == "DRAFT"
+            assert len(lab.board()["orders"]) == 1 and not turns(lab)["pending"]
+            print("25 direct reads, one secretary plan, one draft and automatic follow-up", flush=True)
+
+
+def project_mandate(lab):
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        lab.spawn("8534")
+        lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
+                level=2, expires_ms=4102444800000, advice_calls=4)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_staffing"
+            manager.advice = dict(positions=["Independent QA"], people=["8534"], alternatives=[],
+                                  reason="Independent review", impact="One idle colleague")
+            send(api, tty, "给 a 调一位空闲测试，让总经理安排。", mode="transfer", count=1,
+                 project="a", profile="desk", harness="pi")
+            tty.wait("REPORTED-1", timeout=35)
+            page = turns(lab)
+            assert not page["pending"] and manager.checked == 1
+            assert "8534" in lab.board()["seats"] and lab.board()["leader"] == LEADER
+            assert page["items"][-1]["continuation"]["result"]["managed_by"]["agent"] == MANAGER
+            print("Manager transferred an idle member, no review or restart", flush=True)
+            manager.advice = SPEC
+            api.tool = "chat_goal"
+            send(api, tty, "给 a 登记一个新的导出目标。", project="a", action="create",
+                 dispatch="register", outcome="Reports", scope="export", acceptance="x", verification="y")
+            tty.wait("REPORTED-2", timeout=35)
+            assert not turns(lab)["pending"] and manager.checked == 2
+            order, = lab.board()["orders"]
+            assert order["outcome"] == SPEC["outcome"] and order["state"] == "DRAFT"
+            print("Scoped manager goal recorded once and resumed", flush=True)
+            api.tool = "chat_staffing"
+            manager.advice = dict(positions=["Development"], people=[], alternatives=[],
+                                  reason="Team full", impact="One new hire")
+            send(api, tty, "给 a 补一位开发。", mode="fill", count=1,
+                 project="a", profile="desk", harness="pi")
+            tty.wait("总经理建议", also=("Development",), timeout=35)
+            plan = pending(lab, tty)
+            assert plan["effect"]["create"] == 1 and len(lab.board()["seats"]) == 3
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            assert len(lab.board()["seats"]) == 3 and manager.checked == 3
+            print("New identities require a complete human review", flush=True)
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-long-turn-") as home:
+        long_secretary_turn(Lab(Path(home)))
+    with tempfile.TemporaryDirectory(prefix="mpa-project-mandate-") as home:
+        project_mandate(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-recover-goal-") as home:
         recover_goal(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-stop-manager-") as home:

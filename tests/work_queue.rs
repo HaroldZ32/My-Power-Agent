@@ -770,6 +770,12 @@ fn human_retains_authority_over_independent_adviser_and_devices() {
     advise["request_id"] = json!("new");
     let command = proposal(&mut s, &advise, op);
     assert_eq!(internal(&mut s, command)["status"], "delegated");
+    advise["request_id"] = json!("pause-ready");
+    let command = proposal(&mut s, &advise, json!({"action":"hold","id":id}));
+    assert_eq!(internal(&mut s, command)["status"], "delegated");
+    advise["request_id"] = json!("release-held");
+    let command = proposal(&mut s, &advise, json!({"action":"release","id":id}));
+    assert_eq!(internal(&mut s, command)["status"], "pending");
     advise["request_id"] = json!("denied");
     let command = proposal(&mut s, &advise, json!({"action":"cancel","id":id}));
     assert_eq!(internal(&mut s, command)["status"], "pending");

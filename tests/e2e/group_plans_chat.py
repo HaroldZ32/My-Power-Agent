@@ -109,7 +109,7 @@ def parse_tool_msgs(messages):
 
 def verify_group_plans_disambiguation_and_pagination():
     with tempfile.TemporaryDirectory(prefix="m68-e3-groups-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with ExitStack() as stack:
             obs = {}
 

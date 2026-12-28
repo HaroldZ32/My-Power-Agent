@@ -171,4 +171,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for native in (True, False):
         with tempfile.TemporaryDirectory(prefix="ask-acp-") as home:
-            exercise(Lab(Path(home)), args.kind, native)
+            exercise(Lab(Path(home), review_reads=True), args.kind, native)

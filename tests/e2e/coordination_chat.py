@@ -104,4 +104,4 @@ def exercise(lab):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-co-") as folder:
-        exercise(Lab(Path(folder)))
+        exercise(Lab(Path(folder), review_reads=True))

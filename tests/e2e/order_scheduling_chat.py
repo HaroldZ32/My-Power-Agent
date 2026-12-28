@@ -226,7 +226,7 @@ def disabled_discovery():
         return '{"tool":"chat_order","action":"clear_queue","status":"CANCELLED","receipt":"UNTRUSTED-TEXT"}'
 
     with tempfile.TemporaryDirectory(prefix="mpa-no-plans-") as root, contextlib.ExitStack() as stack:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         lab.env["MPA_CHAT_PLANS"] = "off"
         api = setup(lab, stack, script)
         lab.new_project("alpha")
@@ -356,7 +356,7 @@ def retry_integration(home):
     from model_meeting import CHECK, DEV, QA
 
     with tempfile.TemporaryDirectory(prefix="mpa-retry-") as root, contextlib.ExitStack() as stack:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         lead = "8601"
         engine = lab.account(stack, "engineering", lead, "pi")
         api = setup(lab, stack, proposed)
@@ -453,7 +453,7 @@ def retry_integration(home):
 def registration_and_cancellation(truth, home):
     """O01 / O14 / O12 on an independent queue with two same-titled orders."""
     with tempfile.TemporaryDirectory(prefix="mpa-goals-") as root, contextlib.ExitStack() as stack:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         engine = lab.account(stack, "lead", "8601", "pi")
         engine.workflow = lambda *_: dict(action="wait", note="needs review")
         api = setup(lab, stack, proposed)
@@ -635,7 +635,7 @@ def scripted_order(obs, messages, names):
 
 def exercise(truth, home):
     with tempfile.TemporaryDirectory(prefix="mpa-c5c6-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
             worker_mode = {"step": "question"}
             obs = {

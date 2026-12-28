@@ -1,7 +1,52 @@
 //! Route project staffing and work allocation to the appointed manager.
-//! A term allowance pays for bounded advice only. The secretary cannot grant
-//! one, approve a proposal, or release a reserved consultation as a write.
+//! Advice and execution are separate authorities. Only an active project
+//! mandate and the validated manager reply can authorize a delegated change.
 use super::*;
+
+// A qualified, unambiguous initialism in the local user's message can
+// identify a delegated project (e.g. "ABC 工程" for Alpha-Beta-Console).
+// Never use a bare acronym, a model argument or a collision as authority.
+fn initials(name: &str) -> Option<String> {
+    if !name.is_ascii() {
+        return None;
+    }
+    let short: String = name
+        .split(['-', '_', ' '])
+        .filter_map(|word| word.chars().next())
+        .collect();
+    (short.len() >= 3 && short.chars().all(|c| c.is_ascii_alphabetic()))
+        .then(|| short.to_ascii_lowercase())
+}
+
+fn named_project(db: &Connection, turn: &Value, name: &str, policy: &Value) -> Result<bool> {
+    if intent::names_project(turn, name) {
+        return Ok(true);
+    }
+    let Some(short) = initials(name).filter(|_| policy["level"] == 2) else {
+        return Ok(false);
+    };
+    if ![
+        format!("{short}工程"),
+        format!("{short} 工程"),
+        format!("{short}项目"),
+        format!("{short} 项目"),
+        format!("project {short}"),
+        format!("{short} project"),
+    ]
+    .iter()
+    .any(|token| intent::names_project(turn, token))
+    {
+        return Ok(false);
+    }
+    let mut names = db.prepare("SELECT name FROM projects WHERE name!=?")?;
+    for other in names.query_map([name], |r| r.get::<_, String>(0))? {
+        let other = other?;
+        if other.to_lowercase().contains(&short) || initials(&other).as_ref() == Some(&short) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 // Runs in the finish transaction after the secretary host has stopped. A
 // reservation survives a crash or lost reply. Never retry a paid call on boot.
@@ -46,7 +91,7 @@ pub(in crate::store::work::personal) fn reserve(
     let uid = field(&e["target"], "instance")?;
     // Only a live grant or this turn's single-use read identifies a scope.
     // Its payload never becomes part of the manager prompt.
-    let anchored = intent::names_project(turn, name)
+    let anchored = named_project(db, turn, name, policy)?
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_calls c WHERE c.turn=?1 AND c.session=?2
             AND c.result->>'$.source.project'=?3 AND c.result->>'$.source.instance'=?4
@@ -76,7 +121,10 @@ pub(in crate::store::work::personal) fn reserve(
     .to_lowercase();
     let mut other = db.prepare("SELECT name FROM projects WHERE name!=?")?;
     for row in other.query_map([name], |r| r.get::<_, String>(0))? {
-        if intent::contains_target_token(&brief, &row?) {
+        let other = row?;
+        if intent::contains_target_token(&brief, &other)
+            || initials(&other).is_some_and(|short| intent::contains_target_token(&brief, &short))
+        {
             return Ok(false);
         }
     }
@@ -188,7 +236,7 @@ fn pool(db: &Connection, env: &Value, name: &str, uid: &str, args: &Value) -> Re
         &json!({"project":name,"expected_instance":uid}),
         Some(&installed),
     )?;
-    Ok(entries(&report["people"])
+    let mut available = entries(&report["people"])
         .iter()
         .filter(|r| {
             r["eligible"] == true
@@ -198,9 +246,13 @@ fn pool(db: &Connection, env: &Value, name: &str, uid: &str, args: &Value) -> Re
                     .iter()
                     .any(|x| x == &r["id"] || x == &r["display_name"])
         })
+        .collect::<Vec<_>>();
+    available.sort_by_key(|r| r["availability"] != "idle");
+    Ok(available
+        .into_iter()
         .take(64)
         .map(|r| {
-            json!({"id":r["id"],"name":r["display_name"],
+            json!({"id":r["id"],"name":r["display_name"],"identity":r["identity"],
         "availability":r["availability"],"queued":r["queued"],"waiting":r["waiting"]})
         })
         .collect())
@@ -224,6 +276,14 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         Some(Value::Bool(true)) => true,
         _ => return invalid("invalid_selection_source"),
     };
+    // The manager must never silently replace people specified by the
+    // user or convert an explicit mixed hire into a transfer.
+    let direct = direct
+        || (c.tool == "chat_staffing"
+            && (args["mode"] == "mixed"
+                || !entries(&args["people"]).is_empty()
+                || !entries(&args["names"]).is_empty()
+                || args["leader"].is_string()));
     if !applies(c) {
         return ordinary(&clean, env, prior, capacity);
     }
@@ -286,12 +346,28 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     }
     let target = json!({"project":name,"instance":uid,"version":b.version});
     let user = field(c.turn, "prompt")?;
-    let bypass = if applying {
-        reviewed["source"] == "user"
+    // If the term's paid calls are spent, an ordinary request can still
+    // be presented as one human-reviewed secretary plan. Never substitute
+    // a different author for an explicit request to consult the manager.
+    let policy = &m["policy"];
+    let exhausted = policy["advice_calls"]
+        .as_u64()
+        .is_some_and(|n| n > 0 && policy["advice_used"].as_u64().unwrap_or(0) >= n);
+    let source = if applying {
+        field(reviewed, "source")?
+    } else if direct {
+        "user"
+    } else if policy["level"] == 2
+        && exhausted
+        && prior["state"] != "executing"
+        && !user.contains("总经理")
+        && !user.to_lowercase().contains("manager")
+    {
+        "secretary"
     } else {
-        // Filling a name or ID is not evidence of a human exception.
-        direct
+        "manager"
     };
+    let bypass = source != "manager";
     let mut manager =
         json!({"agent":m["agent"],"epoch":m["epoch"],"expires_ms":m["policy"]["expires_ms"]});
     if !bypass {
@@ -321,10 +397,11 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             .unwrap()
             .remove("source_ref");
     }
-    let source = if bypass { "user" } else { "manager" };
     let binding = json!({"target":target,"manager":manager,"source":source});
-    if applying {
-        if reviewed["binding"] != binding {
+    // Preserve already-pending legacy confirmations, but present all new
+    // secretary selections once, with the full concrete effect.
+    if applying || (bypass && prior["effect"]["action"] != "confirm_secretary") {
+        if applying && reviewed["binding"] != binding {
             return conflict("manager_context_changed");
         }
         let mut out = ordinary(&clean, env, prior, capacity)?;
@@ -332,7 +409,11 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             if e["target"]["instance"] != uid {
                 return conflict("manager_context_changed");
             }
-            e["coordination"] = reviewed.clone();
+            e["coordination"] = if applying {
+                reviewed.clone()
+            } else {
+                json!({"source":source,"binding":binding})
+            };
         }
         return Ok(out);
     }
@@ -356,6 +437,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     if let Some(change) = c.turn["continuation"]["change"].as_str() {
         context["change"] = json!(change);
     }
+    let mut candidate_binding = None;
     if kind == "staffing" && !bypass {
         let n = args["count"]
             .as_u64()
@@ -364,9 +446,24 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             return Ok(Preview::Unavailable("manager_team_size_1_to_64"));
         }
         context["mode"] = args["mode"].clone();
-        let candidates = pool(c.db, env, &name, &uid, &args)?;
+        let mut candidates = pool(c.db, env, &name, &uid, &args)?;
+        if m["policy"]["level"] == 2
+            && candidates
+                .get(n as usize - 1)
+                .is_some_and(|p| p["availability"] == "idle")
+        {
+            candidates.retain(|p| p["availability"] == "idle");
+        }
         if args["mode"] == "transfer" && candidates.len() < n as usize {
             return Ok(Preview::Unavailable("insufficient_manager_candidates"));
+        }
+        // Pin the roster locally across dispatch and reply. Even a rehire
+        // with the same public ID and name invalidates the consultation.
+        if m["policy"]["level"] == 2 {
+            candidate_binding = Some(sha256_hex(&json!(candidates).to_string()));
+        }
+        for candidate in &mut candidates {
+            candidate.as_object_mut().unwrap().remove("identity");
         }
         context["candidates"] = json!(candidates);
         context["count"] = json!(n);
@@ -382,10 +479,12 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             "version":o.version,"state":o.state,"outcome":o.outcome,"scope":o.scope,
             "acceptance":o.acceptance,"write_paths":o.write_paths});
     }
-    Ok(Preview::Plan(
-        json!({"kind":kind,"action":action,"target":target,"manager":manager,
-        "context":context,"binding":binding,"execution_impact":{"may_trigger_paid_runs":!bypass}}),
-    ))
+    let mut effect = json!({"kind":kind,"action":action,"target":target,"manager":manager,
+        "context":context,"binding":binding,"execution_impact":{"may_trigger_paid_runs":!bypass}});
+    if let Some(binding) = candidate_binding {
+        effect["candidate_binding"] = json!(binding);
+    }
+    Ok(Preview::Plan(effect))
 }
 
 pub(super) fn gate(e: &Value) -> bool {
@@ -494,6 +593,72 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
     Ok(a)
 }
 
+// Called only after a fresh preview, inside the same transaction as the
+// manager's reply. Never accept this decision from a chat tool or an API caller.
+fn delegated(db: &Connection, call: &Call<'_>, r: &Value, plan: &Value) -> Result<bool> {
+    let decision = &r["decision"];
+    if decision["decision"] != "manager_advice" || !decision["call"].is_number() {
+        return Ok(false);
+    }
+    let m = director::appointment(db)?;
+    let policy = &m["policy"];
+    let target = &plan["target"];
+    let name = field(target, "project")?;
+    let kind = field(plan, "kind")?;
+    if policy["level"] != 2
+        || m["agent"] != decision["agent"]
+        || m["epoch"] != decision["epoch"]
+        || policy["projects"][name] != target["instance"]
+        || decision["instance"] != target["instance"]
+        || policy["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+        || !named_project(db, call.turn, name, policy)?
+        || !intent::delegated_change(call.turn, kind)
+    {
+        return Ok(false);
+    }
+    let executed:bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND decision->>'decision'='manager_execute')",
+        [call.key()], |row| row.get(0))?;
+    if executed {
+        return Ok(false);
+    }
+    Ok(match kind {
+        // The manager can allocate work. Only the human can issue a new
+        // run grant, or change billing, publication and execution limits.
+        "goal" => {
+            plan["action"] == "create"
+                && matches!(plan["dispatch"].as_str(), Some("register" | "queue"))
+                && plan["grant"].is_null()
+        }
+        "order" => matches!(plan["action"].as_str(), Some("create" | "reassign")),
+        "staffing" => {
+            let members = entries(&plan["people"]);
+            let context = &r["effect"]["context"];
+            matches!(context["mode"].as_str(), Some("transfer" | "fill"))
+                && plan["mode"] == "transfer"
+                && plan["create"] == 0
+                && plan["transfer"] == context["count"]
+                && !members.is_empty()
+                && members.len() as u64 == context["count"].as_u64().unwrap_or(0)
+                && target["keep"].is_object()
+                && target["group"].is_null()
+                && ["create_profiles", "reference_diffs", "batch_split", "group"]
+                    .iter()
+                    .all(|k| plan[*k].is_null())
+                && members.iter().all(|p| {
+                    p["create"] == false
+                        && p["role"] == "member"
+                        && p["availability"] == "idle"
+                        && p["appointments"] == 0
+                        && entries(&context["candidates"])
+                            .iter()
+                            .any(|c| c["id"] == p["id"] && c["availability"] == "idle")
+                })
+        }
+        _ => false,
+    })
+}
+
 pub(super) fn advance(
     tx: &Transaction<'_>,
     call: &Call<'_>,
@@ -589,10 +754,31 @@ pub(super) fn advance(
         let r = &req["manager_reply"];
         plan["coordination"]["recommendation"] = json!({"reason":r["reason"],"impact":r["impact"],"alternatives":r["alternatives"],"openings":plan["create"]});
     }
+    let execute = delegated(tx, call, r, &plan)?;
     let mut done = ControlOutcome::plain(receipt);
     complete(tx, r, &mut done, false)?;
     let waiting = present(&next, plan, r)?;
     tx.execute("UPDATE personal_turns SET status='waiting',body=json_remove(body,'$.decision_id','$.continuation') WHERE request_id=?",[call.key()])?;
+    if execute {
+        let child = get(tx, field(&waiting, "request")?)?;
+        let decision = json!({"decision":"manager_execute","consultation":id,"agent":e["manager"]["agent"],
+            "epoch":e["manager"]["epoch"],"instance":e["target"]["instance"]});
+        if authorize(tx, &child, &decision)?["state"] != "executing" {
+            return conflict("manager_context_changed");
+        }
+        let mut result = match next.tool {
+            "chat_staffing" => staffing::apply(tx, &child, req)?,
+            "chat_goal" => goal::apply(tx, &child, req)?,
+            "chat_order" => order::apply(tx, &child, req)?,
+            _ => return conflict("outside_delegation"),
+        };
+        if result.value["kind"] != child["effect"]["kind"] {
+            return conflict("unexpected_manager_operation");
+        }
+        result.value["managed_by"] = decision;
+        complete(tx, &child, &mut result, req["resume"] == true)?;
+        return Ok(result);
+    }
     done.value["next_review"] = waiting["request"].clone();
     Ok(done)
 }

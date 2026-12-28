@@ -6,6 +6,13 @@ mod lookup;
 pub(super) mod native;
 pub(in crate::store) mod plans;
 
+// Bound the model context, not the ledger. Keep the tail in chronological
+// order so recent decisions and receipts survive long research turns.
+pub(super) const RECENT_CALLS: &str = "SELECT id,tool,args,result FROM (
+    SELECT seq,id,tool,args,result FROM chat_calls
+    WHERE turn=? AND session=? ORDER BY seq DESC LIMIT 24
+) ORDER BY seq";
+
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 const ALLOW_MS: i64 = 15 * 60 * 1000;
 
@@ -684,15 +691,15 @@ impl Call<'_> {
         details["resource"] = resource.clone();
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
-        // Keep unique revisions for the audit trail. Only human decisions
-        // consume the per-turn decision limit.
+        // Revisions remain monotonic even when a secretary needs many
+        // clarifications or reviews. Keep the existing limit on member chats.
         let (version, human) = self.db.query_row(
             "SELECT count(*)+1, count(*) FILTER (WHERE decision->>'decision' IS NOT 'manager_advice')
              FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
             [self.key()],
             |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?)),
         )?;
-        if human >= 8 {
+        if !self.secretary() && human >= 8 {
             return conflict("chat_decision_limit");
         }
         self.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
@@ -864,13 +871,17 @@ pub(in crate::store::work) fn tool_with_capacity(
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM chat_calls WHERE turn=?",
-        [field(&turn, "request_id")?],
-        |r| r.get(0),
-    )?;
-    if count >= 24 {
-        return conflict("chat_tool_limit");
+    // The secretary may need arbitrary pages and resumptions before
+    // reaching a proposal. A read count says nothing about progress.
+    if turn["model"]["origin"] != "secretary" {
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM chat_calls WHERE turn=?",
+            [field(&turn, "request_id")?],
+            |r| r.get(0),
+        )?;
+        if count >= 24 {
+            return conflict("chat_tool_limit");
+        }
     }
     let call = Call {
         db,
@@ -1448,13 +1459,15 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
         JOIN chat_calls c ON c.id=r.call_id AND c.turn=r.turn AND c.session=r.session
         WHERE r.turn=? AND r.session=? AND r.kind='question' AND r.state='answered'
         AND r.id!=? AND r.expires_ms>? AND json_type(c.result,'$.question')='text'
-        ORDER BY r.seq LIMIT 8",
+        ORDER BY r.seq DESC LIMIT 8",
     )?;
     let rows=stmt.query_map(params![field(turn,"request_id")?,field(turn,"session")?,latest,now_ms()],|r|{
         let value=stored_json(r.get(0)?)?;
         Ok(json!({"question":value["question"],"choices":value["choices"],"text":value["text"]}))
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut answers = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    answers.reverse();
+    Ok(answers)
 }
 
 pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
@@ -1770,10 +1783,9 @@ pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> 
     match call.allowed(&resource) {
         Ok(Some(true)) => lookup::fresh_for_turn(db, &resource, result, turn["seq"].as_i64()),
         Ok(None)
-            if call.secretary()
-                && result["source"]["view"]
-                    .as_str()
-                    .is_some_and(lookup::secretary_direct_view) =>
+            if result["source"]["view"]
+                .as_str()
+                .is_some_and(|view| call.direct_read(view)) =>
         {
             lookup::fresh_for_turn(db, &resource, result, turn["seq"].as_i64())
         }
@@ -1797,9 +1809,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
             .optional()?,
         None => None,
     };
-    let mut stmt = db.prepare(
-        "SELECT id,tool,args,result FROM chat_calls WHERE turn=? AND session=? ORDER BY seq ASC LIMIT 24",
-    )?;
+    let mut stmt = db.prepare(RECENT_CALLS)?;
     let rows = stmt
         .query_map(params![key, session], |r| {
             Ok((
@@ -1875,10 +1885,9 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                     }
                 }
                 Ok((res, None))
-                    if call.secretary()
-                        && source["view"]
-                            .as_str()
-                            .is_some_and(lookup::secretary_direct_view) =>
+                    if source["view"]
+                        .as_str()
+                        .is_some_and(|view| call.direct_read(view)) =>
                 {
                     if lookup::fresh_for_turn(db, &res, &result, turn["seq"].as_i64())? {
                         (true, None)

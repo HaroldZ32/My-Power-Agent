@@ -481,7 +481,7 @@ def continuity_regression(lab):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-v4-") as root:
-        run(Lab(Path(root)))
+        run(Lab(Path(root), review_reads=True))
     for exercise in (ambiguous, unavailable, continuity_regression):
         with tempfile.TemporaryDirectory(prefix="mpa-v4-") as root:
-            exercise(Lab(Path(root)))
+            exercise(Lab(Path(root), review_reads=True))

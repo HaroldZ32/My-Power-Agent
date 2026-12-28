@@ -64,4 +64,4 @@ def run(lab):
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="mpa-home-f1-") as root:
-        run(Lab(Path(root)))
+        run(Lab(Path(root), review_reads=True))

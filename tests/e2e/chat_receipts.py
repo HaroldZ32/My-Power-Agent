@@ -134,4 +134,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="receipt-text-") as home:
         text_only(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="private-evidence-") as home:
-        exercise(Lab(Path(home)))
+        exercise(Lab(Path(home), review_reads=True))

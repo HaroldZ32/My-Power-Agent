@@ -13,7 +13,7 @@ impl Services {
                 && delivery["agent"] == s.agent
                 && delivery["harness"] == s.harness.as_str()
                 && s.expires > Instant::now()
-                && !*s.stop.borrow()
+                && s.stop.borrow().is_none()
                 && s.native.is_some()
         }) else {
             return false;

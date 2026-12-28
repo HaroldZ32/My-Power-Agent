@@ -90,4 +90,4 @@ def exercise(lab):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-e5-") as root:
-        exercise(Lab(Path(root)))
+        exercise(Lab(Path(root), review_reads=True))

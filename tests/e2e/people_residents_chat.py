@@ -126,7 +126,7 @@ def assert_no_secret_leak(messages, state_dir: Path, data_dir: Path):
 # ---------------------------------------------------------------------------
 def verify_people_appointments_handover_and_delegations():
     with tempfile.TemporaryDirectory(prefix="m68-e2-people-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with ExitStack() as stack:
             obs = {}
 
@@ -524,7 +524,7 @@ def verify_people_appointments_handover_and_delegations():
 # ---------------------------------------------------------------------------
 def verify_resident_lifecycle_and_history_preservation():
     with tempfile.TemporaryDirectory(prefix="m68-e2-residents-") as root:
-        lab = Lab(Path(root))
+        lab = Lab(Path(root), review_reads=True)
         with ExitStack() as stack:
             obs = {}
 
