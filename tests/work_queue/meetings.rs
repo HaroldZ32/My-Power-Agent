@@ -1345,7 +1345,7 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
     assert_eq!(target["released"], true);
     assert_eq!(target["claimable"], false);
     assert_eq!(target["phase"], "queued");
-    for blocker in ["manual", "automatic_off"] {
+    for blocker in ["manual", "project_stopped"] {
         assert!(target["blockers"]
             .as_array()
             .unwrap()
@@ -1380,34 +1380,19 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
 }
 
 #[test]
-fn goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit() {
-    use super::grants::{allow, latest};
-    let (_f, mut s, mut spec) = setup(2);
+fn v10_project_pause_controls_meetings_without_a_separate_approval() {
+    let (_f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
     write(&mut s, "a", json!({"action":"automatic","on":false}));
-    let target = spec["goal"].clone();
-    let other = write(&mut s, "a", goal())["id"].clone();
-    spec["goal"] = other;
-    let unrelated = open(&mut s, &spec);
-    spec["goal"] = target.clone();
-    let related = open(&mut s, &spec);
-    let g = allow(&mut s, &target, 5, "scope", false);
     assert!(internal(&mut s, W::Next).is_null());
-    assert_eq!(latest(&mut s)["remaining"], 5);
-    user(
-        &mut s,
-        "a",
-        json!({"action":"grant.stop","grant_id":g["grant_id"],"request_id":"more","expected_instance":g["instance"]}),
-    );
-    let g = allow(&mut s, &target, 1, "scope", true);
-    let job = step(&mut s, "ready");
-    assert_eq!(job["grant_id"], g["grant_id"]);
-    assert!(internal(&mut s, W::Next).is_null());
-    complete(&mut s, &job, json!({"action":"ready"}));
-    assert_eq!(latest(&mut s)["state"], "exhausted");
-    assert!(internal(&mut s, W::Next).is_null());
-    assert_eq!(get(&mut s, &unrelated)["calls"], 0);
-    assert_eq!(get(&mut s, &related)["calls"], 1);
-    assert_eq!(board(&mut s)["automatic"], false);
+    assert_eq!(get(&mut s, &m)["calls"], 0);
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    for _ in 0..2 {
+        let job = step(&mut s, "ready");
+        assert!(job.get("grant_id").is_none());
+        complete(&mut s, &job, json!({"action":"ready"}));
+    }
+    assert_eq!(get(&mut s, &m)["calls"], 2);
 }
 
 #[test]

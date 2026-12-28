@@ -120,15 +120,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 lines.push(
                     tr(
                         "  Pauses project & resident hosts (distinct from grant_pause which only pauses automatic queue)",
-                        "  暂停整个项目与常驻宿主（区别于仅暂停自动队列的 grant_pause）",
+                        "  暂停整个项目与常驻宿主",
                     )
                     .into(),
                 );
             } else if e["execution_impact"]["may_trigger_paid_runs"] == true {
                 lines.push(
                     tr(
-                        "  Existing automatic scheduling, goal grant, or residents may resume paid execution",
-                        "  已有自动调度、单目标授权或常驻成员在恢复后可能继续付费运行",
+                        "  Eligible orders and resident work may resume",
+                        "  恢复后，符合条件的工单和常驻任务可继续执行",
                     )
                     .into(),
                 );

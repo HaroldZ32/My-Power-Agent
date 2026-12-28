@@ -223,7 +223,7 @@ def consult(lab, missing_reply=False):
                                (pending["id"],)).fetchone()
             sent = json.loads(body)
             assert sent["operation"] == pending["id"] and sent["review_id"] == pending["review_id"]
-            reply = dict(operation=sent["operation"], revision=sent["revision"],
+            reply = dict(operation=sent["operation"], attempt=sent["attempt"], revision=sent["revision"],
                          review_id=sent["review_id"], advice=DATE)
             db.execute("INSERT INTO chat_plan_steps VALUES(?,'manager_result',?,?)",
                        (sent["operation"], json.dumps(reply), int(time.time() * 1000)))

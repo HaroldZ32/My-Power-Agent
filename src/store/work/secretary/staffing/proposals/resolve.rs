@@ -614,9 +614,9 @@ impl Review<'_> {
         }
         let report = self.recommend(b, &request)?;
         let options = rows(&report["models"]);
-        let grant = grants::Gate::load(self.tx, &self.p.name, b)?.summary();
-        d["may_start"] = json!(b.automatic || grant.is_some());
-        d["goal_execution"] = json!(grant);
+        let dispatch = b.dispatch.summary(b);
+        d["may_start"] = json!(dispatch.is_some());
+        d["active_dispatch"] = json!(dispatch);
         d["automatic"] = json!(b.automatic);
         let (operation, preview) = if intent.change {
             if intent.create {
@@ -751,7 +751,7 @@ impl Review<'_> {
                 d["runtime"],
                 d["evidence"],
                 d["policy_version"],
-                d["goal_execution"],
+                d["active_dispatch"],
                 d["need"]
             ])
             .to_string()

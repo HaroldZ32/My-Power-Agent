@@ -97,13 +97,6 @@ impl ControlPlaneHandle {
                     .as_str()
                     .filter(|s| !s.trim().is_empty() && s.len() <= 1024)
                     .ok_or("invalid_question")?;
-                if job["continuation"]["goal"]["assistant_limit"]
-                    .as_u64()
-                    .unwrap_or_default()
-                    == 0
-                {
-                    return Err("assistant_not_authorized".into());
-                }
                 let source = self.inspect_candidate(job, &r["source"]).await?;
                 let selected = excerpt(&r["source"], &source)?;
                 if selected.to_string().len() > 65536 {

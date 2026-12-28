@@ -107,7 +107,7 @@ fn target_status(t: &Value) -> String {
     }
     for b in items(&t["blockers"]) {
         parts.push(match text(b) {
-            "automatic_off" => tr("Automatic off", "自动执行关闭"),
+            "project_stopped" => tr("New claims paused", "项目已停止领取"),
             "executor_off" => tr("Executor off", "执行器关闭"),
             "manual" => tr("Manual hold", "人工暂停"),
             "approval" => tr("Awaiting approval", "等待审批"),
@@ -201,13 +201,13 @@ pub(super) fn card(m: &Value) -> String {
         );
         if m["project_status"] == "paused" {
             let _ = writeln!(out, "{}", tr("Project paused", "项目已暂停"));
-        } else if m["goal_execution"] == true {
+        } else if m["dispatched"] == true {
             let _ = writeln!(
                 out,
                 "{}",
                 tr(
                     "Meeting covered by the current goal grant",
-                    "当前单目标授权包含本会"
+                    "本会关联已派发的目标"
                 )
             );
         } else if m["automatic"] == false {

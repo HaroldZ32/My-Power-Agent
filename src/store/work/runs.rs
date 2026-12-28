@@ -29,9 +29,6 @@ pub(super) fn grants(r: &Value, parent: Option<&Order>) -> Result<Vec<String>> {
     let paths: Vec<String> =
         serde_json::from_value(r.get("write_paths").cloned().unwrap_or(json!([])))
             .map_err(|_| Error::Request("invalid_write_paths".into()))?;
-    if paths.len() > 128 {
-        return invalid("invalid_write_paths");
-    }
     validate_grants(&paths, parent)?;
     Ok(paths)
 }

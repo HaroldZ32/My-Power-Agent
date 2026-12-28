@@ -41,12 +41,14 @@ pub(super) fn request(
         .clone()
         .ok_or_else(|| Error::Request("scope_request_requires_member".into()))?;
     let root = &b.orders[b.index(&parent)?];
+    if root.read_only || root.planning {
+        return conflict("read_only_assignment");
+    }
     let paths = runs::grants(reply, None)?;
     if paths.is_empty() || paths.iter().all(|path| includes(&o.write_paths, path)) {
         return invalid("scope_already_available");
     }
-    let needs_user =
-        runs::validate_grants(&paths, Some(root)).is_err() || grants::locks_child(db, run, &o.id)?;
+    let needs_user = runs::validate_grants(&paths, Some(root)).is_err();
     let reason = field(reply, "reason")?;
     let uid = knowledge::uid(db, &p.name)?;
     let baseline = if p.snapshot_id.is_some() {
@@ -152,9 +154,7 @@ pub(in crate::store::work) fn decide(
         .as_bool()
         .ok_or_else(|| Error::Request("missing_scope_decision".into()))?;
     let note = field(req, "note")?.to_owned();
-    if !user
-        && (prompt["requires_user"] == true || grants::current_children_only(db, &p.name, &parent)?)
-    {
+    if !user && prompt["requires_user"] == true {
         return conflict("scope_requires_user");
     }
     if approve {

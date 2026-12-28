@@ -185,9 +185,12 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         let mut search_from = 0usize;
         while let Some(rel) = clause[search_from..].find(neg) {
             let abs = search_from + rel;
+            // 分别给/分别做 describes independent items. Its final
+            // character is not an imperative negation.
+            let distributive = neg == "别" && clause[..abs].ends_with('分');
             let is_a_not_a = (neg == "不要" && clause[..abs].ends_with('要'))
                 || (neg == "不用" && clause[..abs].ends_with('用'));
-            if !is_a_not_a {
+            if !distributive && !is_a_not_a {
                 let after = &clause[abs + neg.len()..];
                 // Check within the next few chars for a mutation predicate.
                 let window: String = after.chars().take(6).collect();
@@ -882,7 +885,7 @@ fn text_holds_paid_reply(lower: &str) -> bool {
 fn clause_has_target_negation(clause: &str) -> bool {
     clause_has_explicit_hold(clause)
         || has_any(
-            clause,
+            &clause.replace("分别", "各自"),
             &[
                 "不要给",
                 "别给",
@@ -1163,6 +1166,78 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     }
     let (outer, _) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
     let lower = outer.to_lowercase();
+    if kind == "goal" {
+        // The goal tool expresses the interpretation. Authority still
+        // requires a human directive anchored to this project by the caller.
+        // A quoted request, a request for advice, or a conditional question
+        // does not become a delegation by naming a project.
+        if has_evaluation(&lower)
+            || asks_for_opinion(&lower)
+            || has_deliberative_terms(&lower)
+            || has_any(
+                &lower,
+                &[
+                    "审批后",
+                    "确认后",
+                    "先给我",
+                    "先让我",
+                    "等我",
+                    "可行性",
+                    "只看",
+                    "只是问",
+                    "review first",
+                    "after approval",
+                    "once confirmed",
+                    "just asking",
+                ],
+            )
+        {
+            return false;
+        }
+        return split_clauses(&lower).iter().any(|c| {
+            !clause_has_target_negation(c)
+                && !clause_has_explicit_hold(c)
+                && !clause_has_meta_discussion(c)
+                && !has_any(
+                    c,
+                    &[
+                        "进度如何",
+                        "进展如何",
+                        "查一下",
+                        "告诉我",
+                        "汇报一下",
+                        "说一下",
+                        "谁负责",
+                        "有哪些",
+                        "什么情况",
+                        "什么时候",
+                        "tell me",
+                        "show me",
+                        "what is",
+                        "what's",
+                        "how is",
+                        "who is",
+                        "status of",
+                    ],
+                )
+                && (clause_has_positive_delegation(c)
+                    || has_any(
+                        c,
+                        &[
+                            "给",
+                            "把",
+                            "让",
+                            "请",
+                            "帮我",
+                            "麻烦",
+                            "please ",
+                            "could you ",
+                            "can you ",
+                            "i want ",
+                        ],
+                    ))
+        });
+    }
     if lower.contains(['?', '？'])
         || has_any(
             &lower,
@@ -1211,24 +1286,6 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
             "assign an idle",
             "assign a free",
             "staff ",
-        ],
-        "goal" => &[
-            "新建",
-            "创建",
-            "登记",
-            "建个",
-            "建一",
-            "下个指令",
-            "下达",
-            "安排",
-            "交给",
-            "立项",
-            "排队",
-            "布置",
-            "create ",
-            "register ",
-            "queue ",
-            "schedule ",
         ],
         "order" => &[
             "拆分", "拆出", "拆一", "改派", "转派", "指派", "分配", "安排", "派给", "assign ",
@@ -1386,9 +1443,7 @@ pub(super) fn check_turn_allows_tool_proposal(
         && (args
             .get("write_paths")
             .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-            || (tool == "chat_goal"
-                && (args["action"] == "run" || args["dispatch"] == "run")
-                && investigation::exceeds_limits(turn, args)))
+            || args["work_kind"] == "change")
     {
         return Some(TurnDisposition::ExplicitHold);
     }
@@ -1397,7 +1452,7 @@ pub(super) fn check_turn_allows_tool_proposal(
             || tool != "chat_goal"
             || !restricted
             || args["action"] != "create"
-            || args["dispatch"] != "run"
+            || args["dispatch"] == "register"
             || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "verified")
             || !investigation::permits_review(raw)
         {
@@ -1536,12 +1591,10 @@ pub(super) fn check_turn_allows_tool_proposal(
         if tool == "chat_goal" {
             let action = args["action"].as_str().unwrap_or_default();
             let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
-            // Under an active execution hold ("先别开工"), any transition into `READY` or granted
-            // execution (`run`, `publish`, `rework`, and `create` with `dispatch="queue"` or omitted
-            // `dispatch`, all of which schedule immediately on automatic projects!) is blocked;
-            // only non-executable draft registration (`dispatch="register"`) or `accept` is allowed.
+            // An explicit hold can only create a draft or a held goal.
+            // Neither may become runnable when another order starts.
             let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")
-                || (action == "create" && effective_dispatch != "register");
+                || (action == "create" && !matches!(effective_dispatch, "register" | "hold"));
             if starts_or_queues_execution {
                 return Some(TurnDisposition::ExplicitHold);
             }
@@ -1668,8 +1721,8 @@ mod tests {
     }
 
     #[test]
-    fn read_only_goal_review_obeys_user_limits_and_survives_a_read_decision() {
-        let review = json!({"action":"create","dispatch":"run"});
+    fn read_only_goal_keeps_user_instructions_across_a_read_decision() {
+        let review = json!({"action":"create","dispatch":"execute","work_kind":"read_only"});
         let check = |turn: &Value, args: &Value| {
             check_turn_allows_tool_proposal(turn, "chat_goal", args, Some("demo"))
         };
@@ -1687,11 +1740,11 @@ mod tests {
             assert_eq!(check(&turn, &review), Some(TurnDisposition::ExplicitHold));
         }
         let turn = json!({"prompt":"请帮我排查登录问题，先别改代码，最多跑两次，十分钟以内。"});
-        let mut limited = json!({"action":"create","dispatch":"run","max_calls":2,"minutes":10});
-        assert_eq!(check(&turn, &limited), None);
-        assert!(check(&turn, &review).is_some());
-        limited["minutes"] = json!(11);
-        assert!(check(&turn, &limited).is_some());
+        assert_eq!(check(&turn, &review), None);
+        assert!(investigation::read_only(&turn));
+        let mut write = review.clone();
+        write["work_kind"] = json!("change");
+        assert!(check(&turn, &write).is_some());
         for prompt in [
             "这事儿算了，给我撤了，别再弄了。",
             "先查异常，别改代码，最多半次。",
@@ -1730,16 +1783,14 @@ mod tests {
     #[test]
     fn bounded_read_only_investigations_do_not_authorize_other_work() {
         let mut turn = json!({"prompt":"先查哪种输入会失败，别改代码，最多三次。"});
-        let args = json!({"action":"create","dispatch":"run","max_calls":3});
+        let args = json!({"action":"create","dispatch":"execute","work_kind":"read_only"});
         let check =
             |t: &Value, a: &Value| check_turn_allows_tool_proposal(t, "chat_goal", a, Some("demo"));
         assert_eq!(check(&turn, &args), None);
         assert!(check_turn_allows_tool_proposal(&turn, "chat_staffing", &args, None).is_some());
         for (field, value) in [
             ("write_paths", json!(["src"])),
-            ("meetings", json!(true)),
-            ("max_calls", json!(4)),
-            ("max_calls", Value::Null),
+            ("work_kind", json!("change")),
         ] {
             let mut changed = args.clone();
             changed[field] = value;
@@ -1747,7 +1798,7 @@ mod tests {
         }
         for text in [
             "先查哪种输入会失败，别改代码，最多三次，先别办",
-            "先查日志，别改代码",
+            "先别查日志，别改代码",
             "只是讨论，先查日志，别改代码，最多3次",
         ] {
             turn["prompt"] = json!(text);
@@ -2049,6 +2100,24 @@ mod tests {
             Some(TurnDisposition::ExplicitHold)
         );
         let reg_turn = json!({"prompt": "a 登记登录排查目标，先别开工。"});
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action":"create","dispatch":"hold"}),
+                Some("a")
+            ),
+            None
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action":"create","dispatch":"execute"}),
+                Some("a")
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
         assert_eq!(
             check_turn_allows_tool_proposal(
                 &reg_turn,

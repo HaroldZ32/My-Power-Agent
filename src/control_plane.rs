@@ -975,6 +975,13 @@ impl ControlPlaneHandle {
             }
             _ => false,
         };
+        let _cancel = if matches!(&command,WorkCommand::User{request,..}
+            if matches!(request["action"].as_str(),Some("cancel"|"cancel.batch")))
+        {
+            Some(self.submission_lock.lock().await)
+        } else {
+            None
+        };
         let _guard = if edits_seats {
             Some(self.lifecycle_lock.lock().await)
         } else {
@@ -2439,12 +2446,29 @@ impl ControlPlaneHandle {
         let ws = PathBuf::from(&workspace_path);
         let hub = PathBuf::from(&proj.hub_git_path);
         let target_owned = target_branch.map(str::to_owned);
-        let res = tokio::task::spawn_blocking(move || {
-            sync_agent_with_hub(&ws, &hub, &assigned_branch, action, target_owned.as_deref())
-        })
-        .await
-        .map_err(|e| ControlError::Internal(format!("git sync task failed: {e}")))?
-        .map_err(ControlError::Conflict)?;
+        let _publishing = self.submission_lock.lock().await;
+        let scope = self
+            .work(crate::store::WorkCommand::ResidentScope {
+                agent: agent_id.into(),
+                project: project_name.clone(),
+            })
+            .await?;
+        let res = if !scope.is_null() && action != GitSyncAction::Fetch {
+            if action != GitSyncAction::Push || target_branch.is_some_and(|b| b != assigned_branch)
+            {
+                return Err(ControlError::Conflict("order_branch_only".into()));
+            }
+            self.push_resident_work(scope, &project_name, &ws, &hub, &assigned_branch)
+                .await
+                .map_err(ControlError::Conflict)?
+        } else {
+            tokio::task::spawn_blocking(move || {
+                sync_agent_with_hub(&ws, &hub, &assigned_branch, action, target_owned.as_deref())
+            })
+            .await
+            .map_err(|e| ControlError::Internal(format!("git sync task failed: {e}")))?
+            .map_err(ControlError::Conflict)?
+        };
 
         self.event_bus.publish(
             &project_name,
@@ -2734,6 +2758,19 @@ impl ControlPlaneHandle {
             .await?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    pub(crate) async fn claim_queued_subagent(
+        &self,
+        captain_id: &str,
+    ) -> Result<Option<SubagentRecord>, ControlError> {
+        let value = self
+            .send_control(ControlCommand::ClaimQueuedSubagent {
+                captain_id: captain_id.to_owned(),
+            })
+            .await?;
+        serde_json::from_value(value)
+            .map_err(|e| ControlError::Internal(format!("invalid queued subagent: {e}")))
     }
 
     pub async fn list_subagents(

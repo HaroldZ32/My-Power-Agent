@@ -1,4 +1,4 @@
-//! M66 C6: Board scheduling, temporary grant controls, scope decisions, and
+//! M66 C6: Board scheduling, scope decisions, and
 //! integration retries (`O15`–`O17`, `O19`) on `chat_order`.
 use super::*;
 
@@ -7,17 +7,6 @@ pub(super) fn allowed_fields_for(op: &str) -> Option<&'static [&'static str]> {
         "enable" => &["action", "project", "note"],
         "priority" => &["action", "project", "priority", "note"],
         "automatic" => &["action", "project", "automatic", "note"],
-        "grant_pause" => &[
-            "action",
-            "project",
-            "order",
-            "max_calls",
-            "minutes",
-            "children",
-            "meetings",
-            "note",
-        ],
-        "grant_stop" => &["action", "project", "grant_id", "note"],
         "scope_decide" => &[
             "action",
             "project",
@@ -119,22 +108,15 @@ pub(super) fn preview(
         }
 
         "automatic" => {
-            if !b.enabled {
-                return Ok(Preview::Unavailable("requires_enabled_work_queue"));
-            }
             let want = a["automatic"]
                 .as_bool()
                 .ok_or_else(|| Error::Request("invalid_flag".into()))?;
-            if b.automatic == want {
+            if b.automatic == want && b.dispatch.paused() != want {
                 return Ok(Preview::Unavailable(if want {
                     "automatic_already_enabled"
                 } else {
                     "automatic_already_disabled"
                 }));
-            }
-            let active_grant = grants::Gate::load(db, &project, &b)?.summary();
-            if want && active_grant.is_some() {
-                return Ok(Preview::Unavailable("active_goal_grant_stop_first"));
             }
 
             let input = json!({"action": "automatic", "on": want});
@@ -175,260 +157,6 @@ pub(super) fn preview(
                 "claimable_orders_total": claimable_total,
                 "claimable_orders_truncated": claimable_total > 16,
                 "in_flight_runs_count": in_flight_count,
-                "active_goal_grant": active_grant,
-                "input": input,
-            });
-            if let Some(n) = note {
-                effect["note"] = json!(n);
-            }
-            Ok(Preview::Plan(effect))
-        }
-
-        "grant_pause" => {
-            if !b.enabled {
-                return Ok(Preview::Unavailable("requires_enabled_work_queue"));
-            }
-            if !b.automatic {
-                return Ok(Preview::Unavailable("automatic_already_disabled"));
-            }
-            let raw_sel = a
-                .get("order")
-                .filter(|v| !v.is_null())
-                .map(|_| field(a, "order"))
-                .transpose()?
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let eligible_roots: Vec<usize> = b
-                .orders
-                .iter()
-                .enumerate()
-                .filter_map(|(i, o)| {
-                    (o.parent.is_none()
-                        && matches!(o.state.as_str(), "DRAFT" | "READY" | "WAITING" | "RUNNING")
-                        && o.verifying.is_none())
-                    .then_some(i)
-                })
-                .collect();
-
-            let goal_idx = if let Some(sel) = raw_sel {
-                match resolve_selector(call, &project, &uid, &b, &eligible_roots, sel)? {
-                    Ok(i) => {
-                        if !eligible_roots.contains(&i) {
-                            return Ok(Preview::Unavailable("grant_requires_active_root_goal"));
-                        }
-                        i
-                    }
-                    Err(pr) => return Ok(pr),
-                }
-            } else {
-                match eligible_roots.as_slice() {
-                    [] => return Ok(Preview::Unavailable("no_active_root_goal_for_grant_pause")),
-                    [only] => *only,
-                    first_many => first_many[0],
-                }
-            };
-            let goal_id = b.orders[goal_idx].id.clone();
-            let max_calls = integer(
-                a.get("max_calls").or(Some(&json!(12))),
-                1,
-                1024,
-                "invalid_grant_budget",
-            )?;
-            let minutes = integer(
-                a.get("minutes").or(Some(&json!(60))),
-                1,
-                525600,
-                "invalid_grant_deadline",
-            )?;
-            let deadline_ms = call.turn["created_ms"]
-                .as_i64()
-                .ok_or_else(|| Error::Request("missing_start_time".into()))?
-                + minutes * 60_000;
-            let children = a
-                .get("children")
-                .filter(|v| !v.is_null())
-                .map(|_| field(a, "children"))
-                .transpose()?
-                .unwrap_or("scope");
-            let meetings_flag = flag(a, "meetings")?;
-
-            let mut b_copy = b.clone();
-            let prev_req = json!({
-                "action": "grant.preview",
-                "expected_instance": uid,
-                "goal": goal_id,
-                "max_calls": max_calls,
-                "deadline_ms": deadline_ms,
-                "children": children,
-                "meetings": meetings_flag,
-            });
-            let view = grants::request(db, &p, &mut b_copy, &prev_req)?.value;
-            if view["step"] != "pause" || !view["review_id"].is_string() {
-                return Ok(Preview::Unavailable("automatic_already_disabled"));
-            }
-
-            let mut input = prev_req;
-            input["action"] = json!("grant.pause");
-            input["review_id"] = view["review_id"].clone();
-
-            let in_flight_all: Vec<String> = view["in_flight"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            let in_flight_count = in_flight_all.len();
-            let in_flight_preview: Vec<String> = in_flight_all.into_iter().take(16).collect();
-
-            let mut effect = json!({
-                "kind": "order",
-                "action": "grant_pause",
-                "target": target,
-                "goal": goal_id,
-                "goal_outcome": clean_short_title(&b.orders[goal_idx].outcome, 72),
-                "before_automatic": true,
-                "after_automatic": false,
-                "in_flight": in_flight_preview,
-                "in_flight_count": in_flight_count,
-                "in_flight_truncated": in_flight_count > 16,
-                "grant_review_id": view["review_id"],
-                "input": input,
-            });
-            if let Some(n) = note {
-                effect["note"] = json!(n);
-            }
-            Ok(Preview::Plan(effect))
-        }
-
-        "grant_stop" => {
-            if !b.enabled {
-                return Ok(Preview::Unavailable("requires_enabled_work_queue"));
-            }
-            let mut b_copy = b.clone();
-            let listed = grants::request(
-                db,
-                &p,
-                &mut b_copy,
-                &json!({"action": "grant.list", "expected_instance": uid}),
-            )?
-            .value;
-
-            let raw_gid = a
-                .get("grant_id")
-                .filter(|v| !v.is_null())
-                .map(|_| field(a, "grant_id"))
-                .transpose()?
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let open_gid: Option<String> = db
-                .query_row(
-                    "SELECT id FROM goal_grants WHERE uid=?1 AND state='active' LIMIT 1",
-                    [&uid],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(active_gid) = open_gid else {
-                if let Some(want_id) = raw_gid {
-                    let exists: bool = db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM goal_grants WHERE uid=?1 AND id=?2)",
-                        params![uid, want_id],
-                        |r| r.get(0),
-                    )?;
-                    return Ok(Preview::Unavailable(if exists {
-                        "inactive_goal_grant"
-                    } else {
-                        "grant_not_found"
-                    }));
-                }
-                return Ok(Preview::Unavailable("no_active_goal_grant"));
-            };
-
-            if let Some(want_id) = raw_gid {
-                if want_id != active_gid {
-                    let exists: bool = db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM goal_grants WHERE uid=?1 AND id=?2)",
-                        params![uid, want_id],
-                        |r| r.get(0),
-                    )?;
-                    return Ok(Preview::Unavailable(if exists {
-                        "inactive_goal_grant"
-                    } else {
-                        "grant_not_found"
-                    }));
-                }
-            }
-
-            let listed_one = grants::request(
-                db,
-                &p,
-                &mut b_copy,
-                &json!({
-                    "action": "grant.list",
-                    "expected_instance": uid,
-                    "grant_id": active_gid,
-                }),
-            )?
-            .value;
-            let full_grant = listed_one["grants"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|g| g["grant_id"].as_str() == Some(active_gid.as_str()))
-                .cloned()
-                .unwrap_or_else(|| json!({"grant_id": active_gid}));
-            let max_c = full_grant["max_calls"].as_u64().unwrap_or(0);
-            let rem_c = full_grant["remaining"].as_u64().unwrap_or(0);
-            let used_c = max_c.saturating_sub(rem_c);
-            let goal_title = full_grant["goal"]
-                .as_str()
-                .and_then(|gid| b.index(gid).ok())
-                .map(|idx| clean_short_title(&b.orders[idx].outcome, 72))
-                .unwrap_or_default();
-
-            let in_flight_all: Vec<String> = listed["in_flight"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            let in_flight_count = in_flight_all.len();
-            let in_flight_preview: Vec<String> = in_flight_all.into_iter().take(16).collect();
-
-            let input = json!({
-                "action": "grant.stop",
-                "grant_id": active_gid,
-                "expected_instance": uid,
-            });
-            dry_run(db, || {
-                let mut b_check = b.clone();
-                let mut check_req = input.clone();
-                check_req["request_id"] = json!("preview-grant-stop");
-                grants::request(db, &p, &mut b_check, &check_req)?;
-                Ok(())
-            })?;
-
-            let mut effect = json!({
-                "kind": "order",
-                "action": "grant_stop",
-                "target": target,
-                "grant": {
-                    "grant_id": active_gid,
-                    "goal": full_grant["goal"],
-                    "goal_title": goal_title,
-                    "state": full_grant["state"],
-                    "max_calls": max_c,
-                    "remaining": rem_c,
-                    "used_calls": used_c,
-                    "deadline_ms": full_grant["deadline_ms"],
-                    "children": full_grant["children"],
-                    "meetings": full_grant["meetings"],
-                },
-                "in_flight": in_flight_preview,
-                "in_flight_count": in_flight_count,
-                "in_flight_truncated": in_flight_count > 16,
-                "revocation_irreversible": true,
                 "input": input,
             });
             if let Some(n) = note {
@@ -582,9 +310,7 @@ pub(super) fn preview(
             })?;
 
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
 
             Ok(Preview::Plan(json!({
                 "kind": "order",
@@ -614,7 +340,7 @@ pub(super) fn preview(
                     "next_state": "READY",
                 },
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             })))
@@ -724,9 +450,7 @@ pub(super) fn preview(
             }
 
             let root_id = target_o.parent.as_deref().unwrap_or(target_o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
 
             let mut effect = json!({
                 "kind": "order",
@@ -750,7 +474,7 @@ pub(super) fn preview(
                     "next_state": "queued",
                 },
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -775,9 +499,7 @@ pub(super) fn apply(
     let mut input = e["input"].clone();
     input["expected_instance"] = json!(uid);
     input["request_id"] = json!(format!("chat-{id}-order-{action}"));
-    if !matches!(action, "grant_pause" | "grant_stop") {
-        input["version"] = e["target"]["version"].clone();
-    }
+    input["version"] = e["target"]["version"].clone();
 
     let mut out = Store::work_tx(tx, project, "0", &input, None)?;
     let p = Store::query_project(tx, project)?
@@ -801,13 +523,6 @@ pub(super) fn apply(
             step_body["state"] = json!(b.orders[oidx].state);
             step_body["order_version"] = json!(b.orders[oidx].version);
         }
-    }
-    if e["grant"]["grant_id"].is_string() {
-        step_body["grant_id"] = e["grant"]["grant_id"].clone();
-        step_body["grant_state"] = out.value["state"].clone();
-    } else if action == "grant_pause" {
-        step_body["goal"] = out.value["goal"].clone();
-        step_body["grant_state"] = out.value["state"].clone();
     }
     if e["scope_request"]["scope_id"].is_string() {
         step_body["scope_id"] = e["scope_request"]["scope_id"].clone();

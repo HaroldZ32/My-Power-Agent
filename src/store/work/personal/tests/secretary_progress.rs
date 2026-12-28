@@ -1,4 +1,5 @@
 use super::*;
+mod dispatch_replay;
 
 fn call(db: &Connection, tool: &str, args: Value) -> Value {
     requests::tool(
@@ -142,7 +143,6 @@ fn business_views_require_no_new_host_or_grant_and_memory_stays_out_of_lookup() 
         "delegations",
         "reports",
         "decisions",
-        "grants",
         "groups",
         "meetings",
     ] {
@@ -157,6 +157,7 @@ fn business_views_require_no_new_host_or_grant_and_memory_stays_out_of_lookup() 
     assert_eq!(reused["reused"], true);
     for args in [
         json!({"view":"memory_get","project":"delta"}),
+        json!({"view":"grants","project":"delta"}),
         json!({"view":"progress","project":"delta","agent_id":"8381"}),
     ] {
         assert!(requests::tool(&s.db,&json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),"tool":"chat_lookup","args":args})).is_err());
@@ -219,7 +220,7 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
 #[test]
 fn manager_may_queue_scoped_goal_once_but_cannot_grant_new_runs() {
     let name = "My-Power-Agent";
-    for mode in ["queue", "run"] {
+    for mode in ["queue", "execute"] {
         let mut s = store();
         manager(&mut s, name);
         let done = delegate(
@@ -767,13 +768,23 @@ fn pending_manager(s: &mut Store) -> Value {
     json!({"action":"personal.perform","id":ask["request"],"resume":true,"platform":{"installed":["pi","codex"]}})
 }
 
-fn send_manager(s: &mut Store, run: &Value) {
+fn send_manager(s: &mut Store, run: &Value) -> Value {
     let job = s.secretary(run).unwrap().value;
     assert!(job["manager_job"].is_object(), "{job}");
     let mut check = run.clone();
     check["phase"] = json!("manager_check");
+    check["manager_attempt"] = job["manager_job"]["attempt"].clone();
+    if check["manager_attempt"] != run["id"] {
+        let mut stale = check.clone();
+        stale["manager_attempt"] = run["id"].clone();
+        assert_eq!(
+            s.secretary(&stale).unwrap_err().code(),
+            "stale_dispatch_attempt"
+        );
+    }
     assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
     assert!(s.secretary(&check).is_err());
+    check["manager_attempt"].take()
 }
 
 fn advice_receipt(run: &Value) -> Value {
@@ -793,7 +804,7 @@ fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_charges() {
     ] {
         let mut s = store();
         let run = pending_manager(&mut s);
-        let reply = advice_receipt(&run);
+        let mut reply = advice_receipt(&run);
         assert!(s.secretary(&reply).is_err());
         if phase == "before_send" {
             assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
@@ -804,7 +815,15 @@ fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_charges() {
                 run["id"]
             );
         }
-        send_manager(&mut s, &run);
+        let attempt = send_manager(&mut s, &run);
+        if phase == "before_send" {
+            assert_ne!(attempt, run["id"]);
+            assert_eq!(
+                s.secretary(&reply).unwrap_err().code(),
+                "stale_dispatch_attempt"
+            );
+        }
+        reply["manager_attempt"] = attempt;
         if phase == "before_restart" || phase == "before_send" {
             s.secretary(&reply).unwrap();
         }

@@ -43,9 +43,12 @@ fn repeated(old: &Value, input: &Value, next: &Value, args: &Value) -> bool {
             old["current"]["identity"].is_string()
                 && old["current"]["identity"] == next["current"]["identity"]
         }
-        (Some("goal"), "create" | "consult_manager") if old["order"]["outcome"].is_string() => {
-            old["order"]["outcome"] == next["order"]["outcome"]
-                && old["order"]["scope"] == next["order"]["scope"]
+        (Some("goal"), "create" | "consult_manager") => {
+            // A pre-upgrade record with no authenticated source cannot
+            // authorize a second creation under the same turn.
+            old["dispatch_item"].is_null()
+                || (old["dispatch_item"]["source"] == next["dispatch_item"]["source"]
+                    && old["dispatch_item"]["slot"] == next["dispatch_item"]["slot"])
         }
         (Some("staffing"), "transfer" | "fill") => match (transferred(old), transferred(next)) {
             (Some(before), Some(after)) => before == after,
@@ -145,7 +148,12 @@ pub(super) fn check(call: &Call<'_>, proposal: &Preview) -> Result<Option<Value>
                     && input == *call.args
             }
         };
-        let reason = if row.get::<_, Option<bool>>(2)? != Some(true) {
+        let independent = resolved.is_some_and(|next| {
+            old["dispatch_item"]["source"].is_string()
+                && old["dispatch_item"]["source"] == next["dispatch_item"]["source"]
+                && old["dispatch_item"]["slot"] != next["dispatch_item"]["slot"]
+        });
+        let reason = if !independent && row.get::<_, Option<bool>>(2)? != Some(true) {
             Some("previous_outcome_unconfirmed")
         } else if duplicate {
             Some("already_completed")

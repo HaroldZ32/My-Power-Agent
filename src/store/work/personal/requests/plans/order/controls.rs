@@ -445,9 +445,6 @@ pub(super) fn preview(
             if b.leader.is_none() {
                 return Ok(Preview::Unavailable("appoint_project_leader_first"));
             }
-            if b.orders.len() >= 1024 {
-                return Ok(Preview::Unavailable("work_queue_full"));
-            }
             let outcome = field(a, "outcome")?;
             let scope = field(a, "scope")?;
             let acceptance = field(a, "acceptance")?;
@@ -532,9 +529,7 @@ pub(super) fn preview(
                 .get(&owner_id)
                 .map(|(n, _)| Value::String(n.clone()))
                 .unwrap_or(Value::Null);
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(parent_order.id.as_str()));
+            let active_dispatch = b.dispatch.impact(|id| id == parent_order.id.as_str());
 
             let mut effect = json!({
                 "kind": "order",
@@ -561,7 +556,7 @@ pub(super) fn preview(
                     "next_state": if draft { "DRAFT" } else { "READY" },
                 },
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -599,9 +594,7 @@ pub(super) fn preview(
                 Ok(())
             })?;
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
             let mut effect = json!({
                 "kind": "order",
                 "action": "publish",
@@ -610,7 +603,7 @@ pub(super) fn preview(
                 "next_state": "READY",
                 "external_delivery": false,
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -760,16 +753,16 @@ pub(super) fn preview(
                 !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
                     && dep.depends_on.iter().any(|d| d == &o.id)
             });
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?.summary().filter(|g| {
-                let grant_goal = g["goal"].as_str();
+            let active_dispatch = b.dispatch.impact(|id| {
+                let affected_root = Some(id);
                 if op == "rework" {
-                    grant_goal == Some(root_id)
+                    affected_root == Some(root_id)
                 } else {
-                    (wakes_parent && grant_goal == Some(root_id))
+                    (wakes_parent && affected_root == Some(root_id))
                         || b.orders.iter().any(|dep| {
                             !matches!(dep.state.as_str(), "ACCEPTED" | "CANCELLED")
                                 && dep.depends_on.iter().any(|d| d == &o.id)
-                                && grant_goal
+                                && affected_root
                                     == Some(dep.parent.as_deref().unwrap_or(dep.id.as_str()))
                         })
                 }
@@ -786,7 +779,7 @@ pub(super) fn preview(
                 "impact": {
                     "wakes_parent": wakes_parent,
                     "unblocks_dependents": unblocks_dependents,
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -956,12 +949,9 @@ pub(super) fn preview(
                 })
                 .collect();
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = (!want_hold)
-                .then(|| grants::Gate::load(db, &project, &b))
-                .transpose()?
-                .and_then(|g| g.summary())
-                .filter(|g| g["goal"].as_str() == Some(root_id));
-
+            let active_dispatch = (!want_hold)
+                .then(|| b.dispatch.impact(|id| id == root_id))
+                .flatten();
             let mut effect = json!({
                 "kind": "order",
                 "action": op,
@@ -975,7 +965,7 @@ pub(super) fn preview(
                     "child_subtasks": child_preview,
                     "child_subtasks_total": child_total,
                     "child_subtasks_truncated": child_total > 16,
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -1021,9 +1011,7 @@ pub(super) fn preview(
                 Ok(())
             })?;
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
             let mut effect = json!({
                 "kind": "order",
                 "action": "approve",
@@ -1034,7 +1022,7 @@ pub(super) fn preview(
                 "keeps_hold_flag": o.hold,
                 "keeps_board_automatic": b.automatic,
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -1075,10 +1063,8 @@ pub(super) fn preview(
                 Ok(())
             })?;
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
-            let may_charge_immediately = b.automatic || active_goal_grant.is_some();
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
+            let may_start_immediately = b.automatic || active_dispatch.is_some();
             let mut effect = json!({
                 "kind": "order",
                 "action": "retry",
@@ -1087,9 +1073,9 @@ pub(super) fn preview(
                 "prior_failure_note": clean_short_title(&o.note, 240),
                 "preserves_failure_history": true,
                 "next_state": "READY",
-                "may_charge_immediately": may_charge_immediately,
+                "may_start_immediately": may_start_immediately,
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -1186,9 +1172,7 @@ pub(super) fn preview(
             })?;
 
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
 
             Ok(Preview::Plan(json!({
                 "kind": "order",
@@ -1205,7 +1189,7 @@ pub(super) fn preview(
                 "answer_preview": clean_short_title(&resolved_answer, 240),
                 "next_state": "READY",
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             })))
@@ -1514,9 +1498,9 @@ pub(super) fn preview(
                 .collect();
 
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?.summary().filter(|g| {
-                let grant_goal = g["goal"].as_str();
-                grant_goal == Some(root_id)
+            let active_dispatch = b.dispatch.impact(|id| {
+                let affected_root = Some(id);
+                affected_root == Some(root_id)
                     || rev_out["affected"]
                         .as_array()
                         .into_iter()
@@ -1525,7 +1509,8 @@ pub(super) fn preview(
                         .any(|aid| {
                             b.index(aid).ok().is_some_and(|aidx| {
                                 let ao = &b.orders[aidx];
-                                grant_goal == Some(ao.parent.as_deref().unwrap_or(ao.id.as_str()))
+                                affected_root
+                                    == Some(ao.parent.as_deref().unwrap_or(ao.id.as_str()))
                             })
                         })
             });
@@ -1546,7 +1531,7 @@ pub(super) fn preview(
                     "reopened_dependents": reopened_preview,
                     "reopened_dependents_total": reopened_total,
                     "reopened_dependents_truncated": reopened_total > 16,
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });
@@ -1600,9 +1585,7 @@ pub(super) fn preview(
                 .map(|(n, _)| Value::String(n.clone()))
                 .unwrap_or(Value::Null);
             let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_goal_grant = grants::Gate::load(db, &project, &b)?
-                .summary()
-                .filter(|g| g["goal"].as_str() == Some(root_id));
+            let active_dispatch = b.dispatch.impact(|id| id == root_id);
 
             let mut effect = json!({
                 "kind": "order",
@@ -1618,7 +1601,7 @@ pub(super) fn preview(
                     "next_state": "READY",
                 },
                 "impact": {
-                    "active_goal_grant": active_goal_grant,
+                    "active_dispatch": active_dispatch,
                 },
                 "input": input,
             });

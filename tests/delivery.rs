@@ -566,48 +566,42 @@ async fn maintenance_rejects_a_delivery_whose_body_arrives_after_the_pause() {
 }
 
 #[test]
-fn goal_grant_allows_verified_local_composition_without_claiming_a_queued_export() {
-    let (p, _daemon, v) = ready();
+fn v09_dispatch_composes_a_verified_result_without_releasing_an_export() {
+    let p = TestProject::new();
+    p.assignment(VERIFY);
+    let _daemon = p.start();
+    p.setup("seed");
+    p.join("63");
+    p.write(json!({"action":"create","outcome":"a","scope":"initial","write_paths":["src"],"acceptance":"proof","dispatch_intent":"execute"}));
+    let ready = submitted(&p, 1);
+    let v = p.work(approve(&ready, 1));
     let dest = p.ws.root.join("keep-queued");
     let waiting = create(&p, &v, "directory", &dest);
     let order = p.write(authorization(&p, &waiting));
     assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
     let other=p.write(json!({"action":"create","outcome":"bad","scope":"unrelated","write_paths":["src"],"acceptance":"proof"}));
-    let selected=p.write(json!({"action":"create","outcome":"b","scope":"chosen","write_paths":["src"],"acceptance":"proof","draft":true}));
     let before = p.board();
-    let index = before["orders"].as_array().unwrap().len() - 1;
-    let mut r = json!({"action":"grant.preview","expected_instance":before["instance"],"goal":selected["id"],
-        "deadline_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64+600_000,
-        "max_calls":16,"meetings":false,"children":"scope"});
-    let plan = p.work(r.clone());
-    assert_eq!(plan["step"], "authorize");
-    r["action"] = json!("grant.apply");
-    r["review_id"] = plan["review_id"].clone();
-    r["request_id"] = json!("apply-once");
-    let receipt = p.work(r.clone());
-    assert_eq!(p.work(r), receipt);
+    let index = before["orders"].as_array().unwrap().len();
+    let selected=p.write(json!({"action":"create","outcome":"b","scope":"chosen","write_paths":["src"],"acceptance":"proof","dispatch_intent":"execute"}));
     let after = submitted(&p, index);
     assert_eq!(after["automatic"], false);
     assert_eq!(after["project_version"], before["project_version"]);
     assert_eq!(after["orders"][index]["integration"]["state"], "ready");
     assert_eq!(after["orders"][index - 1]["id"], other["id"]);
     assert_eq!(after["orders"][index - 1]["state"], "READY");
-    let history = p.work(json!({"action":"grant.list","expected_instance":v["uid"]}));
-    let g = &history["grants"][0];
-    assert_eq!(g["state"], "submitted");
-    assert_eq!(g["grant_id"], receipt["grant_id"]);
-    let claims = g["claims"].as_array().unwrap();
-    assert!(claims
-        .iter()
-        .any(|c| c["kind"] == "composition" && c["target"] == selected["id"]));
-    let calls = claims.iter().filter(|c| c["kind"] == "work").count();
-    assert!(calls >= 5);
-    assert_eq!(g["remaining"], 16 - calls);
-    for c in claims.iter().filter(|c| c["kind"] == "work") {
-        let h = p.work(json!({"action":"run.history","run":c["id"]}));
-        assert_eq!(h["items"][0]["claim"]["grant_id"], g["grant_id"]);
-        assert_ne!(c["target"], other["id"]);
-    }
+    let attempts:i64=p.db().query_row("SELECT count(*) FROM order_attempts WHERE order_id=? AND state IN ('completed','waiting')",
+        [selected["id"].as_str().unwrap()],|r|r.get(0)).unwrap();
+    assert!(attempts >= 3);
+    assert_eq!(
+        p.db()
+            .query_row(
+                "SELECT count(*) FROM work_runs WHERE order_id=?",
+                [other["id"].as_str().unwrap()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
     assert!(!dest.exists());
     assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
 }
@@ -621,24 +615,16 @@ fn snapshot_verifier_reassignment_requires_a_new_integration_before_claim() {
     p.setup("a");
     p.join("63");
     p.join("64");
-    let board = p.board();
-    // Each grant covers only existing children. Let the leader split the
-    // work, then run the author and integration without starting the check.
-    let allow = |key: &str, limit: usize| {
-        let mut r = json!({"action":"grant.preview","expected_instance":board["instance"],
-            "goal":board["orders"][0]["id"],"children":"current","meetings":false,
-            "max_calls":limit,"deadline_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64+600_000});
-        let preview = p.work(r.clone());
-        assert_eq!(preview["step"], "authorize");
-        r["action"] = json!("grant.apply");
-        r["request_id"] = json!(key);
-        r["review_id"] = preview["review_id"].clone();
-        p.work(r)
-    };
-    allow("split", 1);
-    p.until(|b| b["orders"][1]["state"] == "READY");
-    let grant = allow("build", 6);
-    let before = p.until(|b| b["orders"][2]["state"] == "READY");
+    // Pause in the transaction that creates the verifier, before a host
+    // can claim it. This preserves the exact handover race without a timer.
+    p.db().execute_batch("CREATE TRIGGER stop_before_verifier AFTER UPDATE OF body ON work_boards
+        WHEN NEW.project='snap' AND NEW.body->>'$.orders[2].integration_check.verifier'='63'
+        BEGIN INSERT OR IGNORE INTO project_pauses SELECT uid,'0','explicit_stop',0 FROM project_instances WHERE project=NEW.project; END;").unwrap();
+    p.write(json!({"action":"automatic","on":true}));
+    let before = p.until(|b| b["orders"][2]["state"] == "READY" && b["stopped"] == true);
+    p.db()
+        .execute_batch("DROP TRIGGER stop_before_verifier")
+        .unwrap();
     let check = &before["orders"][2];
     assert_eq!(check["integration_check"]["verifier"], "63");
     let preview = p.work(json!({"action":"leader.preview","agent":"63",
@@ -667,17 +653,16 @@ fn snapshot_verifier_reassignment_requires_a_new_integration_before_claim() {
         );
         assert_eq!(p.board(), before);
     }
-    let stopped = p.work(
-        json!({"action":"grant.stop","expected_instance":board["instance"],
-        "grant_id":grant["grant_id"],"request_id":"stop"}),
+    assert_eq!(
+        p.db()
+            .query_row(
+                "SELECT count(*) FROM work_runs WHERE order_id=?",
+                [check["id"].as_str().unwrap()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
     );
-    assert_eq!(stopped["remaining"], 4);
-    assert!(!stopped["claims"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["target"] == check["id"]));
-
     // Reissue for a different non-author. Only this verifier may appear in
     // the new promotion receipt.
     p.write(json!({"action":"cancel","id":check["id"]}));

@@ -38,7 +38,6 @@ impl Call<'_> {
                     | "tracking"
                     | "coordination"
                     | "deliveries"
-                    | "grants"
                     | "delegations"
                     | "versions"
                     | "git_operations"
@@ -218,7 +217,6 @@ impl Call<'_> {
                 | "meetings"
                 | "coordination"
                 | "deliveries"
-                | "grants"
                 | "delegations"
                 | "versions"
                 | "git_operations"
@@ -248,7 +246,6 @@ impl Call<'_> {
                     | "reports"
                     | "meetings"
                     | "deliveries"
-                    | "grants"
                     | "delegations"
                     | "versions"
                     | "git_operations"
@@ -1466,99 +1463,6 @@ impl Call<'_> {
         }
         if governance::supports(topic) {
             return governance::read(self, &p, &board, resource);
-        }
-        if topic == "grants" {
-            let uid = field(resource, "instance")?;
-            let mut b_copy = board.clone();
-            let clean_title = |v: &Value| -> String {
-                prompt_text(v.as_str().unwrap_or_default())
-                    .unwrap_or_else(|_| "[withheld]".into())
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(96)
-                    .collect()
-            };
-            let mut items = Vec::new();
-            let mut in_flight_all: Vec<String> = Vec::new();
-            let mut offset: i64 = 0;
-            loop {
-                let raw = grants::request(
-                    self.db,
-                    &p,
-                    &mut b_copy,
-                    &json!({
-                        "action": "grant.list",
-                        "expected_instance": uid,
-                        "offset": offset,
-                    }),
-                )?
-                .value;
-                if offset == 0 {
-                    in_flight_all = raw["in_flight"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                }
-                let page_rows = raw["grants"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                for g in page_rows {
-                    let goal_title = g["goal"]
-                        .as_str()
-                        .and_then(|gid| board.index(gid).ok())
-                        .map(|idx| clean_title(&json!(board.orders[idx].outcome)))
-                        .unwrap_or_default();
-                    let max_c = g["max_calls"].as_u64().unwrap_or(0);
-                    let rem_c = g["remaining"].as_u64().unwrap_or(0);
-                    items.push(json!({
-                        "grant_id": g["grant_id"],
-                        "goal": g["goal"],
-                        "goal_title": goal_title,
-                        "state": g["state"],
-                        "max_calls": max_c,
-                        "remaining": rem_c,
-                        "used_calls": max_c.saturating_sub(rem_c),
-                        "deadline_ms": g["deadline_ms"],
-                        "children": g["children"],
-                        "meetings": g["meetings"],
-                        "in_flight": g["in_flight"],
-                        "created_ms": g["created_ms"],
-                        "closed_ms": g["closed_ms"],
-                    }));
-                }
-                if raw["more"] != true || page_rows.is_empty() {
-                    break;
-                }
-                offset += page_rows.len() as i64;
-            }
-            let in_flight_count = in_flight_all.len();
-            let in_flight_preview: Vec<String> = in_flight_all.into_iter().take(24).collect();
-            let data_ver = grants_fingerprint(self.db, uid, board.version, board.automatic)?;
-            let cursor_rev = sha256_hex(&json!(["grants_v1", project, uid, &data_ver]).to_string());
-            let total = items.len();
-            let mut result = json!({
-                "project": project,
-                "instance": uid,
-                "project_status": p.status,
-                "version": board.version,
-                "automatic": board.automatic,
-                "enabled": board.enabled,
-                "in_flight": in_flight_preview,
-                "in_flight_count": in_flight_count,
-                "in_flight_truncated": in_flight_count > 24,
-                "data_version": data_ver,
-                "topic": "grants",
-                "total": total,
-                "items": items,
-            });
-            page_size_with_revision(&mut result, "items", &self.args["cursor"], 12, cursor_rev)?;
-            let shown = result["items"].as_array().map_or(0, Vec::len);
-            result["shown"] = json!(shown);
-            result["truncated"] = json!(result["cursor"].is_object());
-            return Ok(result);
         }
         if topic == "delegations" {
             let uid = field(resource, "instance")?;
@@ -3346,26 +3250,11 @@ fn project_activity_fingerprint(db: &Connection, project: &str, uid: &str) -> Re
         } else {
             Vec::new()
         };
-    let now = now_ms();
-    let grants: Vec<Value> = if database::has_table(db, "goal_grants")? {
-        let mut g = db.prepare_cached(
-            "SELECT id,goal,state,expires_ms,body FROM goal_grants WHERE uid=? ORDER BY id",
-        )?;
-        let mapped = g.query_map([uid], |r| {
-            let exp: i64 = r.get(3)?;
-            Ok(json!([
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                exp,
-                exp > now,
-                r.get::<_, String>(4)?,
-            ]))
-        })?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let stops: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_pauses WHERE uid=?)",
+        [uid],
+        |r| r.get(0),
+    )?;
     let live_runs: Vec<Value> = {
         let mut lr = db.prepare_cached(
             "SELECT w.project,w.owner,w.id,w.result IS NOT NULL,e.session IS NOT NULL
@@ -3385,7 +3274,7 @@ fn project_activity_fingerprint(db: &Connection, project: &str, uid: &str) -> Re
     };
     let host_off = crate::orchestrator::is_host_mode_off_env();
     Ok(sha256_hex(
-        &json!([meetings, runs, questions, grants, live_runs, host_off]).to_string(),
+        &json!([meetings, runs, questions, stops, live_runs, host_off]).to_string(),
     ))
 }
 
@@ -3659,35 +3548,6 @@ fn decisions_fingerprint(db: &Connection, project: &str, uid: &str) -> Result<St
             shortages,
         ])
         .to_string(),
-    ))
-}
-
-fn grants_fingerprint(
-    db: &Connection,
-    uid: &str,
-    board_version: u64,
-    automatic: bool,
-) -> Result<String> {
-    let rows: Vec<(String, String, String)> = if database::has_table(db, "goal_grants")? {
-        let mut st = db.prepare_cached(
-            "SELECT id,state,body FROM goal_grants WHERE uid=?1 ORDER BY created_ms DESC, rowid DESC",
-        )?;
-        let mapped = st.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
-    let active_runs: i64 = if database::has_table(db, "work_runs")? {
-        db.query_row(
-            "SELECT count(*) FROM work_runs w JOIN project_instances i ON i.project=w.project WHERE i.uid=?1 AND w.ended_ms IS NULL",
-            [uid],
-            |r| r.get(0),
-        )?
-    } else {
-        0
-    };
-    Ok(sha256_hex(
-        &json!([uid, board_version, automatic, active_runs, rows]).to_string(),
     ))
 }
 
@@ -4249,9 +4109,9 @@ pub(super) fn fresh_for_turn(
             let snap = director::coordination::owner::snapshot(db)?;
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
-        "deliveries" | "grants" | "delegations" | "versions" | "git_operations" | "meetings"
-        | "decisions" | "groups" | "reports" | "tracking" | "relations" | "issues"
-        | "issue_history" | "project_knowledge" => {
+        "deliveries" | "delegations" | "versions" | "git_operations" | "meetings" | "decisions"
+        | "groups" | "reports" | "tracking" | "relations" | "issues" | "issue_history"
+        | "project_knowledge" => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
             else {
@@ -4276,7 +4136,6 @@ pub(super) fn fresh_for_turn(
                 }
                 v if governance::supports(v) => governance::fingerprint(db, uid, board.version)?,
                 "deliveries" => deliveries_fingerprint(db, uid, board.version)?,
-                "grants" => grants_fingerprint(db, uid, board.version, board.automatic)?,
                 "delegations" => delegations_fingerprint(db, uid, board.version)?,
                 "versions" => {
                     versions_fingerprint(db, uid, board.version, p.snapshot_id.is_some())?

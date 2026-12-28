@@ -199,7 +199,7 @@ pub(super) fn context(db: &Connection, p: &ProjectRecord, b: &Board, o: &Order) 
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
-        json!({"goal":{"id":root.id,"outcome":root.outcome,"acceptance":root.acceptance,"assistant_limit":root.assistant_limit},
+        json!({"goal":{"id":root.id,"outcome":root.outcome,"acceptance":root.acceptance},
         "order_id":o.id,"version":o.version,"outcome":o.outcome,"acceptance":o.acceptance,"questions":o.questions,
         "decisions":o.decisions,"feedback":o.feedback,"note":o.note,"latest_delivery":{"run":o.delivery_run,
          "commit":o.commit,"snapshot_id":o.snapshot_id,"evidence":o.result},"handover":o.handover,"recent":prior,
@@ -244,7 +244,7 @@ pub(super) fn assistant(
     let key = field(r, "request_id")?;
     validate_request_id(key)?;
     let role = field(r, "role")?;
-    if !matches!(role, "reader" | "reviewer") || root.assistant_limit == 0 {
+    if !matches!(role, "reader" | "reviewer") {
         return invalid("assistant_not_authorized");
     }
     let digest = field(r, "digest")?;
@@ -265,12 +265,7 @@ pub(super) fn assistant(
         {
             return conflict("assistant_scope_changed");
         }
-        let allowed = if let Some(grant) = claim["grant_id"].as_str() {
-            db.query_row("SELECT EXISTS(SELECT 1 FROM goal_grants WHERE id=? AND expires_ms>? AND state IN ('active','exhausted'))",
-                params![grant,now_ms()],|r|r.get(0))?
-        } else {
-            b.automatic
-        };
+        let allowed = admission::Gate::load(db, &p.name, b)?.order(b, o);
         if allowed && r["answer"].is_string() {
             receipt["status"] = json!("completed");
             scope["answer"] = r["answer"].clone();
@@ -288,25 +283,11 @@ pub(super) fn assistant(
     if r["action"] != "assistant.reserve" {
         return invalid("assistant_not_reserved");
     }
-    let count: i64 = db.query_row(
-        "SELECT count(*) FROM work_interactions WHERE kind='assistant'
-        AND body->>'instance'=? AND body->>'goal'=?",
-        params![claim["instance"].as_str(), root.id],
-        |r| r.get(0),
-    )?;
-    if count >= root.assistant_limit.into() {
-        return conflict("assistant_budget_exhausted");
-    }
-    let gate = grants::Gate::load(db, &p.name, b)?;
+    let gate = admission::Gate::load(db, &p.name, b)?;
     if !gate.order(b, o) {
         return conflict("assistant_not_authorized");
     }
     let ticket = mint_random_hex(16)?;
-    let mut extra = json!({"run":ticket});
-    gate.record(db, &mut extra, "assistant", &root.id)?;
-    if claim["grant_id"] != extra["grant_id"] {
-        return conflict("assistant_scope_changed");
-    }
     let scope = json!({"instance":claim["instance"],"goal":root.id,"revision":meetings::requirement(root)["revision"],
         "appointment":claim["appointment"],"seat":b.seats[&o.owner]});
     let receipt = json!({"role":role,"status":"running","ticket":ticket,"order_id":o.id});

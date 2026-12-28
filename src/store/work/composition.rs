@@ -323,11 +323,11 @@ pub(super) fn dependencies(
     match enqueue(db, p, b, i, "dependency", selected, &Value::Null) {
         Ok(row) => {
             db.execute_batch("RELEASE compose_dependencies")?;
-            let gate = grants::Gate::load(db, &p.name, b)?;
+            let gate = admission::Gate::load(db, &p.name, b)?;
             if !gate.composition(b, &row["plan"]) {
-                return conflict("outside_goal_grant");
+                return conflict("composition_not_dispatched");
             }
-            claim(db, &p.name, row, gate)
+            claim(db, &p.name, row)
         }
         Err(err @ Error::Storage(_)) => Err(err),
         Err(err) => {
@@ -344,7 +344,7 @@ pub(super) fn dependencies(
     }
 }
 
-fn claim(db: &Connection, project: &str, mut row: Value, gate: grants::Gate) -> Result<Value> {
+fn claim(db: &Connection, project: &str, mut row: Value) -> Result<Value> {
     if db.execute(
         "UPDATE snapshot_compositions SET state='building' WHERE id=? AND state='queued'",
         [field(&row, "id")?],
@@ -353,8 +353,7 @@ fn claim(db: &Connection, project: &str, mut row: Value, gate: grants::Gate) -> 
         return conflict("stale_integration");
     }
     row["state"] = json!("building");
-    let mut job = json!({"project":project,"composition":row});
-    gate.record(db, &mut job, "composition", field(&row["plan"], "target")?)?;
+    let job = json!({"project":project,"composition":row});
     Ok(job)
 }
 
@@ -365,11 +364,10 @@ pub(super) fn next(db: &Connection) -> Result<Option<Value>> {
         "SELECT i.project,c.uid,c.id FROM snapshot_compositions c JOIN project_instances i USING(uid)
          JOIN projects p ON p.name=i.project JOIN work_boards b ON b.project=p.name
          WHERE c.state='queued' AND p.status='active'
-         AND (json_extract(b.body,'$.automatic') OR EXISTS(
-            SELECT 1 FROM goal_grants g WHERE g.uid=c.uid AND g.state='active' AND g.expires_ms>?))
+         AND NOT EXISTS(SELECT 1 FROM project_pauses s WHERE s.uid=c.uid)
          AND NOT EXISTS(SELECT 1 FROM snapshot_migrations m WHERE m.uid=c.uid AND m.state IN ('paused','prepared'))
          ORDER BY c.created_ms,c.id")?;
-    let mut rows = stmt.query([now_ms()])?;
+    let mut rows = stmt.query([])?;
     while let Some(record) = rows.next()? {
         let project: String = record.get(0)?;
         let uid: String = record.get(1)?;
@@ -377,10 +375,10 @@ pub(super) fn next(db: &Connection) -> Result<Option<Value>> {
         let p = Store::query_project(db, &project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let b = Board::load(db, &p)?;
-        let gate = grants::Gate::load(db, &project, &b)?;
+        let gate = admission::Gate::load(db, &project, &b)?;
         let row = inspect(db, &uid, &id)?;
         if gate.composition(&b, &row["plan"]) {
-            return claim(db, &project, row, gate).map(Some);
+            return claim(db, &project, row).map(Some);
         }
     }
     Ok(None)
@@ -772,9 +770,6 @@ pub(super) fn finish(
         "UPDATE snapshot_compositions SET state=?,step=?,output=?,detail=? WHERE id=?",
         params![state, progress as i64, output, detail.to_string(), id],
     )?;
-    if state == "failed" {
-        grants::failed(db, &p.name, id)?;
-    }
     if state == "queued"
         || b.orders[i]
             .integration

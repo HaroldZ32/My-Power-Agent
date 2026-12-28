@@ -34,7 +34,9 @@ pub(in crate::store) fn initialize(db: &Connection) -> rusqlite::Result<()> {
         ("director_entries", "project=@.project"),
         ("requirement_meetings", "uid=@.uid"),
         ("staffing_needs", "uid=@.uid"),
-        ("goal_grants", "uid=@.uid"),
+        ("order_dispatch", "uid=@.uid"),
+        ("secretary_service","1"),
+        ("project_pauses", "uid=@.uid"),
         ("snapshot_projects", "uid=@.uid"),
         ("snapshot_migrations", "uid=@.uid"),
         ("delivery_integrations", "uid=@.uid"),
@@ -162,9 +164,6 @@ fn rebuild(
     let mut summary = project.summary(&row.name, &row.uid, pending, latest);
     if !row.stored {
         summary["members"] = json!(row.members);
-    }
-    if let Some(ms) = summary["goal_execution"]["deadline_ms"].as_i64() {
-        deadline = deadline.min(ms);
     }
     Ok((summary, json!(sources), deadline))
 }

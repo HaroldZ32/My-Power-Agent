@@ -323,10 +323,10 @@ impl Panel {
             lines.push(tr("Each eligible new request may charge one manager turn. Only listed idle people can be added as members, with these exact model bindings. No moves, model changes, write grants or delivery rights.",
                 "每项合格的新申请可能产生一次总经理调用费用。仅可按所列模型增补清单中的空闲成员。不能调走人员、改模型、扩大写入或交付授权。").into());
             lines.push(
-                if v["automatic"] == true || v["goal_execution"].is_object() {
+                if v["automatic"] == true || v["active_dispatch"].is_object() {
                     tr(
-                        "Filling a request may resume already authorized work and incur charges.",
-                        "补齐后可能恢复已授权的工作并产生费用。",
+                        "Filling this request may resume a dispatched goal.",
+                        "补齐后可能恢复已派发的目标。",
                     )
                 } else {
                     tr("Scheduling stays off.", "项目调度保持关闭。")

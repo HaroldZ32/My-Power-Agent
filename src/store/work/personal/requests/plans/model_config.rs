@@ -913,7 +913,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             let mut execution_impact = Value::Null;
             if action == "profile_enable" {
                 let mut wakes_automatic = false;
-                let mut active_grants = Vec::new();
+                let mut active_dispatches = Vec::new();
                 for proj in ref_summary["affected_projects"]
                     .as_array()
                     .into_iter()
@@ -925,12 +925,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         if b.automatic {
                             wakes_automatic = true;
                         }
-                        if let Some(g) = grants::Gate::load(db, proj, &b)?.summary() {
-                            active_grants.push(json!({"project": proj, "grant": g}));
+                        if let Some(g) = b.dispatch.summary(&b) {
+                            active_dispatches.push(json!({"project": proj, "active_dispatch": g}));
                         }
                     }
                 }
-                let may_trigger_paid_runs = wakes_automatic || !active_grants.is_empty();
+                let may_trigger_paid_runs = wakes_automatic || !active_dispatches.is_empty();
                 if may_trigger_paid_runs
                     && crate::store::work::personal::intent::turn_holds_execution(call.turn)
                 {
@@ -940,7 +940,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 }
                 execution_impact = json!({
                     "automatic_projects": wakes_automatic,
-                    "active_grants": active_grants,
+                    "active_dispatches": active_dispatches,
                     "may_trigger_paid_runs": may_trigger_paid_runs,
                 });
             }
@@ -998,9 +998,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         let b = Board::load(db, &pr)?;
                         t["version"] = json!(b.version);
                         t["automatic"] = json!(b.automatic);
-                        t["grant"] = grants::Gate::load(db, &pname, &b)?
-                            .summary()
-                            .unwrap_or(Value::Null);
+                        t["active_dispatch"] = b.dispatch.summary(&b).unwrap_or(Value::Null);
                     }
                 }
                 let r = a
@@ -1125,9 +1123,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             let want_person = field(a, "person")?;
             let mut b = Board::load(db, &p)?;
-            let active_grant = grants::Gate::load(db, &proj_name, &b)?
-                .summary()
-                .unwrap_or(Value::Null);
+            let active_dispatch = b.dispatch.summary(&b).unwrap_or(Value::Null);
             if b.enabled {
                 let roster = assignment::roster(db, Some(&b))?;
                 let (who, ref_diff) = match assignment::select_for_turn(
@@ -1183,7 +1179,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
-                                "grant": active_grant,
+                                "active_dispatch": active_dispatch,
                             },
                             "person": who,
                             "harness": h,
@@ -1229,7 +1225,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
-                                "grant": active_grant,
+                                "active_dispatch": active_dispatch,
                             },
                             "person": who,
                             "cancelled_pending": pending_seat,
@@ -1276,7 +1272,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                                 "instance": proj_uid,
                                 "version": b.version,
                                 "automatic": b.automatic,
-                                "grant": active_grant,
+                                "active_dispatch": active_dispatch,
                             },
                             "person": who,
                             "harness": h,

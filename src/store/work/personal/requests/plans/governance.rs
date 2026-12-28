@@ -12,7 +12,7 @@ fn project(db: &Connection, name: &str) -> Result<(ProjectRecord, Board, Value)>
         return invalid("requires_work_project");
     }
     let scope = json!({"project":name,"instance":knowledge::uid(db,name)?,"version":b.version,
-        "status":p.status,"automatic":b.automatic,"grant":grants::Gate::load(db,name,&b)?.summary()});
+        "status":p.status,"automatic":b.automatic,"active_dispatch":b.dispatch.summary(&b)});
     Ok((p, b, scope))
 }
 
@@ -265,7 +265,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
     let may_run = action.starts_with("issue_")
         && [&target, &counterpart]
             .iter()
-            .any(|p| p["automatic"] == true || p["grant"].is_object());
+            .any(|p| p["automatic"] == true || p["active_dispatch"].is_object());
     // A seed, a grant, a report and an authorized repair mint new IDs on
     // execution. Never bind preview-generated identifiers or timestamps.
     let preview = dry_run(db, || {

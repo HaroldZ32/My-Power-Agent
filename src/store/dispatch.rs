@@ -422,7 +422,10 @@ impl Item<'_> {
             let now = now_ms();
             if db.execute("INSERT INTO order_dispatch(uid,order_id,source,slot,intent,constraints_json,created_ms,updated_ms)
                       SELECT uid,?4,source,slot,'registered',constraints_json,?5,?5
-                      FROM dispatch_items WHERE uid=?1 AND source=?2 AND slot=?3",
+                      FROM dispatch_items WHERE uid=?1 AND source=?2 AND slot=?3
+                      ON CONFLICT(uid,order_id) DO UPDATE SET source=excluded.source,slot=excluded.slot,
+                      constraints_json=excluded.constraints_json,updated_ms=excluded.updated_ms
+                      WHERE order_dispatch.source IS NULL",
                       params![self.uid,self.source,sql_number(self.slot)?,order,now])?!=1 {
                 return conflict("unbound_dispatch_item");
             }

@@ -186,7 +186,7 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
-        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Work writes require request_id and version. Use queue to inspect blockers, dispatch receipts and deliveries. READY means eligible for assignment. Members: submit the assigned task with current revision, task_id, submission_id, request_id and evidence. Leader only: save a complete revision in dependency order (initially 0), or independently review a submitted task and accept with current revision, task_id, delivery_id and review evidence. Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
+        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Use request.after=next_after for later pages. Work writes require request_id and version. A resident starts its own order, preserves the attempt for wait/submit, and uses action plan for a missing technical plan. Use queue to inspect blockers, dispatch receipts and deliveries. READY means eligible for assignment. Members: submit the assigned task with current revision, task_id, submission_id, request_id and evidence. Leader only: save a complete revision in dependency order (initially 0), or independently review a submitted task and accept with current revision, task_id, delivery_id and review evidence. Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
             json!({
                 "request":{"type":"object","additionalProperties":true},
                 "action":{"type":"string","enum":["read","queue","work","save","submit","accept"]},
@@ -244,7 +244,7 @@ fn tools() -> Vec<Value> {
                 "request_id": name,
                 "question_id": name
             }), false),
-        tool("subagent_spawn", "Spawn an isolated asynchronous subagent (reader, reviewer, or worker; max 8 active per Captain).", &["role","prompt"],
+        tool("subagent_spawn", "Spawn an isolated asynchronous subagent (reader, reviewer, or worker; queued when host sessions are busy).", &["role","prompt"],
             json!({
                 "role": {"type":"string","enum":["reader","reviewer","worker"]},
                 "prompt": {"type":"string","minLength":1,"maxLength":32768},
@@ -754,8 +754,8 @@ fn tools_for_env(
             "question":{"type":"string","minLength":1,"maxLength":1024},
             "choices":{"type":"array","items":{"type":"string","minLength":1,"maxLength":160},"maxItems":8},
             "multiple":{"type":"boolean"},"recommended":{"type":"integer","minimum":1,"maximum":8}}),false));
-        available.push(tool("project_work","Live board (read); record public text (progress). Preview a complete wait or submit result object with any child actions. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
-          "action":{"enum":["read","progress","preview","confirm","receipt"]},"ticket":id,"request_id":id,"review_id":id,
+        available.push(tool("project_work","Live board (read, pass after=next_after for another page, restart on stale_order_cursor); record public text (progress). Preview a complete wait or submit result object with any child actions. A Leader can use wait with continue:true and a new assignment or technical plan for another batch. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
+          "action":{"enum":["read","progress","preview","confirm","receipt"]},"after":id,"ticket":id,"request_id":id,"review_id":id,
           "text":{"type":"string","minLength":1,"maxLength":2048},"result":{"type":"object","additionalProperties":true}}),false));
         available.push(tool("project_candidate","Inspect your fixed input or, as Leader, a submitted/accepted child by order_id. An omitted path lists changed files for diff. Use version to pin subsequent pages and cite review_ref when deciding. Read only.",
             &["action"], json!({"action":{"enum":["evidence","tree","file","diff"]},"order_id":id,

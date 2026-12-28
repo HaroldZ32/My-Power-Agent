@@ -671,6 +671,7 @@ impl ControlPlaneHandle {
         let mut wire_context = context.clone();
         if let Some(obj) = wire_context.as_object_mut() {
             obj.remove("personal_attempt");
+            obj.remove("manager_attempt");
             obj.remove("preserve_original_turn_seat");
         }
         let spec=SessionSpec{
@@ -695,6 +696,7 @@ impl ControlPlaneHandle {
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
         let manager_review = context["reviewed_manager_request"].clone();
+        let manager_attempt = context["manager_attempt"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
         {
@@ -784,7 +786,7 @@ impl ControlPlaneHandle {
             if role == ServiceRole::Manager && manager_review.is_string() {
                 let checked = self
                     .secretary_store(json!({"action":"personal.perform","id":manager_review,
-                    "phase":"manager_check","platform":self.plan_platform().await}))
+                    "phase":"manager_check","manager_attempt":manager_attempt,"platform":self.plan_platform().await}))
                     .await?;
                 if checked["valid"] != true {
                     return Err(invalid("manager_request_expired"));
@@ -871,7 +873,7 @@ impl ControlPlaneHandle {
                         if role == ServiceRole::Manager && manager_review.is_string() {
                             let reply: Value = serde_json::from_str(&output)
                                 .map_err(|_| invalid("invalid_manager_advice"))?;
-                            let saved=self.secretary_store(json!({"action":"personal.manager_receipt","id":manager_review,"reply":reply})).await?;
+                            let saved=self.secretary_store(json!({"action":"personal.manager_receipt","id":manager_review,"manager_attempt":manager_attempt,"reply":reply})).await?;
                             if saved["recorded"] == true {
                                 self.event_bus().personal_event(json!({"request_id":saved["turn"],"manager_receipt":manager_review}));
                             }

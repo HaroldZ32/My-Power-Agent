@@ -48,14 +48,19 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
     if let Some(identity) = identity {
         claim["owner_identity"] = json!(identity);
     }
+    if job["order"]["planning"] != true
+        && job["order"]["write_paths"]
+            .as_array()
+            .is_some_and(|paths| !paths.is_empty())
+    {
+        claim["write_paths"] = job["order"]["write_paths"].clone();
+        claim["bound_to_policy"] = json!(job["order"]["bound_to_policy"] == true);
+    }
     if let Some(seen) = job.get("reviews") {
         claim["reviews"] = seen.clone();
     }
     if let Some(questions) = job.get("questions") {
         claim["questions"] = questions.clone();
-    }
-    if let Some(id) = job.get("grant_id") {
-        claim["grant_id"] = id.clone()
     }
     if let Some(m) = job.get("meeting") {
         claim["meeting"] = json!({"meeting_id":m["meeting_id"],"round":m["round"],
@@ -334,12 +339,59 @@ pub(super) fn selection(
     models::default_seat(db, uid, role, &h)
 }
 
+// Executable discovery is done by the daemon, outside the transaction.
+// Keep only the last observation on this connection. Offline library users
+// and upgrade tools have no scheduler and must not invent host availability.
+pub(super) fn observe_installed(db: &Connection, installed: &[&str]) -> Result<()> {
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS work_execution_hosts(
+        slot INTEGER PRIMARY KEY, names BLOB NOT NULL)",
+    )?;
+    let changed = db.execute(
+        "INSERT INTO temp.work_execution_hosts VALUES(1,?1)
+        ON CONFLICT(slot) DO UPDATE SET names=excluded.names WHERE names<>excluded.names",
+        [json!(installed).to_string()],
+    )?;
+    if changed != 0 {
+        db.execute("DELETE FROM temp.overview_cache", [])?;
+    }
+    Ok(())
+}
+
 impl Board {
     pub(super) fn hydrate_runtimes(&mut self, db: &Connection, project: &str) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
+        let observed = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema
+            WHERE name='work_execution_hosts')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        let installed: Option<Vec<String>> = if observed {
+            Some(decode(db.query_row(
+                "SELECT names FROM temp.work_execution_hosts WHERE slot=1",
+                [],
+                |r| r.get(0),
+            )?)?)
+        } else {
+            None
+        };
         for (agent, seat) in &self.seats {
+            if let Some(hosts) = &installed {
+                if !hosts.contains(&seat.harness) {
+                    self.runtime_errors
+                        .insert(agent.clone(), "host_unavailable".into());
+                } else if seat.source_ref.as_ref().is_some_and(|source| {
+                    db.path()
+                        .and_then(|p| Path::new(p).parent())
+                        .is_none_or(|path| !source.installed(path))
+                }) {
+                    self.runtime_errors
+                        .insert(agent.clone(), "model_source_unavailable".into());
+                }
+            }
             self.preferences
                 .entry(agent.clone())
                 .or_default()

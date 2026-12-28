@@ -355,27 +355,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             }
         }
     }
-    lines.push(if t["automatic"] == true {
-        tr(
-            "Existing scheduling may run paid work",
-            "已有自动调度可能触发付费运行",
-        )
-        .into()
-    } else if t["grant"].is_object() {
-        format!(
-            "{} {} · {} {}",
-            tr("Existing goal grant", "已有单目标授权"),
-            label(&t["grant"]["goal"]),
-            tr("remaining runs", "剩余运行次数"),
-            t["grant"]["remaining"]
-        )
-    } else {
-        tr(
-            "No new execution grant · 0 runs",
-            "不新增执行授权 · 0 次工程运行",
-        )
-        .into()
-    })
+    if let Some(count) = t["active_dispatch"]["count"].as_u64() {
+        lines.push(format!(
+            "{}  {count}",
+            tr(
+                "Dispatched goals that may resume",
+                "可能恢复执行的已派发目标"
+            )
+        ));
+    }
 }
 pub(super) fn receipt(v: &Value) -> String {
     let action = name(&v["action"]);

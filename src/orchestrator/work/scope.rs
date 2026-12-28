@@ -217,6 +217,33 @@ async fn verify(
     Ok(json!(names))
 }
 
+pub(super) async fn resident_head(
+    job: &Value,
+    workspace: &Path,
+    hub: &Path,
+    branch: &str,
+) -> Result<String, String> {
+    let paths = grants(job)?;
+    let base = trusted(hub, branch)?;
+    let repo = workspace.join(".git");
+    let assigned = format!("refs/heads/{branch}");
+    let current = candidate::git(&repo, &["symbolic-ref", "HEAD"], 1024).await?;
+    if current.strip_suffix(b"\n") != Some(assigned.as_bytes()) {
+        return Err("order_branch_only".into());
+    }
+    let sha = branch_head(&repo, &assigned).await?;
+    verify(job, &repo, &base, &sha, &paths).await?;
+    Ok(sha)
+}
+
+async fn branch_head(repo: &Path, reference: &str) -> Result<String, String> {
+    let bytes = candidate::git(repo, &["rev-parse", "--verify", reference], 128).await?;
+    Ok(String::from_utf8(bytes)
+        .map_err(|_| "invalid_commit")?
+        .trim()
+        .to_owned())
+}
+
 pub(super) async fn push(
     job: &Value,
     req: &Value,
@@ -245,11 +272,7 @@ pub(super) async fn push(
         )
         .await?
     } else {
-        let bytes = candidate::git(&repo, &["rev-parse", "--verify", &reference], 128).await?;
-        String::from_utf8(bytes)
-            .map_err(|_| "invalid_commit")?
-            .trim()
-            .to_owned()
+        branch_head(&repo, &reference).await?
     };
     verify(job, &repo, base, &sha, &paths).await?;
     publish_work_branch(workspace, hub, branch, Some(&sha)).await?;
