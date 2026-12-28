@@ -93,13 +93,43 @@ fn explain(report: &Value) -> String {
         lines.push(format!("{} {number}", tr("Input version", "输入版本")));
     }
     if request.is_object() {
+        let cat = requests::category_label(request);
+        let uni = request["unified_state"]
+            .as_str()
+            .map(requests::unified_state_label)
+            .unwrap_or_else(|| status(text(&request["state"])));
         lines.push(format!(
-            "{} v{} · {} · {}",
+            "{} v{} · {cat} · {uni} ({}) · {}",
             tr("Request", "请求"),
             request["revision"],
             status(text(&request["state"])),
             text(&request["id"])
         ));
+        if request["live_status"].is_object() {
+            let live = &request["live_status"];
+            if live["changed"] == true {
+                let reasons = items(&live["reasons"])
+                    .iter()
+                    .map(text)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "{} · {reasons}",
+                    tr(
+                        "Current status · changed since receipt",
+                        "当前状态 · 回执后已变化"
+                    )
+                ));
+            } else {
+                lines.push(
+                    tr(
+                        "Current status · unchanged since receipt",
+                        "当前状态 · 回执后未变化",
+                    )
+                    .to_owned(),
+                );
+            }
+        }
         if let Some(s) = request["question"].as_str() {
             lines.push(s.to_owned());
         }
@@ -141,6 +171,14 @@ fn explain(report: &Value) -> String {
         if let Some(n) = result["total"].as_u64() {
             lines.push(format!("{} {n}", tr("Total at the time", "当时共计")));
         }
+        // Show the recorded user-facing summary before hashes and raw fields
+        // on narrow screens. Never reload current project data here.
+        let mut fields = fields.iter().collect::<Vec<_>>();
+        fields.sort_by_key(|(key, _)| match key.as_str() {
+            "lines" => 0,
+            "orders" | "items" => 1,
+            _ => 2,
+        });
         for (key, value) in fields {
             if !matches!(
                 key.as_str(),

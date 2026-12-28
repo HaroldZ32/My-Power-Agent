@@ -31,6 +31,36 @@ pub(super) struct Panel {
 pub(super) fn topic(s: &str) -> &str {
     match s {
         "deliveries" => tr("Delivery IDs, revisions and states", "交付编号、版本与状态"),
+        "grants" => tr(
+            "Execution grants, remaining calls and in-flight runs",
+            "执行授权、剩余调用数与在途运行",
+        ),
+        "delegations" => tr(
+            "Standing staffing delegations, shortage requests and manager decisions",
+            "项目常设增员委托、缺人请求与总经理裁决",
+        ),
+        "residents" => tr(
+            "Resident agents, assigned projects and live process states",
+            "常驻人员、所在工程与运行进程状态",
+        ),
+        "versions" => tr(
+            "Formal promoted snapshot revisions and restore history",
+            "正式快照版本与恢复历史",
+        ),
+        "git_operations" => tr(
+            "Project Git branch operations and reconciliation states",
+            "项目 Git 分支操作与核对状态",
+        ),
+        "relations" => tr("Active project links and permissions", "有效项目关系与权限"),
+        "issues" => tr(
+            "Visible cross-project issues and evidence",
+            "本侧可见的跨项目问题与证据",
+        ),
+        "issue_history" => tr("Visible issue history", "本侧可见的问题历史"),
+        "project_knowledge" => tr(
+            "Project knowledge, review evidence and exports",
+            "项目知识、审核证据与获准公开字段",
+        ),
         "coordination" => tr(
             "Competing projects, names, priorities and order states",
             "跨项目争用人、项目、优先级与工单状态",
@@ -52,6 +82,10 @@ pub(super) fn topic(s: &str) -> &str {
             "Current meeting questions and options",
             "在议会议问题和候选项",
         ),
+        "tracking" => tr(
+            "Project briefing settings, subscriptions and shared reminders",
+            "本项目简报设置、订阅及共享跟踪事项",
+        ),
         "briefing" => tr(
             "Orders in the project's latest briefing",
             "本项目最近上线简报中的工单",
@@ -68,6 +102,40 @@ pub(super) fn topic(s: &str) -> &str {
             "任职与个人对话模型配置",
         ),
         _ => s,
+    }
+}
+
+pub(in crate::console) fn category_label(r: &Value) -> &'static str {
+    match text(&r["category"]) {
+        "read_permission" => tr("Read permission", "读取许可"),
+        "user_choice" => tr("User choice", "自选"),
+        "clarification" => tr("Clarification", "澄清"),
+        "work_release" => tr("Work release", "业务放行"),
+        "executed_operation" => tr("Executed operation", "已执行操作"),
+        "unapproved_plan" => tr("Unapproved plan", "未批方案"),
+        _ => match text(&r["kind"]) {
+            "permission" => tr("Read permission", "读取许可"),
+            "plan" if r["state"] == "done" => tr("Executed operation", "已执行操作"),
+            "plan" => tr("Unapproved plan", "未批方案"),
+            _ if r["choice_options"].is_array() || r["objects"].is_array() => {
+                tr("User choice", "自选")
+            }
+            _ => tr("Clarification", "澄清"),
+        },
+    }
+}
+
+pub(in crate::console) fn unified_state_label(code: &str) -> &str {
+    match code {
+        "unsubmitted" => tr("Unsubmitted", "未提交"),
+        "pending" => tr("Pending approval", "待批"),
+        "denied" => tr("Declined", "已拒绝"),
+        "withdrawn" => tr("Withdrawn", "已撤回"),
+        "invalidated" => tr("Invalidated", "已失效"),
+        "completed" => tr("Completed", "已完成"),
+        "partially_completed" => tr("Partially completed", "部分完成"),
+        "reconcile_required" => tr("Awaiting verification", "结果待核对"),
+        _ => code,
     }
 }
 
@@ -91,6 +159,57 @@ pub(super) fn title(r: &Value) -> String {
             view::visible(text(&r["question"]))
         ),
     }
+}
+
+fn read_scope(r: &Value) -> String {
+    let name = text(&r["resource"]["view"]);
+    let filters = &r["read_filters"];
+    let mut lines = vec![topic(name).to_owned()];
+    if name == "project_knowledge" && filters.is_object() {
+        if let Some(link) = filters["relation"].as_str() {
+            lines.push(format!(
+                "{} {}",
+                tr("Published fields through relation", "仅限关系已发布字段"),
+                view::visible(link)
+            ));
+        } else if filters["object_id"].is_string() {
+            lines.push(
+                tr(
+                    "Local revision history, including drafts",
+                    "本项目全部版本历史，含草稿",
+                )
+                .into(),
+            );
+        } else {
+            lines.push(format!(
+                "{} {}",
+                tr("Local knowledge state", "本项目知识状态"),
+                view::visible(filters["knowledge_state"].as_str().unwrap_or("ACTIVE"))
+            ));
+        }
+    }
+    for (key, title) in [
+        ("object_id", tr("Object", "对象")),
+        ("query", tr("Search", "检索")),
+    ] {
+        if let Some(value) = filters[key].as_str() {
+            lines.push(format!("{title}  {}", view::visible(value)));
+        }
+    }
+    let limit = match name {
+        "coordination" => tr("This read only · up to 24 orders across projects. No writes, contact or runs.",
+            "仅本次 · 跨项目读取最多 24 项，不写入、不联系成员、不开工。").to_owned(),
+        "reports" => tr("This read only. Up to 3 shared reports, 768 characters each. Excludes private chats. No writes or runs.",
+            "仅本次 · 最多 3 份共享工单报告，每份最多 768 字。私聊不在范围内，不写入、不开工。").to_owned(),
+        _ if r["session_allowed"] == false => crate::language::msg!(
+            "One read only. Up to {} rows. No writes or runs.", "仅本次读取，最多 {} 条。无写入或工程运行。", r["max_items"]),
+        _ if r["max_items"] == 3 => tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
+            "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。").to_owned(),
+        _ => tr("For this question only. Up to 24 rows per read. No writes or runs. /revoke ends session access.",
+            "供回答当前问题，每次最多 24 条。无写入或工程运行。/revoke 撤销会话许可。").to_owned(),
+    };
+    lines.push(limit);
+    lines.join("\n")
 }
 
 impl Panel {
@@ -127,6 +246,12 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
+            if self.executing() && self.request["decision"]["decision"] == "manager_advice" {
+                return vec![
+                    tr("Continue in background", "继续在后台咨询").into(),
+                    tr("Stop consultation", "中断咨询").into(),
+                ];
+            }
             if self.executing() {
                 return vec![
                     tr("Resume remaining steps", "续办未完成部分").into(),
@@ -134,7 +259,15 @@ impl Panel {
                 ];
             }
             return vec![
-                tr("Approve this revision only", "仅批准本版").into(),
+                if self.request["effect"]["share_project"] == true {
+                    tr(
+                        "Approve and share this text with the project",
+                        "批准本版并将所列内容共享到项目",
+                    )
+                } else {
+                    tr("Approve this revision only", "仅批准本版")
+                }
+                .into(),
                 tr("Revise", "修改方案").into(),
                 tr("Decline", "拒绝").into(),
             ];
@@ -171,6 +304,12 @@ impl Panel {
 
     fn send(&self, choice: &str) -> (Op, String) {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
+        if choice == "approve" && self.request["envelope"].is_object() {
+            req["review_id"] = self.request["review_id"].clone();
+        }
+        if choice == "approve" && self.request["effect"]["share_project"] == true {
+            req["share_project"] = json!(true);
+        }
         if choice == "edit" {
             req["text"] = json!(self.custom.as_ref().map(|e| e.text.trim()))
         }
@@ -228,6 +367,12 @@ impl Panel {
         let index = self.selection?;
         let len = self.options().len();
         if self.plan() {
+            if index == 0
+                && self.executing()
+                && self.request["decision"]["decision"] == "manager_advice"
+            {
+                return Some(self.send("defer"));
+            }
             if index == 0 {
                 return Some(self.send("approve"));
             }
@@ -406,31 +551,20 @@ impl Panel {
             plans::review(r)
         } else if self.permission() {
             format!(
-                "{}  {}\n{} · {} · {}\n{}\n{cost}",
+                "{}  {}\n{} · {} · {}\n{cost}",
                 view::visible(text(&r["resource"]["project"])),
-                topic(text(&r["resource"]["view"])),
+                read_scope(r),
                 text(&r["tool"]),
                 text(&r["model"]["harness"]),
                 r["model"]["model"]
                     .as_str()
                     .unwrap_or(tr("default", "默认")),
-                if r["resource"]["view"] == "coordination" {
-                    tr("This read only · up to 24 orders across projects. No writes, contact or runs.",
-                   "仅本次 · 跨项目读取最多 24 项，不写入、不联系成员、不开工。")
-                } else if r["resource"]["view"] == "reports" {
-                    tr("This read only. Up to 3 shared reports, 768 characters each. Excludes private chats. No writes or runs.",
-                       "仅本次 · 最多 3 份共享工单报告，每份最多 768 字。私聊不在范围内，不写入、不开工。")
-                } else if r["max_items"] == 3 {
-                    tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
-                "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。")
-                } else {
-                    tr("For this question only. Up to 24 rows per read. No writes or runs. /revoke ends session access.",
-                "供回答当前问题，每次最多 24 条。无写入或工程运行。/revoke 撤销会话许可。")
-                }
             )
         } else {
             format!(
-                "{}\n{cost} · {}",
+                "{} · {}\n{}\n{cost} · {}",
+                category_label(r),
+                unified_state_label(r["unified_state"].as_str().unwrap_or("pending")),
                 view::visible(text(&r["question"])),
                 tr("An answer grants no authority.", "回答不代表授权。")
             )
@@ -526,4 +660,23 @@ impl Panel {
         }
         f.render_widget(Line::from(label).fg(GOLD), footer);
     }
+}
+
+#[test]
+fn governance_permission_discloses_one_read_and_exact_knowledge_scope() {
+    let mut req = json!({"resource":{"view":"project_knowledge"},"max_items":6,
+        "session_allowed":false,"read_filters":{"relation":"R-link","object_id":"K-id","query":"gate"}});
+    let export = read_scope(&req);
+    for part in ["6", "R-link", "K-id", "gate"] {
+        assert!(export.contains(part));
+    }
+    assert!(!export.contains("/revoke"));
+    assert!(!export.contains("24"));
+    req["read_filters"] = json!({"object_id":"K-id"});
+    let history = read_scope(&req);
+    assert!(history.contains("drafts") || history.contains("草稿"));
+    req["read_filters"] = json!({"knowledge_state":"PENDING"});
+    assert!(read_scope(&req).contains("PENDING"));
+    req["read_filters"] = json!({});
+    assert!(read_scope(&req).contains("ACTIVE"));
 }

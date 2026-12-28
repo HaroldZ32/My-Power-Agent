@@ -2,10 +2,18 @@
 //! an operation from labels, user edits or the provider's response.
 use super::*;
 mod assignment;
+mod briefing;
 mod delivery;
 mod goal;
+mod governance;
+mod group;
 mod inquiry;
 mod meeting;
+mod message;
+mod model_config;
+mod order;
+mod person;
+mod project;
 
 fn label(value: &Value) -> String {
     view::visible(text(value)).replace('\n', " ")
@@ -58,6 +66,21 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         tr("Transfer", "调入"),
         e["transfer"]
     ));
+    if e["batch_split"].is_object() {
+        let sp = &e["batch_split"];
+        lines.push(format!(
+            "{} {}/{} · {} {} / {} · {} {} ({})",
+            tr("Split batch", "拆批办理"),
+            sp["batch_index"],
+            sp["total_batches"],
+            tr("approving", "本批审批"),
+            sp["current_batch"],
+            sp["requested_total"],
+            tr("remaining preserved", "剩余已保留待下批审批"),
+            sp["remaining_count"],
+            tr("0 dropped", "不丢人"),
+        ));
+    }
     for prof in items(&e["create_profiles"]) {
         lines.push(format!(
             "{} {} ({}) · {} · {} · {} · {}",
@@ -167,13 +190,182 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 }
 
 fn effects(e: &Value, lines: &mut Vec<String>) {
+    let manager = &e["manager"];
+    if e["action"] == "consult_manager" {
+        let profile = &manager["profile"];
+        lines.push(format!(
+            "{} #{} · {} · {} / {} · {}",
+            tr("Consult manager", "请总经理拟方案"),
+            label(&manager["agent"]),
+            label(&e["target"]["project"]),
+            label(&profile["harness"]),
+            label(&profile["profile_id"]),
+            label(&manager["account"])
+        ));
+        lines.push(
+            tr(
+                "One paid call · unknown price · no work starts. Review the result separately.",
+                "总经理调用 1 次 · 金额未知 · 不开工，收到建议后另行核对",
+            )
+            .into(),
+        );
+        lines.push(tr("Data sent to the manager", "发给总经理的内容").into());
+        let c = &e["context"];
+        let intent = match text(&c["task"]) {
+            "staffing" => format!(
+                "{} {} · {}",
+                tr("Team size", "新增人数"),
+                c["count"],
+                if c["needs_leader"] == true {
+                    tr("Leader needed", "需指定负责人")
+                } else {
+                    tr("Keep leader", "保留现任负责人")
+                }
+            ),
+            "order" => tr("Assign project work", "安排项目工单").into(),
+            _ => tr("Organize a project goal", "协调项目目标").into(),
+        };
+        lines.push(format!(
+            "{intent} · {}",
+            tr(
+                "Your original request above and these project records",
+                "上方原话和以下项目资料"
+            )
+        ));
+        if c["change"].is_string() {
+            lines.push(format!(
+                "{} · {}",
+                tr("Your amendment", "你的修改"),
+                label(&c["change"])
+            ));
+        }
+        for row in items(&c["members"]) {
+            let role = if row["role"] == "leader" {
+                tr("Leader", "负责人")
+            } else {
+                tr("Member", "成员")
+            };
+            lines.push(format!(
+                "{role}  {} #{}  {}",
+                label(&row["name"]),
+                label(&row["id"]),
+                label(&row["position"])
+            ));
+        }
+        for row in items(&c["candidates"]) {
+            lines.push(format!(
+                "{}  {} #{} · {} · {} {} · {} {}",
+                tr("Candidate", "候选人"),
+                label(&row["name"]),
+                label(&row["id"]),
+                label(&row["availability"]),
+                tr("Queued", "排队"),
+                row["queued"],
+                tr("Waiting", "等待"),
+                row["waiting"]
+            ));
+        }
+        let selected = &c["selected_order"];
+        if selected.is_object() {
+            lines.push(format!(
+                "{} · {} #{} · {} · {}",
+                tr("Selected order", "选定工单"),
+                label(&selected["id"]),
+                label(&selected["owner"]),
+                label(&selected["state"]),
+                label(&selected["outcome"])
+            ));
+            lines.push(format!(
+                "{} · {}",
+                label(&selected["scope"]),
+                label(&selected["acceptance"])
+            ));
+            for path in items(&selected["write_paths"]) {
+                lines.push(format!(
+                    "{} · {}",
+                    tr("Write scope", "写入范围"),
+                    label(path)
+                ));
+            }
+        }
+        return;
+    }
+    if e["action"] == "confirm_secretary" {
+        lines.push(format!(
+            "{} · {}",
+            tr(
+                "Use the secretary for this suggestion instead of the manager?",
+                "这一次指定秘书提建议，跳过总经理？"
+            ),
+            label(&e["target"]["project"])
+        ));
+        lines.push(
+            tr(
+                "Only for this request. Review the proposed changes separately.",
+                "仅限本次，尚未派单或招人，具体方案另行核对。",
+            )
+            .into(),
+        );
+        return;
+    }
+    if let Some(source) = e["coordination"]["source"].as_str() {
+        lines.push(if source == "manager" {
+            format!(
+                "{} #{}",
+                tr("Manager proposal", "总经理建议"),
+                label(&e["coordination"]["binding"]["manager"]["agent"])
+            )
+        } else {
+            tr(
+                "Secretary suggestion requested by you",
+                "按你的指定由秘书提名",
+            )
+            .to_owned()
+        });
+    }
+    let mandate = &e["coordination"]["mandate"];
+    if mandate.is_object() {
+        lines.push(format!(
+            "{} {}/{}",
+            tr("Term advice calls", "任内咨询已用"),
+            mandate["call"],
+            mandate["limit"]
+        ));
+    }
+    let rec = &e["coordination"]["recommendation"];
+    if rec.is_object() {
+        lines.push(format!(
+            "{} · {}",
+            label(&rec["reason"]),
+            label(&rec["impact"])
+        ));
+        lines.push(format!(
+            "{} {} · {} {}",
+            tr("Alternatives", "备选"),
+            items(&rec["alternatives"])
+                .iter()
+                .map(label)
+                .collect::<Vec<_>>()
+                .join(", "),
+            tr("Vacancies to hire", "待新招"),
+            rec["openings"]
+        ));
+    }
     match text(&e["kind"]) {
+        "briefing" => briefing::review(e, lines),
         "inquiry" => inquiry::review(e, lines),
+        "message" => message::review(e, lines),
         "meeting" => meeting::review(e, lines),
         "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
         "delivery" => delivery::review(e, lines),
+        "governance" => governance::review(e, lines),
         "goal" => goal::review(e, lines),
+        "group_plan" => group::review(e, lines),
+        "order" => order::review(e, lines),
+        "person" => person::review(e, lines),
+        "project" => project::review(e, lines),
         "assignment" => assignment::review(e, lines),
+        "model_config" => model_config::review(e, lines),
         "intake" => {
             lines.push(
                 tr(
@@ -209,13 +401,75 @@ pub(in crate::console) fn recorded_plan(r: &Value) -> String {
 }
 
 fn describe(r: &Value, actionable: bool) -> String {
-    let mut lines = vec![format!(
-        "{}  {}",
-        tr("Request", "原话"),
-        label(&r["original"])
-    )];
-    if r["previous_effect"].is_object() {
+    let cat = super::category_label(r);
+    let uni = super::unified_state_label(r["unified_state"].as_str().unwrap_or(
+        if r["state"] == "done" {
+            "completed"
+        } else {
+            "pending"
+        },
+    ));
+    let mut lines = vec![
+        format!("{cat} · {uni}"),
+        format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
+    ];
+    if r["previous_effect"].is_object() && !r["effect"]["coordination"].is_object() {
         lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
+    }
+    if r["drift_diff"]["has_drift"] == true {
+        let dd = &r["drift_diff"];
+        let added = items(&dd["added"]);
+        if !added.is_empty() {
+            let sample = added
+                .iter()
+                .take(6)
+                .map(|x| format!("{} ({})", label(&x["id"]), label(&x["outcome"])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "{} ({})  {sample}",
+                tr("Drift · newly added items", "并发变更 · 新增排队项"),
+                dd["added_total"],
+            ));
+        }
+        let removed = items(&dd["removed"]);
+        if !removed.is_empty() {
+            let sample = removed
+                .iter()
+                .take(6)
+                .map(|x| format!("{} ({})", label(&x["id"]), label(&x["outcome"])))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "{} ({})  {sample}",
+                tr(
+                    "Drift · removed or claimed items",
+                    "并发变更 · 移出或已领取项"
+                ),
+                dd["removed_total"],
+            ));
+        }
+        let ver_changed = items(&dd["version_changed"]);
+        if !ver_changed.is_empty() {
+            let sample = ver_changed
+                .iter()
+                .take(6)
+                .map(|x| {
+                    format!(
+                        "{} (v{}→v{})",
+                        label(&x["id"]),
+                        x["before_version"],
+                        x["version"]
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "{} ({})  {sample}",
+                tr("Drift · version-changed items", "并发变更 · 版本变化项"),
+                dd["version_changed_total"],
+            ));
+        }
     }
     if r["receipt"].is_object() {
         lines.push(receipt(&r["receipt"]))
@@ -234,6 +488,20 @@ fn describe(r: &Value, actionable: bool) -> String {
         tr("Review", "核对编号"),
         label(&r["review_id"])
     ));
+    for diff in r["effect"]["reference_diff"]
+        .as_object()
+        .map(|_| std::slice::from_ref(&r["effect"]["reference_diff"]))
+        .unwrap_or_else(|| items(&r["effect"]["reference_diffs"]))
+    {
+        if diff["renamed"] == true {
+            lines.push(format!(
+                "{} {} #{}",
+                tr("Note · person renamed to", "提示 · 人员已改名为"),
+                label(&diff["current_name"]),
+                label(&diff["id"])
+            ));
+        }
+    }
     effects(&r["effect"], &mut lines);
     if r["previous_effect"].is_object() {
         lines.push(tr("Previous effects", "变更前").into());
@@ -243,21 +511,43 @@ fn describe(r: &Value, actionable: bool) -> String {
 }
 
 pub(in crate::console) fn receipt(b: &Value) -> String {
+    let state_display = b["unified_state"]
+        .as_str()
+        .map(super::unified_state_label)
+        .unwrap_or_else(|| text(&b["state"]));
     let mut lines = vec![format!(
-        "{}  v{} · {} · {}",
+        "{}  v{} · {} · {} ({})",
         tr("Service receipt", "平台回执"),
         b["revision"],
         label(&b["id"]),
+        state_display,
         label(&b["state"])
     )];
+    if b["reconcile_required"] == true {
+        lines.push(
+            tr(
+                "External response uncertain · reconcile by operation ID before any retry",
+                "外部响应未知 · 请先按原标识对账，核实前禁止重发或宣称成功",
+            )
+            .into(),
+        );
+    }
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
             "delivery" | "delivery_pending" => lines.push(delivery::receipt(item)),
             "goal" => lines.push(goal::receipt(item)),
+            "briefing" => lines.push(briefing::receipt(item)),
+            "governance" => lines.push(governance::receipt(item)),
+            "group_plan" => lines.push(group::receipt(item)),
+            "order" => lines.push(order::receipt(item)),
+            "person" => lines.push(person::receipt(item)),
+            "project" => lines.push(project::receipt(item)),
             "inquiry" => lines.push(inquiry::receipt(item)),
+            "message" => lines.push(message::receipt(item)),
             "meeting" => lines.push(meeting::receipt(item)),
             "coordination" => lines.push(coordination::result(item)),
             "assignment" => lines.push(assignment::receipt(item)),
+            "model_config" => lines.push(model_config::receipt(item)),
             "directory" => lines.push(format!(
                 "{} {}",
                 tr("Directory created", "已创建目录"),
@@ -300,7 +590,14 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
             _ => {}
         }
     }
-    if b["reason"].is_string() {
+    if b["state"] == "obsolete" && b["reason"].is_string() {
+        lines.push(format!(
+            "{} ({}) · {}",
+            tr("Plan invalidated before execution", "方案执行前已失效"),
+            label(&b["reason"]),
+            tr("0 work orders changed", "0 张工单变更"),
+        ));
+    } else if b["reason"].is_string() {
         lines.push(format!(
             "{} {} · Ctrl+O",
             tr("Paused", "暂停原因"),

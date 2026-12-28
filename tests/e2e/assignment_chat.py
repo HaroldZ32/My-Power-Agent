@@ -5,12 +5,77 @@ import tempfile
 import threading
 
 from personal_chat import rename
-from personal_tools import setup, turns
+from personal_tools import model_input, setup, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 LEAD, DEV, TWIN, OTHER = "8951", "8952", "8953", "8954"
+
+
+def manager_candidate(lab):
+    """A create receipt normally implies the new project. A manager needs a free identity."""
+    def script(api, messages, names):
+        context = model_input(messages)
+        cont = context.get("continuation") or {}
+        if api.tool == "chat_assignment":
+            assert not any(m["kind"] == "staffing" for m in context["open_matters"]["open"])
+        if api.tool == "chat_project" and cont.get("state") == "done" and cont.get("tool") == api.tool:
+            candidate = dict(mode="hire", harness="pi", count=1, names=["林岚"], position="总经理")
+            if any(m["role"] == "tool" for m in messages):
+                assert "manager_requires_standalone_hire" in str(messages)
+                assert "standalone=true" in str(messages)
+                api.corrected = True
+                return "chat_staffing", dict(candidate, standalone=True)
+            # Reproduce the combined job title and accidental Leader appointment.
+            return "chat_staffing", dict(candidate, position="项目负责人、总经理候选人", leader="first")
+        return proposed(api, messages, names)
+
+    def replay(request, receipt):
+        reply = lab.api("secretary", action="personal.decide", id=request["id"],
+                        revision=request["revision"], review_id=request["review_id"], decision="approve")
+        assert reply["replay"] and reply["state"] == "done"
+        assert reply["result"] == receipt["result"]
+
+    with ExitStack() as stack:
+        api = setup(lab, stack, script)
+        with Terminal(lab).open("zh", 132, 42) as tty:
+            api.tool, api.corrected = "chat_project", False
+            send(api, tty, "建个空白项目 reports，再单独招位总经理候选人叫林岚，用 Pi。",
+                 action="create", project="reports")
+            creation = pending(lab, tty)
+            tty.keys("1", "Enter")
+            tty.wait("无项目", also=("林岚", "总经理", "新建 1"), absent=("任命负责人",), timeout=35)
+            hire = pending(lab, tty)
+            assert api.corrected and hire["id"] != creation["id"] and hire["effect"]["target"] is None
+            original = lab.board("reports")
+            assert not original["seats"] and not original["leader"]
+            hired = approve(lab, api, tty, hire)
+            candidate, = hired["result"]["people"]
+            assert candidate["role"] == "person" and candidate["name"] == "林岚"
+            assert hired["result"]["joined"] == 0 and hired["result"]["created"] == 1
+            assert not lab.api("director", action="manager")["agent"]
+            api.tool = "chat_assignment"
+            for deny in (True, False):
+                send(api, tty, "任命林岚当总经理，管 reports 七天，给建议。", action="appoint",
+                     person=candidate["id"], projects=["reports"], days=7, level=1)
+                appointment = pending(lab, tty)
+                tty.wait("任命总经理", also=("林岚", "reports", "L1"))
+                assert appointment["effect"]["person"]["id"] == candidate["id"]
+                if deny:
+                    tty.keys("n")
+                    tty.wait("已拒绝")
+                    assert not lab.api("director", action="manager")["agent"]
+                else:
+                    appointed = approve(lab, api, tty, appointment)
+            manager = lab.api("director", action="manager")
+            assert manager["agent"] == candidate["id"] and manager["epoch"] == 1
+            replay(hire, hired)
+            replay(appointment, appointed)
+            assert lab.api("director", action="manager") == manager
+            board = lab.board("reports")
+            assert all(board[k] == original[k] for k in ("version", "seats", "leader"))
+            print("V9 independent hire after creation, separate manager approval, replay, zero project seats")
 
 
 def seats(lab):
@@ -74,6 +139,9 @@ def runtime(lab, active):
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         engine.workflow = hold
+        models_file = lab.home / "private-engineering" / "models.json"
+        models_file.write_text(models_file.read_text().replace('"reasoning": false', '"reasoning": true'))
+        lab.refs["engineering"] = lab.import_login("engineering")
         api = setup(lab, stack, proposed)
         stack.callback(release.set)
         api.tool = "chat_assignment"
@@ -127,6 +195,8 @@ def runtime(lab, active):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-candidate-") as root:
+        manager_candidate(Lab(Path(root)))
     with tempfile.TemporaryDirectory(prefix="mpa-mgr-") as root:
         appointments(Lab(Path(root)))
     for live in (False, True):

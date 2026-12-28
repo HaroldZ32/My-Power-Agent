@@ -43,12 +43,23 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         })
         .collect::<Vec<_>>();
     let row = if a.get("person").is_some() {
-        let people = conflicts
-            .iter()
-            .map(|r| json!({"id":r["agent"],"name":r["name"],"role":"shared"}))
-            .collect::<Vec<_>>();
-        let person = match assignment::select(&people, field(a, "person")?)? {
-            Ok(p) => p,
+        let mut ident_stmt = call
+            .db
+            .prepare_cached("SELECT identity FROM person_profiles WHERE agent=?1")?;
+        let mut people = Vec::with_capacity(conflicts.len());
+        for r in &conflicts {
+            let aid = r["agent"].as_str().unwrap_or_default();
+            let ident: Option<String> = ident_stmt.query_row([aid], |row| row.get(0)).optional()?;
+            people.push(json!({"id":r["agent"],"identity":ident,"name":r["name"],"role":"shared"}));
+        }
+        let (person, _) = match assignment::select_for_turn(
+            call.db,
+            call.turn,
+            &people,
+            field(a, "person")?,
+            None,
+        )? {
+            Ok(pair) => pair,
             Err(q) => return Ok(q),
         };
         conflicts

@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Pause writes and verify a backup before upgrading to 0.7.0.** From 0.6.0 the minimum mailbox writer rises from 53 to 54. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
+> **Pause writes and verify a backup before upgrading to 0.7.1.** The minimum writer versions are unchanged from 0.7.0 at 54 for the mailbox, 3 for private and work memory, and 2 for shared knowledge. Upgrading from 0.6.0 raises the mailbox minimum from 53 to 54. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -232,6 +232,8 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 | Keys | Action |
 | --- | --- |
 | Enter / Ctrl+N | Send to the current person / insert a newline. Bracketed paste never submits |
+| `/links`, `/suggest` | Open verified work from the secretary conversation and return with Esc. A suggestion fills the editor. Edit it and press Enter to send |
+| PgUp / PgDn, Ctrl+F | Read older messages and fold individual long messages, tool logs or receipts. In direct messages use Ctrl+K and search for `fold` |
 | Ctrl+D / Esc | Switch conversations / return to the secretary from an idle contact. Each person has a separate draft |
 | Ctrl+O / `/pending` | Reopen a question, a request for permission or a proposed change. Choose with the mouse or a number and confirm with Enter. Esc defers |
 | Ctrl+L / `/history` | Hide earlier messages in this conversation / bring them back. Pending requests remain available |
@@ -302,6 +304,8 @@ Open your project. In Conversation, use `/stop` and confirm if auto-run is on. C
 | **Failed** | Inspect the error, client login, and workspace before choosing **Retry task**. |
 
 Answers, change requests, and retries requeue the task automatically. If auto-run is enabled, work may resume right away; if off, review the whole queue before re-enabling it.
+
+The secretary can propose shared tracking, briefing rules, project access changes, knowledge publication and delivery recovery. Review the audience, affected versions and delivery receipts before approving. In a legacy project conversation, you can defer one staffing draft and start another. See the [secretary guide](docs/secretary.zh-CN.md).
 
 ### Inbox, Secretary & Team
 
@@ -411,6 +415,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M64–M70 (proposed)** | [Home secretary repair plan](docs/plan-m64-m70.zh-CN.md) · [46 user operation groups](docs/secretary-actions-m64-m70.zh-CN.md) · [Acceptance criteria](docs/plan-m64-m70.zh-CN.md#verification) |
 | **M57–M63** | [Acceptance report & open items](docs/acceptance-m57-m63.zh-CN.md) · [Secretary continuity, staff directory and hiring plan](docs/plan-m57-m63.zh-CN.md) · [Permissions](docs/plan-m57-m63.zh-CN.md#access) · [Acceptance criteria](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [Verification and gaps](docs/acceptance-m50-m56.zh-CN.md) · [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |
@@ -419,7 +424,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **M36–M42** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan](docs/plan-m36-m42.zh-CN.md) · [Acceptance report](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
-| **Releases & Verification** | [v0.7.0 release notes](docs/releases/v0.7.0.md#english) · [v0.6.0 release notes](docs/releases/v0.6.0.md#english) · [v0.5.0 release notes](docs/releases/v0.5.0.md#english) · [v0.4.0 release notes](docs/releases/v0.4.0.md#english) · [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Releases & Verification** | [v0.7.1 release notes](docs/releases/v0.7.1.md#english) · [v0.7.0 release notes](docs/releases/v0.7.0.md#english) · [v0.6.0 release notes](docs/releases/v0.6.0.md#english) · [v0.5.0 release notes](docs/releases/v0.5.0.md#english) · [v0.4.0 release notes](docs/releases/v0.4.0.md#english) · [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 
 ---

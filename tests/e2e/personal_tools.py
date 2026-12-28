@@ -19,16 +19,19 @@ class Chat(Model):
         assert self.headers.get("Authorization") == "Bearer " + api.secret
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
-        names = [t["function"]["name"] for t in request["tools"]]
-        assert not any(n.endswith(("secretary_context", "secretary_step", "secretary_team", "project_plan",
-                                    "exec_command", "memory_get", "direct")) for n in names), names
-        args = api.script(api, messages, names)
-        if isinstance(args, tuple):
-            tool, payload = args
-            name = next(n for n in names if n.endswith(tool))
-            raw = pi_events(dict(name=name, args=payload), "")
+        if "tools" not in request:
+            raw = pi_events(None, "Context summary.")
         else:
-            raw = pi_events(None, args)
+            names = [t["function"]["name"] for t in request["tools"]]
+            assert not any(n.endswith(("secretary_context", "secretary_step", "secretary_team", "project_plan",
+                                        "exec_command", "memory_get", "direct")) for n in names), names
+            args = api.script(api, messages, names)
+            if isinstance(args, tuple):
+                tool, payload = args
+                name = next(n for n in names if n.endswith(tool))
+                raw = pi_events(dict(name=name, args=payload), "")
+            else:
+                raw = pi_events(None, args)
         api.posts += 1
         api.prompts.append(str(messages))
         if hasattr(api, "requests"):

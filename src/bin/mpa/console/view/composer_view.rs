@@ -43,13 +43,21 @@ fn wrapped(editor: &Editor, width: usize) -> (Vec<String>, usize, usize) {
 }
 
 impl App {
-    pub(super) fn draw_composer(&self, f: &mut Frame, body: Rect, hint: Rect, footer: Rect) {
-        let draft = &self.composer.draft;
-        let (lines, x, y) = wrapped(&draft.editor, body.width as usize - 2);
+    pub(super) fn draw_composer(&mut self, f: &mut Frame, body: Rect, hint: Rect, footer: Rect) {
+        let (lines, x, y) = wrapped(&self.composer.draft.editor, body.width as usize - 2);
         let height = (lines.len().min(5) as u16 + 2).min(body.height.saturating_sub(3));
-        let [activity, input] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(body);
+        let handoff = self.ready_notice();
+        let [activity, alert, input] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(u16::from(handoff.is_some())),
+            Constraint::Length(height),
+        ])
+        .areas(body);
         self.timeline(f, activity);
+        if let Some(notice) = handoff {
+            f.render_widget(Paragraph::new(notice).fg(GOLD).bold(), alert);
+        }
+        let draft = &self.composer.draft;
         let mode = match draft.action() {
             Action::ModelChat => tr("Send to model · charges may apply", "发送给模型 · 可能计费"),
             Action::Private => tr("Local only · no model", "仅本机 · 不调用模型"),
@@ -151,6 +159,11 @@ impl App {
         }
         let narrow = body.width < 60;
         let other;
+        let disabled = if self.personal_home() && draft.action() == Action::Write {
+            self.send_block()
+        } else {
+            None
+        };
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
         } else if self.personal_home() && !self.personal.pending.is_empty() {
@@ -169,32 +182,65 @@ impl App {
                 text(&sender["address"]["id"])
             );
             &other
+        } else if let Some(reason) = disabled {
+            other = reason;
+            &other
         } else if self.composer.disconnected {
             tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
+        } else if !(if self.direct.open() {
+            self.direct.reading.following()
+        } else if self.personal_home() {
+            self.personal.reading.following()
+        } else {
+            self.composer.reading.following()
+        }) {
+            tr(
+                "Reading history · PgDn to latest",
+                "正在阅读历史 · PgDn 到最新",
+            )
+        } else if self.personal_home() && body.width < 76 {
+            tr("? Help  ^F Fold  ^K Search", "? 帮助  ^F 折叠  ^K 搜索")
         } else {
             ""
         };
         f.render_widget(Line::from(status).fg(GOLD), hint);
         let keys = if self.direct.open() {
-            tr(
-                "^D Switch  ^A Read  ^W Idle replies  ^F Inquiry  ^X Revoke  Esc Back",
-                "^D 切换  ^A 已读  ^W 空闲回复  ^F 代问  ^X 撤销  Esc 返回",
-            )
+            if narrow {
+                tr(
+                    "^D Who  ^A Read  ^K More  Esc",
+                    "^D 切换 ^A 已读 ^K 更多 Esc",
+                )
+            } else {
+                tr(
+                    "^D Switch  ^A Read  Ctrl+K More  Esc Back",
+                    "^D 切换  ^A 已读  Ctrl+K 更多  Esc 返回",
+                )
+            }
         } else if self.nav.focus.is_object() {
             tr(
                 "Enter Ask  ^O Open  Esc Return",
                 "Enter 追问 ^O 打开 Esc 返回",
             )
         } else if self.personal_home() {
-            if narrow {
+            if narrow && !draft.editor.text.is_empty() {
                 tr(
-                    "Enter Send  ^D Switch  ^L Clear",
+                    "Enter Send ^D Who ^L Clear ^K",
+                    "回车发送 ^D 切换 ^L 清屏 ^K 更多",
+                )
+            } else if !draft.editor.text.is_empty() {
+                tr(
+                    " Enter Send   Ctrl+D Switch   Ctrl+L Clear   Ctrl+K More",
+                    " Enter 发送   Ctrl+D 切换对话   Ctrl+L 清屏   Ctrl+K 更多",
+                )
+            } else if narrow {
+                tr(
+                    "Enter Send ^D Who ^L Clear /",
                     "回车发送 ^D 切换 ^L 清屏 / 更多",
                 )
             } else {
                 tr(
-                    " Enter Send   Ctrl+D Switch   Ctrl+L Clear   / More   ? Help",
-                    " Enter 发送   Ctrl+D 切换对话   Ctrl+L 清屏   / 更多   ? 帮助",
+                    " Enter Send   Ctrl+D Switch   Ctrl+L Clear   / More",
+                    " Enter 发送   Ctrl+D 切换对话   Ctrl+L 清屏   / 更多",
                 )
             }
         } else if narrow {
@@ -216,6 +262,9 @@ impl App {
                 ("^L", pointer::Target::Clear),
                 ("Enter", pointer::Target::Send),
                 ("回车", pointer::Target::Send),
+                ("/", pointer::Target::Commands),
+                ("Ctrl+K", pointer::Target::Commands),
+                ("^K", pointer::Target::Commands),
             ] {
                 self.pointer.button(footer, keys, button, target);
             }
@@ -257,6 +306,16 @@ impl App {
                 )
             }) {
                 tr("Receipts ", "回执记录 ")
+            } else if matches!(
+                menu.options.first(),
+                Some((_, composer::Choice::Related(..)))
+            ) {
+                tr("Related work ", "关联工作 ")
+            } else if matches!(
+                menu.options.first(),
+                Some((_, composer::Choice::Suggestion(_)))
+            ) {
+                tr("Follow-up suggestions ", "追问建议 ")
             } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {
@@ -311,11 +370,18 @@ impl App {
         }
     }
 
-    fn timeline(&self, f: &mut Frame, rect: Rect) {
-        let mut lines = Vec::new();
+    fn timeline(&mut self, f: &mut Frame, rect: Rect) {
+        use reading::Section;
+        let mut sections = Vec::new();
+        let accent = Style::new().fg(ACCENT);
+        let muted = Style::new().fg(MUTED);
         if self.direct.open() {
             if self.direct.messages.is_empty() {
-                lines.push(Line::from(tr("No private messages yet.", "还没有私信。")).fg(MUTED));
+                sections.push(Section::new(
+                    "welcome".into(),
+                    tr("No private messages yet.", "还没有私信。"),
+                    muted,
+                ));
             }
             for mail in &self.direct.messages {
                 let sender = if mail["recipient"] == true {
@@ -335,27 +401,42 @@ impl App {
                 } else {
                     tr("Delivered", "已投递")
                 };
-                lines.push(
-                    Line::from(format!(
+                let id = text(&mail["message_id"]);
+                sections.push(Section::new(
+                    format!("{id}/sender"),
+                    format!(
                         "{sender} · {} · {receipt}",
                         conversation::time_label(mail["created_ms"].as_i64().unwrap_or_default())
-                    ))
-                    .fg(ACCENT),
+                    ),
+                    accent,
+                ));
+                sections.push(
+                    Section::new(
+                        format!("{id}/body"),
+                        visible(text(&mail["text"])),
+                        Style::new(),
+                    )
+                    .message(format!("#{} {sender}", mail["seq"])),
                 );
-                lines.extend(Text::from(visible(text(&mail["text"]))).lines);
             }
-            let history = Paragraph::new(lines).wrap(Wrap { trim: false });
-            let scroll = history
-                .line_count(rect.width)
-                .saturating_sub(rect.height as usize + self.direct.scroll as usize)
-                .min(u16::MAX as usize) as u16;
-            f.render_widget(history.scroll((scroll, 0)), rect);
+            f.render_widget(self.direct.reading.render(sections, rect), rect);
             return;
         }
         if self.personal_home() {
             for turn in self.personal.visible() {
-                lines.push(Line::from(tr("You", "你")).fg(ACCENT).bold());
-                lines.extend(Text::from(visible(text(&turn["text"]))).lines);
+                let id = text(&turn["request_id"]);
+                let seq = &turn["seq"];
+                let you = tr("You", "你");
+                sections.push(Section::new(format!("{id}/user"), you, accent.bold()));
+                sections.push(
+                    Section::new(
+                        format!("{id}/text"),
+                        visible(text(&turn["text"])),
+                        Style::new(),
+                    )
+                    .message(format!("#{seq} {you}")),
+                );
+                let mut logs = Vec::new();
                 for call in items(&turn["calls"]) {
                     let source = &call["source"];
                     let issuer = if call["state"] == "verified" {
@@ -363,47 +444,69 @@ impl App {
                     } else {
                         tr("Tool", "工具")
                     };
-                    lines.push(
-                        Line::from(format!(
-                            "{} · {} · {} {} · {}",
-                            issuer,
-                            text(&call["tool"]),
-                            visible(text(&source["project"])),
-                            requests::topic(text(&source["view"])),
-                            conversation::time_label(
-                                call["observed_ms"].as_i64().unwrap_or_default()
-                            )
-                        ))
-                        .fg(MUTED),
+                    logs.push(format!(
+                        "{} · {} · {} {} · {}",
+                        issuer,
+                        text(&call["tool"]),
+                        visible(text(&source["project"])),
+                        requests::topic(text(&source["view"])),
+                        conversation::time_label(call["observed_ms"].as_i64().unwrap_or_default())
+                    ));
+                }
+                if !logs.is_empty() {
+                    sections.push(
+                        Section::new(format!("{id}/log"), logs.join("\n"), muted)
+                            .foldable(format!("#{seq} {}", tr("Tool log", "工具日志"))),
                     );
                 }
                 if turn["business"].is_object() {
-                    lines.extend(Text::from(requests::receipt(&turn["business"])).lines);
+                    sections.push(
+                        Section::new(
+                            format!("{id}/receipt"),
+                            requests::receipt(&turn["business"]),
+                            Style::new(),
+                        )
+                        .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),
+                    );
                     if turn["business"]["resume_skipped"] == "chat_budget_exhausted" {
-                        lines.push(
-                            Line::from(tr(
+                        sections.push(Section::new(
+                            format!("{id}/budget"),
+                            tr(
                                 "Receipt saved · no follow-up turn left",
                                 "已保存回执 · 续答轮次已用完",
-                            ))
-                            .fg(GOLD),
-                        );
+                            ),
+                            Style::new().fg(GOLD),
+                        ));
                     }
                 }
-                for item in items(&turn["inquiry_answers"]) {
-                    lines.push(
-                        Line::from(format!(
+                for (i, item) in items(&turn["inquiry_answers"]).iter().enumerate() {
+                    let role = tr("Leader reply", "负责人答复");
+                    sections.push(Section::new(
+                        format!("{id}/leader/{i}"),
+                        format!(
                             "{} · {} · {} #{} · {}",
-                            tr("Leader reply", "负责人答复"),
+                            role,
                             visible(text(&item["project"])),
                             visible(text(&item["name"])),
                             text(&item["id"]),
                             item["observed_ms"]
-                        ))
-                        .fg(ACCENT),
+                        ),
+                        accent,
+                    ));
+                    sections.push(
+                        Section::new(
+                            format!("{id}/inquiry/{i}"),
+                            visible(text(&item["text"])),
+                            Style::new(),
+                        )
+                        .message(format!("#{seq} {role} {}", i + 1)),
                     );
-                    lines.extend(Text::from(visible(text(&item["text"]))).lines);
                 }
                 let label = match text(&turn["status"]) {
+                    "waiting" if turn["manager_consulting"] == true => tr(
+                        "Consulting manager · Esc to stop",
+                        "总经理拟案中 · Esc 中断",
+                    ),
                     "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
                     "queued" => tr(
                         "Received · queued · Esc to interrupt",
@@ -417,7 +520,7 @@ impl App {
                     _ if self.personal.secretary() => tr("Secretary", "秘书"),
                     _ => tr("Reply", "回复"),
                 };
-                lines.push(Line::from(label).fg(ACCENT).bold());
+                sections.push(Section::new(format!("{id}/status"), label, accent.bold()));
                 let value = turn["answer"]
                     .as_str()
                     .or_else(|| match turn["reason"].as_str() {
@@ -433,6 +536,10 @@ impl App {
                             "Question cancelled or unavailable. No answer sent.",
                             "宿主提问已取消或不可用，未发送答案。",
                         )),
+                        Some("lookup_no_progress_loop") => Some(tr(
+                            "Stopped repeated identical query with no new progress; existing result unchanged or missing filter/page.",
+                            "相同范围与参数的查询连续无进展，已停止重复循环；现有证据未变，如需更多信息请指明页码、筛选条件或范围。",
+                        )),
                         other => other,
                     })
                     .unwrap_or(if turn["status"] == "generating" {
@@ -440,9 +547,14 @@ impl App {
                     } else {
                         ""
                     });
-                lines.extend(Text::from(visible(value)).lines);
+                if !value.is_empty() {
+                    sections.push(
+                        Section::new(format!("{id}/reply"), visible(value), Style::new())
+                            .message(format!("#{seq} {}", tr("Reply", "答复"))),
+                    );
+                }
             }
-            if lines.is_empty() {
+            if sections.is_empty() {
                 let welcome = if self.personal.model.is_object() {
                     tr("What would you like to discuss?", "今天想聊什么？")
                 } else if !self.personal.secretary() {
@@ -453,14 +565,9 @@ impl App {
                         "请在配置中选择秘书模型",
                     )
                 };
-                lines.push(Line::from(welcome).fg(MUTED));
+                sections.push(Section::new("welcome".into(), welcome, muted));
             }
-            let history = Paragraph::new(lines).wrap(Wrap { trim: false });
-            let scroll = history
-                .line_count(rect.width)
-                .saturating_sub(rect.height as usize + self.personal.scroll as usize)
-                .min(u16::MAX as usize) as u16;
-            f.render_widget(history.scroll((scroll, 0)), rect);
+            f.render_widget(self.personal.reading.render(sections, rect), rect);
             return;
         }
         if self.room.messages.is_empty() && !self.nav.focus.is_object() {
@@ -474,23 +581,28 @@ impl App {
                     "查进度、交办目标或跟进待办",
                 )
             };
-            lines.push(Line::from(welcome).fg(ACCENT).bold());
-            lines.push(
-                Line::from(tr(
+            sections.push(Section::new("welcome".into(), welcome, accent.bold()));
+            sections.push(Section::new(
+                "examples".into(),
+                tr(
                     "/help Examples  /chat Message",
                     "/help 示例   /chat 共享消息",
-                ))
-                .fg(MUTED),
-            );
+                ),
+                muted,
+            ));
         }
-        for message in self
-            .room
-            .messages
-            .iter()
-            .rev()
-            .take(rect.height as usize)
-            .rev()
-        {
+        // Keep the live project view proportional to the visible tail.
+        // Paging up can address the entire loaded stream by message ID.
+        let start = if self.composer.reading.following() {
+            self.room
+                .messages
+                .len()
+                .saturating_sub(rect.height as usize)
+        } else {
+            0
+        };
+        for message in &self.room.messages[start..] {
+            let id = &message["message_id"];
             let body = &message["body"];
             let staffing = (message["kind"] == "staffing")
                 .then(|| format!("{} · /staff", staffing::summary(&body["need"])));
@@ -512,30 +624,31 @@ impl App {
                 "delivery" => tr("Delivery", "交付"),
                 _ => tr("Activity", "动态"),
             };
-            let mut header = vec![speaker.fg(ACCENT).bold()];
+            let mut header = speaker.to_owned();
             if let Some(name) = message["signature"]["display_name"].as_str() {
-                header.push(
-                    format!(
-                        "  {} #{}",
-                        visible(name),
-                        text(&message["signature"]["agent"])
-                    )
-                    .fg(MUTED),
-                );
+                header.push_str(&format!(
+                    "  {} #{}",
+                    visible(name),
+                    text(&message["signature"]["agent"])
+                ));
             }
             if self.project.is_empty() {
-                header.push(format!("  {}", text(&message["project"])).fg(GOLD));
+                header.push_str(&format!("  {}", visible(text(&message["project"]))));
             }
             if let Some(ms) = message["created_ms"].as_i64() {
-                header.push(format!("  {}", conversation::time_label(ms)).fg(MUTED));
+                header.push_str(&format!("  {}", conversation::time_label(ms)));
             }
-            lines.push(Line::from(header));
-            lines.extend(
-                Text::from(visible(
-                    value.unwrap_or(tr("Esc to inspect", "按 Esc 查看详情")),
-                ))
-                .lines,
+            sections.push(Section::new(format!("{id}/header"), header, accent.bold()));
+            let section = Section::new(
+                format!("{id}/body"),
+                visible(value.unwrap_or(tr("Esc to inspect", "按 Esc 查看详情"))),
+                Style::new(),
             );
+            let label = format!("#{id} {speaker}");
+            sections.push(match text(&message["kind"]) {
+                "receipt" | "log" | "run_log" | "report" => section.foldable(label),
+                _ => section.message(label),
+            });
         }
         // Keep a single-line summary, independent of the number and length
         // of goals. The full cards stay available without covering the reply.
@@ -544,32 +657,34 @@ impl App {
             .filter(|v| v["parent"].is_null())
             .count();
         if roots > 0 {
-            lines.push(
-                Line::from(format!(
+            sections.push(Section::new(
+                "goals".into(),
+                format!(
                     "{} {roots} · Ctrl+G {}",
                     tr("Goals", "目标"),
                     tr("Details", "详情")
-                ))
-                .fg(GOLD),
-            );
+                ),
+                Style::new().fg(GOLD),
+            ));
         }
         if let Some(card) = self.proposal_summary() {
-            lines.extend(
-                Text::from(visible(&card))
-                    .lines
-                    .into_iter()
-                    .map(|line| line.fg(ACCENT)),
+            sections.push(
+                Section::new("proposal".into(), visible(&card), accent)
+                    .message(tr("Proposal", "方案").into()),
             );
         }
         if !self.composer.live.is_empty() {
-            lines.push(Line::from(tr("Secretary · generating", "秘书 · 生成中")).fg(ACCENT));
-            lines.extend(Text::from(visible(&self.composer.live)).lines);
+            sections.push(Section::new(
+                "generating".into(),
+                tr("Secretary · generating", "秘书 · 生成中"),
+                accent,
+            ));
+            sections.push(Section::new(
+                "stream".into(),
+                visible(&self.composer.live),
+                Style::new(),
+            ));
         }
-        let history = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let scroll = history
-            .line_count(rect.width)
-            .saturating_sub(rect.height.into())
-            .min(u16::MAX as usize) as u16;
-        f.render_widget(history.scroll((scroll, 0)), rect);
+        f.render_widget(self.composer.reading.render(sections, rect), rect);
     }
 }

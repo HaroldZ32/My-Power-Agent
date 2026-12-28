@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 
 from goal_chat import integrated, PROJECT
-from model_meeting import MODULE
+from model_meeting import DEV, MODULE, QA
 from personal_tools import model_input, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import Lab, nonce
@@ -19,6 +19,67 @@ from intake_chat import git
 
 def orders(lab):
     return lab.work(PROJECT, action="delivery.list")["items"]
+
+
+def read_result(lab, api, tty, prompt, tool, **params):
+    """Require one non-approvable result and no write to the delivery ledger."""
+    saved = orders(lab)
+    observed = []
+    mark = "CHECKED-" + nonce()[:10]
+
+    def script(api, messages, names):
+        replies = [m["content"] for m in messages if m["role"] == "tool"]
+        if not replies:
+            return tool, dict(project=PROJECT, **params)
+        body = replies[-1]
+        if isinstance(body, list):
+            body = "".join(p["text"] for p in body)
+        observed.append(json.loads(body) if isinstance(body, str) else body)
+        return mark
+
+    api.script = script
+    send(api, tty, prompt)
+    tty.wait(mark, absent=("正在回复",), timeout=30)
+    api.script = proposed
+    assert not turns(lab)["pending"] and orders(lab) == saved
+    return observed[-1]
+
+
+def reassign_and_revoke(lab, api, tty, original):
+    did = original["id"]
+    send(api, tty, "撤销这张交付单的授权。", project=PROJECT, action="revoke", delivery=did)
+    req = pending(lab, tty)
+    tty.wait("撤销未发出步骤的授权")
+    tty.keys("n")
+    tty.wait("已拒绝", absent=("正在回复",))
+    assert orders(lab)[-1] == original
+    send(api, tty, "改派交付执行人给 #" + DEV, project=PROJECT, action="reassign", person=DEV, delivery=did)
+    stale = pending(lab, tty)
+    assert stale["effect"]["person"]["id"] == DEV
+    tty.wait("改派执行人并清除原授权")
+    lab.write(PROJECT, action="delivery.reassign", id=did, operation_id=original["operation_id"],
+              serial=original["serial"], executor=QA)
+    tty.keys("1", "Enter")
+    tty.wait("旧版已失效", also=(QA,), timeout=30)
+    fresh = pending(lab, tty)
+    assert fresh["id"] != stale["id"] and orders(lab)[-1]["executor"] == QA
+    assert fresh["effect"]["order"]["executor"] == QA
+    reassigned = approve(lab, api, tty, fresh)
+    assert reassigned["result"]["executor"] == DEV and reassigned["result"]["status"] == "WAITING_APPROVAL"
+    assert orders(lab)[-1]["authorization"] is None
+    send(api, tty, "撤销该交付单授权。", project=PROJECT, action="revoke", delivery=did)
+    req = pending(lab, tty)
+    assert approve(lab, api, tty, req)["result"]["status"] == "REVOKED"
+    revoked = orders(lab)[-1]
+    assert revoked["operation_id"] == original["operation_id"] and revoked["attempt"] == 0
+    lab.api("secretary", action="personal.decide", id=req["id"], revision=req["revision"], decision="approve")
+    assert orders(lab)[-1] == revoked
+    current = read_result(lab, api, tty, "上次改派的交付单现在如何？", "chat_follow",
+                          action="status", request=fresh["id"])
+    assert current["result"]["executor"] == DEV
+    assert current["live_status"]["current_delivery_state"] == "REVOKED"
+    assert current["live_status"]["current_delivery_serial"] == revoked["serial"]
+    assert current["current_state_changed"]
 
 
 def local(lab, api, tty):
@@ -51,6 +112,8 @@ def local(lab, api, tty):
     receipt = approve(lab, api, tty, req)
     result = receipt["result"]
     assert result["status"] == "SUCCEEDED" and result["method"] == "archive", result
+    assert result["archive_file"] == archive.name and result["full_path_in_local_receipt"] is True
+    assert str(lab.home) not in str(result)
     order, = orders(lab)
     assert order["id"] == result["delivery"] and order["source"]["revision"] == 2
     assert order["state"] == "SUCCEEDED" and order["attempt"] == 1
@@ -99,6 +162,8 @@ def local(lab, api, tty):
     assert pending_order["status"] == "WAITING_APPROVAL" and not original.exists() and not hidden.exists()
     stored = orders(lab)[1]
     assert stored["id"] == pending_order["delivery"] and stored["destination"] == str(hidden)
+    reassign_and_revoke(lab, api, tty, stored)
+    assert not hidden.exists()
     revised = lab.home / "replacement"
     send(api, tty, "把这单换到 " + str(revised), action="revise", method="directory", delivery=pending_order["delivery"])
     req = pending(lab, tty)
@@ -225,7 +290,8 @@ def stop_publication(lab, api, publication, scenario, actions, pause):
     posts = api.posts
     scenario.write_text(pause)
     with ThreadPoolExecutor(max_workers=1) as worker:
-        approval = worker.submit(lab.api, "secretary", decision="approve", **request)
+        approval = worker.submit(lab.api, "secretary", decision="approve",
+                                 review_id=publication["review_id"], **request)
         try:
             lab.until(lambda: dict(hit=actions().count(barrier) > before), lambda r: r["hit"], timeout=12)
             active, = orders(lab)
@@ -284,14 +350,34 @@ def exercise_github(lab, api, tty, pause):
     assert result["status"] == "FAILED" and result["step"] == "open_pr" and result["pushed"], result
     assert actions().count("push") == actions().count("open_pr") == 1
     order, = orders(lab)
-    scenario.write_text("lose-pr")
     send(api, tty, "只重试开 PR，别重复推送。", project=PROJECT, action="publish")
     publication = inspect()
     tty.wait("分支已推送")
     assert publication["effect"]["review"]["actions"] == ["open_pr"]
+    assert approve(lab, api, tty, publication)["result"]["status"] == "FAILED"
+    failed, = orders(lab)
+    assert actions().count("push") == 1 and actions().count("open_pr") == 2
+    send(api, tty, "重试这张明确失败的交付单。", project=PROJECT, action="retry")
+    pending(lab, tty)
+    tty.wait("立即重试已确认失败的步骤", also=("分支已推送", "open_pr"))
+    tty.keys("n")
+    tty.wait("已拒绝", absent=("正在回复",))
+    assert orders(lab) == [failed] and actions().count("open_pr") == 2
+    scenario.write_text("lose-pr")
+    send(api, tty, "重试交付单的失败步骤。", project=PROJECT, action="retry", delivery=failed["id"])
+    publication = pending(lab, tty)
+    assert publication["effect"]["review"]["actions"] == ["open_pr"]
     result = approve(lab, api, tty, publication)["result"]
     assert result["status"] == "UNCERTAIN" and result["pushed"], result
-    assert actions().count("push") == 1 and actions().count("open_pr") == 2
+    lost, = orders(lab)
+    assert lost["authorization"] == failed["authorization"] and lost["attempt"] == failed["attempt"] + 1
+    lab.api("secretary", action="personal.decide", id=publication["id"],
+            revision=publication["revision"], decision="approve")
+    for action, extra in (("retry", {}), ("publish", {}), ("reassign", {"person": DEV})):
+        blocked = read_result(lab, api, tty, "办理这张交付单的" + action, "chat_delivery",
+                              action=action, delivery=lost["id"], **extra)
+        assert blocked["reason"] == "reconcile_before_retry", blocked
+    assert actions().count("push") == 1 and actions().count("open_pr") == 3
     scenario.write_text("closed")
     send(api, tty, "只核实一下刚才是不是开成功了。", project=PROJECT, action="reconcile")
     req = pending(lab, tty)
@@ -302,7 +388,12 @@ def exercise_github(lab, api, tty, pause):
     assert verified["receipt"]["pull_request"]["number"] == 9 and verified["receipt"]["reconciled"]
     for key in ("id", "operation_id", "pr_operation_id", "pushed"):
         assert verified[key] == order[key]
-    assert actions().count("push") == 1 and actions().count("open_pr") == 2 and "unexpected" not in actions()
+    current = read_result(lab, api, tty, "刚才重试的交付结果如何？", "chat_follow",
+                          action="status", request=publication["id"])
+    assert current["result"]["status"] == "UNCERTAIN" and current["live_status"]["current_delivery_state"] == "SUCCEEDED"
+    assert read_result(lab, api, tty, "再重试一次交付。", "chat_delivery",
+                       action="retry", delivery=verified["id"])["reason"] == "closed_delivery"
+    assert actions().count("push") == 1 and actions().count("open_pr") == 3 and "unexpected" not in actions()
     assert not any(str(s) in str(api.prompts) for s in [lab.commit, lab.repo, "fixture/example", "mpa-loopback-fixture"])
     print("V9 loopback GitHub · forbidden, PR-only retry, unknown, reconcile · one push, one PR", api.posts, "Pi posts")
 

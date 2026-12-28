@@ -297,6 +297,34 @@ pub trait OrchestratorHooks: Send + Sync {
     }
     fn on_agent_fired<'a>(&'a self, agent_id: &'a str, project_name: &'a str)
         -> HookFuture<'a, ()>;
+    fn on_agent_stopped<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        self.on_agent_fired(agent_id, project_name)
+    }
+    /// Pin a live registry entry across the control plane's asynchronous checks.
+    /// Backends without an atomic checked detach must reject a reviewed stop.
+    fn review_host_stop(
+        &self,
+        _agent_id: &str,
+        _project: &str,
+        _session: &str,
+        _pid: i64,
+    ) -> Option<ReviewedHostStop> {
+        None
+    }
+    /// Remove the pinned entry synchronously. Only the returned cleanup may
+    /// run after nonce revocation, and it must never look up a host by ID.
+    fn detach_reviewed_stop<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _project: &'a str,
+        _review: ReviewedHostStop,
+    ) -> Option<HookFuture<'a, ()>> {
+        None
+    }
     fn on_agent_restarted<'a>(&'a self, agent_id: &'a str) -> HookFuture<'a, ()>;
     fn on_project_paused(&self, project_name: &str) -> Result<(), String>;
     fn on_project_resumed(&self, project_name: &str) -> Result<(), String>;
@@ -414,6 +442,23 @@ impl OrchestratorHooks for SkeletonOrchestratorHooks {
             self.append_log(
                 agent_id,
                 format!("fired agent {agent_id} from project {project_name}"),
+            );
+            Ok(())
+        })
+    }
+
+    fn on_agent_stopped<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if let Ok(mut guard) = self.running_hosts.write() {
+                guard.remove(agent_id);
+            }
+            self.append_log(
+                agent_id,
+                format!("stopped agent {agent_id} on project {project_name}"),
             );
             Ok(())
         })

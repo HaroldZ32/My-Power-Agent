@@ -734,7 +734,8 @@ impl Review<'_> {
             };
             let mut request = r.clone();
             request["input"] = json!({"action":"staffing","project":self.p.name,"expected_instance":self.uid,"step":"preview","plan":plan});
-            let view = super::super::handle(self.tx, self.service, &request)?.value;
+            let view =
+                super::super::preview_or_query_with_service(self.tx, self.service, &request)?;
             let mut op = request["input"].take();
             op["review_id"] = view["review_id"].clone();
             (op, view)

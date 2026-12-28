@@ -3,6 +3,8 @@ const CURRENT_WRITER: i64 = 54;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    // This optional table first appeared after the original writer 54.
+    db.execute_batch("DROP TABLE IF EXISTS secretary_deferred_drafts;").unwrap();
     if version < 54 {
         db.execute_batch("DROP TABLE chat_open_matters;").unwrap();
     }

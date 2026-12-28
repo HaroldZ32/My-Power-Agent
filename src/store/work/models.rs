@@ -153,6 +153,18 @@ pub(super) fn version(db: &Connection) -> Result<i64> {
     )
 }
 
+pub(in crate::store::work) fn lookup_profile(
+    db: &Connection,
+    id: &str,
+    revision: Option<i64>,
+) -> Result<Option<Profile>> {
+    lookup(db, id, revision)
+}
+
+pub(in crate::store::work) fn profile_references(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    references(db, id)
+}
+
 fn lookup(db: &Connection, id: &str, revision: Option<i64>) -> Result<Option<Profile>> {
     db.query_row("SELECT body FROM model_profiles WHERE id=?1 AND (?2 IS NULL OR revision=?2) ORDER BY revision DESC LIMIT 1",params![id,revision],|r|r.get(0)).optional()?.map(decode).transpose()
 }

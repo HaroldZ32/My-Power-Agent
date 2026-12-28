@@ -58,12 +58,23 @@ fn digest(r: &ImportRequest) -> String {
 }
 
 pub(super) fn available(db: &Connection, name: &str, location: &str) -> Result<()> {
+    available_except_snapshot(db, name, location, None)
+}
+
+pub(super) fn available_except_snapshot(
+    db: &Connection,
+    name: &str,
+    location: &str,
+    own_request: Option<&str>,
+) -> Result<()> {
     validate_project_name(name)?;
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM project_imports
         WHERE (name=?1 OR location=?2) AND state!='created')
-        OR EXISTS(SELECT 1 FROM snapshot_imports WHERE (name=?1 OR location=?2) AND state='pending')",
-        params![name, location],
+        OR EXISTS(SELECT 1 FROM snapshot_imports i WHERE (i.name=?1 OR i.location=?2) AND i.state='pending'
+          AND NOT EXISTS(SELECT 1 FROM snapshot_import_requests r
+                         WHERE r.name=?1 AND r.id=i.id AND r.request_id=?3))",
+        params![name, location, own_request],
         |r| r.get::<_, bool>(0),
     )? {
         return conflict("project_import_in_flight");

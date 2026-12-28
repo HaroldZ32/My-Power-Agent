@@ -6,10 +6,14 @@ use super::super::lookup::models_view::{
 };
 use super::*;
 
-#[derive(Deserialize, Default)]
+const SINGLE_BATCH_CAP: usize = 16;
+const MAX_STAFFING_REQUEST: usize = 64;
+
+#[derive(Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
 struct Input {
     mode: String,
+    standalone: bool,
     project: Option<String>,
     count: Option<usize>,
     names: Vec<String>,
@@ -37,20 +41,47 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Input {
+    fn manager_candidate(&self) -> bool {
+        // One seat can list several duties. Match a whole duty, never the
+        // "总经理" substring of a different job such as "总经理助理".
+        self.position.iter().chain(&self.positions).any(|role| {
+            people::fold(role)
+                .replace("兼任", "兼")
+                .replace("并任", "兼")
+                .replace("以及", "及")
+                .replace(" and ", "&")
+                .split([
+                    '、', ',', ';', '/', '|', '+', '&', '·', '兼', '和', '及', '与', '暨', '跟',
+                    '(', ')',
+                ])
+                .any(|part| {
+                    matches!(
+                        part.trim(),
+                        "总经理"
+                            | "总经理候选人"
+                            | "总经理候选"
+                            | "general manager"
+                            | "general manager candidate"
+                    )
+                })
+        })
+    }
+
     fn count(&self) -> Result<usize> {
         let n = self
             .count
             .unwrap_or_else(|| (self.names.len() + self.people.len()).max(1));
-        if !(1..=8).contains(&n)
+        if !(1..=MAX_STAFFING_REQUEST).contains(&n)
             || self.names.len() + self.people.len() > n
             || !matches!(self.mode.as_str(), "hire" | "transfer" | "fill" | "mixed")
             || self.mode == "mixed" && (self.people.is_empty() || self.people.len() >= n)
             || !self.positions.is_empty() && (self.positions.len() != n || self.position.is_some())
             || self.mode == "hire" && !self.people.is_empty()
             || self.mode == "transfer" && !self.names.is_empty()
+            || self.standalone && self.project.is_some()
             || self.project.is_none()
                 && (self.mode != "hire" || self.leader.is_some() || self.group.is_some())
-            || self.exclude.len() > 32
+            || self.exclude.len() > 64
             || self
                 .names
                 .iter()
@@ -58,7 +89,6 @@ impl Input {
                 .chain(&self.exclude)
                 .chain(self.position.iter())
                 .chain(&self.positions)
-                .chain(self.group.iter())
                 .chain(self.leader.iter())
                 .chain(self.account.iter())
                 .chain(self.candidate_ref.iter())
@@ -69,7 +99,12 @@ impl Input {
                 .candidate_ref
                 .as_deref()
                 .is_some_and(|r| !r.starts_with("cand-"))
-            || self.group.as_ref().is_some_and(|s| s.chars().count() > 64)
+            || self.group.as_ref().is_some_and(|s| {
+                s.trim().is_empty()
+                    || s != s.trim()
+                    || s.chars().count() > 256
+                    || s.chars().any(people::unsafe_char)
+            })
             || self
                 .harness
                 .as_ref()
@@ -180,6 +215,11 @@ impl Profiles<'_> {
                 let Some(sel) = seat.model.as_deref() else {
                     continue;
                 };
+                if let Some(ref eff) = x.effort {
+                    if models::effort(&seat.harness, Some(sel), &json!(eff)).is_err() {
+                        continue;
+                    }
+                }
                 let prov = sel.split_once('/').map(|(p, _)| p);
                 let bare = sel.split_once('/').map(|(_, id)| id);
                 let Some(t) = match_tier(want_model, prov, bare, None, sel) else {
@@ -195,6 +235,32 @@ impl Profiles<'_> {
             return Ok(Err(Preview::Unavailable("no_compatible_profile")));
         }
         let best_tier = candidates.iter().map(|(t, _)| *t).min().unwrap_or(0);
+        if best_tier == 4 {
+            let distinct_models: BTreeSet<&str> = candidates
+                .iter()
+                .filter(|(t, _)| *t == 4)
+                .filter_map(|(_, v)| v["model"].as_str())
+                .collect();
+            if distinct_models.len() > 1 {
+                let choices = candidates
+                    .iter()
+                    .filter(|(t, _)| *t == 4)
+                    .map(|(_, v)| {
+                        format!(
+                            "{} · {} · {} · {}",
+                            v["profile_id"].as_str().unwrap_or_default(),
+                            alias(self.env, v).unwrap_or_default(),
+                            v["harness"].as_str().unwrap_or_default(),
+                            v["model"].as_str().unwrap_or("default")
+                        )
+                    })
+                    .collect();
+                return Ok(Err(clarify(
+                    "Multiple profiles matched; please choose the exact profile · 匹配到多个模型实例，请明确选择",
+                    choices,
+                )?));
+            }
+        }
         let mut candidates: Vec<Value> = candidates
             .into_iter()
             .filter(|(t, _)| *t == best_tier)
@@ -224,26 +290,31 @@ impl Profiles<'_> {
             .iter()
             .take_while(|other| preferred(other).0 == rank)
             .collect();
-        if options
-            .iter()
-            .any(|other| other["source_ref"] != p["source_ref"] || other["harness"] != p["harness"])
-        {
+        let source_conflict = options.iter().any(|other| {
+            other["source_ref"] != p["source_ref"] || other["harness"] != p["harness"]
+        });
+        let effort_conflict =
+            x.effort.is_none() && options.iter().any(|other| other["effort"] != p["effort"]);
+        if source_conflict || effort_conflict {
             let choices = options
                 .into_iter()
                 .map(|v| {
                     format!(
-                        "{} · {} · {} · {}",
+                        "{} · {} · {} · {} · {}",
                         v["profile_id"].as_str().unwrap_or_default(),
                         alias(self.env, v).unwrap_or_default(),
                         v["harness"].as_str().unwrap_or_default(),
-                        v["model"].as_str().unwrap_or("default")
+                        v["model"].as_str().unwrap_or("default"),
+                        v["effort"].as_str().unwrap_or("default effort"),
                     )
                 })
                 .collect();
-            return Ok(Err(clarify(
-                "Which billing source? · 请选用哪个账号和模型实例",
-                choices,
-            )?));
+            let prompt = if source_conflict {
+                "Which billing source? · 请选用哪个账号和模型实例"
+            } else {
+                "Which effort profile? · 请选用哪个档位的模型实例"
+            };
+            return Ok(Err(clarify(prompt, choices)?));
         }
         Ok(Ok(
             json!({"binding":binding(p),"harness":p["harness"],"model":p["model"],"effort":p["effort"],
@@ -268,20 +339,119 @@ impl Profiles<'_> {
 }
 
 fn matches_person(row: &Value, value: &str) -> bool {
-    row["id"] == value
+    let trimmed = value.trim();
+    row["identity"].as_str() == Some(trimmed)
+        || row["id"] == trimmed.trim_start_matches('#')
         || row["display_name"]
             .as_str()
-            .is_some_and(|s| people::fold(s) == people::fold(value))
+            .is_some_and(|s| people::fold(s) == people::fold(trimmed))
 }
 
 fn choose_existing(
+    turn: &Value,
     input: &Input,
     rows: &[Value],
     count: usize,
-) -> Result<std::result::Result<Vec<Value>, Preview>> {
+) -> PlanCheck<(Vec<Value>, Vec<Value>)> {
+    let recent_refs = turn["recent_references"]["people"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let saved_digests = turn["reference_name_digests"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut picked = vec![];
+    let mut ref_diffs = vec![];
     for name in &input.people {
-        let matches: Vec<_> = rows.iter().filter(|r| matches_person(r, name)).collect();
+        let trimmed = name.trim();
+        let matches: Vec<&Value> = if let Some(ord) =
+            crate::store::work::personal::parse_display_ordinal(trimmed)
+        {
+            if recent_refs.is_empty() {
+                return Ok(Err(Preview::Unavailable("no_displayed_person_reference")));
+            }
+            let Some(ref_entry) = recent_refs
+                .iter()
+                .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
+            else {
+                return Ok(Err(Preview::Unavailable("ordinal_not_displayed")));
+            };
+            if ref_entry["ambiguous_order"] == true {
+                let ambig: Vec<&Value> = recent_refs
+                    .iter()
+                    .filter(|r| r["ambiguous_order"] == true)
+                    .filter_map(|r| {
+                        let ident = r["identity"].as_str()?;
+                        rows.iter().find(|p| p["identity"].as_str() == Some(ident))
+                    })
+                    .collect();
+                if ambig.len() > 1 {
+                    let choices = ambig
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} #{} · {} · {}",
+                                p["display_name"].as_str().unwrap_or_default(),
+                                p["id"].as_str().unwrap_or_default(),
+                                p["role"].as_str().unwrap_or_default(),
+                                p["availability"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect();
+                    return Ok(Err(clarify("Which person? · 请选择同名人员", choices)?));
+                }
+                return Ok(Err(Preview::Unavailable("ambiguous_displayed_person")));
+            }
+            let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
+            let found: Vec<&Value> = rows
+                .iter()
+                .filter(|r| r["identity"].as_str() == Some(want_ident))
+                .collect();
+            if found.is_empty() {
+                return Ok(Err(Preview::Unavailable("person_identity_changed")));
+            }
+            found
+        } else {
+            let direct: Vec<&Value> = rows.iter().filter(|r| matches_person(r, trimmed)).collect();
+            if !direct.is_empty() {
+                if direct.len() == 1
+                    && trimmed != direct[0]["id"].as_str().unwrap_or_default()
+                    && trimmed.trim_start_matches('#')
+                        != direct[0]["id"].as_str().unwrap_or_default()
+                    && Some(trimmed) != direct[0]["identity"].as_str()
+                {
+                    let want_digest = sha256_hex(&people::fold(trimmed));
+                    let rehired_collision = saved_digests.iter().any(|d| {
+                        d["name_digest"].as_str() == Some(want_digest.as_str())
+                            && d["identity"] != direct[0]["identity"]
+                            && recent_refs.iter().any(|r| {
+                                r["identity"] == d["identity"] && r["identity_replaced"] == true
+                            })
+                    });
+                    if rehired_collision {
+                        return Ok(Err(Preview::Unavailable(
+                            "person_left_project_homonym_rehired",
+                        )));
+                    }
+                }
+                direct
+            } else {
+                let want_digest = sha256_hex(&people::fold(trimmed));
+                let renamed_idents: Vec<&str> = saved_digests
+                    .iter()
+                    .filter(|d| d["name_digest"].as_str() == Some(want_digest.as_str()))
+                    .filter_map(|d| d["identity"].as_str())
+                    .collect();
+                rows.iter()
+                    .filter(|r| {
+                        r["identity"]
+                            .as_str()
+                            .is_some_and(|id| renamed_idents.contains(&id))
+                    })
+                    .collect()
+            }
+        };
         if matches.len() > 1 {
             let choices = matches
                 .iter()
@@ -300,12 +470,31 @@ fn choose_existing(
         let Some(p) = matches.first().copied() else {
             return Ok(Err(Preview::Unavailable("person_not_found")));
         };
+        if p["reason"] == "already_on_team" {
+            return Ok(Err(Preview::Unavailable("candidate_already_on_team")));
+        }
+        if p["active"].as_i64().unwrap_or(0) != 0 {
+            return Ok(Err(Preview::Unavailable("candidate_now_busy")));
+        }
         if p["eligible"] != true
-            || p["active"] != 0
             || input.exclude.iter().any(|e| matches_person(p, e))
             || picked.iter().any(|a: &Value| a["id"] == p["id"])
         {
             return Ok(Err(Preview::Unavailable("selected_person_unavailable")));
+        }
+        if let Some(ref_entry) = recent_refs
+            .iter()
+            .find(|r| r["identity"] == p["identity"] || r["id"] == p["id"])
+        {
+            if ref_entry["renamed"] == true || ref_entry["appointment_changed"] == true {
+                ref_diffs.push(json!({
+                    "id": p["id"],
+                    "identity": p["identity"],
+                    "current_name": p["display_name"],
+                    "renamed": ref_entry["renamed"] == true,
+                    "appointment_changed": ref_entry["appointment_changed"] == true,
+                }));
+            }
         }
         picked.push(p.clone())
     }
@@ -338,33 +527,144 @@ fn choose_existing(
             )?));
         }
     }
-    Ok(Ok(picked))
+    Ok(Ok((picked, ref_diffs)))
 }
 
-fn group(db: &Connection, project: &Value, name: &str) -> Result<Value> {
+fn group(
+    db: &Connection,
+    project: &Value,
+    raw_name: &str,
+) -> Result<std::result::Result<Value, Preview>> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return invalid("invalid_group_name");
+    }
     let state = groups::query(
         db,
         &json!({"action":"groups.list","project":project["project"],"instance":project["instance"]}),
     )?;
-    let rows: Vec<_> = entries(&state["groups"])
+    let all = entries(&state["groups"]);
+    let looks_gid = |s: &str| {
+        s.strip_prefix("G-")
+            .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    let folded = people::fold(trimmed);
+    let has_exact_live_name = all.iter().any(|v| {
+        v["archived"] == false
+            && v["name"]
+                .as_str()
+                .is_some_and(|s| people::fold(s) == folded)
+    });
+    let exact_id = if all.iter().any(|g| g["group_id"].as_str() == Some(trimmed)) {
+        Some(trimmed)
+    } else if !has_exact_live_name {
+        trimmed
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
+            })
+            .map(str::trim)
+            .find(|tok| looks_gid(tok) && all.iter().any(|g| g["group_id"].as_str() == Some(*tok)))
+    } else {
+        None
+    };
+    if let Some(gid) = exact_id {
+        let found = all
+            .iter()
+            .find(|g| g["group_id"].as_str() == Some(gid))
+            .ok_or_else(|| Error::NotFound("group_not_found".into()))?;
+        if found["archived"] == true {
+            return Ok(Err(Preview::Unavailable("inactive_group")));
+        }
+        return Ok(Ok(json!({
+            "name": found["name"],
+            "id": found["group_id"],
+            "version": state["version"],
+        })));
+    }
+    if looks_gid(trimmed) {
+        return Ok(Err(Preview::Unavailable("group_not_found")));
+    }
+    if trimmed.chars().count() > 64 {
+        return invalid("invalid_staffing_constraints");
+    }
+    let rows: Vec<_> = all
         .iter()
         .filter(|v| {
             v["archived"] == false
                 && v["name"]
                     .as_str()
-                    .is_some_and(|s| people::fold(s) == people::fold(name))
+                    .is_some_and(|s| people::fold(s) == people::fold(trimmed))
         })
         .collect();
     if rows.len() > 1 {
-        return conflict("ambiguous_group");
+        let choices = rows
+            .iter()
+            .map(|g| {
+                format!(
+                    "{} · {} ({} members, {} orders · {} 人 / {} 单)",
+                    g["group_id"].as_str().unwrap_or_default(),
+                    g["name"].as_str().unwrap_or_default(),
+                    g["members"].as_u64().unwrap_or(0),
+                    g["orders"].as_u64().unwrap_or(0),
+                    g["members"].as_u64().unwrap_or(0),
+                    g["orders"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        return Ok(Err(clarify(
+            "Which group? · 存在同名小组，请选择要加入的小组",
+            choices,
+        )?));
     }
-    Ok(json!({"name":name,"id":rows.first().map(|g|&g["group_id"]),"version":state["version"]}))
+    Ok(Ok(json!({
+        "name": rows.first().and_then(|g| g["name"].as_str()).unwrap_or(trimmed),
+        "id": rows.first().map(|g| &g["group_id"]),
+        "version": state["version"],
+    })))
+}
+
+// When no position was supplied, a mention can contextualize a question,
+// but cannot decide whom the human wants to hire or appoint.
+fn mentions_manager(turn: &Value) -> bool {
+    [
+        &turn["prompt"],
+        &turn["text"],
+        &turn["continuation"]["change"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .any(|text| {
+        let text = people::fold(text);
+        text.contains("总经理") || text.contains("general manager")
+    })
 }
 
 fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, Preview>> {
     let db = call.db;
-    let mut targets = call.targets()?;
-    if targets.len() > 1 {
+    let mut targets = if call.args["project"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        && input.project.is_some()
+    {
+        let cont_proj = input.project.as_deref().unwrap_or_default();
+        match db
+            .query_row(
+                "SELECT uid FROM project_instances WHERE project=?1",
+                [cont_proj],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(uid) => vec![json!({"project": cont_proj, "instance": uid})],
+            None => Vec::new(),
+        }
+    } else {
+        call.targets()?
+    };
+    if lookup::needs_project_clarification(&targets) {
         let choices = targets
             .iter()
             .map(|v| v["project"].clone())
@@ -413,15 +713,22 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         target["keep"] = json!(active);
     } else if input.leader.is_none() {
         let mut choices = vec!["First addition leads · 由本批第一人兼任，不增员".to_owned()];
-        for id in b.seats.keys().take(6) {
+        for id in b.seats.keys() {
             let contact = address::person(db, id)?;
             choices.push(format!("{} #{id} · 由现有成员负责", contact.name))
         }
         choices.push("Separate plan · 先不办理，另选负责人".into());
-        return Ok(Err(clarify(
-            "Leader required · 项目尚无负责人，请选择职责安排",
-            choices,
-        )?));
+        let question = if input.position.is_none()
+            && input.positions.is_empty()
+            && mentions_manager(call.turn)
+            && director::appointment(db)?["agent"].is_null()
+        {
+            choices.push("Hire one standalone candidate first · 先单独招聘一位总经理候选人，不入项目、不任命".into());
+            "Project Leader required · 项目尚无负责人。总经理不占项目席位，新候选人须先单独入职、另行任命。请选择职责安排"
+        } else {
+            "Leader required · 项目尚无负责人，请选择职责安排"
+        };
+        return Ok(Err(clarify(question, choices)?));
     } else if let Some(leader) = input
         .leader
         .as_ref()
@@ -452,7 +759,10 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         target["appoint"] = json!(existing);
     }
     if let Some(name) = input.group.as_deref() {
-        target["group"] = group(db, &target, name)?
+        target["group"] = match group(db, &target, name)? {
+            Ok(g) => g,
+            Err(stop) => return Ok(Err(stop)),
+        };
     }
     Ok(Ok(target))
 }
@@ -548,6 +858,7 @@ struct DiscoveredOption {
 
 struct DiscoveryScan {
     options: Vec<DiscoveredOption>,
+    raw_options: Vec<DiscoveredOption>,
     any_incomplete: bool,
     first_reason: Option<&'static str>,
     effort_rejected: usize,
@@ -555,6 +866,7 @@ struct DiscoveryScan {
 
 fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<DiscoveryScan> {
     let mut options = Vec::new();
+    let mut raw_options = Vec::new();
     let mut any_incomplete = false;
     let mut first_reason: Option<&'static str> = None;
     let mut effort_rejected = 0usize;
@@ -631,13 +943,8 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
             if selection.is_empty() {
                 continue;
             }
-            let effort_cap = m["effort"].clone();
-            if check_effort(h, input.effort.as_deref(), &effort_cap) == EffortCheck::Unsupported {
-                effort_rejected += 1;
-                continue;
-            }
             let cref = candidate_ref(session, h, source_ref, selection, input.effort.as_deref());
-            options.push(DiscoveredOption {
+            let raw_opt = DiscoveredOption {
                 candidate_ref: cref,
                 harness: h.to_owned(),
                 account: account.to_owned(),
@@ -647,11 +954,25 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
                 display_name: m["display_name"].as_str().map(str::to_owned),
                 selection: selection.to_owned(),
                 current: m["current"] == true,
-            });
+            };
+            raw_options.push(raw_opt.clone());
+            let effort_cap = m["effort"].clone();
+            if let Some(ref eff) = input.effort {
+                if models::effort(h, Some(selection), &json!(eff)).is_err() {
+                    effort_rejected += 1;
+                    continue;
+                }
+            }
+            if check_effort(h, input.effort.as_deref(), &effort_cap) == EffortCheck::Unsupported {
+                effort_rejected += 1;
+                continue;
+            }
+            options.push(raw_opt);
         }
     }
     Ok(DiscoveryScan {
         options,
+        raw_options,
         any_incomplete,
         first_reason,
         effort_rejected,
@@ -688,13 +1009,9 @@ fn clarify_model_choices(
         .collect();
     ranked.sort_by_key(|(not_mentioned, not_current, i, _)| (*not_mentioned, *not_current, *i));
     let mut choices = Vec::new();
-    let mut choice_options = Vec::new();
-    let mut canonical = Vec::new();
+    let mut all_choice_options = Vec::new();
     let mut seen_labels = BTreeSet::new();
     for (not_mentioned, _, _, o) in ranked {
-        if choices.len() >= 8 {
-            break;
-        }
         let mentioned = !not_mentioned;
         let mut label = format!("{} · {} · {}", o.selection, o.harness, o.account);
         if let Some(eff) = requested_effort {
@@ -707,14 +1024,7 @@ fn clarify_model_choices(
             continue;
         }
         let ordinal = choices.len() + 1;
-        canonical.push(json!([
-            ordinal,
-            o.candidate_ref,
-            o.harness,
-            o.account,
-            o.selection
-        ]));
-        choice_options.push(json!({
+        all_choice_options.push(json!({
             "ordinal": ordinal,
             "candidate_ref": o.candidate_ref,
             "harness": o.harness,
@@ -729,24 +1039,15 @@ fn clarify_model_choices(
     if choices.is_empty() {
         return Ok(Preview::Unavailable("no_compatible_profile"));
     }
-    let nonce = mint_random_hex(6)?;
-    let list_version = format!(
-        "ml-{}",
-        &sha256_hex(&json!([session, turn_id, nonce, canonical]).to_string())[..12]
-    );
     let question = if refreshed {
         "Model list changed; please choose from the refreshed options · 原选项列表已变化，请从最新可选模型中选择"
     } else {
         "Choose a model before reviewing the full staffing plan · 请选择模型（确定后再核对完整招聘方案）"
     };
-    Ok(Preview::Clarify(json!({
-        "question": question,
-        "choices": choices,
-        "choice_options": choice_options,
-        "list_version": list_version,
-        "multiple": false,
-        "allow_text": true,
-    })))
+    let mut q = super::super::build_paged_question(question, choices, None, 0, true)?;
+    q["allow_text"] = json!(true);
+    super::super::attach_paged_choice_options(&mut q, all_choice_options, 0, session, turn_id)?;
+    Ok(Preview::Clarify(q))
 }
 
 fn find_matching_saved_profile(
@@ -953,11 +1254,123 @@ fn revalidate_executing_profiles(
     Ok(Ok(verified))
 }
 
+fn split_staffing_batch(raw: Input, requested_total: usize) -> (Input, usize, Option<Value>) {
+    if requested_total <= SINGLE_BATCH_CAP {
+        return (raw, requested_total, None);
+    }
+    let n = SINGLE_BATCH_CAP;
+    let max_existing = if raw.mode == "mixed" && raw.leader.as_deref() == Some("first_hire") {
+        n - 1
+    } else {
+        n
+    };
+    let take_people = raw.people.len().min(max_existing);
+    let rem_people = raw.people[take_people..].to_vec();
+    let hire_slots = n - take_people;
+    let take_names = raw.names.len().min(hire_slots);
+    let rem_names = raw.names[take_names..].to_vec();
+    let (batch_positions, rem_positions) = if raw.positions.is_empty() {
+        (Vec::new(), Vec::new())
+    } else if raw.mode == "mixed" {
+        let total_people = raw.people.len().min(raw.positions.len());
+        let transfer_pos = &raw.positions[..total_people];
+        let hire_pos = &raw.positions[total_people..];
+        let take_hire_pos = hire_slots.min(hire_pos.len());
+        let mut bp = transfer_pos[..take_people.min(transfer_pos.len())].to_vec();
+        bp.extend_from_slice(&hire_pos[..take_hire_pos]);
+        let mut rp = transfer_pos[take_people.min(transfer_pos.len())..].to_vec();
+        rp.extend_from_slice(&hire_pos[take_hire_pos..]);
+        (bp, rp)
+    } else {
+        (raw.positions[..n].to_vec(), raw.positions[n..].to_vec())
+    };
+    let batch_mode = if raw.mode == "mixed" {
+        if take_people == 0 {
+            "hire".to_owned()
+        } else if take_people == n {
+            "transfer".to_owned()
+        } else {
+            "mixed".to_owned()
+        }
+    } else {
+        raw.mode.clone()
+    };
+    let rem_count = requested_total - n;
+    let rem_mode = if raw.mode == "mixed" {
+        if rem_people.is_empty() {
+            "hire"
+        } else if rem_people.len() == rem_count {
+            "transfer"
+        } else {
+            "mixed"
+        }
+    } else {
+        raw.mode.as_str()
+    };
+    let mut split = json!({
+        "requested_total": requested_total,
+        "current_batch": n,
+        "remaining_count": rem_count,
+        "batch_index": 1,
+        "total_batches": requested_total.div_ceil(SINGLE_BATCH_CAP),
+        "remaining_plan": {
+            "mode": rem_mode,
+            "project": raw.project,
+            "count": rem_count,
+            "people": rem_people,
+            "exclude": raw.exclude.clone(),
+            "names": rem_names,
+            "positions": rem_positions,
+            "position": raw.position,
+            "harness": raw.harness,
+            "profile": raw.profile,
+            "model": raw.model,
+            "effort": raw.effort,
+            "account": raw.account,
+            "candidate_ref": raw.candidate_ref.clone(),
+            "group": raw.group,
+        }
+    });
+    if raw.standalone {
+        split["remaining_plan"]["standalone"] = json!(true);
+    }
+    let batch_input = Input {
+        mode: batch_mode,
+        count: Some(n),
+        people: raw.people[..take_people].to_vec(),
+        names: raw.names[..take_names].to_vec(),
+        positions: batch_positions,
+        ..raw
+    };
+    (batch_input, n, Some(split))
+}
+
 pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Preview> {
     let db = call.db;
-    let input: Input = serde_json::from_value(call.args.clone())
+    let mut raw_input: Input = serde_json::from_value(call.args.clone())
         .map_err(|_| Error::Request("invalid_staffing_fields".into()))?;
-    let n = input.count()?;
+    if !raw_input.standalone
+        && raw_input.project.is_none()
+        && (call.turn["continuation"]["tool"] == "chat_import"
+            || (call.turn["continuation"]["tool"] == "chat_project"
+                && call.turn["continuation"]["result"]["action"] == "create"))
+        && call.turn["continuation"]["state"] == "done"
+    {
+        if let Some(imp_proj) = call.turn["continuation"]["result"]["project"].as_str() {
+            raw_input.project = Some(imp_proj.to_owned());
+        }
+    }
+    if raw_input.choice_list_version.is_some()
+        && raw_input.candidate_ref.is_none()
+        && !raw_input.choose_model
+    {
+        return invalid("candidate_ref_required_for_choice_list_version");
+    }
+    let requested_total = raw_input.count()?;
+    if raw_input.project.is_some() && raw_input.manager_candidate() {
+        return Ok(Preview::Unavailable("manager_requires_standalone_hire"));
+    }
+    let (input, n, mut batch_split) = split_staffing_batch(raw_input, requested_total);
     let mut target = Value::Null;
     let mut query = json!({});
     if input.project.is_some() {
@@ -965,6 +1378,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             Ok(p) => p,
             Err(choice) => return Ok(choice),
         };
+        if let Some(ref mut sp) = batch_split {
+            sp["remaining_plan"]["project"] = target["project"].clone();
+        }
         if prior["state"] == "executing"
             && prior["effect"]["target"]["instance"] != target["instance"]
         {
@@ -1000,7 +1416,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         .filter(|p| p["planned"] != true)
         .cloned()
         .collect::<Vec<_>>();
-    let existing = match choose_existing(&input, &candidates, n)? {
+    let (existing, transfer_ref_diffs) = match choose_existing(call.turn, &input, &candidates, n)? {
         Ok(v) => v,
         Err(choice) => return Ok(choice),
     };
@@ -1058,7 +1474,27 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     {
         let identity = field(&call.turn["to"], "identity")?;
         let stale_list = if let Some(want_lv) = input.choice_list_version.as_deref() {
-            matters::is_list_version_stale(db, identity, "chat_staffing", proj_uid, want_lv)?
+            if let Some(want_ref) = input.candidate_ref.as_deref() {
+                !matters::choice_list_contains_candidate(
+                    db,
+                    call.session(),
+                    identity,
+                    "chat_staffing",
+                    proj_uid,
+                    want_lv,
+                    want_ref,
+                    input.effort.as_deref(),
+                )?
+            } else {
+                matters::is_list_version_stale(
+                    db,
+                    call.session(),
+                    identity,
+                    "chat_staffing",
+                    proj_uid,
+                    want_lv,
+                )?
+            }
         } else {
             false
         };
@@ -1218,6 +1654,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         ));
                     }
                     let q = input.model.as_deref().unwrap_or_default();
+                    let raw_tier4_sels: BTreeSet<&str> = scan
+                        .raw_options
+                        .iter()
+                        .filter_map(|o| {
+                            match_tier(
+                                q,
+                                o.provider.as_deref(),
+                                o.id.as_deref(),
+                                o.display_name.as_deref(),
+                                &o.selection,
+                            )
+                            .and_then(|t| (t == 4).then_some(o.selection.as_str()))
+                        })
+                        .collect();
                     let mut matched: Vec<(u8, &DiscoveredOption)> = scan
                         .options
                         .iter()
@@ -1232,6 +1682,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             .map(|t| (t, o))
                         })
                         .collect();
+                    let tier4_sels: BTreeSet<&str> = matched
+                        .iter()
+                        .filter(|(t, _)| *t == 4)
+                        .map(|(_, o)| o.selection.as_str())
+                        .collect();
                     let best_t = matched.iter().map(|(t, _)| *t).min();
                     matched.retain(|(t, _)| Some(*t) == best_t);
                     if matched.is_empty() {
@@ -1243,7 +1698,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         }
                         return Ok(Preview::Unavailable("no_compatible_profile"));
                     }
-                    if matched.len() > 1 {
+                    let distinct_matched: BTreeSet<&str> =
+                        matched.iter().map(|(_, o)| o.selection.as_str()).collect();
+                    if matched.len() > 1
+                        || distinct_matched.len() > 1
+                        || (best_t == Some(4) && (tier4_sels.len() > 1 || raw_tier4_sels.len() > 1))
+                    {
                         let opts: Vec<DiscoveredOption> =
                             matched.into_iter().map(|(_, o)| o.clone()).collect();
                         return clarify_model_choices(
@@ -1316,8 +1776,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
     let mut effect = json!({"kind":"staffing","mode":input.mode,"target":target,"people":people,"exclude":input.exclude,
         "create":n-existing.len(),"transfer":existing.len(),"runs":0,"amount":null});
+    if let Some(split) = batch_split {
+        effect["batch_split"] = split;
+    }
     if !create_profiles.is_empty() {
         effect["create_profiles"] = json!(create_profiles);
+    }
+    if !transfer_ref_diffs.is_empty() {
+        effect["reference_diffs"] = json!(transfer_ref_diffs);
     }
     Ok(Preview::Plan(effect))
 }
@@ -1489,6 +1955,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         return conflict("unexpected_issuance");
     }
     let mut result = json!({"kind":"staffing","people":people,"created":e["create"],"transferred":e["transfer"],"joined":0});
+    if !e["batch_split"].is_null() {
+        result["batch_split"] = e["batch_split"].clone();
+    }
     if !created_profiles.is_empty() {
         result["profiles_created"] = json!(created_profiles);
     }
@@ -1581,6 +2050,101 @@ mod tests {
             panic!("expected one usable seat")
         };
         found
+    }
+
+    #[test]
+    fn standalone_candidate_never_inherits_a_project_or_a_leader_seat() {
+        let mut s = revised();
+        s.execute_control(ControlCommand::CreateProject {
+            name: "alpha".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        for tool in ["chat_project", "chat_import"] {
+            let turn = json!({"text":"先招一位总经理，然后招项目团队", "continuation":{
+                "tool":tool,"state":"done","result":{"project":"alpha","action":"create"}
+            }});
+            let check = |args: Value| {
+                let call = Call {
+                    db: &s.db,
+                    turn: &turn,
+                    args: &args,
+                    tool: "chat_staffing",
+                    id: "probe".into(),
+                };
+                preview(
+                    &call,
+                    &json!({"installed":["pi"],"sources":[]}),
+                    &Value::Null,
+                )
+            };
+            let Preview::Plan(candidate) =
+                check(json!({"mode":"hire","standalone":true,"harness":"pi","position":"总经理"}))
+                    .unwrap()
+            else {
+                panic!("standalone candidate must be reviewable");
+            };
+            assert!(candidate["target"].is_null());
+            assert_eq!(candidate["people"][0]["role"], "person");
+            assert_eq!(candidate["create"], 1);
+            for added in [
+                json!({"project":"alpha"}),
+                json!({"group":"Support"}),
+                json!({"leader":"first"}),
+                json!({"mode":"transfer"}),
+            ] {
+                let mut args = json!({"mode":"hire","standalone":true});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(added.as_object().unwrap().clone());
+                assert!(check(args).is_err());
+            }
+            for args in [
+                json!({"mode":"hire","position":"总经理"}),
+                json!({"mode":"hire","leader":"first","position":"项目负责人、总经理候选人"}),
+                json!({"mode":"hire","leader":"first","position":"项目负责人和总经理候选人"}),
+                json!({"mode":"hire","leader":"first","position":"总经理候选人以及项目负责人"}),
+                json!({"mode":"hire","leader":"first","positions":["项目经理及总经理候选人"]}),
+                json!({"mode":"hire","leader":"first","positions":["总经理 与 项目经理"]}),
+                json!({"mode":"hire","leader":"first","positions":["总经理候选人兼项目负责人"]}),
+                json!({"mode":"hire","count":2,"positions":["Developer","General Manager"],"leader":"first"}),
+                json!({"mode":"hire","position":"Project lead and General Manager candidate"}),
+            ] {
+                assert!(matches!(
+                    check(args).unwrap(),
+                    Preview::Unavailable("manager_requires_standalone_hire")
+                ));
+            }
+            let Preview::Clarify(q) = check(json!({"mode":"hire"})).unwrap() else {
+                panic!("a mention alone cannot decide a person's role");
+            };
+            assert!(q["choices"].to_string().contains("不入项目"));
+            let Preview::Clarify(ordinary) =
+                check(json!({"mode":"hire","position":"总经理助理"})).unwrap()
+            else {
+                panic!("the ordinary leader question must still be available");
+            };
+            assert!(!ordinary["choices"].to_string().contains("不入项目"));
+            for title in [
+                "总经理助理",
+                "项目经理",
+                "项目负责人和总经理助理",
+                "副总经理与项目经理",
+                "项目经理及总经理助理",
+                "副总经理兼项目负责人",
+                "项目负责人、总经理助理",
+            ] {
+                let Preview::Plan(team) =
+                    check(json!({"mode":"hire","harness":"pi","position":title,"leader":"first"}))
+                        .unwrap()
+                else {
+                    panic!("a requested team leader must still inherit the project");
+                };
+                assert_eq!(team["target"]["project"], "alpha");
+                assert_eq!(team["target"]["leader"], team["people"][0]["id"]);
+            }
+        }
     }
 
     #[test]

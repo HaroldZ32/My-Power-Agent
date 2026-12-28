@@ -6,13 +6,13 @@ use super::*;
 fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
     let a = call.args;
     let count = integer(
-        a.get("max_calls").or(Some(&json!(12))),
+        a.get("max_calls").or(Some(&json!(DEFAULT_GOAL_CALLS))),
         1,
         1024,
         "invalid_grant_budget",
     )?;
     let minutes = integer(
-        a.get("minutes").or(Some(&json!(60))),
+        a.get("minutes").or(Some(&json!(DEFAULT_GOAL_MINUTES))),
         1,
         525600,
         "invalid_grant_deadline",
@@ -32,6 +32,16 @@ fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
     )
 }
 
+fn goal_choice(o: &Order) -> String {
+    let title: String = o
+        .outcome
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(84)
+        .collect();
+    format!("[目标] {title} · {} · {}", o.state, o.id)
+}
+
 fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
     let selector = a.get("goal").map(|_| field(a, "goal")).transpose()?;
     let mut options = Vec::new();
@@ -40,10 +50,14 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
             continue;
         }
         if let Some(name) = selector {
-            if o.id == name {
+            let trimmed = name.trim();
+            if o.id == trimmed {
                 return Ok(Ok(i));
             }
-            if !people::fold(&o.outcome).contains(&people::fold(name)) {
+            // A title can end in another goal's ID. Match a complete live
+            // choice, keeping any colliding title in the clarification set.
+            let choice = trimmed.starts_with("[目标] ") && goal_choice(o) == trimmed;
+            if !choice && !people::fold(&o.outcome).contains(&people::fold(trimmed)) {
                 continue;
             }
         }
@@ -62,18 +76,7 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
         [i] => Ok(Ok(*i)),
         _ => Ok(Err(clarify(
             "Which goal? · 请选择目标",
-            options
-                .iter()
-                .map(|i| {
-                    let o = &b.orders[*i];
-                    format!(
-                        "{} · {} · {}",
-                        o.outcome.chars().take(96).collect::<String>(),
-                        o.state,
-                        o.id
-                    )
-                })
-                .collect(),
+            options.iter().map(|&i| goal_choice(&b.orders[i])).collect(),
         )?)),
     }
 }
@@ -129,7 +132,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     }
     models::check_fields(a, &allowed)?;
     let mut refs = call.targets()?;
-    if refs.len() > 1 {
+    if lookup::needs_project_clarification(&refs) {
         return clarify(
             "Which project? · 请选择项目",
             refs.iter()
@@ -232,6 +235,15 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
                 b.apply(&p, "0", &input)?;
             }
         }
+    }
+    if matches!(dispatch, "run" | "queue")
+        && intent::investigation::read_only(call.turn)
+        && (b.automatic
+            || (op == "run" && !result["write_paths"].as_array().is_some_and(Vec::is_empty)))
+    {
+        return Ok(Preview::BlockedByIntent(
+            intent::TurnDisposition::ExplicitHold,
+        ));
     }
     let goal = field(&result, "id")?.to_owned();
     let mut grant = Value::Null;

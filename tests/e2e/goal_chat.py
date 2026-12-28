@@ -18,6 +18,53 @@ REPORT = dict(action="create", outcome="Login failure report", scope="Public log
 LIMIT = dict(max_calls=1, minutes=10, children="none")
 
 
+def investigation_scope(lab):
+    """Hold the tool request fixed when changing only the user's wording."""
+    with ExitStack() as stack:
+        engine = lab.account(stack, "engineering", LEAD, "pi")
+        api = setup(lab, stack, proposed)
+        api.tool = "chat_goal"
+        lab.profile("engineering")
+        seats(lab)
+        lab.write(action="create", outcome="Other task", scope="Code", acceptance="Tests",
+                  write_paths=["README.md"])
+        original = lab.board()
+        uid = original["instance"]
+        inspect = dict(REPORT, project="a", dispatch="run")
+        with Terminal(lab).open("zh", 130, 43) as tty:
+            for text, args, limit in [
+                ("先查哪种输入会失败，别改代码", inspect, 12),
+                ("a 有人说登录有时候过不去。帮我排查一下是哪种输入会失败，先别改代码。", inspect, 12),
+                ("请帮我排查登录问题，先别改代码，最多跑两次。", dict(inspect, max_calls=2), 2),
+                ("帮我查查哪里的输入不对，代码先别动。", dict(inspect, **LIMIT), 1),
+            ]:
+                send(api, tty, text, **args)
+                draft = pending(lab, tty)["effect"]
+                assert draft["budget"]["max_calls"] == limit and not draft["budget"]["meetings"]
+                assert not draft["order"]["write_paths"]
+                tty.wait("只读", also=("合计上限 " + str(limit), "金额未知"))
+                tty.keys("n")
+                lab.until(lambda: turns(lab), lambda p: not p["pending"])
+            for text, args in [
+                ("给我创建一个登录排查工单，别改代码。", dict(inspect, write_paths=["README.md"])),
+                ("帮我查一下登录失败的原因，只读。", dict(inspect, write_paths=["README.md"])),
+                ("给我新建个登录调查目标，先不要动代码，最多一次。", dict(inspect, max_calls=3)),
+                ("调查失败原因，别改代码。", dict(inspect, minutes=600)),
+                ("启动 Other task，只读。", dict(project="a", action="run", goal="Other task", **LIMIT)),
+                ("这事儿算了，给我撤了，别再弄了。", inspect),
+                ("暂不调查这件事，只读。", inspect),
+                ("回头再调查，先别改代码。", inspect),
+                ("我就是想听听你会怎么排查，先别改代码。", inspect),
+            ]:
+                send(api, tty, text, **args)
+                result = lab.until(lambda: turns(lab), lambda p: p["items"][-1]["text"] == text and
+                                   (p["pending"] or p["items"][-1]["status"] == "done"), timeout=30)
+                assert not result["pending"], text
+                assert result["items"][-1]["calls"][-1]["state"] == "blocked_by_turn_intent", text
+            assert lab.board() == original and not history(lab, uid) and engine.posts == 0
+    print("Read-only goal previews, cost limits, existing writable goal and withdrawal verified")
+
+
 def chat(lab, combined):
     working, release = threading.Event(), threading.Event()
 
@@ -96,7 +143,7 @@ def chat(lab, combined):
                   engine.checked, "individually capped runs, other goal untouched")
 
 
-def integrated(lab, after_accept=None):
+def integrated(lab, after_accept=None, *, home_review=None):
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         api = setup(lab, stack, proposed)
@@ -121,6 +168,10 @@ def integrated(lab, after_accept=None):
             req = pending(lab, tty)
             tty.wait("合计上限 5", also=("包含范围内新增子任务",))
             approve(lab, api, tty, req)
+            if home_review:
+                home_review(lab, api, tty)
+                assert len(stages) == 5 and engine.checked == 7
+                return
             order = lab.until(lambda: lab.board(PROJECT)["orders"][0], lambda o: o["state"] == "SUBMITTED",
                               timeout=90)
             assert order["result"] == evidence and len(stages) == 5 and engine.checked == 7
@@ -140,6 +191,8 @@ def integrated(lab, after_accept=None):
 
 
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-investigate-") as root:
+        investigation_scope(Lab(Path(root)))
     for start in (True, False):
         with tempfile.TemporaryDirectory(prefix="mpa-goal-") as root:
             chat(Lab(Path(root)), start)

@@ -14,7 +14,34 @@ fn details(order: &Value) -> Value {
         "state":order["state"],"step":order["step"],"method":order["method"],"leader":order["leader"],
         "executor":order["executor"],"source":order["source"],"baseline":order["baseline"],
         "destination":order["destination"],"actions":order["actions"],"acceptance":order["acceptance"],
-        "pushed":order["pushed"].is_object()})
+        "pushed":order["pushed"].is_object(),"pushed_commit":order["pushed"]["commit"],
+        "attempt":order["attempt"],"issued":order["issued"].is_object(),"reason":order["reason"],
+        "revoked":order["revoked"],"authorization_id":order["authorization"]["id"],
+        "expires_ms":order["authorization"]["expires_ms"]})
+}
+
+const ACCEPTED_GOAL_QUESTION: &str = "Which accepted goal? · 请选择已验收的目标";
+
+pub(super) fn matches_archive_source(request: &Value, args: &Value) -> bool {
+    let Some(index) = super::scope_answer_index(request, "chat_delivery", "publish", args) else {
+        return false;
+    };
+    let question = request.get("base_question").unwrap_or(&request["question"]);
+    if question != ACCEPTED_GOAL_QUESTION
+        || request["input"]["method"] != "archive"
+        || args["method"] != "archive"
+        || request["input"].get("output").is_some()
+        || args.get("output").is_some()
+    {
+        return false;
+    }
+    // Use the server-generated label on the selected page. The final field
+    // is always the immutable goal ID, even if the title contains delimiters.
+    entries(&request["choices"])
+        .get(index)
+        .and_then(Value::as_str)
+        .and_then(|label| label.rsplit_once(" · "))
+        .is_some_and(|(_, id)| !id.is_empty() && args["goal"] == id)
 }
 
 fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order, Preview>> {
@@ -36,7 +63,7 @@ fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order
         [] => Ok(Err(Preview::Unavailable("no_accepted_version"))),
         [o] => Ok(Ok(o)),
         _ => Ok(Err(clarify(
-            "Which accepted goal? · 请选择已验收的目标",
+            ACCEPTED_GOAL_QUESTION,
             choices
                 .iter()
                 .map(|o| {
@@ -52,8 +79,17 @@ fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order
     }
 }
 
-fn selected(db: &Connection, uid: &str, a: &Value) -> Result<std::result::Result<Value, Preview>> {
-    if let Some(id) = a.get("delivery") {
+fn selected(db: &Connection, uid: &str, a: &Value, prior: &Value) -> PlanCheck<Value> {
+    // A sole order may become one of many between review and approval.
+    // Never replace it with a different sole (or newer) pending delivery.
+    let pinned = &prior["effect"]["order"]["id"];
+    let same_target = prior["effect"]["target"]["instance"] == uid
+        && prior["input"]["project"] == a["project"]
+        && prior["input"]["delivery"] == a["delivery"];
+    if let Some(id) = a
+        .get("delivery")
+        .or_else(|| (same_target && pinned.is_string()).then_some(pinned))
+    {
         let o = delivery::read(db, uid, &json!({"action":"delivery.get","id":id}))?;
         return Ok(Ok(o));
     }
@@ -81,6 +117,87 @@ fn selected(db: &Connection, uid: &str, a: &Value) -> Result<std::result::Result
     }
 }
 
+fn recovery(
+    call: &Call<'_>,
+    p: &ProjectRecord,
+    b: &Board,
+    order: &Value,
+    mut effect: Value,
+) -> Result<Preview> {
+    let action = field(call.args, "action")?;
+    let state = field(order, "state")?;
+    if matches!(state, "SUCCEEDED" | "CANCELLED") {
+        return Ok(Preview::Unavailable("closed_delivery"));
+    }
+    if matches!(state, "ISSUED" | "UNCERTAIN") && matches!(action, "retry" | "reassign") {
+        return Ok(Preview::Unavailable("reconcile_before_retry"));
+    }
+    let mut req = reference(order, &format!("delivery.{action}"));
+    match action {
+        "retry" => {
+            if state != "FAILED" {
+                return Ok(Preview::Unavailable("delivery_not_failed"));
+            }
+            // Show the exact surviving grant. Reusing the full original action list
+            // after a successful push would incorrectly imply another push.
+            let actions = delivery::remaining_actions(order);
+            effect["review"] = json!({"actions":actions,"plan":order["authorization"]["plan"]});
+        }
+        "reassign" => {
+            if !matches!(state, "REVOKED" | "QUEUED" | "WAITING_APPROVAL" | "FAILED") {
+                return Ok(Preview::Unavailable("delivery_not_reassignable"));
+            }
+            let roster = assignment::roster(call.db, Some(b))?;
+            let Some(sel) = call.args.get("person") else {
+                if roster.is_empty() {
+                    return Ok(Preview::Unavailable("no_delivery_executor"));
+                }
+                return clarify(
+                    "Who should deliver? · 请选择交付执行人",
+                    roster
+                        .iter()
+                        .map(|v| Ok(format!("{} #{}", field(v, "name")?, field(v, "id")?)))
+                        .collect::<Result<_>>()?,
+                );
+            };
+            let (person, diff) = match assignment::select_for_turn(
+                call.db,
+                call.turn,
+                &roster,
+                sel.as_str().unwrap_or_default(),
+                Some((&p.name, field(order, "uid")?)),
+            )? {
+                Ok(pair) => pair,
+                Err(stop) => return Ok(stop),
+            };
+            req["executor"] = person["id"].clone();
+            effect["person"] = person;
+            effect["reference_diff"] = json!(diff);
+        }
+        "cancel" | "revoke" => {}
+        _ => return invalid("invalid_delivery_action"),
+    }
+    // The ordinary transition verifies membership, grant expiry and digest,
+    // promotion evidence and the prior push ledger in this transaction.
+    let after = match dry_run(call.db, || delivery::edit(call.db, p, b, "0", &req)) {
+        Ok(after) => after,
+        Err(err) if err.code() == "delivery_not_authorized" => {
+            return Ok(Preview::Unavailable("delivery_requires_new_approval"));
+        }
+        Err(err) if err.code() == "inactive_delivery_owner" => {
+            return Ok(Preview::Unavailable("inactive_delivery_owner"));
+        }
+        Err(err) if err.code() == "delivery_adapter_disabled" => {
+            return Ok(Preview::Unavailable("delivery_adapter_disabled"));
+        }
+        Err(err) => return Err(err),
+    };
+    effect["after"] =
+        json!({"state":after["state"],"leader":after["leader"],"executor":after["executor"]});
+    effect["input"] = req;
+    Ok(Preview::Plan(effect))
+}
+
 fn existing(
     call: &Call<'_>,
     env: &Value,
@@ -91,14 +208,6 @@ fn existing(
     let op = field(call.args, "action")?;
     let mut e = json!({"kind":"delivery","action":op,"target":target,"order":details(o)});
     match op {
-        "cancel" => {
-            let req = reference(o, "delivery.cancel");
-            let p = Store::query_project(call.db, field(target, "project")?)?
-                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-            let b = Board::load(call.db, &p)?;
-            dry_run(call.db, || delivery::edit(call.db, &p, &b, "0", &req))?;
-            e["input"] = req;
-        }
         "reconcile" => {
             if !matches!(o["state"].as_str(), Some("ISSUED" | "UNCERTAIN")) {
                 return Ok(Preview::Unavailable("no_uncertain_delivery"));
@@ -182,6 +291,9 @@ fn new_order(
             uid,
             &json!({"action":"delivery.get","id":field(a,"delivery")?}),
         )?;
+        if matches!(o["state"].as_str(), Some("ISSUED" | "UNCERTAIN")) {
+            return Ok(Preview::Unavailable("reconcile_before_retry"));
+        }
         reference(&o, "delivery.revise")
     } else {
         json!({"action":"delivery.create","expected_instance":uid})
@@ -209,11 +321,28 @@ fn new_order(
     for key in ["id", "operation_id", "serial"] {
         order.as_object_mut().unwrap().remove(key);
     }
-    let duplicate:Option<Value>=db.query_row("SELECT body FROM delivery_orders WHERE uid=? AND method=?
-        AND state!='CANCELLED' AND body->>'$.source.snapshot_id'=? AND body->>'$.destination'=? AND id!=? LIMIT 1",
-        params![uid,method,field(&input,"snapshot_id")?,input["destination"].as_str().map(str::to_owned).unwrap_or_else(||input["destination"].to_string()),input["id"].as_str().unwrap_or_default()],
-        |r|stored_json(r.get(0)?)).optional()?;
-    if duplicate.is_some() {
+    // A changed PR title or base does not make the same target branch a
+    // distinct publication. Even cancellation of a PR leaves its push intact.
+    let d = &input["destination"];
+    let duplicate: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_orders WHERE uid=?1 AND method=?2
+         AND body->>'$.source.snapshot_id'=?3
+         AND (body->>'$.destination'=?4 OR
+              (body->>'$.destination.repository'=?5 AND body->>'$.destination.target_ref'=?6))
+         AND (state='SUCCEEDED' OR json_type(body,'$.pushed')='object'
+              OR (state!='CANCELLED' AND id!=?7)))",
+        params![
+            uid,
+            method,
+            field(&input, "snapshot_id")?,
+            d.as_str(),
+            d["repository"].as_str(),
+            d["target_ref"].as_str(),
+            input["id"].as_str().unwrap_or_default()
+        ],
+        |r| r.get(0),
+    )?;
+    if duplicate {
         return Ok(Preview::Unavailable("delivery_already_registered"));
     }
     let action = if git && a["action"] == "publish" {
@@ -246,7 +375,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     let action = field(a, "action")?;
     let mut fields = vec!["action", "project"];
     let new = match action {
-        "cancel" | "reconcile" => false,
+        "cancel" | "reconcile" | "retry" | "revoke" => false,
+        "reassign" => {
+            fields.push("person");
+            false
+        }
         "prepare" | "revise" => true,
         "publish" => a.get("method").is_some(),
         _ => return invalid("invalid_delivery_action"),
@@ -272,7 +405,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
     models::check_fields(a, &fields)?;
     let mut refs = call.targets()?;
-    if refs.len() > 1 {
+    if lookup::needs_project_clarification(&refs) {
         return clarify(
             "Which project? · 请选择项目",
             refs.iter()
@@ -287,7 +420,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     let b = Board::load(call.db, &p)?;
     if (p.status != "active" || migration_pending(call.db, &p.name)?)
-        && !matches!(action, "cancel" | "reconcile")
+        && !matches!(action, "cancel" | "revoke" | "reconcile")
     {
         return Ok(Preview::Unavailable("inactive_project"));
     }
@@ -296,9 +429,48 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     if new {
         return new_order(call, env, &target, &p, &b);
     }
-    let order = match selected(call.db, field(&target, "instance")?, a)? {
+    let order = match selected(call.db, field(&target, "instance")?, a, prior)? {
         Ok(o) => o,
         Err(q) => return Ok(q),
     };
+    if matches!(action, "cancel" | "retry" | "reassign" | "revoke") {
+        let effect =
+            json!({"kind":"delivery","action":action,"target":target,"order":details(&order)});
+        return recovery(call, &p, &b, &order, effect);
+    }
     existing(call, env, prior, &target, &order)
+}
+
+#[cfg(test)]
+mod scope_answer_tests {
+    use super::*;
+
+    #[test]
+    fn archive_choice_binds_the_selected_goal_and_default_location() {
+        let mut question = json!({
+            "kind":"question","tool":"chat_delivery","state":"answered",
+            "question":ACCEPTED_GOAL_QUESTION,"input":{"action":"publish","method":"archive","project":"demo"},
+            "choices":["login · v2 · first","report · v4 · first · v3 · second"],
+            "decision":{"decision":"answer","choices":[2]}
+        });
+        let args = json!({"action":"publish","method":"archive","project":"demo","goal":"second"});
+        assert!(matches_archive_source(&question, &args));
+        for (key, value) in [
+            ("goal", "first"),
+            ("output", "/elsewhere"),
+            ("method", "git"),
+            ("project", "other"),
+            ("action", "prepare"),
+        ] {
+            let mut changed = args.clone();
+            changed[key] = json!(value);
+            assert!(!matches_archive_source(&question, &changed));
+        }
+        question["question"] = json!("Which delivery?");
+        assert!(!matches_archive_source(&question, &args));
+        question["base_question"] = json!(ACCEPTED_GOAL_QUESTION);
+        assert!(matches_archive_source(&question, &args));
+        question["decision"]["text"] = json!("先别办");
+        assert!(!matches_archive_source(&question, &args));
+    }
 }

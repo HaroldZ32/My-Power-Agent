@@ -24,7 +24,7 @@ pub(in crate::store) fn initialize_compositions(db: &mut Connection) -> rusqlite
     tx.commit()
 }
 
-pub(super) fn inspect(db: &Connection, uid: &str, id: &str) -> Result<Value> {
+pub(in crate::store::work) fn inspect(db: &Connection, uid: &str, id: &str) -> Result<Value> {
     let mut row=db.query_row("SELECT plan,state,step,output,detail,created_ms FROM snapshot_compositions WHERE uid=? AND id=?",
         params![uid,id], |r|Ok(json!({"uid":uid,"id":id,"plan":stored_json(r.get(0)?)?,
             "state":r.get::<_,String>(1)?,"step":r.get::<_,u32>(2)?,"output":r.get::<_,String>(3)?,
@@ -672,7 +672,12 @@ pub(super) fn complete(
     Ok(())
 }
 
-pub(super) fn retry(db: &Connection, p: &ProjectRecord, b: &mut Board, id: &str) -> Result<Value> {
+pub(in crate::store::work) fn retry(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    id: &str,
+) -> Result<Value> {
     let uid = knowledge::uid(db, &p.name)?;
     let row = inspect(db, &uid, id)?;
     let i = b.index(field(&row["plan"], "target")?)?;

@@ -1,0 +1,320 @@
+"""Exercise the human, secretary and manager boundaries over real Pi transports."""
+from contextlib import ExitStack
+from pathlib import Path
+import json
+import tempfile
+import threading
+
+from model_discovery_chat import setup_empty_catalog
+from personal_tools import model_input, say, setup, turns
+from plan_lab import approve, pending, proposed, send
+from roadmap_lab import Lab, nonce
+from terminal_lab import Terminal
+
+MANAGER, LEADER, MEMBER = "8531", "8532", "8533"
+SPEC = dict(outcome="Review the team plan", scope="Leader organizes independent verification",
+            acceptance="Test the export separately", verification="Offline browser")
+
+
+def initial(lab, stack):
+    def answer(api, request, identity):
+        prompt = json.dumps(request["messages"], ensure_ascii=False)
+        assert "SECRETARY-INVENTED" not in prompt
+        assert "other-project-SECRET" not in prompt
+        if getattr(api, "replay", None):
+            gate = api.replay
+            assert "优先测试重试" in prompt
+            reply = lab.api("secretary", action="personal.decide", id=gate["id"],
+                            revision=gate["revision"], review_id=gate["review_id"], decision="approve")
+            assert reply["state"] == "executing" and reply["replay"]
+            api.replay = None
+        return api.advice
+
+    manager = lab.account(stack, "director", MANAGER, "pi")
+    manager.workflow = answer
+    manager.advice = SPEC
+    api = setup(lab, stack, proposed)
+    lab.profile("director")
+    lab.service("manager", "director")
+    lab.api("models", action="default.set", harness="pi", profile_id="desk", revision=1,
+            version=lab.api("models", action="list")["version"], request_id=nonce())
+    for p in ("a", "other"):
+        lab.new_project(p)
+    for agent in (MANAGER, LEADER, MEMBER):
+        lab.spawn(agent)
+    for agent in (LEADER, MEMBER):
+        lab.write("a", action="join", agent=agent, harness="pi", profile_id="desk", revision=1)
+    lab.write("a", action="leader", agent=LEADER)
+    lab.write("other", action="join", agent=LEADER, harness="pi", profile_id="desk", revision=1)
+    lab.write("other", action="leader", agent=LEADER)
+    lab.write("other", action="create", outcome="other-project-SECRET", scope="report", acceptance="checked")
+    lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"],
+            level=1, expires_ms=4102444800000)
+    return manager, api
+
+
+def proceed(lab, tty, first, label):
+    tty.wait(label, also=("仅批准本版",))
+    tty.keys("1", "Enter")
+    page = lab.until(lambda: turns(lab), lambda p: (p["pending"] and p["pending"][0]["id"] != first["id"])
+                     or p["items"][-1]["status"] in ("done", "interrupted"), timeout=35)
+    assert page["pending"], (page["items"][-1].get("reason"), lab.api(
+        "secretary", action="personal.request", id=first["id"]).get("state"))
+    second, = page["pending"]
+    assert second["review_id"] != first["review_id"]
+    return second
+
+
+def run(lab):
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_goal"
+            send(api, tty, "给 a 登记一个草稿目标，先别开工。", project="a", action="create", dispatch="register",
+                 outcome="SECRETARY-INVENTED", scope="SECRETARY-INVENTED", acceptance="x", verification="y")
+            draft = pending(lab, tty)
+            assert draft["effect"]["action"] == "consult_manager"
+            assert not lab.board()["orders"] and not manager.posts
+            assert draft["envelope"]["cost_bound"]["paid_runs"]
+            tty.keys("2", "Enter")
+            tty.paste("优先测试重试")
+            tty.keys("Enter")
+            tty.wait("你的修改", also=("优先测试重试",), timeout=35)
+            amended, = turns(lab)["pending"]
+            assert amended["effect"]["context"]["change"] == "优先测试重试"
+            manager.replay = amended
+            second = proceed(lab, tty, amended, "请总经理拟方案")
+            assert manager.replay is None and not second["envelope"]["cost_bound"]["paid_runs"]
+            tty.wait("总经理建议", also=(SPEC["outcome"],))
+            assert manager.checked == 1 and not lab.board()["orders"]
+            approved = approve(lab, api, tty, second)
+            assert approved["result"]["goal"] == lab.board()["orders"][0]["id"]
+            assert lab.board()["orders"][0]["scope"] == SPEC["scope"]
+            print("Manager-authored work specification, two separate decisions", flush=True)
+
+            api.tool = "chat_staffing"
+            manager.advice = dict(positions=["Independent QA"], people=[], alternatives=[],
+                                  reason="Keep testing independent", impact="One new hire")
+            send(api, tty, "a 这摊人手紧，补一位吧。", mode="hire", count=1, project="a",
+                 position="SECRETARY-INVENTED", profile="desk", harness="pi")
+            gate = pending(lab, tty)
+            second = proceed(lab, tty, gate, "请总经理拟方案")
+            tty.wait("总经理建议", also=("Independent QA",))
+            assert manager.checked == 2
+            assert len(lab.board()["seats"]) == 2
+            assert second["effect"]["people"][0]["position"] == "Independent QA"
+            assert approve(lab, api, tty, second)["result"]["joined"] == 1
+            assert len(lab.board()["seats"]) == 3
+            lab.api("secretary", action="personal.decide", id=gate["id"], revision=gate["revision"],
+                    decision="approve")
+            assert manager.checked == 2 and len(lab.board()["seats"]) == 3
+            print("Staffing suggestion bound to a reviewed manager reply; no duplicate calls", flush=True)
+
+            send(api, tty, "这次就你帮我物色一个做界面的，先给我瞅瞅。", mode="hire", count=1,
+                 project="a", profile="desk", harness="pi", secretary_selection=True, position="UI")
+            gate = pending(lab, tty)
+            second = proceed(lab, tty, gate, "跳过总经理")
+            tty.wait("按你的指定由秘书提名", also=("UI",))
+            assert second["effect"]["coordination"]["source"] == "user" and manager.checked == 2
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            assert len(lab.board()["seats"]) == 3
+            print("User-directed exception still requires a separate staffing decision", flush=True)
+            assert approved["result"]["state"] == "DRAFT"
+            # Separate setup for child selection. The draft itself was never runnable.
+            lab.write("a", action="publish", id=approved["result"]["goal"])
+            manager.advice = dict(owner=MEMBER, outcome="Check retries", scope="Export",
+                                  acceptance="No duplicate rows")
+            api.tool = "chat_order"
+            send(api, tty, "导出先拆一步，安排个人测重试。", project="a", action="create",
+                 parent=approved["result"]["goal"], owner="SECRETARY-INVENTED",
+                 outcome="SECRETARY-INVENTED", scope="secretary scope", acceptance="secretary acceptance")
+            gate = pending(lab, tty)
+            parent = gate["effect"]["context"]["selected_order"]
+            assert parent["id"] == approved["result"]["goal"]
+            assert parent["acceptance"] == lab.board()["orders"][0]["acceptance"]
+            assert SPEC["acceptance"] in parent["acceptance"]
+            second = proceed(lab, tty, gate, "请总经理拟方案")
+            tty.wait("总经理建议", also=("Check retries",))
+            assert second["input"]["owner"] == MEMBER and manager.checked == 3
+            lab.api("director", action="dismiss", epoch=1)
+            tty.keys("1", "Enter")
+            lab.until(lambda: turns(lab), lambda p: not p["pending"], timeout=15)
+            assert len(lab.board()["orders"]) == 1 and manager.checked == 3
+            print("Dismissal between proposal and approval invalidates the allocation", flush=True)
+
+
+def choose_runtime(lab):
+    chosen = {}
+
+    def script(api, messages, names):
+        cont = model_input(messages).get("continuation") or {}
+        if cont.get("state") == "done":
+            return "HIRE-VERIFIED"
+        args = dict(mode="hire", project="a", count=1, harness="pi", account="desk")
+        if cont.get("selected_option"):
+            opt = cont["selected_option"]
+            chosen["model"] = opt["selection"]
+            return "chat_staffing", dict(**args, candidate_ref=opt["candidate_ref"],
+                                         choice_list_version=cont["list_version"])
+        return "chat_staffing", dict(**args, choose_model=True)
+
+    with ExitStack() as stack:
+        manager = lab.account(stack, "director", MANAGER, "pi")
+        manager.workflow = lambda *_: dict(positions=["Independent QA"], people=[], alternatives=[],
+                                          reason="Separate roles", impact="One new hire")
+        setup_empty_catalog(lab, stack, script)
+        lab.profile("director")
+        lab.service("manager", "director")
+        lab.new_project("a")
+        lab.spawn(MANAGER)
+        lab.spawn(LEADER)
+        lab.write("a", action="join", agent=LEADER, harness="pi")
+        lab.write("a", action="leader", agent=LEADER)
+        lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"],
+                level=1, expires_ms=4102444800000)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            say(tty, "给 a 招个人，模型我来选")
+            tty.wait("请选择模型", timeout=35)
+            assert not manager.checked
+            tty.keys("2", "Enter")
+            tty.wait("请总经理拟方案", timeout=35)
+            gate, = turns(lab)["pending"]
+            assert not manager.checked and gate["input"]["candidate_ref"]
+            second = proceed(lab, tty, gate, "请总经理拟方案")
+            tty.wait("总经理建议", also=("Independent QA",))
+            assert manager.checked == 1
+            assert second["effect"]["create_profiles"][0]["model"] == chosen["model"]
+            assert len(lab.board()["seats"]) == len(lab.api("models", action="list")["profiles"]) == 1
+            tty.keys("1", "Enter")
+            tty.wait("HIRE-VERIFIED", timeout=35)
+            assert len(lab.board()["seats"]) == len(lab.api("models", action="list")["profiles"]) == 2
+            assert manager.checked == 1
+            print("Model choice before manager dispatch; reviewed runtime preserved", flush=True)
+
+
+
+def delegated_advice(lab):
+    """One decision per actual change, never an approval by the secretary."""
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_assignment"
+            send(api, tty, "总经理继续管 a 七天，人员和目标可以直接找他商量两次。", action="appoint",
+                 person=MANAGER, projects=["a"], days=7, level=1, advice_calls=2)
+            appointment = pending(lab, tty)
+            tty.wait("任内自动咨询总经理最多 2 次")
+            assert not manager.checked
+            approve(lab, api, tty, appointment)
+            assert lab.api("director", action="manager")["policy"]["advice_calls"] == 2
+
+            api.tool = "chat_staffing"
+            manager.advice = dict(positions=["Independent QA"], people=[], alternatives=[],
+                                  reason="Independent review", impact="One opening")
+            args = dict(mode="hire", count=1, project="a", position="SECRETARY-INVENTED",
+                        profile="desk", harness="pi")
+            send(api, tty, "给 a 再补一个人，具体让总经理安排。", **args)
+            tty.wait("总经理建议", also=("Independent QA", "任内咨询已用 1/2"), timeout=35)
+            plan = pending(lab, tty)
+            assert manager.checked == 1 and len(lab.board()["seats"]) == 2
+            audit = lab.api("secretary", action="personal.request", id=plan["effect"]["coordination"]["request"])
+            assert audit["state"] == "done" and audit["decision"]["decision"] == "manager_advice"
+            assert audit["decision"]["epoch"] == 2
+            assert approve(lab, api, tty, plan)["result"]["joined"] == 1
+            assert MANAGER not in lab.board()["seats"] and lab.board()["leader"] == LEADER
+            assert len(lab.board()["seats"]) == 3 and manager.checked == 1
+
+            # Even an authorized project must not pull another project's brief
+            # into the manager's context without a human review.
+            send(api, tty, "给 a 增员一位，也给 other 安排一次检查。", **args)
+            gate = pending(lab, tty)
+            assert gate["effect"]["action"] == "consult_manager" and manager.checked == 1
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+
+            api.tool, manager.advice = "chat_goal", SPEC
+            send(api, tty, "给 a 登记报表导出目标。", project="a", action="create", dispatch="register",
+                 outcome="SECRETARY-INVENTED", scope="SECRETARY-INVENTED", acceptance="x", verification="y")
+            tty.wait("总经理建议", also=(SPEC["outcome"], "任内咨询已用 2/2"), timeout=35)
+            plan = pending(lab, tty)
+            assert not lab.board()["orders"] and manager.checked == 2
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            assert not lab.board()["orders"]
+
+            api.tool = "chat_assignment"
+            send(api, tty, "把总经理的等级调到可排队，别的都保留。", action="appoint",
+                 person=MANAGER, level=2)
+            changed = pending(lab, tty)
+            tty.wait("已用 2 · 剩余 0")
+            assert changed["effect"]["policy"]["advice_used"] == 2
+            approve(lab, api, tty, changed)
+            assert lab.api("director", action="manager")["policy"]["advice_used"] == 2
+            api.tool = "chat_staffing"
+            send(api, tty, "给 a 再补一位吧。", **args)
+            gate = pending(lab, tty)
+            assert gate["effect"]["action"] == "consult_manager" and manager.checked == 2
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            print("Two in-term consultations, only concrete changes require decisions. Mixed scope and exhausted allowance stop before dispatch.", flush=True)
+
+
+def stop_consultation(lab):
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        started, release = threading.Event(), threading.Event()
+
+        def hold(*_):
+            started.set()
+            release.wait(timeout=30)
+            return SPEC
+
+        class CancellableReply(manager.RequestHandlerClass):
+            def do_POST(self):
+                try:
+                    super().do_POST()
+                except (BrokenPipeError, ConnectionResetError):
+                    # Esc can close the loopback socket before the held reply.
+                    if not started.is_set():
+                        raise
+
+        manager.RequestHandlerClass = CancellableReply
+        manager.workflow = hold
+        lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
+                level=1, expires_ms=4102444800000, advice_calls=1)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_staffing"
+            send(api, tty, "Hire one QA engineer for a, no paid reply", mode="hire",
+                 count=1, project="a", profile="desk", harness="pi")
+            gate = pending(lab, tty)
+            assert gate["effect"]["action"] == "consult_manager" and not manager.checked
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            api.tool = "chat_goal"
+            try:
+                send(api, tty, "给 a 登记一个新的导出目标。", project="a", action="create",
+                     dispatch="register", outcome="Reports", scope="export", acceptance="x", verification="y")
+                assert started.wait(timeout=35)
+                tty.wait("总经理拟案中", also=("Esc 中断",))
+                live, = turns(lab)["pending"]
+                assert live["state"] == "executing" and live["decision"]["call"] == 1
+                tty.keys("Escape")
+                lab.until(lambda: turns(lab), lambda page: not page["pending"] and
+                          page["items"][-1]["status"] == "interrupted", timeout=10)
+            finally:
+                release.set()
+            assert lab.api("secretary", action="personal.request", id=live["id"])["state"] == "cancelled"
+            assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
+            assert not lab.board()["orders"] and manager.checked == 1
+            print("Paid reply hold, Esc stops the running manager with no project writes", flush=True)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-stop-manager-") as home:
+        stop_consultation(Lab(Path(home)))
+    with tempfile.TemporaryDirectory(prefix="mpa-allowance-") as home:
+        delegated_advice(Lab(Path(home)))
+    with tempfile.TemporaryDirectory(prefix="mpa-manager-model-") as home:
+        choose_runtime(Lab(Path(home)))
+    with tempfile.TemporaryDirectory(prefix="mpa-handoff-") as home:
+        run(Lab(Path(home)))

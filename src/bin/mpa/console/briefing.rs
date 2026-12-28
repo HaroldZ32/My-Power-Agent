@@ -18,7 +18,7 @@ pub(super) struct Panel {
     page: Value,
     focus: Option<(Value, Value)>,
     change: Option<(String, Value)>,
-    pub(super) badge: bool,
+    pub(super) badge: Option<String>,
     pub(super) visible: bool,
     pub(super) read: Option<String>,
 }
@@ -27,6 +27,7 @@ pub(super) struct Listener {
     connection: Option<(AdminClient, String, JoinHandle<()>)>,
     changes: watch::Receiver<Option<String>>,
     delivered: Option<String>,
+    read: Option<String>,
 }
 
 async fn connected(
@@ -92,6 +93,7 @@ impl Listener {
             connection,
             changes,
             delivered: None,
+            read: None,
         }
     }
     pub(super) async fn changed(&mut self) {
@@ -102,7 +104,12 @@ impl Listener {
     pub(super) fn prepare(&mut self, app: &mut App) {
         app.briefing.visible = false;
         let id = self.changes.borrow_and_update();
-        app.briefing.badge = id.is_some() && *id != self.delivered;
+        // Delivery suppresses duplicate receipts, not subsequent frames.
+        // Keep the exact ID used for this draw, even if the watch advances.
+        app.briefing.badge = id
+            .as_ref()
+            .filter(|id| Some(*id) != self.read.as_ref())
+            .cloned();
     }
     // Sending a receipt before a successful frame would drop notifications
     // when a client disconnects between opening and its first draw.
@@ -113,15 +120,18 @@ impl Listener {
         if !app.briefing.visible {
             return;
         }
-        let read = app.briefing.read.is_some();
+        let read = matches!(app.dialog, Some(Dialog::Briefing(_))) && app.briefing.read.is_some();
         let id = if read {
             app.briefing.read.clone()
         } else {
-            self.changes.borrow().clone()
+            app.briefing.badge.clone()
         };
         let Some(id) = id else {
             return;
         };
+        if !read && self.delivered.as_ref() == Some(&id) {
+            return;
+        }
         let op = if read {
             "briefing.read"
         } else {
@@ -135,8 +145,12 @@ impl Listener {
             .await,
             Ok(Ok(_))
         ) {
-            self.delivered = Some(id);
-            app.briefing.read = None;
+            if read {
+                self.read = Some(id);
+                app.briefing.read = None;
+            } else {
+                self.delivered = Some(id);
+            }
         }
     }
     pub(super) async fn stop(self) {

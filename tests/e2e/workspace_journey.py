@@ -172,7 +172,9 @@ def themed_navigation(lab, one, waiting, pending, unrelated):
 
                 # Re-enter People from the top-level tabs after restoring the
                 # original editor. The tab remembers its last group filter.
-                tty.keys("Tab", "Tab")
+                tty.keys("Tab")
+                tty.wait("Projects  ", absent=("Working…",))
+                tty.keys("Tab")
                 tty.wait("Project groups · a · Testing")
                 tty.keys("d")
                 other_appointment(tty, unrelated)

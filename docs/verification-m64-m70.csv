@@ -1,0 +1,157 @@
+suite,scenario,entry,first_batch,first_seconds,matrix,matrix_seconds,release_retest,release_seconds,latest
+dialogue,assignment_chat,dialogue,PASS,17.96,PASS,41.28,,,PASS
+dialogue,baseline_r01_r12 --mode strict,dialogue,PASS,163.07,PASS,192.69,,,PASS
+dialogue,briefing_chat,dialogue,FAIL,46.16,PASS,17.67,,,PASS
+dialogue,briefing_rules_chat,dialogue,,,PASS,18.51,,,PASS
+dialogue,chat_budget,dialogue,PASS,4.4,PASS,4.74,,,PASS
+dialogue,chat_receipts,dialogue,FAIL,8.97,PASS,8.72,,,PASS
+dialogue,continuity_journey,dialogue,PASS,30.81,PASS,49.58,,,PASS
+dialogue,coordination_chat,dialogue,FAIL,37.15,PASS,18.05,,,PASS
+dialogue,delivery_chat,dialogue,FAIL,48.93,PASS,184.81,,,PASS
+dialogue,dialogue_grading_test,offline,PASS,0.22,PASS,0.13,,,PASS
+dialogue,dialogue_journey,dialogue,FAIL,36.68,PASS,56.51,,,PASS
+dialogue,empty_catalog_hiring,dialogue,PASS,9.75,PASS,20.1,,,PASS
+dialogue,goal_chat,dialogue,FAIL,53.12,PASS,52.42,,,PASS
+dialogue,governance_chat,dialogue,,,PASS,21.11,,,PASS
+dialogue,group_plans_chat,dialogue,PASS,32.13,PASS,55.78,,,PASS
+dialogue,hiring_chat,dialogue,PASS,38.61,PASS,68.7,,,PASS
+dialogue,home_chat,dialogue,PASS,9.17,PASS,9.17,,,PASS
+dialogue,home_parity_chat,dialogue,,,PASS,7.0,,,PASS
+dialogue,inquiry_chat,dialogue,PASS,18.23,PASS,27.92,,,PASS
+dialogue,intake_chat,dialogue,PASS,16.67,PASS,37.27,,,PASS
+dialogue,intent_references_matters_chat,dialogue,PASS,61.95,PASS,56.51,,,PASS
+dialogue,meeting_chat,dialogue,FAIL,33.64,PASS,16.81,,,PASS
+dialogue,messages_meetings_chat,dialogue,PASS,33.15,PASS,38.2,,,PASS
+dialogue,model_discovery_chat,dialogue,FAIL,45.75,PASS,12.69,,,PASS
+dialogue,models_staffing_chat,dialogue,PASS,93.13,PASS,123.61,,,PASS
+dialogue,native_acp agy,dialogue,PASS,6.27,PASS,10.19,,,PASS
+dialogue,native_acp dsh,dialogue,PASS,10.65,PASS,18.21,,,PASS
+dialogue,native_codex,dialogue,PASS,2.67,PASS,3.93,,,PASS
+dialogue,native_pi,dialogue,PASS,7.81,PASS,11.11,,,PASS
+dialogue,open_matters_chat,dialogue,PASS,6.18,PASS,11.13,,,PASS
+dialogue,order_cancel_chat,dialogue,PASS,30.53,PASS,30.54,,,PASS
+dialogue,order_scheduling_chat,dialogue,PASS,93.97,PASS,114.41,,,PASS
+dialogue,people_residents_chat,dialogue,PASS,69.86,PASS,99.39,,,PASS
+dialogue,personal_chat,dialogue,PASS,7.1,PASS,7.01,,,PASS
+dialogue,personal_pointer,dialogue,PASS,6.48,PASS,8.7,,,PASS
+dialogue,personal_tools,dialogue,FAIL,61.11,PASS,82.55,,,PASS
+dialogue,project_lifecycle_chat,dialogue,PASS,67.2,PASS,93.1,,,PASS
+dialogue,queue_clear_chat,dialogue,PASS,49.42,PASS,52.85,,,PASS
+dialogue,repeat_read_chat,dialogue,PASS,22.05,PASS,18.14,,,PASS
+dialogue,work_overview --questions,dialogue+legacy,PASS,1.38,PASS,1.79,,,PASS
+hosts,agy_loopback,host,PASS,4.64,PASS,8.15,,,PASS
+hosts,context_tool_profiles agy,host,PASS,2.02,PASS,3.58,,,PASS
+hosts,context_tool_profiles codex,host,PASS,1.25,PASS,2.39,,,PASS
+hosts,context_tool_profiles dsh,host,PASS,3.36,PASS,6.85,,,PASS
+hosts,context_tool_profiles pi,host,PASS,2.32,PASS,4.54,,,PASS
+hosts,direct_tool_profiles agy,host+legacy,PASS,1.18,PASS,1.88,,,PASS
+hosts,direct_tool_profiles codex,host+legacy,PASS,0.86,PASS,1.41,,,PASS
+hosts,direct_tool_profiles dsh,host+legacy,PASS,1.74,PASS,3.01,,,PASS
+hosts,direct_tool_profiles pi,host+legacy,PASS,2.08,PASS,5.16,,,PASS
+hosts,harness_profiles agy --effort,host,FAIL,1.59,PASS,7.73,,,PASS
+hosts,harness_profiles agy --effort --legacy,host,FAIL,1.08,PASS,4.39,,,PASS
+hosts,harness_profiles agy --effort --meeting,host,FAIL,1.59,PASS,10.13,,,PASS
+hosts,harness_profiles agy --effort --roles,host,FAIL,1.6,PASS,9.23,,,PASS
+hosts,harness_profiles codex --effort,host,PASS,2.43,PASS,4.41,,,PASS
+hosts,harness_profiles codex --effort --legacy,host,PASS,1.58,PASS,2.5,,,PASS
+hosts,harness_profiles codex --effort --meeting,host,PASS,3.2,PASS,5.77,,,PASS
+hosts,harness_profiles codex --effort --roles,host,PASS,3.33,PASS,6.23,,,PASS
+hosts,harness_profiles dsh --effort,host,PASS,9.26,PASS,20.51,,,PASS
+hosts,harness_profiles dsh --effort --legacy,host,PASS,5.15,PASS,10.99,,,PASS
+hosts,harness_profiles dsh --effort --meeting,host,PASS,11.79,PASS,24.63,,,PASS
+hosts,harness_profiles dsh --effort --roles,host,PASS,13.71,PASS,29.11,,,PASS
+hosts,harness_profiles pi --effort,host,PASS,6.62,PASS,16.86,,,PASS
+hosts,harness_profiles pi --effort --legacy,host,PASS,3.74,PASS,10.16,,,PASS
+hosts,harness_profiles pi --effort --meeting,host,PASS,7.77,PASS,21.31,,,PASS
+hosts,harness_profiles pi --effort --roles,host,PASS,9.32,PASS,22.97,,,PASS
+hosts,interactive_tool_profiles agy,host,PASS,1.6,PASS,2.78,,,PASS
+hosts,interactive_tool_profiles codex,host,PASS,0.99,PASS,1.69,,,PASS
+hosts,interactive_tool_profiles dsh,host,PASS,2.14,PASS,3.05,,,PASS
+hosts,interactive_tool_profiles pi,host,PASS,1.67,PASS,3.96,,,PASS
+hosts,personal_hosts agy,host,PASS,1.27,PASS,2.5,,,PASS
+hosts,personal_hosts codex,host,PASS,0.99,PASS,1.2,,,PASS
+hosts,personal_hosts dsh,host,PASS,1.7,PASS,3.03,,,PASS
+hosts,personal_hosts pi,host,PASS,1.81,PASS,3.95,,,PASS
+hosts,question_tool_profiles agy,host,PASS,3.76,PASS,7.08,,,PASS
+hosts,question_tool_profiles codex,host,PASS,2.77,PASS,5.32,,,PASS
+hosts,question_tool_profiles dsh,host,PASS,8.42,PASS,17.11,,,PASS
+hosts,question_tool_profiles pi,host,PASS,5.67,PASS,11.66,,,PASS
+hosts,real_subagent_effort agy,host,FAIL,0.71,PASS,2.58,,,PASS
+hosts,real_subagent_effort codex,host,PASS,48.07,PASS,2.21,,,PASS
+hosts,real_subagent_effort dsh,host,PASS,25.48,PASS,6.67,,,PASS
+hosts,real_subagent_effort pi,host,PASS,3.83,PASS,7.0,,,PASS
+hosts,run_tool_profiles agy,host,PASS,1.31,PASS,2.06,,,PASS
+hosts,run_tool_profiles codex,host,PASS,0.89,PASS,1.43,,,PASS
+hosts,run_tool_profiles dsh,host,PASS,1.87,PASS,3.27,,,PASS
+hosts,run_tool_profiles pi,host,PASS,1.58,PASS,4.01,,,PASS
+hosts,scope_tool_profiles agy,host,PASS,4.09,PASS,7.76,,,PASS
+hosts,scope_tool_profiles codex,host,PASS,2.82,PASS,5.09,,,PASS
+hosts,scope_tool_profiles dsh,host,PASS,7.73,PASS,16.55,,,PASS
+hosts,scope_tool_profiles pi,host,PASS,10.25,PASS,20.95,,,PASS
+hosts,team_tool_profiles agy,host,PASS,2.88,PASS,5.24,,,PASS
+hosts,team_tool_profiles codex,host,PASS,1.84,PASS,3.48,,,PASS
+hosts,team_tool_profiles dsh,host,PASS,5.1,PASS,11.28,,,PASS
+hosts,team_tool_profiles pi,host,PASS,4.31,PASS,11.78,,,PASS
+journeys,briefing_followups,journey+legacy,PASS,15.53,FAIL,27.43,PASS,15.71,PASS
+journeys,briefing_presence,journey,PASS,14.12,PASS,15.47,PASS,14.05,PASS
+journeys,cross_project,journey,FAIL,5.3,PASS,42.76,PASS,12.71,PASS
+journeys,delegated_staffing,journey+legacy,FAIL,3.1,FAIL,13.75,PASS,6.98,PASS
+journeys,discovery_fallbacks,journey,PASS,15.32,PASS,15.84,PASS,15.29,PASS
+journeys,effort_reviews,journey,PASS,0.14,PASS,0.45,PASS,0.14,PASS
+journeys,effort_selection,journey+legacy,PASS,3.07,FAIL,12.85,PASS,3.06,PASS
+journeys,first_project,journey+legacy,PASS,10.18,FAIL,28.41,PASS,9.64,PASS
+journeys,git_verification_runtime,journey,FAIL,1.61,PASS,15.15,PASS,4.7,PASS
+journeys,goal_grants,journey+legacy,PASS,4.57,PASS,6.07,PASS,4.49,PASS
+journeys,group_scale,journey,PASS,1.66,PASS,9.74,PASS,1.48,PASS
+journeys,intake_drafts,journey+legacy,PASS,1.39,FAIL,12.92,PASS,1.45,PASS
+journeys,keyboard_review,journey+legacy,FAIL,14.11,FAIL,13.36,PASS,7.07,PASS
+journeys,local_execution,journey,PASS,8.5,PASS,18.44,PASS,7.2,PASS
+journeys,manager_coordination,journey+legacy,PASS,5.81,PASS,8.08,PASS,5.65,PASS
+journeys,manager_delegation,journey+legacy,FAIL,15.74,PASS,36.52,PASS,16.01,PASS
+journeys,meeting_clients,journey+legacy,PASS,7.26,PASS,9.79,PASS,7.19,PASS
+journeys,mixed_runtime,journey+legacy,FAIL,1.59,FAIL,26.4,PASS,8.57,PASS
+journeys,model_console,journey+legacy,PASS,1.92,FAIL,11.61,PASS,2.04,PASS
+journeys,model_fields,journey,PASS,1.64,PASS,3.17,PASS,1.66,PASS
+journeys,model_meeting,journey,FAIL,4.6,PASS,92.71,PASS,41.87,PASS
+journeys,model_selection,journey+legacy,PASS,5.57,FAIL,19.73,PASS,5.57,PASS
+journeys,people_workspace,journey,PASS,3.71,PASS,5.14,PASS,3.77,PASS
+journeys,pi_effort,journey,PASS,0.29,PASS,1.25,PASS,0.29,PASS
+journeys,project_staffing,journey+legacy,PASS,3.02,FAIL,17.36,PASS,3.28,PASS
+journeys,repair_recovery,journey,PASS,22.09,PASS,37.35,PASS,21.08,PASS
+journeys,resident_batch,journey,PASS,5.79,PASS,10.63,PASS,5.73,PASS
+journeys,secretary_cards,journey+legacy,PASS,1.8,PASS,3.14,PASS,1.99,PASS
+journeys,secretary_composer,journey+legacy,PASS,3.15,PASS,4.62,PASS,3.53,PASS
+journeys,secretary_dialogue,journey+legacy,PASS,3.13,PASS,4.76,PASS,2.97,PASS
+journeys,secretary_drafts,journey+legacy,PASS,1.87,FAIL,12.63,PASS,1.66,PASS
+journeys,secretary_effort,journey,PASS,8.57,PASS,21.27,PASS,8.57,PASS
+journeys,secretary_inquiry,journey+legacy,PASS,2.08,PASS,2.9,PASS,2.04,PASS
+journeys,secretary_multi_drafts,journey+legacy,,,PASS,5.31,PASS,2.88,PASS
+journeys,secretary_paraphrases,journey,PASS,8.17,PASS,12.19,PASS,7.29,PASS
+journeys,secretary_project_dialogue,journey+legacy,PASS,2.24,PASS,3.25,PASS,2.18,PASS
+journeys,secretary_recheck,journey+legacy,PASS,1.59,PASS,2.13,PASS,1.57,PASS
+journeys,secretary_understanding,journey+legacy,PASS,3.96,FAIL,13.41,PASS,3.93,PASS
+journeys,secretary_understanding --stall,journey+legacy,PASS,124.58,PASS,127.44,PASS,124.51,PASS
+journeys,snapshot_runtime_cache,journey,FAIL,1.09,PASS,16.94,PASS,5.03,PASS
+journeys,staffing_recommendations,journey+legacy,PASS,2.08,PASS,3.66,PASS,2.56,PASS
+journeys,staffing_requests,journey+legacy,FAIL,0.59,PASS,7.06,PASS,3.77,PASS
+journeys,team_staffing_feedback,journey+legacy,PASS,3.2,FAIL,15.59,PASS,3.5,PASS
+journeys,terminal_emulator,journey+legacy,PASS,7.24,PASS,8.21,PASS,7.24,PASS
+journeys,terminal_theme,journey+legacy,PASS,15.42,FAIL,8.13,PASS,16.59,PASS
+journeys,work_groups,journey,PASS,3.92,PASS,8.41,PASS,4.0,PASS
+journeys,work_links,journey+legacy,PASS,5.34,PASS,7.16,PASS,5.54,PASS
+journeys,workbench_journeys,journey+legacy,FAIL,16.11,FAIL,32.42,PASS,10.45,PASS
+journeys,workspace_journey,journey+legacy,PASS,21.36,FAIL,32.49,PASS,21.3,PASS
+upgrades,dialogue_journey --legacy-bin-dir OLD050,upgrade,FAIL,37.76,PASS,59.15,PASS,30.82,PASS
+upgrades,first_project --legacy-bin-dir OLD022,upgrade+legacy,FAIL,2.74,FAIL,25.1,PASS,8.19,PASS
+upgrades,handover --bin-dir <current>,upgrade,PASS,14.64,PASS,21.41,PASS,3.35,PASS
+upgrades,model_compat --legacy-bin-dir OLD020 --bin-dir <current>,upgrade,PASS,0.78,PASS,1.0,PASS,0.65,PASS
+upgrades,model_handover --legacy-bin-dir OLD020,upgrade,FAIL,2.54,PASS,21.54,PASS,9.7,PASS
+upgrades,model_profiles --legacy-bin-dir OLD020 --bin-dir <current>,upgrade,PASS,0.51,PASS,1.22,PASS,0.29,PASS
+upgrades,offline_backup --bin-dir <current>,upgrade,PASS,8.91,PASS,13.42,PASS,1.93,PASS
+upgrades,team_050_upgrade --legacy-bin-dir OLD040,upgrade,PASS,19.98,PASS,26.91,PASS,4.2,PASS
+upgrades,team_050_upgrade --legacy-bin-dir OLD050 --version 0.5.0,upgrade,PASS,19.86,PASS,27.5,PASS,4.3,PASS
+upgrades,team_060_upgrade --legacy-bin-dir OLD060,upgrade,PASS,21.4,PASS,29.53,PASS,5.29,PASS
+upgrades,team_070_upgrade --legacy-bin-dir OLD070,upgrade,PASS,7.81,PASS,11.43,PASS,6.0,PASS
+upgrades,work_overview --legacy-bin-dir OLD030,upgrade+legacy,PASS,6.0,PASS,8.9,PASS,5.26,PASS
+upgrades,workbench_040_upgrade --legacy-bin-dir OLD030,upgrade,FAIL,11.13,PASS,37.09,PASS,11.84,PASS
+upgrades,workbench_upgrade --legacy-bin-dir OLD022,upgrade,PASS,19.08,PASS,28.94,PASS,4.21,PASS

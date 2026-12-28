@@ -1,0 +1,469 @@
+//! A local, read-only notification on the secretary's home screen. No order
+//! text is sent to the chat host. Opening a review pins the existing evidence.
+use super::*;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::{sync::watch, time::timeout};
+
+const STALE: &str = "Review changed · 请重新核对当前版本";
+pub(in crate::console) type Notices = Arc<Vec<Value>>;
+
+async fn summaries(client: &AdminClient) -> Result<Vec<Value>> {
+    let mut req =
+        json!({"action":"work.overview","view":"projects","filter":"decisions","limit":64});
+    let mut ready = Vec::new();
+    loop {
+        let page = client.secretary(req.clone()).await?;
+        for p in items(&page["items"]) {
+            for (kind, count) in [
+                ("review", &p["counts"]["user_review"]),
+                ("delivery", &p["pending_deliveries"]),
+            ] {
+                if count.as_u64().is_some_and(|n| n > 0) {
+                    ready.push(json!({"project":p["project"],"instance":p["instance"],"count":count,"kind":kind}));
+                }
+            }
+        }
+        if !page["cursor"].is_object() {
+            return Ok(ready);
+        }
+        req["cursor"] = page["cursor"].clone();
+    }
+}
+
+async fn connected(client: &AdminClient, tx: &watch::Sender<Notices>) -> Result<()> {
+    // Subscribe first, then resnapshot. A reconnect also covers missed events.
+    let mut stream = timeout(Duration::from_secs(5), client.subscribe_work_updates())
+        .await
+        .map_err(|_| STALE)??;
+    loop {
+        let current = timeout(Duration::from_secs(10), summaries(client))
+            .await
+            .map_err(|_| STALE)??;
+        tx.send_if_modified(|old| {
+            if current == **old {
+                return false;
+            }
+            *old = Arc::new(current);
+            true
+        });
+        if stream.next_event().await?.is_none() {
+            return Ok(());
+        }
+        // Coalesce a burst of work events without delaying a quiet connection.
+        if let Ok(end) = timeout(Duration::from_millis(160), async {
+            while stream.next_event().await?.is_some() {}
+            Ok(())
+        })
+        .await
+        {
+            return end;
+        }
+    }
+}
+
+pub(in crate::console) fn listen() -> watch::Receiver<Notices> {
+    let (tx, rx) = watch::channel(Notices::default());
+    let Ok(opts) = options() else {
+        return rx;
+    };
+    if opts.http_endpoint.is_some() {
+        return rx;
+    }
+    let client = AdminClient::connect_unix(
+        opts.admin_socket
+            .unwrap_or_else(|| opts.state_dir.join(agent_channel::admin::ADMIN_SOCK_FILE)),
+    );
+    tokio::spawn(async move {
+        tokio::select! {
+            _=tx.closed()=>{},
+            _=async {
+                loop {
+                    let _ = connected(&client, &tx).await;
+                    tx.send_if_modified(|old| {
+                        if old.is_empty() {return false;}
+                        *old = Notices::default();
+                        true
+                    });
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            }=>{}
+        }
+    });
+    rx
+}
+
+pub(super) struct Review {
+    project: String,
+    body: String,
+    request: Value,
+    local: Option<Value>,
+}
+
+fn label(kind: &str) -> &'static str {
+    if kind == "delivery" {
+        tr("Delivery approval", "待批交付")
+    } else {
+        tr("Awaiting your review", "待你验收")
+    }
+}
+
+fn local_order(board: &Value, goal: &Value) -> Option<Value> {
+    let project = board["project"].as_str()?;
+    if project.is_empty() || project.contains(['/', '\\']) || project.contains(char::is_control) {
+        return None;
+    }
+    let revision = goal["integration"]["revision"].as_u64()?.checked_add(1)?;
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let dest = home.join(format!("{project}-v{revision}"));
+    if !home.is_absolute() || dest.try_exists().ok()? {
+        return None;
+    }
+    Some(
+        json!({"action":"delivery.create","method":"directory","destination":dest.to_str()?,
+        "revision":revision,"snapshot_id":goal["integration"]["snapshot_id"],
+        "acceptance":goal["acceptance"],"expected_instance":board["instance"]}),
+    )
+}
+
+fn delivery_ref(o: &Value, action: &str) -> Value {
+    json!({"action":action,"id":o["id"],"expected_instance":o["uid"],
+        "serial":o["serial"],"operation_id":o["operation_id"]})
+}
+
+fn nonce() -> Result<String> {
+    mint_random_hex(16).map_err(|e| e.to_string())
+}
+
+impl App {
+    pub(in crate::console) fn ready_notice(&self) -> Option<String> {
+        if !self.personal_home() || !self.personal.secretary() {
+            return None;
+        }
+        let first = self.personal.ready.first()?;
+        let mut parts = Vec::new();
+        for kind in ["review", "delivery"] {
+            let count: u64 = self
+                .personal
+                .ready
+                .iter()
+                .filter(|p| p["kind"] == kind)
+                .filter_map(|p| p["count"].as_u64())
+                .sum();
+            if count > 0 {
+                parts.push(format!("{} {count}", label(kind)));
+            }
+        }
+        if self
+            .personal
+            .ready
+            .iter()
+            .all(|p| p["instance"] == first["instance"])
+        {
+            parts.push(view::visible(text(&first["project"])).replace('\n', " "));
+        }
+        parts.push(tr("Review evidence or delivery", "核对证据或交付单").into());
+        Some(format!(" F6  {}", parts.join(" · ")))
+    }
+
+    pub(in crate::console) fn submission_actions(&mut self) -> Option<(Op, String)> {
+        let review = self.personal.handoff.take()?;
+        let r = review.request;
+        let req = json!({"view":"activity","kind":"order","id":r["id"],"project":review.project,
+            "instance":r["expected_instance"]});
+        Some((Op::Personal(Operation::Decisions), req.to_string()))
+    }
+
+    pub(in crate::console) fn local_offer(&self) -> bool {
+        self.personal
+            .handoff
+            .as_ref()
+            .is_some_and(|r| r.local.is_some())
+    }
+
+    fn choose_review(&mut self, choices: Vec<(String, Choice)>) {
+        self.composer.menu = Some(Search {
+            contacts: true,
+            mention: false,
+            selected: 0,
+            query: String::new(),
+            options: choices,
+        });
+    }
+
+    pub(super) async fn review_ready(&mut self, client: &AdminClient, value: &str) -> Result<()> {
+        self.personal.handoff = None;
+        let scope: Value = if !value.is_empty() {
+            serde_json::from_str(value).map_err(|_| STALE)?
+        } else if let [only] = self.personal.ready.as_slice() {
+            only.clone()
+        } else {
+            let choices = self
+                .personal
+                .ready
+                .iter()
+                .map(|p| {
+                    (
+                        format!(
+                            "{} · {} {}",
+                            view::visible(text(&p["project"])),
+                            label(text(&p["kind"])),
+                            p["count"]
+                        ),
+                        Choice::Personal(Operation::Ready, p.clone()),
+                    )
+                })
+                .collect();
+            self.choose_review(choices);
+            return Ok(());
+        };
+        let project = text(&scope["project"]);
+        let decisions = json!({"view":"decisions","project":project,"instance":scope["instance"]});
+        if scope["kind"] == "delivery" {
+            // Resume only a single pending local order. Other methods use their
+            // existing review UI, including the separate remote permissions.
+            if scope["count"] == 1 {
+                let mut req = decisions.clone();
+                req["action"] = json!("work.overview");
+                let page = client.secretary(req).await?;
+                if let Some(item) = items(&page["items"])
+                    .iter()
+                    .find(|d| d["kind"] == "delivery" && d["title"] == "directory")
+                {
+                    let order=client.work(project,json!({"action":"delivery.get","id":item["id"],"expected_instance":scope["instance"]})).await?;
+                    if order["state"] != "WAITING_APPROVAL" || order["method"] != "directory" {
+                        return Err(STALE.into());
+                    }
+                    let review = preview_directory(client, project, &order).await?;
+                    self.show_review(Operation::DeliverLocal, review);
+                    return Ok(());
+                }
+            }
+            return self.project_decisions(client, &decisions.to_string()).await;
+        }
+        let board = client.work(project, json!({"action":"list"})).await?;
+        if board["instance"] != scope["instance"] || board["project"] != project {
+            return Err(STALE.into());
+        }
+        let mut goals = items(&board["orders"])
+            .iter()
+            .filter(|o| {
+                o["parent"].is_null()
+                    && o["state"] == "SUBMITTED"
+                    && (scope["id"].is_null() || o["id"] == scope["id"])
+            })
+            .collect::<Vec<_>>();
+        if scope["id"].is_null() && scope["count"].as_u64() != Some(goals.len() as u64) {
+            // A child transferred to the user can also be awaiting review.
+            return self.project_decisions(client, &decisions.to_string()).await;
+        }
+        let goal = match goals.as_slice() {
+            [] => return Err(STALE.into()),
+            [o] => *o,
+            _ => {
+                self.choose_review(
+                    goals
+                        .drain(..)
+                        .map(|o| {
+                            let mut choice = scope.clone();
+                            choice["id"] = o["id"].clone();
+                            (
+                                format!(
+                                    "{} · {}",
+                                    view::visible(text(&o["outcome"])).replace('\n', " "),
+                                    text(&o["id"])
+                                ),
+                                Choice::Personal(Operation::Ready, choice),
+                            )
+                        })
+                        .collect(),
+                );
+                return Ok(());
+            }
+        };
+        let Some(review) = promotion::Review::new(&board, goal) else {
+            // Non-versioned goals and other decision types use the normal inbox.
+            let req = json!({"view":"activity","kind":"order","id":goal["id"],"project":project,"instance":scope["instance"]});
+            return self.project_decisions(client, &req.to_string()).await;
+        };
+        let mut request = review.request(tr("Accepted after review", "已核对并验收"));
+        request["version"] = board["version"].clone();
+        request["expected_instance"] = board["instance"].clone();
+        let local = local_order(&board, goal);
+        let mut body = tr(
+            "Y  Accept only · R  More actions or rework · Esc  Later",
+            "Y  仅验收 · R  退回等操作 · Esc  稍后",
+        )
+        .to_owned();
+        if let Some(order) = &local {
+            body.push_str(&format!(
+                "\n{}  {:?}\n{}",
+                tr(
+                    "D  Accept and prepare a directory delivery",
+                    "D  验收并创建待批目录交付单"
+                ),
+                text(&order["destination"]),
+                tr(
+                    "Writing requires separate approval.",
+                    "实际写入前还需单独确认。"
+                )
+            ));
+        }
+        body.push_str("\n\n");
+        body.push_str(&review.detail());
+        self.show_review(
+            Operation::AcceptReady,
+            Review {
+                project: project.to_owned(),
+                body,
+                request,
+                local,
+            },
+        );
+        Ok(())
+    }
+
+    fn show_review(&mut self, op: Operation, review: Review) {
+        self.popup_scroll = 0;
+        self.dialog = Some(Dialog::Confirm(Op::Personal(op), review.body.clone()));
+        self.personal.handoff = Some(review);
+    }
+
+    pub(super) async fn confirm_handoff(
+        &mut self,
+        client: &AdminClient,
+        op: Operation,
+        shown: &str,
+    ) -> Result<()> {
+        let Review {
+            project,
+            body,
+            mut request,
+            local,
+        } = self.personal.handoff.take().ok_or(STALE)?;
+        if body != shown || !self.personal_home() || !self.personal.secretary() {
+            return Err(STALE.into());
+        }
+        request["request_id"] = json!(nonce()?);
+        if op == Operation::DeliverLocal {
+            if request["action"] != "delivery.authorize" {
+                return Err(STALE.into());
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| STALE)?
+                .as_millis();
+            request["expires_ms"] = json!(now + 900_000);
+            let ready = client.work(&project, request).await?;
+            let dest = text(&ready["destination"]);
+            let sent = client
+                .work(&project, delivery_ref(&ready, "delivery.execute"))
+                .await;
+            let receipt = match sent {
+                Ok(v) => v,
+                // The automatic scheduler can claim the authorized order first.
+                Err(_) => {
+                    let lookup = json!({"action":"delivery.get","id":ready["id"],"expected_instance":ready["uid"]});
+                    client.work(&project, lookup).await?
+                }
+            };
+            self.notice = if receipt["state"] == "SUCCEEDED" {
+                format!("{}  {dest:?}", tr("Delivered", "本机交付完成"))
+            } else {
+                format!(
+                    "{}  {} · {}",
+                    tr("Check delivery", "请核对交付状态"),
+                    text(&ready["id"]),
+                    text(&receipt["state"])
+                )
+            };
+            return Ok(());
+        }
+        if request["action"] != "version.promote"
+            || (op == Operation::PrepareLocal && local.is_none())
+        {
+            return Err(STALE.into());
+        }
+        let accepted = client.work(&project, request).await?;
+        self.notice = format!(
+            "{} · {} v{}",
+            tr("Accepted", "验收通过"),
+            project,
+            accepted["revision"]
+        );
+        if op == Operation::PrepareLocal {
+            let r = prepare(client, &project, &accepted, local.ok_or(STALE)?)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "{} · {} · {e}",
+                        self.notice,
+                        tr("Delivery not authorized", "交付尚未授权")
+                    )
+                })?;
+            self.show_review(Operation::DeliverLocal, r);
+        }
+        Ok(())
+    }
+}
+
+async fn prepare(
+    client: &AdminClient,
+    project: &str,
+    accepted: &Value,
+    mut input: Value,
+) -> Result<Review> {
+    if input["expected_instance"] != accepted["uid"]
+        || input["revision"] != accepted["revision"]
+        || input["snapshot_id"] != accepted["snapshot_id"]
+    {
+        return Err(STALE.into());
+    }
+    input["request_id"] = json!(nonce()?);
+    input["version"] = accepted["version"].clone();
+    let order = client.work(project, input.clone()).await?;
+    if order["destination"] != input["destination"]
+        || order["source"]["snapshot_id"] != input["snapshot_id"]
+        || order["source"]["revision"] != input["revision"]
+    {
+        return Err(STALE.into());
+    }
+    preview_directory(client, project, &order).await
+}
+
+async fn preview_directory(client: &AdminClient, project: &str, order: &Value) -> Result<Review> {
+    let preview = client
+        .work(project, delivery_ref(order, "delivery.preview"))
+        .await?;
+    let plan = &preview["plan"];
+    if preview["actions"] != json!(["restore"])
+        || plan["method"] != "directory"
+        || plan["baseline"] != "absent"
+        || plan["destination"] != order["destination"]
+        || preview["source"] != order["source"]
+        || preview["operation_id"] != order["operation_id"]
+        || preview["serial"] != order["serial"]
+        || preview["id"] != order["id"]
+    {
+        return Err(STALE.into());
+    }
+    let mut request = delivery_ref(order, "delivery.authorize");
+    for k in ["actions", "version", "digest"] {
+        request[k] = preview[k].clone();
+    }
+    let body = [
+        format!("{}  {project:?} v{}", tr("Approved version","已验收版本"),preview["source"]["revision"]),
+        format!("{}  {:?}", tr("New directory","本机新目录"),text(&plan["destination"])),
+        format!("{}  {} · {} bytes", tr("Entries","文件及目录"),plan["entry_count"],plan["bytes"]),
+        format!("{}  {:?}",tr("Snapshot","快照"),text(&preview["source"]["snapshot_id"])),
+        format!("{}  {:?} · {}  {:?}",tr("Executor","执行人"),text(&preview["executor"]),tr("Delivery","交付单"),text(&preview["id"])),
+        tr("Y  Authorize for 15 minutes and deliver now. Esc  Keep pending. No overwrite, merge or deployment.",
+           "Y  授权 15 分钟并立即交付。Esc  保留待批。不会覆盖、合并或部署。").to_owned(),
+    ].join("\n");
+    Ok(Review {
+        project: project.to_owned(),
+        body,
+        request,
+        local: None,
+    })
+}

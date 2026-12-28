@@ -114,6 +114,17 @@ pub(super) fn query(db: &Connection, req: &Value) -> Result<Value> {
     }
 }
 
+/// Read-only preview of a group write plan without opening a nested transaction.
+pub(super) fn preview(db: &Connection, req: &Value) -> Result<Value> {
+    if field(req, "action")? != "groups.preview" {
+        return invalid("invalid_group_action");
+    }
+    let (project, uid) = context(db, req)?;
+    View::load(db, project, uid)?
+        .change(db, req)
+        .map(|o| o.value)
+}
+
 pub(super) fn handle(db: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
     let action = field(req, "action")?;
     if matches!(action, "groups.list" | "groups.detail") {

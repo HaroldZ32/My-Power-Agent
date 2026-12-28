@@ -1,6 +1,22 @@
 //! Human inbox and proposal ledger. Model output never enters the user command
 //! path directly. Check the appointment and the order version again at commit.
 use super::*;
+
+pub(in crate::store::work) const DIRECTOR_PROPOSAL_ACTIONS: &[&str] = &[
+    "create",
+    "issue.authorize",
+    "move",
+    "hold",
+    "release",
+    "answer",
+    "answer_question",
+    "accept",
+    "rework",
+    "approve",
+    "retry",
+    "cancel",
+    "publish",
+];
 pub(super) mod coordination;
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -190,22 +206,7 @@ fn execute_proposal(
         }
         let op = &reply["operation"];
         let action = field(op, "action")?;
-        if !matches!(
-            action,
-            "create"
-                | "issue.authorize"
-                | "move"
-                | "hold"
-                | "release"
-                | "answer"
-                | "answer_question"
-                | "accept"
-                | "rework"
-                | "approve"
-                | "retry"
-                | "cancel"
-                | "publish"
-        ) {
+        if !DIRECTOR_PROPOSAL_ACTIONS.contains(&action) {
             return invalid("unsupported_proposal");
         }
         if author != "secretary" {
@@ -340,6 +341,28 @@ impl Store {
                 "invalid_expiry",
             )?;
             policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
+            // A level-only edit starts a new epoch, but it neither revokes
+            // nor refills the allowance for the same person, term and scope.
+            let previous = &m["policy"];
+            let same_term = m["agent"] == agent
+                && previous["expires_ms"] == until
+                && previous["projects"] == projects;
+            if let Some(n) = req.get("advice_calls").or_else(|| {
+                previous
+                    .get("advice_calls")
+                    .filter(|_| same_term && level > 0)
+            }) {
+                let limit = integer(Some(n), 0, 64, "invalid_advice_limit")?;
+                if limit > 0 {
+                    if level == 0 {
+                        return invalid("advice_requires_adviser");
+                    }
+                    policy["advice_calls"] = json!(limit);
+                    if same_term && previous["advice_used"].is_number() {
+                        policy["advice_used"] = previous["advice_used"].clone();
+                    }
+                }
+            }
             if flag(req, "contact")? {
                 if level == 0 {
                     return invalid("contact_requires_adviser");

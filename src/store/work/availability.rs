@@ -85,6 +85,7 @@ pub(super) struct Evidence<'a> {
     profiles: BTreeMap<(String, i64), models::Profile>,
     latest: BTreeMap<String, i64>,
     observations: BTreeMap<(String, String), Value>,
+    run_history: BTreeMap<(String, String), (usize, Option<i64>)>,
     sources: BTreeMap<(String, u64), bool>,
     state: Option<&'a Path>,
 }
@@ -102,28 +103,54 @@ impl<'a> Evidence<'a> {
             profiles.insert(key, p);
         }
         let mut observations = BTreeMap::new();
+        let mut run_history: BTreeMap<(String, String), (usize, Option<i64>)> = BTreeMap::new();
         let mut st = db.prepare(
-            "WITH last AS (SELECT max(rowid) AS n FROM work_runs GROUP BY owner,project)
-             SELECT i.uid,w.owner,json_object('harness',e.claim->>'harness',
-               'requested',e.claim->>'requested_model','actual',e.session->>'model',
-               'requested_effort',e.claim->>'requested_effort','effort',e.session->>'effort',
-               'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status',
-               'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision')
-             FROM last JOIN work_runs w ON w.rowid=last.n
-             JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
-             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
-             WHERE e.claim->>'instance'=i.uid
-             UNION ALL SELECT scope,owner,body FROM role_observations WHERE scope!=''",
+            "WITH stats AS (
+               SELECT w.owner, i.uid, max(w.rowid) AS n,
+                      count(*) AS cnt, max(coalesce(w.ended_ms, w.started_ms)) AS last_ms
+               FROM work_runs w
+               JOIN project_instances i ON w.project=i.project
+               LEFT JOIN run_environments e ON e.run=w.id
+               LEFT JOIN person_profiles p ON p.agent=w.owner
+               WHERE e.run IS NULL
+                  OR (e.claim->>'instance'=i.uid
+                      AND (p.identity IS NULL OR e.claim->>'owner_identity' IS NULL OR p.identity=e.claim->>'owner_identity'))
+               GROUP BY w.owner, i.uid
+             )
+             SELECT s.uid, s.owner,
+               CASE WHEN e.run IS NOT NULL AND p.agent IS NOT NULL AND e.claim->>'instance'=s.uid
+                    THEN json_object('run',w.id,'harness',e.claim->>'harness',
+                      'requested',e.claim->>'requested_model','actual',e.session->>'model',
+                      'requested_effort',e.claim->>'requested_effort','effort',e.session->>'effort',
+                      'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status',
+                      'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision',
+                      'observed_ms',coalesce(w.ended_ms,w.started_ms))
+                    ELSE NULL END,
+               s.cnt, s.last_ms
+             FROM stats s
+             JOIN work_runs w ON w.rowid=s.n
+             LEFT JOIN run_environments e ON e.run=w.id
+             LEFT JOIN person_profiles p ON p.agent=s.owner AND p.identity=e.claim->>'owner_identity'
+             UNION ALL
+             SELECT scope, owner, body, 1, body->>'observed_ms'
+             FROM role_observations WHERE scope NOT IN ('','chat')",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
-            observations.insert((r.get(0)?, r.get(1)?), decode(r.get(2)?)?);
+            let key: (String, String) = (r.get(0)?, r.get(1)?);
+            let cnt: i64 = r.get(3)?;
+            let last_ms: Option<i64> = r.get(4)?;
+            run_history.insert(key.clone(), (cnt.max(0) as usize, last_ms));
+            if let Some(raw_obs) = r.get::<_, Option<String>>(2)? {
+                observations.insert(key, decode(raw_obs)?);
+            }
         }
         Ok(Self {
             installed,
             profiles,
             latest,
             observations,
+            run_history,
             sources: BTreeMap::new(),
             state: db.path().and_then(|p| Path::new(p).parent()),
         })
@@ -195,9 +222,18 @@ impl<'a> Evidence<'a> {
         None
     }
 
-    fn describe(&mut self, owner: &str, uid: &str, seat: &Seat, snapshot: bool) -> Value {
+    fn describe_with_mode(
+        &mut self,
+        owner: &str,
+        uid: &str,
+        seat: &Seat,
+        snapshot: bool,
+        mode: &str,
+        resident_started: bool,
+    ) -> Value {
         let issue = self.error(seat, snapshot);
-        let prior = self.observations.get(&(uid.to_owned(), owner.to_owned()));
+        let key = (uid.to_owned(), owner.to_owned());
+        let prior = self.observations.get(&key);
         let profile = seat.profile.as_ref();
         let observation = prior.filter(|p| {
             p["harness"] == seat.harness
@@ -207,38 +243,89 @@ impl<'a> Evidence<'a> {
                 && p["profile_revision"] == json!(profile.map(|b| b.revision))
         });
         let actual = observation.and_then(|p| p["actual"].as_str());
+        let effort_conflict = observation
+            .is_some_and(|p| matches!(p["effort_status"].as_str(), Some("mismatch" | "rejected")));
+        let has_prior_activity = match mode {
+            "on_demand" => {
+                self.run_history.get(&key).is_some_and(|(cnt, _)| *cnt > 0) || prior.is_some()
+            }
+            "resident" => resident_started || prior.is_some(),
+            _ => prior.is_some(),
+        };
+        let prior_observed_ms = prior
+            .and_then(|p| p["observed_ms"].as_i64())
+            .or_else(|| self.run_history.get(&key).and_then(|(_, t)| *t));
         let state = if issue.is_some() {
             "unavailable"
         } else if let Some(actual) = actual {
-            if seat.model.as_deref().is_some_and(|expected| {
-                expected != actual
-                    && !observation.is_some_and(|p| {
-                        seat.harness == "pi"
-                            && expected.rsplit_once(':').is_some_and(|(base, level)| {
-                                base == actual
-                                    && p["sent_effort"] == level
-                                    && p["effort"] == level
-                                    && p["effort_status"] == "verified"
-                            })
-                    })
-            }) {
+            if effort_conflict
+                || seat.model.as_deref().is_some_and(|expected| {
+                    expected != actual
+                        && !observation.is_some_and(|p| {
+                            seat.harness == "pi"
+                                && expected.rsplit_once(':').is_some_and(|(base, level)| {
+                                    base == actual
+                                        && p["sent_effort"] == level
+                                        && p["effort"] == level
+                                        && p["effort_status"] == "verified"
+                                })
+                        })
+                })
+            {
                 "mismatch"
             } else {
                 "observed"
             }
+        } else if effort_conflict {
+            "mismatch"
         } else if seat.model.is_none() {
             "host_default"
         } else {
             "unverified"
         };
-        json!({"harness":seat.harness,"model":seat.model,"model_state":state,"model_issue":issue,
-            "actual":actual,"effort":seat.effort,
-            "sent_effort":observation.map(|p|&p["sent_effort"]),
-            "reported_effort":observation.map(|p|&p["effort"]),
-            "effort_status":observation.map(|p|&p["effort_status"]).filter(|s| s.is_string()).cloned()
-                .unwrap_or_else(|| if seat.effort.is_some(){json!("unverified")}else{Value::Null}),
-            "profile_revision":profile.map(|b|b.revision),
-            "catalog_revision":profile.and_then(|b|self.latest.get(&b.profile_id))})
+        let obs_status = if state == "unverified" {
+            if has_prior_activity {
+                "unobserved"
+            } else {
+                "never_run"
+            }
+        } else {
+            state
+        };
+        let observed_ms = observation.and_then(|p| p["observed_ms"].as_i64());
+        let observed_run = observation.and_then(|p| p["run"].as_str());
+        json!({
+            "harness": seat.harness,
+            "model": seat.model,
+            "model_state": state,
+            "observation_status": obs_status,
+            "model_issue": issue,
+            "actual": actual,
+            "effort": seat.effort,
+            "sent_effort": observation.map(|p| &p["sent_effort"]),
+            "reported_effort": observation.map(|p| &p["effort"]),
+            "effort_status": observation
+                .map(|p| &p["effort_status"])
+                .filter(|s| s.is_string())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if seat.effort.is_some() {
+                        json!("unverified")
+                    } else {
+                        Value::Null
+                    }
+                }),
+            "observed_ms": observed_ms,
+            "observed_run": observed_run,
+            "prior_observed_ms": if observed_ms.is_none() { json!(prior_observed_ms) } else { Value::Null },
+            "profile_id": profile.map(|b| &b.profile_id),
+            "profile_revision": profile.map(|b| b.revision),
+            "catalog_revision": profile.and_then(|b| self.latest.get(&b.profile_id)),
+        })
+    }
+
+    fn describe(&mut self, owner: &str, uid: &str, seat: &Seat, snapshot: bool) -> Value {
+        self.describe_with_mode(owner, uid, seat, snapshot, "on_demand", false)
     }
 }
 
@@ -269,7 +356,9 @@ fn residents(
                 Some(raw) => decode(raw)?,
                 None => Seat::native(&r.get::<_, String>(5)?, r.get(6)?),
             };
-            let model = evidence.describe(&id, &uid, &seat, false);
+            let resident_started = load.lifecycle.as_deref().is_some_and(|st| st != "spawned");
+            let model =
+                evidence.describe_with_mode(&id, &uid, &seat, false, "resident", resident_started);
             seats.entry(project.clone()).or_default().insert(id, seat);
             load.appointments.push(
                 json!({"project":project,"instance":uid,"mode":"resident","role":role,
@@ -305,7 +394,7 @@ fn service_roles(
                     .observations
                     .insert((String::new(), role.into()), report.take());
             }
-            evidence.describe(role, "", &seat, false)
+            evidence.describe_with_mode(role, "", &seat, false, "service", false)
         } else {
             json!({"model_state":"unconfigured"})
         };

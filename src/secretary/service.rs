@@ -125,6 +125,17 @@ impl Services {
         });
         before != sessions.len()
     }
+    pub(super) fn interrupt_manager_request(&self, id: &str) {
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|_, s| {
+                if s.role == ServiceRole::Manager && s.context["reviewed_manager_request"] == id {
+                    s.stop.send_replace(true);
+                    return false;
+                }
+                true
+            });
+        }
+    }
     pub(super) fn interrupt_personal(&self, id: &str) {
         if let Ok(mut sessions) = self.0.lock() {
             sessions.retain(|_, s| {
@@ -261,20 +272,10 @@ impl ControlPlaneHandle {
             .as_str()
             .filter(|_| req["op"] != "whoami")
         {
-            let planning = matches!(
-                req["op"].as_str(),
-                Some(
-                    "chat_assignment"
-                        | "chat_import"
-                        | "chat_goal"
-                        | "chat_inquiry"
-                        | "chat_meeting"
-                        | "chat_coordination"
-                        | "chat_delivery"
-                        | "chat_staffing"
-                        | "chat_follow"
-                )
-            ) && scope.role == ServiceRole::Secretary
+            let planning = req["op"]
+                .as_str()
+                .is_some_and(|op| crate::store::is_personal_plan_tool(op) || op == "chat_follow")
+                && scope.role == ServiceRole::Secretary
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
@@ -290,7 +291,7 @@ impl ControlPlaneHandle {
                     && scope.role == ServiceRole::Secretary
                     && matches!(
                         args.get("view").and_then(Value::as_str),
-                        Some("models" | "people" | "staff_config" | "candidates")
+                        Some("models" | "people" | "staff_config" | "candidates" | "residents")
                     ));
             let platform = if needs_platform {
                 self.plan_platform().await
@@ -313,10 +314,19 @@ impl ControlPlaneHandle {
             if !self.services.live(token) {
                 return Some(denied());
             }
-            let output = result.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}));
-            if output["state"] == "waiting" {
-                // Business decisions outlive the bounded provider session.
-                // Keep processing other conversations while the human decides.
+            let output = result.unwrap_or_else(|e| {
+                let mut err = json!({"ok":false,"error":e.code()});
+                if e.code() == "chat_page_changed" {
+                    err["recovery_hint"] = json!(
+                        "re-run chat_lookup or chat_follow without cursor to load page 1 of the updated revision"
+                    );
+                    err["next_steps"] = json!(["omit_cursor_and_reload_first_page"]);
+                }
+                err
+            });
+            if output["state"] == "waiting" || output["hard_stop_loop"] == true {
+                // Business decisions outlive the bounded provider session, and
+                // runaway identical no-progress loops stop immediately.
                 scope.stop.send_replace(true);
             } else {
                 self.event_bus().personal_event(json!({"request_id":key}));
@@ -496,8 +506,10 @@ impl ControlPlaneHandle {
         let version = status["version"].as_i64();
         let turn_key = context["personal_turn"].clone();
         let turn_attempt = context["personal_attempt"].clone();
+        let preserve_turn_seat =
+            role == ServiceRole::Secretary && context["preserve_original_turn_seat"] == true;
         let resolve_role = || async {
-            if role == ServiceRole::Personal {
+            if role == ServiceRole::Personal || preserve_turn_seat {
                 let mut req = json!({"action":"personal.live","request_id":turn_key});
                 if turn_attempt.is_number() {
                     req["attempt"] = turn_attempt.clone();
@@ -600,6 +612,7 @@ impl ControlPlaneHandle {
         let mut wire_context = context.clone();
         if let Some(obj) = wire_context.as_object_mut() {
             obj.remove("personal_attempt");
+            obj.remove("preserve_original_turn_seat");
         }
         let spec=SessionSpec{
             session_id:sid.clone(),role:HostRole::Captain,subagent_role:None,model:profile.model,effort:config.effort.clone(),
@@ -619,6 +632,7 @@ impl ControlPlaneHandle {
         };
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
+        let manager_review = context["reviewed_manager_request"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
         {
@@ -702,11 +716,18 @@ impl ControlPlaneHandle {
             if current["appointment"] != *appointment {
                 return Err(ControlError::Conflict("appointment_changed".into()));
             }
+            if role == ServiceRole::Manager && manager_review.is_string() {
+                let checked = self
+                    .secretary_store(json!({"action":"personal.perform","id":manager_review,
+                    "phase":"manager_check","platform":self.plan_platform().await}))
+                    .await?;
+                if checked["valid"] != true {
+                    return Err(invalid("manager_request_expired"));
+                }
+            }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
-            if role != ServiceRole::Personal
-                && (opened.is_ok() || probe.is_some_and(|p| p.observed()))
-            {
+            if !preserve_turn_seat && (opened.is_ok() || probe.is_some_and(|p| p.observed())) {
                 let _ = self
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,

@@ -393,6 +393,29 @@ impl Watchdog {
         }
     }
 
+    pub(super) fn take_reviewed_slot(
+        &self,
+        agent_id: &str,
+        project: &str,
+        review: super::ReviewedHostStop,
+    ) -> Option<super::AgentHostSlot> {
+        // Block new session recovery claims through detach. An in-flight
+        // resume may have started its session before publishing the new ID.
+        let mut captains = self.captains.write().ok()?;
+        let recovering = self.host_recovering.read().ok()?;
+        if captains.get(agent_id)?.recovering
+            || recovering.contains_key(&(agent_id.to_owned(), HostRole::Captain))
+            || recovering.contains_key(&(agent_id.to_owned(), HostRole::Subagent))
+        {
+            return None;
+        }
+        let slot = self
+            .registry
+            .take_reviewed_slot(agent_id, project, review)?;
+        captains.remove(agent_id);
+        Some(slot)
+    }
+
     pub fn deregister_agent(&self, agent_id: &str) {
         if let Ok(mut guard) = self.captains.write() {
             guard.remove(agent_id);

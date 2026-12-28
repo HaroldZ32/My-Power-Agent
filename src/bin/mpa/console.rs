@@ -16,6 +16,7 @@ mod personal;
 mod pointer;
 mod promotion;
 mod proposals;
+mod reading;
 mod requests;
 mod scope;
 mod staffing;
@@ -137,8 +138,14 @@ impl Op {
             Self::Personal(personal::Operation::Records) => {
                 tr("Read-only receipts", "查看原始回执")
             }
+            Self::Personal(personal::Operation::Related) => tr("Related work", "关联工作"),
+            Self::Personal(personal::Operation::Suggest) => tr("Follow-up suggestions", "追问建议"),
             Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
             Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
+            Self::Personal(personal::Operation::AcceptReady) => tr("Review submission", "验收成果"),
+            Self::Personal(personal::Operation::DeliverLocal) => {
+                tr("Review local delivery", "核对本机交付")
+            }
             Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
                 tr("Chat turn limit", "对话轮次上限")
             }
@@ -454,6 +461,12 @@ impl App {
     }
 
     fn begin(&mut self, op: Op) -> Option<(Op, String)> {
+        if let Op::Personal(action) = op {
+            if let Some(reason) = self.personal_block(action) {
+                self.notice = reason.into();
+                return None;
+            }
+        }
         match op {
             Op::Talk(Action::Meeting(m)) if m.form() => self.begin_meeting_form(m),
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
@@ -729,6 +742,25 @@ impl App {
                     if let Some(next) = self.edit_goal_scope(*op, value) {
                         return Some(next);
                     }
+                }
+                (
+                    Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),
+                    Char('d' | 'D'),
+                ) if !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                    && self.local_offer() =>
+                {
+                    return Some((
+                        Op::Personal(personal::Operation::PrepareLocal),
+                        std::mem::take(value),
+                    ));
+                }
+                (
+                    Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), _),
+                    Char('r' | 'R'),
+                ) => {
+                    return self.submission_actions();
                 }
                 (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
                     return Some((*op, std::mem::take(value)))
@@ -1162,6 +1194,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
         execute!(io::stdout(), EnableMouseCapture)?
     }
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut reviews = personal::handoff::listen();
     let mut pending = std::collections::VecDeque::new();
     while !app.quit {
         if std::mem::take(&mut app.pointer.toggle) {
@@ -1182,6 +1215,9 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             }
             .into()
         }
+        // Navigation can restore a saved App without a new work event.
+        // Keep the session's watch authoritative, including an empty inbox.
+        app.personal.ready = reviews.borrow_and_update().clone();
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         listener.drawn(app).await;
@@ -1192,7 +1228,8 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             Some(_) => continue,
             None => tokio::select! {
                 input=read_input(app)=>input?,
-                _=listener.changed()=>Input::Redraw
+                _=listener.changed()=>Input::Redraw,
+                Ok(())=reviews.changed()=>Input::Redraw
             },
         };
         if matches!(
@@ -1262,7 +1299,13 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 || matches!(op, Op::Interpret(_))
                 || op == Op::Dialogue
                 || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
-            if op != Op::Personal(personal::Operation::Update) {
+            // Paging uses the last painted anchor. Render once the older
+            // rows are present, so a loading frame cannot eat the movement.
+            if !matches!(
+                op,
+                Op::Personal(personal::Operation::Update | personal::Operation::Older)
+                    | Op::Direct(direct::Operation::Older)
+            ) {
                 app.notice = if model {
                     tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
                 } else {

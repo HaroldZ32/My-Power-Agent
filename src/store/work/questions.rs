@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 /// Only present choices validated by the server. Older human questions may
 /// contain arbitrary JSON as options. Leave those on the text-only route.
-pub(super) fn options(raw: &Value, meta: &Value) -> Result<Value> {
+pub(in crate::store::work) fn options(raw: &Value, meta: &Value) -> Result<Value> {
     let Some(items) = raw.as_array() else {
         return invalid("invalid_question_choices");
     };
@@ -119,7 +119,26 @@ pub(super) struct Question {
     answered_ms: Option<i64>,
 }
 
+impl Question {
+    pub(in crate::store::work) fn summary_value(&self) -> Value {
+        json!({
+            "question_id": self.id,
+            "version": self.version,
+            "asked_by": self.asked_by,
+            "asked_ms": self.asked_ms,
+            "question": self.question,
+            "options": self.options,
+        })
+    }
+}
+
 impl Order {
+    pub(in crate::store::work) fn open_question_summary(&self) -> Option<Value> {
+        let qid = self.question_id.as_deref()?;
+        let q = self.questions.iter().rev().find(|q| q.id == qid)?;
+        q.answer.is_none().then(|| q.summary_value())
+    }
+
     // The order and version make this reference stable even when upgrading
     // an older WAITING order that has only a note. The caller's board or
     // run version is checked independently of the reference.

@@ -3,54 +3,69 @@
 use super::*;
 
 macro_rules! decisions {
-    () => { "
+    () => {
+        "
     SELECT i.uid, 'question' AS kind, q.id AS ref, q.prompt AS label, q.created_ms AS stamp
-        FROM human_questions q JOIN project_instances i ON i.project=q.project_name
+        FROM scope i CROSS JOIN human_questions q ON i.name=q.project_name
         WHERE q.status='pending' AND q.kind!='alert'
     UNION ALL SELECT i.uid,'proposal',cast(e.seq AS TEXT),e.reply->>'summary',e.created_ms
-        FROM director_entries e JOIN project_instances i ON i.project=e.project WHERE e.status='pending'
+        FROM scope i CROSS JOIN director_entries e ON i.name=e.project WHERE e.status='pending'
     UNION ALL SELECT uid,'meeting',id,body->>'topic',updated_ms
-        FROM requirement_meetings WHERE phase='WAITING_USER'
+        FROM scope CROSS JOIN requirement_meetings USING(uid) WHERE phase='WAITING_USER'
     UNION ALL SELECT uid,'staffing',id,body->>'reason',updated_ms
-        FROM staffing_needs WHERE state IN ('open','partial')
+        FROM scope CROSS JOIN staffing_needs USING(uid) WHERE state IN ('open','partial')
     UNION ALL SELECT uid,'delivery',id,method,coalesce(body->>'updated_ms',created_ms)
-        FROM delivery_orders WHERE state='WAITING_APPROVAL'
-    " };
+        FROM scope CROSS JOIN delivery_orders USING(uid) WHERE state='WAITING_APPROVAL'
+    "
+    };
 }
 
-macro_rules! stats {
-    () => { concat!("WITH decisions AS (",decisions!(),"),
-    counts AS (SELECT uid,count(*) AS pending,max(stamp) AS stamp FROM decisions GROUP BY uid),
-    runs AS (SELECT project,max(coalesce(ended_ms,started_ms)) AS stamp FROM work_runs GROUP BY project)
-    SELECT p.name,i.uid,p.status,p.updated_ms,b.body,s.head,p.leader_id,
-        EXISTS(SELECT 1 FROM goal_grants g WHERE g.uid=i.uid AND g.state='active'),
-        coalesce(d.pending,0),max(coalesce(d.stamp,0),coalesce(r.stamp,0),
-            coalesce((SELECT created_ms FROM work_log WHERE project=p.name ORDER BY seq DESC LIMIT 1),0),
-            coalesce((SELECT max(updated_ms) FROM requirement_meetings WHERE uid=i.uid),0),
-            coalesce((SELECT created_ms FROM delivery_events WHERE uid=i.uid ORDER BY seq DESC LIMIT 1),0))
-    FROM projects p JOIN project_instances i ON i.project=p.name
-    LEFT JOIN snapshot_projects s ON s.uid=i.uid LEFT JOIN work_boards b ON b.project=p.name
-    LEFT JOIN counts d ON d.uid=i.uid LEFT JOIN runs r ON r.project=p.name
-    WHERE p.status IN ('active','paused') ") };
+pub(super) struct Statistics {
+    pub(super) pending: usize,
+    pub(super) latest: i64,
+    pub(super) deliveries: usize,
 }
 
-pub(super) const PROJECTS: &str = concat!(stats!(), "AND p.name>? ORDER BY p.name");
-
-pub(super) fn statistics(db: &Connection, name: &str, uid: &str) -> Result<(usize, i64)> {
-    Ok(db.query_row(
-        concat!(stats!(), "AND p.name=? AND i.uid=?"),
-        [name, uid],
-        |r| Ok((r.get::<_, u32>(8)? as usize, r.get(9)?)),
-    )?)
+// Use only the selected instances. Keeping the exact same UNION as the
+// decisions drill-down avoids discrepancies when a decision type changes.
+pub(super) fn statistics(
+    db: &Connection,
+    projects: &[Value],
+) -> Result<BTreeMap<String, Statistics>> {
+    let mut stmt = db.prepare_cached(concat!(
+        "WITH scope AS MATERIALIZED (SELECT value->>0 AS name,value->>1 AS uid FROM json_each(?1)),
+         decisions AS MATERIALIZED (", decisions!(), ")
+         SELECT uid,
+            (SELECT count(*) FROM decisions d WHERE d.uid=s.uid),
+            max(coalesce((SELECT max(stamp) FROM decisions d WHERE d.uid=s.uid),0),
+                coalesce((SELECT max(coalesce(ended_ms,started_ms)) FROM work_runs WHERE project=s.name),0),
+                coalesce((SELECT created_ms FROM work_log WHERE project=s.name ORDER BY seq DESC LIMIT 1),0),
+                coalesce((SELECT max(updated_ms) FROM requirement_meetings WHERE uid=s.uid),0),
+                coalesce((SELECT created_ms FROM delivery_events WHERE uid=s.uid ORDER BY seq DESC LIMIT 1),0)),
+            (SELECT count(*) FROM decisions d WHERE d.uid=s.uid AND kind='delivery')
+         FROM scope s"
+    ))?;
+    let items = stmt.query_map([json!(projects).to_string()], |r| {
+        Ok((
+            r.get(0)?,
+            Statistics {
+                pending: r.get::<_, u32>(1)? as usize,
+                latest: r.get(2)?,
+                deliveries: r.get::<_, u32>(3)? as usize,
+            },
+        ))
+    })?;
+    Ok(items.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(super) fn decisions(db: &Connection, page: &mut Page<'_>, uid: &str) -> Result<()> {
     let mut stmt = db.prepare(concat!(
-        "WITH decisions AS (",
+        "WITH scope AS (SELECT project AS name,uid FROM project_instances WHERE uid=?1),
+         decisions AS (",
         decisions!(),
         ")
         SELECT kind,ref,substr(label,1,256),stamp,'decision:'||kind||':'||ref AS k
-        FROM decisions WHERE uid=? AND k>? ORDER BY k LIMIT ?"
+        FROM decisions WHERE uid=?1 AND k>?2 ORDER BY k LIMIT ?3"
     ))?;
     let mut rows = stmt.query(params![uid, page.after, page.limit as i64 + 1])?;
     while let Some(r) = rows.next()? {

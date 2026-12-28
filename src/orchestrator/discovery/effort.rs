@@ -144,8 +144,14 @@ pub(crate) fn family(id: &str) -> Option<(&'static str, Option<&'static str>)> {
     None
 }
 
+// Discovery and session startup must agree on which ACP releases have been
+// exercised with Gemini's native model IDs. Never assume patch compatibility.
+pub(in crate::orchestrator) fn agy_variant_version(version: &str) -> bool {
+    matches!(version, "1.6.1" | "1.6.3" | "1.6.4")
+}
+
 pub(super) fn agy(rows: &mut [Value], version: Option<&str>, offered: &HashSet<String>) {
-    let Some(ver) = version.filter(|v| matches!(*v, "1.6.1" | "1.6.3")) else {
+    let Some(ver) = version.filter(|v| agy_variant_version(v)) else {
         return;
     };
     let eligible = |row: &Value| {
@@ -264,6 +270,26 @@ mod tests {
             }
         }
         assert!(models.rows[3..].iter().all(|r| r["effort"].is_null()));
+    }
+
+    #[test]
+    fn agy_164_requires_this_gemini_login_to_offer_each_variant() {
+        let low = "gemini-3.1-pro-low";
+        let high = "gemini-3.1-pro-high";
+        let offered = HashSet::from([low.to_owned()]);
+        let mut rows = vec![
+            json!({"provider":"gemini","selection":low}),
+            json!({"provider":"gemini","selection":high}),
+            json!({"provider":"agy-oauth","selection":low}),
+        ];
+        for version in [None, Some("1.6.4-rc.1"), Some("1.6.5")] {
+            agy(&mut rows, version, &offered);
+            assert!(rows.iter().all(|r| r["effort"].is_null()));
+        }
+        agy(&mut rows, Some("1.6.4"), &offered);
+        assert_eq!(rows[0]["effort"]["evidence"], "agy.acp.gemini.1.6.4");
+        assert_eq!(rows[0]["effort"]["variants"], json!({"low":low}));
+        assert!(rows[1..].iter().all(|r| r["effort"].is_null()));
     }
 
     #[test]

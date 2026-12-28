@@ -97,7 +97,7 @@ fn lookup(db: &Connection, uid: &str, request: &str, intent: &Intent) -> Result<
     read(db, uid, &id).map(Some)
 }
 
-pub(super) fn check_deletion(db: &Connection, project: &str) -> Result<()> {
+pub(in crate::store) fn check_deletion(db: &Connection, project: &str) -> Result<()> {
     if work::migration_pending(db, project)? {
         return conflict("migration_paused");
     }

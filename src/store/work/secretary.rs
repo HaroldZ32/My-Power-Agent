@@ -9,7 +9,8 @@ pub(in crate::store::work) use continuity::message as staffing_message;
 pub(super) mod answers;
 mod cards;
 pub(super) mod inquiries;
-mod overview;
+pub(in crate::store::work) mod overview;
+pub(in crate::store) use overview::initialize_overview;
 pub(in crate::store::work) use overview::{
     current_cards, order_activity, people as overview_people, People as OverviewPeople,
 };
@@ -17,6 +18,7 @@ mod staffing;
 pub(in crate::store::work) use staffing::delegate::{
     admit as admit_delegation, reconcile_delegation, retire_delegations,
 };
+pub(in crate::store::work) use staffing::preview_or_query_conn as staffing_preview_conn;
 pub(in crate::store) use staffing::{
     delegate::initialize_delegation, initialize_proposals, initialize_staffing,
 };
@@ -31,6 +33,10 @@ mod intake;
 pub(in crate::store::work) use cards::Activity;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
+
+pub(in crate::store::work) fn check_timezone(zone: &str) -> Result<()> {
+    events::offset(zone).map(|_| ())
+}
 
 pub(in crate::store::work) fn failure_category(note: &str) -> &'static str {
     match note {
@@ -129,7 +135,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","personal.chat.v1","personal.contacts.v1","personal.budget.v1","personal.requests.v1","personal.evidence.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","personal.chat.v1","personal.contacts.v1","personal.budget.v1","personal.requests.v1","personal.evidence.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.drafts.multiple.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -227,7 +233,21 @@ impl Service {
         if r["version"] != self.version {
             return conflict("secretary_policy_changed");
         }
-        if r["action"] == "profile" {
+        if r["action"] == "timezone" {
+            let next_tz = match r.get("timezone") {
+                None | Some(Value::Null) => None,
+                Some(_) => {
+                    let z = field(r, "timezone")?.trim();
+                    if z.is_empty() {
+                        None
+                    } else {
+                        events::offset(z)?;
+                        Some(z.to_owned())
+                    }
+                }
+            };
+            self.policy.timezone = next_tz;
+        } else if r["action"] == "profile" {
             let mut profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
             let role = field(r, "role")?;
             let slot = match role {
@@ -489,7 +509,7 @@ impl Service {
     }
 }
 
-fn team_member(tx: &Transaction<'_>, id: &str) -> Result<String> {
+fn team_member(tx: &Connection, id: &str) -> Result<String> {
     let Some(token) = tx
         .query_row(
             "SELECT token_hash FROM agents WHERE id=? AND NOT EXISTS (SELECT 1 FROM project_members WHERE agent_id=agents.id)
@@ -761,6 +781,8 @@ impl Store {
             Some("inquiry.preview" | "inquiry.send")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "personal.tool" {
+            ControlOutcome::plain(personal::tool_with_capacity(&tx, req, self.capacity)?)
         } else if req["action"] == "personal.perform" {
             personal::perform(&tx, req, self.capacity)?
         } else {
@@ -839,7 +861,7 @@ impl Store {
                 outcome.value.take()
             }
             "configure" => service.configure(tx, req)?,
-            "profile" | "access" => service.update_settings(tx, req)?,
+            "profile" | "access" | "timezone" => service.update_settings(tx, req)?,
             "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
             "track" | "revise" | "cancel" | "finish" | "subscribe" | "chat" | "remember" => {
                 continuity::request(tx, req, &service.id)?

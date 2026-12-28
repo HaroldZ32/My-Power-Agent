@@ -199,6 +199,84 @@ fn links(source: &Value) -> Vec<Value> {
 }
 
 impl App {
+    // Read only typed references from the visible thread. Freeze the exact
+    // destination in the menu: a streaming reply must not retarget a click.
+    pub(super) fn home_choices(&mut self, suggest: bool) {
+        use composer::{Choice, Search};
+        if !self.personal.secretary() || !self.capability("work.links.v1") {
+            return;
+        }
+        let mut options = Vec::new();
+        if suggest {
+            for prompt in [
+                tr("Who is on the team?", "团队目前有多少人，各有哪些任职？"),
+                tr(
+                    "Which orders are queued?",
+                    "现在有哪些排队工单，为什么还在排队？",
+                ),
+                tr("Which matters need my decision?", "有哪些事项还等我决定？"),
+            ] {
+                options.push((prompt.to_owned(), Choice::Suggestion(prompt.to_owned())));
+            }
+        } else {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut add = |row: Value| {
+                if options.len() >= 64 {
+                    return;
+                }
+                if let Some(link) = destination(&row, &Value::Null) {
+                    if seen.insert(link.target.to_string()) {
+                        let op = if link.target["view"] == "person" {
+                            Op::People
+                        } else {
+                            Op::Work
+                        };
+                        options.push((link.title, Choice::Related(op, link.target)));
+                    }
+                }
+            };
+            let visible = self.personal.visible().collect::<Vec<_>>();
+            for turn in visible.into_iter().rev().filter(|t| t["status"] == "done") {
+                for group in items(&turn["observed_orders"]) {
+                    for order in items(&group["items"]) {
+                        add(
+                            json!({"view":"order","project":group["project"],"instance":group["instance"],
+                            "order_id":order["order_id"],"name":order["title"]}),
+                        );
+                    }
+                }
+                for p in items(&turn["references"]["people"]) {
+                    if p["mentioned"] == true && p["ambiguous_order"] != true {
+                        add(person(p, p));
+                    }
+                }
+                for call in items(&turn["calls"]) {
+                    if call["tool"] == "chat_lookup" && call["state"] == "verified" {
+                        let scope = &call["source"];
+                        add(
+                            json!({"view":"project","project":scope["project"],"instance":scope["instance"]}),
+                        );
+                    }
+                }
+            }
+        }
+        if options.is_empty() {
+            self.notice = tr(
+                "No linked work in this conversation",
+                "本会话还没有关联工作",
+            )
+            .into();
+            return;
+        }
+        self.composer.menu = Some(Search {
+            contacts: true,
+            mention: false,
+            query: String::new(),
+            selected: 0,
+            options,
+        });
+    }
+
     pub(super) fn answer_links(&self) -> Vec<Link> {
         if !self.capability("work.links.v1") {
             return vec![];

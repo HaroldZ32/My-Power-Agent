@@ -1622,8 +1622,12 @@ async fn dsh_plugin_yaml_and_guard_plugin_node_tests() {
             String::from_utf8_lossy(&sub_hl_set.stderr)
         );
         let sub_hl_set_yaml = String::from_utf8_lossy(&sub_hl_set.stdout);
+        let sub_hl_set_norm = sub_hl_set_yaml
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(sub_hl_set_yaml.contains("mcp-agent-channel-exec"));
-        assert!(sub_hl_set_yaml.contains("[\"--state-dir\", process.env.MPA_STATE_DIR"));
+        assert!(sub_hl_set_norm.contains("[\"--state-dir\", process.env.MPA_STATE_DIR"));
     }
 
     // Verify subagent.patch.yml !!js args expression evaluates cleanly for both unset and set MPA_STATE_DIR

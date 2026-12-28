@@ -29,18 +29,25 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     }
     let immediate = flag(call.args, "immediate")?;
     let mut targets = call.targets()?;
-    if targets.len() != 1 {
+    if targets.len() != 1 || lookup::needs_project_clarification(&targets) {
         return Ok(Preview::Unavailable("verify_one_project_first"));
     }
     let target = targets.pop().unwrap();
     let project = field(&target, "project")?;
-    let Some(check)=call.db.query_row(
-        "SELECT result FROM chat_calls WHERE session=? AND turn=? AND tool='chat_lookup'
-        AND result->>'state'='verified' AND result->>'$.source.instance'=? AND result->>'$.source.view' IN ('attention','progress')
-        ORDER BY seq DESC LIMIT 1", params![call.session(),call.key(),field(&target,"instance")?],
-        |r|stored_json(r.get(0)?)).optional()? else {
-            return Ok(Preview::Unavailable("verify_attention_or_progress_first"));
-        };
+    let Some(check) = call
+        .db
+        .query_row(
+            "SELECT result FROM chat_calls WHERE session=? AND turn=? AND tool='chat_lookup'
+        AND result->>'state'='verified' AND coalesce(result->>'reused',0)=0
+        AND result->>'$.source.instance'=? AND result->>'$.source.view' IN ('attention','progress')
+        ORDER BY seq DESC LIMIT 1",
+            params![call.session(), call.key(), field(&target, "instance")?],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?
+    else {
+        return Ok(Preview::Unavailable("verify_attention_or_progress_first"));
+    };
     let observed = secretary::inquiries::chat_source(call.db, project)?;
     if observed["version"] != check["version"] || observed["instance"] != target["instance"] {
         return Ok(Preview::Unavailable("project_changed_verify_again"));
@@ -152,7 +159,7 @@ pub(in crate::store::work) fn respond(
 ) -> Result<bool> {
     let row=db.query_row("SELECT q.body->'effect',q.turn,d.thread_id FROM chat_inquiries i
         JOIN chat_sessions s ON s.session=i.session JOIN chat_requests q ON q.id=i.request AND q.session=i.session
-        JOIN direct_envelopes d ON d.seq=i.seq WHERE i.message=? AND i.answered_ms IS NULL",
+        JOIN direct_envelopes d ON d.seq=i.seq WHERE i.message=? AND i.answered_ms IS NULL AND q.body->>'tool'='chat_inquiry'",
         [key],|r| Ok((stored_json(r.get(0)?)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
     let Some((effect, turn, thread)) = row else {
         return Ok(false);

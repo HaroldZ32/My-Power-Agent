@@ -120,7 +120,7 @@ function readPackageVersion() {
   } catch {
     // Fall back to default version when bundled without package.json.
   }
-  return "0.7.0";
+  return "0.7.1";
 }
 
 export const EXTENSION_VERSION = readPackageVersion();
@@ -214,9 +214,17 @@ const CHANNEL_MCP_TOOLS = new Set([
   "chat_lookup",
   "chat_question",
   "chat_assignment",
+  "chat_person",
+  "chat_briefing",
+  "chat_governance",
+  "chat_group",
+  "chat_model_config",
   "chat_import",
+  "chat_project",
   "chat_goal",
+  "chat_order",
   "chat_inquiry",
+  "chat_message",
   "chat_meeting",
   "chat_coordination",
   "chat_delivery",

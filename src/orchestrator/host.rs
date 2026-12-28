@@ -627,78 +627,68 @@ pub fn evaluate_tool_approval(
             | "tool-fs"
             | "tool-fs-search"
     );
-    let is_channel_mcp = matches!(
-        tool.as_str(),
-        "whoami"
-            | "contacts"
-            | "direct"
-            | "chat_lookup"
-            | "chat_question"
-            | "chat_assignment"
-            | "chat_import"
-            | "chat_goal"
-            | "chat_inquiry"
-            | "chat_meeting"
-            | "chat_coordination"
-            | "chat_delivery"
-            | "chat_staffing"
-            | "chat_follow"
-            | "secretary_context"
-            | "secretary_team"
-            | "secretary_step"
-            | "send"
-            | "receive"
-            | "inbox"
-            | "ack"
-            | "meeting_create"
-            | "meeting_ready"
-            | "meeting_summary"
-            | "meeting_status"
-            | "meeting_summaries"
-            | "memory_add"
-            | "memory_add_messages"
-            | "memory_search"
-            | "memory_list"
-            | "memory_get"
-            | "memory_feedback"
-            | "memory_delete"
-            | "memory_consolidate"
-            | "task_list"
-            | "task_summarize"
-            | "skill_crystallize"
-            | "skill_list"
-            | "skill_get"
-            | "skill_delete"
-            | "kb_upsert"
-            | "kb_search"
-            | "kb_list"
-            | "kb_get"
-            | "kb_delete"
-            | "project_kb_search"
-            | "project_kb_get"
-            | "project_kb_history"
-            | "project_context"
-            | "project_question"
-            | "project_work"
-            | "project_candidate"
-            | "project_snapshot"
-            | "project_info"
-            | "project_peers"
-            | "project_plan"
-            | "project_assign"
-            | "ask_human"
-            | "question_status"
-            | "mpa_git_status"
-            | "mpa_git_sync"
-            | "mpa_git_request_merge"
-            | "subagent_spawn"
-            | "subagent_status"
-            | "subagent_output"
-            | "subagent_cancel"
-            | "repo_git_status"
-            | "repo_git_log"
-            | "repo_tree"
-    );
+    let is_channel_mcp = crate::store::is_personal_chat_tool(tool.as_str())
+        || matches!(
+            tool.as_str(),
+            "whoami"
+                | "contacts"
+                | "direct"
+                | "secretary_context"
+                | "secretary_team"
+                | "secretary_step"
+                | "send"
+                | "receive"
+                | "inbox"
+                | "ack"
+                | "meeting_create"
+                | "meeting_ready"
+                | "meeting_summary"
+                | "meeting_status"
+                | "meeting_summaries"
+                | "memory_add"
+                | "memory_add_messages"
+                | "memory_search"
+                | "memory_list"
+                | "memory_get"
+                | "memory_feedback"
+                | "memory_delete"
+                | "memory_consolidate"
+                | "task_list"
+                | "task_summarize"
+                | "skill_crystallize"
+                | "skill_list"
+                | "skill_get"
+                | "skill_delete"
+                | "kb_upsert"
+                | "kb_search"
+                | "kb_list"
+                | "kb_get"
+                | "kb_delete"
+                | "project_kb_search"
+                | "project_kb_get"
+                | "project_kb_history"
+                | "project_context"
+                | "project_question"
+                | "project_work"
+                | "project_candidate"
+                | "project_snapshot"
+                | "project_info"
+                | "project_peers"
+                | "project_plan"
+                | "project_assign"
+                | "ask_human"
+                | "question_status"
+                | "mpa_git_status"
+                | "mpa_git_sync"
+                | "mpa_git_request_merge"
+                | "subagent_spawn"
+                | "subagent_status"
+                | "subagent_output"
+                | "subagent_cancel"
+                | "repo_git_status"
+                | "repo_git_log"
+                | "repo_tree"
+        );
 
     let is_exec_read = matches!(tool.as_str(), "bash_status" | "bash_output");
     let is_repo_meta = matches!(
@@ -1548,10 +1538,31 @@ pub(crate) enum CaptainFailureResolution {
 
 pub type DrainedAgentSlot = (String, Option<Arc<HostHandle>>, Option<Arc<HostHandle>>);
 
-struct AgentHostSlot {
+/// In-memory only. PID reuse and session resumption cannot substitute a new
+/// handle while the control plane awaits the project and board checks.
+pub struct ReviewedHostStop {
+    captain: Arc<HostHandle>,
+    subagent: Option<Arc<HostHandle>>,
+    session: String,
+    pid: i64,
+}
+
+pub(super) struct AgentHostSlot {
     captain: Option<Arc<HostHandle>>,
     subagent: Option<Arc<HostHandle>>,
     state: CaptainSlotState,
+}
+
+impl AgentHostSlot {
+    fn reviewed_captain(&self, project: &str, session: &str, pid: i64) -> Option<&Arc<HostHandle>> {
+        let captain = self.captain.as_ref()?;
+        (self.state.project_name == project
+            && !self.state.captain_session_initializing
+            && self.state.captain_session_id.as_deref() == Some(session)
+            && captain.pid().map(i64::from) == Some(pid)
+            && captain.host.is_alive())
+        .then_some(captain)
+    }
 }
 
 pub struct HostRegistry {
@@ -1698,6 +1709,43 @@ impl HostRegistry {
             }
         }
         None
+    }
+
+    fn review_host_stop(
+        &self,
+        agent_id: &str,
+        project: &str,
+        session: &str,
+        pid: i64,
+    ) -> Option<ReviewedHostStop> {
+        let slots = self.slots.read().ok()?;
+        let slot = slots.get(agent_id)?;
+        let captain = slot.reviewed_captain(project, session, pid)?;
+        Some(ReviewedHostStop {
+            captain: captain.clone(),
+            subagent: slot.subagent.clone(),
+            session: session.to_owned(),
+            pid,
+        })
+    }
+
+    pub(super) fn take_reviewed_slot(
+        &self,
+        agent_id: &str,
+        project: &str,
+        review: ReviewedHostStop,
+    ) -> Option<AgentHostSlot> {
+        // Recovery commits both host replacements and new sessions under this
+        // same lock. Never release it between validating and removing the slot.
+        let mut slots = self.slots.write().ok()?;
+        let slot = slots.get(agent_id)?;
+        let captain = slot.reviewed_captain(project, &review.session, review.pid)?;
+        if !Arc::ptr_eq(captain, &review.captain)
+            || slot.subagent.as_ref().map(Arc::as_ptr) != review.subagent.as_ref().map(Arc::as_ptr)
+        {
+            return None;
+        }
+        slots.remove(agent_id)
     }
 
     pub fn remove_slot(
@@ -3506,6 +3554,30 @@ impl LiveOrchestratorHooks {
         }
     }
 
+    fn stop_detached_hosts<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+        cap: Option<Arc<HostHandle>>,
+        sub: Option<Arc<HostHandle>>,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            if let Some(h) = cap {
+                let _ = h.stop_host().await;
+            }
+            if let Some(h) = sub {
+                let _ = h.stop_host().await;
+            }
+            self.cleanup_agent_subagents_and_exec(agent_id, "agent stopped")
+                .await;
+            self.logs.append_line(
+                agent_id,
+                &format!("stopped agent {agent_id} on project {project_name}"),
+            );
+            Ok(())
+        })
+    }
+
     async fn cleanup_agent_subagents_and_exec(&self, agent_id: &str, reason: &str) {
         self.subagents.cancel_for_agent(agent_id);
         if let Some(exec) = self.exec() {
@@ -3861,6 +3933,45 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         })
     }
 
+    fn on_agent_stopped<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.watchdog.deregister_agent(agent_id);
+            self.subagents.cancel_for_agent(agent_id);
+            let (cap, sub) = self.registry.remove_slot(agent_id);
+            self.stop_detached_hosts(agent_id, project_name, cap, sub)
+                .await
+        })
+    }
+
+    fn review_host_stop(
+        &self,
+        agent_id: &str,
+        project: &str,
+        session: &str,
+        pid: i64,
+    ) -> Option<ReviewedHostStop> {
+        self.registry
+            .review_host_stop(agent_id, project, session, pid)
+    }
+
+    fn detach_reviewed_stop<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project: &'a str,
+        review: ReviewedHostStop,
+    ) -> Option<HookFuture<'a, ()>> {
+        let slot = self
+            .watchdog
+            .take_reviewed_slot(agent_id, project, review)?;
+        self.watchdog.deregister_agent(agent_id);
+        self.subagents.cancel_for_agent(agent_id);
+        Some(self.stop_detached_hosts(agent_id, project, slot.captain, slot.subagent))
+    }
+
     fn on_agent_restarted<'a>(&'a self, agent_id: &'a str) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.logs
@@ -3904,8 +4015,10 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                 .unwrap_or(HarnessKind::Pi);
             let candidate = self.registry.create_host(harness, HostRole::Captain);
             if self.registry.is_host_mode_off() || !candidate.capabilities().implemented {
-                let was_degraded_or_failed =
-                    matches!(agent.lifecycle_status.as_str(), "degraded" | "failed");
+                let was_degraded_or_failed = matches!(
+                    agent.lifecycle_status.as_str(),
+                    "degraded" | "failed" | "stopped"
+                );
                 if was_degraded_or_failed
                     || agent.pid.is_some()
                     || agent.subagent_pid.is_some()
@@ -5043,6 +5156,162 @@ mod tests {
             paused: false,
             wakeup_queue: VecDeque::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn reviewed_stop_rejects_recovery_during_board_read_before_revoking_nonces() {
+        use crate::control_plane::{ControlError, EventBus, WorkerJob, WorkerOp, WorkerReply};
+        use crate::memory::service::MemoryService;
+        use crate::store::{ControlCommand, WorkCommand};
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        ensure_private_dir(&state).unwrap();
+        let paths = ManagedPaths::resolve(&state, Some(&root.path().join("data")));
+        let memory =
+            MemoryService::open(&state, Some(root.path().join("memory")), Default::default())
+                .unwrap();
+        let hooks = LiveOrchestratorHooks::new(paths.clone());
+        let (tx, mut rx) = mpsc::channel::<WorkerJob>(8);
+        let cp = ControlPlaneHandle::new(
+            state,
+            tx,
+            Default::default(),
+            Default::default(),
+            EventBus::new(32),
+            memory,
+            Arc::new(crate::orchestrator::OrchestratorState::with_hooks(
+                paths,
+                hooks.clone(),
+            )),
+        );
+        let registry = hooks.registry();
+        let sub = make_test_handle(hooks.logs(), 201, true);
+        for replace_host in [false, true] {
+            let original = make_test_handle(hooks.logs(), 100, true);
+            registry.insert_slot("1", original.clone(), sub.clone(), make_test_slot_state());
+            hooks
+                .watchdog()
+                .register_captain("1", "proj-unit", "cap-1-init", None, "work", true);
+            // The replacement deliberately reuses both the PID and the session ID.
+            let current = if replace_host {
+                make_test_handle(hooks.logs(), 100, true)
+            } else {
+                original.clone()
+            };
+            let request = serde_json::from_value(json!({
+                "confirm_id":"1","expected_identity":"identity","expected_project":"proj-unit",
+                "expected_instance":"instance","expected_host_session_id":"cap-1-init",
+                "expected_pid":100,"expected_status":"running",
+            }))
+            .unwrap();
+            let mut recovered = false;
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let stop = cp.stop_reviewed_agent("1", request);
+                tokio::pin!(stop);
+                loop {
+                    let job = tokio::select! {
+                        result = &mut stop => break result,
+                        job = rx.recv() => job.unwrap(),
+                    };
+                    let record = match job.kind {
+                        WorkerOp::Control(ControlCommand::GetAgent { .. }) => json!({
+                            "id":"1","name":"Cap","identity":"identity","credentials_path":"/unused",
+                            "project_name":"proj-unit","lifecycle_status":"running","is_leader":true,
+                            "host_session_id":"cap-1-init","pid":100,"created_ms":1,"updated_ms":1,
+                        }),
+                        WorkerOp::Control(ControlCommand::GetProject { .. }) => json!({
+                            "name":"proj-unit","location":"/unused","hub_git_path":"/unused","status":"active",
+                            "members":[],"pending_questions":0,"created_ms":1,"updated_ms":1,
+                        }),
+                        WorkerOp::Control(ControlCommand::Work(WorkCommand::User { .. })) => {
+                            if replace_host {
+                                assert!(registry.replace_host_if_matching("1", HostRole::Captain, &original, current.clone()));
+                                assert!(registry.commit_captain_session_if_matching("1", &current, "cap-1-init".into(), None).is_some());
+                            } else {
+                                registry.set_captain_session("1", Some("cap-recovered".into()), None, true);
+                            }
+                            recovered = true;
+                            json!({"instance":"instance"})
+                        }
+                        _ => panic!("a stale stop must not revoke nonces or write agent state"),
+                    };
+                    assert!(job.response.send(WorkerReply::Control(Ok(record))).is_ok());
+                }
+            }).await.unwrap();
+            assert!(recovered);
+            assert!(
+                matches!(result, Err(ControlError::Conflict(ref code)) if code == "resident_target_changed")
+            );
+            assert!(Arc::ptr_eq(&registry.captain_host("1").unwrap(), &current));
+            assert!(Arc::ptr_eq(&registry.subagent_host("1").unwrap(), &sub));
+            assert!(current.host.is_alive() && sub.host.is_alive());
+        }
+        cp.shutdown_runtime().await;
+    }
+
+    #[tokio::test]
+    async fn reviewed_stop_fences_a_pending_resume_and_detaches_before_async_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let hooks = LiveOrchestratorHooks::new(ManagedPaths::resolve(
+            &root.path().join("state"),
+            Some(&root.path().join("data")),
+        ));
+        let registry = hooks.registry();
+        let original = make_test_handle(hooks.logs(), 100, true);
+        let sub = make_test_handle(hooks.logs(), 201, true);
+        registry.insert_slot("1", original.clone(), sub.clone(), make_test_slot_state());
+        let review = || {
+            hooks
+                .review_host_stop("1", "proj-unit", "cap-1-init", 100)
+                .unwrap()
+        };
+        let register = || {
+            hooks
+                .watchdog()
+                .register_captain("1", "proj-unit", "cap-1-init", None, "work", true)
+        };
+        register();
+        let before_subagent_recovery = review();
+        let new_sub = make_test_handle(hooks.logs(), 202, true);
+        assert!(registry.replace_host_if_matching("1", HostRole::Subagent, &sub, new_sub.clone()));
+        assert!(hooks
+            .detach_reviewed_stop("1", "proj-unit", before_subagent_recovery)
+            .is_none());
+        assert!(new_sub.host.is_alive());
+        let sub = new_sub;
+        let pending = review();
+        // notify_session_failed claims recovery synchronously before spawning.
+        // This current-thread test asserts the fence before that task can run.
+        hooks
+            .watchdog()
+            .notify_session_failed("1", HostRole::Captain, "cap-1-init", "test")
+            .await;
+        assert!(hooks
+            .detach_reviewed_stop("1", "proj-unit", pending)
+            .is_none());
+        assert!(registry.is_captain_running("1") && registry.is_subagent_running("1"));
+        register();
+        let finish = hooks
+            .detach_reviewed_stop("1", "proj-unit", review())
+            .unwrap();
+        assert!(!registry.is_any_host_registered("1"));
+        assert!(original.host.is_alive() && sub.host.is_alive());
+        let replacement = make_test_handle(hooks.logs(), 100, true);
+        assert!(!registry.replace_host_if_matching(
+            "1",
+            HostRole::Captain,
+            &original,
+            replacement.clone()
+        ));
+        registry.insert_slot("1", replacement.clone(), None, make_test_slot_state());
+        finish.await.unwrap();
+        assert!(!original.host.is_alive() && !sub.host.is_alive());
+        assert!(replacement.host.is_alive());
+        assert!(Arc::ptr_eq(
+            &registry.captain_host("1").unwrap(),
+            &replacement
+        ));
     }
 
     #[test]

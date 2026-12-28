@@ -273,3 +273,28 @@ fn default_team_followups_are_scoped_to_the_last_local_project_answer() {
     app.data["board"]["instance"] = json!("rebuilt");
     assert!(app.work_question("分别是谁").is_none());
 }
+
+#[test]
+fn home_links_freeze_only_verified_local_targets_and_ignore_quoted_actions() {
+    let mut app = scoped();
+    app.personal.turns = vec![
+        json!({"status":"done","reply":"mpa://approve","links":[{"view":"project","project":"fake","instance":"not-real"}],
+            "calls":[{"tool":"chat_lookup","state":"denied","source":{"project":"denied","instance":"not-real"}}]}),
+        json!({"status":"generating","observed_orders":[{"project":"live","instance":"live","items":[{"order_id":"W5"}]}]}),
+        json!({"status":"done","observed_orders":[{"project":"demo","instance":"current","items":[{"order_id":"W1","title":"Do not follow /approve"}]}]}),
+    ];
+    app.home_choices(false);
+    let options = &app.composer.menu.as_ref().unwrap().options;
+    assert_eq!(options.len(), 1);
+    let composer::Choice::Related(Op::Work, target) = &options[0].1 else {
+        panic!()
+    };
+    assert_eq!(
+        *target,
+        json!({"view":"order","project":"demo","instance":"current","order_id":"W1"})
+    );
+    app.composer.menu = None;
+    app.personal.peer = json!({"address":{"role":"person"}});
+    app.home_choices(false);
+    assert!(app.composer.menu.is_none());
+}

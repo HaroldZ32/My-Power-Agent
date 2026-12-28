@@ -14,6 +14,11 @@ pub(super) mod interaction;
 mod meetings;
 mod models;
 pub(super) mod personal;
+pub use personal::catalog::{
+    is_personal_chat_tool, is_personal_plan_tool, personal_chat_tools, ActorScope,
+    ExcludedSurfaceSpec, HomeRoute, UserActionSpec, EXCLUDED_NON_USER0_SURFACES,
+    USER0_WORK_TX_ACTIONS, USER_ACTION_CATALOG,
+};
 mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
@@ -44,8 +49,9 @@ mod snapshots;
 pub(super) use secretary::briefing::initialize as initialize_briefing;
 pub(super) use secretary::briefing::presence::initialize as initialize_presence;
 pub(super) use secretary::{
-    initialize_delegation, initialize_drafts, initialize_followups, initialize_proposals,
-    initialize_secretary, initialize_secretary_goals, initialize_staffing, secretary_id,
+    initialize_delegation, initialize_drafts, initialize_followups, initialize_overview,
+    initialize_proposals, initialize_secretary, initialize_secretary_goals, initialize_staffing,
+    secretary_id,
 };
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{
@@ -214,7 +220,7 @@ pub enum WorkCommand {
 pub(super) struct Board {
     #[serde(default)]
     priority: i64,
-    version: u64,
+    pub(super) version: u64,
     automatic: bool,
     enabled: bool,
     leader: Option<String>,
@@ -331,7 +337,7 @@ struct Order {
 }
 
 impl Order {
-    fn has_bound_verifier(&self) -> bool {
+    pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
     }
 
@@ -721,7 +727,7 @@ impl Board {
             .clone()
             .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
         let (owner, parent) = if r.get("parent").is_some() {
-            if actor != leader {
+            if actor != leader && actor != "0" {
                 return invalid("only_leader_can_delegate");
             }
             let pid = field(r, "parent")?;
@@ -795,7 +801,7 @@ impl Board {
         if require_independent && (parent.is_some() || !self.enabled) {
             return invalid("independent_check_requires_managed_goal");
         }
-        let meeting_first = actor == "0" && meetings::requested(r)?;
+        let meeting_first = actor == "0" && parent.is_none() && meetings::requested(r)?;
         if meeting_first && !self.enabled {
             return invalid("meeting_requires_on_demand");
         }
@@ -819,7 +825,7 @@ impl Board {
             },
             feedback: vec![],
             git_check,
-            technical_meeting: actor == "0" && flag(r, "technical_meeting")?,
+            technical_meeting: actor == "0" && parent.is_none() && flag(r, "technical_meeting")?,
             meeting_first,
             id: id.clone(),
             owner,
@@ -904,9 +910,14 @@ impl Board {
         if r.get("input_baseline").is_some() {
             target.input_baseline = Some(field(r, "input_baseline")?.into());
         }
+        if target.parent.is_some() && r.get("technical_meeting").is_some() {
+            return invalid("technical_meeting_requires_root_goal");
+        }
         if prior != meetings::requirement(target) {
             target.decisions.clear();
             target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
+        } else if target.parent.is_none() && r.get("technical_meeting").is_some() {
+            target.technical_meeting = flag(r, "technical_meeting")?;
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
@@ -1270,6 +1281,146 @@ impl Board {
             self.wake_parent(&parent);
         }
         Ok(json!({"id":id}))
+    }
+
+    pub(in crate::store::work) fn cancel_batch(
+        &mut self,
+        tx: &Connection,
+        p: &ProjectRecord,
+        actor: &str,
+        r: &Value,
+    ) -> Result<Value> {
+        if actor != "0" {
+            return invalid("forbidden_or_invalid_transition");
+        }
+        if p.status != "active" {
+            return conflict("project_not_active");
+        }
+        models::check_fields(
+            r,
+            &[
+                "action",
+                "version",
+                "expected_instance",
+                "request_id",
+                "orders",
+            ],
+        )?;
+        let entries = r["orders"]
+            .as_array()
+            .ok_or_else(|| Error::Request("missing_orders".into()))?;
+        if entries.is_empty() || entries.len() > 64 {
+            return invalid("invalid_batch_size");
+        }
+        let live_runs: BTreeSet<String> = {
+            let mut st = tx.prepare(
+                "SELECT DISTINCT order_id FROM work_runs WHERE project=?1 AND ended_ms IS NULL",
+            )?;
+            let rows = st.query_map([&p.name], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut initial_snapshots = BTreeMap::new();
+        let mut children_first = Vec::new();
+        let mut roots_after = Vec::new();
+        for item in entries {
+            models::check_fields(item, &["id", "version"])?;
+            let oid = field(item, "id")?;
+            let expected_ver = item["version"]
+                .as_u64()
+                .ok_or_else(|| Error::Request("missing_order_version".into()))?;
+            if !seen.insert(oid.to_owned()) {
+                return invalid("duplicate_order_id");
+            }
+            let idx = self.index(oid)?;
+            let o = &self.orders[idx];
+            if o.version != expected_ver {
+                return conflict("stale_work_version");
+            }
+            if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
+                return conflict("closed_work_order");
+            }
+            if o.run.is_some() || live_runs.contains(oid) {
+                return conflict("active_work_run");
+            }
+            initial_snapshots.insert(oid.to_owned(), (o.state.clone(), o.version));
+            if o.parent.is_some() {
+                children_first.push((idx, oid.to_owned()));
+            } else {
+                roots_after.push((idx, oid.to_owned()));
+            }
+        }
+        // Sort each tier by stable board index so queue order is preserved.
+        children_first.sort_by_key(|(idx, _)| *idx);
+        roots_after.sort_by_key(|(idx, _)| *idx);
+
+        // Verify parent-child closure: any root target with open children must include
+        // all of its open children in the same atomic batch.
+        for (_, root_id) in &roots_after {
+            let has_external_open_child = self.orders.iter().any(|c| {
+                c.parent.as_deref() == Some(root_id.as_str())
+                    && !matches!(c.state.as_str(), "ACCEPTED" | "CANCELLED")
+                    && !seen.contains(c.id.as_str())
+            });
+            if has_external_open_child {
+                return conflict("unfinished_children");
+            }
+        }
+
+        let ordered_ids: Vec<String> = children_first
+            .into_iter()
+            .chain(roots_after)
+            .map(|(_, oid)| oid)
+            .collect();
+
+        let board_snapshot = self.clone();
+        tx.execute_batch("SAVEPOINT cancel_batch")?;
+        let batch_outcome = (|| -> Result<Vec<Value>> {
+            let mut cancelled = Vec::with_capacity(ordered_ids.len());
+            for oid in &ordered_ids {
+                let idx = self.index(oid)?;
+                let (before_state, before_ver) = initial_snapshots
+                    .get(oid)
+                    .cloned()
+                    .unwrap_or_else(|| (self.orders[idx].state.clone(), self.orders[idx].version));
+                let order_kind = if self.orders[idx].parent.is_some() {
+                    "subtask"
+                } else {
+                    "goal"
+                };
+                let op_req = json!({"action": "cancel", "id": oid});
+                self.apply(p, "0", &op_req)?;
+                self.after_action(tx, p, "0", &op_req)?;
+                let after_idx = self.index(oid)?;
+                cancelled.push(json!({
+                    "id": oid,
+                    "kind": order_kind,
+                    "before_state": before_state,
+                    "before_version": before_ver,
+                    "state": self.orders[after_idx].state,
+                    "order_version": self.orders[after_idx].version,
+                }));
+            }
+            Ok(cancelled)
+        })();
+
+        let cancelled = match batch_outcome {
+            Ok(items) => {
+                tx.execute_batch("RELEASE cancel_batch")?;
+                items
+            }
+            Err(err) => {
+                *self = board_snapshot;
+                let _ = tx.execute_batch("ROLLBACK TO cancel_batch; RELEASE cancel_batch");
+                return Err(err);
+            }
+        };
+
+        Ok(json!({
+            "cancelled": cancelled,
+            "cancelled_count": cancelled.len(),
+        }))
     }
 }
 
@@ -1660,9 +1811,6 @@ impl Store {
                 return conflict("agent_has_resident_host");
             }
         }
-        if action == "create" && req.get("parent").is_some() && actor == "0" {
-            return invalid("only_leader_can_delegate");
-        }
         let before = b.resident_targets(&p);
         let mut result = if action == "runtime.set" {
             b.set_runtime(tx, &p, req)?
@@ -1694,12 +1842,16 @@ impl Store {
             knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
             relation::edit(tx, &p, actor, req)?
-        } else if action.starts_with("issue.") {
+        } else if action == "issue." || action.starts_with("issue.") {
             issue::edit(tx, &p, &mut b, actor, req, None)?
+        } else if action == "cancel.batch" {
+            b.cancel_batch(tx, &p, actor, req)?
         } else {
             b.apply(&p, actor, req)?
         };
-        b.after_action(tx, &p, actor, req)?;
+        if action != "cancel.batch" {
+            b.after_action(tx, &p, actor, req)?;
+        }
         resolution::review(tx, &p, &mut b)?;
         if matches!(
             action,
@@ -1709,6 +1861,7 @@ impl Store {
                 | "leave"
                 | "reassign"
                 | "cancel"
+                | "cancel.batch"
                 | "hold"
                 | "release"
                 | "approve"
