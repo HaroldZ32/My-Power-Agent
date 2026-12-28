@@ -249,9 +249,10 @@ fn batch(
         let mut updates = vec![];
         let mut dependencies = vec![];
         for row in result.iter_mut().filter(|row| row.summary.is_none()) {
-            let (pending, latest) = stats[&row.uid];
-            let (summary, sources, deadline) =
-                rebuild(db, row, pending, latest, &mut dependencies)?;
+            let counts = &stats[&row.uid];
+            let (mut summary, sources, deadline) =
+                rebuild(db, row, counts.pending, counts.latest, &mut dependencies)?;
+            summary["pending_deliveries"] = json!(counts.deliveries);
             updates.push(json!([summary, sources, deadline]));
             row.summary = Some(summary);
         }

@@ -178,7 +178,7 @@ impl<'a> Review<'a> {
         lines.join("\n\n")
     }
 
-    fn request(&self, note: &str) -> Value {
+    pub(super) fn request(&self, note: &str) -> Value {
         json!({"action":"version.promote","id":self.goal["id"],"order_version":self.goal["version"],
             "revision":self.group["revision"],"integration_id":self.group["id"],
             "snapshot_id":self.group["snapshot_id"],"verification_run":self.group["verification"]["run"],"note":note})

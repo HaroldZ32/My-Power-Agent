@@ -46,9 +46,17 @@ impl App {
     pub(super) fn draw_composer(&mut self, f: &mut Frame, body: Rect, hint: Rect, footer: Rect) {
         let (lines, x, y) = wrapped(&self.composer.draft.editor, body.width as usize - 2);
         let height = (lines.len().min(5) as u16 + 2).min(body.height.saturating_sub(3));
-        let [activity, input] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(body);
+        let handoff = self.ready_notice();
+        let [activity, alert, input] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(u16::from(handoff.is_some())),
+            Constraint::Length(height),
+        ])
+        .areas(body);
         self.timeline(f, activity);
+        if let Some(notice) = handoff {
+            f.render_widget(Paragraph::new(notice).fg(GOLD).bold(), alert);
+        }
         let draft = &self.composer.draft;
         let mode = match draft.action() {
             Action::ModelChat => tr("Send to model · charges may apply", "发送给模型 · 可能计费"),
