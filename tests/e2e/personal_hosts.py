@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 from chat_budget import limit
@@ -194,6 +195,65 @@ def recovery(lab, api):
         print(api.kind, "choice, refusal, budget stop and one scoped continuation verified", api.posts, "posts")
 
 
+def sustained(lab, api, interval=76):
+    """Read five distinct project facts in one host, then revoke another live turn."""
+    projects = [f"clock{n}" for n in range(5)]
+    for n, project in enumerate(projects):
+        agent = str(8790 + n)
+        lab.spawn(agent)
+        lab.new_project(project)
+        lab.write(project, action="join", agent=agent, harness=api.kind)
+        lab.write(project, action="leader", agent=agent)
+        lab.write(project, action="create", outcome=f"DAY-{n}", scope="calendar", acceptance="day")
+    checked = []
+    received, release = threading.Event(), threading.Event()
+
+    def script(api, req, results):
+        check_identity(api, results[0])
+        n = len(results) - 1
+        if n:
+            assert f"DAY-{n - 1}" in str(results[-1]) and "verified" in str(results[-1])
+            if api.phase == "revoked":
+                assert n == 1
+                received.set()
+                assert release.wait(25)
+            else:
+                checked.append(time.monotonic())
+                print("Verified project", n, "at", round(checked[-1] - start), "s", flush=True)
+                if n == len(projects):
+                    return "ALL-FIVE-VERIFIED"
+        return "chat_lookup", dict(view="progress", project=projects[n])
+
+    api.script, api.required = script, "chat_lookup"
+    api.interval = interval
+    with Terminal(lab).open("en", 74, 25) as tty:
+        start = time.monotonic()
+        say(tty, "Check the five clock projects")
+        if api.delay >= 121:
+            tty.wait("Slow response", timeout=145, also=("Esc to interrupt",))
+        tty.wait("ALL-FIVE-VERIFIED", timeout=425)
+        turn = lab.until(lambda: turns(lab), lambda p: p["items"][-1]["status"] == "done",
+                         timeout=20)["items"][-1]
+        assert api.attempts == turn["starts"] == 1, (api.attempts, turn["starts"])
+        assert len(checked) == turn["progress"]["version"] == len(projects)
+        assert checked[0] - start >= api.delay and checked[-1] - checked[0] >= 4 * interval
+        assert all(b - a < 120 for a, b in zip(checked, checked[1:]))
+        api.phase = "revoked"
+        say(tty, "Check the same five projects again")
+        try:
+            assert received.wait(30), api.error
+            page = turns(lab)
+            assert page["items"][-1]["status"] == "generating"
+            assert lab.api("secretary", action="personal.revoke", session=page["session"])["revoked"]
+        finally:
+            release.set()
+        stopped = lab.until(lambda: turns(lab), lambda v: v["items"][-1]["status"] == "interrupted",
+                            timeout=35)["items"][-1]
+        assert len(stopped["calls"]) == stopped["starts"] == 1 and not api.error
+        print("V2 AGY first tool delay", int(api.waited), "s, progress span", int(checked[-1] - checked[0]),
+              "s, one host, no tool after revocation", flush=True)
+
+
 class SlowDiscovery(PersonalTools):
     """Delay only the first tool call. AGY also sends a background request without tools."""
 
@@ -202,13 +262,20 @@ class SlowDiscovery(PersonalTools):
         if api.phase == "discovery" and b"call_mcp_tool" in reply and b"whoami" in reply:
             api.attempts = getattr(api, "attempts", 0) + 1
             start = time.monotonic()
-            time.sleep(121)
+            time.sleep(api.delay)
             api.waited = time.monotonic() - start
-        self.wfile.write(reply)
+        if (api.phase == "discovery" and hasattr(api, "interval") and b"chat_lookup" in reply
+                and b"clock0" not in reply):
+            time.sleep(api.interval)
+        try:
+            self.wfile.write(reply)
+        except (BrokenPipeError, ConnectionResetError):
+            if api.phase != "revoked":
+                raise
 
 
-def exercise(home, kind, slow=False):
-    lab = Lab(home, review_reads=True)
+def exercise(home, kind, slow=False, extended=False, delay=121, interval=76):
+    lab = Lab(home, review_reads=not extended)
     binary = shutil.which(kind)
     assert binary
     lab.env.update(MPA_AGY_HOOK_SCRIPT=str(REPO / "plugins/agy/mpa-hook.mjs"),
@@ -219,7 +286,8 @@ def exercise(home, kind, slow=False):
 
     with contextlib.ExitStack() as stack:
         api = lab.apis["local"] = stack.enter_context(endpoint(kind, 0))
-        api.RequestHandlerClass = SlowDiscovery if slow else PersonalTools
+        api.RequestHandlerClass = SlowDiscovery if slow or extended else PersonalTools
+        api.delay = delay
         api.script, api.required, api.phase = respond, "whoami", "discovery"
         folder = home / "source"
         login(folder, api)
@@ -229,6 +297,8 @@ def exercise(home, kind, slow=False):
         lab.profile("local")
         lab.service("secretary", "local")
         api.owner = lab.api("secretary", action="status")["agent_id"]
+        if extended:
+            return sustained(lab, api, interval)
         with Terminal(lab).open("en", 102, 30) as tty:
             tty.type("HELLO-USER")
             tty.keys("Enter")
@@ -255,8 +325,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=["pi", "codex", "dsh", "agy"])
     parser.add_argument("--slow", action="store_true", help="delay the first tool by 121 seconds")
+    parser.add_argument("--sustained", action="store_true", help="verify V2 over seven minutes and revoke a live turn")
     args = parser.parse_args()
-    if args.slow and args.kind != "agy":
-        parser.error("--slow requires agy")
+    if (args.slow or args.sustained) and args.kind != "agy":
+        parser.error("--slow and --sustained require agy")
     with tempfile.TemporaryDirectory(prefix="mpa-private-") as root:
-        exercise(Path(root), args.kind, args.slow)
+        exercise(Path(root), args.kind, args.slow, args.sustained)

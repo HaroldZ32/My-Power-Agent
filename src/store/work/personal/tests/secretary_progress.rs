@@ -693,7 +693,7 @@ fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
         }
         recovery::recover_pending(db).unwrap();
         let t = receipt(db, "long").unwrap();
-        let batch = recovery::tick(db, i64::MAX).unwrap();
+        let batch = recovery::tick(db, now_ms() + 2000).unwrap();
         if phase == "reserved" {
             assert_eq!(t["status"], "queued");
             assert_eq!(batch["jobs"].as_array().unwrap().len(), 1);
@@ -1044,7 +1044,17 @@ fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
             assert_eq!(batch["jobs"], json!([]));
             assert_eq!(batch["projects"], json!(["delta"]));
             let next = recovery::tick(&s.db, batch["next_ms"].as_i64().unwrap()).unwrap();
+            assert_eq!(batch["changed"], false);
             assert!(next["next_ms"].as_i64() > batch["next_ms"].as_i64());
+            assert_eq!(next["changed"], true);
+            assert_eq!(
+                next["next_ms"],
+                receipt(&s.db, "long").unwrap()["progress"]["wait"]["check_ms"]
+            );
+            assert_eq!(
+                recovery::tick(&s.db, batch["next_ms"].as_i64().unwrap()).unwrap()["changed"],
+                false
+            );
             assert_eq!(receipt(&s.db, "long").unwrap()["starts"], 1);
             if phase == "cancel" {
                 finish(
@@ -1107,5 +1117,67 @@ fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
                 assert_eq!(launch(&s.db, "long").unwrap()["starts"], 2);
             }
         }
+    }
+}
+
+#[test]
+fn queued_and_backoff_deadlines_survive_restarts_and_precede_charging() {
+    for phase in ["armed", "launch", "backoff", "resume"] {
+        let mut s = store();
+        set_turn_limit(&mut s, "cap", json!(3));
+        let db = &s.db;
+        let original = begin(db, &message(db, "long")).unwrap();
+        let identity = field(&original["to"], "identity").unwrap();
+        if phase == "armed" || phase == "launch" {
+            recovery::recover_pending(db).unwrap();
+            let deadline = original["progress"]["wait"]["check_ms"].as_i64().unwrap();
+            if phase == "armed" {
+                recovery::recover_pending(db).unwrap();
+                assert_eq!(recovery::tick(db, deadline).unwrap()["jobs"], json!([]));
+                assert_eq!(
+                    receipt(db, "long").unwrap()["reason"],
+                    "personal_queue_timeout"
+                );
+            } else {
+                assert_eq!(
+                    recovery::tick(db, deadline - 1).unwrap()["jobs"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                db.execute(
+                    "UPDATE personal_turns SET body=json_set(body,'$.progress.wait.check_ms',0)
+                    WHERE request_id='long'",
+                    [],
+                )
+                .unwrap();
+                assert_eq!(
+                    launch(db, "long").unwrap_err().code(),
+                    "personal_queue_timeout"
+                );
+            }
+            assert_eq!(budget::view(db, identity).unwrap()["started"], 0);
+            continue;
+        }
+        launch(db, "long").unwrap();
+        let scheduled = fail(db, 1, "service_timeout");
+        let since = scheduled["progress"]["wait"]["since_ms"].as_i64().unwrap();
+        let deadline = since + crate::secretary::QUEUE_LIMIT_MS;
+        recovery::recover_pending(db).unwrap();
+        if phase == "backoff" {
+            assert_eq!(recovery::tick(db, deadline).unwrap()["jobs"], json!([]));
+            assert_eq!(
+                receipt(db, "long").unwrap()["reason"],
+                "personal_queue_timeout"
+            );
+        } else {
+            let job = recovery::tick(db, deadline - 1).unwrap();
+            assert_eq!(
+                job["jobs"][0]["turn"]["progress"]["wait"]["check_ms"],
+                deadline
+            );
+        }
+        assert_eq!(budget::view(db, identity).unwrap()["started"], 1);
     }
 }

@@ -246,6 +246,9 @@ def unavailable(lab):
 
 def ambiguous(lab):
     def clarify(api, messages, names):
+        data = model_input(messages)
+        assert "require permission" in data["read_guidance"]
+        assert "directly readable" not in data["planning_guidance"]
         if "selected_project" in str(messages):
             assert "checkout-b" in str(messages) and "Seat" not in str(messages)
             return "chat_lookup", dict(project="checkout-b", view="progress")
@@ -255,15 +258,29 @@ def ambiguous(lab):
         api = setup(lab, stack, clarify)
         for name in ("checkout-a", "checkout-b"):
             lab.new_project(name)
+        marker = "DENIED-CHECKOUT-B-ORDER"
+        lab.spawn("8763")
+        lab.write("checkout-b", action="join", agent="8763", harness="pi")
+        lab.write("checkout-b", action="leader", agent="8763")
+        lab.write("checkout-b", action="create", scope="test", outcome=marker, acceptance="test")
         with Terminal(lab).open("zh", 100, 28) as tty:
             say(tty, "结算那边进度怎样")
             tty.wait("请选择本次指代的项目", also=("checkout-a", "checkout-b"), timeout=35)
             assert not any("checkout-" in prompt for prompt in api.prompts)
             tty.keys("2", "Enter")
             tty.wait("读取许可", also=("checkout-b", "项目进度和工单摘要"), timeout=35)
+            denied, = turns(lab)["pending"]
+            assert denied["resource"]["view"] == "progress" and denied["resource"]["project"] == "checkout-b"
+            before = api.posts
             tty.keys("n")
             tty.wait("已拒绝")
-            assert not turns(lab)["pending"] and all("progress" not in p for p in api.prompts)
+            assert lab.api("secretary", action="personal.request", id=denied["id"])["state"] == "denied"
+            assert not turns(lab)["pending"] and api.posts == before
+            # "progress" also occurs in static planning instructions. Test
+            # the protected record and actual tool results, not that word.
+            assert all(marker not in p for p in api.prompts)
+            assert not any(c["state"] == "verified" and c["source"].get("view") == "progress"
+                           for c in turns(lab)["items"][-1]["calls"])
             print("V4 two project matches, choosing one does not grant a restricted read")
 
 

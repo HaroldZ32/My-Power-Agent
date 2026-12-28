@@ -1,6 +1,6 @@
 # MPA 小版本 PLAN · M71　按任务进展防卡死，异常后自动接续
 
-**状态**　待实现，暂列 v0.7.2 候选更新点。基线为 [#264](https://github.com/HaroldZ32/My-Power-Agent/pull/264) 合入后的 `develop`（`d162598`）。版本号在发版时确认。
+**状态**　A–D 已实现。[联合验收记录](acceptance-m71.zh-CN.md)区分脚本、真实宿主和模拟供应方回执。暂列 v0.7.2 候选更新点。基线为 [#264](https://github.com/HaroldZ32/My-Power-Agent/pull/264) 合入后的 `develop`（`d162598`）。版本号在发版时确认。
 
 [首页演示](#start) · [怎么判断卡住](#signals) · [怎么恢复](#recovery) · [权限与费用](#access) · [开发任务](#work) · [验收矩阵](#verification) · [发布与回退](#release)
 
@@ -32,7 +32,7 @@
 <a id="signals"></a>
 ## 怎么判断卡住
 
-[秘书服务](../src/secretary/service.rs)的单轮执行和工具会话有效期都固定为 120 秒。[宿主内的检测](../src/secretary/service/progress.rs)已能识别周期为 1–12 的重复调用，[查询复用](../src/store/work/personal/requests/lookup.rs)也能拦住连续相同查询。换参数、换会话或只有心跳时，仍需结合事项进度判断。
+实施前，[秘书服务](../src/secretary/service.rs)的单轮执行和工具会话有效期都固定为 120 秒。[宿主内的检测](../src/secretary/service/progress.rs)已能识别周期为 1–12 的重复调用，[查询复用](../src/store/work/personal/requests/lookup.rs)也能拦住连续相同查询。换参数、换会话或只有心跳时，仍需结合事项进度判断。
 
 为同一事项分别记录**最近有效进展**、**最近宿主活动**和**正在等待的对象**。依据平台能核对的事件判断。模型自述、流式字数、心跳和刷新时间只表明有活动，不能清零停滞记录。
 
@@ -45,7 +45,7 @@
 | 进程退出、连接断开或探测持续失败 | 结束当前尝试，先核对在途操作。明确区分「已失败」和「结果未知」 |
 | 用户停止、拒绝、暂缓，或授权被撤销、过期 | 停止自动推进。保留已完成的事实，迟到事件不能让旧任务复活 |
 
-**首轮计时方案**　以假时钟验证并用宿主实测校准。推理阶段连续 120 秒无进展就显示慢响应并探测，300 秒仍无进展则结束这次尝试并核对结果。进程明确退出时立刻处理。启动、探测、取消、清理各自有界。排队与业务等待各用自己的期限，到点只核对对应依赖，逾期按职责上报。用户待批保持待批。任何计时器都不能代替用户给出批准。
+**计时方案**　已用假时钟和真实 AGY 客户端验证。推理阶段连续 120 秒无进展就显示慢响应并探测，300 秒仍无进展则结束这次尝试并核对结果。进程明确退出时立刻处理。启动、探测、取消、清理各自有界。排队与业务等待各用自己的期限，到点只核对对应依赖，逾期按职责上报。用户待批保持待批。任何计时器都不能代替用户给出批准。
 
 **同步更新执行期限和工具会话期限。** 存活的服务会话在校验当前身份、尝试和有效授权后，按阶段更新短期工具访问期限。覆盖慢响应观察期，保证第 121 秒返回的首个合法工具调用可用。结束、撤权或换宿主时马上注销旧会话。任期、一次性许可、项目授权和用户设定的费用限制独立生效。
 
@@ -83,17 +83,17 @@
 
 批准绑定方案、工程实例、目标集合、人员、版本及费用条件。内容不变且批准仍有效时沿用原决定。范围或影响改变时，展示差异和完整新方案再请用户决定。被拒绝、已撤销或已消费的一次性许可不能重放。
 
-**费用单独控制。** 秘书继续沿用可选的 `/budget`。总经理新任命时，拟把默认建议的 4 次咨询改成可明示批准的「按授权事项咨询」，任命卡写清范围、有效期及可能持续产生的费用。保留逐次确认和指定次数。新模式用独立字段表达。旧任期、接口省略值、`advice_calls=0` 和历史用量保持[现有语义](secretary.zh-CN.md)，不自动放宽。工程执行沿用原任务授权。每次新付费调用都须先核权并单独记账。费用异常时告警，保留资源保护和用户立即停止入口。
+**费用单独控制。** 秘书继续沿用可选的 `/budget`。总经理新任命时，原先默认建议的 4 次咨询已改成可明示批准的「按授权事项咨询」，任命卡写清范围、有效期及可能持续产生的费用。保留逐次确认和指定次数。新模式用独立字段表达。旧任期、接口省略值、`advice_calls=0` 和历史用量保持[现有语义](secretary.zh-CN.md)，不自动放宽。工程执行沿用原任务授权。每次新付费调用都须先核权并单独记账。费用异常时告警，保留资源保护和用户立即停止入口。
 
 <a id="work"></a>
 ## 开发任务
 
 按顺序交付，每批附带对应验收记录。先观察误判，再开启自动恢复。
 
-- [ ] **A · 记录进展。** 在[个人事项](../src/store/work/personal/matters.rs)和[请求记录](../src/store/work/personal/requests.rs)上关联步骤、证据摘要、尝试、等待条件和恢复阶段。先只记录判定，保持原行为。用 V1–V3 核对判定记录。
-- [ ] **B · 识别停滞。** 联调[工具调用](../src/secretary/service/progress.rs)、[查询复用](../src/store/work/personal/requests/lookup.rs)和[服务期限](../src/secretary/service.rs)。将原来封住整轮的循环标记改为可纠偏的步骤状态。用 V1–V4 核对期限和纠偏。
-- [ ] **C · 接续与核账。** 串起[个人会话与排队](../src/secretary/personal.rs)、[审批回执](../src/store/work/personal/requests/plans.rs)、[任命](../src/store/work/personal/requests/plans/assignment.rs)与[总经理咨询](../src/store/work/personal/requests/plans/manager.rs)。每次执行只由一个组件负责恢复。常驻宿主仍由[现有 Watchdog](../src/orchestrator/watchdog.rs)管理。用 V3–V8 核对恢复和授权。
-- [ ] **D · 首页与发布。** [首页](../src/bin/mpa/console/view/composer_view.rs)显示最近进展、等待原因、下次动作和停止入口。合并重复提醒，更新[使用指南](secretary.zh-CN.md)及[接续说明](continuity.zh-CN.md)。完成 V1–V9 联合验收。
+- [x] **A · 记录进展。** 在[个人事项](../src/store/work/personal/matters.rs)和[请求记录](../src/store/work/personal/requests.rs)上关联步骤、证据摘要、尝试、等待条件和恢复阶段。先只记录判定，保持原行为。用 V1–V3 核对判定记录。
+- [x] **B · 识别停滞。** 联调[工具调用](../src/secretary/service/progress.rs)、[查询复用](../src/store/work/personal/requests/lookup.rs)和[服务期限](../src/secretary/service.rs)。将原来封住整轮的循环标记改为可纠偏的步骤状态。用 V1–V4 核对期限和纠偏。
+- [x] **C · 接续与核账。** 串起[个人会话与排队](../src/secretary/personal.rs)、[审批回执](../src/store/work/personal/requests/plans.rs)、[任命](../src/store/work/personal/requests/plans/assignment.rs)与[总经理咨询](../src/store/work/personal/requests/plans/manager.rs)。每次执行只由一个组件负责恢复。常驻宿主仍由[现有 Watchdog](../src/orchestrator/watchdog.rs)管理。用 V3–V8 核对恢复和授权。
+- [x] **D · 首页与发布。** [首页](../src/bin/mpa/console/view/composer_view.rs)显示最近进展、等待原因、下次动作和停止入口。合并重复提醒，更新[使用指南](secretary.zh-CN.md)及[接续说明](continuity.zh-CN.md)。完成 V1–V9 联合验收。
 
 <a id="verification"></a>
 ## 验收矩阵

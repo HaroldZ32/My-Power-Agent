@@ -4,8 +4,7 @@ use super::*;
 use tokio::sync::watch;
 use tokio::time::{sleep_until, timeout};
 
-const SLOW: Duration = Duration::from_secs(120);
-const STALLED: Duration = Duration::from_secs(300);
+use crate::secretary::{PROBE_AFTER as SLOW, STALL_AFTER as STALLED};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Window {

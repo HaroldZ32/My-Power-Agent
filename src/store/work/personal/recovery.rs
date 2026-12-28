@@ -307,15 +307,10 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
             report(db, key, e.code())?;
         } else if confirmed(db, &t)? {
             complete_locally(db, key)?;
+        } else if progress::queue_expired(&p["wait"], now_ms()) {
+            report(db, key, "personal_queue_timeout")?;
         } else if p["wake"] != "turn" {
-            if p["wait"]["check_ms"]
-                .as_i64()
-                .is_some_and(|due| due <= now_ms())
-            {
-                report(db, key, "personal_queue_timeout")?;
-            } else {
-                db.execute("UPDATE personal_turns SET body=json_set(body,'$.progress.wake','turn') WHERE request_id=?",[key])?;
-            }
+            db.execute("UPDATE personal_turns SET body=json_set(body,'$.progress.wake','turn') WHERE request_id=?",[key])?;
         }
     }
     Ok(())
@@ -343,6 +338,8 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
         if wake == "order" {
             match orders::reconcile(db, &t, now)? {
                 orders::Check::Sleep(due) => {
+                    // A new check time must reach already-open home screens.
+                    changed |= wait["check_ms"].as_i64() != Some(due);
                     projects.insert(field(&wait["order"], "project")?.to_owned());
                     next = Some(next.map_or(due, |n| n.min(due)));
                 }
@@ -352,6 +349,11 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
                 }
                 orders::Check::Done => changed = true,
             }
+            continue;
+        }
+        if wake == "turn" && progress::queue_expired(wait, now) {
+            report(db, key, "personal_queue_timeout")?;
+            changed = true;
             continue;
         }
         let due = if wait["kind"] == "queue" {
@@ -414,7 +416,7 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
             if wake == "turn" {
                 if wait["kind"] != "queue" {
                     db.execute("UPDATE personal_turns SET body=json_set(body,'$.progress.wait',json(?)) WHERE request_id=?",
-                        params![progress::initial(now)["wait"].to_string(),key])?;
+                        params![progress::initial(wait["since_ms"].as_i64().unwrap_or(now))["wait"].to_string(),key])?;
                 }
                 jobs.push(json!({"turn":receipt(db,key)?}));
             } else {
