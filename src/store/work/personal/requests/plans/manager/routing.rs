@@ -57,6 +57,31 @@ pub(super) fn binding(
     Ok(choice)
 }
 
+// Only trust a picker label if both its ID and the displayed fields
+// match the current roster. Bare selectors still use select_for_turn.
+fn owner_selector<'a>(roster: &[Value], value: &'a str) -> Option<&'a str> {
+    let value = value.trim();
+    let Some((prefix, tag)) = value.rsplit_once('#') else {
+        return Some(value);
+    };
+    let (id, suffix) = tag
+        .split_once(" · ")
+        .map_or((tag, None), |(id, label)| (id, Some(label)));
+    if id.is_empty()
+        || !id.bytes().all(|c| c.is_ascii_digit())
+        || (prefix.is_empty() && suffix.is_none())
+    {
+        return Some(value);
+    }
+    let live = roster.iter().find(|p| p["id"] == id)?;
+    let matches = if prefix.is_empty() {
+        suffix.is_some_and(|name| live["name"] == name)
+    } else {
+        live["name"] == prefix.trim_end() && suffix.is_none_or(|role| live["role"] == role)
+    };
+    matches.then_some(id)
+}
+
 /// Resolve both the human name and the proposed selector against the same
 /// authenticated project roster. A manager may choose a member only when
 /// the user has not already selected one.
@@ -86,11 +111,9 @@ pub(super) fn owner(
     let requested = if let Some(value) = call.args["owner"].as_str() {
         // The picker may supply “Name #id”. Verify the immutable identity
         // against the full roster before checking subtask eligibility.
-        let selector = value
-            .rsplit_once('#')
-            .map(|(_, id)| id.trim())
-            .filter(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
-            .unwrap_or(value);
+        let Some(selector) = owner_selector(&roster, value) else {
+            return Ok(Err(Preview::Unavailable("assignment_changed")));
+        };
         match assignment::select_for_turn(call.db, call.turn, &roster, selector, Some((name, uid)))?
         {
             Ok((selected, None)) if selected["role"] == "leader" => {

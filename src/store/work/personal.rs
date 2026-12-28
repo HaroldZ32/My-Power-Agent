@@ -9569,6 +9569,15 @@ mod tests {
         );
         assert_eq!(unchanged["state"], "unavailable");
         assert_eq!(unchanged["reason"], "already_assigned_to_owner");
+        let stale = run_order_plan(
+            db,
+            "c5-reassign-mismatched-label",
+            "把 SUB-ONE 改派给 Alice #8383",
+            json!({"action": "reassign", "project": "alpha", "order": sub1_id, "owner": "Alice #8383"}),
+        );
+        assert_eq!(stale["state"], "unavailable");
+        assert_eq!(stale["reason"], "assignment_changed");
+        assert_eq!(Board::load(db, &p_alpha).unwrap().version, b_tm.version);
         // Reassign sub1 from 8382 to 8383, and verify bound verifier subtask cannot be reassigned (`reissue_verification_required`)!
         let reas_done = run_order_plan(
             db,
