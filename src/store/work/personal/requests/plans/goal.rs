@@ -32,6 +32,16 @@ fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
     )
 }
 
+fn goal_choice(o: &Order) -> String {
+    let title: String = o
+        .outcome
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(84)
+        .collect();
+    format!("[目标] {title} · {} · {}", o.state, o.id)
+}
+
 fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
     let selector = a.get("goal").map(|_| field(a, "goal")).transpose()?;
     let mut options = Vec::new();
@@ -44,12 +54,10 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
             if o.id == trimmed {
                 return Ok(Ok(i));
             }
-            if let Some(tail_id) = trimmed.rsplit(" · ").next().map(str::trim) {
-                if tail_id != trimmed && o.id == tail_id {
-                    return Ok(Ok(i));
-                }
-            }
-            if !people::fold(&o.outcome).contains(&people::fold(trimmed)) {
+            // A title can end in another goal's ID. Match a complete live
+            // choice, keeping any colliding title in the clarification set.
+            let choice = trimmed.starts_with("[目标] ") && goal_choice(o) == trimmed;
+            if !choice && !people::fold(&o.outcome).contains(&people::fold(trimmed)) {
                 continue;
             }
         }
@@ -68,22 +76,7 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
         [i] => Ok(Ok(*i)),
         _ => Ok(Err(clarify(
             "Which goal? · 请选择目标",
-            options
-                .iter()
-                .map(|i| {
-                    let o = &b.orders[*i];
-                    format!(
-                        "[目标] {} · {} · {}",
-                        o.outcome
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(84)
-                            .collect::<String>(),
-                        o.state,
-                        o.id
-                    )
-                })
-                .collect(),
+            options.iter().map(|&i| goal_choice(&b.orders[i])).collect(),
         )?)),
     }
 }
