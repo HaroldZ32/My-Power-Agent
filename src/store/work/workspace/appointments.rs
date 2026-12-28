@@ -179,8 +179,8 @@ pub(super) fn services(db: &Connection, people: &mut BTreeMap<String, Person>) -
         let Some(person) = agent.and_then(|id| people.get_mut(id)) else {
             continue;
         };
-        let expired = role == "manager"
-            && manager["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms();
+        let expired =
+            role == "manager" && !director::authority::in_term(&manager["policy"], now_ms());
         person.appointments.push(json!({"agent_id":role,"person_id":person.id,"identity":person.identity,
                 "project":"","instance":"","mode":"service","role":role,"status":if expired{"expired"}else{"active"},
                 "appointment":if role=="manager"{manager["epoch"].to_string()}else{person.identity.clone()},

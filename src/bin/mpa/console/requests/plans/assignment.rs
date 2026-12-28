@@ -13,8 +13,8 @@ fn name(action: &Value) -> &'static str {
         "leader" => tr("Project lead", "项目负责人"),
         "appoint" => tr("Appoint manager", "任命总经理"),
         "dismiss" => tr("Dismiss manager", "解除总经理"),
-        "staffing_delegate" => tr("Grant staffing delegation", "授予项目常设增员委托"),
-        "staffing_delegate_stop" => tr("Revoke staffing delegation", "停止项目常设增员委托"),
+        "staffing_delegate" => tr("Allow staffing recommendations", "允许项目补员推荐"),
+        "staffing_delegate_stop" => tr("End staffing recommendations", "停止项目补员推荐"),
         "shortage_decline" => tr("Decline staffing request", "驳回项目增员请求"),
         _ => tr("Runtime change", "切换任职模型"),
     }
@@ -33,16 +33,18 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
         Some(0) => tr("observe only", "仅观察"),
         Some(1) => tr("advise", "建议"),
         Some(2) => tr(
-            "manage project work and assign idle members",
-            "项目内排期、派单和调入空闲人员",
+            "schedule and assign work to current members",
+            "项目内排期并给现有成员派单",
         ),
         _ => tr("limited issue delegation", "限定议题委托"),
     };
     lines.push(format!(
-        "  {scope} · L{} {level} · {} {}",
+        "  {scope} · L{} {level} · {}",
         policy["level"],
-        tr("until", "截至"),
-        conversation::time_label(policy["expires_ms"].as_i64().unwrap_or_default())
+        policy["expires_ms"]
+            .as_i64()
+            .map(|t| format!("{} {}", tr("until", "截至"), conversation::time_label(t)))
+            .unwrap_or_else(|| tr("Ongoing", "长期任职").into())
     ));
     for (k, description) in [
         ("contact", tr("May contact leads", "可联系负责人")),
@@ -56,46 +58,17 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
             lines.push(format!("  {description}"));
         }
     }
-    if policy["advice_per_matter"] == true {
-        lines.push(
-            tr(
-                "  One automatic consultation per authorized user request. No term cap.",
-                "  每项授权委托最多自动咨询一次，任内不设总次数上限。",
-            )
-            .into(),
-        );
-        lines.push(tr("  Shares the brief, candidates and relevant work. Set 0 calls for per-call approval. Hiring, removal and new run grants require review.",
-            "  转交委托、人员候选和相关工单。设为 0 次可逐次确认。增删人员和新增开工授权仍需审批。").into());
-    } else if let Some(n) = policy["advice_calls"].as_u64() {
-        lines.push(format!(
-            "  {} {n} {}",
-            tr("Automatic manager advice up to", "任内自动咨询总经理最多"),
-            tr("consultations across these projects", "次，以上项目共用")
-        ));
-        if let Some(used) = policy["advice_used"].as_u64() {
-            lines.push(format!(
-                "  {} {used} · {} {}",
-                tr("Used", "已用"),
-                tr("Remaining", "剩余"),
-                n.saturating_sub(used)
-            ));
-        }
-        lines.push(tr("  Sends the brief, roster, candidates and relevant task to the configured manager. Set 0 to ask before each call.",
-            "  当前委托、人员候选和相关工单发给所配总经理。设为 0 可逐次确认是否咨询。").into());
-        if policy["level"] == 2 {
-            lines.push(tr("  In this scope the manager may assign idle members and organize work directly. Hiring, removal and new run grants require your approval.",
-            "  授权范围内，总经理可直接安排任务、调入空闲成员。新招、删人和新增开工授权需你批准。").into());
-        }
+    if policy["level"] == 2 {
+        lines.push(tr("  The manager can dispatch within these projects. You review all membership changes.",
+            "  总经理可在上述项目内直接派单，每项任职变动由你决定。").into());
     }
     let d = &policy["delegation"];
     if d.is_object() {
         lines.push(format!(
-            "  {} · {} / {} · {} {}",
+            "  {} · {} / {}",
             label(&d["relation"]),
             label(&d["provider"]),
-            label(&d["category"]),
-            tr("remaining", "剩余次数"),
-            d["remaining"]
+            label(&d["category"])
         ))
     }
 }
@@ -134,26 +107,17 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     if act == "staffing_delegate" {
         let d = &e["delegation"];
         lines.push(format!(
-            "  {} {} (epoch v{}) · {} {}",
+            "  {} {} (v{})",
             tr("Manager", "总经理"),
             person(&e["person"]),
-            d["epoch"],
-            tr("until", "截至"),
-            conversation::time_label(d["deadline_ms"].as_i64().unwrap_or_default())
+            d["epoch"]
         ));
         let roles_str = items(&d["roles"])
             .iter()
             .map(label)
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(format!(
-            "  {} {roles_str} · {} {} · {} {}",
-            tr("Roles", "允许岗位"),
-            tr("People limit", "人数上限"),
-            d["max_people"],
-            tr("Manager calls", "调用预算"),
-            d["max_calls"]
-        ));
+        lines.push(format!("  {} {roles_str}", tr("Roles", "允许岗位")));
         for p in items(&e["people"]) {
             lines.push(format!(
                 "  {} {}",
@@ -163,8 +127,8 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         }
         lines.push(
             tr(
-                "  Standing mandate may consult the manager when leader requests staffing",
-                "  负责人提出缺人请求时可能自动请总经理评估",
+                "  The manager may recommend candidates. You decide each membership change.",
+                "  负责人申请补员时，总经理可推荐候选人。每项任职变动由你决定。",
             )
             .into(),
         );
@@ -173,20 +137,16 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     if act == "staffing_delegate_stop" {
         let d = &e["delegation"];
         lines.push(format!(
-            "  {} {} · {} {} · {} {} / {} {}",
-            tr("Delegation", "委托编号"),
+            "  {} {} · {} {}",
+            tr("Recommendation authority", "补员推荐授权"),
             label(&d["delegation_id"]),
             tr("Manager", "总经理"),
-            person(&e["person"]),
-            tr("used people", "已补人数"),
-            d["people_used"],
-            tr("calls", "已调用"),
-            d["calls_used"]
+            person(&e["person"])
         ));
         lines.push(
             tr(
                 "  Revokes active mandate and returns pending shortage checks to manual review",
-                "  立即收回增员委托，在途裁决转为人工审核",
+                "  立即停止推荐，未完结申请由你决定",
             )
             .into(),
         );
@@ -386,13 +346,9 @@ pub(super) fn receipt(v: &Value) -> String {
     }
     if v["action"] == "staffing_delegate" {
         return format!(
-            "{action} {} · {} · {} {} / {} {}",
+            "{action} {} · {}",
             label(&v["project"]),
-            label(&v["delegation_id"]),
-            tr("max people", "人数上限"),
-            v["max_people"],
-            tr("calls", "调用"),
-            v["max_calls"]
+            label(&v["delegation_id"])
         );
     }
     if v["action"] == "staffing_delegate_stop" {

@@ -10,21 +10,21 @@ impl ControlPlaneHandle {
         request: Value,
         mut next: Value,
     ) -> Result<Value, ControlError> {
-        for _ in 0..17 {
+        let mut issued = std::collections::BTreeSet::new();
+        loop {
             let (Some(id), Some(name)) =
                 (next["issue"]["id"].as_str(), next["issue"]["name"].as_str())
             else {
                 return Ok(next);
             };
+            if !issued.insert(id.to_owned()) {
+                return Err(ControlError::Conflict("staffing_issuance_unchanged".into()));
+            }
             let mut issue = request.clone();
             issue["issue_id"] = json!(id);
             self.spawn_agent_locked(id, name, Some(issue)).await?;
             next = self.secretary_store(request.clone()).await?;
         }
-        if next["issue"].is_object() {
-            return Err(ControlError::Conflict("staffing_batch_limit".into()));
-        }
-        Ok(next)
     }
 
     /// Drain one durable request, serialized with the optional adviser.
@@ -61,7 +61,7 @@ impl ControlPlaneHandle {
     /// reconstructs the preview from fresh state, including the receipt check.
     pub(super) async fn resolve_draft(&self, mut request: Value) -> Result<Value, ControlError> {
         use tokio::time::{timeout_at, Duration, Instant};
-        let deadline = Instant::now() + Duration::from_secs(18);
+        let mut queries = std::collections::BTreeSet::new();
         request["probes"] = json!([]);
         loop {
             let guard = self.lifecycle_lock.lock().await;
@@ -73,11 +73,16 @@ impl ControlPlaneHandle {
                 return Ok(result);
             };
             drop(guard);
-            let count = request["probes"].as_array().unwrap().len();
-            if count >= 16 || Instant::now() >= deadline {
+            if !queries.insert(query.to_string()) {
+                if request["discovery_exhausted"] == true {
+                    return Err(ControlError::Conflict(
+                        "staffing_discovery_unchanged".into(),
+                    ));
+                }
                 request["discovery_exhausted"] = json!(true);
                 continue;
             }
+            let deadline = Instant::now() + Duration::from_secs(18);
             if query["action"] == "sources" {
                 let root = self.state_dir().to_owned();
                 let list = timeout_at(

@@ -37,6 +37,7 @@ pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
 pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
 mod director;
+pub(crate) use director::authority::in_term as active_manager_term;
 pub(super) use director::coordination::initialize as initialize_manager_reviews;
 mod inspection;
 mod issue;

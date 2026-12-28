@@ -586,7 +586,6 @@ pub(super) fn delegate(
     policy: &Value,
 ) -> Result<Value> {
     let v = load(db, field(r, "id")?, &uid(db, &p.name)?)?;
-    let grant = &policy["delegation"];
     if project_view(db, field(&v, "to")?, v.clone())?["reference_stale"] == true {
         return conflict("contract_needs_review");
     }
@@ -595,17 +594,10 @@ pub(super) fn delegate(
     if caller.status != "active" {
         return conflict("outside_delegation");
     }
-    if grant["relation"] != v["relation"]
-        || grant["category"] != v["category"]
-        || grant["remaining"].as_i64().unwrap_or(0) < 1
-        || policy["projects"][field(&v, "caller")?] != v["from"]
-        || policy["projects"][&p.name] != v["to"]
-        || !matches!(v["state"].as_str(), Some("REPORTED" | "REOPENED"))
-    {
+    if !director::authority::permits_issue(policy, &v, &p.name, now_ms()) {
         return conflict("outside_delegation");
     }
     let mut result = edit(db, p, b, &format!("manager:{actor}"), r, None)?;
-    db.execute("UPDATE director_manager SET policy=json_set(policy,'$.delegation.remaining',json_extract(policy,'$.delegation.remaining')-1)",[])?;
     result["delegated_by"] = json!("0");
     Ok(result)
 }

@@ -28,10 +28,11 @@ pub(super) fn begin(
     }
     .record(tx)?;
     plan["_dispatch_source"] = json!(id);
+    routing::pin(tx, plan, field(req, "text")?)?;
     Ok(())
 }
 
-pub(super) fn reserve<'a>(tx: &Transaction<'_>, plan: &'a Value, key: &str) -> Result<Item<'a>> {
+pub(super) fn frozen<'a>(tx: &Transaction<'_>, plan: &'a Value) -> Result<(Item<'a>, String)> {
     // An import may have established the project identity in an earlier step.
     // Recheck both it and the secretary incarnation before binding the item.
     let contact = address::role(tx, "0", "secretary", None)?;
@@ -51,9 +52,15 @@ pub(super) fn reserve<'a>(tx: &Transaction<'_>, plan: &'a Value, key: &str) -> R
     item.freeze(
         tx,
         &original,
-        &json!({"project":plan["project"], "write_paths":plan["pending"][0]["write_paths"]}),
+        &json!({"project":plan["project"], "write_paths":plan["pending"][0]["write_paths"],"constraints":plan["_constraints"]}),
     )?;
     dispatch::seal(tx, source)?;
+    Ok((item, original))
+}
+
+pub(super) fn reserve<'a>(tx: &Transaction<'_>, plan: &'a Value, key: &str) -> Result<Item<'a>> {
+    let (item, _) = frozen(tx, plan)?;
+    let op = field(plan, "operation_id")?;
     if item.reserve(tx, Action::Root, op, key)?.is_some() {
         // A committed create also removes this pending step in the same TX.
         // An inconsistent/incomplete operation is for reconciliation only.

@@ -58,27 +58,32 @@ fn review_order(o: &Order) -> Value {
             "snapshot_id":g["snapshot_id"],"verification":g["verification"]}))})
 }
 
-fn create(a: &Value, dispatch: &str) -> Result<Value> {
+fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
     let paths = runs::grants(a, None)?;
+    if (readonly || a["work_kind"] == "read_only") && !paths.is_empty() {
+        return invalid("read_only_goal_has_writes");
+    }
+    let kind = if readonly || a["work_kind"] == "read_only" {
+        "read_only"
+    } else {
+        "change"
+    };
     let planning = ["scope", "acceptance", "verification"]
         .iter()
-        .any(|k| a.get(*k).is_none())
-        || (paths.is_empty() && a["work_kind"] == "change");
-    let mut input = json!({"action":"create","outcome":field(a,"outcome")?,"draft":dispatch=="register",
-        "planning":planning,"write_paths":paths,"require_independent":flag(a,"require_independent")?});
-    if a.get("scope").is_some() {
-        input["scope"] = json!(field(a, "scope")?);
-    }
-    if a.get("work_kind").is_some() {
-        input["work_kind"] = a["work_kind"].clone();
-    } else if planning {
-        input["work_kind"] = json!(if paths.is_empty() {
-            "read_only"
-        } else {
-            "change"
-        });
+        .any(|key| a.get(*key).is_none())
+        || (kind == "change" && paths.is_empty());
+    let mut result = json!({"action":"create","outcome":field(a,"outcome")?,
+        "planning":planning,"work_kind":kind,"draft":dispatch=="register","write_paths":paths,
+        "require_independent":flag(a,"require_independent")?});
+    match dispatch {
+        "execute" | "hold" => result["dispatch_intent"] = json!(dispatch),
+        "register" => result["dispatch_intent"] = json!("draft"),
+        _ => {}
     }
     let mut acceptance = Vec::new();
+    if a.get("scope").is_some() {
+        result["scope"] = json!(field(a, "scope")?);
+    }
     if a.get("acceptance").is_some() {
         acceptance.push(field(a, "acceptance")?.to_owned());
     }
@@ -89,14 +94,9 @@ fn create(a: &Value, dispatch: &str) -> Result<Value> {
         ));
     }
     if !acceptance.is_empty() {
-        input["acceptance"] = json!(acceptance.join("\n"));
+        result["acceptance"] = json!(acceptance.join("\n"));
     }
-    match dispatch {
-        "execute" | "hold" => input["dispatch_intent"] = json!(dispatch),
-        "register" => input["dispatch_intent"] = json!("draft"),
-        _ => {}
-    }
-    Ok(input)
+    Ok(result)
 }
 
 fn checked_dispatch(a: &Value) -> Result<&str> {
@@ -230,7 +230,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut input;
     let mut result;
     if op == "create" {
-        input = create(a, dispatch)?;
+        input = create(a, dispatch, intent::investigation::read_only(call.turn))?;
         b.apply(&p, "0", &input)?;
         // A disposable ID makes the preview stable. The actual
         // work order ID is allocated only in the final write transaction.
@@ -240,6 +240,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             .ok_or_else(|| Error::Request("missing_goal".into()))?;
         inserted.id = "new-goal".into();
         result = review_order(inserted);
+        result["work_kind"] = input["work_kind"].clone();
+        result["planning"] = input["planning"].clone();
         b.version += 1;
     } else {
         let i = match select(&b, a)? {

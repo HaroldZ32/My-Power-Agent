@@ -4,7 +4,11 @@ use super::*;
 
 fn current(db: &Connection, p: &ProjectRecord, epoch: &Value, agent: &Value) -> Result<Value> {
     let m = director::appointment(db)?;
-    if &m["agent"] != agent || !agent.is_string() || &m["epoch"] != epoch {
+    if &m["agent"] != agent
+        || !agent.is_string()
+        || &m["epoch"] != epoch
+        || !matches!(m["policy"]["level"].as_u64(), Some(1 | 2))
+    {
         return conflict("appointment_changed");
     }
     director::check_scope(db, &m["policy"], p)?;
@@ -52,9 +56,8 @@ impl Review<'_> {
         let m = director::appointment(self.tx)?;
         let policy = &m["policy"];
         let valid = m["agent"].is_string()
-            && policy["expires_ms"]
-                .as_i64()
-                .is_some_and(|until| until > now_ms());
+            && matches!(policy["level"].as_u64(), Some(1 | 2))
+            && director::authority::in_term(policy, now_ms());
         let authorized = valid && policy["projects"][&self.p.name] == self.uid;
         let host = roles::service_seat(self.tx, "manager").ok().map(|(_, s)| s);
         let configured = host
@@ -75,12 +78,6 @@ impl Review<'_> {
         }
         let m = director::appointment(self.tx)?;
         let mut policy = m["policy"].clone();
-        // This review adds a project, not paid access to a new audience.
-        if let Some(fields) = policy.as_object_mut() {
-            fields.remove("advice_calls");
-            fields.remove("advice_per_matter");
-            fields.remove("advice_used");
-        }
         policy["projects"][&self.p.name] = json!(self.uid);
         Ok(
             json!({"kind":"manager_scope","agent":m["agent"],"previous_epoch":m["epoch"],
@@ -95,7 +92,7 @@ impl Review<'_> {
             return conflict("manager_unavailable_choose_manually");
         }
         current(self.tx, self.p, &manager["epoch"], &manager["agent"])?;
-        let count = integer(plan.get("count"), 1, 16, "invalid_staffing_count")?;
+        let count = integer(plan.get("count"), 1, i64::MAX, "invalid_staffing_count")?;
         let h = models::harness(plan)?;
         let mut options = BTreeMap::<String, Value>::new();
         for role in ["leader", "member"] {
@@ -127,11 +124,11 @@ impl Review<'_> {
         }
         let context = json!({"project":self.p.name,"goal":field(plan,"goal")?,
             "need_leader":b.leader.is_none(),"members_needed":count,
-            "candidates":options.into_values().take(64).collect::<Vec<_>>()});
+            "candidates":options.into_values().collect::<Vec<_>>()});
         Ok(
             json!({"kind":"advice","agent":manager["agent"],"epoch":manager["epoch"],
             "expires_ms":manager["expires_ms"],"host":manager["host"],"harness":h,"context":context,
-            "pool_observation":self.pool_observation(),"may_charge":true}),
+            "pool_observation":self.pool_observation()}),
         )
     }
 
@@ -143,7 +140,7 @@ impl Review<'_> {
     ) -> Result<ControlOutcome> {
         if effect["kind"] == "manager_scope" {
             let agent = field(&effect, "agent")?;
-            if effect["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+            if !director::authority::in_term(&effect["policy"], now_ms())
                 || Store::query_agent(tx, agent)?.is_none()
             {
                 return conflict("manager_not_authorized");
@@ -218,10 +215,7 @@ fn parse(effect: &Value, v: &Value) -> Result<Value> {
         .as_array()
         .ok_or_else(|| Error::Request("invalid_suggestion".into()))?;
     let needed = context["members_needed"].as_u64().unwrap_or_default() as usize;
-    if members.len() > needed
-        || !v["alternatives"].is_array()
-        || rows(&v["alternatives"]).len() > 16
-    {
+    if members.len() > needed || !v["alternatives"].is_array() {
         return invalid("invalid_suggestion_size");
     }
     for id in members {

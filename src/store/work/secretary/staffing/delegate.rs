@@ -1,4 +1,4 @@
-//! A local, reviewed mandate to add idle workers. The manager receives
+//! A local, reviewed mandate to recommend idle workers. The manager receives
 //! a closed candidate list and can only return a subset of its IDs.
 use super::*;
 mod dispatch;
@@ -102,12 +102,13 @@ fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
         [],
         |r| r.get(0),
     )?;
-    let reason = if now_ms() >= deadline || d["deadline_ms"] != deadline {
+    let reason = if !director::authority::nomination_in_term(&d, deadline, now_ms()) {
         "expired"
     } else if appointment["agent"] != d["agent"]
         || appointment["epoch"] != d["epoch"]
         || appointment["policy"]["projects"][project] != uid
-        || appointment["policy"]["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+        || !matches!(appointment["policy"]["level"].as_u64(), Some(1 | 2))
+        || !director::authority::in_term(&appointment["policy"], now_ms())
     {
         "appointment_changed"
     } else if d["policy_version"] != version {
@@ -117,7 +118,7 @@ fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
     {
         "leader_changed"
     } else {
-        return Ok(Some(d));
+        return Ok(Some(director::authority::recommendation(d)));
     };
     close(db, &mut d, reason)?;
     Ok(None)
@@ -132,23 +133,10 @@ impl Review<'_> {
                 return conflict("delegation_not_active");
             };
             return Ok(
-                json!({"kind":"delegate.stop","delegation_id":d["delegation_id"],"agent":d["agent"],"epoch":d["epoch"],
-                "calls_used":d["calls_used"],"people_used":d["people_used"],"added":d["added"]}),
+                json!({"kind":"delegate.stop","delegation_id":d["delegation_id"],"agent":d["agent"],"epoch":d["epoch"],"review_required":true}),
             );
         }
-        fields(
-            plan,
-            &[
-                "kind",
-                "agent",
-                "epoch",
-                "roles",
-                "pool",
-                "max_people",
-                "deadline_ms",
-                "max_calls",
-            ],
-        )?;
+        fields(plan, &["kind", "agent", "epoch", "roles", "pool"])?;
         if present.is_some() {
             return conflict("stop_staffing_delegation_first");
         }
@@ -156,30 +144,16 @@ impl Review<'_> {
         if manager["available"] != true
             || manager["agent"] != plan["agent"]
             || manager["epoch"] != plan["epoch"]
-            || manager["level"].as_i64().unwrap_or_default() < 1
         {
             return conflict("manager_not_authorized");
         }
         let Some(leader) = &b.leader else {
             return conflict("missing_leader");
         };
-        let term = integer(
-            plan.get("deadline_ms"),
-            now_ms() + 1,
-            manager["expires_ms"].as_i64().unwrap_or(0),
-            "invalid_delegation_expiry",
-        )?;
         let requests = rows(&plan["pool"]);
-        if requests.is_empty() || requests.len() > 64 {
+        if requests.is_empty() {
             return invalid("invalid_delegation_pool");
         }
-        let count = integer(
-            plan.get("max_people"),
-            1,
-            requests.len() as i64,
-            "invalid_delegation_capacity",
-        )?;
-        let calls = integer(plan.get("max_calls"), 1, 1024, "invalid_delegation_budget")?;
         let mut roles = BTreeSet::new();
         for item in rows(&plan["roles"]) {
             let role = item.as_str().unwrap_or_default();
@@ -214,8 +188,7 @@ impl Review<'_> {
         Ok(
             json!({"kind":"delegate","agent":manager["agent"],"epoch":manager["epoch"],"manager_runtime":manager["host"],
             "leader":leader,"leader_appointment":b.appointments.get(leader),"roles":roles,"pool":pool,
-            "deadline_ms":term,"max_people":count,"max_calls":calls,"calls_used":0,"people_used":0,"added":[],
-            "may_charge":true,"active_dispatch":b.dispatch.summary(b)}),
+            "review_required":true}),
         )
     }
 }
@@ -236,7 +209,7 @@ pub(super) fn commit(
             params![
                 uid,
                 field(&effect, "delegation_id")?,
-                effect["deadline_ms"].as_i64(),
+                0, // Previous writers require a non-null column. See nomination_in_term.
                 effect.to_string(),
                 effect["created_ms"].as_i64()
             ],
@@ -285,6 +258,9 @@ pub(super) fn ledger(
             let mut v = decode::<Value>(row.get(0)?)?;
             if let Some(item) = v.as_object_mut() {
                 item.remove("context");
+            }
+            if v["state"] == "active" {
+                v = director::authority::recommendation(v);
             }
             out.push(v);
         }

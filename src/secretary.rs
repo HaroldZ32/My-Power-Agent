@@ -2,12 +2,14 @@
 //! message or change the policy. A model may never construct a command.
 mod continuity;
 mod conversation;
+pub(crate) const MAX_DRAFT_BYTES: usize = 512 * 1024;
 mod drafts;
 pub(crate) mod intent;
 mod person;
 mod personal;
 mod project;
 pub mod proposal;
+mod routing;
 mod service;
 mod staffing;
 mod understanding;
@@ -212,8 +214,7 @@ fn invalid(code: &str) -> ControlError {
 
 impl Policy {
     fn validate(&mut self) -> Result<Value, ControlError> {
-        if self.team.len() > 32
-            || self.roots.len() > 128
+        if self.roots.len() > 128
             || self.allow.iter().any(|a| {
                 !matches!(
                     a.as_str(),
@@ -401,7 +402,8 @@ impl ControlPlaneHandle {
             .collect();
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;
-        let hosted = matches!(input, Request::Send { use_host: true, .. });
+        let mut hosted = matches!(input, Request::Send { use_host: true, .. });
+        let confirming = matches!(input, Request::Confirm { approve: true, .. });
         let mut original = json!(input);
         if reset {
             original["profile"]["effort"] = Value::Null;
@@ -425,7 +427,9 @@ impl ControlPlaneHandle {
                 for i in reset_members {
                     policy["team"][i]["effort"] = Value::Null;
                 }
-                return self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await;
+                let result=self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await?;
+                self.event_bus().personal_event(json!({"recover":true}));
+                return Ok(result);
             }
             Request::Profile { role, profile, .. } => {
                 if !matches!(role.as_str(), "secretary" | "manager") {
@@ -437,7 +441,9 @@ impl ControlPlaneHandle {
                 }
                 .validate()?;
                 let _guard = self.lifecycle_lock.lock().await;
-                return self.secretary_store(original).await;
+                let result = self.secretary_store(original).await?;
+                self.event_bus().personal_event(json!({"recover":true}));
+                return Ok(result);
             }
             Request::Access { .. } => {
                 let _guard = self.lifecycle_lock.lock().await;
@@ -462,6 +468,15 @@ impl ControlPlaneHandle {
             }
             _ => self.secretary_store(json!(input)).await?,
         };
+        if confirming && response["status"] == "running" && response["personnel_changes"].is_array()
+        {
+            original = self
+                .secretary_store(
+                    json!({"action":"confirmed_input","operation_id":response["operation_id"]}),
+                )
+                .await?;
+            hosted = original["use_host"] == true;
+        }
         if hosted && response["status"] == "running" {
             let cp = self.clone();
             return tokio::spawn(async move { cp.hosted_delegation(original, response).await })
@@ -470,9 +485,17 @@ impl ControlPlaneHandle {
         }
         // Every advance is a distinct commit. Let a concurrent revocation or
         // change of appointment take effect before the next step.
-        for _ in 0..3 {
-            if response["status"] != "running" {
-                break;
+        let mut completed = std::collections::BTreeSet::new();
+        while response["status"] == "running" {
+            if !completed.insert(
+                response["next"]["id"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid_secretary_step"))?
+                    .to_owned(),
+            ) {
+                return self
+                    .secretary_wait(&response, "secretary_step_unchanged")
+                    .await;
             }
             match self.secretary_advance_for(&response, None).await {
                 Ok(next) => response = next,
@@ -491,19 +514,7 @@ impl ControlPlaneHandle {
         plan: &Value,
         token: Option<&crate::control_plane::TokenDigest>,
     ) -> Result<Value, ControlError> {
-        if plan["next"]["action"] == "import" {
-            // Keep the lifecycle guard through publication and receipt even
-            // when the caller disconnects during a filesystem operation.
-            let cp = self.clone();
-            let plan = plan.clone();
-            let token = token.copied();
-            return tokio::spawn(
-                async move { cp.advance_locked_step(&plan, token.as_ref()).await },
-            )
-            .await
-            .map_err(|_| invalid("secretary_import_interrupted"))?;
-        }
-        self.advance_locked_step(plan, token).await
+        self.advance_workbench(plan, token, None).await
     }
 
     async fn advance_locked_step(

@@ -52,7 +52,13 @@ fn intake(p: &TestProject, commit: Option<&str>, text: &str) -> Value {
         }}),
     );
     let req = json!({"action":"send","request_id":"intake","text":text});
-    let receipt = secretary(p, req.clone());
+    let pending = secretary(p, req.clone());
+    assert_eq!(pending["status"], "confirm");
+    assert_eq!(pending["personnel_changes"].as_array().unwrap().len(), 3);
+    let receipt = secretary(
+        p,
+        json!({"action":"confirm","operation_id":pending["operation_id"],"version":pending["version"],"approve":true}),
+    );
     assert_eq!(receipt["status"], "done", "{receipt}");
     assert_eq!(secretary(p, req), receipt);
     let b = p.board();

@@ -1,5 +1,6 @@
 use super::*;
 mod dispatch_replay;
+mod manager_routing;
 
 fn call(db: &Connection, tool: &str, args: Value) -> Value {
     requests::tool(
@@ -61,9 +62,9 @@ fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
     .unwrap();
     assert_eq!(waiting["status"], "waiting");
     let pending = requests::get(&s.db, goal["request"].as_str().unwrap()).unwrap();
-    let approve = json!({"action":"personal.decide","id":goal["request"],"revision":goal["revision"],
-        "review_id":pending["review_id"],"decision":"approve"});
-    s.secretary(&approve).unwrap();
+    assert_eq!(pending["state"], "executing");
+    assert_eq!(pending["decision"]["decision"], "dispatch");
+    assert_eq!(pending["decision"]["source"], "leader");
     let run = json!({"action":"personal.perform","id":goal["request"],"resume":true});
     let done = s.secretary(&run).unwrap().value;
     assert_eq!(done["state"], "done");
@@ -206,7 +207,14 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
         return p;
     }
     let mut run = json!({"action":"personal.perform","id":p["request"],"platform":{"installed":["pi","codex"]},"resume":true});
-    assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
+    let first = s.secretary(&run).unwrap().value;
+    if first["manager_job"].is_null() {
+        assert_eq!(first["state"], "done", "{first}");
+        let replay = s.secretary(&run).unwrap().value;
+        assert!(replay["resume"].is_null());
+        assert_eq!(replay["result"], first["result"]);
+        return first;
+    }
     run["phase"] = json!("manager_check");
     assert_eq!(s.secretary(&run).unwrap().value["valid"], true);
     run.as_object_mut().unwrap().remove("phase");
@@ -218,43 +226,38 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
 }
 
 #[test]
-fn manager_may_queue_scoped_goal_once_but_cannot_grant_new_runs() {
+fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
     let name = "My-Power-Agent";
-    for mode in ["queue", "execute"] {
+    for mode in ["queue", "execute", "hold", "register"] {
         let mut s = store();
         manager(&mut s, name);
         let done = delegate(
             &mut s,
             "给MPA工程下个指令，让AGENT能看见日期",
-            json!({"action":"create","project":name,"work_kind":"change","write_paths":["src"],"dispatch":mode}),
+            json!({
+            "action":"create","project":name,"work_kind":"change","write_paths":["src"],"dispatch":mode}),
         );
+        assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
         let p = Store::query_project(&s.db, name).unwrap().unwrap();
         let b = Board::load(&s.db, &p).unwrap();
-        if mode == "queue" {
-            assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
-            assert_eq!(done["result"]["queue_only"], true);
-            assert_eq!(done["resume"]["status"], "queued");
-            assert_eq!(b.orders.len(), 1);
-            assert!(list(&s.db, &json!({})).unwrap()["pending"]
-                .as_array()
-                .unwrap()
-                .is_empty());
-        } else {
-            assert!(done["next_review"].is_string(), "{done}");
-            assert!(b.orders.is_empty());
-            let page = list(&s.db, &json!({})).unwrap();
-            assert_eq!(page["pending"].as_array().unwrap().len(), 1);
-            assert_eq!(
-                page["pending"][0]["effect"]["order"]["outcome"],
-                "Show local date"
-            );
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].write_paths, ["src"]);
+        assert_eq!(b.orders[0].state == "DRAFT", mode == "register");
+        let effect: Value=s.db.query_row("SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute'",[],|r|stored_json(r.get(0)?)).unwrap();
+        assert_eq!(effect["dispatch"], mode);
+        assert_eq!(effect["input"]["planning"], true);
+        assert_eq!(effect["input"]["work_kind"], "change");
+        assert!(effect["grant"].is_null());
+        if matches!(mode, "execute" | "hold") {
+            assert_eq!(effect["input"]["dispatch_intent"], mode);
         }
+        assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
         assert!(!b.automatic);
     }
 }
 
 #[test]
-fn secretary_selection_needs_one_complete_review_with_or_without_a_manager() {
+fn secretary_selection_cannot_override_a_scoped_dispatcher_or_force_an_approval() {
     for appointed in [true, false] {
         let mut s = store();
         if appointed {
@@ -262,22 +265,35 @@ fn secretary_selection_needs_one_complete_review_with_or_without_a_manager() {
         } else {
             team(&mut s, "delta")
         }
-        let pending = delegate(
+        let applied = delegate(
             &mut s,
             "请秘书给 delta 登记一个任务",
-            json!({"action":"create","project":"delta","dispatch":"register",
-            "secretary_selection":true,"outcome":"Export","scope":"Reports","acceptance":"CSV","verification":"Run tests"}),
+            json!({
+            "action":"create","project":"delta","dispatch":"register","secretary_selection":true,
+            "outcome":"Export","scope":"Reports","acceptance":"CSV","verification":"Run tests"}),
         );
-        let page = list(&s.db, &json!({})).unwrap();
-        let request = &page["pending"][0];
-        assert_eq!(request["revision"], 1);
-        assert_eq!(request["effect"]["action"], "create");
-        assert_eq!(request["effect"]["order"]["outcome"], "Export");
-        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-        s.secretary(&json!({"action":"personal.decide","id":pending["request"],"revision":1,"review_id":request["review_id"],"decision":"approve"})).unwrap();
-        let applied=s.secretary(&json!({"action":"personal.perform","id":pending["request"],"platform":{"installed":["pi","codex"]}})).unwrap().value;
         assert_eq!(applied["result"]["state"], "DRAFT", "{applied}");
         assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
+        let (source, decision): (String, String) =
+            s.db.query_row(
+                "SELECT body->>'$.effect.coordination.source',decision->>'decision'
+          FROM chat_requests WHERE body->>'$.effect.action'='create'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, if appointed { "manager" } else { "leader" });
+        assert_eq!(
+            decision,
+            if appointed {
+                "manager_execute"
+            } else {
+                "dispatch"
+            }
+        );
+        assert!(director::appointment(&s.db).unwrap()["policy"]
+            .get("advice_used")
+            .is_none());
     }
 }
 
@@ -344,7 +360,9 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
         } else {
             assert_eq!(waiting["progress"]["wait"]["kind"], "plan");
             let r = requests::get(&s.db, id.as_str().unwrap()).unwrap();
-            s.secretary(&json!({"action":"personal.decide","id":id,"revision":r["revision"],"decision":"approve","review_id":r["review_id"]})).unwrap();
+            assert_eq!(r["decision"]["decision"], "dispatch");
+            assert_eq!(r["decision"]["source"], "leader");
+            assert_eq!(r["state"], "executing");
         }
         let result = s.secretary(&run).unwrap().value;
         assert_eq!(result["state"], "done", "{result}");
@@ -360,7 +378,7 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(approvals, i64::from(!appointed));
+        assert_eq!(approvals, 0);
         let next = launch(&s.db, "long").unwrap();
         assert_eq!(next["continuation"]["confirmed"], true);
         assert_eq!(next["progress"]["attempt"], 2);
@@ -488,64 +506,54 @@ fn appointment_store() -> Store {
 }
 
 #[test]
-fn advice_modes_preserve_legacy_limits_and_never_refund_used_calls() {
+fn appointment_proposal_offers_daily_dispatch_while_preserving_existing_terms() {
     let s = appointment_store();
     let empty = director::appointment(&s.db).unwrap();
-    let mut req = json!({"action":"appoint","epoch":empty["epoch"],"level":2,"agent":"8921","projects":["delta"],"expires_ms":now_ms()+60000});
-    let preview = |req: &Value, m: &Value| Store::manager_policy(&s.db, req, m).unwrap().1;
-    let manual = preview(&req, &empty);
-    assert!(manual["advice_per_matter"].is_null() && manual["advice_calls"].is_null());
-    req["advice_calls"] = json!(0);
-    assert_eq!(manual, preview(&req, &empty));
-    req["advice_per_matter"] = json!(true);
-    assert!(Store::manager_policy(&s.db, &req, &empty).is_err());
-    req.as_object_mut().unwrap().remove("advice_per_matter");
-    req["advice_calls"] = json!(4);
-    let mut existing = json!({"epoch":req["epoch"],"agent":"8921","policy":preview(&req,&empty)});
-    existing["policy"]["advice_used"] = json!(4);
-    req.as_object_mut().unwrap().remove("advice_calls");
-    assert_eq!(preview(&req, &existing), existing["policy"]);
-    req["advice_calls"] = json!(0);
-    existing["policy"] = preview(&req, &existing);
-    assert!(existing["policy"]["advice_calls"].is_null());
-    assert_eq!(existing["policy"]["advice_used"], 4);
-    req.as_object_mut().unwrap().remove("advice_calls");
-    req["advice_per_matter"] = json!(true);
-    existing["policy"] = preview(&req, &existing);
-    assert_eq!(existing["policy"]["advice_per_matter"], true);
-    assert_eq!(existing["policy"]["advice_used"], 4);
-    req["level"] = json!(0);
-    assert!(Store::manager_policy(&s.db, &req, &existing).is_err());
-    req["level"] = json!(1);
-    req.as_object_mut().unwrap().remove("advice_per_matter");
-    assert_eq!(preview(&req, &existing)["advice_per_matter"], true);
-    req["advice_calls"] = json!(4);
-    let capped = preview(&req, &existing);
-    assert!(capped["advice_per_matter"].is_null());
-    assert_eq!(capped["advice_used"], 4);
-    req.as_object_mut().unwrap().remove("advice_calls");
-    req["expires_ms"] = json!(now_ms() + 90000);
-    assert!(preview(&req, &existing)["advice_per_matter"].is_null());
+    let req =
+        json!({"action":"appoint","epoch":empty["epoch"],"agent":"8921","projects":["delta"]});
+    let proposed = Store::manager_policy(&s.db, &req, &empty).unwrap().1;
+    assert_eq!(proposed["level"], 2);
+    assert!(proposed.get("expires_ms").is_none());
+    for key in ["advice_calls", "advice_used", "advice_per_matter", "quota"] {
+        let mut old = req.clone();
+        old[key] = json!(1);
+        assert_eq!(
+            Store::manager_policy(&s.db, &old, &empty)
+                .unwrap_err()
+                .code(),
+            "retired_manager_limits_upgrade_client"
+        );
+        assert_eq!(director::appointment(&s.db).unwrap(), empty);
+    }
+    let until = now_ms() + 60_000;
+    for level in [0, 1, 2] {
+        let old = json!({"epoch":req["epoch"],"agent":"8921","policy":{"level":level,"expires_ms":until,
+                  "projects":proposed["projects"],"advice_calls":1,"advice_used":1}});
+        let edited = Store::manager_policy(&s.db, &req, &old).unwrap().1;
+        assert_eq!(edited["level"], level);
+        assert_eq!(edited["expires_ms"], until);
+        assert!(!director::authority::retired_parameters(&edited));
+    }
 }
 
 #[test]
-fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
+fn a_reviewed_new_appointment_permits_duty_without_new_endorsement() {
     let mut s = appointment_store();
     s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
     let offer = tool_request(
         &s.db,
         "appoint-one",
         "chat_assignment",
-        &json!({"action":"appoint","person":"8921","projects":["delta"],"days":7,"level":2}),
+        &json!({"action":"appoint","person":"8921","projects":["delta"]}),
     );
     let r = requests::get(&s.db, offer["request"].as_str().unwrap()).unwrap();
-    assert_eq!(r["effect"]["policy"]["advice_per_matter"], true);
-    let mut approval = json!({"action":"personal.decide","id":r["id"],"revision":1,"decision":"approve","review_id":r["review_id"]});
-    assert_eq!(
-        s.secretary(&approval).unwrap_err().code(),
-        "explicit_advice_review_required"
-    );
-    approval["advice_per_matter"] = json!(true);
+    assert_eq!(r["effect"]["policy"]["level"], 2);
+    assert!(r["effect"]["policy"].get("expires_ms").is_none());
+    assert!(r["effect"]["personnel_changes"].is_array());
+    let approval = json!({"action":"personal.decide","id":r["id"],"revision":1,"decision":"approve","review_id":r["review_id"]});
+    let mut old = approval.clone();
+    old["advice_per_matter"] = json!(true);
+    assert!(s.secretary(&old).is_err());
     s.secretary(&approval).unwrap();
     let end = s
         .secretary(&json!({"action":"personal.perform","id":r["id"]}))
@@ -554,11 +562,6 @@ fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
     assert_eq!(end["state"], "done", "{end}");
     let db = &s.db;
     let changes = db.total_changes();
-    let canonical = &requests::get(db, r["id"].as_str().unwrap()).unwrap()["decision"];
-    assert_eq!(
-        requests::decide(db, canonical).unwrap_err().code(),
-        "explicit_advice_review_required"
-    );
     let mut stale = approval.clone();
     stale["review_id"] = json!("stale");
     assert_eq!(
@@ -604,18 +607,10 @@ fn automatic_advice_requires_visible_review_and_stops_at_one_per_instruction() {
     s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"}})).unwrap();
     let applied = s.secretary(&run).unwrap().value;
     assert_eq!(applied["resume"]["status"], "queued", "{applied}");
-    launch(&s.db, "task").unwrap();
-    let again = propose(
-        &s.db,
-        "chat_staffing",
-        json!({"mode":"hire","count":1,"project":"delta","harness":"pi"}),
-    );
-    assert_eq!(again["status"], "waiting");
-    assert!(again["manager_consultation"].is_null());
-    assert_eq!(
-        director::appointment(&s.db).unwrap()["policy"]["advice_used"],
-        1
-    );
+    assert_eq!(applied["result"]["state"], "DRAFT");
+    let policy = &director::appointment(&s.db).unwrap()["policy"];
+    assert!(!director::authority::retired_parameters(policy));
+    assert_eq!(policy["level"], 2);
 }
 
 fn dispatch(db: &Connection, attempt: usize) {
@@ -818,7 +813,7 @@ fn old_consultations_keep_their_step_records_and_cannot_relaunch() {
 }
 
 #[test]
-fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_charges() {
+fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_receipts() {
     for phase in [
         "before_send",
         "missing",
@@ -913,10 +908,9 @@ fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_charges() {
             "{phase}"
         );
         if phase != "revoked" {
-            assert_eq!(
-                director::appointment(&s.db).unwrap()["policy"]["advice_used"],
-                1
-            );
+            assert!(!director::authority::retired_parameters(
+                &director::appointment(&s.db).unwrap()["policy"]
+            ));
         }
     }
 }
@@ -926,7 +920,10 @@ fn recovery_rechecks_local_approval_and_does_not_skip_a_deferred_decision() {
     for state in ["pending", "deferred", "approve", "deny", "revoke"] {
         let mut s = store();
         team(&mut s, "delta");
-        start(&s.db);
+        let mut msg = message(&s.db, "long");
+        msg["text"] = json!("给 delta 建一个导出任务，先给我看方案。");
+        begin(&s.db, &msg).unwrap();
+        launch(&s.db, "long").unwrap();
         let ask = call(
             &s.db,
             "chat_goal",
@@ -1013,10 +1010,9 @@ fn manager_before_send_and_timeout_reconcile_under_the_original_id() {
     let batch = recovery::tick(&s.db, now_ms()).unwrap();
     assert_eq!(batch["jobs"][0]["plan"], id);
     assert_eq!(s.secretary(&run).unwrap().value["result"]["state"], "DRAFT");
-    assert_eq!(
-        director::appointment(&s.db).unwrap()["policy"]["advice_used"],
-        1
-    );
+    assert!(!director::authority::retired_parameters(
+        &director::appointment(&s.db).unwrap()["policy"]
+    ));
 }
 
 fn register_order(s: &mut Store) -> (Value, Value) {

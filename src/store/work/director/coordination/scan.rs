@@ -149,7 +149,7 @@ impl Scan {
 
 pub(super) fn snapshot(db: &Connection, m: &Value) -> Result<Value> {
     let policy = &m["policy"];
-    if !m["agent"].is_string() || policy["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+    if !m["agent"].is_string() || !director::authority::in_term(policy, now_ms()) {
         return Ok(
             json!({"status":"user","epoch":m["epoch"],"projects":[],"loads":[],"conflicts":[],"issues":[],"next":"user_or_leader"}),
         );
@@ -167,8 +167,7 @@ pub(super) fn owner(db: &Connection, m: &Value) -> Result<Value> {
         }
     }
     let mut page = collect(db, m, &projects)?;
-    let manager =
-        m["agent"].is_string() && m["policy"]["expires_ms"].as_i64().unwrap_or_default() > now_ms();
+    let manager = m["agent"].is_string() && director::authority::in_term(&m["policy"], now_ms());
     if !manager {
         page["status"] = json!("user");
         page["author"] = Value::Null;

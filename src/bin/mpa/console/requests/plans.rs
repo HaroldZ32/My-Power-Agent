@@ -66,6 +66,18 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         tr("Transfer", "调入"),
         e["transfer"]
     ));
+    let pages = items(&e["review_pages"]);
+    if !pages.is_empty() {
+        let total = items(&e["people"]).len();
+        let count = pages.len();
+        lines.push(
+            tr(
+                &format!("One approval for all {total} people · {count} review pages"),
+                &format!("一次审批全部 {total} 人 · 分 {count} 页核对"),
+            )
+            .to_owned(),
+        );
+    }
     if e["batch_split"].is_object() {
         let sp = &e["batch_split"];
         lines.push(format!(
@@ -134,7 +146,16 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             ));
         }
     }
-    for p in items(&e["people"]) {
+    let mut ranges = pages.iter().peekable();
+    for (index, p) in items(&e["people"]).iter().enumerate() {
+        if let Some(page) = ranges.next_if(|r| r["first"] == index + 1) {
+            lines.push(format!(
+                "{} {}–{}",
+                tr("People", "人员"),
+                page["first"],
+                page["last"]
+            ));
+        }
         let mode = if p["create"] == true {
             tr("New", "新建")
         } else {
@@ -321,24 +342,6 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
             )
             .to_owned()
         });
-    }
-    let mandate = &e["coordination"]["mandate"];
-    if mandate["advice_per_matter"] == true {
-        lines.push(format!(
-            "{} {}",
-            tr(
-                "Advice for this request · term total",
-                "按事项咨询 · 任内已用"
-            ),
-            mandate["call"]
-        ));
-    } else if mandate.is_object() {
-        lines.push(format!(
-            "{} {}/{}",
-            tr("Term advice calls", "任内咨询已用"),
-            mandate["call"],
-            mandate["limit"]
-        ));
     }
     let rec = &e["coordination"]["recommendation"];
     if rec.is_object() {

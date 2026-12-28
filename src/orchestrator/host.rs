@@ -153,7 +153,7 @@ impl HostConfig {
     pub fn service_role(&self) -> Option<ServiceRole> {
         match self.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str) {
             Some("secretary" | "personal_secretary") => Some(ServiceRole::Secretary),
-            Some("personal") => Some(ServiceRole::Personal),
+            Some("personal" | "personal_dispatch") => Some(ServiceRole::Personal),
             Some("manager") => Some(ServiceRole::Manager),
             Some("meeting") => Some(ServiceRole::Meeting),
             _ => None,

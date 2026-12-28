@@ -12,11 +12,12 @@ mod progress;
 mod recovery;
 pub(super) use recovery::recover_pending;
 mod requests;
+pub(super) use intent::{workbench_constraints, workbench_instruction};
 pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
-pub(super) use requests::plans::{inquiry, message, perform};
+pub(super) use requests::plans::{inquiry, manager::brief as dispatch_brief, message, perform};
 pub(super) use requests::tool_with_capacity;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -329,7 +330,8 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     if !profile::fingerprint_matches(&selected, &seat, field(req, "fingerprint")?) {
         return conflict("personal_model_changed");
     }
-    let manager = director::appointment(db)?["agent"] == contact.address.id;
+    let office = director::appointment(db)?;
+    let manager = office["agent"] == contact.address.id;
     let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
     let classified = intent::classify_utterance(&prompt);
     let turn_intent = classified.to_json(&prompt, "local_human_composer");
@@ -347,6 +349,19 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "turn_intent": turn_intent,
     });
     let time = now_ms();
+    if manager {
+        body["manager_epoch"] = office["epoch"].clone();
+        if office["policy"]["level"] == 2 && director::authority::in_term(&office["policy"], time) {
+            body["dispatch_role"] = json!("manager");
+        }
+    } else if contact.address.role == "leader" {
+        let name = field(&body["to"], "project")?;
+        let p = Store::query_project(db, name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let board = Board::load(db, &p)?;
+        body["leader_appointment"] = json!(board.appointments.get(&contact.address.id));
+        body["dispatch_role"] = json!("leader");
+    }
     if selected["origin"] == "secretary" {
         body["progress"] = progress::initial(time);
     }
@@ -378,7 +393,15 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
         }
         requests::project_ref(db, field(o, "project")?, field(o, "instance")?)?;
     }
-    if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
+    let office = director::appointment(db)?;
+    if (office["agent"] == contact.address.id) != (turn["manager"] == true)
+        || turn
+            .get("manager_epoch")
+            .is_some_and(|epoch| *epoch != office["epoch"])
+        || (turn["dispatch_role"] == "manager"
+            && (office["policy"]["level"] != 2
+                || !director::authority::in_term(&office["policy"], now_ms())))
+    {
         return conflict("contact_changed");
     }
     let (selected, seat) = profile::selected(db, &contact.address)?;
@@ -1945,7 +1968,7 @@ mod tests {
             &s.db,
             Some("8921"),
             &json!({
-                "level":1,"projects":{"delta":uid},"expires_ms":now_ms()+60000,"advice_calls":4
+                "level":2,"projects":{"delta":uid},"expires_ms":now_ms()+60000
             }),
         )
         .unwrap();
@@ -1965,7 +1988,16 @@ mod tests {
         start("first", "让 delta 里的助手随时知道今天是哪天");
         let mut a =
             json!({"action":"create","project":"delta","dispatch":"queue","goal":"日期与时区"});
+        // Scope and verification are the Leader's work. Omitting paths
+        // leaves the task in planning and never authorizes wider writes.
+        a["work_kind"] = json!("read_only");
+        a["write_paths"] = json!(["src"]);
+        assert_eq!(
+            tool("first", "chat_goal", &a).unwrap()["reason"],
+            "read_only_goal_has_writes"
+        );
         a["work_kind"] = json!("change");
+        a.as_object_mut().unwrap().remove("write_paths");
         let mut bad_run = a.clone();
         bad_run["dispatch"] = json!("run");
         bad_run["max_calls"] = json!(0);
@@ -2037,7 +2069,7 @@ mod tests {
             &s.db,
             Some("8921"),
             &json!({
-                "level":1,"projects":{"delta":uid},"expires_ms":now_ms()+60000,"advice_calls":1
+                "level":2,"projects":{"delta":uid},"expires_ms":now_ms()+60000
             }),
         )
         .unwrap();
@@ -2072,7 +2104,7 @@ mod tests {
             }
             let mut args = json!({"action":"create","project":"delta","dispatch":"register"});
             if key == "beta" {
-                assert_eq!(turn["prior_failure"]["advice_counted"], true);
+                assert_eq!(turn["prior_failure"]["manager_sent"], true);
                 args["after_failure"] = json!("retry");
             }
             let ask = requests::tool(
@@ -2122,10 +2154,9 @@ mod tests {
         let check = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi"]},"phase":"manager_check"});
         assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
         assert!(s.secretary(&check).is_err());
-        assert_eq!(
-            director::appointment(&s.db).unwrap()["policy"]["advice_used"],
-            1
-        );
+        assert!(director::appointment(&s.db).unwrap()["policy"]
+            .get("advice_used")
+            .is_none());
         recover(&s.db).unwrap();
         assert_eq!(receipt(&s.db, "alpha").unwrap()["status"], "interrupted");
         assert!(s.secretary(&run).is_err());
@@ -2253,7 +2284,7 @@ mod tests {
         begin(db, &message(db, "first-batch")).unwrap();
         launch(db, "first-batch").unwrap();
         let mut tool = json!({"action":"personal.tool","request_id":"first-batch","actor":secretary_id(db).unwrap(),
-          "platform":platform,"tool":"chat_staffing","args":{"mode":"hire","harness":"pi","count":2,"approve":true}});
+          "platform":platform,"tool":"chat_staffing","args":{"mode":"hire","harness":"pi","count":18,"approve":true}});
         assert!(requests::tool(db, &tool).is_err());
         tool["args"].as_object_mut().unwrap().remove("approve");
         let r = requests::tool(db, &tool).unwrap();
@@ -2276,7 +2307,7 @@ mod tests {
         wrong["decision"] = json!("deny");
         assert!(store.secretary(&wrong).is_err());
         let mut ids = vec![];
-        for _ in 0..2 {
+        for index in 0..18 {
             let issue = store.secretary(&advance).unwrap().value;
             let id = issue["issue"]["id"].clone();
             assert!(id.is_string() && !ids.contains(&id));
@@ -2289,6 +2320,18 @@ mod tests {
             assert_eq!(p["id"], id);
             assert!(store.secretary(&staged).is_err());
             recover(&store.db).unwrap();
+            if index == 16 {
+                let status = requests::inspect(
+                    &store.db,
+                    &json!({"action":"personal.request","id":r["request"]}),
+                )
+                .unwrap();
+                assert_eq!(status["state"], "executing");
+                assert_eq!(status["receipt"]["unified_state"], "partially_completed");
+                let issued = status["receipt"]["completed"].as_array().unwrap();
+                assert_eq!(issued.len(), index + 1);
+                assert!(issued.iter().any(|p| p["id"] == id));
+            }
             assert_eq!(store.secretary(&req).unwrap().value["replay"], true);
             assert_eq!(store.secretary(&advance).unwrap().value["confirm"], id);
             ids.push(id);
@@ -2296,7 +2339,7 @@ mod tests {
         }
         let result = store.secretary(&advance).unwrap().value;
         assert_eq!(result["state"], "done");
-        assert_eq!(result["completed"].as_array().unwrap().len(), 2);
+        assert_eq!(result["completed"].as_array().unwrap().len(), 18);
         assert_eq!(store.secretary(&advance).unwrap().value, result);
         assert_eq!(
             store.secretary(&req).unwrap().value["result"],
@@ -10819,7 +10862,7 @@ mod tests {
 
         // 8. Round-3 Codex & Copilot regressions:
         //    (a) `service_set` checks discovered effort capability (`effort.kind == "none"` rejects `effort: "high"`).
-        //    (b) `split_staffing_batch` preserves `exclude` (and `candidate_ref`) in `remaining_plan`.
+        //    (b) Long staffing reviews retain every person and exclusion in one decision.
         //    (c) Legacy `[version, seat]` secretary fingerprint upgrades without `personal_model_changed` or session revocation.
         let svc_eff_rej = run_tool(
             &mut s,
@@ -10858,9 +10901,18 @@ mod tests {
             &json!({"action": "personal.request", "id": split_excl["request"]}),
         )
         .unwrap();
+        let effect = &split_card["effect"];
+        assert_eq!(effect["exclude"], json!(["8382"]));
+        assert_eq!(effect["people"].as_array().unwrap().len(), 20);
+        assert!(effect["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != "8382"));
+        assert!(effect["batch_split"].is_null());
         assert_eq!(
-            split_card["effect"]["batch_split"]["remaining_plan"]["exclude"],
-            json!(["8382"])
+            effect["review_pages"],
+            json!([{"first":1,"last":16},{"first":17,"last":20}])
         );
         requests::decide(
             &s.db,
@@ -12479,10 +12531,7 @@ mod tests {
                     "action": "staffing_delegate",
                     "project": "alpha",
                     "people": ["Idle Pool"],
-                    "roles": ["tester"],
-                    "max_people": 1,
-                    "max_calls": 2,
-                    "minutes": 30
+                    "roles": ["tester"]
                 },
                 "platform": platform
             }),

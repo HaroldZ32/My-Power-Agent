@@ -165,7 +165,7 @@ const SELECT:&str="WITH appointments AS (
     GROUP BY seat.key)
     SELECT p.agent,p.display_name,p.identity,p.origin,p.revision,
     CASE WHEN p.agent=(SELECT agent FROM secretary_service WHERE slot=1) THEN 'secretary'
-    WHEN p.agent=(SELECT agent FROM director_manager WHERE slot=1 AND json_extract(policy,'$.expires_ms')>CAST(unixepoch('subsec')*1000 AS INTEGER)) THEN 'manager'
+    WHEN p.agent=(SELECT agent FROM director_manager WHERE slot=1 AND (json_type(policy,'$.expires_ms') IS NULL OR (json_type(policy,'$.expires_ms')='integer' AND json_extract(policy,'$.expires_ms')>CAST(unixepoch('subsec')*1000 AS INTEGER)))) THEN 'manager'
     WHEN pm.is_leader=1 OR a.leads=1 THEN 'leader'
     WHEN pm.agent_id IS NOT NULL THEN NULL
     WHEN a.agent IS NOT NULL THEN 'member' ELSE 'agent' END,pm.role
