@@ -512,9 +512,10 @@ impl Service {
         };
         let appoint = pending.iter().any(|s| s["action"] == "team");
         let automatic = action == "automatic";
+        let review = constraints["review"] == true;
         let mut plan = json!({
             "project":project,"instance":uid,"version":self.version,"expected_version":expected,
-            "status":if automatic||appoint{"confirm"}else{"running"},"pending":pending,"steps":[],"_constraints":constraints});
+            "status":if automatic||appoint||review{"confirm"}else{"running"},"pending":pending,"steps":[],"_constraints":constraints});
         self.authorize(&plan)?;
         if let Some(f) = intent.follow_up {
             plan["follow_up"] = json!({"deliveries":f.deliveries});
@@ -548,6 +549,11 @@ impl Service {
             } else {
                 format!("只恢复 {project} 的自动执行，保留单项暂缓，不授予额外的外部写入权限。")
             });
+        } else if review {
+            let goal = field(pending.last().unwrap(), "outcome")?;
+            plan["summary"] = json!(format!(
+                "请审核 {project} 的目标「{goal}」。确认后才会交办。"
+            ));
         } else if pending.is_empty() {
             plan["status"] = json!("done");
             plan["summary"] = json!("项目已有团队。");
@@ -655,6 +661,8 @@ impl Service {
             plan["status"] = json!("declined");
             plan["summary"] = json!(if plan["personnel_changes"].is_array() {
                 "已拒绝，未安排团队。"
+            } else if plan["_constraints"]["review"] == true {
+                "已拒绝，未交办目标。"
             } else {
                 "已拒绝，自动执行设置未变。"
             });
@@ -1051,7 +1059,8 @@ impl Store {
             "confirmed_input" => {
                 let plan = read_plan(tx, req)?;
                 if plan["decision"] != true
-                    || !plan["personnel_changes"].is_array()
+                    || (!plan["personnel_changes"].is_array()
+                        && plan["_constraints"]["review"] != true)
                     || plan["status"] != "running"
                 {
                     Value::Null

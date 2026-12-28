@@ -101,6 +101,66 @@ fn v04_legacy_order_checks_the_dispatcher_before_and_after_sending() {
 }
 
 #[test]
+fn v04_explicit_goal_review_precedes_the_workbench_manager_and_replays_once() {
+    let (_f, mut s, _) = configured(true);
+    let before = board(&mut s);
+    for (key, condition) in [
+        ("review", "先给我审核"),
+        ("after", "审批后再办"),
+        ("english", "Only after I review"),
+    ] {
+        let mut request = input();
+        request["request_id"] = json!(key);
+        request["text"] = json!(format!("给 app 下单，修好导出，{condition}"));
+        let pending = internal(&mut s, delegation(request.clone()));
+        assert_eq!(pending["status"], "confirm", "{pending}");
+        assert!(pending["personnel_changes"].is_null());
+        assert_eq!(internal(&mut s, step(&pending)), pending);
+        let decline = delegation(
+            json!({"action":"confirm","operation_id":pending["operation_id"],
+            "version":pending["version"],"approve":false}),
+        );
+        let denied = internal(&mut s, decline.clone());
+        assert_eq!(denied["status"], "declined");
+        assert_eq!(internal(&mut s, decline), denied);
+        assert_eq!(internal(&mut s, delegation(request)), denied);
+    }
+    for (key, verb) in [("approve", "批准发布"), ("deploy", "批准后部署到生产")] {
+        let result = internal(
+            &mut s,
+            delegation(json!({"action":"send","project":"app",
+            "request_id":key,"text":format!("给 app 下单，修好导出，{verb}")})),
+        );
+        assert_eq!(result["status"], "clarify");
+    }
+    assert_eq!(board(&mut s), before);
+    let request = delegation(
+        json!({"action":"send","project":"app","request_id":"review-and-send",
+        "text":"给 app 下单，修好导出。先给我审核，批准后再办。"}),
+    );
+    let pending = internal(&mut s, request.clone());
+    assert_eq!(pending["status"], "confirm", "{pending}");
+    let approve = delegation(
+        json!({"action":"confirm","operation_id":pending["operation_id"],
+        "version":pending["version"],"approve":true}),
+    );
+    let confirmed = internal(&mut s, approve.clone());
+    let dispatch = internal(&mut s, step(&confirmed));
+    assert_eq!(
+        dispatch["manager_job"]["context"]["user"],
+        "给 app 下单，修好导出。先给我审核，批准后再办。"
+    );
+    let ticket = &dispatch["manager_job"]["ticket"];
+    assert_eq!(internal(&mut s, check(ticket))["valid"], true);
+    assert_eq!(internal(&mut s, answer(ticket))["recorded"], true);
+    let done = internal(&mut s, step(&confirmed));
+    assert_eq!(done["status"], "done");
+    assert_eq!(internal(&mut s, approve), done);
+    assert_eq!(internal(&mut s, request), done);
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn v04_legacy_outage_holds_original_term_until_the_manager_returns() {
     let (f, mut s, plan) = configured(false);
     let waiting = internal(&mut s, step(&plan));

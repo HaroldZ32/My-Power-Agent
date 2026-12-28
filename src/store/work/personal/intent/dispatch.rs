@@ -6,17 +6,13 @@ use super::*;
 /// Explicit review, discussion and status requests do not authorize work.
 /// A question mark or an address to the secretary carries no such meaning.
 fn reserved(lower: &str) -> bool {
-    has_evaluation(lower)
+    crate::secretary::intent::requests_review(lower)
+        || has_evaluation(lower)
         || asks_for_opinion(lower)
         || has_deliberative_terms(lower)
         || has_any(
             lower,
             &[
-                "审批后",
-                "审批通过",
-                "确认后",
-                "确认再",
-                "先给我看",
                 "先让我",
                 "等我",
                 "可行性",
@@ -30,10 +26,6 @@ fn reserved(lower: &str) -> bool {
                 "假如",
                 "例如",
                 "只是转述",
-                "review first",
-                "after approval",
-                "after i approve",
-                "once confirmed",
                 "just asking",
                 "only discuss",
                 "just discuss",
@@ -192,6 +184,8 @@ mod tests {
             "请把 delta 的校验交给 Alex。",
             "Could you get the team on project delta to take care of export and test it?",
             "Repair export for project delta.",
+            "请给 delta 修复审批页面。",
+            "请给 delta 调查文案“先给我审核，批准后再办”为什么错行。",
             "麻烦把 delta 的任务改派给 Taylor，周四前完成。",
         ] {
             let turn = json!({"source":"local_human_composer","prompt":user});
@@ -230,6 +224,11 @@ mod tests {
             "请不要给 delta 下单。",
             "只讨论一下：如果请 delta 的 Leader 来做会怎样？",
             "请给 delta 出方案，等我审批后再开工。",
+            "给 delta 交办导出任务。先给我审核，批准后再办。",
+            "请把 delta 的测试改派给 Alex，先给我确认。",
+            "请给 delta 安排工作，经我同意再执行。",
+            "Please assign the export in project delta for my approval.",
+            "Please get Alex on project delta only after I review.",
             "Can you tell me the status of project delta?",
             "Please just discuss export for project delta.",
             "Should we ask Alex to take over for project delta?",

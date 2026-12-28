@@ -468,7 +468,9 @@ impl ControlPlaneHandle {
             }
             _ => self.secretary_store(json!(input)).await?,
         };
-        if confirming && response["status"] == "running" && response["personnel_changes"].is_array()
+        if confirming
+            && response["status"] == "running"
+            && (response["personnel_changes"].is_array() || response["next"]["action"] == "create")
         {
             original = self
                 .secretary_store(
