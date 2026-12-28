@@ -198,7 +198,6 @@ impl App {
         }
         if self.appearance.showing()
             || self.models.is_some()
-            || self.grant.is_some()
             || self.intake.is_some()
             || self.staffing.is_some()
             || self.conference.is_some()
@@ -276,7 +275,6 @@ impl App {
         }
         if self.appearance.showing()
             || self.models.is_some()
-            || self.grant.is_some()
             || self.intake.is_some()
             || self.staffing.is_some()
         {

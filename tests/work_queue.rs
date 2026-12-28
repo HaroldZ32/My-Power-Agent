@@ -1459,8 +1459,8 @@ mod cards;
 #[path = "work_queue/availability.rs"]
 mod availability;
 
-#[path = "work_queue/grants.rs"]
-mod grants;
+#[path = "work_queue/dispatch.rs"]
+mod dispatch;
 
 #[path = "work_queue/staffing.rs"]
 mod staffing;

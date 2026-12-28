@@ -501,11 +501,11 @@ impl Panel {
                 v["version"]
             ));
         }
-        if v["goal_execution"].is_object() {
+        if v["active_dispatch"].is_object() {
             lines.push(
                 tr(
-                    "This may resume a goal with a budget and incur charges.",
-                    "本次操作可能恢复已授权的目标并产生调用费用。",
+                    "Filling this role may resume a dispatched goal.",
+                    "补齐该岗位可能恢复已派发的目标。",
                 )
                 .into(),
             );
@@ -735,7 +735,6 @@ impl Panel {
             Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  N Batch  i History  g Goal  a Verify  w Scope  b Meeting\nv Suggest  d Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
                 "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 N 批量 i 回执 g 目标 a 验收 w 范围 b 先开会\nv 推荐 d 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
             Page::Review=>tr("Y Apply · ↑↓ Details · Esc Back","Y 确认 · ↑↓ 详情 · Esc 返回"),
-            Page::Receipt if self.view["kind"]=="goal" && self.view["grant_supported"]==true=>tr("r Run one goal · Esc Later","r 单目标执行 · Esc 稍后"),
             Page::Receipt if self.view["kind"]=="advice" && self.view["status"]=="done"=>tr("t Review team · Esc Manual","t 核对建议名单 · Esc 自选"),
             Page::Receipt=>tr("Enter Team · ↑↓ Details","回车返回组队 · ↑↓ 详情"),
             _=>tr("↑↓ Select · Enter · Esc Back","↑↓ 选择 · 回车 · Esc 返回"),

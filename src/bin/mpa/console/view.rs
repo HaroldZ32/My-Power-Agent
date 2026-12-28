@@ -88,12 +88,6 @@ fn order_row(board: &Value, order: &Value) -> Row {
             ops.push(Op::ReleaseOrder);
         }
     }
-    if !child
-        && matches!(state, "READY" | "WAITING" | "DRAFT" | "RUNNING")
-        && grants::supported(board)
-    {
-        ops.push(Op::GoalGrant);
-    }
     Row {
         title: text(&order["outcome"]).into(),
         subtitle: format!(
@@ -168,11 +162,26 @@ impl App {
                     tr("Describe your goal", "描述目标"),
                     example(),
                 ));
-                rows.push(if board["automatic"] == true {
-                    Row::action(Op::Stop,tr("Running tasks can finish","进行中的任务可收尾"),tr("Auto-run stays on after you quit. Stop to prevent new tasks from starting.","退出面板后仍会自动执行。停止后将不再领取新任务。"))
-                } else {
-                    Row::action(Op::Start,tr("Applies to the whole queue","作用于整个队列"),cost())
-                });
+                if board["automatic"] == true || dispatched(board) {
+                    rows.push(Row::action(
+                        Op::Stop,
+                        tr("Running tasks can finish", "进行中的任务可收尾"),
+                        tr(
+                            "Pause new claims for this project. Running tasks can finish.",
+                            "暂停该项目的新领取，进行中的任务可收尾。",
+                        ),
+                    ));
+                }
+                if board["automatic"] == false {
+                    rows.push(Row::action(
+                        Op::Start,
+                        tr("Resume eligible queued tasks", "恢复可执行的排队任务"),
+                        tr(
+                            "Held, draft and historical items keep their own locks.",
+                            "暂缓、草稿和历史工单仍保留原有限制。",
+                        ),
+                    ));
+                }
                 rows.extend(items(&board["orders"]).iter().map(|o| order_row(board, o)));
             }
             Tab::Tasks => rows.extend(items(&board["orders"]).iter().map(|o| order_row(board, o))),
@@ -340,7 +349,6 @@ impl App {
             && area.height >= if self.modern() { 12 } else { 14 }
             && !self.appearance.showing()
             && self.staffing.is_none()
-            && self.grant.is_none()
             && self.models.is_none()
             && self.intake.is_none()
             && self.conference.is_none()
@@ -383,10 +391,6 @@ impl App {
                 }),
                 area,
             );
-            return;
-        }
-        if let Some(panel) = &self.grant {
-            panel.draw(f);
             return;
         }
         if let Some(panel) = &self.models {

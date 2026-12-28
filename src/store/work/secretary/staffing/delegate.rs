@@ -215,7 +215,7 @@ impl Review<'_> {
             json!({"kind":"delegate","agent":manager["agent"],"epoch":manager["epoch"],"manager_runtime":manager["host"],
             "leader":leader,"leader_appointment":b.appointments.get(leader),"roles":roles,"pool":pool,
             "deadline_ms":term,"max_people":count,"max_calls":calls,"calls_used":0,"people_used":0,"added":[],
-            "may_charge":true,"goal_execution":grants::Gate::load(self.tx,&self.p.name,b)?.summary()}),
+            "may_charge":true,"active_dispatch":b.dispatch.summary(b)}),
         )
     }
 }

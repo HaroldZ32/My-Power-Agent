@@ -108,8 +108,8 @@ impl App {
         }
         preview.push_str(if approve {
             tr(
-                "\nApprove these paths? Verify any existing goal grant before resuming.",
-                "\n批准以上范围？原单目标授权可能需要重新核对。",
+                "\nApprove these paths? Other assignments keep their existing scope.",
+                "\n批准以上范围？其他工单保留原有范围。",
             )
         } else {
             tr(

@@ -21,7 +21,7 @@ pub(in crate::store::work) struct Activity {
     // Run ID, closing, and whether the host has actually joined the session.
     active: BTreeMap<String, (String, String, bool, bool)>,
     pub(super) scope: String,
-    pub(super) execution: grants::Gate,
+    pub(super) execution: admission::Gate,
     occupied: BTreeSet<String>,
     pub(in crate::store::work) updated: BTreeMap<String, i64>,
 }
@@ -32,7 +32,7 @@ impl Activity {
         b: &Board,
     ) -> Result<Self> {
         let mut activity = Self {
-            execution: grants::Gate::load(db, project, b)?,
+            execution: admission::Gate::load(db, project, b)?,
             scope: project.to_owned(),
             ..Default::default()
         };
@@ -90,10 +90,12 @@ impl Activity {
     ) -> (&'static str, &'static str) {
         match order.state.as_str() {
             "READY" => {
-                if board.enabled {
-                    if !self.execution.order(board, order) {
-                        blockers.push("automatic_off".into());
+                if let Some(reason) = self.execution.reason(order) {
+                    if !blockers.iter().any(|v| v == reason) {
+                        blockers.push(reason.into());
                     }
+                }
+                if board.enabled {
                     if crate::orchestrator::is_host_mode_off_env() {
                         blockers.push("executor_off".into());
                     }
@@ -148,19 +150,13 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
     let needle = query.to_lowercase();
     let profiles = overview::people(db)?;
     let mut cards = vec![];
-    for o in &board.orders {
+    for (o, stage) in overview::order_activity(&board, &activity, &p.status, &profiles) {
         if !query.is_empty()
             && o.id != query
             && (exact || !o.outcome.to_lowercase().contains(&needle))
         {
             continue;
         }
-        let mut blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED") {
-            vec![]
-        } else {
-            board.blockers(o, &p)
-        };
-        let (phase, next) = activity.phase(&board, o, &mut blockers);
         let (accepted, total) = counts.get(o.id.as_str()).copied().unwrap_or_default();
         let updated = activity.updated.get(&o.id).copied().unwrap_or(p.updated_ms);
         let name = profiles
@@ -168,8 +164,9 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
             .filter(|(_, identity)| board.owner_verified(o, identity))
             .map(|(name, _)| name);
         cards.push(json!({"id":o.id,"parent":o.parent,"version":o.version,"outcome":o.outcome,"owner":o.owner,
-            "display_name":name,"phase":phase,"accepted":accepted,"children":total,
-            "blockers":blockers,"next":next,"updated_ms":updated}));
+            "display_name":name,"phase":stage.phase,"accepted":accepted,"children":total,
+            "blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"attention":stage.attention,
+            "decision":stage.decision,"updated_ms":updated}));
     }
     if !query.is_empty() && cards.len() != 1 {
         let choices = cards
@@ -222,22 +219,23 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
     } else {
         "resident"
     });
-    let execution = grants::Gate::load(tx, project, &board)?;
-    if card["action"] == "automatic" && card["on"] == true && execution.summary().is_some() {
-        return Ok(
-            json!({"status":"clarify","project":project,"summary":"当前还有单目标授权，请先用 /run 查看并停止，再核对整个项目队列。"}),
-        );
-    }
+    let execution = admission::Gate::load(tx, project, &board)?;
     card["automatic"] = json!(board.automatic);
-    card["may_charge"] = json!(if card["action"] == "automatic" {
+    card["may_start"] = json!(if card["action"] == "automatic" {
         card["on"] == true
     } else {
-        board.automatic
-            || !board.enabled
-            || board
-                .orders
-                .iter()
-                .any(|o| o.id == card["id"] && execution.order(&board, o))
+        !execution.paused()
+            && if card["action"] == "create" {
+                !matches!(card["dispatch_intent"].as_str(), Some("hold" | "draft"))
+                    && card["draft"] != true
+                    && card["hold"] != true
+                    && (!board.enabled || board.automatic || card["dispatch_intent"] == "execute")
+            } else {
+                board
+                    .orders
+                    .iter()
+                    .any(|o| o.id == card["id"] && execution.reason(o).is_none())
+            }
     });
     if board.enabled {
         card["executor"] = json!(!crate::orchestrator::is_host_mode_off_env());
@@ -248,11 +246,6 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
         card["scope"] = json!(o.scope);
         card["acceptance"] = json!(o.acceptance);
         card["owner"] = json!(o.owner);
-    }
-    if card["action"] == "automatic" && !board.enabled {
-        return Ok(
-            json!({"status":"clarify","project":project,"summary":"常驻团队不适用按需领取开关。"}),
-        );
     }
     if card["action"] == "create"
         && (board.leader.is_none()

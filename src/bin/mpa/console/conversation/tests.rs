@@ -1066,23 +1066,19 @@ fn meeting_room_command_and_goal_open_an_independent_view() {
 }
 
 #[test]
-fn one_goal_intent_never_broadens_to_project_execution_on_old_daemons() {
-    let mut app = room();
-    app.composer.browsing = false;
-    app.paste("只运行这个目标");
-    let result = key(&mut app, Enter);
-    assert!(result.is_none());
-    assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
-    assert_eq!(app.composer.draft.editor.text, "只运行这个目标");
-    key(&mut app, Esc);
-    app.data["board"]["capabilities"] = json!(["execution.grants.v1"]);
-    let (op, body) = key(&mut app, Enter).unwrap();
-    assert!(op == Op::GoalGrant);
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap(),
-        json!({"action":"grant.list","expected_instance":"u-1"})
-    );
-    app.paste("Y");
-    assert_eq!(app.composer.draft.editor.text, "只运行这个目标");
-    assert!(key(&mut app, Char('Y')).is_none());
+fn v26_retired_run_is_never_matched_as_project_start() {
+    for capabilities in [
+        json!([]),
+        json!(["execution.grants.v1"]),
+        json!(["order.dispatch.v1"]),
+    ] {
+        let mut app = room();
+        app.composer.browsing = false;
+        app.data["board"]["capabilities"] = capabilities;
+        for ch in "/run".chars() {
+            assert!(key(&mut app, Char(ch)).is_none());
+        }
+        assert!(key(&mut app, Enter).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+    }
 }

@@ -315,7 +315,7 @@ impl<'a> Review<'a> {
             "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?,
             "meeting_first":meetings::requested(plan)?});
         Ok(
-            json!({"kind":"goal","grant_supported":true,"team":team,"owner":b.leader,"ready":ready(&team),
+            json!({"kind":"goal","team":team,"owner":b.leader,"ready":ready(&team),
             "create":request,"may_start":!draft&&b.automatic}),
         )
     }
@@ -477,11 +477,8 @@ pub(in crate::store::work::secretary) fn preview_or_query_with_service(
             return invalid("too_many_staffing_additions");
         }
         effect["remaining_after"] = json!(remaining - added);
-        if let Some(active) = grants::Gate::load(db, project, &b)?
-            .summary()
-            .filter(|g| g["goal"] == need["goal"])
-        {
-            effect["goal_execution"] = active;
+        if let Some(active) = b.dispatch.impact(|id| id == need["goal"]) {
+            effect["active_dispatch"] = active;
             effect["may_start"] = json!(true);
         }
         effect["need"] = need;
@@ -631,11 +628,8 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             return invalid("too_many_staffing_additions");
         }
         effect["remaining_after"] = json!(remaining - added);
-        if let Some(active) = grants::Gate::load(tx, project, &b)?
-            .summary()
-            .filter(|g| g["goal"] == need["goal"])
-        {
-            effect["goal_execution"] = active;
+        if let Some(active) = b.dispatch.impact(|id| id == need["goal"]) {
+            effect["active_dispatch"] = active;
             effect["may_start"] = json!(true);
         }
         effect["need"] = need;

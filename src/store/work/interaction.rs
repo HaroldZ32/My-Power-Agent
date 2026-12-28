@@ -197,6 +197,9 @@ pub(super) fn handle(
     {
         return conflict("stale_run");
     }
+    if !b.dispatch.permits(o) {
+        return conflict("write_permission_changed");
+    }
     let action = field(r, "action")?;
     match action {
         "assistant.reserve" | "assistant.finish" => {
@@ -207,7 +210,7 @@ pub(super) fn handle(
         "continuation" => return continuation::context(&tx, &p, &b, o).map(ControlOutcome::plain),
         "skills" => return continuation::skills(&tx, actor, r).map(ControlOutcome::plain),
         "read" => {
-            let mut view = b.view(&p, actor);
+            let mut view = b.agent_page(&p, actor, r)?;
             view["instance"] = claim["instance"].clone();
             view["observed_ms"] = json!(now_ms());
             view["receipts"] = history(&tx, &project, &id, actor)?;
@@ -268,17 +271,6 @@ pub(super) fn handle(
     if claim["order_version"] != o.version && !notified {
         return conflict("stale_run_version");
     }
-    if let Some(grant) = claim["grant_id"].as_str() {
-        let valid: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goal_grants WHERE id=? AND
-            expires_ms>? AND state IN ('active','exhausted'))",
-            params![grant, now_ms()],
-            |r| r.get(0),
-        )?;
-        if !valid {
-            return conflict("goal_grant_expired");
-        }
-    }
     if action == "writable" {
         return Ok(ControlOutcome::plain(json!(true)));
     }
@@ -288,14 +280,6 @@ pub(super) fn handle(
         let text = field(r, "text")?;
         if text.len() > 2048 {
             return invalid("progress_too_long");
-        }
-        let count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM work_interactions WHERE run=?",
-            [run],
-            |r| r.get(0),
-        )?;
-        if count >= 128 {
-            return conflict("run_progress_limit");
         }
         receipt["status"] = json!("recorded");
         receipt["text"] = json!(text);

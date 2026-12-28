@@ -142,7 +142,6 @@ fn business_views_require_no_new_host_or_grant_and_memory_stays_out_of_lookup() 
         "delegations",
         "reports",
         "decisions",
-        "grants",
         "groups",
         "meetings",
     ] {
@@ -157,6 +156,7 @@ fn business_views_require_no_new_host_or_grant_and_memory_stays_out_of_lookup() 
     assert_eq!(reused["reused"], true);
     for args in [
         json!({"view":"memory_get","project":"delta"}),
+        json!({"view":"grants","project":"delta"}),
         json!({"view":"progress","project":"delta","agent_id":"8381"}),
     ] {
         assert!(requests::tool(&s.db,&json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),"tool":"chat_lookup","args":args})).is_err());
@@ -219,7 +219,7 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
 #[test]
 fn manager_may_queue_scoped_goal_once_but_cannot_grant_new_runs() {
     let name = "My-Power-Agent";
-    for mode in ["queue", "run"] {
+    for mode in ["queue", "execute"] {
         let mut s = store();
         manager(&mut s, name);
         let done = delegate(

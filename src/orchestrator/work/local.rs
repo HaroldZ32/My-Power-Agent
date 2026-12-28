@@ -245,7 +245,7 @@ impl ControlPlaneHandle {
                             accepted=true;
                             timer.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(3));
                         }
-                        if (ev.is_err() || ev.is_ok_and(|e|e.kind=="project_status" || e.kind=="project_deleted"))
+                        if (ev.is_err() || ev.is_ok_and(|e|e.kind=="project_status" || e.kind=="project_deleted" || (e.kind=="work_changed" && job["project"]==e.project_name)))
                             && self.work(W::Active{run:run.clone()}).await.ok()!=Some(json!(true)){break Err("run cancelled".into());}
                     }
                 }
@@ -513,7 +513,7 @@ impl ControlPlaneHandle {
         };
         let role = if leader {
             format!(
-                r#"{role} On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
+                r#"{role} When order.planning is true, first inspect the project read-only. Supply a plan object on your wait or submit reply with scope, acceptance, verification and write_paths. Preserve all user constraints. A read_only order must use an empty array. For an authorized change choose only necessary paths inside the permitted workspace. You may create the corresponding tasks in the same reply. For another batch return action wait with note and continue:true after creating tasks or supplying the missing plan. Preserve completed work. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
             )
         } else {
             format!("{role} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")

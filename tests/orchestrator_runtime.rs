@@ -942,7 +942,7 @@ async fn session_nonce_http_and_uds_verify_contract() {
 }
 
 #[tokio::test]
-async fn subagent_manager_roles_cap8_dual_model_and_cancel() {
+async fn subagent_manager_roles_queue_dual_model_and_cancel() {
     let h = RuntimeTestHarness::start("sub8", WatchdogConfig::default(), false).await;
     let ctrl = MockHostController::new();
     h.hooks
@@ -985,12 +985,21 @@ async fn subagent_manager_roles_cap8_dual_model_and_cancel() {
         sub_ids.push(res["subagent_id"].as_str().unwrap().to_owned());
     }
 
-    // Verify 9th rejected
-    let err9 =
+    // Queue beyond host capacity. Cancellation of a queued request must
+    // not start it, even after the next live session exits.
+    let ninth =
         h.cp.subagent_spawn("1", "worker", "task 9", None)
             .await
-            .unwrap_err();
-    assert_eq!(err9.code(), "subagent_limit_reached");
+            .unwrap();
+    assert_eq!(ninth["status"], "queued");
+    let tenth =
+        h.cp.subagent_spawn("1", "reader", "task 10", None)
+            .await
+            .unwrap();
+    assert_eq!(tenth["status"], "queued");
+    h.cp.subagent_cancel("1", tenth["subagent_id"].as_str().unwrap())
+        .await
+        .unwrap();
 
     // Verify dual-model & role specs on MockHarnessHost
     {
@@ -1023,6 +1032,7 @@ async fn subagent_manager_roles_cap8_dual_model_and_cancel() {
         .unwrap();
     assert!(has_live_pgid_member(started_job.pgid));
 
+    h.cp.set_project_status("proj-sub", "paused").await.unwrap();
     let cancelled = h.cp.subagent_cancel("1", &sub_ids[2]).await.unwrap();
     assert_eq!(cancelled["status"], "cancelled");
 
@@ -1037,12 +1047,32 @@ async fn subagent_manager_roles_cap8_dual_model_and_cancel() {
         .unwrap()
         .contains(&sub_ids[2]));
 
-    // Slot is now free for 9th subagent
-    let ninth =
-        h.cp.subagent_spawn("1", "reader", "task 9 replacement", None)
-            .await
-            .unwrap();
-    assert_eq!(ninth["status"], "running");
+    // A prior request starts automatically when the session is released.
+    let queued = ninth["subagent_id"].as_str().unwrap();
+    let held = h.cp.get_subagent(queued).await.unwrap();
+    assert_eq!(held.status, "queued");
+    assert!(held.host_session_id.is_none());
+    h.cp.set_project_status("proj-sub", "active").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if h.cp.get_subagent(queued).await.unwrap().status == "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let launches = ctrl
+        .started_sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.role == HostRole::Subagent)
+        .map(|s| s.session_id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(launches.len(), 9);
+    assert_eq!(launches[8], queued);
 
     // Complete a subagent via HostEvent::Completed and verify output_summary + Captain wakeup
     let sub_host = ctrl.latest_host(HostRole::Subagent).unwrap();

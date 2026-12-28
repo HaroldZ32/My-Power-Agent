@@ -563,9 +563,7 @@ fn preview_single_cancel(
         .filter(|c| c.parent.as_deref() == Some(o.id.as_str()))
         .count();
     let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-    let active_goal_grant = grants::Gate::load(db, &project, &b)?
-        .summary()
-        .filter(|g| g["goal"].as_str() == Some(root_id));
+    let active_dispatch = b.dispatch.impact(|id| id == root_id);
 
     let input = json!({"action": "cancel", "id": o.id});
     dry_run(db, || {
@@ -610,7 +608,7 @@ fn preview_single_cancel(
             "dependent_orders_total": dependent_orders_total,
             "dependent_orders_truncated": dependent_orders_total > IMPACT_CAP,
             "closed_children_count": closed_children_count,
-            "active_goal_grant": active_goal_grant,
+            "active_dispatch": active_dispatch,
         },
         "input": input,
     });
@@ -1112,15 +1110,13 @@ fn preview_clear_queue(
         })
         .collect();
 
-    let active_goal_grant = grants::Gate::load(db, &project, &b)?.summary().filter(|g| {
-        g["goal"]
-            .as_str()
-            .is_some_and(|gid| batch_id_set.contains(gid) || woken_parent_ids.contains(gid))
-    });
-    let wakes_granted_parent = active_goal_grant
-        .as_ref()
-        .and_then(|g| g["goal"].as_str())
-        .is_some_and(|gid| woken_parent_ids.contains(gid));
+    let active_dispatch = b
+        .dispatch
+        .impact(|id| batch_id_set.contains(id) || woken_parent_ids.contains(id));
+    let wakes_dispatched_parent = b
+        .dispatch
+        .impact(|id| woken_parent_ids.contains(id))
+        .is_some();
 
     let skipped_total: usize = by_reason.values().sum();
     let input = json!({
@@ -1164,7 +1160,7 @@ fn preview_clear_queue(
         },
         "impact": {
             "wakes_parent": woken_parents_total > 0,
-            "wakes_granted_parent": wakes_granted_parent,
+            "wakes_dispatched_parent": wakes_dispatched_parent,
             "woken_parents": woken_parents_preview,
             "woken_parents_total": woken_parents_total,
             "woken_parents_truncated": woken_parents_total > PREVIEW_IMPACT_CAP,
@@ -1172,9 +1168,9 @@ fn preview_clear_queue(
             "dependent_orders_total": dependent_orders_total,
             "dependent_orders_truncated": dependent_orders_total > PREVIEW_IMPACT_CAP,
             "candidates_with_dependencies_count": candidates_with_deps_count,
-            "active_goal_grant": active_goal_grant,
+            "active_dispatch": active_dispatch,
             "preserves_history": true,
-            "preserves_automatic_and_grants": true,
+            "preserves_dispatch": true,
         },
         "input": input,
     });

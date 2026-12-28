@@ -1194,11 +1194,11 @@ async fn hot_switch_and_restart_clean_up_subagents_and_exec_jobs() {
                 .unwrap();
         sub_ids.push(spawned["subagent_id"].as_str().unwrap().to_owned());
     }
-    let cap_err =
-        h.cp.subagent_spawn("1", "worker", "9th must block", None)
+    let queued =
+        h.cp.subagent_spawn("1", "worker", "await session", None)
             .await
-            .unwrap_err();
-    assert_eq!(cap_err.code(), "subagent_limit_reached");
+            .unwrap();
+    assert_eq!(queued["status"], "queued");
 
     let job1 = h
         .exec
@@ -1215,7 +1215,7 @@ async fn hot_switch_and_restart_clean_up_subagents_and_exec_jobs() {
         .unwrap();
     assert!(has_live_pgid_member(job1.pgid));
 
-    // Switch harness -> must cancel all 8 subagents, kill exec_job PGID, and free all 8 slots.
+    // Switch harness -> must cancel running and queued subagents, kill exec_job PGID, and free all 8 slots.
     h.cp.switch_agent("1", Some(HarnessKind::Agy), None, None)
         .await
         .unwrap();

@@ -127,18 +127,18 @@ fn work_context_survives_disabled_memory_questions_and_rework() {
 }
 
 #[test]
-fn read_only_assistants_require_consent_and_debit_once_across_retries() {
-    for allowed in [false, true] {
-        let (_f, mut s) = setup();
-        let mut request = goal();
-        if allowed {
-            request["assistant_limit"] = json!(1);
-        }
-        write(&mut s, "a", request);
-        let job = internal(&mut s, W::Next);
-        let request = json!({"action":"assistant.reserve","role":"reader","request_id":"look","digest":"source"});
-        let call = |s: &mut Store, r: Value| interact(s, &job, r);
-        if !allowed {
+fn v08_read_only_assistants_bind_each_source_and_replay_without_a_second_turn() {
+    let (_f, mut s) = setup();
+    write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    assert!(job["continuation"]["goal"].get("assistant_limit").is_none());
+    let call = |s: &mut Store, r: Value| interact(s, &job, r);
+    for (n, role) in ["reader", "reader", "reviewer", "worker"]
+        .iter()
+        .enumerate()
+    {
+        let request = json!({"action":"assistant.reserve","role":role,"request_id":format!("look-{n}"),"digest":format!("source-{n}")});
+        if *role == "worker" {
             assert_eq!(
                 call(&mut s, request).unwrap_err(),
                 "assistant_not_authorized"
@@ -153,12 +153,7 @@ fn read_only_assistants_require_consent_and_debit_once_across_retries() {
         assert!(again.get("seat").is_none());
         let mut changed = request.clone();
         changed["digest"] = json!("other");
-        assert!(call(&mut s, changed.clone()).is_err());
-        changed["request_id"] = json!("second");
-        assert_eq!(
-            call(&mut s, changed).unwrap_err(),
-            "assistant_budget_exhausted"
-        );
+        assert!(call(&mut s, changed).is_err());
         let mut done = request.clone();
         done["action"] = json!("assistant.finish");
         done["answer"] = json!("limited finding");
@@ -171,42 +166,20 @@ fn read_only_assistants_require_consent_and_debit_once_across_retries() {
 }
 
 #[test]
-fn helper_consumes_an_existing_goal_call_and_never_extends_a_grant() {
-    for budget in [1, 2] {
-        let (_f, mut s) = setup();
-        write(&mut s, "a", json!({"action":"automatic","on":false}));
-        let root = write(
-            &mut s,
-            "a",
-            json!({"action":"create","outcome":"check","scope":"s",
-            "acceptance":"report","draft":true,"assistant_limit":2}),
-        );
-        grants::allow(&mut s, &root["id"], budget, "scope", false);
-        let job = internal(&mut s, W::Next);
-        let mut request = json!({"action":"assistant.reserve","role":"reviewer","request_id":"read","digest":"scope"});
-        let reserved = interact(&mut s, &job, request.clone());
-        if budget == 2 {
-            let turn = reserved.unwrap();
-            request["action"] = json!("assistant.finish");
-            request["ticket"] = turn["ticket"].clone();
-            request["answer"] = json!("one finding");
-            assert_eq!(
-                interact(&mut s, &job, request.clone()).unwrap()["status"],
-                "completed"
-            );
-            request["action"] = json!("assistant.reserve");
-            request["request_id"] = json!("read-next");
-            assert!(interact(&mut s, &job, request).is_err());
-        } else {
-            assert_eq!(reserved.unwrap_err(), "assistant_not_authorized");
-        }
-        let latest = grants::latest(&mut s);
-        assert_eq!(latest["remaining"], 0);
-        assert_eq!(latest["state"], "exhausted");
-        assert_eq!(latest["claims"].as_array().unwrap().len(), budget);
-        assert_eq!(latest["claims"][0]["kind"], "work");
-        if budget == 2 {
-            assert_eq!(latest["claims"][1]["kind"], "assistant");
-        }
-    }
+fn v08_a_pause_between_reservation_and_return_withholds_the_answer() {
+    let (_f, mut s) = setup();
+    write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    let mut request = json!({"action":"assistant.reserve","role":"reviewer","request_id":"read","digest":"scope"});
+    let turn = interact(&mut s, &job, request.clone()).unwrap();
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    request["action"] = json!("assistant.finish");
+    request["ticket"] = turn["ticket"].clone();
+    request["answer"] = json!("one finding");
+    let reply = interact(&mut s, &job, request.clone()).unwrap();
+    assert_eq!(reply["status"], "interrupted");
+    assert!(reply["answer"].is_null());
+    request["action"] = json!("assistant.reserve");
+    request["request_id"] = json!("read-next");
+    assert!(interact(&mut s, &job, request).is_err());
 }

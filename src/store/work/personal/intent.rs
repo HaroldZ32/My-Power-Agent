@@ -1386,9 +1386,7 @@ pub(super) fn check_turn_allows_tool_proposal(
         && (args
             .get("write_paths")
             .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
-            || (tool == "chat_goal"
-                && (args["action"] == "run" || args["dispatch"] == "run")
-                && investigation::exceeds_limits(turn, args)))
+            || args["work_kind"] == "change")
     {
         return Some(TurnDisposition::ExplicitHold);
     }
@@ -1397,7 +1395,7 @@ pub(super) fn check_turn_allows_tool_proposal(
             || tool != "chat_goal"
             || !restricted
             || args["action"] != "create"
-            || args["dispatch"] != "run"
+            || args["dispatch"] == "register"
             || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "verified")
             || !investigation::permits_review(raw)
         {
@@ -1536,12 +1534,10 @@ pub(super) fn check_turn_allows_tool_proposal(
         if tool == "chat_goal" {
             let action = args["action"].as_str().unwrap_or_default();
             let effective_dispatch = args["dispatch"].as_str().unwrap_or("queue");
-            // Under an active execution hold ("先别开工"), any transition into `READY` or granted
-            // execution (`run`, `publish`, `rework`, and `create` with `dispatch="queue"` or omitted
-            // `dispatch`, all of which schedule immediately on automatic projects!) is blocked;
-            // only non-executable draft registration (`dispatch="register"`) or `accept` is allowed.
+            // An explicit hold can only create a draft or a held goal.
+            // Neither may become runnable when another order starts.
             let starts_or_queues_execution = matches!(action, "run" | "publish" | "rework")
-                || (action == "create" && effective_dispatch != "register");
+                || (action == "create" && !matches!(effective_dispatch, "register" | "hold"));
             if starts_or_queues_execution {
                 return Some(TurnDisposition::ExplicitHold);
             }
@@ -1668,8 +1664,8 @@ mod tests {
     }
 
     #[test]
-    fn read_only_goal_review_obeys_user_limits_and_survives_a_read_decision() {
-        let review = json!({"action":"create","dispatch":"run"});
+    fn read_only_goal_keeps_user_instructions_across_a_read_decision() {
+        let review = json!({"action":"create","dispatch":"execute","work_kind":"read_only"});
         let check = |turn: &Value, args: &Value| {
             check_turn_allows_tool_proposal(turn, "chat_goal", args, Some("demo"))
         };
@@ -1687,11 +1683,11 @@ mod tests {
             assert_eq!(check(&turn, &review), Some(TurnDisposition::ExplicitHold));
         }
         let turn = json!({"prompt":"请帮我排查登录问题，先别改代码，最多跑两次，十分钟以内。"});
-        let mut limited = json!({"action":"create","dispatch":"run","max_calls":2,"minutes":10});
-        assert_eq!(check(&turn, &limited), None);
-        assert!(check(&turn, &review).is_some());
-        limited["minutes"] = json!(11);
-        assert!(check(&turn, &limited).is_some());
+        assert_eq!(check(&turn, &review), None);
+        assert!(investigation::read_only(&turn));
+        let mut write = review.clone();
+        write["work_kind"] = json!("change");
+        assert!(check(&turn, &write).is_some());
         for prompt in [
             "这事儿算了，给我撤了，别再弄了。",
             "先查异常，别改代码，最多半次。",
@@ -1730,16 +1726,14 @@ mod tests {
     #[test]
     fn bounded_read_only_investigations_do_not_authorize_other_work() {
         let mut turn = json!({"prompt":"先查哪种输入会失败，别改代码，最多三次。"});
-        let args = json!({"action":"create","dispatch":"run","max_calls":3});
+        let args = json!({"action":"create","dispatch":"execute","work_kind":"read_only"});
         let check =
             |t: &Value, a: &Value| check_turn_allows_tool_proposal(t, "chat_goal", a, Some("demo"));
         assert_eq!(check(&turn, &args), None);
         assert!(check_turn_allows_tool_proposal(&turn, "chat_staffing", &args, None).is_some());
         for (field, value) in [
             ("write_paths", json!(["src"])),
-            ("meetings", json!(true)),
-            ("max_calls", json!(4)),
-            ("max_calls", Value::Null),
+            ("work_kind", json!("change")),
         ] {
             let mut changed = args.clone();
             changed[field] = value;
@@ -1747,7 +1741,7 @@ mod tests {
         }
         for text in [
             "先查哪种输入会失败，别改代码，最多三次，先别办",
-            "先查日志，别改代码",
+            "先别查日志，别改代码",
             "只是讨论，先查日志，别改代码，最多3次",
         ] {
             turn["prompt"] = json!(text);
@@ -2049,6 +2043,24 @@ mod tests {
             Some(TurnDisposition::ExplicitHold)
         );
         let reg_turn = json!({"prompt": "a 登记登录排查目标，先别开工。"});
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action":"create","dispatch":"hold"}),
+                Some("a")
+            ),
+            None
+        );
+        assert_eq!(
+            check_turn_allows_tool_proposal(
+                &reg_turn,
+                "chat_goal",
+                &json!({"action":"create","dispatch":"execute"}),
+                Some("a")
+            ),
+            Some(TurnDisposition::ExplicitHold)
+        );
         assert_eq!(
             check_turn_allows_tool_proposal(
                 &reg_turn,
