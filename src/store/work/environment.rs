@@ -137,6 +137,17 @@ pub(super) fn recall(
 
 pub(super) fn observe(db: &Connection, run: &str, update: RunUpdate) -> Result<ControlOutcome> {
     let (column, value) = match update {
+        RunUpdate::MeetingSending(group) => {
+            if group<=1 || meetings::active(db,run)?!=Some(true)
+                || db.execute(
+                    "UPDATE run_environments SET host=json_set(host,'$._group',?,'$.sent_ms',?)
+                    WHERE run=? AND host IS NOT NULL AND host->>'sent_ms' IS NULL
+                    AND EXISTS(SELECT 1 FROM work_runs WHERE id=run_environments.run AND result IS NULL AND ended_ms IS NULL)",
+                    params![group,now_ms(),run])?!=1{
+                return conflict("stale_meeting_attempt");
+            }
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
         RunUpdate::Host(info) => ("host", json!(info).to_string()),
         RunUpdate::Session(info) => ("session", json!(info).to_string()),
         RunUpdate::Mcp(version) => {
@@ -176,7 +187,7 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
     };
     let filter = |key| req.get(key).map(|_| field(req, key)).transpose();
     let mut st=db.prepare(
-        "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,e.host,e.session,e.mcp_protocol
+        "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,json_remove(e.host,'$._group'),e.session,e.mcp_protocol
          FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
          WHERE w.project=?1 AND w.rowid>?2 AND (?3 IS NULL OR w.id=?3)
            AND (?4 IS NULL OR w.order_id=?4) ORDER BY w.rowid LIMIT 8"

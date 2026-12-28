@@ -12,6 +12,7 @@ pub enum RunUpdate {
     Host(HostReport),
     Session(SessionReport),
     Mcp(String),
+    MeetingSending(u32),
 }
 
 #[derive(Clone, Debug, Serialize)]

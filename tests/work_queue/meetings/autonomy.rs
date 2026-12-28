@@ -275,6 +275,44 @@ fn v15_chairs_are_scoped_and_only_a_real_change_of_goal_invites_the_user() {
 }
 
 #[test]
+fn v14_interruption_between_sending_and_session_receipt_requires_reconciliation() {
+    use agent_channel::orchestrator::environment::RunUpdate;
+    let (f, mut s, mut spec) = setup(2);
+    spec["kind"] = json!("technical");
+    let m = open(&mut s, &spec);
+    let missing = step(&mut s, "ready");
+    let peer = step(&mut s, "ready");
+    complete(&mut s, &peer, json!({"action":"ready"}));
+    let run = missing["run"].as_str().unwrap().to_owned();
+    f.db()
+        .execute("UPDATE run_environments SET host='{}' WHERE run=?", [&run])
+        .unwrap();
+    let sending = || W::ObserveRun {
+        run: run.clone(),
+        update: RunUpdate::MeetingSending(23456),
+    };
+    internal(&mut s, sending());
+    assert!(s.execute_control(ControlCommand::Work(sending())).is_err());
+    let history = user(&mut s, "a", json!({"action":"run.history","run":run}));
+    let row = &history["items"][0];
+    assert!(row["host"]["sent_ms"].is_number());
+    assert!(row["host"].get("_group").is_none());
+    assert!(row["session"].is_null());
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    // The scheduler can finish a staged reply after verifying group exit.
+    // An already-finished attempt must return the original receipt.
+    let receipt = internal(&mut s, W::Finish { run: run.clone() });
+    assert_eq!(receipt["reason"], "meeting_receipt_check_required");
+    let recovered = get(&mut s, &m);
+    assert_eq!(recovered["ready"], 1);
+    assert_eq!(recovered["reconciliation"], json!([run]));
+    assert!(recovered["retry_ms"].is_null());
+    assert!(internal(&mut s, W::Next).is_null());
+}
+
+#[test]
 fn v14_recovery_distinguishes_an_unsent_claim_from_an_unknown_legacy_send() {
     for legacy in [false, true] {
         let (f, mut s, mut spec) = setup(2);

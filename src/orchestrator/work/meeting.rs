@@ -357,6 +357,14 @@ impl ControlPlaneHandle {
             working_dir: empty,
             resume_from: None,
         };
+        if !private {
+            self.work(W::ObserveRun {
+                run: run.into(),
+                update: RunUpdate::MeetingSending(host.pid().ok_or("host_not_observable")?),
+            })
+            .await
+            .map_err(|_| "stale_meeting_attempt")?;
+        }
         let opened = host.start_session(&spec).await;
         if !private && (opened.is_ok() || probe.observed()) {
             self.work(W::ObserveRun {
