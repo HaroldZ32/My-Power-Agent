@@ -32,7 +32,10 @@ fn fact(value: &Value) -> Value {
         Value::Object(fields) => {
             let mut out = serde_json::Map::new();
             for (key, item) in fields {
-                if key.ends_with("_ms")
+                // Groups and some team views paginate only "lines". The
+                // order view instead repeats its structured rows there.
+                if (key == "lines" && fields.get("orders").is_some_and(Value::is_array))
+                    || key.ends_with("_ms")
                     || key.ends_with("_version")
                     || key.ends_with("_cursor")
                     || key.ends_with("_offset")
@@ -59,7 +62,6 @@ fn fact(value: &Value) -> Value {
                             | "total"
                             | "truncated"
                             | "truncation_reason"
-                            | "lines"
                             | "before_seq"
                             | "scan_bounded"
                             | "scan_limit"

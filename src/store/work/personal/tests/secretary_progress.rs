@@ -415,3 +415,20 @@ fn only_new_facts_or_first_end_count_across_activity_drift_and_errors() {
         4
     );
 }
+
+#[test]
+fn line_only_group_pages_and_changed_contacts_are_real_facts() {
+    let s = store();
+    start(&s.db);
+    let page = |group: &str, contact: &str| {
+        json!({
+            "state":"verified","source":{"view":"groups","instance":"uid"},
+            "lines":[{"kind":"group","group_id":group,"contact":contact,"members":1}],
+            "cursor":{"offset":12}
+        })
+    };
+    for (group, contact, version) in [("a", "1", 1), ("b", "1", 2), ("a", "1", 2), ("b", "2", 3)] {
+        let p = progress::observe(&s.db, "long", &page(group, contact)).unwrap();
+        assert_eq!(p["version"], version);
+    }
+}
