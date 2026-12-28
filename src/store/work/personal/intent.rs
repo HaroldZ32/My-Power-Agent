@@ -865,33 +865,57 @@ fn text_holds_run(lower: &str) -> bool {
     )
 }
 
+// A bare "no response" can be a fault report. Only treat it as a
+// delivery instruction when it stands alone or explicitly declines a reply.
+fn declines_reply(clause: &str) -> bool {
+    let clause = clause.trim();
+    let clause = clause.strip_prefix("please ").unwrap_or(clause);
+    ["no reply", "no response"].iter().any(|phrase| {
+        clause.match_indices(phrase).any(|(at, _)| {
+            let before = clause[..at].trim_end();
+            let rest = clause[at + phrase.len()..].trim_start();
+            if before.is_empty() && matches!(rest, "" | "please") {
+                return true;
+            }
+            let rest = rest.strip_prefix("is ").unwrap_or(rest);
+            matches!(
+                rest,
+                "needed" | "necessary" | "required" | "wanted" | "expected"
+            )
+        })
+    })
+}
+
 fn text_holds_reply(lower: &str) -> bool {
-    has_any(
-        lower,
-        &[
-            "仅投递",
-            "只投递",
-            "不要回复",
-            "不必回复",
-            "不用回复",
-            "别回复",
-            "无需回复",
-            "不需要回复",
-            // Respect an explicit refusal saved under an older client too.
-            "不要付费回复",
-            "别开付费回复",
-            "不授权回复",
-            "不用立即回复",
-            "delivery only",
-            "no reply",
-            "no response",
-            "do not reply",
-            "don't reply",
-            "without reply",
-            "no paid reply",
-            "without paid reply",
-        ],
-    )
+    lower
+        .split(['，', ',', '。', '.', '；', ';', '！', '!', '\n', '—', '–'])
+        .any(declines_reply)
+        || has_any(
+            lower,
+            &[
+                "仅投递",
+                "只投递",
+                "不要回复",
+                "不必回复",
+                "不用回复",
+                "别回复",
+                "无需回复",
+                "不需要回复",
+                // Respect an explicit refusal saved under an older client too.
+                "不要付费回复",
+                "别开付费回复",
+                "不授权回复",
+                "不用立即回复",
+                "delivery only",
+                "do not reply",
+                "don't reply",
+                "do not respond",
+                "don't respond",
+                "without reply",
+                "no paid reply",
+                "without paid reply",
+            ],
+        )
 }
 
 fn clause_has_target_negation(clause: &str) -> bool {
@@ -1166,10 +1190,68 @@ pub(super) fn names_project(turn: &Value, name: &str) -> bool {
         .any(|clause| !clause_has_target_negation(clause) && contains_target_token(clause, name))
 }
 
+/// Polite forms introduce both tasks and requests for information. A
+/// verbal explanation of an existing subject is a conversation, even when
+/// the model chooses a creation tool. An explicit deliverable may itself
+/// contain these words, so inspect the governing phrase, not substrings.
+fn asks_for_explanation(turn: &Value) -> bool {
+    let raw = turn["dispatch_evidence"]
+        .as_str()
+        .or_else(|| turn["prompt"].as_str())
+        .unwrap_or_default();
+    let text = split_quoted_spans(raw).0.to_lowercase();
+    let mut body = text.trim_start();
+    while let Some(rest) = [
+        "秘书",
+        "总经理",
+        "麻烦你",
+        "能不能",
+        "请你",
+        "请",
+        "帮我",
+        "麻烦",
+        "能否",
+        "可以",
+        "secretary",
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "kindly ",
+    ]
+    .iter()
+    .find_map(|prefix| body.strip_prefix(prefix))
+    {
+        body = rest.trim_start_matches([' ', '，', ',', '：', ':']);
+    }
+    [
+        "介绍",
+        "解释",
+        "描述",
+        "说明一下",
+        "告诉我",
+        "讲讲",
+        "讲一下",
+        "解答",
+        "说说",
+        "概述",
+        "简述",
+        "explain ",
+        "describe ",
+        "tell me ",
+        "introduce ",
+        "walk me through ",
+        "summarize ",
+    ]
+    .iter()
+    .any(|prefix| body.starts_with(prefix))
+}
+
 /// A business lookup, a quote or a draft offered for review does not
 /// delegate a write. Look only at the authenticated human's own words.
 pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     if turn["source"] != "local_human_composer"
+        || asks_for_explanation(turn)
         || turn_holds_execution(turn)
         || turn_holds_reply(turn)
         || check_turn_allows_write_proposal(turn).is_some()
@@ -1430,7 +1512,10 @@ pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bo
                 ],
             )
     });
-    (text_holds_run(&lower) && !overrides_run_hold)
+    (turn["dispatch_constraints"]["hold"]
+        .as_bool()
+        .unwrap_or_else(|| text_holds_run(&lower))
+        && !overrides_run_hold)
         || cont_lower.as_deref().is_some_and(text_holds_run)
 }
 
@@ -1446,6 +1531,9 @@ pub(super) fn check_turn_allows_tool_proposal(
         .as_str()
         .or_else(|| turn["text"].as_str())
         .unwrap_or_default();
+    if matches!(tool, "chat_goal" | "chat_order") && asks_for_explanation(turn) {
+        return Some(TurnDisposition::DiscussionOnly);
+    }
     // Positive verbs such as "create" cannot override a file restriction.
     // Evaluate it independently of the general discussion/hold classification.
     let restricted = matches!(tool, "chat_goal" | "chat_order") && investigation::read_only(turn);
@@ -1813,6 +1901,54 @@ mod tests {
         ] {
             turn["prompt"] = json!(text);
             assert!(check(&turn, &args).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn fault_reports_are_distinct_from_instructions_to_withhold_replies() {
+        for tool in ["chat_message", "chat_inquiry"] {
+            let check = |text: &str| {
+                check_turn_allows_tool_proposal(
+                    &json!({"prompt":text}),
+                    tool,
+                    &json!({"immediate":true}),
+                    None,
+                )
+            };
+            assert_eq!(
+                check("The API gives no response; ask the leader for an immediate update"),
+                None
+            );
+            assert_eq!(
+                check("Send this to the leader, no reply required."),
+                Some(TurnDisposition::ExplicitHold)
+            );
+        }
+        for text in [
+            "The API gives no response; ask the leader for an immediate update",
+            "No reply from the server. Ask the leader for an update",
+            "There was no reply, please have the leader investigate",
+            "No response yet, ask for a reply",
+            "The API gave no response",
+            "Ask about the no reply policy",
+        ] {
+            assert!(!turn_holds_reply(&json!({"prompt":text})), "{text}");
+            assert!(
+                !turn_holds_reply(
+                    &json!({"prompt":"Ask the leader","continuation":{"change":text}})
+                ),
+                "{text}"
+            );
+        }
+        for text in [
+            "Ask the leader, no response needed.",
+            "Forward the update no reply required.",
+            "Please no reply",
+            "Notify the leader — no response",
+            "The service gave no reply. Do not reply.",
+            "转达给负责人，不用回复。",
+        ] {
+            assert!(turn_holds_reply(&json!({"prompt":text})), "{text}");
         }
     }
 

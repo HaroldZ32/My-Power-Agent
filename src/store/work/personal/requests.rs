@@ -691,9 +691,7 @@ impl Call<'_> {
                 }
             }
         }
-        if self.secretary() {
-            progress::observe(self.db, self.key(), &result)?;
-        }
+        progress::observe(self.db, self.key(), &result)?;
         Ok(result)
     }
 
@@ -916,7 +914,7 @@ pub(in crate::store::work) fn tool_with_capacity(
     } else {
         call.run(&req["platform"], capacity)?
     };
-    if call.secretary() && req["monitor"] == true && result["call_id"].is_string() {
+    if req["monitor"] == true && result["call_id"].is_string() {
         // This envelope is consumed at the service boundary, never persisted
         // as tool evidence or added to an authorization fingerprint.
         let p = db

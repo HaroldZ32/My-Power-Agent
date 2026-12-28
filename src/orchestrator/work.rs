@@ -6,7 +6,8 @@ mod interaction;
 mod local;
 mod meeting;
 mod scope;
-use super::environment::RunUpdate;
+use super::environment::{AttemptFault, AttemptUpdate, RunUpdate};
+use super::liveness::{self, WorkLease, PROBE_TIMEOUT};
 use super::*;
 use crate::memory::service::automatic::clean;
 use crate::store::{mint_random_hex, sha256_bytes, WorkCommand as W};
@@ -95,6 +96,37 @@ impl ControlPlaneHandle {
         })
     }
 
+    async fn check_run(&self, run: &str) -> Result<bool, AttemptFault> {
+        match timeout(PROBE_TIMEOUT, self.work(W::Active { run: run.into() })).await {
+            Ok(Ok(value)) => value.as_bool().ok_or(AttemptFault::Probe),
+            _ => Err(AttemptFault::Probe),
+        }
+    }
+
+    async fn active_run(&self, run: &str) -> bool {
+        self.check_run(run).await.unwrap_or(false)
+    }
+
+    async fn observe_attempt(&self, run: &str, signal: AttemptUpdate) -> Result<Value, String> {
+        timeout(
+            PROBE_TIMEOUT,
+            self.work(W::ObserveRun {
+                run: run.into(),
+                update: RunUpdate::Attempt(signal),
+            }),
+        )
+        .await
+        .map_err(|_| "host_probe_failed".to_string())?
+        .map_err(|e| e.code().to_string())
+    }
+
+    async fn attempt_failure(&self, run: &str, reason: AttemptFault) -> String {
+        let _ = self
+            .observe_attempt(run, AttemptUpdate::Fault(reason))
+            .await;
+        reason.code().into()
+    }
+
     async fn scheduled_job(
         &self,
     ) -> Result<
@@ -136,7 +168,7 @@ impl ControlPlaneHandle {
     }
 
     pub async fn run_work_scheduler(&self, stop: watch::Receiver<bool>) {
-        let mut jobs = tokio::task::JoinSet::new();
+        let mut draining = tokio::task::JoinSet::new();
         match self.work(W::Recover).await {
             Ok(items) => {
                 for item in items.as_array().into_iter().flatten() {
@@ -144,8 +176,26 @@ impl ControlPlaneHandle {
                         let cp = self.clone();
                         let shutdown = stop.clone();
                         let item = item.clone();
-                        jobs.spawn(async move {
+                        draining.spawn(async move {
                             cp.recover_dialogue(&item, group as i32, shutdown).await;
+                        });
+                    } else if let Some(group) = item["host_group"]
+                        .as_i64()
+                        .and_then(|g| i32::try_from(g).ok())
+                        .filter(|g| *g > 1)
+                    {
+                        let cp = self.clone();
+                        let item = item.clone();
+                        let shutdown = stop.clone();
+                        draining.spawn(async move {
+                            if meeting::dialogue_exited(group, shutdown).await {
+                                cp.close_work(
+                                    &item,
+                                    &item["reply"],
+                                    local::LocalExecution::default(),
+                                )
+                                .await;
+                            }
                         });
                     } else if item["cleanup"] == true {
                         if let Err(err) = self.cleanup_snapshot_run(item).await {
@@ -164,7 +214,8 @@ impl ControlPlaneHandle {
         }
         tokio::join!(
             self.capture_loop(stop.clone()),
-            self.schedule_work(stop, jobs)
+            self.schedule_work(stop, tokio::task::JoinSet::new()),
+            async { while draining.join_next().await.is_some() {} }
         );
     }
 
@@ -223,6 +274,19 @@ impl ControlPlaneHandle {
                 .await
                 .ok()
                 .and_then(|v| v.as_u64());
+            let retry = self
+                .work(W::RetryDeadline)
+                .await
+                .ok()
+                .and_then(|v| v.as_u64());
+            let retry_timer = async move {
+                if let Some(ms) = retry {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(retry_timer);
             let timer = async move {
                 if let Some(ms) = due {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -233,6 +297,7 @@ impl ControlPlaneHandle {
             tokio::pin!(timer);
             loop {
                 tokio::select! {
+                    _=&mut retry_timer=>break,
                     _=&mut timer, if due.is_some()=>{
                         if let Err(e)=self.work(W::MeetingExpire).await{
                             eprintln!("meeting expiry: {e}");
@@ -267,13 +332,19 @@ impl ControlPlaneHandle {
             Ok(request) => self.execute_local(request, &mut local, stop).await,
             Err(e) => local::ExecutionResult::diagnostic(&e),
         };
-        if let Err(err) = self
-            .work(W::Stage {
+        let stage = || {
+            self.work(W::Stage {
                 run: run.into(),
                 result: result.reply.clone(),
             })
-            .await
-        {
+        };
+        let mut staged = stage().await;
+        if matches!(staged, Err(crate::control_plane::ControlError::Internal(_))) {
+            // Retry only the idempotent local transaction after rollback.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            staged = stage().await;
+        }
+        if let Err(err) = staged {
             eprintln!("stage {run}: {err}");
             local.abort().await;
             return;
@@ -292,7 +363,21 @@ impl ControlPlaneHandle {
             return;
         }
         let capture = self.memory().get_config().await.consolidation.auto_capture;
-        if let Err(e) = self.work(W::FinalizeWork { run, capture }).await {
+        let finish = || {
+            self.work(W::FinalizeWork {
+                run: run.clone(),
+                capture,
+            })
+        };
+        let mut outcome = finish().await;
+        if matches!(
+            outcome,
+            Err(crate::control_plane::ControlError::Internal(_))
+        ) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            outcome = finish().await;
+        }
+        if let Err(e) = outcome {
             eprintln!("close work: {e}");
         } else if job["snapshot"].is_object() {
             if let Err(e) = self.cleanup_snapshot_run(job).await {
@@ -303,10 +388,11 @@ impl ControlPlaneHandle {
 
     pub async fn scoped_run_call(&self, agent: &str, token: &[u8; 32], r: &Value) -> Option<Value> {
         let tokens = self.run_tokens.read().await;
-        let Some(job) = tokens.get(token) else {
+        let Some(lease) = tokens.get(token) else {
             drop(tokens);
             return self.scoped_meeting_call(agent, token, r).await;
         };
+        let job = &lease.job;
         if job["owner"] != agent {
             return None;
         }
@@ -318,13 +404,17 @@ impl ControlPlaneHandle {
         } else {
             None
         };
-        if self
-            .work(W::Active {
-                run: job["run"].as_str()?.into(),
-            })
-            .await
-            .ok()
-            != Some(json!(true))
+        let signal = if matches!(r["op"].as_str(), Some("whoami" | "run_protocol")) {
+            AttemptUpdate::Authorize
+        } else {
+            AttemptUpdate::Tool
+        };
+        if !lease.live()
+            || self
+                .observe_attempt(job["run"].as_str()?, signal)
+                .await
+                .is_err()
+            || !lease.live()
         {
             return Some(json!({"ok":false,"error":"stale_run"}));
         }
@@ -370,7 +460,7 @@ impl ControlPlaneHandle {
                 }
             }
             Some("project_context") => self
-                .context_tool(job, r)
+                .context_tool(&lease, r)
                 .await
                 .unwrap_or_else(|e| json!({"ok":false,"error":e})),
             Some("project_question") => match interaction::question(r) {
@@ -400,8 +490,7 @@ impl ControlPlaneHandle {
                 Err(e) => json!({"ok":false,"error":e}),
             },
             Some("project_snapshot") if job["snapshot"].is_object() => {
-                let run = job["run"].as_str()?.to_owned();
-                if self.work(W::Active { run }).await.ok() != Some(json!(true)) {
+                if !lease.live() || !self.active_run(job["run"].as_str()?).await {
                     return Some(json!({"ok":false,"error":"stale_run"}));
                 }
                 match self.snapshot_run_query(job, r).await {
@@ -422,8 +511,7 @@ impl ControlPlaneHandle {
                     return Some(json!({"ok":false,"error":e}));
                 }
                 // Keep the Run alive until this bounded local transfer completes.
-                let run = job["run"].as_str()?.to_owned();
-                if self.work(W::Active { run }).await.ok() != Some(json!(true)) {
+                if !lease.live() || !self.active_run(job["run"].as_str()?).await {
                     return Some(json!({"ok":false,"error":"stale_run"}));
                 }
                 let paths = &self.orchestrator().paths;

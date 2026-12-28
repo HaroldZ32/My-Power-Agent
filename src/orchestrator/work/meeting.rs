@@ -24,7 +24,7 @@ fn instructions(stage: &str) -> &'static str {
 // A host can take its process handle out of its slot before waiting on
 // exit. A timeout does not prove the slot is idle. Keep the dispatch lock
 // while a group member is still alive, including after daemon recovery.
-async fn dialogue_exited(group: i32, mut stop: watch::Receiver<bool>) -> bool {
+pub(super) async fn dialogue_exited(group: i32, mut stop: watch::Receiver<bool>) -> bool {
     if group <= 1 {
         return false;
     }
@@ -109,11 +109,9 @@ impl ControlPlaneHandle {
             .join("service-hosts")
             .join(if private { "dialogue" } else { "meeting" })
             .join(&run);
-        let mut lifetime = Duration::from_secs(job["timeout_seconds"].as_u64().unwrap_or(120));
-        if let Some(deadline) = job["deadline_ms"].as_i64() {
-            let until = deadline.saturating_sub(now_ms()).max(0);
-            lifetime = lifetime.min(Duration::from_millis(until as u64));
-        }
+        // This alarm represents a user deadline or a permission expiry.
+        // The thinking window starts only after acquiring the role.
+        let deadline = job["deadline_ms"].as_i64();
         let result = {
             let launch = async {
                 let brief = if private {
@@ -129,11 +127,20 @@ impl ControlPlaneHandle {
                 if let Some(lock) = lock {
                     guard = Some(lock.lock_owned().await);
                 }
-                self.meeting_host(&job, &run, &base, lifetime, &mut handle, &mut private_group)
+                self.meeting_host(&job, &run, &base, &mut handle, &mut private_group)
                     .await
             };
             tokio::pin!(launch);
-            let timer = tokio::time::sleep(lifetime);
+            let timer = async move {
+                if let Some(at) = deadline {
+                    tokio::time::sleep(Duration::from_millis(
+                        at.saturating_sub(now_ms()).max(0) as u64
+                    ))
+                    .await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::pin!(timer);
             loop {
                 if *stop.borrow() {
@@ -145,12 +152,12 @@ impl ControlPlaneHandle {
                     _=&mut timer=>break Err("timeout"),
                     value=&mut launch=>break value,
                     _=direct.changed(),if private=>{
-                        if self.work(W::Active{run:run.clone()}).await.ok()!=Some(json!(true)){break Err("cancelled")}
+                        if !self.active_run(&run).await{break Err("cancelled")}
                     }
                     change=rx.recv()=>{
                         if (change.is_err()||change.is_ok_and(|e|matches!(e.kind.as_str(),
                             "work_changed"|"project_status"|"project_deleted"|"manager_changed"|"leader_changed")))
-                            && self.work(W::Active{run:run.clone()}).await.ok()!=Some(json!(true)){
+                            && !self.active_run(&run).await{
                             break Err("cancelled")
                         }
                     }
@@ -186,13 +193,9 @@ impl ControlPlaneHandle {
                 timeout(Duration::from_secs(10), host.stop_host()).await,
                 Ok(Ok(()))
             ) && !host.is_alive();
-            if private {
-                match group {
-                    Some(group) => dialogue_exited(group, stop).await,
-                    None => stopped,
-                }
-            } else {
-                stopped
+            match group {
+                Some(group) => dialogue_exited(group, stop).await,
+                None => stopped,
             }
         } else {
             true
@@ -212,6 +215,10 @@ impl ControlPlaneHandle {
             }
             return;
         }
+        if !stopped {
+            eprintln!("meeting {run} awaiting previous host exit");
+            return;
+        }
         if let Err(e) = self.work(W::Finish { run: run.clone() }).await {
             eprintln!("meeting finish {run}: {e}");
         }
@@ -222,13 +229,10 @@ impl ControlPlaneHandle {
         job: &Value,
         run: &str,
         base: &Path,
-        lifetime: Duration,
         handle: &mut Option<Arc<dyn HarnessHost>>,
         private_group: &mut Option<u32>,
     ) -> Result<Value, &'static str> {
-        let active =
-            || async { self.work(W::Active { run: run.into() }).await.ok() == Some(json!(true)) };
-        if !active().await {
+        if !self.active_run(run).await {
             return Err("cancelled");
         }
         let private = job["dialogue"].is_object();
@@ -265,7 +269,7 @@ impl ControlPlaneHandle {
             .map_err(|_| "invalid_host")?;
         let (nonce, token, lease) = self
             .meeting_services
-            .meeting(owner, harness, run, lifetime)
+            .meeting(owner, harness, run, crate::secretary::STALL_AFTER)
             .map_err(|_| "session_unavailable")?;
         let empty = base.join("empty");
         ensure_private_dir(&empty).map_err(|_| "directory_unavailable")?;
@@ -309,9 +313,9 @@ impl ControlPlaneHandle {
         let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
         *handle = Some(host.clone());
         let mut events = host.subscribe_events();
-        let started = host
-            .start_host(&cfg)
+        let started = timeout(crate::secretary::PROBE_AFTER, host.start_host(&cfg))
             .await
+            .map_err(|_| "host_probe_failed")?
             .map_err(|_| "host_unavailable")?;
         let probe = host.runtime_probe().ok_or("host_not_observable")?;
         let report = probe.host(harness, &started, host.capabilities(), None);
@@ -333,7 +337,7 @@ impl ControlPlaneHandle {
             .await
             .map_err(|_| "host_not_observable")?;
         }
-        if !restricted || !active().await {
+        if !restricted || !self.active_run(run).await {
             return Err("restricted_host_required");
         }
         let spec = SessionSpec {
@@ -351,7 +355,17 @@ impl ControlPlaneHandle {
             working_dir: empty,
             resume_from: None,
         };
-        let opened = host.start_session(&spec).await;
+        if !private {
+            self.work(W::ObserveRun {
+                run: run.into(),
+                update: RunUpdate::MeetingSending(host.pid().ok_or("host_not_observable")?),
+            })
+            .await
+            .map_err(|_| "stale_meeting_attempt")?;
+        }
+        let opened = timeout(crate::secretary::PROBE_AFTER, host.start_session(&spec))
+            .await
+            .map_err(|_| "host_probe_failed")?;
         if !private && (opened.is_ok() || probe.observed()) {
             self.work(W::ObserveRun {
                 run: run.into(),
@@ -360,9 +374,33 @@ impl ControlPlaneHandle {
             .await
             .map_err(|_| "session_not_observable")?;
         }
-        opened.map_err(|_| "session_unavailable")?;
+        opened.map_err(|e| liveness::fault(&e.to_string()).code())?;
+        lease.renew().map_err(|_| "session_unavailable")?;
+        let mut window = liveness::Window::new();
         loop {
-            match events.recv().await.map_err(|_| "interrupted")? {
+            let event = tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(window.due())=>{
+                    if !host.is_alive() {return Err("host_lost");}
+                    if private {
+                        if !self.active_run(run).await {return Err("cancelled");}
+                    }else {
+                        timeout(PROBE_TIMEOUT,self.work(W::ObserveRun {
+                            run:run.into(),update:RunUpdate::MeetingProbe(lease.identified()),
+                        })).await.map_err(|_|"host_probe_failed")?.map_err(|_|"cancelled")?;
+                    }
+                    // Repeated authentication is a single state transition.
+                    window.checked(lease.identified().then_some("identified")).map_err(AttemptFault::code)?;
+                    lease.renew().map_err(|_|"session_unavailable")?;
+                    continue;
+                }
+                result=events.recv()=>match result{
+                    Ok(event)=>event,
+                    Err(broadcast::error::RecvError::Lagged(_))=>continue,
+                    Err(_)=>return Err("interrupted"),
+                }
+            };
+            match event {
                 HostEvent::Completed {
                     session_id, output, ..
                 } if session_id == run => {
@@ -375,9 +413,10 @@ impl ControlPlaneHandle {
                     return serde_json::from_str(&super::super::turn_memory::final_text(&output))
                         .map_err(|_| "invalid_meeting_result");
                 }
-                HostEvent::HostExited { .. } | HostEvent::Failed { .. } => {
-                    return Err("interrupted")
-                }
+                HostEvent::HostExited { .. } => return Err("host_lost"),
+                HostEvent::Failed {
+                    session_id, error, ..
+                } if session_id == run => return Err(liveness::fault(&error).code()),
                 _ => {}
             }
         }

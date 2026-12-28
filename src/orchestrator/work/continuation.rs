@@ -60,7 +60,8 @@ impl ControlPlaneHandle {
 }
 
 impl ControlPlaneHandle {
-    pub(super) async fn context_tool(&self, job: &Value, r: &Value) -> Result<Value, String> {
+    pub(super) async fn context_tool(&self, lease: &WorkLease, r: &Value) -> Result<Value, String> {
+        let job = &lease.job;
         let action = r["action"].as_str().ok_or("missing_action")?;
         let query = r["query"].as_str().unwrap_or_default();
         if query.len() > 512 {
@@ -106,33 +107,60 @@ impl ControlPlaneHandle {
                     &json!([action, question, r["source"], source["version"], selected])
                         .to_string(),
                 );
-                let mut reserve = json!({"action":"assistant.reserve","role":action,"request_id":r["request_id"],"digest":digest});
-                let turn = self.interact(job, &reserve).await?;
-                if turn["status"] != "reserved" {
-                    return Ok(turn);
+                let reserve = json!({"action":"assistant.reserve","role":action,"request_id":r["request_id"],"digest":digest});
+                let mut wake = lease.helpers.subscribe();
+                let mut turn = self.interact(job, &reserve).await?;
+                let due = tokio::time::Instant::now() + Duration::from_secs(45);
+                if turn["status"] == "reserved" {
+                    // Only the reservation winner owns this helper. Hold its
+                    // ticket across bounded RPC waits, including a lost reply.
+                    let handle = self.clone();
+                    let input = json!({"question":question,"source":selected});
+                    let job = job.clone();
+                    let source_request = r["source"].clone();
+                    let version = source["version"].clone();
+                    let role = SubagentRole::parse(action)?;
+                    let mut finish = reserve.clone();
+                    let done = lease.helpers.clone();
+                    let task = tokio::spawn(async move {
+                        let answer = handle.assist(&job, &turn, role, input.clone()).await;
+                        finish["action"] = json!("assistant.finish");
+                        finish["ticket"] = turn["ticket"].clone();
+                        if let Ok(text) = &answer {
+                            // Recheck the exact candidate after the host stopped.
+                            if handle
+                                .inspect_candidate(&job, &source_request)
+                                .await
+                                .is_ok_and(|fresh| {
+                                    fresh["version"] == version
+                                        && excerpt(&source_request, &fresh)
+                                            .is_ok_and(|v| v == input["source"])
+                                })
+                            {
+                                finish["answer"] = json!(text);
+                            }
+                        }
+                        let receipt = handle.interact(&job, &finish).await;
+                        done.send_replace(());
+                        answer?;
+                        receipt
+                    });
+                    if let Ok(result) = tokio::time::timeout_at(due, task).await {
+                        return result.map_err(|_| "assistant_interrupted")?;
+                    }
+                    turn = self.interact(&lease.job, &reserve).await?;
                 }
-                let input = json!({"question":question,"source":selected});
-                let answer = self
-                    .assist(job, &turn, SubagentRole::parse(action)?, input)
-                    .await;
-                reserve["action"] = json!("assistant.finish");
-                reserve["ticket"] = turn["ticket"].clone();
-                if let Ok(text) = &answer {
-                    // Recheck the exact candidate after the host has stopped.
-                    if self
-                        .inspect_candidate(job, &r["source"])
-                        .await
-                        .is_ok_and(|fresh| {
-                            fresh["version"] == source["version"]
-                                && excerpt(&r["source"], &fresh).is_ok_and(|v| v == selected)
-                        })
-                    {
-                        reserve["answer"] = json!(text);
+                while turn["status"] == "running" {
+                    match tokio::time::timeout_at(due, wake.changed()).await {
+                        Ok(Ok(())) => turn = self.interact(job, &reserve).await?,
+                        Ok(Err(_)) => return Err("assistant_interrupted".into()),
+                        Err(_) => {
+                            turn["next"] = json!("repeat_same_request_id");
+                            break;
+                        }
                     }
                 }
-                let receipt = self.interact(job, &reserve).await?;
-                answer?;
-                Ok(receipt)
+                Ok(turn)
             }
             _ => Err("invalid_context_action".into()),
         }
@@ -183,15 +211,47 @@ impl ControlPlaneHandle {
             initial_prompt:input.to_string(),working_dir:workspace,resume_from:None};
         let host = DefaultHostFactory::new().create(harness, HostRole::Subagent);
         let mut events = host.subscribe_events();
-        let answer = timeout(Duration::from_secs(60), async {
-            host.start_host(&cfg)
-                .await
+        let run = job["run"].as_str().ok_or("stale_run")?;
+        let mut changed = self.subscribe_events();
+        let answer = async {
+            timeout(crate::secretary::PROBE_AFTER, host.start_host(&cfg))
+                .await.map_err(|_| "assistant_launch_timeout")?
                 .map_err(|_| "assistant_launch_failed")?;
-            host.start_session(&spec)
-                .await
+            if !self.active_run(run).await {
+                return Err("assistant_interrupted");
+            }
+            timeout(crate::secretary::PROBE_AFTER, host.start_session(&spec))
+                .await.map_err(|_| "assistant_session_timeout")?
                 .map_err(|_| "assistant_session_failed")?;
+            // An excerpt-only helper has no tools to report checkpoints.
+            // Check the host and its original Run separately. Streaming text
+            // cannot renew the window or become an independent review.
+            let mut window = liveness::Window::new();
             loop {
-                match events.recv().await.map_err(|_| "assistant_interrupted")? {
+                let message = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(window.due()) => {
+                        if !host.is_alive() || !self.active_run(run).await {
+                            return Err("assistant_interrupted");
+                        }
+                        window.checked(None).map_err(|_| "assistant_timeout")?;
+                        continue;
+                    },
+                    message = events.recv() => message.map_err(|_| "assistant_interrupted")?,
+                    event = changed.recv() => {
+                        let recheck = match event {
+                            Ok(e) => job["project"] == e.project_name && matches!(e.kind.as_str(),
+                                "project_status" | "project_deleted" | "leader_changed" | "work_changed"),
+                            Err(broadcast::error::RecvError::Lagged(_)) => true,
+                            Err(_) => return Err("assistant_interrupted"),
+                        };
+                        if recheck && !self.active_run(run).await {
+                            return Err("assistant_interrupted");
+                        }
+                        continue;
+                    }
+                };
+                match message {
                     HostEvent::Completed { output, .. } => {
                         let text = super::super::turn_memory::final_text(&output);
                         if text.trim().is_empty() {
@@ -205,7 +265,7 @@ impl ControlPlaneHandle {
                     _ => {}
                 }
             }
-        })
+        }
         .await;
         if !matches!(
             timeout(Duration::from_secs(10), host.stop_host()).await,
@@ -214,8 +274,6 @@ impl ControlPlaneHandle {
         {
             return Err("assistant_shutdown_unconfirmed".into());
         }
-        answer
-            .map_err(|_| "assistant_timeout")?
-            .map_err(str::to_owned)
+        answer.map_err(str::to_owned)
     }
 }

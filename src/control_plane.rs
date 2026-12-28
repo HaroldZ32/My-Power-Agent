@@ -358,7 +358,8 @@ pub struct ControlPlaneHandle {
     pub(crate) meeting_services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
     pub(crate) submission_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
+    pub(crate) run_tokens:
+        Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, crate::orchestrator::liveness::WorkLease>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) exec_admission: Arc<tokio::sync::RwLock<()>>,
     pub(crate) snapshot_lock: Arc<tokio::sync::RwLock<()>>,

@@ -351,9 +351,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "turn_intent": turn_intent,
     });
     let time = now_ms();
-    if selected["origin"] == "secretary" {
-        body["progress"] = progress::initial(time);
-    }
+    body["progress"] = progress::initial(time);
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
          VALUES(?,?,?,'queued',?,?,?) ON CONFLICT DO NOTHING",
@@ -1097,17 +1095,14 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     }
     let mut turn = receipt(db, key)?;
     current(db, &turn)?;
-    if progress::queue_expired(&turn["progress"]["wait"], now_ms()) {
-        return conflict("personal_queue_timeout");
-    }
     if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
     turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
     turn["status"] = json!("generating");
+    progress::launched(db, &mut turn)?;
     if turn["model"]["origin"] == "secretary" {
-        progress::launched(db, &mut turn)?;
         if turn["result_event"].is_number() {
             turn["order_report"] = reports::validate(db, &turn)?;
             return Ok(turn);
@@ -1755,9 +1750,11 @@ mod tests {
                     &json!({"action":"personal.decide","id":id,"revision":2,"decision":"approve"}),
                 )
                 .unwrap();
-            let perform = json!({"action":"personal.perform","id":id});
+            let perform = json!({"action":"personal.perform","id":id,"resume":scenario=="legacy"});
             let sent = store.secretary(&perform).unwrap().value;
-            assert_eq!(store.secretary(&perform).unwrap().value, sent);
+            if scenario != "legacy" {
+                assert_eq!(store.secretary(&perform).unwrap().value, sent);
+            }
             let db = &store.db;
             assert_eq!(
                 db.query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
@@ -1766,13 +1763,42 @@ mod tests {
                 1
             );
             if scenario == "legacy" {
-                db.execute(
-                    "UPDATE personal_turns SET body=json_remove(body,'$.reply_protocol')",
-                    [],
+                // Writer 56 could park another decision on the same turn
+                // while the first delivery still awaited its own reply.
+                launch(db, key).unwrap();
+                let follow = requests::tool(
+                    db,
+                    &json!({"request_id":key,"actor":from.id,
+                    "tool":"chat_question","args":{"question":"Which time?","choices":[]}}),
                 )
                 .unwrap();
-                db.execute("UPDATE chat_inquiries SET deadline=?", [now_ms() + 60_000])
-                    .unwrap();
+                finish(
+                    db,
+                    &json!({"request_id":key,"reason":"service_interrupted"}),
+                )
+                .unwrap();
+                db.execute("UPDATE personal_turns SET body=json_remove(body,'$.reply_protocol') WHERE request_id=?", [key]).unwrap();
+                let deadline = now_ms() + 60_000;
+                db.execute("UPDATE chat_inquiries SET scope=json_remove(scope,'$.reply_protocol'),deadline=?", [deadline]).unwrap();
+                assert!(direct::dialogue::next(db, None).unwrap().is_null());
+                let pending = requests::get(db, field(&follow, "request").unwrap()).unwrap();
+                requests::decide(
+                    db,
+                    &json!({"id":pending["id"],"revision":pending["revision"],
+                    "decision":"answer","text":"07:45"}),
+                )
+                .unwrap();
+                assert_eq!(receipt(db, key).unwrap()["reply_protocol"], 1);
+                assert!(
+                    direct::dialogue::next(db, None).unwrap().is_null(),
+                    "a later answer revived the earlier message"
+                );
+                assert_eq!(
+                    db.query_row("SELECT deadline FROM chat_inquiries", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    deadline
+                );
             }
             let run = direct::dialogue::next(db, None).unwrap();
             assert_eq!(run.is_object(), immediate && scenario != "legacy");

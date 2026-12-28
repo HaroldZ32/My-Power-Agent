@@ -205,7 +205,7 @@ impl Order {
     // an older WAITING order that has only a note. The caller's board or
     // run version is checked independently of the reference.
     pub(super) fn reconcile_question(&mut self, legacy: bool) {
-        if self.state != "WAITING" {
+        if self.state != "WAITING" || self.reconciliation.is_some() {
             self.question_id = None;
             return;
         }

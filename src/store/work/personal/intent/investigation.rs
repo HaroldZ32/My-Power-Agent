@@ -45,6 +45,13 @@ fn instructions(turn: &Value) -> impl Iterator<Item = String> + '_ {
 }
 
 pub(in crate::store::work::personal) fn read_only(turn: &Value) -> bool {
+    if let Some(scoped) = turn["dispatch_constraints"]["read_only"].as_bool() {
+        return scoped
+            || ["text", "change"]
+                .iter()
+                .filter_map(|key| turn["continuation"][key].as_str())
+                .any(|v| no_edits(&split_quoted_spans(v).0.to_lowercase()));
+    }
     instructions(turn).any(|clause| no_edits(&clause))
 }
 

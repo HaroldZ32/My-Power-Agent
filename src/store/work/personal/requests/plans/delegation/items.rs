@@ -27,6 +27,31 @@ pub(in crate::store::work::personal::requests::plans) fn chosen(
     )?)
 }
 
+/// A choice resolves only the qualified abbreviation shown by the picker.
+/// It cannot convert an explicit mention of another project into that one.
+pub(in crate::store::work::personal::requests::plans) fn shadowed(
+    db: &Connection,
+    turn: &Value,
+    other: &str,
+    brief: &str,
+) -> Result<bool> {
+    let Some(alias) = manager::initials(other) else {
+        return Ok(false);
+    };
+    let fragment = json!({"prompt":brief});
+    if intent::names_project(&fragment, other) || !manager::qualified(&fragment, &alias) {
+        return Ok(false);
+    }
+    let mut q = db.prepare("SELECT project FROM project_instances WHERE project!=?")?;
+    for row in q.query_map([other], |r| r.get::<_, String>(0))? {
+        let candidate = row?;
+        if manager::initials(&candidate).as_ref() == Some(&alias) && chosen(db, turn, &candidate)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(in crate::store::work::personal::requests::plans) fn clarify_alias(
     call: &Call<'_>,
 ) -> Result<Option<Preview>> {
@@ -120,7 +145,7 @@ fn separate(text: &str) -> bool {
             "各交",
             "各出",
             "独立",
-            " separately",
+            "separately",
             " each",
             "independent ",
             "separate ",
@@ -241,6 +266,30 @@ fn variants(text: &str) -> usize {
                 {
                     continue;
                 }
+                // Compatibility versions describe the subject of the task.
+                // A number attached to an existing product or API is not
+                // the number of outcomes the user asked us to deliver.
+                if unit == "版" && after.starts_with("版本")
+                    || matches!(unit, "versions" | "variants")
+                        && (any(
+                            before,
+                            &[
+                                "support ",
+                                "supports ",
+                                "supporting ",
+                                "compatible ",
+                                "compatibility ",
+                                "with ",
+                                "for ",
+                                "across ",
+                                "existing ",
+                                "available ",
+                                "target ",
+                            ],
+                        ) || after.starts_with("versions of the api"))
+                {
+                    continue;
+                }
                 if let Some(value) = quantity(before) {
                     return value;
                 }
@@ -329,6 +378,26 @@ fn listed(evidence: &str) -> Option<Vec<&str>> {
 
 fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let mut list = Vec::new();
+    let unquoted = intent::split_quoted_spans(original).0.to_lowercase();
+    let mut global_read_only = false;
+    let mut global_hold = false;
+    for clause in unquoted.split(['，', ',', '；', ';', '。', '！', '!', '\n']) {
+        if any(
+            clause,
+            &[
+                "所有", "都", "两项", "全部", "全程", "一律", "均", "both ", "all ", "neither ",
+                "every ",
+            ],
+        ) || !named
+            .iter()
+            .any(|part| intent::contains_target_token(clause, &part.project))
+            && !any(clause, &["项目", "工程", "project "])
+        {
+            let part = json!({"prompt":clause});
+            global_read_only |= intent::investigation::read_only(&part);
+            global_hold |= intent::turn_holds_execution(&part);
+        }
+    }
     for (index, current) in named.iter().enumerate() {
         let end = named[index + 1..]
             .iter()
@@ -358,8 +427,8 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             let evidence = entries.as_ref().map_or(evidence, |v| v[n]);
             let slot = list.len() as u64;
             let mut constraints = json!({"project":current.project, "clause":current.start,
-                "hold":intent::turn_holds_execution(&part),
-                "read_only":intent::investigation::read_only(&part)});
+                "hold":intent::turn_holds_execution(&part) || global_hold,
+                "read_only":intent::investigation::read_only(&part) || global_read_only});
             if slot > 0 && linked {
                 constraints["after"] = json!(slot - 1);
             }
@@ -385,6 +454,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
     let prompt = field(call.turn, "prompt")?;
     let (outer, _) = intent::split_quoted_spans(prompt);
     let lower = outer.to_lowercase();
+    let distributive = separate(&lower);
     let mut named = Vec::new();
     let mut stmt = call
         .db
@@ -395,26 +465,55 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
         if !manager::named_project(call.db, call.turn, &project, &json!({"level":2}))? {
             continue;
         }
+        let picked = chosen(call.db, call.turn, &project)?
+            .then(|| manager::initials(&project))
+            .flatten();
+        let mut seen = false;
         let mut start = 0;
         for clause in original.split_inclusive(['，', ',', '；', ';', '。', '！', '!', '\n']) {
             let plain = prompt_text(clause)?;
             let fragment = json!({"prompt":plain});
-            if !reference(&plain.to_lowercase())
-                && manager::named_project(call.db, &fragment, &project, &json!({"level":2}))?
+            let visible = intent::split_quoted_spans(&plain).0.to_lowercase();
+            let part = visible.trim_start();
+            // A repeated target is an additional item only under an explicit
+            // distributive instruction. References, negations and verification
+            // of the first result are not additional independent assignments.
+            let repeated = distributive
+                && !any(
+                    part,
+                    &["do not ", "don't ", "not for ", "不要", "不用", "别给"],
+                )
+                && ![
+                    "并验证",
+                    "并测试",
+                    "以及测试",
+                    "and verify ",
+                    "and test ",
+                    "verify it ",
+                ]
+                .iter()
+                .any(|word| part.starts_with(word));
+            let alias = picked
+                .as_deref()
+                .filter(|abbr| manager::qualified(&fragment, abbr));
+            if (!seen || repeated)
+                && !reference(part)
+                && (alias.is_some()
+                    || manager::named_project(call.db, &fragment, &project, &json!({"level":2}))?)
             {
-                let offset = plain
-                    .to_lowercase()
+                let offset = visible
                     .find(&project.to_lowercase())
+                    .or_else(|| alias.and_then(|abbr| visible.find(abbr)))
                     .unwrap_or(0);
                 named.push((
                     offset,
                     Named {
-                        project,
+                        project: project.clone(),
                         uid: row.get(1)?,
                         start,
                     },
                 ));
-                break;
+                seen = true;
             }
             start += clause.len();
         }
@@ -422,7 +521,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
     named.sort_by_key(|(order, n)| (n.start, *order));
     // Two project names in one undivided clause are not evidence of two
     // deliveries by themselves. Pick only the resolved reference.
-    if !separate(&lower)
+    if !distributive
         && named
             .windows(2)
             .any(|pair| pair[0].1.start == pair[1].1.start)

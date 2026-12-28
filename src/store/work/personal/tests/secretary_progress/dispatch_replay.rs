@@ -442,29 +442,7 @@ fn shared_brief_requires_dispatch_permission_in_both_projects() {
     for both in [false, true] {
         let mut s = store();
         manager(&mut s, "delta");
-        s.execute_control(ControlCommand::CreateProject {
-            name: "omega".into(),
-            location: "/omega".into(),
-            hub_git_path: "/omega".into(),
-        })
-        .unwrap();
-        let tx = s.db.transaction().unwrap();
-        for mut r in [
-            json!({"action":"enable"}),
-            json!({"action":"join","agent":"8381","harness":"codex"}),
-            json!({"action":"leader","agent":"8381"}),
-        ] {
-            let p = Store::query_project(&tx, "omega").unwrap().unwrap();
-            r["version"] = json!(Board::load(&tx, &p).unwrap().version);
-            r["request_id"] = json!(mint_random_hex(8).unwrap());
-            Store::work_tx(&tx, "omega", "0", &r, None).unwrap();
-        }
-        tx.commit().unwrap();
-        if both {
-            let mut policy = director::appointment(&s.db).unwrap()["policy"].clone();
-            policy["projects"]["omega"] = json!(knowledge::uid(&s.db, "omega").unwrap());
-            director::replace_appointment(&s.db, Some("8921"), &policy).unwrap();
-        }
+        second_team(&mut s, both);
         ask(
             &s.db,
             "long",
@@ -524,4 +502,343 @@ fn v02_executable_items_resume_only_until_the_last_independent_dispatch() {
     );
     let b = current(&s, "delta");
     assert!(b.orders.iter().all(|o| o.state == "READY"));
+}
+
+#[test]
+fn repeated_project_deliverables_need_no_number_or_colon() {
+    for text in [
+        "请给 delta 项目登记导出任务。另给 delta 项目登记导入任务，作为独立成果。",
+        "请分别给 delta 项目登记导出功能；给 delta 项目登记导入功能",
+        "Please separately register export for project delta; register import for project delta.",
+    ] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        ask(&s.db, "long", text);
+        let args = json!({"action":"create","project":"delta","dispatch":"register"});
+        let first = next(&mut s, "long", args.clone());
+        assert_eq!(
+            count(&s.db, "SELECT count(*) FROM dispatch_items"),
+            2,
+            "{text}"
+        );
+        launch(&s.db, "long").unwrap();
+        let mut second = args;
+        second["item"] = json!(2);
+        let other = next(&mut s, "long", second);
+        assert_ne!(other["result"]["goal"], first["result"]["goal"]);
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            2
+        );
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+        assert_eq!(
+            count(&s.db, "SELECT count(distinct evidence) FROM dispatch_items"),
+            2
+        );
+    }
+}
+
+#[test]
+fn repeated_project_reference_in_acceptance_does_not_add_an_item() {
+    for text in [
+        "请给 delta 项目实现并测试导出功能；在 delta 项目验证",
+        "Please implement and test export for project delta; verify the change in project delta.",
+        "请分别给 delta 项目实现并测试导出功能；不要给 delta 项目登记导入功能",
+        "Please separately register export for project delta; do not register import for project delta.",
+        "请分别给 delta 项目登记导出功能；参考“给 delta 项目登记导入功能”",
+    ] {
+        let mut s=store();
+        manager(&mut s, "delta");
+        ask(&s.db,"long",text);
+        let q=propose(&s.db,"long",json!({"action":"create","project":"delta","dispatch":"register"}));
+        let items=count(&s.db, "SELECT count(*) FROM dispatch_items");
+        assert!(items <= 1, "{text} {q}");
+        if q["state"]=="waiting" {
+            assert_eq!(items,1,"{text} {q}");
+        }
+    }
+}
+
+fn edited_manager_plan(s: &mut Store) -> (Value, Value) {
+    manager(s, "delta");
+    let original = delegate(
+        s,
+        "请给 delta 项目登记两项同名独立成果，先给我看方案",
+        json!({"project":"delta","action":"create","dispatch":"register","item":2}),
+    );
+    let r = requests::get(
+        &s.db,
+        original["next_review"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected pending review {original}")),
+    )
+    .unwrap();
+    assert_eq!(r["effect"]["action"], "create");
+    let edit = s
+        .secretary(
+            &json!({"action":"personal.decide","id":r["id"],"revision":r["revision"],
+        "decision":"edit","text":"把成果改为导出 CSV，作为草稿登记。"}),
+        )
+        .unwrap()
+        .value;
+    assert_eq!(edit["state"], "superseded");
+    launch(&s.db, "long").unwrap();
+    let mut args = r["input"].clone();
+    assert_eq!(r["effect"]["dispatch_item"]["slot"], 1);
+    args.as_object_mut().unwrap().remove("item");
+    args["outcome"] = json!("Export CSV");
+    (r, args)
+}
+
+#[test]
+fn editing_a_pending_goal_keeps_the_completed_consultation() {
+    let mut s = store();
+    let (old, args) = edited_manager_plan(&mut s);
+    let revised = propose(&s.db, "long", args);
+    assert_eq!(revised["state"], "waiting", "{revised}");
+    let waiting = stop(&s.db, "long");
+    assert!(waiting["manager_consultation"].is_null());
+    let id = revised["request"].as_str().unwrap();
+    let r = requests::get(&s.db, id).unwrap();
+    assert_eq!(r["replaces"], old["id"]);
+    assert_eq!(r["effect"]["dispatch_item"], old["effect"]["dispatch_item"]);
+    assert_eq!(r["effect"]["coordination"], old["effect"]["coordination"]);
+    assert_eq!(r["effect"]["order"]["outcome"], "Export CSV");
+    assert!(current(&s, "delta").orders.is_empty());
+    assert!(s
+        .secretary(
+            &json!({"action":"personal.decide","decision":"approve","id":old["id"],
+        "review_id":old["review_id"],"revision":old["revision"]})
+        )
+        .is_err());
+    assert_eq!(late(&mut s, id)["state"], "executing");
+    let run = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi","codex"]}});
+    let result = s.secretary(&run).unwrap().value;
+    assert_eq!(result["state"], "done", "{result}");
+    assert_eq!(current(&s, "delta").orders[0].outcome, "Export CSV");
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+        ),
+        1
+    );
+    assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_items"), 2);
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 1);
+}
+
+#[test]
+fn editing_a_goal_never_reactivates_an_expired_or_revoked_manager() {
+    for expiry in [false, true] {
+        let mut s = store();
+        let (_, args) = edited_manager_plan(&mut s);
+        if expiry {
+            s.db.execute(
+                "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',1)",
+                [],
+            )
+            .unwrap();
+        } else {
+            director::replace_appointment(&s.db, None, &json!({})).unwrap();
+        }
+        let result = requests::tool(
+            &s.db,
+            &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
+            "tool":"chat_goal","args":args,"platform":{"installed":["pi","codex"]}}),
+        );
+        if let Ok(value) = result {
+            assert_eq!(value["state"], "unavailable", "{value}");
+        }
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            1
+        );
+        assert!(current(&s, "delta").orders.is_empty());
+    }
+}
+
+fn second_team(s: &mut Store, both: bool) {
+    s.execute_control(ControlCommand::CreateProject {
+        name: "omega".into(),
+        location: "/omega".into(),
+        hub_git_path: "/omega".into(),
+    })
+    .unwrap();
+    let tx = s.db.transaction().unwrap();
+    for mut r in [
+        json!({"action":"enable"}),
+        json!({"action":"join","agent":"8381","harness":"codex"}),
+        json!({"action":"leader","agent":"8381"}),
+    ] {
+        let p = Store::query_project(&tx, "omega").unwrap().unwrap();
+        r["version"] = json!(Board::load(&tx, &p).unwrap().version);
+        r["request_id"] = json!(mint_random_hex(8).unwrap());
+        Store::work_tx(&tx, "omega", "0", &r, None).unwrap();
+    }
+    tx.commit().unwrap();
+    if both {
+        let mut policy = director::appointment(&s.db).unwrap()["policy"].clone();
+        policy["projects"]["omega"] = json!(knowledge::uid(&s.db, "omega").unwrap());
+        director::replace_appointment(&s.db, Some("8921"), &policy).unwrap();
+    }
+}
+
+#[test]
+fn politeness_does_not_turn_an_explanation_into_a_dispatch() {
+    for text in [
+        "请介绍 delta 项目的架构",
+        "秘书，麻烦你解释一下 delta 项目的运行机制？",
+        "Please describe the architecture of project delta.",
+        "Could you explain how project delta works?",
+    ] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        ask(&s.db, "long", text);
+        let q = propose(
+            &s.db,
+            "long",
+            json!({"action":"create","project":"delta","dispatch":"register"}),
+        );
+        assert_ne!(q["state"], "waiting", "{text}: {q}");
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_actions"), 0);
+        assert!(current(&s, "delta").orders.is_empty());
+    }
+}
+
+#[test]
+fn supported_versions_are_a_constraint_on_one_deliverable() {
+    for text in [
+        "请给 delta 项目登记一个任务，支持 Python 3 版本。",
+        "Please register a task for project delta that supports 2 versions of the API.",
+        "Please register a task for project delta supporting two versions of the API.",
+    ] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        ask(&s.db, "long", text);
+        let args = json!({"action":"create","project":"delta","dispatch":"register"});
+        let first = next(&mut s, "long", args.clone());
+        assert!(first["result"]["goal"].is_string(), "{first}");
+        assert_eq!(
+            count(&s.db, "SELECT count(*) FROM dispatch_items"),
+            1,
+            "{text}"
+        );
+        launch(&s.db, "long").unwrap();
+        let mut extra = args;
+        extra["item"] = json!(2);
+        assert_eq!(
+            propose(&s.db, "long", extra)["reason"],
+            "outside_dispatch_items"
+        );
+    }
+}
+
+#[test]
+fn a_project_investigation_does_not_limit_a_different_project() {
+    let mut s = store();
+    manager(&mut s, "delta");
+    second_team(&mut s, true);
+    let user = "请给 delta 项目登记只读调查成果。另给 omega 项目开发导出功能。";
+    ask(&s.db, "long", user);
+    let mut args = json!({"action":"create","project":"delta","work_kind":"change","write_paths":["src"],"dispatch":"queue"});
+    let denied = propose(&s.db, "long", args.clone());
+    assert_ne!(denied["state"], "waiting", "{denied}");
+    args["project"] = json!("omega");
+    let second = next(&mut s, "long", args);
+    assert_eq!(second["result"]["item"], 2, "{second}");
+    assert_eq!(current(&s, "omega").orders[0].write_paths, ["src"]);
+    launch(&s.db, "long").unwrap();
+    let first = next(
+        &mut s,
+        "long",
+        json!({"action":"create","project":"delta","work_kind":"read_only","dispatch":"queue"}),
+    );
+    assert_eq!(first["result"]["item"], 1, "{first}");
+    assert!(current(&s, "delta").orders[0].write_paths.is_empty());
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM dispatch_items WHERE constraints_json->>'read_only'=1"
+        ),
+        1
+    );
+}
+
+#[test]
+fn global_file_restrictions_hold_for_every_item() {
+    let mut s = store();
+    manager(&mut s, "delta");
+    second_team(&mut s, true);
+    ask(
+        &s.db,
+        "long",
+        "请给 delta 项目调查导出失败。另给 omega 项目调查导入失败。两项都只读，不要改文件。",
+    );
+    for project in ["delta", "omega"] {
+        let q = propose(
+            &s.db,
+            "long",
+            json!({"action":"create","project":project,"work_kind":"change","write_paths":["src"],"dispatch":"queue"}),
+        );
+        assert_ne!(q["state"], "waiting", "{q}");
+    }
+    assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_actions"), 0);
+}
+
+#[test]
+fn the_picker_scopes_a_shared_project_alias_to_its_actual_clause() {
+    for shared in [true, false] {
+        let mut s = store();
+        manager(&mut s, "My-Power-Agent");
+        second_team(&mut s, true);
+        s.execute_control(ControlCommand::CreateProject {
+            name: "Mobile-Photo-Album".into(),
+            location: "/second".into(),
+            hub_git_path: "/second".into(),
+        })
+        .unwrap();
+        let user = if shared {
+            "请分别给 MPA 项目和 omega 项目各做一版系统说明"
+        } else {
+            "请给 omega 项目登记导出功能。另给 MPA 项目登记导入功能。"
+        };
+        ask(&s.db, "long", user);
+        let args = json!({"action":"create","project":"My-Power-Agent","dispatch":"register"});
+        let q = propose(&s.db, "long", args.clone());
+        stop(&s.db, "long");
+        let r = requests::get(&s.db, q["request"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            r["choices"],
+            json!(["Mobile-Photo-Album", "My-Power-Agent"])
+        );
+        s.secretary(
+            &json!({"action":"personal.decide","id":r["id"],"revision":r["revision"],
+            "decision":"answer","choices":[2]}),
+        )
+        .unwrap();
+        launch(&s.db, "long").unwrap();
+        let selected = next(&mut s, "long", args);
+        assert_eq!(
+            selected["result"]["item"],
+            if shared { 1 } else { 2 },
+            "{selected}"
+        );
+        assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_items"), 2);
+        assert!(current(&s, "Mobile-Photo-Album").orders.is_empty());
+        launch(&s.db, "long").unwrap();
+        let other = next(
+            &mut s,
+            "long",
+            json!({"action":"create","project":"omega","dispatch":"register"}),
+        );
+        assert_eq!(other["result"]["item"], if shared { 2 } else { 1 });
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+    }
 }
