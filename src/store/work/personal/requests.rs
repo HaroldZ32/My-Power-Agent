@@ -354,6 +354,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
     view["session"] = json!(session);
     let mut stmt = db.prepare(&format!(
         "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','executing','native_live','native_held')
+          AND decision->>'decision' IS NOT 'manager_advice'
           AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn
           AND t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END)
           ORDER BY seq LIMIT 50"
@@ -375,7 +376,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         "SELECT t.body->'to',COUNT(*),max(q.seq) FROM chat_requests q
         JOIN personal_turns t ON t.request_id=q.turn
         JOIN person_profiles p ON p.identity=q.identity
-        WHERE q.identity<>? AND ((q.state IN ('pending','deferred','executing') AND t.status='waiting')
+        WHERE q.identity<>? AND q.decision->>'decision' IS NOT 'manager_advice' AND ((q.state IN ('pending','deferred','executing') AND t.status='waiting')
         OR (q.state IN ('native_live','native_held') AND t.status='generating'))
         GROUP BY q.identity ORDER BY max(q.seq) DESC LIMIT 32",
     )?;
@@ -630,12 +631,15 @@ impl Call<'_> {
         details["resource"] = resource.clone();
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
-        let version = self.db.query_row(
-            "SELECT count(*)+1 FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
+        // Keep unique revisions for the audit trail. Only human decisions
+        // consume the per-turn decision limit.
+        let (version, human) = self.db.query_row(
+            "SELECT count(*)+1, count(*) FILTER (WHERE decision->>'decision' IS NOT 'manager_advice')
+             FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0 AND coalesce(body->>'paged_flip',0)=0",
             [self.key()],
-            |r| r.get::<_, i64>(0),
+            |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?)),
         )?;
-        if version > 8 {
+        if human >= 8 {
             return conflict("chat_decision_limit");
         }
         self.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
@@ -1319,6 +1323,16 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare("SELECT id FROM chat_requests WHERE state='executing' AND decision->>'decision'='manager_advice'")?;
+    let interrupted = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in interrupted {
+        plans::pause(
+            db,
+            &json!({"id":id,"reason":"manager_consultation_interrupted"}),
+        )?;
+    }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND

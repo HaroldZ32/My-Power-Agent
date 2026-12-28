@@ -156,6 +156,7 @@ pub fn personal_chat_tools(
                     "level":{"type":"integer","minimum":0,"maximum":3},
                     "contact":{"type":"boolean"},
                     "watch":{"type":"boolean"},
+                    "advice_calls":{"type":"integer","minimum":0,"maximum":64,"description":"For appoint only. Total automatic manager consultations for staffing, goals and order allocation across this term. The appointment review offers four for a new adviser and none on renewal. Use zero for manual calls or when asked not to spend. No authority to execute."},
                     "meeting_technical":{"type":"boolean"},
                     "delegation":{"type":"object","properties":{"relation":{"type":"string"},"provider":{"type":"string"},"category":{"type":"string"},"quota":{"type":"integer","minimum":1,"maximum":100}},"required":["relation","provider","category","quota"],"additionalProperties":false},
                     "transfers":{

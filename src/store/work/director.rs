@@ -341,6 +341,15 @@ impl Store {
                 "invalid_expiry",
             )?;
             policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
+            if let Some(n) = req.get("advice_calls") {
+                let limit = integer(Some(n), 0, 64, "invalid_advice_limit")?;
+                if limit > 0 {
+                    if level == 0 {
+                        return invalid("advice_requires_adviser");
+                    }
+                    policy["advice_calls"] = json!(limit);
+                }
+            }
             if flag(req, "contact")? {
                 if level == 0 {
                     return invalid("contact_requires_adviser");

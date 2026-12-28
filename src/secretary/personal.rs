@@ -349,7 +349,20 @@ impl ControlPlaneHandle {
                 Ok(answer) => store["answer"] = json!(answer),
                 Err(error) => store["reason"] = json!(error.code()),
             }
-            if cp.secretary_store(store).await.is_ok() {
+            if let Ok(done) = cp.secretary_store(store).await {
+                if let Some(id) = done.get("manager_consultation") {
+                    let result = if enabled("MPA_CHAT_PLANS") && enabled("MPA_CHAT_TOOLS") {
+                        cp.perform_plan(id).await
+                    } else {
+                        Err(invalid("chat_plans_disabled"))
+                    };
+                    if let Err(error) = result {
+                        let _ = cp
+                            .secretary_store(json!({"action":"personal.pause",
+                            "id":id,"reason":error.code()}))
+                            .await;
+                    }
+                }
                 cp.event_bus().personal_event(json!({"request_id":key}));
                 cp.event_bus().direct_changed(&[]);
             }

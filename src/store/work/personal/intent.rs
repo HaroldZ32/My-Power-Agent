@@ -839,7 +839,7 @@ fn clause_has_target_negation(clause: &str) -> bool {
         )
 }
 
-fn contains_target_token(clause: &str, raw_target: &str) -> bool {
+pub(super) fn contains_target_token(clause: &str, raw_target: &str) -> bool {
     let t = raw_target.trim().trim_start_matches('#').to_lowercase();
     if t.is_empty() {
         return false;

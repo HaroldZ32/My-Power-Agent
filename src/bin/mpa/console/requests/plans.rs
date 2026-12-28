@@ -323,6 +323,15 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
             .to_owned()
         });
     }
+    let mandate = &e["coordination"]["mandate"];
+    if mandate.is_object() {
+        lines.push(format!(
+            "{} {}/{}",
+            tr("Term advice calls", "任内咨询已用"),
+            mandate["call"],
+            mandate["limit"]
+        ));
+    }
     let rec = &e["coordination"]["recommendation"];
     if rec.is_object() {
         lines.push(format!(

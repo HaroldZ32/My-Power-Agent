@@ -192,7 +192,67 @@ def choose_runtime(lab):
             print("Model choice before manager dispatch; reviewed runtime preserved", flush=True)
 
 
+
+def delegated_advice(lab):
+    """One decision per actual change, never an approval by the secretary."""
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_assignment"
+            send(api, tty, "总经理继续管 a 七天，人员和目标可以直接找他商量两次。", action="appoint",
+                 person=MANAGER, projects=["a"], days=7, level=1, advice_calls=2)
+            appointment = pending(lab, tty)
+            tty.wait("任内自动咨询总经理最多 2 次")
+            assert not manager.checked
+            approve(lab, api, tty, appointment)
+            assert lab.api("director", action="manager")["policy"]["advice_calls"] == 2
+
+            api.tool = "chat_staffing"
+            manager.advice = dict(positions=["Independent QA"], people=[], alternatives=[],
+                                  reason="Independent review", impact="One opening")
+            args = dict(mode="hire", count=1, project="a", position="SECRETARY-INVENTED",
+                        profile="desk", harness="pi")
+            send(api, tty, "给 a 再补一个人，具体让总经理安排。", **args)
+            tty.wait("总经理建议", also=("Independent QA", "任内咨询已用 1/2"), timeout=35)
+            plan = pending(lab, tty)
+            assert manager.checked == 1 and len(lab.board()["seats"]) == 2
+            audit = lab.api("secretary", action="personal.request", id=plan["effect"]["coordination"]["request"])
+            assert audit["state"] == "done" and audit["decision"]["decision"] == "manager_advice"
+            assert audit["decision"]["epoch"] == 2
+            assert approve(lab, api, tty, plan)["result"]["joined"] == 1
+            assert MANAGER not in lab.board()["seats"] and lab.board()["leader"] == LEADER
+            assert len(lab.board()["seats"]) == 3 and manager.checked == 1
+
+            # Even an authorized project must not pull another project's brief
+            # into the manager's context without a human review.
+            send(api, tty, "给 a 增员一位，也给 other 安排一次检查。", **args)
+            gate = pending(lab, tty)
+            assert gate["effect"]["action"] == "consult_manager" and manager.checked == 1
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+
+            api.tool, manager.advice = "chat_goal", SPEC
+            send(api, tty, "给 a 登记报表导出目标。", project="a", action="create", dispatch="register",
+                 outcome="SECRETARY-INVENTED", scope="SECRETARY-INVENTED", acceptance="x", verification="y")
+            tty.wait("总经理建议", also=(SPEC["outcome"], "任内咨询已用 2/2"), timeout=35)
+            plan = pending(lab, tty)
+            assert not lab.board()["orders"] and manager.checked == 2
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            assert not lab.board()["orders"]
+
+            api.tool = "chat_staffing"
+            send(api, tty, "给 a 再补一位吧。", **args)
+            gate = pending(lab, tty)
+            assert gate["effect"]["action"] == "consult_manager" and manager.checked == 2
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            print("Two in-term consultations, only concrete changes require decisions. Mixed scope and exhausted allowance stop before dispatch.", flush=True)
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-allowance-") as home:
+        delegated_advice(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-manager-model-") as home:
         choose_runtime(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-handoff-") as home:

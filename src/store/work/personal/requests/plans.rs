@@ -11,7 +11,7 @@ mod group;
 mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
-mod manager;
+pub(in crate::store::work::personal) mod manager;
 mod meeting;
 pub(in crate::store::work) mod message;
 mod model_config;
@@ -457,12 +457,16 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             || effect["target"]["grant"].is_object()
             || effect["execution_impact"]["may_trigger_paid_runs"] == true
     };
-    let cost_bound = json!({
+    let mut cost_bound = json!({
         "paid_runs": paid_runs,
         "runs": effect.get("runs").cloned().unwrap_or_else(|| json!(i32::from(paid_runs))),
         "follow_up_turns_max": 1,
         "price": "unknown",
     });
+
+    if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_calls"].is_number() {
+        cost_bound["term_advice_calls"] = effect["policy"]["advice_calls"].clone();
+    }
 
     let mut changed_fields = serde_json::Map::new();
     changed_fields.insert("kind".into(), json!(ek));
@@ -2960,7 +2964,13 @@ pub(in crate::store::work) fn perform(
     let id = field(req, "id")?;
     let r = get(tx, id)?;
     let issuing = req["phase"] == "issue";
-    if r["kind"] != "plan" || r["state"] != "executing" || r["decision"]["decision"] != "approve" {
+    let mandate = r["decision"]["decision"] == "manager_advice"
+        && r["effect"]["action"] == "consult_manager"
+        && r["decision"]["epoch"] == r["effect"]["manager"]["epoch"];
+    if r["kind"] != "plan"
+        || r["state"] != "executing"
+        || !(mandate || r["decision"]["decision"] == "approve")
+    {
         if !issuing && r["kind"] == "plan" && r["state"] == "done" {
             return Ok(ControlOutcome::plain(r["receipt"].clone()));
         }
