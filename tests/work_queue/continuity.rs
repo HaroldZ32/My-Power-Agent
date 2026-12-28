@@ -132,6 +132,27 @@ fn change_invalidates_a_pending_step_or_decision_without_undoing_completed_work(
     assert_eq!(board["automatic"], false);
 }
 
+// These continuity scenarios start with only a business outcome. The
+// resident Leader defines a bounded technical plan before submission.
+fn plan_and_submit(s: &mut Store, id: &Value, version: u64, evidence: &str) {
+    let action = |name: &str, v: u64| {
+        json!({"op":"project_plan","action":"work","request":{
+        "action":name,"request_id":format!("member-{v}"),"id":id,"version":v}})
+    };
+    let claim = s.execute("1", &action("start", version)).unwrap().0;
+    assert!(claim["attempt"].is_string());
+    let mut plan = action("plan", version + 1);
+    plan["request"]["attempt"] = claim["attempt"].clone();
+    plan["request"]["plan"] = json!({"scope":"Add a regression test","acceptance":"test passes",
+                                     "verification":"run the test","write_paths":["tests/regression.rs"]});
+    let planned = s.execute("1", &plan).unwrap().0;
+    assert_eq!(planned["planned"], true);
+    let mut submit = action("submit", version + 2);
+    submit["request"]["attempt"] = claim["attempt"].clone();
+    submit["request"]["evidence"] = json!(evidence);
+    s.execute("1", &submit).unwrap();
+}
+
 #[test]
 fn lost_wakeups_replay_board_transitions_and_digest_once() {
     let f = Fixture::new();
@@ -170,9 +191,7 @@ fn lost_wakeups_replay_board_transitions_and_digest_once() {
         "demo",
         json!({"action":"answer","id":id,"note":"continue"}),
     );
-    for (a, v) in [("start", 4), ("submit", 5)] {
-        s.execute("1",&json!({"op":"project_plan","action":"work","request":{"action":a,"request_id":format!("member-{v}"),"id":id,"version":v,"evidence":"tested"}})).unwrap();
-    }
+    plan_and_submit(&mut s, id, 4, "tested");
     write(
         &mut s,
         "demo",
