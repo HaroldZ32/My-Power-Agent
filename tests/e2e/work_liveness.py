@@ -226,6 +226,70 @@ def attempt(lab):
         return dict(rows[0])
 
 
+def read_then_submit(api, request, turns):
+    if len(turns) == 1:
+        return "project_work", dict(action="read")
+    assert len(turns) == 2 and "assigned_order" in str(turns[-1])
+    return dict(action="submit", evidence="Verified the assigned source.")
+
+
+def pending_delivery_experiment():
+    """Crash after the submission transaction, before any card is visible."""
+    from autonomy_lab import Gate
+    from order_results import cards
+
+    with tempfile.TemporaryDirectory(prefix="pending-delivery-") as folder, ExitStack() as stack:
+        lab = Lab(Path(folder))
+        api = lab.account(stack, "reader", "8167", "pi")
+        api.RequestHandlerClass = RunTools
+        api.required, api.stop = "project_work", threading.Event()
+        gate = Gate(timeout=60)
+
+        def hold(api, request, turns):
+            if len(turns) == 1:
+                gate.hold()
+            return read_then_submit(api, request, turns)
+
+        api.script = hold
+        root = start_run(lab, stack, api)["id"]
+        stack.callback(gate.release.set)
+        assert gate.entered.wait(35), api.error
+        db = stack.enter_context(closing(sqlite3.connect(lab.root / "state/mailbox.sqlite3",
+                                                         isolation_level=None)))
+        db.execute("""CREATE TRIGGER block_card BEFORE INSERT ON personal_turns
+                      WHEN NEW.body->>'source'='order_result'
+                      BEGIN SELECT RAISE(ABORT,'delivery interrupted'); END""")
+        gate.release.set()
+        lab.until(lab.board, lambda b: not b["active_runs"] and b["orders"][0]["state"] == "SUBMITTED",
+                  timeout=40)
+        assert api.posts == 3 and not api.error and not cards(lab)
+        row = attempt(lab)
+        assert row["state"] == "completed" and row["ended_ms"]
+        run, = db.execute("SELECT id FROM work_runs WHERE order_id=? AND ended_ms IS NOT NULL",
+                          (root,)).fetchone()
+        assert db.execute("""SELECT state,object,visible_ref FROM order_events
+                             WHERE order_id=? AND kind='root_submitted'""", (root,)).fetchall() == [
+            ("pending", run, None)]
+        api.process.kill()
+        api.process.wait(15)
+        # Remove the injected fault before the normal schema check on restart.
+        db.execute("DROP TRIGGER block_card")
+        api.process = stack.enter_context(lab.serve())
+        restored = local_results(lab, "root_submitted")
+        assert len(restored) == 1
+        api.process.terminate()
+        api.process.wait(15)
+        stack.enter_context(lab.serve())
+        assert local_results(lab, "root_submitted") == restored
+        assert api.posts == 3 and not api.error and attempt(lab) == row
+        assert db.execute("SELECT count(*) FROM order_dispatch").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
+        print(json.dumps(dict(mode="pending_delivery", restarts=2, requests=api.posts,
+                              completed_runs=1, recovered_receipts=len(restored))), flush=True)
+        return api.posts, [row["started_ms"] * 1_000_000, row["ended_ms"] * 1_000_000], len(restored)
+
+
 def dependency_experiment():
     """A sleeping root holds no execution seat and wakes on acceptance."""
     with tempfile.TemporaryDirectory(prefix="waiting-run-") as folder, ExitStack() as stack:
@@ -234,17 +298,11 @@ def dependency_experiment():
         api.RequestHandlerClass = RunTools
         api.required, api.stop = "project_work", threading.Event()
 
-        def reply(api, request, turns):
-            if len(turns) == 1:
-                return "project_work", dict(action="read")
-            assert len(turns) == 2 and "assigned_order" in str(turns[-1])
-            return dict(action="submit", evidence="Verified the assigned source.")
-
         def submitted(order):
             return lab.until(lab.board, lambda b: not b["active_runs"] and any(
                 o["id"] == order and o["state"] == "SUBMITTED" for o in b["orders"]), timeout=40)
 
-        api.script = reply
+        api.script = read_then_submit
         first = start_run(lab, stack, api)["id"]
         submitted(first)
         create = dict(action="create", scope="read", acceptance="Check source", work_kind="read_only",
@@ -389,6 +447,12 @@ if __name__ == "__main__":
             notices += dependency_notices
             intervals.extend(dependency_intervals)
             actions += 4  # three assignments and the explicit upstream acceptance
+        else:
+            completed_posts, completed_span, recovered = pending_delivery_experiment()
+            posts += completed_posts
+            notices += recovered
+            intervals.append(completed_span)
+            actions += 1
         print("AUTONOMY " + json.dumps(dict(user_actions=actions, roots=len(intervals), runs=len(intervals),
             approvals=0, dispatches=len(intervals), notifications=notices,
             model_requests=posts, intervals=intervals)), flush=True)
