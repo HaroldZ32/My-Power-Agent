@@ -1113,6 +1113,7 @@ impl Store {
         database::dispatch::initialize(&mut db)?;
         work::direct::dialogue::initialize_reply_scopes(&mut db)?;
         work::initialize_overview(&db)?;
+        work::initialize_resident_inbox(&mut db)?;
         Ok(Self {
             db,
             capacity,

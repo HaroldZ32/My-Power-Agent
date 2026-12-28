@@ -453,6 +453,130 @@ fn v26_only_old_read_receipts_survive_and_no_client_can_mint_a_grant() {
 }
 
 #[test]
+fn v25_resident_upgrade_restores_only_actionable_notices_before_first_poll() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let ready = write(&mut s, "demo", goal());
+    for lock in ["hold", "approval", "draft"] {
+        let mut blocked = goal();
+        blocked["outcome"] = json!(lock);
+        blocked[lock] = json!(true);
+        write(&mut s, "demo", blocked);
+    }
+    let version = user(&mut s, "demo", json!({"action":"list"}))["version"].clone();
+    drop(s);
+    // An older writer kept the user's creation receipt and board, but
+    // created neither a dispatch ledger row nor a durable resident event.
+    f.db()
+        .execute_batch("DELETE FROM order_dispatch; DELETE FROM order_events;")
+        .unwrap();
+    let pending = |s: &mut Store, agent: &str| {
+        internal(
+            s,
+            W::ResidentPending {
+                project: "demo".into(),
+                agent: agent.into(),
+            },
+        )["work"]
+            .clone()
+    };
+    let first_notice = || {
+        let sql =
+            "SELECT seq,order_id FROM order_events WHERE kind='resident_inbox' AND state='pending'";
+        f.db()
+            .query_row(sql, [], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap()
+    };
+    let mut s = f.open();
+    assert_eq!(pending(&mut s, "1"), true);
+    assert_eq!(pending(&mut s, "2"), false);
+    let notice = first_notice();
+    assert_eq!(notice.1, ready["id"]);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox'"
+        ),
+        1
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(first_notice(), notice);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox'"
+        ),
+        1
+    );
+    assert_eq!(
+        user(&mut s, "demo", json!({"action":"list"}))["version"],
+        version
+    );
+    let start = json!({"op":"project_plan","action":"work","request":{
+        "action":"start","id":ready["id"],"version":version,"request_id":"legacy-resident-start"
+    }});
+    let claim = s.execute("1", &start).unwrap().0;
+    assert_eq!(claim, s.execute("1", &start).unwrap().0);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_attempts WHERE ended_ms IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox' AND state='claimed'"
+        ),
+        1
+    );
+    assert!(next(&mut s).is_null());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(pending(&mut s, "1"), true);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox' AND state='pending'"
+        ),
+        0
+    );
+    assert_eq!(count(&f, "SELECT count(*) FROM order_attempts"), 1);
+}
+
+#[test]
+fn v25_resident_upgrade_does_not_wake_a_stopped_project() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    write(&mut s, "demo", goal());
+    write(&mut s, "demo", json!({"action":"automatic","on":false}));
+    drop(s);
+    f.db()
+        .execute_batch("DELETE FROM order_dispatch; DELETE FROM order_events;")
+        .unwrap();
+    let mut s = f.open();
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox'"
+        ),
+        0
+    );
+    write(&mut s, "demo", json!({"action":"automatic","on":true}));
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM order_events WHERE kind='resident_inbox' AND state='pending'"
+        ),
+        1
+    );
+}
+
+#[test]
 fn v09_resident_inbox_survives_missed_wakeup_and_uses_exactly_one_claim() {
     let f = Fixture::new();
     let mut s = f.open();

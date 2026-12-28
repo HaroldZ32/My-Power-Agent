@@ -30,6 +30,7 @@ pub(super) use models::initialize_models;
 mod promotion;
 mod questions;
 mod resident;
+pub(super) use resident::initialize_resident_inbox;
 mod resolution;
 pub(super) use composition::initialize_compositions;
 pub(super) use delivery::plan::initialize_delivery_plans;

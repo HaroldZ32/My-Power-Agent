@@ -17,23 +17,52 @@ fn audience(agent: &str, identity: &str) -> String {
     sha256_hex(&json!([agent, identity]).to_string())
 }
 
-pub(super) fn sync(db: &Connection, project: &str, board: &Board) -> Result<()> {
-    if board.enabled || board.orders.is_empty() {
-        return Ok(());
+// Captains may check their inbox before the scheduler's asynchronous
+// recovery. Restore old actionable notices before exposing the store, without
+// saving a board, advancing its version, or changing an existing attempt.
+pub(in crate::store) fn initialize_resident_inbox(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    backfill(&tx).map_err(|error| match error {
+        Error::Storage(sql) => sql,
+        other => rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(other),
+        ),
+    })?;
+    tx.commit()
+}
+
+fn backfill(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT w.project FROM work_boards w JOIN projects p ON p.name=w.project
+         WHERE p.status='active' AND NOT json_extract(w.body,'$.enabled')
+         AND json_array_length(w.body,'$.orders')>0",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if migration_pending(db, &name)? {
+            continue;
+        }
+        let p = Store::query_project(db, &name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let board = Board::load(db, &p)?;
+        enqueue(db, &knowledge::uid(db, &name)?, &p, &board)?;
     }
-    let p = Store::query_project(db, project)?
-        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-    let uid = knowledge::uid(db, project)?;
-    let targets = board.resident_targets(&p);
+    Ok(())
+}
+
+fn enqueue(db: &Connection, uid: &str, p: &ProjectRecord, board: &Board) -> Result<()> {
+    let targets = board.resident_targets(p);
     let mut identities = BTreeMap::new();
-    let mut live = BTreeSet::new();
     for order in &board.orders {
         if let Some(owner) = targets.get(&order.id) {
             if !identities.contains_key(owner) {
                 identities.insert(owner, identity(db, owner)?);
             }
             dispatch::OrderEvent {
-                uid: &uid,
+                uid,
                 order_id: &order.id,
                 kind: KIND,
                 object: &order.state,
@@ -42,10 +71,24 @@ pub(super) fn sync(db: &Connection, project: &str, board: &Board) -> Result<()> 
             }
             .enqueue(db)?;
         }
-        if order.state == "RUNNING" && order.owner_verified {
-            live.insert((&order.id, &order.owner));
-        }
     }
+    Ok(())
+}
+
+pub(super) fn sync(db: &Connection, project: &str, board: &Board) -> Result<()> {
+    if board.enabled || board.orders.is_empty() {
+        return Ok(());
+    }
+    let p = Store::query_project(db, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let uid = knowledge::uid(db, project)?;
+    enqueue(db, &uid, &p, board)?;
+    let live: BTreeSet<_> = board
+        .orders
+        .iter()
+        .filter(|o| o.state == "RUNNING" && o.owner_verified)
+        .map(|o| (&o.id, &o.owner))
+        .collect();
     // A decision or reassignment made through another authenticated path
     // invalidates the old attempt too. It must never block a new owner.
     let mut stmt = db.prepare_cached(
