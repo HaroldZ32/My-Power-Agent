@@ -316,6 +316,7 @@ impl Report {
             ("chat_inquiries","chat_inquiries","SELECT count(*) FROM chat_inquiries"),
             ("chat_budgets","chat_budgets","SELECT count(*) FROM chat_budgets"),
             ("chat_open_matters","chat_open_matters","SELECT count(*) FROM chat_open_matters"),
+            ("chat_progress_facts","chat_progress_facts","SELECT count(*) FROM chat_progress_facts"),
             ("personal_turns","personal_turns","SELECT count(*) FROM personal_turns"),
             ("manager_reviews","manager_reviews","SELECT count(*) FROM manager_reviews"),
             ("work_group_receipts","work_group_receipts","SELECT count(*) FROM work_group_receipts"),

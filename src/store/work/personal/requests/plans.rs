@@ -1804,6 +1804,15 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
         "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
         params![req.to_string(), result.to_string(), id],
     )?;
+    progress::waiting(
+        db,
+        r,
+        if r["effect"]["action"] == "consult_manager" {
+            "manager"
+        } else {
+            "operation"
+        },
+    )?;
     Ok(result)
 }
 
@@ -2956,6 +2965,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     db.execute("UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
         '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
         params![if resume{"queued"}else{"done"},field(r,"id")?,continuation.to_string(),turn])?;
+    progress::completed(db, turn, field(r, "id")?, resume)?;
     if resume {
         result["resume"] = receipt(db, turn)?;
     }

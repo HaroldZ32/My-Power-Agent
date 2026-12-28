@@ -182,7 +182,7 @@ mod tests {
         // Recreate the v0.7 writer-54 schema in this disposable database.
         store
             .db
-            .execute_batch("DROP TABLE secretary_deferred_drafts")
+            .execute_batch("DROP TABLE secretary_deferred_drafts; DROP TABLE chat_progress_facts; UPDATE mpa_format SET min_writer=54")
             .unwrap();
         assert_eq!(writer(&store), 54);
         let edit = json!({"step":"edit","text":"加一名工程成员和负责人，用 Codex","request_id":"original"});
@@ -191,7 +191,7 @@ mod tests {
         let original = load(&store.db, &uid).unwrap();
         drop(store);
         let mut store = open();
-        assert_eq!(writer(&store), 54);
+        assert_eq!(writer(&store), database::MAILBOX_WRITER);
         assert_eq!(request(&mut store, json!({"step":"current"})).unwrap(), old);
         assert_eq!(
             request(&mut store, json!({"step":"list"})).unwrap()["total"],
@@ -221,7 +221,7 @@ mod tests {
             request(&mut store, json!({"step":"list"})).unwrap()["total"],
             0
         );
-        assert_eq!(writer(&store), 54);
+        assert_eq!(writer(&store), database::MAILBOX_WRITER);
     }
 
     #[test]

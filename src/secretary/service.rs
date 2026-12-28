@@ -317,6 +317,12 @@ impl ControlPlaneHandle {
             if !self.services.live(token) {
                 return Some(denied());
             }
+            if result.is_err() && scope.role == ServiceRole::Secretary {
+                let _ = self
+                    .secretary_store(json!({"action":"personal.activity","request_id":key,
+                    "attempt":scope.context["personal_attempt"],"failed":true}))
+                    .await;
+            }
             let mut output = result.unwrap_or_else(|e| {
                 let mut err = json!({"ok":false,"error":e.code()});
                 if e.code() == "chat_page_changed" {
@@ -765,11 +771,19 @@ impl ControlPlaneHandle {
                 }
                 _ => unavailable(),
             })?;
+            let mut next_activity = Instant::now();
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
                     HostEvent::Delta { session_id, text }
                         if session_id == sid && personal.is_string() && !text.is_empty() =>
                     {
+                        if role == ServiceRole::Secretary && Instant::now() >= next_activity {
+                            next_activity = Instant::now() + Duration::from_secs(15);
+                            let _ = self
+                                .secretary_store(json!({"action":"personal.activity",
+                                "request_id":personal,"attempt":turn_attempt}))
+                                .await;
+                        }
                         self.event_bus()
                             .personal_event(json!({"request_id":personal,"text":text}));
                     }

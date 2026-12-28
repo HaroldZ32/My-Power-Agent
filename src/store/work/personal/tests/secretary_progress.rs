@@ -279,3 +279,139 @@ fn secretary_selection_needs_one_complete_review_with_or_without_a_manager() {
         assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
     }
 }
+
+fn seed_history(db: &Connection) {
+    let m = message(db, "seed");
+    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+      INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
+      SELECT ?1,'previous-'||i,'seed','done',json_object('prompt','entry '||i,'answer','ok'),i,i FROM n",
+      [m["to"]["identity"].as_str()]).unwrap();
+}
+
+fn hundred_pages(db: &Connection) {
+    let mut args = json!({"view":"history"});
+    for page in 1..=100 {
+        let r = call(db, "chat_lookup", args.clone());
+        assert_eq!(r["items"].as_array().unwrap().len(), 10);
+        let p = receipt(db, "long").unwrap()["progress"].clone();
+        assert_eq!(p["version"], page);
+        assert_eq!(p["stalls"], 0);
+        assert_eq!(p["attempt"], 1);
+        assert_eq!(r["cursor"].is_object(), page < 100);
+        args["cursor"] = r["cursor"].clone();
+    }
+    assert!(receipt(db, "long").unwrap()["progress"].to_string().len() < 512);
+}
+
+#[test]
+fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
+    for appointed in [false, true] {
+        let mut s = store();
+        if appointed {
+            manager(&mut s, "delta")
+        } else {
+            team(&mut s, "delta")
+        }
+        seed_history(&s.db);
+        let mut msg = message(&s.db, "long");
+        msg["text"] = json!("给 delta 工程登记一个任务，让 Agent 能看到当前日期");
+        begin(&s.db, &msg).unwrap();
+        launch(&s.db, "long").unwrap();
+        hundred_pages(&s.db);
+        let platform = json!({"installed":["pi","codex"]});
+        let proposal=requests::tool(&s.db,&json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),"tool":"chat_goal",
+            "args":{"action":"create","project":"delta","dispatch":"queue","work_kind":"change","write_paths":["src"],
+             "outcome":"Show date","scope":"clock","acceptance":"Correct date","verification":"Test clock"},
+            "platform":platform})).unwrap();
+        let waiting = finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":"long","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let id = &proposal["request"];
+        assert_eq!(waiting["progress"]["wait"]["id"], *id);
+        let mut run =
+            json!({"action":"personal.perform","id":id,"platform":platform,"resume":true});
+        if appointed {
+            assert_eq!(waiting["progress"]["wait"]["kind"], "manager");
+            assert_eq!(waiting["manager_consultation"], *id);
+            assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
+            run["phase"] = json!("manager_check");
+            s.secretary(&run).unwrap();
+            run.as_object_mut().unwrap().remove("phase");
+            run["manager_reply"] = json!({"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"});
+        } else {
+            assert_eq!(waiting["progress"]["wait"]["kind"], "plan");
+            let r = requests::get(&s.db, id.as_str().unwrap()).unwrap();
+            s.secretary(&json!({"action":"personal.decide","id":id,"revision":r["revision"],"decision":"approve","review_id":r["review_id"]})).unwrap();
+        }
+        let result = s.secretary(&run).unwrap().value;
+        assert_eq!(result["state"], "done", "{result}");
+        assert!(s.secretary(&run).unwrap().value["resume"].is_null());
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        let b = Board::load(&s.db, &p).unwrap();
+        assert!(!b.automatic);
+        assert_eq!(b.orders.len(), 1);
+        let approvals: i64 =
+            s.db.query_row(
+                "SELECT count(*) FROM chat_requests WHERE decision->>'decision'='approve'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(approvals, i64::from(!appointed));
+        let next = launch(&s.db, "long").unwrap();
+        assert_eq!(next["continuation"]["confirmed"], true);
+        assert_eq!(next["progress"]["attempt"], 2);
+        assert_eq!(next["progress"]["last_kind"], "receipt");
+        assert!(next["progress"]["wait"].is_null());
+    }
+}
+
+#[test]
+fn only_new_facts_or_first_end_count_across_activity_drift_and_errors() {
+    let s = store();
+    start(&s.db);
+    let db = &s.db;
+    let page = |i, items: Value, cursor: Value| {
+        json!({"state":"verified","source":{"view":"progress","instance":"uid"},
+        "observed_ms":i,"query":i,"sort_order":i,"version":i,"offset":i,"cursor":cursor,"orders":items})
+    };
+    let initial = page(
+        1,
+        json!([{"id":"first","state":"ready"},{"id":"second"}]),
+        json!({"offset":2}),
+    );
+    let first = progress::observe(db, "long", &initial).unwrap();
+    let activity = json!({"request_id":"long","attempt":1});
+    progress::activity(db, &activity).unwrap();
+    assert!(progress::activity(db, &json!({"request_id":"long","attempt":2})).is_err());
+    for i in 1..=7 {
+        let data = page(
+            i,
+            json!([{"id":"second"},{"id":"first","state":"ready"}]),
+            json!({"offset":i}),
+        );
+        let p = progress::observe(db, "long", &data).unwrap();
+        assert_eq!(p["last_progress_ms"], first["last_progress_ms"]);
+        assert_eq!(p["stalls"], i);
+        assert_eq!(p["version"], 1);
+    }
+    let mut error = activity;
+    error["failed"] = json!(true);
+    assert_eq!(progress::activity(db, &error).unwrap()["stage"], "rebuild");
+    let last = page(9, json!([{"id":"second"}]), Value::Null);
+    assert_eq!(progress::observe(db, "long", &last).unwrap()["version"], 2);
+    assert_eq!(progress::observe(db, "long", &last).unwrap()["stalls"], 1);
+    let changed = page(10, json!([{"id":"second","owner":"new"}]), Value::Null);
+    assert_eq!(
+        progress::observe(db, "long", &changed).unwrap()["version"],
+        3
+    );
+    let mut recreated = changed;
+    recreated["source"]["instance"] = json!("new-uid");
+    assert_eq!(
+        progress::observe(db, "long", &recreated).unwrap()["version"],
+        4
+    );
+}
