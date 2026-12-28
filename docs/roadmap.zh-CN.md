@@ -20,6 +20,8 @@
 
 **M71**　[按任务进展防卡死，异常后自动接续](plan-m71.zh-CN.md) · [首页演示](plan-m71.zh-CN.md#start) · [权限与费用](plan-m71.zh-CN.md#access) · [验收矩阵](plan-m71.zh-CN.md#verification) · [联合验收记录](acceptance-m71.zh-CN.md)。
 
+**M72–M78（拟议）**　[交办一次，团队自主完成](roadmap-m72-m78.zh-CN.md) · [实施计划](plan-m72-m78.zh-CN.md) · [并行开发与合入顺序](plan-m72-m78.zh-CN.md#parallel) · [验收矩阵](plan-m72-m78.zh-CN.md#verification)。
+
 **远期方向**　[通用项目、非代码成果与分布式执行节点](roadmap-long-term.zh-CN.md)。
 
 **设计讨论**　[秘书的持续服务与工程升级恢复](continuity.zh-CN.md)补充 M6–M8，说明如何在会话重建、宿主切换、模型更换和 MPA 升级后接续工作。

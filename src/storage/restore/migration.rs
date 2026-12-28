@@ -383,7 +383,12 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
         ],
     };
     let mut result = BTreeMap::new();
-    for &table in tables {
+    let dispatch = if kind == Kind::Mailbox {
+        database::dispatch::TABLES
+    } else {
+        &[]
+    };
+    for &table in tables.iter().chain(dispatch) {
         if has_table(db, table)? {
             let width = db
                 .prepare(&format!("SELECT * FROM {table}"))?

@@ -180,6 +180,12 @@ mod tests {
             })
             .unwrap();
         // Recreate the v0.7 writer-54 schema in this disposable database.
+        for table in database::dispatch::TABLES.iter().rev() {
+            store
+                .db
+                .execute(&format!("DROP TABLE {table}"), [])
+                .unwrap();
+        }
         store
             .db
             .execute_batch("DROP TABLE secretary_deferred_drafts; DROP TABLE chat_progress_facts; UPDATE mpa_format SET min_writer=54")

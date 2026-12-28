@@ -90,7 +90,9 @@ pub(crate) const CHAT_INQUIRY_WRITER: i64 = 52;
 pub(crate) const CHAT_BUDGET_WRITER: i64 = 53;
 pub(crate) const CHAT_MATTER_WRITER: i64 = 54;
 pub(crate) const CHAT_PROGRESS_WRITER: i64 = 55;
-pub(crate) const MAILBOX_WRITER: i64 = CHAT_PROGRESS_WRITER;
+pub(crate) mod dispatch;
+pub(crate) const DISPATCH_WRITER: i64 = 56;
+pub(crate) const MAILBOX_WRITER: i64 = DISPATCH_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -242,6 +244,7 @@ impl Database {
             ).is_err(){return Err(incompatible("invalid LLM batch journal"));}
         }
         if kind == Kind::Mailbox && min_writer <= MAILBOX_WRITER {
+            dispatch::verify(db, min_writer)?;
             // Each marker and its ledger are installed atomically. Recreating
             // a lost ledger would also forget unconfirmed external operations.
             for (version, table, columns) in [

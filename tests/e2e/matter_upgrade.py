@@ -74,7 +74,7 @@ def exercise(lab, old, stack):
     result = doctor(lab, "--restore", bundle, "--into", dest, "--digest", digest)
     assert result["phase"] == "isolated"
     restored = dest / "copy/state/mailbox.sqlite3"
-    assert writer(restored) == 55
+    assert writer(restored) == 56
     with readonly(restored) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         saved, = db.execute("SELECT policy FROM director_manager").fetchone()
@@ -95,7 +95,7 @@ def exercise(lab, old, stack):
             assert [t["status"] for t in current["items"]] == ["done", "interrupted", "waiting"]
             assert all("progress" not in t for t in current["items"])
             assert len(lab.board()["orders"]) == 1 and api.posts == before and manager.checked == 1
-    print("V6/V8 v0.7.1 writer 54 → 55, restore and two starts, same open review, cancellation,"
+    print("V6/V8 v0.7.1 writer 54 → 56, restore and two starts, same open review, cancellation,"
           " one draft, advice 1/1, secretary budget 4/6, replays=0")
 
 
