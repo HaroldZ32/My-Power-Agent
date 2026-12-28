@@ -166,7 +166,7 @@ def deliver(git):
         return counters(lab, 1)
 
 
-def resident():
+def resident(recovery=None):
     with ExitStack() as stack:
         lab = sandbox(stack)
         started = threading.Event()
@@ -191,7 +191,8 @@ def resident():
 
         api = session(lab, stack, "captain", LEAD, respond, "project_plan")
         lab.env.update(MPA_PI_SOURCE_AGENT_DIR=str(lab.home / "private-captain"))
-        with lab.serve():
+        with ExitStack() as servers:
+            servers.enter_context(lab.serve())
             source = lab.home / "source"
             source.mkdir()
             (source / "README.md").write_text("resident fixture\n")
@@ -202,8 +203,36 @@ def resident():
             status = lambda: lab.request(f"orchestrator/agents/{LEAD}/status")
             lab.until(status, lambda state: api.checked and state["agent"]["lifecycle_status"] == "idle", 45)
             before = api.posts
+            current = status()
+            agent = current["agent"]
+            if recovery == "offline":
+                # Dispatch while host launch is disabled. Reopening with
+                # hosts available must replay the durable inbox on startup.
+                servers.close()
+                lab.env["MPA_HOST_MODE"] = "off"
+                servers.enter_context(lab.serve())
+            if recovery == "stopped":
+                result = lab.api(f"orchestrator/agents/{LEAD}/stop", confirm_id=LEAD,
+                                 expected_identity=agent["identity"], expected_project="a",
+                                 expected_instance=lab.board()["instance"],
+                                 expected_host_session_id=agent["host_session_id"],
+                                 expected_pid=current["captain_pid"], expected_status="idle")
+                assert result["status"] == "stopped"
             order = issue(lab, "a", "Report on the current plan", work_kind="read_only")
+            if recovery:
+                servers.close()
+                lab.env["MPA_HOST_MODE"] = "on"
+                assert not started.is_set() and api.posts == before
+                assert dbrows(lab, "SELECT state FROM order_events WHERE kind='resident_inbox'") == [("pending",)]
+                servers.enter_context(lab.serve())
+                if recovery == "stopped":
+                    assert not started.wait(1) and api.posts == before
+                    assert status()["agent"]["lifecycle_status"] == "stopped"
+                    assert not dbrows(lab, "SELECT run FROM order_attempts")
+                    lab.invoke("mpa_agent", "--no-auto-launch", "restart", "--id", LEAD)
             b = submitted(lab)
+            if recovery:
+                assert status()["agent"]["host_session_id"] != agent["host_session_id"]
             assert started.is_set() and b["orders"][0]["id"] == order
             assert not b["enabled"] and b["orders"][0]["result"] == "resident inspected the plan"
             assert dbrows(lab, "SELECT count(*) FROM work_runs") == [(0,)]
@@ -211,8 +240,9 @@ def resident():
                                "ON e.visible_ref=a.run WHERE e.kind='resident_inbox' AND e.state='claimed' "
                                "AND a.state='completed' AND a.order_id=?", order) == [(1,)]
             lab.until(status, lambda state: state["agent"]["lifecycle_status"] == "idle", 25)
-            print("V09 resident · durable notice, authenticated start and submission, no on-demand run")
-            return counters(lab, 1) | dict(model_requests=api.posts - before)
+            print("V10" if recovery else "V09", recovery or "resident",
+                  "· durable notice, authenticated start and submission, no on-demand run", flush=True)
+            return counters(lab, 3 if recovery == "stopped" else 1) | dict(model_requests=api.posts - before)
 
 
 def controls():
@@ -409,7 +439,7 @@ def repeated():
 
 
 CASES = {"V09": [lambda: deliver(True), lambda: deliver(False), resident],
-         "V10": [controls], "V11": [parallel, lambda: parallel(True), waiting], "V12": [repeated]}
+         "V10": [controls, lambda: resident("offline"), lambda: resident("stopped")], "V11": [parallel, lambda: parallel(True), waiting], "V12": [repeated]}
 
 
 if __name__ == "__main__":

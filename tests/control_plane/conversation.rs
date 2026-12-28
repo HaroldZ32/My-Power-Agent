@@ -821,10 +821,9 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
     let current = local.conversation(progress).await.unwrap();
     assert_eq!(current["cards"][0]["id"], receipt["order_id"]);
     assert_eq!(current["cards"][0]["phase"], "queued");
-    assert!(current["cards"][0]["blockers"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("queued")));
+    let blockers = current["cards"][0]["blockers"].as_array().unwrap();
+    assert!(blockers.contains(&json!("executor_off")), "{current}");
+    assert!(!blockers.contains(&json!("queued")), "{current}");
     let note = json!({"action":"private","text":"private-only","request_id":"private-once","project":"app","expected_instance":caps["instance"]});
     assert!(mobile.conversation(note.clone()).await.is_err());
     assert!(remote.conversation(note.clone()).await.is_err());

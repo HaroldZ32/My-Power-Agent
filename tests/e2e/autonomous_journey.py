@@ -268,7 +268,12 @@ def run(mode, legacy=None):
             turn = talk(lab, tty, text)
             assert turn["business"]["confirmed"] and not turn["progress"].get("wake")
             assert manager.accepted == (0 if mode == "leader" else n)
-            assert desk.posts == n
+            assert turn["starts"] == n
+            # A fast read-only item can submit while the second dispatch is
+            # being issued. Its report is a separate, concurrent Home turn.
+            # Count the exact total below once all reports are durable.
+            if mode != "multi":
+                assert desk.posts == n
             if parallel:
                 assert gate.entered.wait(45), "the original assignment was not claimed"
                 assert lab.board(PROJECT)["active_runs"] and len(lab.board(PROJECT)["orders"]) == 1
