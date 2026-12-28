@@ -11,8 +11,8 @@ import sqlite3
 import tempfile
 
 from autonomy_lab import HostTrace
+from autonomy_legacy import LegacyLab
 from manager_handoff import initial, pause_claims, LEADER, MANAGER, MEMBER, SPEC
-from matter_upgrade import MatterLab
 from personal_tools import model_input
 from roadmap_lab import BINS, nonce
 
@@ -29,7 +29,7 @@ def select(lab, binaries):
     binaries = binaries.resolve()
     if binaries == BINS and not hasattr(lab,"select"):
         return  # An ordinary Lab already uses its own release directory.
-    if (binaries / "plugins/pi/host.mjs").is_file() or binaries == BINS:
+    if (binaries / "plugins/pi/host.mjs").is_file():
         lab.select(binaries)
     else:
         host = binaries.parents[1] / "plugins/pi/host.mjs"
@@ -543,9 +543,9 @@ if __name__ == "__main__":
         parser.error("A local M71 release is needed for this case")
     with tempfile.TemporaryDirectory(prefix="mpa-dispatch-") as root, ExitStack() as env:
         if opts.case == "V08":
-            shortages(MatterLab(Path(root)), env)
+            shortages(LegacyLab(Path(root)), env)
             raise SystemExit(0)
-        test = Dispatch(MatterLab(Path(root)), env, opts.legacy_bin_dir)
+        test = Dispatch(LegacyLab(Path(root)), env, opts.legacy_bin_dir)
         if opts.case == "V04":
             roles(test, opts.baseline)
         elif opts.case == "V05":
