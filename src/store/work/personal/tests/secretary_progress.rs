@@ -31,6 +31,22 @@ fn resume(db: &Connection, request: &Value, decision: Value) -> Value {
     launch(db, "long").unwrap()
 }
 
+fn dispatch_receipt(db: &Connection) -> Value {
+    let turn = receipt(db, "long").unwrap();
+    assert_eq!(turn["status"], "done");
+    assert_eq!(turn["starts"], 1);
+    assert_eq!(turn["continuation"]["confirmed"], true);
+    assert_eq!(turn["progress"]["attempt"], 1);
+    assert_eq!(turn["progress"]["last_kind"], "receipt");
+    assert!(turn["progress"]["wait"].is_null());
+    assert!(turn["progress"]["wake"].is_null());
+    assert_eq!(
+        launch(db, "long").unwrap_err().code(),
+        "personal_turn_inactive"
+    );
+    turn
+}
+
 #[test]
 fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
     let mut s = store();
@@ -71,17 +87,10 @@ fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
     assert_eq!(replay["result"], done["result"]);
     assert!(replay.get("resume").is_none());
     assert_eq!(Board::load(&s.db, &project).unwrap().orders.len(), 1);
-    let next = launch(&s.db, "long").unwrap();
-    assert_eq!(next["continuation"]["confirmed"], true);
-    assert_eq!(
-        next["checked_scopes"].as_array().unwrap().last().unwrap()["call_id"],
-        goal["call_id"]
-    );
-    finish(
-        &s.db,
-        &json!({"request_id":"long","answer":"Report queued."}),
-    )
-    .unwrap();
+    assert!(done["resume"].is_null());
+    let turn = dispatch_receipt(&s.db);
+    let (_, checked) = requests::turn_evidence(&s.db, &turn).unwrap();
+    assert_eq!(checked.last().unwrap()["call_id"], goal["call_id"]);
     begin(&s.db, &message(&s.db, "next")).unwrap();
     let history = launch(&s.db, "next").unwrap()["history"].clone();
     assert_eq!(
@@ -233,7 +242,8 @@ fn manager_may_queue_scoped_goal_once_but_cannot_grant_new_runs() {
         if mode == "queue" {
             assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
             assert_eq!(done["result"]["queue_only"], true);
-            assert_eq!(done["resume"]["status"], "queued");
+            assert!(done["resume"].is_null());
+            dispatch_receipt(&s.db);
             assert_eq!(b.orders.len(), 1);
             assert!(list(&s.db, &json!({})).unwrap()["pending"]
                 .as_array()
@@ -361,11 +371,9 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
             )
             .unwrap();
         assert_eq!(approvals, i64::from(!appointed));
-        let next = launch(&s.db, "long").unwrap();
-        assert_eq!(next["continuation"]["confirmed"], true);
-        assert_eq!(next["progress"]["attempt"], 2);
-        assert_eq!(next["progress"]["last_kind"], "receipt");
-        assert!(next["progress"]["wait"].is_null());
+        assert!(result["resume"].is_null());
+        let turn = dispatch_receipt(&s.db);
+        assert_eq!(turn["continuation"]["result"]["goal"], b.orders[0].id);
     }
 }
 
@@ -1017,6 +1025,17 @@ fn manager_before_send_and_timeout_reconcile_under_the_original_id() {
         director::appointment(&s.db).unwrap()["policy"]["advice_used"],
         1
     );
+}
+
+fn change_order(s: &mut Store, mut action: Value) {
+    let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+    action["version"] = json!(Board::load(&s.db, &p).unwrap().version);
+    action["request_id"] = json!(mint_random_hex(8).unwrap());
+    s.work_control(WorkCommand::User {
+        project: "delta".into(),
+        request: action,
+    })
+    .unwrap();
 }
 
 #[test]
