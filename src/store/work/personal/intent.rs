@@ -1145,6 +1145,37 @@ fn target_is_negated_in_clauses(
     })
 }
 
+fn paid_reply_held(lower: &str, cont_lower: Option<&str>) -> bool {
+    let overrides_paid_reply_hold = cont_lower.is_some_and(|c| {
+        !text_holds_paid_reply(c)
+            && has_any(
+                c,
+                &[
+                    "开启付费回复",
+                    "允许付费回复",
+                    "需要立即回复",
+                    "授权回复",
+                    "allow paid reply",
+                    "immediate reply",
+                ],
+            )
+    });
+    (text_holds_paid_reply(lower) && !overrides_paid_reply_hold)
+        || cont_lower.is_some_and(text_holds_paid_reply)
+}
+
+pub(super) fn turn_holds_paid_reply(turn: &Value) -> bool {
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    let change = turn["continuation"]["change"]
+        .as_str()
+        .or_else(|| turn["continuation"]["text"].as_str())
+        .map(|s| split_quoted_spans(s).0.to_lowercase());
+    paid_reply_held(&split_quoted_spans(raw).0.to_lowercase(), change.as_deref())
+}
+
 pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bool {
     let raw = turn["prompt"]
         .as_str()
@@ -1324,23 +1355,7 @@ pub(super) fn check_turn_allows_tool_proposal(
     {
         return Some(TurnDisposition::ExplicitHold);
     }
-    let overrides_paid_reply_hold = cont_lower.as_deref().is_some_and(|c| {
-        !text_holds_paid_reply(c)
-            && has_any(
-                c,
-                &[
-                    "开启付费回复",
-                    "允许付费回复",
-                    "需要立即回复",
-                    "授权回复",
-                    "allow paid reply",
-                    "immediate reply",
-                ],
-            )
-    });
-    let holds_paid_reply = (text_holds_paid_reply(&lower) && !overrides_paid_reply_hold)
-        || cont_lower.as_deref().is_some_and(text_holds_paid_reply);
-    if holds_paid_reply
+    if paid_reply_held(&lower, cont_lower.as_deref())
         && matches!(tool, "chat_message" | "chat_inquiry")
         && args["immediate"] == true
     {
@@ -1579,6 +1594,17 @@ mod tests {
             turn["prompt"] = json!(text);
             assert!(check(&turn, &args).is_some(), "{text}");
         }
+    }
+
+    #[test]
+    fn paid_manager_reply_restrictions_follow_the_current_user_edit() {
+        let mut turn = json!({"prompt":"Hire one QA engineer for delta, no paid reply"});
+        assert!(turn_holds_paid_reply(&turn));
+        turn["continuation"] = json!({"change":"allow paid reply"});
+        assert!(!turn_holds_paid_reply(&turn));
+        turn["prompt"] = json!("给 delta 安排复测");
+        turn["continuation"] = json!({"text":"no paid reply"});
+        assert!(turn_holds_paid_reply(&turn));
     }
 
     #[test]

@@ -354,7 +354,6 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
     view["session"] = json!(session);
     let mut stmt = db.prepare(&format!(
         "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','executing','native_live','native_held')
-          AND decision->>'decision' IS NOT 'manager_advice'
           AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn
           AND t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END)
           ORDER BY seq LIMIT 50"
@@ -369,6 +368,17 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
             obj.remove("paged_all_choice_options");
         }
     }
+    if let Some(turns) = view["items"].as_array_mut() {
+        for turn in turns {
+            if pending.iter().any(|r| {
+                r["turn"] == turn["request_id"]
+                    && r["state"] == "executing"
+                    && r["decision"]["decision"] == "manager_advice"
+            }) {
+                turn["manager_consulting"] = json!(true);
+            }
+        }
+    }
     view["pending"] = json!(pending);
     // Only local navigation data crosses thread boundaries. Do not project
     // prompts, arguments, decisions or previous model inputs here.
@@ -376,7 +386,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         "SELECT t.body->'to',COUNT(*),max(q.seq) FROM chat_requests q
         JOIN personal_turns t ON t.request_id=q.turn
         JOIN person_profiles p ON p.identity=q.identity
-        WHERE q.identity<>? AND q.decision->>'decision' IS NOT 'manager_advice' AND ((q.state IN ('pending','deferred','executing') AND t.status='waiting')
+        WHERE q.identity<>? AND ((q.state IN ('pending','deferred','executing') AND t.status='waiting')
         OR (q.state IN ('native_live','native_held') AND t.status='generating'))
         GROUP BY q.identity ORDER BY max(q.seq) DESC LIMIT 32",
     )?;

@@ -105,9 +105,10 @@ impl Thread {
     }
 
     pub fn active(&self) -> Option<&str> {
-        self.turns
-            .iter()
-            .find(|v| matches!(v["status"].as_str(), Some("queued" | "generating")))?["request_id"]
+        self.turns.iter().find(|v| {
+            v["manager_consulting"] == true
+                || matches!(v["status"].as_str(), Some("queued" | "generating"))
+        })?["request_id"]
             .as_str()
     }
 
@@ -221,7 +222,8 @@ impl App {
         }
         self.personal.set_page(&page, older);
         if self.personal.panel.as_ref().is_some_and(|panel| {
-            panel.request["native"] == true
+            (panel.request["native"] == true
+                || panel.request["decision"]["decision"] == "manager_advice")
                 && !self
                     .personal
                     .pending

@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from pathlib import Path
 import json
 import tempfile
+import threading
 
 from model_discovery_chat import setup_empty_catalog
 from personal_tools import model_input, say, setup, turns
@@ -258,7 +259,59 @@ def delegated_advice(lab):
             print("Two in-term consultations, only concrete changes require decisions. Mixed scope and exhausted allowance stop before dispatch.", flush=True)
 
 
+def stop_consultation(lab):
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        started, release = threading.Event(), threading.Event()
+
+        def hold(*_):
+            started.set()
+            release.wait(timeout=30)
+            return SPEC
+
+        class CancellableReply(manager.RequestHandlerClass):
+            def do_POST(self):
+                try:
+                    super().do_POST()
+                except (BrokenPipeError, ConnectionResetError):
+                    # Esc can close the loopback socket before the held reply.
+                    if not started.is_set():
+                        raise
+
+        manager.RequestHandlerClass = CancellableReply
+        manager.workflow = hold
+        lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
+                level=1, expires_ms=4102444800000, advice_calls=1)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            api.tool = "chat_staffing"
+            send(api, tty, "Hire one QA engineer for a, no paid reply", mode="hire",
+                 count=1, project="a", profile="desk", harness="pi")
+            gate = pending(lab, tty)
+            assert gate["effect"]["action"] == "consult_manager" and not manager.checked
+            tty.keys("3", "Enter")
+            tty.wait("已拒绝")
+            api.tool = "chat_goal"
+            try:
+                send(api, tty, "给 a 登记一个新的导出目标。", project="a", action="create",
+                     dispatch="register", outcome="Reports", scope="export", acceptance="x", verification="y")
+                assert started.wait(timeout=35)
+                tty.wait("总经理拟案中", also=("Esc 中断",))
+                live, = turns(lab)["pending"]
+                assert live["state"] == "executing" and live["decision"]["call"] == 1
+                tty.keys("Escape")
+                lab.until(lambda: turns(lab), lambda page: not page["pending"] and
+                          page["items"][-1]["status"] == "interrupted", timeout=10)
+            finally:
+                release.set()
+            assert lab.api("secretary", action="personal.request", id=live["id"])["state"] == "cancelled"
+            assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
+            assert not lab.board()["orders"] and manager.checked == 1
+            print("Paid reply hold, Esc stops the running manager with no project writes", flush=True)
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-stop-manager-") as home:
+        stop_consultation(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-allowance-") as home:
         delegated_advice(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="mpa-manager-model-") as home:

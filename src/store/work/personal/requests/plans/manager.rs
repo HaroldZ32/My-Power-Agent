@@ -10,7 +10,10 @@ pub(in crate::store::work::personal) fn reserve(
     turn: &Value,
     id: &str,
 ) -> Result<bool> {
-    if turn["model"]["origin"] != "secretary" || intent::turn_holds_execution(turn) {
+    if turn["model"]["origin"] != "secretary"
+        || intent::turn_holds_execution(turn)
+        || intent::turn_holds_paid_reply(turn)
+    {
         return Ok(false);
     }
     let r = get(db, id)?;
@@ -41,10 +44,27 @@ pub(in crate::store::work::personal) fn reserve(
     // of a conversation. Require the user to identify this project or a
     // verified same-turn result to anchor it, and review mixed briefs.
     let uid = field(&e["target"], "instance")?;
-    let anchored = intent::names_project(turn, name) || db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM chat_calls WHERE turn=? AND session=?
-            AND result->>'confirmed'=1 AND result->>'$.source.project'=? AND result->>'$.source.instance'=?)",
-        params![field(turn,"request_id")?, field(turn,"session")?, name, uid], |r| r.get::<_,bool>(0))?;
+    // Only a live grant or this turn's single-use read identifies a scope.
+    // Its payload never becomes part of the manager prompt.
+    let anchored = intent::names_project(turn, name)
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_calls c WHERE c.turn=?1 AND c.session=?2
+            AND c.result->>'$.source.project'=?3 AND c.result->>'$.source.instance'=?4
+            AND (c.result->>'confirmed'=1 OR (c.tool='chat_lookup' AND c.result->>'state'='verified'
+             AND (SELECT CASE WHEN r.state='allowed_once' THEN r.turn=c.turn
+                          WHEN r.state='allowed_session' THEN r.expires_ms>?5 ELSE 0 END
+                  FROM chat_requests r WHERE r.kind='permission' AND r.scope=c.scope
+                  AND r.session=c.session AND r.identity=?6 ORDER BY r.seq DESC LIMIT 1))))",
+            params![
+                field(turn, "request_id")?,
+                field(turn, "session")?,
+                name,
+                uid,
+                now_ms(),
+                field(&turn["to"], "identity")?
+            ],
+            |r| r.get::<_, bool>(0),
+        )?;
     if !anchored {
         return Ok(false);
     }
@@ -65,23 +85,40 @@ pub(in crate::store::work::personal) fn reserve(
         return Ok(false);
     }
     let decision = json!({"decision":"manager_advice","agent":m["agent"],"epoch":m["epoch"],
-        "instance":e["target"]["instance"],"call":used+1,"limit":limit});
+        "instance":e["target"]["instance"],"limit":limit});
     let receipt = json!({"state":"executing","id":id,"turn":r["turn"],"revision":r["revision"],"review_id":r["review_id"]});
-    // The claim and the charge share the finish transaction. Scope edits
-    // cannot refill this allowance by changing the epoch or deleting a chat.
-    if db.execute(
-        "UPDATE director_manager SET policy=json_set(policy,'$.advice_used',?1)
-        WHERE epoch=?2 AND coalesce(policy->>'advice_used',0)=?3 AND policy->>'advice_calls'>?3",
-        params![used + 1, m["epoch"].as_i64(), used],
-    )? != 1
-    {
-        return conflict("manager_context_changed");
-    }
     db.execute(
         "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
         params![decision.to_string(), receipt.to_string(), id],
     )?;
     Ok(true)
+}
+
+// Called under the manager lock at the final pre-launch check. A queued,
+// busy, cancelled or unconfigured service has not spent a call. Once charged,
+// even a crash or a lost provider response must not replay the dispatch.
+fn charge(db: &Connection, r: &Value) -> Result<()> {
+    let mut decision = r["decision"].clone();
+    if decision["decision"] != "manager_advice" {
+        return Ok(());
+    }
+    if decision["call"].is_number() {
+        return conflict("manager_already_started");
+    }
+    let call: Option<i64> = db.query_row(
+        "UPDATE director_manager SET policy=json_set(policy,'$.advice_used',coalesce(policy->>'advice_used',0)+1)
+        WHERE epoch=?1 AND agent=?2 AND policy->>'advice_calls'>coalesce(policy->>'advice_used',0)
+        RETURNING policy->>'advice_used'",
+        params![decision["epoch"].as_i64(),decision["agent"].as_str()], |row|row.get(0)).optional()?;
+    let Some(call) = call else {
+        return conflict("manager_advice_exhausted");
+    };
+    decision["call"] = json!(call);
+    db.execute(
+        "UPDATE chat_requests SET decision=? WHERE id=?",
+        params![decision.to_string(), field(r, "id")?],
+    )?;
+    Ok(())
 }
 
 fn applies(c: &Call<'_>) -> bool {
@@ -465,6 +502,7 @@ pub(super) fn advance(
             if !reserved {
                 return conflict("manager_dispatch_missing");
             }
+            charge(tx, r)?;
             return Ok(ControlOutcome::plain(json!({"valid":true})));
         }
         if req.get("manager_reply").is_none() {
@@ -483,7 +521,9 @@ pub(super) fn advance(
                 json!({"manager_job":{"context":e["context"],"version":e["manager"]["version"]}}),
             ));
         }
-        if !reserved {
+        if !reserved
+            || (r["decision"]["decision"] == "manager_advice" && !r["decision"]["call"].is_number())
+        {
             return conflict("manager_dispatch_missing");
         }
     }

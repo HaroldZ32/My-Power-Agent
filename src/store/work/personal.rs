@@ -1116,6 +1116,20 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
 fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
+    if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {
+        let id = field(&turn, "waiting")?;
+        let request = requests::get(db, id)?;
+        if request["state"] == "executing" && request["decision"]["decision"] == "manager_advice" {
+            requests::decide(
+                db,
+                &json!({"action":"personal.decide","id":id,
+                "revision":request["revision"],"decision":"cancel"}),
+            )?;
+            let mut stopped = receipt(db, key)?;
+            stopped["stop_manager"] = json!(id);
+            return Ok(stopped);
+        }
+    }
     if !matches!(turn["status"].as_str(), Some("queued" | "generating")) {
         return Ok(turn);
     }
@@ -1910,37 +1924,80 @@ mod tests {
             }),
         )
         .unwrap();
-        let request = |db: &Connection, key: &str| {
+        let request = |db: &Connection, key: &str, read: bool| {
             let mut input = message(db, key);
-            input["text"] = json!("给 delta 安排报表导出，参考 /private/input.csv");
+            input["text"] = if read {
+                json!("先查一下这个项目进度，安排导出任务。")
+            } else {
+                json!("给 delta 安排报表导出，参考 /private/input.csv")
+            };
             begin(db, &input).unwrap();
             launch(db, key).unwrap();
+            if read {
+                let lookup = requests::tool(
+                    db,
+                    &json!({"request_id":key,"actor":secretary_id(db).unwrap(),
+                    "tool":"chat_lookup","args":{"project":"delta","view":"progress"}}),
+                )
+                .unwrap();
+                finish(
+                    db,
+                    &json!({"request_id":key,"attempt":1,"reason":"service_interrupted"}),
+                )
+                .unwrap();
+                let read = requests::decide(
+                    db,
+                    &json!({"id":lookup["request"],"revision":1,"decision":"once"}),
+                )
+                .unwrap();
+                assert_eq!(read["state"], "allowed_once");
+                launch_round(db, key, Some(1)).unwrap();
+            }
             let ask = requests::tool(db,&json!({
                 "action":"personal.tool","actor":secretary_id(db).unwrap(),"tool":"chat_goal",
                 "request_id":key,"args":{"action":"create","project":"delta","dispatch":"register"},
                 "platform":{"installed":["pi"]}
             })).unwrap();
             assert_eq!(ask["state"], "waiting", "{ask}");
-            let done = json!({"action":"personal.finish","request_id":key,"attempt":1,"reason":"service_interrupted"});
+            let done = json!({"action":"personal.finish","request_id":key,"attempt":if read {2} else {1},"reason":"service_interrupted"});
             let r = finish(db, &done).unwrap();
             assert!(finish(db, &done).unwrap()["manager_consultation"].is_null());
             (ask["request"].clone(), r)
         };
-        let (id, first) = request(&s.db, "alpha");
+        let (read_id, read_turn) = request(&s.db, "lookup", true);
+        assert_eq!(read_turn["manager_consultation"], read_id);
+        let page = list(&s.db, &json!({})).unwrap();
+        assert_eq!(page["items"][0]["manager_consulting"], true);
+        assert_eq!(page["pending"][0]["state"], "executing");
+        let stopped = finish(
+            &s.db,
+            &json!({"action":"personal.interrupt","request_id":"lookup"}),
+        )
+        .unwrap();
+        assert_eq!(stopped["stop_manager"], read_id);
+        assert!(s
+            .secretary(&json!({"action":"personal.perform","id":read_id}))
+            .is_err());
+        let (id, first) = request(&s.db, "alpha", false);
         assert_eq!(first["manager_consultation"], id);
-        assert_eq!(
-            director::appointment(&s.db).unwrap()["policy"]["advice_used"],
-            1
-        );
+        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
         let run = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi"]}});
         let job = s.secretary(&run).unwrap().value;
         assert!(job["manager_job"].is_object(), "{job}");
         assert!(!job.to_string().contains("/private/"));
         assert!(s.secretary(&run).unwrap().value["manager_job"].is_null());
+        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
+        let check = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi"]},"phase":"manager_check"});
+        assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
+        assert!(s.secretary(&check).is_err());
+        assert_eq!(
+            director::appointment(&s.db).unwrap()["policy"]["advice_used"],
+            1
+        );
         recover(&s.db).unwrap();
         assert_eq!(receipt(&s.db, "alpha").unwrap()["status"], "interrupted");
         assert!(s.secretary(&run).is_err());
-        let (_, next) = request(&s.db, "beta");
+        let (_, next) = request(&s.db, "beta", false);
         assert!(next["manager_consultation"].is_null());
         let page = list(&s.db, &json!({})).unwrap();
         assert_eq!(page["pending"].as_array().unwrap().len(), 1);
