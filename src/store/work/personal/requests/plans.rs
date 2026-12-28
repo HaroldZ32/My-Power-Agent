@@ -786,6 +786,56 @@ fn answered_scope(call: &Call<'_>, id: &str, uid: &str) -> bool {
 pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Value> {
     use crate::store::work::personal::intent;
     let resolved_topic = effective_plan_topic(call);
+    let prior = match call.turn["decision_id"].as_str() {
+        Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
+        _ => {
+            // If an earlier plan in this same turn was superseded via edit and then
+            // ran a clarifying choice question before proposing the replacement,
+            // preserve the replaced draft link so the UI marks the old draft invalid.
+            // A completed replacement closes that edit before the next step.
+            call.db
+                .query_row(
+                    &format!("{REQUEST} WHERE turn=?1 AND kind='plan' AND state IN ('superseded','done') ORDER BY seq DESC LIMIT 1"),
+                    [call.key()],
+                    read,
+                )
+                .optional()?
+                .filter(|request| request["state"] == "superseded")
+                .unwrap_or(Value::Null)
+        }
+    };
+    // A revision refers to the reviewed item even if its regenerated tool
+    // input omits the optional selector. Never infer a different slot.
+    let mut revised;
+    let bound;
+    let call = if delegation::revising(call, &prior) && call.args.get("item").is_none() {
+        let slot = prior["effect"]["dispatch_item"]["slot"]
+            .as_u64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| Error::Conflict("invalid_dispatch_item".into()))?;
+        revised = call.args.clone();
+        revised["item"] = json!(slot);
+        bound = Call {
+            args: &revised,
+            id: call.id.clone(),
+            ..*call
+        };
+        &bound
+    } else {
+        call
+    };
+    let scoped = delegation::scoped_turn(call, resolved_topic.as_ref())?;
+    let with_constraints;
+    let call = if let Some(turn) = &scoped {
+        with_constraints = Call {
+            turn,
+            id: call.id.clone(),
+            ..*call
+        };
+        &with_constraints
+    } else {
+        call
+    };
     let project = resolved_topic.as_ref().map(|(p, _)| p.as_str());
     if let Some(disp) =
         intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)
@@ -810,27 +860,9 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
             return record_intent_block(call, resolved_topic, disp);
         }
     }
-    if let Some(reply) = delegation::replay(call, resolved_topic.as_ref())? {
+    if let Some(reply) = delegation::replay(call, resolved_topic.as_ref(), &prior)? {
         return Ok(reply);
     }
-    let prior = match call.turn["decision_id"].as_str() {
-        Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
-        _ => {
-            // If an earlier plan in this same turn was superseded via edit and then
-            // ran a clarifying choice question before proposing the replacement,
-            // preserve the replaced draft link so the UI marks the old draft invalid.
-            // A completed replacement closes that edit before the next step.
-            call.db
-                .query_row(
-                    &format!("{REQUEST} WHERE turn=?1 AND kind='plan' AND state IN ('superseded','done') ORDER BY seq DESC LIMIT 1"),
-                    [call.key()],
-                    read,
-                )
-                .optional()?
-                .filter(|request| request["state"] == "superseded")
-                .unwrap_or(Value::Null)
-        }
-    };
     let proposal = preview(call, env, &prior, capacity)?;
     if let Some(block) = continuation::check(call, &proposal)? {
         return Ok(block);
@@ -3030,7 +3062,8 @@ pub(in crate::store::work) fn perform(
     if r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
         return conflict("plan_expired");
     }
-    let turn = receipt(tx, field(&r, "turn")?)?;
+    let mut turn = receipt(tx, field(&r, "turn")?)?;
+    delegation::constrain(tx, &mut turn, &r["effect"])?;
     if turn["progress"]["wake"].is_string() && turn["waiting"] == id {
         // A duplicate approval cannot skip a pending reconciliation or
         // shorten a retry delay. The recovery transaction owns this wake.

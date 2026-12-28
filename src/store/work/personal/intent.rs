@@ -1154,10 +1154,68 @@ pub(super) fn names_project(turn: &Value, name: &str) -> bool {
         .any(|clause| !clause_has_target_negation(clause) && contains_target_token(clause, name))
 }
 
+/// Polite forms introduce both tasks and requests for information. A
+/// verbal explanation of an existing subject is a conversation, even when
+/// the model chooses a creation tool. An explicit deliverable may itself
+/// contain these words, so inspect the governing phrase, not substrings.
+fn asks_for_explanation(turn: &Value) -> bool {
+    let raw = turn["dispatch_evidence"]
+        .as_str()
+        .or_else(|| turn["prompt"].as_str())
+        .unwrap_or_default();
+    let text = split_quoted_spans(raw).0.to_lowercase();
+    let mut body = text.trim_start();
+    while let Some(rest) = [
+        "秘书",
+        "总经理",
+        "麻烦你",
+        "能不能",
+        "请你",
+        "请",
+        "帮我",
+        "麻烦",
+        "能否",
+        "可以",
+        "secretary",
+        "please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "kindly ",
+    ]
+    .iter()
+    .find_map(|prefix| body.strip_prefix(prefix))
+    {
+        body = rest.trim_start_matches([' ', '，', ',', '：', ':']);
+    }
+    [
+        "介绍",
+        "解释",
+        "描述",
+        "说明一下",
+        "告诉我",
+        "讲讲",
+        "讲一下",
+        "解答",
+        "说说",
+        "概述",
+        "简述",
+        "explain ",
+        "describe ",
+        "tell me ",
+        "introduce ",
+        "walk me through ",
+        "summarize ",
+    ]
+    .iter()
+    .any(|prefix| body.starts_with(prefix))
+}
+
 /// A business lookup, a quote or a draft offered for review does not
 /// delegate a write. Look only at the authenticated human's own words.
 pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     if turn["source"] != "local_human_composer"
+        || asks_for_explanation(turn)
         || turn_holds_execution(turn)
         || turn_holds_paid_reply(turn)
         || check_turn_allows_write_proposal(turn).is_some()
@@ -1420,7 +1478,10 @@ pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bo
                 ],
             )
     });
-    (text_holds_run(&lower) && !overrides_run_hold)
+    (turn["dispatch_constraints"]["hold"]
+        .as_bool()
+        .unwrap_or_else(|| text_holds_run(&lower))
+        && !overrides_run_hold)
         || cont_lower.as_deref().is_some_and(text_holds_run)
 }
 
@@ -1436,6 +1497,9 @@ pub(super) fn check_turn_allows_tool_proposal(
         .as_str()
         .or_else(|| turn["text"].as_str())
         .unwrap_or_default();
+    if matches!(tool, "chat_goal" | "chat_order") && asks_for_explanation(turn) {
+        return Some(TurnDisposition::DiscussionOnly);
+    }
     // Positive verbs such as "create" cannot override a file restriction.
     // Evaluate it independently of the general discussion/hold classification.
     let restricted = matches!(tool, "chat_goal" | "chat_order") && investigation::read_only(turn);
