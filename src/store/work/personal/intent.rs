@@ -131,6 +131,17 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
                     }
                     let before = clause[..i].trim_end();
                     let after = clause[i + matched.len()..].trim_start();
+                    // 定 in 定义, 定位 or 定制 describes work, not a
+                    // decision the user has reserved for themselves.
+                    if matched.ends_with('定') && after.starts_with(['义', '位', '制']) {
+                        return false;
+                    }
+                    if matched == "本人决定"
+                        && !before.is_empty()
+                        && !before.ends_with(['由', '我'])
+                    {
+                        return false;
+                    }
                     !after.starts_with(['吗', '么', '？', '?'])
                         && ![
                             "不用",
@@ -171,6 +182,7 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
         reserved |= directive(&[
             "我来决定",
             "由我决定",
+            "本人决定",
             "我来拍板",
             "我拍板",
             "我来定",
@@ -195,6 +207,12 @@ mod meeting_limit_tests {
             ("A 项目先开会再实现，产品方向我来决定", (true, true)),
             ("A 先开会，再拆任务", (true, false)),
             ("B 的产品方案由我拍板", (false, true)),
+            ("最终方向由本人决定", (false, true)),
+            ("最终方向由经理本人决定", (false, false)),
+            ("不用本人决定", (false, false)),
+            ("我来定义相关字段", (false, false)),
+            ("问题由我定位", (false, false)),
+            ("我来定方案", (false, true)),
             ("B 不用先开会，不由我决定", (false, false)),
             ("B 不用我来拍板", (false, false)),
             ("记录里写了先开会，文案包括「我来决定」", (false, false)),
