@@ -1288,6 +1288,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 mod tests {
     mod governance;
     use super::*;
+    mod action_matrix;
     mod briefing_tests;
 
     fn store() -> Store {

@@ -325,3 +325,249 @@ fn e6_pending_review_rejects_unaccepted_evidence_and_forged_approval() {
     );
     assert_eq!(returned["status"], "DRAFT");
 }
+
+// Each manual mutation runs against the same database, in a transaction
+// rolled back before the independently submitted chat request. Never use the
+// proposal's generated command or its expected state as the manual input.
+fn paired(s: &mut Store, manual: &str, args: Value, expected: &str) -> Value {
+    let project = args["project"].as_str().unwrap();
+    let p = Store::query_project(&s.db, project).unwrap().unwrap();
+    let version = Board::load(&s.db, &p).unwrap().version;
+    let mut cmd = args.clone();
+    cmd.as_object_mut().unwrap().remove("project");
+    cmd["action"] = json!(manual);
+    cmd["version"] = json!(version);
+    cmd["request_id"] = json!(mint_random_hex(8).unwrap());
+    let tx = s.db.transaction().unwrap();
+    let truth = Store::work_tx(&tx, project, "0", &cmd, None).unwrap().value;
+    let changed = Board::load(&tx, &p).unwrap().version;
+    tx.rollback().unwrap();
+    assert_eq!(Board::load(&s.db, &p).unwrap().version, version);
+    let denied = pending(s, args.clone());
+    assert_eq!(denied["effect"]["target"]["project"], project);
+    assert_eq!(
+        super::action_matrix::check_pending(&mut s.db, &denied),
+        "review"
+    );
+    assert_eq!(decide(s, &denied, "deny")["state"], "denied");
+    assert_eq!(Board::load(&s.db, &p).unwrap().version, version);
+    let result = approve(s, args.clone());
+    assert_eq!(result["project"], project);
+    assert_eq!(result["action"], args["action"]);
+    assert_eq!(result["status"], expected, "{manual}");
+    assert_eq!(Board::load(&s.db, &p).unwrap().version, changed);
+    if truth["state"].is_string() {
+        assert_eq!(truth["state"], expected);
+    }
+    for k in ["version", "revision", "round", "serial", "indexed"] {
+        assert_eq!(result[k], truth[k], "{manual}.{k}");
+    }
+    if truth["id"].is_string() && truth["id"] == args["id"] {
+        assert_eq!(result["object_id"], truth["id"]);
+    }
+    result
+}
+
+#[test]
+fn v12_issue_transitions_compare_independent_user_zero_commands() {
+    let mut s = fixture();
+    let grant = paired(&mut s, "relation.grant", grant_args(), "ACTIVE");
+    let link = &grant["object_id"];
+    let args = report_args(link);
+    let report = paired(&mut s, "issue.report", args, "REPORTED");
+    let id = &report["object_id"];
+    let mut issue = json!({"project":"provider","id":id,"round":1,"serial":report["serial"],
+        "action":"issue_triage","note":"gateway failure"});
+    let triaged = paired(&mut s, "issue.triage", issue.clone(), "INVESTIGATING");
+    issue["serial"] = triaged["serial"].clone();
+    issue["action"] = json!("issue_dispute");
+    let disputed = paired(&mut s, "issue.dispute", issue.clone(), "DISPUTED");
+    let auth = paired(
+        &mut s,
+        "issue.authorize",
+        json!({"action":"issue_authorize",
+        "project":"provider","id":id,"round":1,"serial":disputed["serial"]}),
+        "FIXING",
+    );
+    assert_eq!(auth["round"], 2);
+    let uid = knowledge::uid(&s.db, "provider").unwrap();
+    let current = issue::load(&s.db, id.as_str().unwrap(), &uid).unwrap();
+    assert_eq!(auth["repair_goal"], current["repair"]);
+    let second = paired(&mut s, "issue.report", report_args(link), "REPORTED");
+    let bound = paired(
+        &mut s,
+        "issue.bind",
+        json!({"action":"issue_bind","project":"provider",
+        "id":second["object_id"],"serial":1,"round":1,"goal":current["repair"]}),
+        "FIXING",
+    );
+    assert_eq!(
+        issue::load(&s.db, second["object_id"].as_str().unwrap(), &uid).unwrap()["repair"],
+        current["repair"]
+    );
+    let cancelled = paired(
+        &mut s,
+        "issue.cancel",
+        json!({"action":"issue_cancel","project":"caller",
+        "id":second["object_id"],"serial":bound["serial"],"round":1,"note":"obsolete"}),
+        "CANCELLED",
+    );
+    assert_eq!(cancelled["object_id"], second["object_id"]);
+    paired(
+        &mut s,
+        "relation.revoke",
+        json!({"action":"relation_revoke","project":"caller","id":link}),
+        "REVOKED",
+    );
+    let manual = issue::load(&s.db, id.as_str().unwrap(), &uid).unwrap();
+    paired(
+        &mut s,
+        "issue.risk",
+        json!({"action":"issue_risk","project":"caller","id":id,
+        "serial":manual["serial"],"round":manual["round"],"note":"local disposition"}),
+        "RISK_ACCEPTED",
+    );
+}
+
+#[test]
+fn v12_knowledge_compares_independent_user_zero_commands() {
+    let mut s = fixture();
+    let uid = knowledge::uid(&s.db, "provider").unwrap();
+    let link = approve(&mut s, grant_args());
+    let seed = paired(
+        &mut s,
+        "knowledge.seed",
+        json!({"action":"kb_seed","project":"provider",
+        "entry":{"title":"Gateway","kind":"contract","modules":["gateway"],"applies_to":"v1",
+        "basis":"private note","content":"internal explanation"}}),
+        "ACTIVE",
+    );
+    let id = &seed["object_id"];
+    paired(
+        &mut s,
+        "relation.publish",
+        json!({"action":"relation_publish","project":"provider",
+        "relation":link["object_id"],"id":id,"revision":1,"fields":["title"]}),
+        "PUBLISHED",
+    );
+    let export =
+        json!({"view":"project_knowledge","project":"caller","relation":link["object_id"]});
+    let page = lookup(&mut s, export.clone());
+    assert_eq!(page["items"][0]["entry"]["title"], "Gateway");
+    assert!(!page.to_string().contains("private note"));
+    paired(
+        &mut s,
+        "knowledge.reindex",
+        json!({"action":"kb_reindex","project":"provider"}),
+        "REINDEXED",
+    );
+    for (op, state) in [("flag", "NEEDS_REVIEW"), ("archive", "ARCHIVED")] {
+        paired(
+            &mut s,
+            &format!("knowledge.{op}"),
+            json!({"action":format!("kb_{op}"),
+            "project":"provider","id":id,"revision":1,"note":"check"}),
+            state,
+        );
+        assert_eq!(lookup(&mut s, export.clone())["items"], json!([]));
+    }
+    for (op, state) in [("approve", "ACTIVE"), ("return", "DRAFT")] {
+        let draft = format!("K-{op}");
+        let body = json!({"id":draft,"revision":1,"base":0,"state":"PENDING","author":"8382",
+            "entry":{"title":draft,"kind":"lesson","content":"entry","basis":"tests"},
+            "origin":{"delivery":false}});
+        s.db.execute("INSERT INTO project_knowledge(uid,id,revision,state,author,doc) VALUES(?1,?2,1,'PENDING','8382',?3)",
+            params![uid,draft,body.to_string()]).unwrap();
+        paired(
+            &mut s,
+            &format!("knowledge.{op}"),
+            json!({"action":format!("kb_{op}"),
+            "project":"provider","id":draft,"revision":1,"note":"review"}),
+            state,
+        );
+    }
+}
+
+// Supply accepted fixture evidence to exercise governance transitions only.
+// Execution and independent verification of a real snapshot run separately.
+#[test]
+fn v12_compare_issue_handoff_verification_and_both_review_outcomes() {
+    for passed in [true, false] {
+        let mut s = fixture();
+        for agent in ["8381", "8382"] {
+            write(
+                &mut s,
+                "caller",
+                json!({"action":"join","agent":agent,"harness":"codex"}),
+            );
+        }
+        write(&mut s, "caller", json!({"action":"leader","agent":"8381"}));
+        let root = write(
+            &mut s,
+            "caller",
+            json!({"action":"create","scope":"login","outcome":"Test","acceptance":"OK"}),
+        );
+        let child = write(
+            &mut s,
+            "caller",
+            json!({"action":"create","scope":"login","outcome":"Run test","acceptance":"OK",
+            "parent":root["id"],"owner":"8382"}),
+        );
+        let grant = approve(&mut s, grant_args());
+        let id = approve(&mut s, report_args(&grant["object_id"]))["object_id"].clone();
+        let auth = approve(
+            &mut s,
+            json!({"action":"issue_authorize","project":"provider","id":id,"serial":1,"round":1}),
+        );
+        let p = Store::query_project(&s.db, "provider").unwrap().unwrap();
+        let mut b = Board::load(&s.db, &p).unwrap();
+        let i = b.index(auth["repair_goal"].as_str().unwrap()).unwrap();
+        b.orders[i].state = "ACCEPTED".into();
+        b.save(&s.db, "provider").unwrap();
+        let delivered = paired(
+            &mut s,
+            "issue.deliver",
+            json!({"action":"issue_deliver","project":"provider",
+            "id":id,"serial":auth["serial"],"round":1,"release":"1.1","digest":"release-1","tests":"fixture"}),
+            "AWAITING_VERSION",
+        );
+        let verified = paired(
+            &mut s,
+            "issue.verify",
+            json!({"action":"issue_verify","project":"caller",
+            "id":id,"serial":delivered["serial"],"round":1,"release":"1.1","digest":"release-1",
+            "order":child["id"],"environment":"lab"}),
+            "VERIFYING",
+        );
+        let p = Store::query_project(&s.db, "caller").unwrap().unwrap();
+        let mut b = Board::load(&s.db, &p).unwrap();
+        let i = b.index(child["id"].as_str().unwrap()).unwrap();
+        let order = &mut b.orders[i];
+        assert_eq!(order.verifying.as_ref().unwrap()["issue"], id);
+        order.state = "ACCEPTED".into();
+        order.delivery_run = Some("fixture".into());
+        order.result = Some("lab observations".into());
+        order.observed = json!({"version":"1.1","digest":"release-1","passed":passed});
+        let result = json!({"action":"submit","observed":order.observed,"evidence":order.result});
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms,result,ended_ms)
+                VALUES('fixture','caller','8382',?,0,?,1)",
+            params![order.id, result.to_string()],
+        )
+        .unwrap();
+        b.save(&s.db, "caller").unwrap();
+        let (op, state) = if passed {
+            ("resolve", "RESOLVED")
+        } else {
+            ("reopen", "REOPENED")
+        };
+        let done = paired(
+            &mut s,
+            &format!("issue.{op}"),
+            json!({"action":format!("issue_{op}"),
+            "project":"caller","id":id,"serial":verified["serial"],"round":1,"note":"checked"}),
+            state,
+        );
+        assert_eq!(done["round"], if passed { 1 } else { 2 });
+    }
+}

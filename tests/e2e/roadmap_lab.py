@@ -174,17 +174,24 @@ class Lab:
 
     def until(self, read, ready, timeout=145):
         deadline = time.monotonic() + timeout
+        value = {}
         while time.monotonic() < deadline:
             value = read()
             for key, api in self.apis.items():
                 assert not api.error, (key, api.error)
             if ready(value):
                 return value
+            # Scalar waits (including a not-yet-written timestamp) have no board diagnostics.
+            if not isinstance(value, dict):
+                time.sleep(.1)
+                continue
             for item in value.get("orders", []):
                 if item["state"] == "FAILED":
                     raise AssertionError((item["scope"], item.get("note"), item.get("result")))
             if value.get("stopped") or value.get("failures"):
                 raise AssertionError((value["phase"], value.get("stopped"), value.get("failures")))
             time.sleep(0.2)
+        if not isinstance(value, dict):
+            raise AssertionError(("timeout", type(value).__name__))
         raise AssertionError(("timeout", value.get("phase"), value.get("active"),
                               [(o["scope"], o["state"]) for o in value.get("orders", [])]))
