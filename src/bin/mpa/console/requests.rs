@@ -259,7 +259,12 @@ impl Panel {
                 ];
             }
             return vec![
-                if self.request["effect"]["share_project"] == true {
+                if self.request["envelope"]["cost_bound"]["advice_per_matter"] == true {
+                    tr(
+                        "Approve this revision and ongoing per-request charges",
+                        "仅批准本版及按事项持续计费",
+                    )
+                } else if self.request["effect"]["share_project"] == true {
                     tr(
                         "Approve and share this text with the project",
                         "批准本版并将所列内容共享到项目",
@@ -306,6 +311,9 @@ impl Panel {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
         if choice == "approve" && self.request["envelope"].is_object() {
             req["review_id"] = self.request["review_id"].clone();
+            if self.request["envelope"]["cost_bound"]["advice_per_matter"] == true {
+                req["advice_per_matter"] = json!(true);
+            }
         }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
             req["share_project"] = json!(true);

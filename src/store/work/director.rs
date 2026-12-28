@@ -366,10 +366,25 @@ impl Store {
             let same_term = m["agent"] == agent
                 && previous["expires_ms"] == until
                 && previous["projects"] == projects;
-            if let Some(n) = req.get("advice_calls").or_else(|| {
+            let explicit_mode = req.get("advice_per_matter");
+            let count = req.get("advice_calls");
+            if count.is_some() && explicit_mode.is_some() {
+                return invalid("ambiguous_advice_limit");
+            }
+            let per_matter = if explicit_mode.is_some() {
+                flag(req, "advice_per_matter")?
+            } else {
+                count.is_none() && same_term && level > 0 && previous["advice_per_matter"] == true
+            };
+            if per_matter {
+                if level == 0 {
+                    return invalid("advice_requires_adviser");
+                }
+                policy["advice_per_matter"] = json!(true);
+            } else if let Some(n) = count.or_else(|| {
                 previous
                     .get("advice_calls")
-                    .filter(|_| same_term && level > 0)
+                    .filter(|_| same_term && level > 0 && explicit_mode.is_none())
             }) {
                 let limit = integer(Some(n), 0, 64, "invalid_advice_limit")?;
                 if limit > 0 {
@@ -377,10 +392,12 @@ impl Store {
                         return invalid("advice_requires_adviser");
                     }
                     policy["advice_calls"] = json!(limit);
-                    if same_term && previous["advice_used"].is_number() {
-                        policy["advice_used"] = previous["advice_used"].clone();
-                    }
                 }
+            }
+            // Temporarily disabling advice or changing payment mode must
+            // never refund the same appointment's historical calls.
+            if same_term && previous["advice_used"].is_number() {
+                policy["advice_used"] = previous["advice_used"].clone();
             }
             if flag(req, "contact")? {
                 if level == 0 {

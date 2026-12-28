@@ -467,6 +467,10 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_calls"].is_number() {
         cost_bound["term_advice_calls"] = effect["policy"]["advice_calls"].clone();
     }
+    if ek == "assignment" && ea == Some("appoint") && effect["policy"]["advice_per_matter"] == true
+    {
+        cost_bound["advice_per_matter"] = json!(true);
+    }
 
     let mut changed_fields = serde_json::Map::new();
     changed_fields.insert("kind".into(), json!(ek));

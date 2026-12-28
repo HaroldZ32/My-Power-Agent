@@ -256,6 +256,7 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 "watch",
                 "meeting_technical",
                 "advice_calls",
+                "advice_per_matter",
                 "delegation",
             ],
         )?;
@@ -333,10 +334,14 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
         }
         // Only a fresh, visibly reviewed appointment offers a new allowance.
         // Changing scope or renewing a term must not silently refill it.
-        if let Some(n) = a.get("advice_calls") {
-            req["advice_calls"] = n.clone();
+        if a.get("advice_calls").is_some() || a.get("advice_per_matter").is_some() {
+            for key in ["advice_calls", "advice_per_matter"] {
+                if let Some(v) = a.get(key) {
+                    req[key] = v.clone();
+                }
+            }
         } else if !renewal && req["level"] != 0 {
-            req["advice_calls"] = json!(4);
+            req["advice_per_matter"] = json!(true);
         }
         if req["level"] != 3 && a.get("delegation").is_some() {
             return invalid("unexpected_delegation");

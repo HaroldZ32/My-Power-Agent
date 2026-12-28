@@ -330,7 +330,16 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         });
     }
     let mandate = &e["coordination"]["mandate"];
-    if mandate.is_object() {
+    if mandate["advice_per_matter"] == true {
+        lines.push(format!(
+            "{} {}",
+            tr(
+                "Paid advice for this request · term total",
+                "按事项咨询 · 任内已用"
+            ),
+            mandate["call"]
+        ));
+    } else if mandate.is_object() {
         lines.push(format!(
             "{} {}/{}",
             tr("Term advice calls", "任内咨询已用"),
