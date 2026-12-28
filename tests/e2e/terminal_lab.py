@@ -17,10 +17,13 @@ class Terminal:
 
     @contextlib.contextmanager
     def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None, bins=BINS,
-             pane_env=()):
+             pane_env=(), *, clear_language=False, wrapper=()):
+        """Pass lang=None to exercise the program's own language selection."""
         self.lang = lang
+        environment = ["-u", "MPA_LANG"] if clear_language else []
         self.run("new-session", "-d", "-x", str(width), "-y", str(height),
-                 *(["env", *pane_env] if pane_env else []), str(bins / "mpa"), "--lang", lang,
+                 *wrapper, "env", *environment, *pane_env, str(bins / "mpa"),
+                 *(["--lang", lang] if lang is not None else []),
                  *(["--legacy"] if legacy else []), *args)
         try:
             title = "对话" if lang == "zh" else "Chat" if width < 43 else "Conversation"

@@ -21,10 +21,10 @@ pub fn contrast(a: Color, b: Color) -> Option<f64> {
     Some((x.max(y) + 0.05) / (x.min(y) + 0.05))
 }
 
+use crate::cli_common::{preference_dir, write_preference};
 use ratatui::{buffer::Buffer, style::Modifier};
 use std::{
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -58,15 +58,7 @@ impl Theme {
     }
 
     fn path() -> Option<PathBuf> {
-        let root = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                env::var_os("HOME")
-                    .map(|p| PathBuf::from(p).join(".config"))
-                    .filter(|p| p.is_absolute())
-            })?;
-        Some(root.join("mpa/theme"))
+        Some(preference_dir()?.join("theme"))
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -82,15 +74,7 @@ impl Theme {
     }
 
     fn write(self, path: &Path) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("missing configuration directory"))?;
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        writeln!(tmp, "{}", self.name())?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
-        Ok(())
+        write_preference(path, self.name())
     }
 
     pub fn save(self) -> io::Result<()> {

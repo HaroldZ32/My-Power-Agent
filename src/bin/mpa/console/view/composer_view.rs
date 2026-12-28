@@ -323,11 +323,15 @@ impl App {
             } else {
                 "/"
             };
-            let title = format!(
-                "{sign}{}  ·  {}",
-                menu.query,
+            let hits = menu.matches();
+            let hint = if matches!(hits.get(menu.selected), Some((_, composer::Choice::Exit)))
+                && !self.exit_selected(menu)
+            {
+                tr("Tab then Enter to quit", "Tab 选择后回车退出")
+            } else {
                 tr("↑↓ Enter  Esc Cancel", "↑↓ 回车 Esc 取消")
-            );
+            };
+            let title = format!("{sign}{}  ·  {hint}", menu.query);
             // Clear resets both colors, including the foreground inherited
             // from the page. Paint ordinary rows and the empty state too.
             let border = panel(&title, ACCENT).bg(INK).fg(Color::Rgb(235, 241, 248));
@@ -337,7 +341,6 @@ impl App {
                 Rect::new(popup.x, popup.y, popup.width, 1),
                 pointer::Target::Close,
             );
-            let hits = menu.matches();
             if hits.is_empty() {
                 f.render_widget(
                     Paragraph::new(tr("No match · Esc to return", "无匹配项，按 Esc 返回"))

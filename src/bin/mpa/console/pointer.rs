@@ -286,6 +286,7 @@ impl App {
             match z.target {
                 Menu(i, label) if menu.matches().get(i).is_some_and(|item| item.0 == label) => {
                     menu.selected = i;
+                    self.composer.selected_command = true;
                     return self.menu_key(KeyCode::Enter);
                 }
                 Close => return self.menu_key(KeyCode::Esc),
@@ -386,6 +387,30 @@ mod tests {
         ] {
             assert_eq!(insertion(value, 4, row, x), expected.len())
         }
+    }
+
+    #[test]
+    fn clicking_a_visible_quit_row_is_an_explicit_selection() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..App::default()
+        };
+        app.pointer.enabled = true;
+        app.search(false);
+        app.paste("exi");
+        let menu = app.composer.menu.as_ref().unwrap();
+        let label = menu.matches()[0].0.clone();
+        assert!(label.starts_with("/exit "));
+        app.pointer
+            .add(Rect::new(3, 2, 10, 1), Target::Menu(0, label));
+        assert!(app
+            .mouse(button(MouseEventKind::Down(MouseButton::Left)))
+            .is_none());
+        assert!(!app.quit);
+        assert!(app
+            .mouse(button(MouseEventKind::Up(MouseButton::Left)))
+            .is_none());
+        assert!(app.quit);
     }
     #[test]
     fn a_click_cannot_move_between_revisions_or_survive_a_resize() {
