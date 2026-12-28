@@ -187,6 +187,55 @@ def attempt(lab):
         return dict(rows[0])
 
 
+def dependency_experiment():
+    """A sleeping root holds no execution seat and wakes on acceptance."""
+    with tempfile.TemporaryDirectory(prefix="waiting-run-") as folder, ExitStack() as stack:
+        lab = Lab(Path(folder))
+        api = lab.account(stack, "reader", "8167", "pi")
+        api.RequestHandlerClass = RunTools
+        api.required, api.stop = "project_work", threading.Event()
+
+        def reply(api, request, turns):
+            if len(turns) == 1:
+                return "project_work", dict(action="read")
+            assert len(turns) == 2 and "assigned_order" in str(turns[-1])
+            return dict(action="submit", evidence="Verified the assigned source.")
+
+        def submitted(order):
+            return lab.until(lab.board, lambda b: not b["active_runs"] and any(
+                o["id"] == order and o["state"] == "SUBMITTED" for o in b["orders"]), timeout=40)
+
+        api.script = reply
+        first = start_run(lab, stack, api)["id"]
+        submitted(first)
+        create = dict(action="create", scope="read", acceptance="Check source", work_kind="read_only",
+                      dispatch_intent="execute")
+        waiting = lab.write(outcome="Depends on accepted source", depends_on=[first], **create)["id"]
+        side = lab.write(outcome="Independent check", **create)["id"]
+        submitted(side)
+        before = api.posts
+        api.process.terminate()
+        api.process.wait(15)
+        stack.enter_context(lab.serve())
+        board = lab.board()
+        item, = [o for o in board["orders"] if o["id"] == waiting]
+        assert not board["active_runs"] and f"dependency:{first}" in item["blockers"]
+        assert api.posts == before and not lab.work(action="run.history", order_id=waiting)["items"]
+        lab.write(action="accept", id=first, note="Reviewed and accepted the source")
+        submitted(waiting)
+        rows = lab.work(action="run.history")["items"]
+        assert [row["order_id"] for row in rows] == [first, side, waiting]
+        assert all(r["attempt"]["state"] == "completed" and r["owner"] == api.owner for r in rows)
+        assert api.posts == 9 and not api.error, (api.posts, api.error)
+        path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM order_dispatch").fetchone() == (3,)
+            assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
+        print(json.dumps(dict(mode="dependency", requests=api.posts, blocked_runs=0,
+                              independent_completions=1, resumed_runs=1)), flush=True)
+        return api.posts, [[r["started_ms"] * 1_000_000, r["ended_ms"] * 1_000_000] for r in rows]
+
+
 def experiment(mode):
     with tempfile.TemporaryDirectory(prefix="mpa-run-") as folder, ExitStack() as stack:
         lab = Lab(Path(folder))
@@ -283,5 +332,13 @@ if __name__ == "__main__":
         modes = ["stream", "lookup", "exit", "limit"] if args.case == "V21" else ["crash"]
         with ThreadPoolExecutor(len(modes)) as pool:
             results = list(pool.map(experiment, modes))
-        print("AUTONOMY " + json.dumps(dict(user_actions=len(modes), roots=len(modes), runs=len(modes),
-            approvals=0, dispatches=len(modes), model_requests=sum(n for n, _ in results), intervals=[span for _, span in results])), flush=True)
+        posts = sum(n for n, _ in results)
+        intervals = [span for _, span in results]
+        actions = len(modes)
+        if args.case == "V21":
+            dependency_posts, dependency_intervals = dependency_experiment()
+            posts += dependency_posts
+            intervals.extend(dependency_intervals)
+            actions += 4  # three assignments and the explicit upstream acceptance
+        print("AUTONOMY " + json.dumps(dict(user_actions=actions, roots=len(intervals), runs=len(intervals),
+            approvals=0, dispatches=len(intervals), model_requests=posts, intervals=intervals)), flush=True)
