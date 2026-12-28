@@ -185,11 +185,55 @@ def direct(lab):
               dict(approvals=1, manager_calls=0, drafts=1, starts=done["starts"]), flush=True)
 
 
+def order(lab):
+    with ExitStack() as stack:
+        manager, api = initial(lab, stack)
+        lab.api("director", action="dismiss", epoch=1)
+
+        def script(api, messages, names):
+            data = model_input(messages)
+            if data["user"] == USER:
+                if (data.get("continuation") or {}).get("confirmed"):
+                    return "REGISTERED"
+                return "chat_goal", dict(project="a", action="create", dispatch="register", **DATE)
+            if data.get("order_receipt"):
+                result = data["order_receipt"]
+                assert result["request"] == api.source and result["order_id"] == api.goal
+                assert result["status"] != "DRAFT"
+                return "ORDER-CHANGED"
+            return "chat_follow", dict(action="status", request=api.source, wait_for_change=True)
+
+        api.script = script
+        send(lab, USER)
+        wait(lab, "waiting")
+        request, = turns(lab)["pending"]
+        api.source = request["id"]
+        lab.api("secretary", action="personal.decide", id=api.source, revision=request["revision"],
+                review_id=request["review_id"], decision="approve")
+        done = wait(lab, "done")
+        api.goal = done["business"]["result"]["goal"]
+        send(lab, "等 a 工单有新状态了就通知我。")
+        parked = wait(lab, "waiting")
+        assert parked["progress"]["wait"]["order"]["order_id"] == api.goal
+        assert parked["starts"] == 1 and not turns(lab)["pending"]
+        before = api.posts
+        restart(lab, stack, api)
+        lab.write(action="create", scope="other", acceptance="other", outcome="Unrelated work")
+        assert wait(lab, "waiting")["starts"] == 1 and api.posts == before
+        lab.write(action="publish", id=api.goal)
+        done = wait(lab, "done", timeout=25)
+        assert done["answer"] == "ORDER-CHANGED" and done["starts"] == 2
+        assert api.posts == before + 1 and not manager.checked
+        assert not lab.board()["automatic"]
+        print("V5 order wait, restart, unrelated work ignored, one event-driven continuation",
+              dict(parked_posts=0, resumed_posts=1, starts=done["starts"]), flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("case", choices=["loop", "consult", "direct", "all"], nargs="?", default="all")
+    parser.add_argument("case", choices=["loop", "consult", "direct", "order", "all"], nargs="?", default="all")
     args = parser.parse_args()
-    for case in (loop, direct, consult):
+    for case in (loop, direct, consult, order):
         if args.case in ("all", case.__name__):
             with tempfile.TemporaryDirectory(prefix="mpa-m71-") as root:
                 lab = Lab(Path(root))
