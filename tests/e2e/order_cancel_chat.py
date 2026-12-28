@@ -21,6 +21,11 @@ from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
+def order_title(idx, ids):
+    # A title ending in another order's ID must still select this order.
+    return f"PARITY-ORD-03 · {ids[0]}" if idx == 3 else f"PARITY-ORD-{idx:02d}"
+
+
 def run_manual_control():
     """Control workspace: cancel order #2 via manual user-0 control plane."""
     with tempfile.TemporaryDirectory(prefix="mpa-c2-manual-") as root:
@@ -36,7 +41,7 @@ def run_manual_control():
                 res = lab.write(
                     "alpha",
                     action="create",
-                    outcome=f"PARITY-ORD-{idx:02d}",
+                    outcome=order_title(idx, ids),
                     scope=f"scope-{idx}",
                     acceptance=f"acc-{idx}",
                 )
@@ -84,9 +89,9 @@ def run():
                 if obs["mode"] == "parity_refuse":
                     if not tool_msgs and not cont:
                         return "chat_order", dict(
-                            action="cancel", project="alpha", order="PARITY-ORD-01"
+                            action="cancel", project="alpha", order=order_title(3, alpha_ids)
                         )
-                    return "用户已拒绝取消第一张工单。"
+                    return "用户已拒绝取消第三张工单。"
 
                 if obs["mode"] == "parity_cancel_second":
                     if not tool_msgs and not cont:
@@ -212,7 +217,7 @@ def run():
                 res = lab.write(
                     "alpha",
                     action="create",
-                    outcome=f"PARITY-ORD-{idx:02d}",
+                    outcome=order_title(idx, alpha_ids),
                     scope=f"scope-{idx}",
                     acceptance=f"acc-{idx}",
                 )
@@ -248,10 +253,11 @@ def run():
                 tty.keys("2", "Enter")
                 tty.wait("已核实 alpha 的 3 张排队工单", absent=("正在回复",), timeout=25)
 
-                # 2. Propose cancelling PARITY-ORD-01 and reject ("n") -> 0 changes
+                # 2. Propose cancelling PARITY-ORD-03 and reject ("n") -> 0 changes
                 obs["mode"] = "parity_refuse"
-                say(tty, "取消 alpha 第一张工单")
-                tty.wait("取消工单", also=("PARITY-ORD-01", "拒绝"), timeout=25)
+                say(tty, f"取消 alpha 工单 {order_title(3, alpha_ids)}")
+                tty.wait("取消工单", also=("PARITY-ORD-03", "拒绝"), timeout=25)
+                assert turns(lab)["pending"][0]["effect"]["work_order"]["id"] == alpha_ids[2]
                 tty.keys("n")
                 tty.wait("已拒绝", timeout=15)
                 assert [o["state"] for o in lab.board("alpha")["orders"]] == [
