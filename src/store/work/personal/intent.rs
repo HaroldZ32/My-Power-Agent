@@ -1232,12 +1232,25 @@ const PUBLICATION_HOLDS: &[&str] = &[
 ];
 
 fn text_holds_publish(lower: &str) -> bool {
-    has_any(lower, PUBLICATION_HOLDS)
+    has_any(lower, PUBLICATION_HOLDS) || split_clauses(lower).iter().any(|c| publication_limit(c))
 }
 
 fn local_only(subject: &str) -> bool {
+    let subject = subject.trim_end_matches('.').trim();
+    let request = subject
+        .strip_prefix("我们")
+        .or_else(|| subject.strip_prefix('我'))
+        .unwrap_or(subject);
+    if let Some(need) = request.strip_prefix(['只', '仅']) {
+        if ["需要", "需", "要"]
+            .iter()
+            .any(|verb| matches!(need.strip_prefix(verb), Some("本地结果" | "本地成果")))
+        {
+            return true;
+        }
+    }
     matches!(
-        subject.trim_end_matches('.').trim(),
+        subject,
         "只在本地做"
             | "只在本地执行"
             | "只在本地修改"
@@ -1249,7 +1262,22 @@ fn local_only(subject: &str) -> bool {
 }
 
 fn publication_limit(subject: &str) -> bool {
-    PUBLICATION_HOLDS.contains(&subject.trim_end_matches('.').trim())
+    let subject = subject.trim_end_matches('.').trim();
+    if PUBLICATION_HOLDS.contains(&subject) {
+        return true;
+    }
+    // One negation can govern two coordinated operations. Require both
+    // objects to be publication operations, without a path or draft name.
+    let subject = subject.strip_prefix('先').unwrap_or(subject);
+    let Some(actions) = ["不要", "别", "不", "禁止"]
+        .iter()
+        .find_map(|prefix| subject.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    actions
+        .split_once(['或', '和', '及', '、'])
+        .is_some_and(|(a, b)| matches!((a.trim(), b.trim()), ("推送", "发布") | ("发布", "推送")))
 }
 
 // Require a whole restriction. A named draft or order is a different object,

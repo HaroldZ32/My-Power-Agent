@@ -839,9 +839,35 @@ pub(in crate::store::work::personal) fn report_instruction(turn: &Value) -> bool
     })
 }
 
-/// An explicit local-only delivery can forbid publishing the result without
-/// forbidding work. Check the selected team's evidence and the original
-/// instruction. Publications themselves always keep the original block.
+// A request to preserve a specific existing call is a compatibility
+// constraint. A file, project or unqualified stop must retain its hold.
+fn preserves_call(clause: &str) -> bool {
+    let Some(subject) = ["不要动", "别动", "不要改", "别改"]
+        .iter()
+        .find_map(|end| clause.strip_suffix(end))
+    else {
+        return false;
+    };
+    let Some(call) = ["已有", "现有", "原有", "原来", "既有"]
+        .iter()
+        .find_map(|prefix| subject.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    let call = call.strip_prefix('的').unwrap_or(call).trim();
+    let Some((name, args)) = call.strip_suffix(')').and_then(|s| s.split_once('(')) else {
+        return false;
+    };
+    let identifier = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    name.split('.').all(identifier) && (args.trim().is_empty() || identifier(args.trim()))
+}
+
+/// For a scoped assignment, distinguish local delivery and compatibility
+/// constraints from a stop. This only affects the check for a new goal.
+/// The team still receives the unmodified evidence and all its constraints.
 pub(super) fn proposal_block(turn: &Value, creating_goal: bool) -> Option<TurnDisposition> {
     let block = check_turn_allows_write_proposal(turn)?;
     if !creating_goal
@@ -869,21 +895,22 @@ pub(super) fn proposal_block(turn: &Value, creating_goal: bool) -> Option<TurnDi
         )
         .collect::<Vec<_>>();
     let paired = |local: &str, limit: &str| local_only(local) && publication_limit(limit);
-    if !context
-        .windows(2)
-        .any(|p| paired(&p[0], &p[1]) || paired(&p[1], &p[0]))
-    {
-        return Some(block);
-    }
-
     // A separate reservation, a discussion, or a quote must still be honored.
     let (outside, quoted) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
     let mut clauses = split_clauses(&outside);
-    let Some(index) = clauses.iter().position(|c| publication_limit(c)) else {
-        return Some(block);
-    };
-    clauses.remove(index);
-    if !quoted.is_empty()
+    let original = clauses.len();
+    if let Some(index) = clauses.iter().position(|c| publication_limit(c)) {
+        if !context
+            .windows(2)
+            .any(|p| paired(&p[0], &p[1]) || paired(&p[1], &p[0]))
+        {
+            return Some(block);
+        }
+        clauses.remove(index);
+    }
+    clauses.retain(|c| !preserves_call(c));
+    if clauses.len() == original
+        || !quoted.is_empty()
         || text_holds_run(&outside.to_lowercase())
         || clauses.iter().any(|c| clause_has_explicit_hold(c))
         || !clauses
