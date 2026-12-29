@@ -34,7 +34,7 @@
 <a id="scheduling"></a>
 ## 二、执行、授权与调度
 
-依据[项目控制](../src/store/work.rs#L965)、[目标授权](../src/store/work/grants/api.rs#L240)与[范围裁决和重试](../src/store/work.rs#L1686)。
+依据[项目控制](../src/store/work.rs#L965)、[目标授权](https://github.com/HaroldZ32/My-Power-Agent/blob/b2fdb5a4cef6cf8cd17349903754ff63919b05e1/src/store/work/grants/api.rs#L240)与[范围裁决和重试](../src/store/work.rs#L1686)。
 
 | 编号 | 操作 | 基线 | 任务 | 首页应能完成的验收 |
 |---|---|---|---|---|

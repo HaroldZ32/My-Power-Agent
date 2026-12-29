@@ -8,6 +8,8 @@ Connect a trusted project, assign a Leader and configure the team’s hosts and 
 
 The Manager dispatches tasks within their authority. Otherwise the Secretary contacts the Leader directly. A temporarily offline dispatcher retains the assignment. You can address the Leader or specify an existing member. Assigning work leaves appointments intact. For personnel or permission changes, check who proposed the change, who forwarded it and exactly what would change.
 
+To review work before dispatch, include “Send it to me for my approval first.” To save a draft, ask to register the goal without starting work. While the Manager is working, use `Ctrl+O` to inspect progress, keep the consultation running in the background or stop it. On a review card, check the proposed effects before approving the current revision. Changes require a fresh review.
+
 You can keep chatting after dispatch. The Leader inspects the project, plans the work and defines the checks and write scope. Members can hold a technical meeting or request independent verification. A read-only assignment remains read-only. Writes stay within the permitted area of an isolated workspace.
 
 | Record | Meaning | What you can do |
@@ -32,6 +34,8 @@ mpa -p app start
 ```
 
 Use the ID from the receipt. `--hold` defers one order. In Home you can also ask to queue a task for later. `stop` pauses new project claims while existing work can finish. `start` lifts the project pause. Individual holds, drafts, historical safeguards and dependencies stay in force. Resolve missing appointments, unavailable hosts, dependencies and verifier conflicts on the affected order.
+
+The schedule treats a paused project or held order as a normal wait. Only you can lift the corresponding hold. To request changes, select the original submitted order. The team resumes on that order and the earlier report no longer asks for acceptance.
 
 ## Upgrades
 

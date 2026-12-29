@@ -1,6 +1,6 @@
 # MPA 路线图 · M72–M78　交办一次，团队自主完成
 
-**拟议，尚未实施。** 基线为 M71 合入后的 `develop`（`9eea83d`）。[实施计划](plan-m72-m78.zh-CN.md) · [并行开发](plan-m72-m78.zh-CN.md#parallel) · [联合验收](plan-m72-m78.zh-CN.md#verification) · [上一轮记录](acceptance-m71.zh-CN.md)
+**M72–M78 的用户目标。** [联合验收记录](acceptance-m72-m78.zh-CN.md)列出各项实测结果。 基线为 M71 合入后的 `develop`（`9eea83d`）。[实施计划](plan-m72-m78.zh-CN.md) · [并行开发](plan-m72-m78.zh-CN.md#parallel) · [联合验收](plan-m72-m78.zh-CN.md#verification) · [上一轮记录](acceptance-m71.zh-CN.md)
 
 **用户把一件事交给团队，团队就应当开始做。** 秘书交接后结束本轮。总经理负责调度，项目负责人负责计划和交付。团队自行解决过程中出现的问题，系统在有结果或确实需要用户决定时通知秘书。
 

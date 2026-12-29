@@ -20,7 +20,7 @@
 
 **M71**　[按任务进展防卡死，异常后自动接续](plan-m71.zh-CN.md) · [首页演示](plan-m71.zh-CN.md#start) · [权限与费用](plan-m71.zh-CN.md#access) · [验收矩阵](plan-m71.zh-CN.md#verification) · [联合验收记录](acceptance-m71.zh-CN.md)。
 
-**M72–M78（拟议）**　[交办一次，团队自主完成](roadmap-m72-m78.zh-CN.md) · [实施计划](plan-m72-m78.zh-CN.md) · [并行开发与合入顺序](plan-m72-m78.zh-CN.md#parallel) · [验收矩阵](plan-m72-m78.zh-CN.md#verification)。
+**M72–M78**　[交办一次，团队自主完成](roadmap-m72-m78.zh-CN.md) · [实施计划](plan-m72-m78.zh-CN.md) · [并行开发与合入顺序](plan-m72-m78.zh-CN.md#parallel) · [验收矩阵](plan-m72-m78.zh-CN.md#verification) · [联合验收记录](acceptance-m72-m78.zh-CN.md) · [交办、暂停与恢复](autonomous-work.zh-CN.md)。
 
 **远期方向**　[通用项目、非代码成果与分布式执行节点](roadmap-long-term.zh-CN.md)。
 

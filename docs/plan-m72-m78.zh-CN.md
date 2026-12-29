@@ -1,6 +1,6 @@
 # MPA 实施计划 · M72–M78　自主调度、执行与结果通知
 
-**拟议，全部待实施。** 以 `develop` 的 `9eea83d`、[M71 验收记录](acceptance-m71.zh-CN.md)和最低状态库写入版本 55 为对照。本轮不指定发布日期或发行版本。文中的新字段、脚本和报告为交付要求，不能当作已经存在的能力。
+**实施与验收基线。** 进度见[联合验收记录](acceptance-m72-m78.zh-CN.md)。 以 `develop` 的 `9eea83d`、[M71 验收记录](acceptance-m71.zh-CN.md)和最低状态库写入版本 55 为对照。本轮不指定发布日期或发行版本。文中的新字段、脚本和报告为交付要求，不能当作已经存在的能力。
 
 [路线图](roadmap-m72-m78.zh-CN.md) · [需求对照](#scope) · [共享约定](#contract) · [删除清单](#retire) · [并行开发](#parallel) · [任务](#work) · [升级](#migration) · [验收矩阵](#verification) · [交付证据](#release)
 
@@ -56,7 +56,7 @@
 |---|---|---|
 | M73 [总经理任命](../src/store/work/director.rs)与[代办](../src/store/work/personal/requests/plans/manager.rs) | `advice_calls`、`advice_used`、`advice_per_matter`、同轮只能自动办一项、L3 问题次数、强制填写任期截止日 | 按当前身份、职责、项目和关系核权。支持长期任职，保留用户明确指定的任期和撤职。跨项目问题逐个绑定事实 |
 | M73 [补员](../src/store/work/secretary/staffing/delegate.rs)与[选型](../src/store/work/secretary/staffing/recommend.rs) | 补员调用数、可用名额及默认时间窗、实例报价、币种与单价上限、未报价拒选 | 缺几人是业务事实。协调现有成员不需额度，产生新任职时走具体人事决定。真实账号、宿主和模型可用性仍校验 |
-| M73 [个人对话](../src/store/work/personal/budget.rs)、[私信](../src/store/work/direct/dialogue.rs)与[工作台](../src/bin/mpa/console/understanding.rs) | `/budget`、付费追问开关、非秘书 24 次工具及 8 次决定等工作量上限、工作台 15 分钟或 20 轮的工作量限制、按次数分配的自动回复 | 收发对象、可读数据、是否允许回复和撤权独立保留。无权读取就拒绝。防止自动回复相互触发，忙时公平排队 |
+| M73 [个人对话](https://github.com/HaroldZ32/My-Power-Agent/blob/9eea83d6adfa1e5710e3ef0aaa9cf7c97a3742a2/src/store/work/personal/budget.rs)、[私信](../src/store/work/direct/dialogue.rs)与[工作台](../src/bin/mpa/console/understanding.rs) | `/budget`、付费追问开关、非秘书 24 次工具及 8 次决定等工作量上限、工作台 15 分钟或 20 轮的工作量限制、按次数分配的自动回复 | 收发对象、可读数据、是否允许回复和撤权独立保留。无权读取就拒绝。防止自动回复相互触发，忙时公平排队 |
 | M74 [根单](../src/store/work/personal/requests/plans/goal.rs)与[授权](../src/store/work/grants.rs) | `/run` 二次核准、12 次和 60 分钟、每项目仅一个目标可执行、会议和子单扣次、单次失败注销整份授权 | 活跃工程中新交办按项自动执行。保留只读、明确暂停、范围和依赖。一次失败由对应负责人处理 |
 | M74 [队列](../src/store/work.rs)、[助手](../src/store/work/continuation.rs)与[常驻子会话](../src/store.rs) | 历史累计 1024 单后拒接、助手默认 0 且最多 2 次、常驻子会话排队加运行满 8 个即拒绝、每批操作数成为整项上限 | 分页、归档、分批接续、按实际资源排队。只读助手不得成为独立验收人。保留职责边界和防递归自派 |
 | M75 [会议策略](../src/store/work/meetings.rs)与[执行](../src/store/work/meetings/execution.rs) | 3 轮、128 次、每轮 1800 秒与单次发言 120 秒硬停、每人发言占目标次数、技术会额外执行许可 | 依据议题是否解决推进。只读纪要、按需讨论、故障恢复和显式终止分别处理 |
@@ -222,7 +222,7 @@ flowchart LR
 | 现有入口 | 本轮保留与替换 |
 |---|---|
 | [秘书进展](../src/store/work/personal/tests/secretary_progress.rs)、[经理交接](../tests/e2e/manager_handoff.py) | 保留撤任、无权和回执未知。把「Manager 只能排队」「指定成员就绕过经理」「同条原话只能代办一次」换成 V01–V06、V09 的实际结果 |
-| [单目标执行](../tests/work_queue/grants.rs)、[对话预算](../tests/e2e/chat_budget.py)、[工单队列](../tests/work_queue.rs) | 用旧限额制作迁移夹具。新版断言越过旧量级仍能提交。保留停止、范围、同人互斥。并发对照必须使用不同执行人和实际重叠的时间区间 |
+| [单目标执行](https://github.com/HaroldZ32/My-Power-Agent/blob/9eea83d6adfa1e5710e3ef0aaa9cf7c97a3742a2/tests/work_queue/grants.rs)、[对话预算](../tests/e2e/chat_budget.py)、[工单队列](../tests/work_queue.rs) | 用旧限额制作迁移夹具。新版断言越过旧量级仍能提交。保留停止、范围、同人互斥。并发对照必须使用不同执行人和实际重叠的时间区间 |
 | [需求会议](../tests/work_queue/meetings.rs)、[会议回环](../tests/e2e/model_meeting.py) | 保留名册、阶段、签名身份、归档与异常恢复。增加全程没有用户参加、跨旧上限和单议题请示的对照 |
 | [恢复](../tests/e2e/matter_recovery.py)、[静默](../tests/e2e/matter_silence.py)、[宿主](../tests/orchestrator_runtime.rs) | 将「首次变化续答、到期不报」改为按提交事件通知。区分真实宿主、回环模型、人工注入的迟到回执。保留真实时间的长静默与中断实验 |
 | [终端夹具](../tests/e2e/terminal_lab.py)、[首页](../tests/e2e/home_chat.py) | 现有夹具固定传 `--lang`，增加省略参数和清除语言环境覆盖的路径，验证真实退出、重新启动与双会话隔离 |
