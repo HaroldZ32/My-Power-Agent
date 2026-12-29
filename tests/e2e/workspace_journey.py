@@ -315,22 +315,28 @@ def exercise(lab, api):
             lab.write(project, action="leader", agent="8911")
         lab.write(action="join", harness="pi", agent="8912")
 
-        # Generate a real, identity-bound Run through Pi and the local fixture.
+        # Dispatch this order without toggling the project. An explicit
+        # project stop would take precedence over the dependency below.
+        protocol = lab.board()["dispatch_protocol"]
+        assert protocol == "order.dispatch.v1"
+
         def goal(title, project="a", **fields):
-            return lab.write(project, action="create", outcome=title, scope="docs",
+            return lab.write(project, action="create", dispatch_protocol=protocol, outcome=title, scope="docs",
                              acceptance="Reviewer verified", **fields)["id"]
 
         proof = goal("Baseline review")
-        lab.write(action="automatic", on=True)
-        lab.until(lab.board, lambda b: any(o["id"] == proof and o["state"] == "SUBMITTED" for o in b["orders"]))
-        lab.write(action="automatic", on=False)
+        lab.until(lab.board, lambda b: not b["active_runs"] and any(
+            o["id"] == proof and o["state"] == "SUBMITTED" for o in b["orders"]))
         lab.write(action="accept", id=proof, note="Reviewed")
         assert api.checked == 1 and not api.error
         calls = api.posts
         pending = goal("Approve policy", approval=True)
         waiting = goal("Test release", depends_on=[pending])
-        unrelated = goal("Separate work in b", project="b")
+        unrelated = goal("Separate work in b", project="b", dispatch_intent="queued")
         a, b = lab.board("a"), lab.board("b")
+        assert all(not board["automatic"] and not board["stopped"] for board in (a, b))
+        assert all(o["dispatch_intent"] == "execute" for o in a["orders"])
+        assert b["orders"][0]["dispatch_blocker"] == "queued"
         scope = dict(project="a", instance=a["instance"])
         other = dict(project="b", instance=b["instance"])
 
@@ -423,8 +429,8 @@ def exercise(lab, api):
         lab.request("secretary", dict(ask, agent_id="8911", identity=namesake["identity"]), code=409)
         lab.request("secretary", dict(ask, order_id=unrelated), code=404)
         lab.request("secretary", dict(question, links=[dict(view="approve")]), code=400)
-        # Project b only has automatic scheduling turned off. That counts as
-        # a blocker in its group but does not require the operator's attention.
+        # The queued order in b counts as blocked in its group but does
+        # not require the operator's attention.
         aside = lab.api("secretary", action="work.answer", topic="attention", group_id="ungrouped", **other)
         assert aside["lines"][0]["blocked"] == 1
         assert not any(v["view"] == "order" for v in aside["links"])
