@@ -125,9 +125,12 @@ impl App {
                         tr("Private message…", "一对一消息…")
                     }
                 } else if self.nav.focus.is_object() {
-                    tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
+                    tr("Ctrl+K · Progress and blockers", "Ctrl+K · 查看进度和阻塞")
                 } else {
-                    tr("Try “status” or /help", "试试「进度怎么样？」或 /help")
+                    tr(
+                        "Write a message or open Ctrl+K",
+                        "撰写消息或按 Ctrl+K 打开菜单",
+                    )
                 })
                 .fg(MUTED),
                 inside,

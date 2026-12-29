@@ -339,6 +339,28 @@ impl App {
                 .is_some_and(|scope| *scope == self.scope())
     }
 
+    pub(super) fn suggestion_choices(&self) -> Vec<(String, composer::Choice)> {
+        let Some((scope, choices)) = &self.composer.consent.suggestions else {
+            return vec![];
+        };
+        if !self.dialogue_permitted() || *scope != self.scope() {
+            return vec![];
+        }
+        choices
+            .iter()
+            .map(|choice| {
+                (
+                    format!(
+                        "{} · {}",
+                        tr("Insert suggestion", "插入建议"),
+                        view::visible(choice)
+                    ),
+                    composer::Choice::Suggestion(choice.clone()),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn remember_suggestions(&mut self, reply: &Value) {
         self.composer
             .consent
@@ -431,18 +453,33 @@ impl App {
         send: bool,
     ) -> Result<()> {
         if !send {
-            if let Some((_, prior)) = &self.inquiry {
+            if let Some((_, prior)) = &self.composer.draft.inquiry {
                 if prior["sent"] == true {
+                    if prior["project"] != self.project
+                        || prior["expected_instance"] != self.data["board"]["instance"]
+                    {
+                        return Err("inquiry_review_changed".into());
+                    }
                     let receipt = client
                         .secretary(json!({"action":"receipt","request_id":prior["request_id"]}))
-                        .await?;
+                        .await;
+                    if matches!(&receipt,Err(e) if e.starts_with("HTTP 404: unknown_secretary_request"))
+                    {
+                        self.composer.draft.inquiry = None;
+                        return Err(tr(
+                            "No receipt found. Review a new inquiry before sending.",
+                            "未找到原回执。请重新核对代问内容后发送。",
+                        )
+                        .into());
+                    }
+                    let receipt = receipt?;
                     if receipt["request_id"] != prior["request_id"]
                         || receipt["project"] != prior["project"]
                         || receipt["instance"] != prior["expected_instance"]
                     {
                         return Err("inquiry_review_changed".into());
                     }
-                    self.inquiry = None;
+                    self.composer.draft.inquiry = None;
                     self.notice = text(&receipt["summary"]).into();
                     return Ok(());
                 }
@@ -483,11 +520,16 @@ impl App {
             request["action"] = json!("inquiry.send");
             request["confirm"] = json!(true);
             request["review_id"] = view["review_id"].clone();
-            self.inquiry = Some((preview.clone(), request));
+            self.composer.draft.inquiry = Some((preview.clone(), request));
             self.dialog = Some(Dialog::Confirm(Op::Inquiry(true), preview));
             return Ok(());
         }
-        let (old, request) = self.inquiry.as_mut().ok_or("inquiry_review_changed")?;
+        let (old, request) = self
+            .composer
+            .draft
+            .inquiry
+            .as_mut()
+            .ok_or("inquiry_review_changed")?;
         if value != *old
             || request["project"] != self.project
             || request["expected_instance"] != self.data["board"]["instance"]
@@ -497,7 +539,7 @@ impl App {
         let outbound = request.clone();
         request["sent"] = json!(true);
         let result = client.secretary(outbound).await?;
-        self.inquiry = None;
+        self.composer.draft.inquiry = None;
         self.refresh().await?;
         self.notice = text(&result["summary"]).into();
         Ok(())
@@ -768,6 +810,29 @@ mod dialogue_tests {
             app.remember_suggestions(&json!({"request_id":calls}));
             assert!(app.pending_dialogue().is_none());
         }
+    }
+
+    #[test]
+    fn only_a_scoped_menu_pick_can_insert_a_suggestion() {
+        let mut app = configured();
+        app.approve_dialogue(&app.dialogue_consent()).unwrap();
+        app.remember_suggestions(&json!({"status":"done","authority_version":5,"instance":"v","suggestions":["opaque-a","opaque-b"]}));
+        assert!(app.composer.draft.editor.text.is_empty());
+        let options = app.suggestion_choices();
+        assert_eq!(options.len(), 2);
+        app.composer.menu = Some(composer::Search {
+            contacts: false,
+            mention: false,
+            query: String::new(),
+            selected: 1,
+            options,
+        });
+        assert!(app.menu_key(KeyCode::Enter).is_none());
+        assert_eq!(app.composer.draft.editor.text, "opaque-b");
+        app.room.status["version"] = json!(6);
+        assert!(app.suggestion_choices().is_empty());
+        app.local_only();
+        assert!(app.suggestion_choices().is_empty());
     }
 
     #[tokio::test]

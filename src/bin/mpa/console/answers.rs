@@ -366,7 +366,12 @@ impl App {
         add("progress", tr("Progress", "进度"), false);
         add("attention", tr("Blockers", "阻塞"), false);
         add("decisions", tr("My decisions", "待我处理"), false);
-        if !focused && !self.project.is_empty() {
+        if focused && self.can_track_focus() {
+            choices.push((
+                tr("Track this order", "跟踪本工单").into(),
+                composer::Choice::Perform(Op::BriefingPick(briefing::Pick::TrackFocus)),
+            ));
+        } else if !focused && !self.project.is_empty() {
             add(
                 "progress",
                 tr("All projects · Progress", "全部项目 · 进展"),
@@ -381,6 +386,7 @@ impl App {
             if self.capability("secretary.team.v1") {
                 add("team_count", tr("Team size", "团队人数"), false);
                 add("team_names", tr("Team names", "团队名单"), false);
+                add("team_load", tr("Team load", "团队负载"), false);
                 add("team_leader", tr("Team leader", "负责人"), false);
                 add("team_members", tr("Team members", "工程成员"), false);
             }

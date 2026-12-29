@@ -1255,8 +1255,12 @@ impl AdminClient {
             .await
     }
 
-    pub async fn secretary(&self, request: Value) -> Result<Value, String> {
-        let request = crate::secretary::intent::require_support(request);
+    pub async fn secretary(&self, mut request: Value) -> Result<Value, String> {
+        // Legacy sends always require the same protocol. Never infer a
+        // transport capability from a user's punctuation or body.
+        if request["action"] == "send" && request.get("requires").is_none() {
+            request["requires"] = json!("secretary.followups.v1");
+        }
         self.request_json(Method::POST, "/api/v1/secretary", Some(request))
             .await
     }
@@ -2017,6 +2021,36 @@ mod probe_tests {
             "/api/v1/director",
             &json!({"action":"inbox"})
         ));
+    }
+
+    #[tokio::test]
+    async fn legacy_capability_is_independent_of_input_and_never_added_to_structured_calls() {
+        use axum::{routing::post, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call.sock");
+        let socket = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = Router::new().route(
+            "/api/v1/secretary",
+            post(|Json(req): Json<Value>| async move { Json(req) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        for body in ["x", "x。y", "x\ny"] {
+            let reply = client
+                .secretary(json!({"action":"send","request_id":"k","text":body}))
+                .await
+                .unwrap();
+            assert_eq!(reply["text"], body);
+            assert_eq!(reply["requires"], "secretary.followups.v1");
+        }
+        for req in [
+            json!({"action":"send","request_id":"k","requires":"other"}),
+            json!({"action":"status"}),
+            json!({"action":"work.submit","request_id":"k"}),
+        ] {
+            assert_eq!(client.secretary(req.clone()).await.unwrap(), req);
+        }
+        server.abort();
     }
 
     #[tokio::test]

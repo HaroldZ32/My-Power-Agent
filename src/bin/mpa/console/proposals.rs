@@ -244,7 +244,7 @@ impl App {
             lines.push(format!(
                 "{} · {}",
                 reason(d),
-                tr("Type a change or cancel", "可直接修改或说“取消”")
+                tr("Ctrl+K · Draft controls", "Ctrl+K · 草案操作")
             ));
             for (i, choice) in items(&d["choices"]).iter().enumerate() {
                 lines.push(format!(
@@ -539,7 +539,10 @@ impl App {
                 } else {
                     if pick["draft_id"] != request["draft_id"]
                         || pick["revision"] != request["revision"]
-                        || !matches!(text(&pick["step"]), "defer" | "refresh" | "select")
+                        || !matches!(
+                            text(&pick["step"]),
+                            "defer" | "refresh" | "select" | "cancel"
+                        )
                     {
                         return Err("stale_draft_revision".into());
                     }

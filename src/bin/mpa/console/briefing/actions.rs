@@ -56,6 +56,14 @@ impl App {
         });
     }
 
+    pub(in crate::console) fn can_track_focus(&self) -> bool {
+        self.briefing.focus.as_ref().is_some_and(|(_, row)| {
+            row["kind"] == "order"
+                && row["category"] != "complete"
+                && row["current"]["version"].is_number()
+                && row["instance"] == self.data["board"]["instance"]
+        })
+    }
     fn review_briefing_tracking(&mut self, index: Option<usize>) -> Result<()> {
         let page = &self.briefing.page;
         let (id, row) = if let Some(i) = index {
@@ -63,20 +71,7 @@ impl App {
         } else if let Some((id, row)) = &self.briefing.focus {
             (id, row)
         } else {
-            let mut orders = items(&page["items"])
-                .iter()
-                .filter(|v| v["kind"] == "order" && v["category"] != "complete");
-            let single = orders
-                .next()
-                .filter(|_| orders.next().is_none())
-                .ok_or_else(|| {
-                    tr(
-                        "Pick one open order by number.",
-                        "请指定一件未结工单，例如「盯一下简报第1条」。",
-                    )
-                    .to_string()
-                })?;
-            (&page["id"], single)
+            return Err(stale());
         };
         if row["kind"] != "order"
             || row["category"] == "complete"
@@ -188,6 +183,7 @@ impl App {
                 Pick::Open(i) => Command::Item(i, true),
                 Pick::Detail(i) => Command::Item(i, false),
                 Pick::Track(i) => Command::Track(Some(i)),
+                Pick::TrackFocus => Command::Track(None),
                 Pick::Next => Command::Next,
                 Pick::Set(on) => Command::Set(on),
                 Pick::Later => return Ok(()),

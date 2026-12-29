@@ -231,7 +231,7 @@ fn team_queries_require_current_project_and_capability() {
         .as_array_mut()
         .unwrap()
         .push(json!("secretary.team.v1"));
-    assert_eq!(count(&app), 4);
+    assert_eq!(count(&app), 5);
     app.project.clear();
     assert_eq!(count(&app), 0);
 }

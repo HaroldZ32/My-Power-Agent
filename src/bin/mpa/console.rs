@@ -327,7 +327,6 @@ struct App {
     composer: composer::Composer,
     direct: direct::Mailbox,
     personal: personal::Thread,
-    inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     staffing: Option<staffing::Panel>,
     intake: Option<intake::Panel>,
@@ -485,6 +484,16 @@ impl App {
             Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
+            }
+            Op::Inquiry(false)
+                if self
+                    .composer
+                    .draft
+                    .inquiry
+                    .as_ref()
+                    .is_some_and(|(_, prior)| prior["sent"] == true) =>
+            {
+                return Some((op, String::new()))
             }
             Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(),
@@ -906,12 +915,7 @@ impl App {
         match op {
             Op::Respond(subject) => return self.respond(&client, subject, &value).await,
             Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
-            Op::WorkQuestion => {
-                let raw = self.composer.draft.editor.text.trim().to_owned();
-                self.query_work(&client, &value).await?;
-                self.composer.draft.sent(Action::Write, &raw);
-                return Ok(());
-            }
+            Op::WorkQuestion => return self.query_work(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,

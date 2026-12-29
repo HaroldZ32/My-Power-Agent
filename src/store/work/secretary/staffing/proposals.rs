@@ -403,7 +403,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     match step {
         "current" => {}
         "list" => allowed.push("offset"),
-        "defer" | "refresh" => allowed.extend(["request_id", "draft_id", "revision"]),
+        "defer" | "refresh" | "cancel" => allowed.extend(["request_id", "draft_id", "revision"]),
         "select" => allowed.extend([
             "request_id",
             "draft_id",
@@ -484,7 +484,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     let continuing = active(&d);
     let scoped = continuing
-        || matches!(step, "apply" | "refresh")
+        || matches!(step, "apply" | "refresh" | "cancel")
         || input.get("draft_id").is_some()
         || input.get("revision").is_some();
     if scoped
@@ -535,16 +535,18 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         d = deferred::selected(tx, &uid, input)?;
     }
     let continuing = active(&d);
-    let refreshing = matches!(step, "select" | "refresh");
-    let raw = if refreshing {
+    let control = matches!(step, "select" | "refresh" | "cancel");
+    let raw = if control {
         ""
     } else {
         field(input, "text")?.trim()
     };
-    if !refreshing && (raw.len() > 4096 || raw.is_empty()) {
+    if !control && (raw.len() > 4096 || raw.is_empty()) {
         return invalid("invalid_utterance");
     }
-    let turn = if refreshing {
+    let turn = if step == "cancel" {
+        Turn::Cancel
+    } else if control {
         Turn::Refresh
     } else {
         interpreted.unwrap_or_else(|| proposal::parse(raw, continuing))
@@ -573,7 +575,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "revision":0,"original":raw,"steps":[]});
     }
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
-    if !refreshing {
+    if !control {
         d["last"] = json!(raw);
     }
     if step == "interpret" {

@@ -9,6 +9,7 @@ pub(super) enum Pick {
     Open(usize),
     Detail(usize),
     Track(usize),
+    TrackFocus,
     Next,
     Set(bool),
     Later,

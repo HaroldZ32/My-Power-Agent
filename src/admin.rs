@@ -1462,6 +1462,7 @@ async fn work_events(State(state): State<AdminState>) -> Result<Response, ApiErr
 
 async fn secretary_request(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     if state.bearer_token.is_some() {
@@ -1474,7 +1475,18 @@ async fn secretary_request(
     {
         return Err(ControlError::Invalid("local_secretary_only".into()).into());
     }
-    let result = require_control(&state)?.secretary_request(request).await?;
+    // Legacy draft receipts store the key in the primary key rather than
+    // the public snapshot. Echo it only after a scoped receipt read succeeds.
+    let key = (headers.contains_key(activity::PROBE)
+        && request["action"] == "draft"
+        && request["step"] == "receipt")
+        .then(|| request["request_id"].clone());
+    let mut result = require_control(&state)?.secretary_request(request).await?;
+    if let Some(key) = key {
+        if result.is_object() && result.get("request_id").is_none() {
+            result["request_id"] = key;
+        }
+    }
     Ok(Json(with_ok(result)))
 }
 

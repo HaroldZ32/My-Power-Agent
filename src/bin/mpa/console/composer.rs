@@ -29,6 +29,7 @@ pub(super) struct Draft {
     // A request follows this instance's draft, including after a project switch.
     // User text, which may be edited or repeated, is never its receipt key.
     pub(super) receipt_id: Option<Value>,
+    pub(super) inquiry: Option<(String, Value)>,
     history: VecDeque<String>,
     recalled: Option<(usize, Editor)>,
     mode: Option<Action>,
@@ -339,6 +340,7 @@ impl App {
             add("model", Op::Models);
             add("theme", Op::Theme);
             if !self.personal_home() {
+                options.extend(self.suggestion_choices());
                 options.extend(self.work_choices());
                 options.extend(self.draft_choices());
             }

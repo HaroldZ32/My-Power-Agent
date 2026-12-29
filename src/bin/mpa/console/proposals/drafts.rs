@@ -31,6 +31,15 @@ impl App {
                 json!({"step":"defer"}),
             );
             add(
+                format!(
+                    "{} {} r{}",
+                    tr("Cancel draft", "取消草案"),
+                    text(&current["draft_id"]),
+                    current["revision"]
+                ),
+                json!({"step":"cancel"}),
+            );
+            add(
                 tr("Refresh current draft", "复核当前草案").into(),
                 json!({"step":"refresh"}),
             );
@@ -51,8 +60,10 @@ impl App {
                     json!({"step":"list","offset":offset.saturating_sub(6)}),
                 );
             }
-            if page["current"]["draft_id"] == current["draft_id"]
-                && page["current"]["revision"] == current["revision"]
+            if (!self.proposal_active() && page["current"].is_null())
+                || (self.proposal_active()
+                    && page["current"]["draft_id"] == current["draft_id"]
+                    && page["current"]["revision"] == current["revision"])
             {
                 for item in items(&page["items"]) {
                     if !item["draft_id"].is_string() || !item["revision"].is_u64() {
@@ -101,4 +112,41 @@ pub(super) fn display(page: &Value) -> String {
         );
     }
     lines.join("\n")
+}
+
+#[test]
+fn draft_menu_uses_visible_keys_and_revisions_even_for_identical_labels() {
+    let mut app = App {
+        project: "p".into(),
+        data: json!({"board":{"instance":"i"},"proposal":{"status":"review","draft_id":"d","revision":7},
+        "local_answer":{"status":"drafts","project":"p","instance":"i","next":6,"offset":0,
+            "current":{"draft_id":"d","revision":7},"items":[
+            {"draft_id":"a","revision":9,"original":"x"},
+            {"draft_id":"b","revision":2,"original":"x"}
+        ]}}),
+        ..Default::default()
+    };
+    app.room.status = json!({"capabilities":["secretary.drafts.multiple.v1"]});
+    let picks = |app: &App| {
+        app.draft_choices()
+            .into_iter()
+            .filter_map(|(_, choice)| match choice {
+                composer::Choice::Related(Op::Proposal, r) if r["step"] == "select" => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let choices = picks(&app);
+    assert_eq!(choices.len(), 2);
+    assert_eq!(
+        choices[1],
+        json!({"project":"p","expected_instance":"i","step":"select","selected_id":"b","selected_revision":2,"draft_id":"d","revision":7})
+    );
+    app.data["proposal"]["revision"] = json!(8);
+    assert!(picks(&app).is_empty());
+    app.data["proposal"]["status"] = json!("done");
+    app.data["local_answer"]["current"] = Value::Null;
+    assert_eq!(picks(&app).len(), 2);
+    app.data["board"]["instance"] = json!("new");
+    assert!(picks(&app).is_empty());
 }
