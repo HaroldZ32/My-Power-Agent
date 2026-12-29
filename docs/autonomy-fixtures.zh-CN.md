@@ -40,6 +40,10 @@ python3 -B tests/e2e/autonomy_matrix.py --case V25 --kind baseline \
 
 ~~~bash
 export MPA_E2E_BIN_DIR="$PWD/target/release"
+python3 -B tests/e2e/coordination_chat.py --case V06
+python3 -B tests/e2e/coordination_chat.py --case V26
+python3 -B tests/e2e/meeting_entrypoints.py --case V13
+python3 -B tests/e2e/meeting_entrypoints.py --case V15
 python3 -B tests/e2e/autonomous_journey.py --case V09
 for old in "$OLD071" "$M71_BIN_DIR"; do
   python3 -B tests/e2e/autonomous_journey.py --case V09 --legacy-bin-dir "$old"
@@ -51,6 +55,8 @@ for result in submitted question plain parallel child; do
 done
 ~~~
 
+- V06 在有、无调度经理时都验证现有成员可直接调序，并核对共享成员的另一项目变更、原排期保留和跨项目限制。V26 在同一入口核对先审、拒绝和版本失效。完整的 108 项旧操作对照仍需执行 [PLAN 中的完整矩阵](plan-m72-m78.zh-CN.md#release)。
+- V13 和 V15 分别检查团队自决和用户保留决定。三个入口都跑避免误开会的反例。两个脚本不带参数时各自执行全部场景。
 - V09 可用 `--mode` 逐项复跑。`record` 要求先记下来，模型省略时序仍应暂缓。`investigate` 明确不能写文件，模型省略工作类型时也只能读取。
 - V25 分别核对历史工单隔离、订阅补读和会议。会议用例按升级后的新增活动计数，旧程序建立会议的 Run 和模型请求单列。
 - 旧工单跟进仅格式 55 具备。用 M71 在根单事务提交后、中断写回等待结果时生成现场。检查提交、显式提问、省略选项的提问、提问同时分配子单和纯内部等待。前四种只补本地回执，最后一种保持安静。此用例包含旧程序的派发、手动启动、审批和请求，升级后不得新增 Run 或模型请求。

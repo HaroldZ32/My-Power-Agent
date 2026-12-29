@@ -1,4 +1,5 @@
-"""V06 and V9. Resolve a live contention with and without a scoped Manager."""
+"""V06 and V26. Resolve a live contention with and without a scoped Manager."""
+import argparse
 from contextlib import ExitStack
 from pathlib import Path
 import tempfile
@@ -174,10 +175,16 @@ def direct_move(lab, managed, *, change_demand=False):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="mpa-stale-co-") as folder:
-        direct_move(Lab(Path(folder), review_reads=True), True, change_demand=True)
-    for with_manager in (True, False):
-        with tempfile.TemporaryDirectory(prefix="mpa-direct-co-") as folder:
-            direct_move(Lab(Path(folder), review_reads=True), with_manager)
-    with tempfile.TemporaryDirectory(prefix="mpa-co-") as folder:
-        exercise(Lab(Path(folder), review_reads=True))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=("V06", "V26"),
+                        help="V06 delegated moves, V26 owner review and compatibility. Run both by default.")
+    selected = parser.parse_args().case
+    if selected in (None, "V06"):
+        with tempfile.TemporaryDirectory(prefix="mpa-stale-co-") as folder:
+            direct_move(Lab(Path(folder), review_reads=True), True, change_demand=True)
+        for with_manager in (True, False):
+            with tempfile.TemporaryDirectory(prefix="mpa-direct-co-") as folder:
+                direct_move(Lab(Path(folder), review_reads=True), with_manager)
+    if selected in (None, "V26"):
+        with tempfile.TemporaryDirectory(prefix="mpa-co-") as folder:
+            exercise(Lab(Path(folder), review_reads=True))
