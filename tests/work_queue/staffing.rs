@@ -109,6 +109,62 @@ fn leader_alone_cannot_queue_engineering_and_new_work_never_turns_on_scheduling(
 }
 
 #[test]
+fn v13_reviewed_goal_preserves_implicit_and_explicit_meeting_choices() {
+    let (_f, mut s, query) = setup();
+    let team = approve(
+        &mut s,
+        &query,
+        json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"pi"},
+            {"agent":"2","harness":"pi"}]}),
+        "team",
+    );
+    staff(&mut s, team).unwrap();
+    for (i, (text, choice, first, decision)) in [
+        ("修复导出，先开会再实施", None, true, false),
+        (
+            "修复导出，先开会，是否切换存储方案由我决定。",
+            None,
+            true,
+            true,
+        ),
+        (
+            "Fix export. Meet first to decide whether to switch storage.",
+            None,
+            true,
+            false,
+        ),
+        ("修复导出，先开会再实施", Some(false), false, false),
+        ("修复导出", Some(true), true, false),
+        ("Fix export. Do not meet first.", None, false, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut plan = json!({"kind":"goal","dispatch_protocol":"order.dispatch.v1",
+            "outcome":text,"acceptance":"verified","draft":false});
+        if let Some(value) = choice {
+            plan["meeting_first"] = json!(value);
+        }
+        let mut preview = query.clone();
+        preview["step"] = json!("preview");
+        preview["plan"] = plan.clone();
+        let checked = staff(&mut s, preview).unwrap();
+        assert_eq!(checked["create"]["meeting_first"], first, "{text}");
+        assert_eq!(checked["create"]["meeting_decision"], decision, "{text}");
+        let request = approve(&mut s, &query, plan, &format!("meeting-{i}"));
+        let applied = staff(&mut s, request.clone()).unwrap();
+        assert_eq!(applied["create"], checked["create"]);
+        assert_eq!(staff(&mut s, request).unwrap(), applied);
+        let board = user(&mut s, "demo", json!({"action":"list"}));
+        assert_eq!(board["orders"].as_array().unwrap().len(), i + 1);
+        let order = &board["orders"][i];
+        assert_eq!(order["id"], applied["id"]);
+        assert_eq!(order["meeting_first"] == true, first);
+        assert_eq!(order["meeting_decision"] == true, decision);
+    }
+}
+
+#[test]
 fn an_adjusted_load_or_missing_host_rejects_the_whole_staffing_review() {
     let (_f, mut s, query) = setup();
     let mut preview = query.clone();

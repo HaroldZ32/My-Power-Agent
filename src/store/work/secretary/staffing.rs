@@ -315,8 +315,12 @@ impl<'a> Review<'a> {
             .transpose()?
             .unwrap_or("project");
         let mut request = json!({"action":"create","scope":scope,"outcome":field(plan,"outcome")?,
-            "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?,
-            "meeting_first":meetings::requested(plan)?});
+            "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?});
+        // A missing choice lets the current protocol derive the meeting from
+        // the reviewed outcome. Legacy plans keep their original parser.
+        if !modern || plan.get("meeting_first").is_some() {
+            request["meeting_first"] = json!(meetings::requested(plan)?);
+        }
         if modern {
             request["dispatch_protocol"] = json!(protocol::DISPATCH);
             request["dispatch_intent"] = json!(if draft { "draft" } else { "execute" });

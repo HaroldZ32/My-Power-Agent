@@ -1,13 +1,46 @@
-"""V13/V15. Carry the user's meeting and decision limits through both task entry points."""
+"""V13/V15. Preserve meeting and decision limits from CLI, workbench and Home."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import tempfile
 
+from personal_tools import setup, turns
+from plan_lab import dispatched, proposed, send, wait_for_dispatch
 from roadmap_lab import Lab, nonce
+from terminal_lab import Terminal
 from workbench_upgrade import readonly
 
 
-CASES = [
+TOPICS = [
+    ("先开会再决定是否切换存储方案，然后实现导出。", (True, False)),
+    ("修复导出，先开会，是否切换存储方案由我决定。", (True, True)),
+    ("修复导出，我来决定是否切换存储方案。", (True, True)),
+    ("Fix export. Meet first to decide whether to change storage.", (True, False)),
+    ("Fix export. Meet first. I will decide whether to change storage.", (True, True)),
+    ("修复导出，是否切换存储方案不由我决定。", (False, False)),
+    ("修复导出，不用先开会，是否切换存储方案不由我决定。", (False, False)),
+    ("Fix export. Do not meet first.", (False, False)),
+    ("修复导出，是否验收由我决定。", (False, False)),
+    ("Fix export. I will decide whether to accept the final result.", (False, False)),
+    ("修复导出，先开会，是否验收由我决定。", (True, False)),
+    ("Fix export. Meet first. I will decide whether to accept the final result.", (True, False)),
+    ("修复导出，文档示例是‘先开会，是否切换存储方案由我决定’。", (False, False)),
+    ("Fix export. The phrase 'Meet first to decide whether to change storage' is an example.", (False, False)),
+]
+
+QUESTIONS = (
+    "app 是否应该先开会再决定存储方案？",
+    "app 是否由我决定切换存储方案？",
+    "app 是否先开会",
+    "app 是否由我决定切换存储方案",
+    "Should we meet first to decide whether to change storage in app?",
+    "Do we need to meet first for project app?",
+    "Can we meet first in app",
+    "只讨论 app 是否应该先开会，不要下单。",
+    "Only discuss whether to meet first in app.",
+)
+
+CASES = TOPICS + [
     ("修复导出，先开会，产品方向由我决定", (True, True)),
     ("Fix export. Meet first, I will decide the product direction.", (True, True)),
     ("修复导出，先开会，最后由我验收。", (True, False)),
@@ -15,7 +48,6 @@ CASES = [
     ("修复导出，产品方向由我决定。", (True, True)),
     ("Fix export. Leave the decision to me.", (True, True)),
     ("修复导出，不用先开会，产品方向不由我决定。", (False, False)),
-    ("Fix export. Do not meet first.", (False, False)),
     ("修复导出，记录里写着‘先开会，产品方向由我决定’。", (False, False)),
     ("Fix export. The phrase 'Meet first, I will decide.' is an example.", (False, False)),
     ("修复导出，完成后由我验收。", (False, False)),
@@ -55,7 +87,7 @@ def verify(lab, uid, root, source, expected, route):
     assert limits(root) == expected, source
 
 
-def exercise(lab):
+def project(lab):
     lab.new_project("app")
     for actor in ("8971", "8972"):
         lab.spawn(actor)
@@ -63,10 +95,17 @@ def exercise(lab):
     lab.write("app", action="leader", agent="8971")
     # Keep every instruction on disk without a worker consuming its first meeting.
     lab.write("app", action="automatic", on=False)
-    uid = lab.board("app")["instance"]
+    return lab.board("app")["instance"]
+
+
+def exercise(lab):
+    uid = project(lab)
     lab.api("secretary", action="access", project="app", instance=uid, enabled=True, version=0)
     for route in ("cli", "workbench"):
-        for text, expected in CASES:
+        # An explicit task command still creates an order when its text
+        # describes a question. It must not turn the question into a meeting.
+        cases = CASES + ([(q, (False, False)) for q in QUESTIONS] if route == "cli" else [])
+        for text, expected in cases:
             n = len(lab.board("app")["orders"])
             if route == "cli":
                 source = text
@@ -85,7 +124,38 @@ def exercise(lab):
             else:
                 assert root["write_paths"] == ["src"]
             verify(lab, uid, root, source, expected, route)
-        print(route, len(CASES), "meeting constraints verified")
+        print(route, len(cases), "meeting constraints verified")
+    for prompt in QUESTIONS:
+        before = lab.board("app")
+        reply = lab.api("secretary", project="app", action="send", text=prompt, request_id=nonce())
+        assert reply["status"] == "clarify" and lab.board("app") == before, prompt
+
+
+def home(lab, stack):
+    api = setup(lab, stack, proposed)
+    api.tool = "chat_goal"
+    uid = project(lab)
+    # The host proposes the same write even for questions. Only the
+    # authenticated instruction may create work or reserve the decision.
+    args = dict(project="app", action="create", outcome="Repair export",
+                scope="Export", acceptance="Check export", verification="Run tests",
+                work_kind="change", write_paths=["src"])
+    with Terminal(lab).open("zh", 130, 43) as tty:
+        for text, expected in TOPICS:
+            source = ("Please give project app this task. " if text.isascii() else "请让 app ") + text
+            send(api, tty, source, **args)
+            receipt = dispatched(lab, source)
+            root = lab.board("app")["orders"][-1]
+            assert root["id"] == receipt["receipt"]["result"]["goal"]
+            verify(lab, uid, root, source, expected, "home")
+        for prompt in QUESTIONS:
+            before = lab.board("app")
+            send(api, tty, prompt, **args)
+            turn, pending = wait_for_dispatch(lab, lambda t: t.get("text") == prompt, 45)
+            assert turn["status"] == "done" and not pending, prompt
+            assert lab.board("app") == before, prompt
+        assert not turns(lab)["pending"]
+        print("home", len(TOPICS), "meeting constraints and", len(QUESTIONS), "questions verified")
 
 
 if __name__ == "__main__":
@@ -93,3 +163,6 @@ if __name__ == "__main__":
         lab = Lab(Path(root))
         with lab.serve():
             exercise(lab)
+    with ExitStack() as stack:
+        root = stack.enter_context(tempfile.TemporaryDirectory(prefix="meeting-home-"))
+        home(Lab(Path(root)), stack)
