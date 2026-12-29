@@ -180,6 +180,7 @@ impl ControlPlaneHandle {
                 prompt,
                 None,
                 Some(scope.clone()),
+                None,
             )
             .await?;
         scope.check(self).await?;

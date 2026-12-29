@@ -799,6 +799,23 @@ fn tools_for_env(
             }
             return available;
         }
+        if matches!(role, "manager_coordination" | "manager_issue") {
+            available.retain(|t| t["name"] == "whoami");
+            let fields = if role == "manager_issue" {
+                json!({"choice":{"type":"string","enum":["wait","repair"]},
+                    "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}})
+            } else {
+                json!({"choice":{"type":"string","enum":["wait","move","staff"]}})
+            };
+            available.push(tool(
+                "manager_submit",
+                "Recommend one option for the current review. This does not grant authority.",
+                &["choice"],
+                fields,
+                false,
+            ));
+            return available;
+        }
         if role == "meeting" {
             available.retain(|t| t["name"] == "whoami");
             return available;
@@ -1958,6 +1975,13 @@ mod tests {
 
         let manager = tools_for_env(Some("manager"), true, true, true, false, false, false);
         assert_eq!(names(&manager), vec!["whoami", "secretary_context"]);
+        for role in ["manager_issue", "manager_coordination"] {
+            let review = tools_for_env(Some(role), false, false, false, false, false, false);
+            assert_eq!(names(&review), vec!["whoami", "manager_submit"]);
+            let fields = &review[1]["inputSchema"]["properties"];
+            assert_eq!(fields.get("issue_id").is_some(), role == "manager_issue");
+            assert!(fields.get("operation").is_none());
+        }
         let direct = tools_for_env(
             Some("direct_manager"),
             true,

@@ -6,6 +6,7 @@ mod progress;
 use super::assistant::ProjectScope;
 use super::*;
 use crate::control_plane::TokenDigest;
+use crate::director::{Recommendation, Review};
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::{
     is_host_mode_off_env, resolve_agent_channel_binary, DefaultHostFactory, HostConfig, HostEvent,
@@ -46,6 +47,7 @@ fn channel_tool_flags(
 
 #[derive(Clone)]
 struct Scope {
+    recommendation: Option<Recommendation>,
     assistant: Option<ProjectScope>,
     native: Option<(String, crate::orchestrator::host::native::Interactions)>,
     agent: String,
@@ -116,6 +118,7 @@ impl Services {
         sessions.insert(
             key,
             Scope {
+                recommendation: None,
                 assistant: None,
                 native: None,
                 agent: agent.into(),
@@ -484,10 +487,11 @@ impl ControlPlaneHandle {
                 denied()
             });
         }
-        if !req
-            .as_object()?
-            .keys()
-            .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "step_id"))
+        if scope.recommendation.is_none()
+            && !req
+                .as_object()?
+                .keys()
+                .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "step_id"))
         {
             return Some(denied());
         }
@@ -520,6 +524,16 @@ impl ControlPlaneHandle {
             {
                 return Some(denied());
             }
+        }
+        if let Some(review) = &scope.recommendation {
+            if !self.services.live(token) {
+                return Some(denied());
+            }
+            return Some(
+                review
+                    .submit(&scope.context["context"], req)
+                    .unwrap_or_else(denied),
+            );
         }
         let Some(request_id) = &scope.delegation else {
             return Some(if op == "secretary_context" {
@@ -613,6 +627,38 @@ impl ControlPlaneHandle {
         Ok(after)
     }
 
+    pub(crate) async fn manager_recommendation(
+        &self,
+        review: Review,
+        context: Value,
+    ) -> Result<(Value, Value), ControlError> {
+        let status = self.secretary_store(json!({"action":"status"})).await?;
+        let instructions = match review {
+            Review::Conflict => "Use manager_submit once for this conflict. Choose wait to serialize, move only for the listed alternative owner, or staff to recommend a separate staffing review. Scheduler facts do not establish willingness.",
+            Review::Issue => "Use manager_submit once to recommend repair of one listed incoming issue, or wait. Only the listed issue ID may be selected.",
+        };
+        let recommendation = Recommendation {
+            review,
+            answer: Default::default(),
+        };
+        let prompt = json!({"instructions":instructions, "context":context});
+        // A final answer, including JSON-shaped prose, cannot select an operation.
+        self.guarded_turn(
+            ServiceRole::Manager,
+            &status,
+            prompt,
+            None,
+            None,
+            Some(recommendation.clone()),
+        )
+        .await?;
+        let choice = recommendation
+            .answer
+            .get()
+            .ok_or_else(|| invalid("manager_recommendation_required"))?;
+        Ok((choice.clone(), status["version"].clone()))
+    }
+
     pub(crate) async fn service_turn(
         &self,
         role: ServiceRole,
@@ -620,7 +666,7 @@ impl ControlPlaneHandle {
         context: Value,
         delegation: Option<String>,
     ) -> Result<String, ControlError> {
-        self.guarded_turn(role, status, context, delegation, None)
+        self.guarded_turn(role, status, context, delegation, None, None)
             .await
     }
 
@@ -631,8 +677,12 @@ impl ControlPlaneHandle {
         context: Value,
         delegation: Option<String>,
         assistant: Option<ProjectScope>,
+        recommendation: Option<Recommendation>,
     ) -> Result<String, ControlError> {
         let name = role.as_str();
+        if recommendation.is_some() && role != ServiceRole::Manager {
+            return Err(invalid("invalid_service_scope"));
+        }
         if (role == ServiceRole::ProjectAssistant) != assistant.is_some() {
             return Err(invalid("project_assistant_unavailable"));
         }
@@ -745,7 +795,9 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_PROJECT_ROLE".into(),
-                    if let Some(role) = crate::store::manager_tools::manager_role(&context) {
+                    if let Some(review) = &recommendation {
+                        review.review.role()
+                    } else if let Some(role) = crate::store::manager_tools::manager_role(&context) {
                         role
                     } else if turn_key.is_string() && role == ServiceRole::Secretary {
                         "personal_secretary"
@@ -800,6 +852,7 @@ impl ControlPlaneHandle {
         let clock = window.subscribe();
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
+        let reviewing = recommendation.is_some();
         let manager_review = context["reviewed_manager_request"].clone();
         let workbench = context["workbench_dispatch"].clone();
         let manager_attempt = context["manager_attempt"].clone();
@@ -818,6 +871,7 @@ impl ControlPlaneHandle {
             sessions.insert(
                 key,
                 Scope {
+                    recommendation,
                     assistant: assistant.clone(),
                     native: native::registry(&binding),
                     agent,
@@ -968,6 +1022,9 @@ impl ControlPlaneHandle {
                     HostEvent::Completed {
                         session_id, output, ..
                     } if session_id == sid => {
+                        if reviewing && resolve_role().await?["appointment"] != *appointment {
+                            return Err(invalid("appointment_changed"));
+                        }
                         if output.len() > 32768 {
                             return Err(invalid("service_reply_too_large"));
                         }

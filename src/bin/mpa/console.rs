@@ -110,7 +110,6 @@ enum Op {
     Reply,
     Approve,
     Reject,
-    Ask,
     Send,
     More,
 }
@@ -200,7 +199,6 @@ impl Op {
             Self::Reply => tr("Reply to leader", "回复负责人"),
             Self::Approve => tr("Approve proposal", "批准提案"),
             Self::Reject => tr("Reject proposal", "拒绝提案"),
-            Self::Ask => tr("Ask assistant", "询问秘书"),
             Self::Send => tr("Message leader", "联系负责人"),
             Self::More => tr("Load more", "加载更多"),
         }
@@ -229,10 +227,6 @@ impl Op {
             Self::Answer | Self::Reply | Self::Send | Self::Inquiry(false) => {
                 Some(tr("Your message", "输入消息"))
             }
-            Self::Ask => Some(tr(
-                "What should the assistant look into?",
-                "希望秘书帮你了解什么？",
-            )),
             _ => None,
         }
     }
@@ -714,8 +708,7 @@ impl App {
                         _ => {
                             matches!(
                                 op,
-                                Op::Ask
-                                    | Op::New
+                                Op::New
                                     | Op::Send
                                     | Op::Reply
                                     | Op::Accept
@@ -1071,18 +1064,6 @@ impl App {
                 }
                 client.director(request).await?;
             }
-            Op::Ask => {
-                let key = mint_random_hex(16).map_err(|e| e.to_string())?;
-                let reply = client
-                    .director(json!({"action":"ask","project":name,"text":value,"request_id":key}))
-                    .await?;
-                self.dialog = Some(Dialog::Notice(format!(
-                    "#{}  {}\n{}",
-                    reply["seq"],
-                    text(&reply["status"]),
-                    text(&reply["reply"]["summary"])
-                )));
-            }
             _ => unreachable!(),
         }
         self.load_project(&client, name, false).await?;
@@ -1389,7 +1370,6 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                         Op::Staffing
                             | Op::Coordinate
                             | Op::Intake
-                            | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
