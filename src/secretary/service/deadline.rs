@@ -123,6 +123,52 @@ mod tests {
     use tokio::time::advance;
 
     #[tokio::test(start_paused = true)]
+    async fn v20_meeting_leases_reject_replayed_nonces_expiry_and_revocation() {
+        let services = Services::default();
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::Pi,
+            HarnessKind::Dsh,
+            HarnessKind::Agy,
+        ] {
+            let issue = |run| services.meeting("8321", harness, run, SLOW).unwrap();
+            let (nonce, token, lease) = issue("active");
+            let key = sha256_bytes(&token);
+            assert!(!services.live(&key));
+            let verify = |n: &str| {
+                services.verify(
+                    n,
+                    Some("8321"),
+                    Some(""),
+                    Some("captain"),
+                    Some(harness.as_str()),
+                )
+            };
+            assert!(verify(&nonce).unwrap().is_ok());
+            assert!(verify(&nonce).is_none());
+            let (unused, _, old) = issue("previous");
+            advance(SLOW - Duration::from_millis(1)).await;
+            lease.renew().unwrap();
+            advance(Duration::from_millis(1)).await;
+            assert!(services.live(&key));
+            assert!(verify(&unused).unwrap().is_err() && old.renew().is_err());
+            for _ in 0..31 {
+                advance(SLOW).await;
+                lease.renew().unwrap();
+                assert!(services.live(&key));
+            }
+            drop(lease);
+            assert!(!services.live(&key));
+            assert!(services.advance(&key).is_err());
+            let (nonce, token, expired) = issue("expired");
+            verify(&nonce).unwrap().unwrap();
+            advance(SLOW).await;
+            assert!(!services.live(&sha256_bytes(&token)));
+            assert!(expired.renew().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn v21_read_only_proposal_probes_twice_without_resending() {
         let start = Instant::now();
         let mut probes = vec![];

@@ -68,6 +68,8 @@ pub(super) fn reconcile(
     Ok(json!({"id":id,"run":run,"state":"READY","order_version":order.version}))
 }
 
+const RETRY_MS: i64 = 1_000;
+
 pub(super) fn due(db: &Connection, uid: &str, id: &str) -> Result<bool> {
     Ok(can_resume(db,uid,id)? && db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM order_attempts WHERE uid=? AND order_id=? AND retry_ms>?)",
@@ -79,21 +81,37 @@ pub(super) fn due(db: &Connection, uid: &str, id: &str) -> Result<bool> {
 // Consume the wakeup, including the race where it expires between selection
 // and arming the scheduler. No polling of projects with no pending retries.
 pub(super) fn deadline(db: &Connection) -> Result<ControlOutcome> {
-    let now = now_ms();
+    Ok(ControlOutcome::plain(json!(retry_delay(db, now_ms())?)))
+}
+
+fn retry_delay(db: &Connection, now: i64) -> Result<Option<i64>> {
     let next: Option<i64> = db.query_row(
-        "SELECT min(retry_ms) FROM order_attempts WHERE retry_ms IS NOT NULL",
+        "SELECT min(retry_ms) FROM order_attempts WHERE state='interrupted' AND retry_ms IS NOT NULL",
         [],
         |r| r.get(0),
     )?;
-    if next.is_some_and(|at| at <= now) {
+    let Some(at) = next else {
+        return Ok(None);
+    };
+    if at <= now {
         db.execute(
-            "UPDATE order_attempts SET retry_ms=NULL WHERE retry_ms<=?",
+            "UPDATE order_attempts SET retry_ms=NULL WHERE state='interrupted' AND retry_ms<=?",
             [now],
         )?;
+        return Ok(Some(0));
     }
-    Ok(ControlOutcome::plain(json!(
-        next.map(|at| at.saturating_sub(now).max(0))
-    )))
+    // The only scheduled retry is the one-second local pre-send backoff.
+    // After a backwards wall clock jump, rebase it once so a restart cannot
+    // turn that pause into days. Unknown effects and user deadlines stay put.
+    let limit = now.saturating_add(RETRY_MS);
+    if at > limit {
+        db.execute(
+            "UPDATE order_attempts SET retry_ms=?1 WHERE state='interrupted' AND retry_ms>?1",
+            [limit],
+        )?;
+        return Ok(Some(RETRY_MS));
+    }
+    Ok(Some(at.saturating_sub(now)))
 }
 
 pub(super) fn checkpoint(db: &Connection, run: &str, text: &str) -> Result<()> {
@@ -240,7 +258,7 @@ pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Ord
             if !persistent {
                 db.execute(
                     "UPDATE order_attempts SET retry_ms=? WHERE run=?",
-                    params![now_ms() + 1_000, run],
+                    params![now_ms().saturating_add(RETRY_MS), run],
                 )?;
                 order.state = "READY".into();
                 "interrupted"
@@ -348,4 +366,32 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn v22_skew_rebases_only_pre_send_backoff_once_across_restart() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = Connection::open(file.path()).unwrap();
+        db.execute_batch("CREATE TABLE order_attempts(uid TEXT,order_id TEXT,state TEXT,retry_ms INTEGER,waiting_for TEXT);
+            INSERT INTO order_attempts VALUES('p','u','unknown',NULL,'receipt'),('p','r','interrupted',900000000,NULL)").unwrap();
+        assert_eq!(retry_delay(&db, 10_000).unwrap(), Some(RETRY_MS));
+        drop(db);
+        let db = Connection::open(file.path()).unwrap();
+        assert_eq!(retry_delay(&db, 10_999).unwrap(), Some(1));
+        assert_eq!(retry_delay(&db, 11_000).unwrap(), Some(0));
+        assert_eq!(retry_delay(&db, 11_000).unwrap(), None);
+        assert!(!can_resume(&db, "p", "u").unwrap());
+        db.execute(
+            "UPDATE order_attempts SET retry_ms=12000 WHERE order_id='r'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(retry_delay(&db, 900_000_000).unwrap(), Some(0));
+        assert_eq!(retry_delay(&db, 900_000_001).unwrap(), None);
+        assert!(!can_resume(&db, "p", "u").unwrap());
+    }
 }

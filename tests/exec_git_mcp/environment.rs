@@ -549,3 +549,111 @@ async fn direct_message_waits_for_resident_turn_then_releases_the_next_work_prom
     let messages = c.direct_messages(json!({"action":"list"})).await.unwrap();
     assert_eq!(messages["items"][1]["text"], "available now");
 }
+
+#[tokio::test]
+async fn v22_restart_restores_only_current_resident_inbox_and_respects_a_user_stop() {
+    let (p, daemon, c) = role_project().await;
+    c.spawn_orchestrator_agent("91", "lead").await.unwrap();
+    p.cli(
+        MPA_AGENT_BIN,
+        &[
+            "--json",
+            "hire",
+            "--harness",
+            "codex",
+            "--id",
+            "91",
+            "--project",
+            "team",
+            "--leader",
+            "--model",
+            "bench",
+        ],
+    );
+    let idle = async |previous: Option<String>| {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let status = c.get_orchestrator_agent_status("91").await.unwrap();
+                let agent = status.agent;
+                if status.host_running
+                    && agent.lifecycle_status == "idle"
+                    && agent.host_session_id.is_some()
+                    && agent.host_session_id != previous
+                {
+                    return agent;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let first = idle(None).await;
+    drop(daemon);
+
+    let offline = DaemonGuard::spawn(
+        &p.ws.state_dir(),
+        &p.ws.memory_dir(),
+        &p.ws.data_dir(),
+        Some(&p.path),
+    );
+    let board = c.work("team", json!({"action":"list"})).await.unwrap();
+    let issued = c
+        .work(
+            "team",
+            json!({"action":"create","scope":"s","outcome":"o","acceptance":"a",
+        "request_id":"issue","dispatch_intent":"execute","version":board["version"]}),
+        )
+        .await
+        .unwrap();
+    let prompts = || {
+        fs::read_to_string(p.ws.root.join("stub-bin/prompts"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(prompts(), 1);
+    drop(offline);
+
+    let online = p.start();
+    let restored = idle(first.host_session_id).await;
+    assert_eq!(restored.identity, first.identity);
+    assert_eq!(prompts(), 2);
+    let current = c.work("team", json!({"action":"list"})).await.unwrap();
+    assert_eq!(current["orders"][0]["id"], issued["id"]);
+    assert_eq!(current["orders"][0]["state"], "READY");
+    assert!(!current["enabled"].as_bool().unwrap());
+    assert_eq!(
+        p.db()
+            .query_row("SELECT count(*) FROM work_runs", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+
+    let local = reqwest::Client::builder()
+        .unix_socket(p.ws.state_dir().join("admin.sock"))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let path = "http://localhost/api/v1/orchestrator/agents/91";
+    let live: Value = local
+        .get(format!("{path}/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stopped: Value = local.post(format!("{path}/stop")).json(&json!({
+        "confirm_id":"91","expected_identity":restored.identity,"expected_project":"team",
+        "expected_instance":current["instance"],"expected_host_session_id":restored.host_session_id,
+        "expected_pid":live["captain_pid"],"expected_status":"idle"
+    })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(stopped["status"], "stopped", "{stopped}");
+    drop(online);
+    let _restarted = p.start();
+    let status = c.get_orchestrator_agent_status("91").await.unwrap();
+    assert_eq!(status.agent.lifecycle_status, "stopped");
+    assert!(!status.host_running);
+    assert_eq!(prompts(), 2);
+}

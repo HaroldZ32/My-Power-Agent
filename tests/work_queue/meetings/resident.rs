@@ -418,3 +418,23 @@ fn replace_leader(when: &str) {
         .is_err());
     assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
 }
+
+#[test]
+fn v22_meeting_only_seat_requests_restore_until_its_stage_is_acknowledged() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let (id, attempt) = issued(&mut s, "before_work", false);
+    let open = open_request(&mut s, &id, &attempt);
+    s.execute("1", &open).unwrap();
+    drop(s);
+    let mut s = f.open();
+    let member = pending(&mut s, "2");
+    assert_eq!(member["work"], false);
+    assert_eq!(member["plan"], false);
+    assert_eq!(member["meetings"].as_array().unwrap().len(), 1);
+    assert_eq!(member["restore"], true);
+    ready(&mut s, "2");
+    assert_eq!(pending(&mut s, "2")["restore"], false);
+    assert_eq!(pending(&mut s, "1")["restore"], true);
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+}
