@@ -122,10 +122,7 @@ pub(super) fn order_update(o: &Value) -> String {
 pub(super) fn topic(s: &str) -> &str {
     match s {
         "deliveries" => tr("Delivery IDs, revisions and states", "交付编号、版本与状态"),
-        "grants" => tr(
-            "Execution grants, remaining calls and in-flight runs",
-            "执行授权、剩余调用数与在途运行",
-        ),
+        "grants" => tr("Legacy activity", "历史活动"),
         "delegations" => tr(
             "Staffing recommendations, shortages and proposed members",
             "项目补员建议、缺人请求与总经理推荐人选",

@@ -19,7 +19,7 @@ OBSOLETE = re.compile(
     r"|\b(?:personal\.budget\.v1|advice_calls|advice_per_matter|max_calls|max_people"
     r"|max_rounds|assistant_limit|grant_pause|grant_stop|grant_pause_stop|goal_grant_run|goal_grants|paid_reply"
     r"|max_price_per_call|price_per_call|currency_per_call|budget_exhausted)\b"
-    r"|单目标授权|额度耗尽|按次计费|可能产生费用|继续对话可能计费|charges may apply",
+    r"|执行授权、剩余调用数|execution grants, remaining calls|单目标授权|额度耗尽|按次计费|可能产生费用|继续对话可能计费|charges may apply",
     re.I,
 )
 

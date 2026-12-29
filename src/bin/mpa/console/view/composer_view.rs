@@ -468,12 +468,18 @@ impl App {
                     } else {
                         tr("Tool", "工具")
                     };
+                    let topic = match text(&source["stage"]) {
+                        "manager_consultation" => tr("Manager consultation", "咨询经理"),
+                        "goal_plan" => tr("Assignment plan", "交办方案"),
+                        _ => requests::topic(text(&source["view"])),
+                    };
+                    let context = format!("{} {}", visible(text(&source["project"])), visible(topic));
+                    let context = context.trim();
+                    let separator = if context.is_empty() { "" } else { " · " };
                     logs.push(format!(
-                        "{} · {} · {} {} · {}{count}",
+                        "{} · {}{separator}{context} · {}{count}",
                         issuer,
                         visible(text(&call["tool"])),
-                        visible(text(&source["project"])),
-                        visible(requests::topic(text(&source["view"]))),
                         logs_at(call)
                     ));
                 }

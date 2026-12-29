@@ -767,6 +767,15 @@ impl Call<'_> {
         // The options are private until the operator has answered; retain only
         // non-sensitive topic scope markers so session topic resolution updates.
         let mut recorded_source = json!({"kind":kind});
+        // A manager consultation and its follow-up plan are separate events
+        // for a single assignment. Keep their labels free of private inputs.
+        if kind == "plan" && self.tool == "chat_goal" {
+            match details["effect"]["action"].as_str() {
+                Some("consult_manager") => recorded_source["stage"] = json!("manager_consultation"),
+                Some("create") => recorded_source["stage"] = json!("goal_plan"),
+                _ => {}
+            }
+        }
         for k in [
             "topic_project",
             "topic_instance",

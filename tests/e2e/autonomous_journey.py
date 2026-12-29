@@ -277,6 +277,11 @@ def run(mode, legacy=None):
             assert turn["business"]["confirmed"] and not turn["progress"].get("wake")
             assert manager.accepted == (0 if mode == "leader" else n)
             assert turn["starts"] == n
+            if mode in ("git", "snapshot"):
+                # These two tool events belong to one user assignment.
+                tty.wait("咨询经理", also=("交办方案", "chat_goal"))
+                assert [call["source"].get("stage") for call in turn["calls"]
+                        if call["tool"] == "chat_goal"] == ["manager_consultation", "goal_plan"]
             # Validate what a user can read without opening a separate board.
             for receipt in [*turn.get("earlier_dispatches", []), turn["business"]]:
                 for step in receipt["completed"]:
