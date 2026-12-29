@@ -13,6 +13,14 @@ pub(in crate::store::work) fn check_manager(db: &Connection, operation: &str) ->
     Ok(())
 }
 
+fn issue_review(receipt: &mut Value) -> Result<()> {
+    receipt["review_id"] = json!(mint_random_hex(16)?);
+    receipt["revision"] = json!(2);
+    receipt["expires_ms"] = json!(now_ms() + 600_000);
+    receipt["requires_confirm"] = json!(true);
+    Ok(())
+}
+
 pub(in crate::store::work) fn manager_update(
     db: &Connection,
     operation: &str,
@@ -34,10 +42,7 @@ pub(in crate::store::work) fn manager_update(
             update["status"] = json!("waiting");
             update["blocked"] = change["reason"].clone();
         } else if change["state"] == "needs_review" {
-            update["review_id"] = json!(mint_random_hex(16)?);
-            update["revision"] = json!(2);
-            update["expires_ms"] = json!(now_ms() + 600_000);
-            update["requires_confirm"] = json!(true);
+            issue_review(&mut update)?;
         }
         update
     };
@@ -88,19 +93,15 @@ pub(in crate::store::work::secretary::conversation::actions) fn decide(
         }
         return conflict("request_id_conflict");
     }
-    if receipt["expires_ms"].as_i64().is_none_or(|t| t <= now_ms()) {
+    let Some(expires) = receipt["expires_ms"].as_i64() else {
+        return conflict("action_review_changed");
+    };
+    let expired = expires <= now_ms();
+    if expired && !preview {
         return conflict("action_review_changed");
     }
     let v = verify(tx, operation)?;
-    if preview {
-        receipt["card"] = input["operation"].clone();
-        receipt["card"]["action"] = json!("create");
-        receipt["card"]["may_start"] = json!(false);
-        receipt["status"] = json!("review");
-        receipt["policy_version"] = input["expected_policy_version"].clone();
-        return Ok(ControlOutcome::plain(receipt));
-    }
-    let mut out = if req["approve"] == true {
+    if preview || req["approve"] == true {
         let item = Item {
             source: &v.source,
             uid: field(&v.limits, "project_ref")?,
@@ -116,6 +117,23 @@ pub(in crate::store::work::secretary::conversation::actions) fn decide(
             return conflict("stale_review");
         }
         personal::manager_queue::validate_approval(tx, operation, &manager.attempt, &reply)?;
+    }
+    if preview {
+        // Refresh only the decision key after checking the sealed input,
+        // current execution grant and original completed manager attempt.
+        // Revision 2 identifies the manager decision on this operation.
+        if expired {
+            issue_review(&mut receipt)?;
+            save(tx, operation, &receipt)?;
+        }
+        receipt["card"] = input["operation"].clone();
+        receipt["card"]["action"] = json!("create");
+        receipt["card"]["may_start"] = json!(false);
+        receipt["status"] = json!("review");
+        receipt["policy_version"] = input["expected_policy_version"].clone();
+        return Ok(ControlOutcome::plain(receipt));
+    }
+    let mut out = if req["approve"] == true {
         issuance::create(tx, operation, &v.limits)?
     } else {
         ControlOutcome::plain(json!({"status":"declined"}))

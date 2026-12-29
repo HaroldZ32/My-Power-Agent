@@ -611,3 +611,102 @@ fn manager_queue_managed_submission_wakes_dependent_reservation_after_chat_finis
     s.work_control(WorkCommand::Recover).unwrap();
     assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), pending);
 }
+
+#[test]
+fn project_api_manager_expired_review_renews_only_the_original_decision() {
+    use crate::store::test_clock;
+    test_clock::at(now_ms(), || {
+        let mut s = appointment_store();
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        s.secretary(&json!({"action":"profile","role":"manager","version":1,
+            "profile":{"harness":"pi","model":"fixture/lead"}}))
+            .unwrap();
+        let grant = s
+            .secretary(&json!({"action":"access","project":"delta","instance":uid,
+            "enabled":true,"version":2}))
+            .unwrap()
+            .value;
+        let old = director::appointment(&s.db).unwrap();
+        let appointment = json!({"action":"appoint","agent":"8921","projects":["delta"],
+            "epoch":old["epoch"],"level":2});
+        let (agent, policy) = Store::manager_policy(&s.db, &appointment, &old).unwrap();
+        director::replace_appointment(&s.db, agent.as_deref(), &policy).unwrap();
+        let tx = s.db.transaction().unwrap();
+        let p = Store::query_project(&tx, "delta").unwrap().unwrap();
+        let version = Board::load(&tx, &p).unwrap().version;
+        Store::work_tx(
+            &tx,
+            "delta",
+            "0",
+            &json!({"action":"automatic","on":true,
+            "version":version,"request_id":mint_random_hex(8).unwrap()}),
+            None,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let pair = s
+            .conversation(
+                json!({"action":"pair","project":"delta",
+            "label":mint_random_hex(8).unwrap(),"permissions":["read","create","confirm"]}),
+                None,
+            )
+            .unwrap()
+            .value;
+        let digest = sha256_hex(field(&pair, "token").unwrap());
+        let device = Some(digest.as_str());
+        let input = json!({"action":"work.submit","requires":"conversation.actions.v2",
+            "project":"delta","expected_instance":uid,"expected_policy_version":grant["version"],
+            "request_id":mint_random_hex(12).unwrap(),"operation":{"kind":"create",
+            "work_kind":"read_only","outcome":mint_random_hex(12).unwrap()}});
+        let registration = s.conversation(input.clone(), device).unwrap().value;
+        assert_eq!(registration["status"], "dispatched_to_manager");
+        let job = phase(&mut s, "pending", &Value::Null).unwrap()[0].clone();
+        let ticket = phase(&mut s, "inspect", &job).unwrap()["ticket"].clone();
+        phase(&mut s, "send", &ticket).unwrap();
+        let mut advice = submit(&ticket);
+        advice["recommendation"] = json!("needs_review");
+        tool(&mut s, &ticket, "manager_submit", &advice).unwrap();
+        phase(&mut s, "finish", &job).unwrap();
+        let mut preview = input.clone();
+        preview["action"] = json!("work.preview");
+        let card = s.conversation(preview.clone(), device).unwrap().value;
+        let vote = |card: &Value| {
+            let mut submit = input.clone();
+            for key in ["review_id", "revision", "operation_id"] {
+                submit[key] = card[key].clone();
+            }
+            submit["approve"] = json!(true);
+            submit
+        };
+        test_clock::advance(std::time::Duration::from_secs(600));
+        assert!(s.conversation(vote(&card), device).is_err());
+        let mut other = preview.clone();
+        other["operation"]["outcome"] = json!(mint_random_hex(12).unwrap());
+        assert!(s.conversation(other, device).is_err());
+        assert_eq!(
+            s.conversation(input.clone(), device).unwrap().value["review_id"],
+            card["review_id"]
+        );
+        let renewed = s.conversation(preview.clone(), device).unwrap().value;
+        assert_ne!(renewed["review_id"], card["review_id"]);
+        assert_eq!(renewed["operation_id"], registration["operation_id"]);
+        assert_eq!(renewed["card"], card["card"]);
+        assert!(renewed["expires_ms"].as_i64().unwrap() > now_ms());
+        assert_eq!(renewed, s.conversation(preview, device).unwrap().value);
+        assert!(s.conversation(vote(&card), device).is_err());
+        assert_eq!(orders(&s), 0);
+        let done = s.conversation(vote(&renewed), device).unwrap().value;
+        assert_eq!(done["status"], "done");
+        assert_eq!(done, s.conversation(vote(&renewed), device).unwrap().value);
+        assert_eq!(orders(&s), 1);
+        assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+        let attempts: i64 =
+            s.db.query_row(
+                "SELECT count(*) FROM dispatch_attempts WHERE action='manager'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 1);
+    });
+}
