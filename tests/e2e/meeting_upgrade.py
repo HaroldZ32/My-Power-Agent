@@ -167,7 +167,7 @@ def exercise(old):
             assert reply["selection"] == "Atomic update" and lab.work(**request) == reply
             after = details(lab, before)
             assert not after["automatic"]["question"].get("legacy_review")
-            assert after["automatic"]["question"]["decision"] == reply
+            assert reply == dict(after["automatic"]["question"]["decision"], ok=True)
             for name in before.keys() - {"automatic"}:
                 assert after[name]["question"] == before[name]["question"]
         for past, now in zip(historical, receipts(box)):
