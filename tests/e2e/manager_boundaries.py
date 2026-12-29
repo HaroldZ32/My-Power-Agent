@@ -1,4 +1,4 @@
-"""Public, isolated manager regressions for V02, V04, V06 and V09."""
+"""Public, isolated manager regressions for V02–V04, V06 and V09."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -14,6 +14,49 @@ from order_dispatch import LEAD, project, sandbox, session
 from personal_tools import model_input, setup, turns
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
+
+
+def review_devices():
+    """An unsuccessful remote confirmation must leave the original decision open."""
+    with tempfile.TemporaryDirectory(prefix="manager-device-") as home:
+        lab = Lab(Path(home))
+        with lab.serve():
+            lab.new_project("a")
+            for who in (LEAD, "8962"):
+                lab.spawn(who)
+                lab.write(action="join", agent=who, harness="pi")
+            lab.write(action="leader", agent=LEAD)
+            lab.write(action="automatic", on=False)
+            lab.api("secretary", action="access", project="a", instance=lab.board()["instance"],
+                    enabled=True, version=0)
+
+            def pair(name, *permissions):
+                return lab.api("conversation", action="pair", project="a", label=name,
+                               permissions=["read", "confirm", *permissions])["token"]
+
+            reviewer = pair("reviewer")
+            first = pair("first", "create")
+            second = pair("second", "create")
+            for source, other in [(None, reviewer), (first, second)]:
+                before = lab.board()
+                request = dict(action="send", project="a", text="给 a 下单，修复导出，先给我审核，批准后再办。",
+                               request_id=nonce())
+                pending = lab.request("conversation", request, token=source)
+                assert pending["status"] == "confirm"
+                confirm = dict(action="confirm", project="a", operation_id=pending["operation_id"],
+                               version=pending["version"], approve=True)
+                lab.request("conversation", confirm, token=other, code=403)
+                assert records(lab, """SELECT body->>'status',body->>'decision'
+                               FROM secretary_requests WHERE op=?""", pending["operation_id"]) == [("confirm", None)]
+                assert lab.request("conversation", request, token=source) == pending and lab.board() == before
+                receipt = lab.request("conversation", confirm, token=source)
+                assert receipt["status"] == "done" and lab.request("conversation", confirm, token=source) == receipt
+                lab.request("conversation", confirm, token=other, code=403)
+                orders = lab.board()["orders"]
+                assert orders[-1]["id"] == receipt["order_id"] and len(orders) == len(before["orders"]) + 1
+            print("V03 device denial kept both reviews pending for the original caller", flush=True)
+            print("AUTONOMY " + json.dumps(dict(user_actions=6, model_requests=0, dispatches=0,
+                  approvals=2, roots=2, runs=0)), flush=True)
 
 
 def requested_review():
@@ -190,6 +233,6 @@ def overlap():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    scenarios = {"V02": overlap, "V04": requested_review, "V06": intake_reuse}
+    scenarios = {"V02": overlap, "V03": review_devices, "V04": requested_review, "V06": intake_reuse}
     parser.add_argument("--case", choices=scenarios, required=True)
     scenarios[parser.parse_args().case]()
