@@ -549,6 +549,7 @@ fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() 
     let b = board(&s);
     let o = &b.orders[b.index(id.as_str().unwrap()).unwrap()];
     assert_eq!(o.owner, "8382");
+    assert!(o.read_only);
     assert_eq!(json!(o.parent), r["goal"]);
     let mut mv = json!({"action":"move","order_id":id,"revision":o.version,"board_version":b.version,"position":1});
     let move_card = invoke(&mut s, mv.clone()).unwrap();
@@ -617,4 +618,99 @@ fn dispatch_v2_review_after_reask_uses_the_first_question_and_only_one_action() 
         assert_eq!(count(&s.db, "order_dispatch"), 1);
         database::dispatch::verify(&s.db, 59).unwrap();
     }
+}
+
+#[test]
+fn dispatch_v2_order_read_only_child_cannot_receive_a_later_scope_grant() {
+    let (mut s, t, spec) = setup();
+    let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+    let load = |s: &Store| Board::load(&s.db, &project).unwrap();
+    let root=s.work_request("delta","0",&json!({"action":"create","request_id":mint_random_hex(8).unwrap(),
+        "version":load(&s).version,"outcome":mint_random_hex(8).unwrap(),"scope":"s","acceptance":"a",
+        "work_kind":"change","write_paths":["src"]})).unwrap().value;
+    let parent = &load(&s).orders[0];
+    assert!(!parent.read_only);
+    assert_eq!(parent.write_paths, ["src"]);
+    let mut create = json!({"action":"create","project_ref":spec["project_ref"],"parent":root["id"],
+        "parent_version":parent.version,"assignee_ref":t["project_refs"][0]["candidates"][0]["assignee_ref"],
+        "outcome":mint_random_hex(8).unwrap(),"scope":"s1","acceptance":"a","work_kind":"read_only"});
+    let propose = |s: &mut Store, spec: &Value| {
+        let mut request = tool(&t, spec);
+        request["tool"] = json!("chat_order");
+        s.secretary(&request).map(|out| out.value)
+    };
+    let mut bad = create.clone();
+    bad["write_scope"] = json!({"mode":"restricted","allow":["src"]});
+    assert!(propose(&mut s, &bad).is_err());
+    let approve = |s: &mut Store, spec: &Value| {
+        let q = propose(s, spec).unwrap();
+        assert_eq!(q["state"], "needs_review");
+        let card = requests::get(&s.db, field(&q, "request").unwrap()).unwrap();
+        s.secretary(
+            &json!({"action":"personal.decide","decision":"approve","id":card["id"],
+            "revision":card["revision"],"review_id":card["review_id"]}),
+        )
+        .unwrap()
+        .value
+    };
+    let child = approve(&mut s, &create);
+    let id = field(&child, "order_id").unwrap();
+    create["item"] = json!(2);
+    create["scope"] = json!("s2");
+    create["work_kind"] = json!("change");
+    create["write_scope"] = json!({"mode":"restricted","allow":["src/a"]});
+    let other = approve(&mut s, &create);
+    let writable = field(&other, "order_id").unwrap();
+    let mut b = load(&s);
+    let i = b.index(id).unwrap();
+    let j = b.index(writable).unwrap();
+    assert!(b.orders[i].read_only && b.orders[i].write_paths.is_empty());
+    assert!(!b.orders[j].read_only);
+    let ask = |b: &mut Board, order: &str| {
+        let run = mint_random_hex(16).unwrap();
+        s.db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms) VALUES(?,'delta','8382',?,1,2)",
+            [run.as_str(), order],
+        )
+        .unwrap();
+        s.db.execute(
+            "INSERT INTO run_environments(run,claim) VALUES(?,'{}')",
+            [&run],
+        )
+        .unwrap();
+        scope::request(
+            &s.db,
+            &project,
+            b,
+            "8382",
+            order,
+            &run,
+            &json!({"action":"scope.request","reason":"r","write_paths":["src/b"]}),
+        )
+    };
+    b.orders[i].state = "RUNNING".into();
+    assert_eq!(ask(&mut b, id).unwrap_err().code(), "read_only_assignment");
+    assert!(b.orders[i].scope_request.is_null());
+    b.orders[j].state = "RUNNING".into();
+    ask(&mut b, writable).unwrap();
+    let decision = json!({"id":writable,"scope_id":b.orders[j].scope_request["scope_id"],"approve":true,"note":"n"});
+    // Simulate an old outstanding scope decision on an explicitly read-only assignment.
+    let mut stale = b.clone();
+    stale.orders[j].read_only = true;
+    stale.orders[j].write_paths.clear();
+    stale.orders[j].scope_request["previous"] = json!([]);
+    assert!(!scope::current(&s.db, &project, &stale, &stale.orders[j]).unwrap());
+    for actor in ["8381", "0"] {
+        assert_eq!(
+            scope::decide(&s.db, &project, &mut stale, actor, &decision)
+                .unwrap_err()
+                .code(),
+            "read_only_assignment"
+        );
+        assert!(stale.orders[j].write_paths.is_empty());
+        assert_eq!(stale.orders[j].scope_request["status"], "pending");
+    }
+    scope::decide(&s.db, &project, &mut b, "8381", &decision).unwrap();
+    assert_eq!(b.orders[j].write_paths, ["src/a", "src/b"]);
+    assert!(b.orders[i].write_paths.is_empty());
 }
