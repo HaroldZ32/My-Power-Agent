@@ -537,7 +537,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "woken_parents_count": effect["impact"]["woken_parents_total"],
     });
 
-    json!({
+    let mut envelope = json!({
         "identity": call.turn["to"]["identity"],
         "session": call.turn["session"],
         "source_turn": call.key(),
@@ -549,7 +549,12 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "audience": audience,
         "dependencies": dependencies,
         "impact_set": impact_set,
-    })
+    });
+    if call.turn["review_required"] == true {
+        envelope["review"] = json!("before_dispatch");
+        envelope["review_sources"] = call.turn["review_sources"].clone();
+    }
+    envelope
 }
 
 fn review_id_with_envelope(call: &Call<'_>, effect: &Value, envelope: Option<&Value>) -> String {
@@ -1853,6 +1858,7 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     {
         return conflict("stale_review");
     }
+    provenance::check_review(&turn, r, req)?;
     if let Some(out) = inquiry::invalidate(db, r)? {
         return Ok(out);
     }
@@ -3052,6 +3058,7 @@ pub(in crate::store::work) fn perform(
         return conflict("inactive_plan");
     }
     let mut turn = receipt(tx, field(&r, "turn")?)?;
+    provenance::check_review(&turn, &r, &r["decision"])?;
     if turn["reply_protocol"] != 1 {
         return conflict("review_required_after_upgrade");
     }

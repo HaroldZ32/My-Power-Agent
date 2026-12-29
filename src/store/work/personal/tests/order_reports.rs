@@ -1,4 +1,5 @@
 mod authorization;
+mod disclosure;
 mod waits;
 
 use super::*;

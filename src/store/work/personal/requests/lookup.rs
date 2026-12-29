@@ -190,6 +190,7 @@ impl Call<'_> {
             &[
                 "view",
                 "project",
+                "report_ref",
                 "filter",
                 "order_id",
                 "cursor",
@@ -215,6 +216,19 @@ impl Call<'_> {
         )?;
         let topic = field(self.args, "view")?;
         governance::validate(self.args, topic)?;
+        if let Some(reference) = self.args.get("report_ref").filter(|r| !r.is_null()) {
+            if topic != "reports"
+                || !self.secretary()
+                || self.turn["business_reads"] != true
+                || !self.args["project"].is_string()
+                || !self.args["cursor"].is_null()
+                || reference
+                    .as_str()
+                    .is_none_or(|s| s.is_empty() || s.len() > 128)
+            {
+                return invalid("invalid_chat_view_filter");
+            }
+        }
         let governed = governance::supports(topic);
         if governed && !self.secretary() {
             return invalid("outside_appointment");
@@ -503,8 +517,14 @@ impl Call<'_> {
             target
         };
         self.can_read(&resource)?;
+        if self.args["report_ref"].is_string() && self.args["project"] != resource["project"] {
+            return conflict("report_unavailable");
+        }
         if granted.is_none() {
-            let allow_reuse = !(models_view && self.args["refresh"] == true);
+            // Delivery and audience can change independently of a board
+            // version. Always resolve an event reference against live rows.
+            let allow_reuse =
+                self.args["report_ref"].is_null() && !(models_view && self.args["refresh"] == true);
             let perm = self.allowed(&resource)?;
             if perm == Some(false) {
                 return self.record(
@@ -556,6 +576,22 @@ impl Call<'_> {
     fn reports(&self, resource: &Value, board: &Board) -> Result<Value> {
         let project = field(resource, "project")?;
         let instance = field(resource, "instance")?;
+        if let Some(key) = self.args["report_ref"].as_str() {
+            let report = reports::by_reference(self.db, self.turn, resource, key, |metadata| {
+                self.mark_disclosure(
+                    resource,
+                    "reports",
+                    &json!({
+                        "report_ref":key,"version":board.version,
+                        "order_id":metadata["order_id"],"revision":metadata["revision"]
+                    }),
+                )
+            })?;
+            return Ok(
+                json!({"project":project,"instance":instance,"topic":"reports",
+                "report_ref":key,"version":board.version,"items":[report],"total":1}),
+            );
+        }
         let actor = field(&self.turn["to"], "id")?;
         let secretary = self.secretary();
         let candidates: Vec<_> = board
@@ -649,6 +685,11 @@ impl Call<'_> {
                 break (row.get::<_, String>(0)?, stored_json(row.get(2)?)?);
             }
         };
+        if self.turn["review_required"] != true && provenance::contains_body(topic, &orig_result) {
+            // Pre-upgrade lookups lack a provenance entry. Revalidate the
+            // entire read and persist its source before replaying any body.
+            return Ok(None);
+        }
         let orig_input_version = orig_result["input_version"].as_u64().unwrap_or(0);
         let direct_or_session = session_allowed || self.direct_read(topic);
 
@@ -903,9 +944,12 @@ impl Call<'_> {
             let has_host_records = body["host_records"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty());
-            let mut disclosed = has_host_records || body["restricted"] == true || !calls.is_empty();
+            let mut disclosed = has_host_records
+                || body["restricted"] == true
+                || body["review_required"] == true
+                || !calls.is_empty();
             let mut refs = Vec::new();
-            for (cid, tool, args, result) in &calls {
+            for (cid, tool, _, result) in &calls {
                 let state = result["state"].as_str().unwrap_or_default();
                 if matches!(state, "verified" | "answered" | "done") {
                     disclosed = true;
@@ -924,11 +968,6 @@ impl Call<'_> {
                 }
                 if result["request"].is_string() {
                     ev["request"] = result["request"].clone();
-                }
-                if matches!(state, "unavailable" | "denied" | "blocked_by_turn_intent") {
-                    if let Some(input) = safe_args(tool, args) {
-                        ev["input"] = input;
-                    }
                 }
                 refs.push(ev);
             }
@@ -2869,6 +2908,11 @@ impl Call<'_> {
                 o,
                 live_run_orders.contains(&o.id),
             );
+            self.mark_disclosure(
+                &json!({"project":project,"instance":uid}),
+                topic,
+                &json!({"version":board.version,"order_id":o.id,"revision":o.version}),
+            )?;
             let mut detail = json!({
                 "kind": "order",
                 "order_id": o.id,
@@ -3033,7 +3077,6 @@ impl Call<'_> {
                 "parent": o.parent,
                 "queue_position": idx + 1,
                 "version": o.version,
-                "title": clean_text(&o.outcome, 96),
                 "phase": act.phase,
                 "state": o.state,
                 "next": act.next,
@@ -3204,7 +3247,7 @@ fn projects_directory(db: &Connection) -> Result<(String, Vec<Value>)> {
     let ver = sha256_hex(&json!(raw).to_string());
     let items = raw
         .into_iter()
-        .map(|(project, _, status)| json!({"project":project,"status":status}))
+        .map(|(project, uid, status)| json!({"project":project,"project_ref":uid,"status":status}))
         .collect();
     Ok((ver, items))
 }

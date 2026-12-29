@@ -1,0 +1,168 @@
+//! Structured mailbox tests. No host, generated speech or fixtures acting as
+//! a model; the source and the post-commit side effects are the assertions.
+use super::*;
+
+fn open(s: &Store, key: &str) -> Value {
+    let mut req = message(&s.db, key);
+    req["text"] = json!(mint_random_hex(16).unwrap());
+    begin_with_read_policy(&s.db, &req, true).unwrap();
+    launch(&s.db, key).unwrap()
+}
+
+fn lookup(s: &mut Store, turn: &Value, args: Value) -> Result<Value> {
+    Ok(
+        s.secretary(&json!({"action":"personal.tool","tool":"chat_lookup",
+        "request_id":turn["request_id"],"actor":turn["to"]["id"],"attempt":turn["starts"],
+        "args":args}))?
+            .value,
+    )
+}
+
+#[test]
+fn disclosure_delivered_report_requires_one_version_bound_review() {
+    let mut s = store();
+    let order = dispatch(&mut s, 1).pop().unwrap();
+    change(&mut s, |b| submit(&mut b.orders[0], "body-canary")).unwrap();
+    consume(&mut s, false).unwrap();
+    let report = reports(&s).pop().unwrap();
+    let turn = open(&s, "check-body");
+    let key = &report["request_id"];
+    assert_eq!(turn["report_references"][0]["report_ref"], *key);
+    assert_eq!(turn["report_references"][0]["order_id"], order);
+    assert!(!turn.to_string().contains("body-canary"));
+    let queue = lookup(&mut s, &turn, json!({"project":"delta","view":"progress"})).unwrap();
+    assert!(queue["orders"][0]["title"].is_null());
+    assert!(queue["lines"][1]["title"].is_null());
+    assert!(receipt(&s.db, "check-body").unwrap()["review_required"].is_null());
+    let args = json!({"project":"delta","view":"reports","report_ref":key});
+    fault(
+        &s.db,
+        "UPDATE ON personal_turns WHEN NEW.body->>'review_required'=1",
+    );
+    assert!(lookup(&mut s, &turn, args.clone()).is_err());
+    resume(&s.db);
+    assert!(receipt(&s.db, "check-body").unwrap()["review_required"].is_null());
+    let result = lookup(&mut s, &turn, args.clone()).unwrap();
+    assert_eq!(result["items"][0]["evidence"], "body-canary");
+    let current = receipt(&s.db, "check-body").unwrap();
+    assert_eq!(current["review_required"], true);
+    assert_eq!(current["review_sources"][0]["report_ref"], *key);
+    assert_eq!(current["review_sources"][0]["call_id"], result["call_id"]);
+    assert!(!current["review_sources"]
+        .to_string()
+        .contains("body-canary"));
+    assert_eq!(board(&s.db).orders[0].state, "SUBMITTED");
+    let proposal = s
+        .secretary(&json!({"action":"personal.tool","tool":"chat_goal",
+        "request_id":turn["request_id"],"actor":turn["to"]["id"],"attempt":1,
+        "args":{"action":"rework","project":"delta","goal":order,"note":"fix-01"}}))
+        .unwrap()
+        .value;
+    let id = field(&proposal, "request").unwrap();
+    let end = finish(
+        &s.db,
+        &json!({"action":"personal.finish","request_id":turn["request_id"],"attempt":1}),
+    )
+    .unwrap();
+    assert!(end["manager_consultation"].is_null());
+    assert_eq!(board(&s.db).orders[0].state, "SUBMITTED");
+    let review = requests::get(&s.db, id).unwrap();
+    assert_eq!(review["envelope"]["review"], "before_dispatch");
+    assert_eq!(
+        review["envelope"]["review_sources"],
+        current["review_sources"]
+    );
+    assert_eq!(
+        review["effect"]["order"]["version"],
+        report["order_receipt"]["version"]
+    );
+    assert_eq!(
+        list(&s.db, &json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let mut decision = json!({"action":"personal.decide","id":id,"revision":review["revision"],
+        "decision":"approve","review_id":"stale"});
+    assert!(s.secretary(&decision).is_err());
+    decision["review_id"] = review["review_id"].clone();
+    s.secretary(&decision).unwrap();
+    let perform = json!({"action":"personal.perform","id":id});
+    let applied = s.secretary(&perform).unwrap().value;
+    assert_eq!(applied["state"], "done");
+    let b = board(&s.db);
+    assert_ne!(b.orders[0].state, "SUBMITTED");
+    s.secretary(&perform).unwrap();
+    assert_eq!(board(&s.db).version, b.version);
+    let fresh = open(&s, "fresh-item");
+    assert!(fresh["review_required"].is_null());
+    assert!(!fresh["history"].to_string().contains("body-canary"));
+    assert!(fresh["report_references"].as_array().unwrap().is_empty());
+    assert!(lookup(&mut s, &fresh, args).is_err());
+}
+
+#[test]
+fn disclosure_revoked_or_replaced_report_never_falls_through_to_another_version() {
+    let mut s = store();
+    dispatch(&mut s, 1);
+    change(&mut s, |b| submit(&mut b.orders[0], "earlier")).unwrap();
+    consume(&mut s, false).unwrap();
+    let turn = open(&s, "stale-report");
+    let key = &turn["report_references"][0]["report_ref"];
+    assert!(key.is_string());
+    change(&mut s, |b| submit(&mut b.orders[0], "later")).unwrap();
+    consume(&mut s, false).unwrap();
+    let args = json!({"project":"delta","view":"reports","report_ref":key});
+    assert!(lookup(&mut s, &turn, args).is_err());
+    let fresh = reports(&s)
+        .into_iter()
+        .find(|t| t["order_receipt"]["status"] == "current")
+        .unwrap();
+    assert_ne!(fresh["request_id"], *key);
+    let args = json!({"project":"delta","view":"reports","report_ref":fresh["request_id"]});
+    s.db.execute(
+        "UPDATE personal_turns SET identity='other' WHERE request_id=?",
+        [fresh["request_id"].as_str()],
+    )
+    .unwrap();
+    assert!(lookup(&mut s, &turn, args).is_err());
+    assert!(receipt(&s.db, "stale-report").unwrap()["review_required"].is_null());
+}
+
+#[test]
+fn disclosure_parent_and_queued_siblings_share_the_authentication_boundary() {
+    let mut s = store();
+    let order = dispatch(&mut s, 1).pop().unwrap();
+    let parent = open(&s, "parent-request");
+    finish(&s.db,&json!({"action":"personal.finish","request_id":parent["request_id"],"attempt":1,"answer":"a"})).unwrap();
+    for key in ["child-a", "child-b"] {
+        s.db.execute("INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
+            SELECT identity,?1,?1,'queued',json_set(body,'$.parent_turn',request_id,'$.resume_id',?1),created_ms,updated_ms
+            FROM personal_turns WHERE request_id=?2",params![key,"parent-request"]).unwrap();
+    }
+    let first = launch(&s.db, "child-a").unwrap();
+    let lookup_result = lookup(
+        &mut s,
+        &first,
+        json!({"project":"delta","view":"progress","order_id":order}),
+    )
+    .unwrap();
+    let original = receipt(&s.db, "parent-request").unwrap();
+    assert_eq!(original["review_required"], true);
+    assert_eq!(
+        original["review_sources"][0]["call_id"],
+        lookup_result["call_id"]
+    );
+    assert_eq!(
+        receipt(&s.db, "child-b").unwrap()["review_sources"],
+        original["review_sources"]
+    );
+    assert_eq!(original["status"], "done");
+    s.db.execute(
+        "UPDATE personal_turns SET identity='other' WHERE request_id='parent-request'",
+        [],
+    )
+    .unwrap();
+    assert!(receipt(&s.db, "child-b").is_err());
+}

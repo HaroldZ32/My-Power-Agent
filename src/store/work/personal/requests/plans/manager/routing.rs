@@ -188,7 +188,8 @@ pub(in crate::store::work::personal::requests::plans) fn annotate(
 /// These plans issue only the authenticated human's routine instruction.
 /// Other operations and every change to the roster require their own review.
 pub(super) fn routine(turn: &Value, plan: &Value) -> bool {
-    if !plan["personnel_changes"].is_null()
+    if turn["review_required"] == true
+        || !plan["personnel_changes"].is_null()
         || !plan["grant"].is_null()
         || plan["reference_diff"].is_object()
         || plan["reference_diffs"].is_array()

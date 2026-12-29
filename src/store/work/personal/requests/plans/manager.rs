@@ -154,7 +154,8 @@ pub(in crate::store::work::personal) fn reserve(
     delegation::constrain(db, &mut scoped, &r["effect"])?;
     let turn = &scoped;
     let e = &r["effect"];
-    if r["kind"] != "plan"
+    if turn["review_required"] == true
+        || r["kind"] != "plan"
         || r["state"] != "pending"
         || r["session"] != turn["session"]
         || r["turn"] != turn["request_id"]
