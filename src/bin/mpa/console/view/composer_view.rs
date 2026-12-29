@@ -289,6 +289,11 @@ impl App {
                 )
             }) {
                 tr("Pending ", "待办 ")
+            } else if matches!(
+                menu.options.first(),
+                Some((_, composer::Choice::Personal(personal::Operation::Ready, _)))
+            ) {
+                tr("Review ", "验收与交付 ")
             } else if menu.options.first().is_some_and(|(_, choice)| {
                 matches!(choice, composer::Choice::Perform(Op::BriefingPick(_)))
             }) {

@@ -844,6 +844,38 @@ mod tests {
     }
 
     #[test]
+    fn multiple_ready_goals_offer_a_review_instead_of_a_contact_picker() {
+        for width in [32, 112] {
+            let mut app = home();
+            app.composer.menu = Some(Search {
+                contacts: true,
+                mention: false,
+                query: String::new(),
+                selected: 0,
+                options: ["Aster", "Cobalt"]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            name.to_string(),
+                            Choice::Personal(personal::Operation::Ready, json!({"project":name})),
+                        )
+                    })
+                    .collect(),
+            });
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(width, 14)).unwrap();
+            let frame = term.draw(|f| app.draw(f)).unwrap();
+            let screen = frame
+                .buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(screen.contains("Aster") && screen.contains("Cobalt"));
+            assert!(screen.contains(tr("Review ", "验收与交付 ")), "{screen}");
+        }
+    }
+
+    #[test]
     fn menus_paint_both_colors_after_clear_including_empty_results() {
         use agent_channel::theme::Theme;
         use ratatui::{
