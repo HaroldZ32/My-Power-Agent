@@ -3,7 +3,7 @@
 use super::*;
 use crate::snapshot::{includes, writable_path};
 
-const UNCLEAR: &str = "clarify_user_write_paths";
+pub(super) const UNCLEAR: &str = "clarify_user_write_paths";
 const OUTSIDE: &str = "outside_user_write_scope";
 
 #[derive(Clone, Copy, PartialEq)]
@@ -14,6 +14,23 @@ enum Rule {
 
 fn any(text: &str, markers: &[&str]) -> bool {
     markers.iter().any(|m| text.contains(m))
+}
+
+fn limit_prefix(before: &str) -> bool {
+    [
+        "仅限",
+        "只限",
+        "只在",
+        "仅在",
+        "仅允许",
+        "只允许",
+        "limited to",
+        "restricted to",
+        "only",
+    ]
+    .iter()
+    .any(|m| before.ends_with(m))
+        || before.contains("limit ") && before.ends_with("to")
 }
 
 fn rule(before: &str, after: &str) -> Option<Rule> {
@@ -71,20 +88,7 @@ fn rule(before: &str, after: &str) -> Option<Rule> {
     // Limit markers only constrain the literal which follows them. Neither
     // an ordinary filename nor a quoted example is a new authorization.
     if (writes && any(before, &["只", "仅", "only", "限定在", "限制在"]))
-        || [
-            "仅限",
-            "只限",
-            "只在",
-            "仅在",
-            "仅允许",
-            "只允许",
-            "limited to",
-            "restricted to",
-            "only",
-        ]
-        .iter()
-        .any(|m| before.ends_with(m))
-        || before.contains("limit ") && before.ends_with("to")
+        || limit_prefix(before)
         || after.starts_with("以外") && any(after, &["别", "不", "禁止"])
         || after.trim_end_matches('.') == "only"
     {
@@ -130,16 +134,31 @@ fn quoted_name(raw: &str, start: usize) -> Option<&str> {
     Some(raw[start..].split_once(closing)?.0)
 }
 
-// A preamble can limit several projects. Never forward a quoted instruction
-// or an example as a common clause. A literal quoted path can be shared.
-pub(super) fn shared_limit(raw: &str, quoted: &[String]) -> bool {
-    quoted.iter().all(|path| {
-        path.split('/')
+pub(super) enum SharedLimit {
+    None,
+    Literal,
+    Unclear,
+}
+
+// Splitting the turn happens before loading each project's policy. Preserve
+// literal directory names for that later check. A malformed limit must
+// still block writes without forwarding quoted prose to another project.
+pub(super) fn shared_limit(raw: &str, quoted: &[String]) -> SharedLimit {
+    if matches!(resolve([raw], None, &[]), Ok(None)) {
+        return SharedLimit::None;
+    }
+    if quoted.iter().all(|path| {
+        let name = path.strip_prefix("./").unwrap_or(path);
+        let name = name.strip_suffix('/').unwrap_or(name);
+        name.split('/')
             .next()
             .is_some_and(|root| !root.chars().any(char::is_whitespace))
-            && path_like(path, None)
-            && writable_path(path)
-    }) && !matches!(resolve([raw], None, &[]), Ok(None))
+            && writable_path(name)
+    }) {
+        SharedLimit::Literal
+    } else {
+        SharedLimit::Unclear
+    }
 }
 
 #[derive(Default)]
@@ -168,26 +187,30 @@ impl Limits {
             let token = part.trim_end_matches(|c| !path_char(c));
             // Quotes bind a complete filename. Never authorize the first
             // word as a directory if the actual path contains whitespace.
-            let token =
-                quoted_name(raw, index).unwrap_or_else(|| token.strip_suffix('.').unwrap_or(token));
+            let quoted = quoted_name(raw, index);
+            let token = quoted.unwrap_or_else(|| token.strip_suffix('.').unwrap_or(token));
             if token.is_empty() {
                 continue;
             }
             let before = &plain[end..index];
             let after = plain[index + token.len()..].trim_start();
             if !path_like(token, policy) {
-                // A bare name outside the known directories may be a feature
-                // rather than a file. Never silently replace it with all grants.
-                if raw[index + token.len()..]
+                // An unknown name directly following a limit needs a
+                // clarification. A replacement label ("change ... to X")
+                // is ordinary text even when the new label is quoted.
+                let terminal = raw[index + token.len()..]
                     .trim()
                     .trim_matches(['。', '；', ';', '!', '！', '.'])
-                    .is_empty()
-                    && rule(before, "") == Some(Rule::Only)
-                    && [
-                        "改", "写", "编辑", "仅限", "only", "edit", "modify", "touch", "write",
-                    ]
-                    .iter()
-                    .any(|marker| before.trim_end().ends_with(marker))
+                    .is_empty();
+                if (quoted.is_some() || terminal)
+                    && rule(before, after).is_some()
+                    && (limit_prefix(before.trim_end())
+                        || [
+                            "改", "写", "写入", "编辑", "edit", "modify", "change", "touch",
+                            "write", "except",
+                        ]
+                        .iter()
+                        .any(|marker| before.trim_end().ends_with(marker)))
                 {
                     return Err(UNCLEAR);
                 }
