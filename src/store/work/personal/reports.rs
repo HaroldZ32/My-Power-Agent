@@ -6,6 +6,8 @@ use crate::store::dispatch::OrderEvent;
 
 mod audience;
 mod delivery;
+mod references;
+pub(super) use references::{by_reference, references};
 
 use audience::Route;
 pub(in crate::store::work) use delivery::consume;
@@ -249,6 +251,10 @@ impl Event {
     /// Re-read facts under the current project instance and authority.
     /// Never reconstruct an instruction from the originating chat.
     fn resolve(&self, db: &Connection) -> Result<Option<Report>> {
+        self.project(db, true)
+    }
+
+    fn project(&self, db: &Connection, include_body: bool) -> Result<Option<Report>> {
         let Some(project) = db
             .query_row(
                 "SELECT project FROM project_instances WHERE uid=?",
@@ -300,6 +306,12 @@ impl Event {
         report["result_ref"] = json!(result_ref(target));
         report["target"] = json!(target.id);
         report["owner"] = json!(target.owner);
+        if !include_body {
+            return Ok(Some(Report {
+                view: report,
+                route,
+            }));
+        }
         report["outcome"] = json!(report_text(&root.outcome));
         match self.fact.kind.as_str() {
             SUBMITTED => {

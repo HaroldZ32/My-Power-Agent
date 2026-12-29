@@ -998,6 +998,7 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
         "unified_state": unified_state,
         "kind": m["kind"],
         "project": m["project"],
+        "instance": m["instance"],
         "source_turn": m["source_turn"],
         "goal": m["goal"],
         "constraints": m["constraints"],

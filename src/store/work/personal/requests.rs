@@ -4,6 +4,8 @@ use super::*;
 
 pub(super) mod items;
 mod lookup;
+mod provenance;
+pub(super) use provenance::inherit;
 pub(super) mod native;
 pub(in crate::store) mod plans;
 
@@ -543,6 +545,7 @@ impl Call<'_> {
         if result.to_string().len() > MAX_TOOL_RESULT_BYTES {
             return invalid("tool_result_too_large");
         }
+        self.record_disclosure(resource, &result)?;
         self.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state'='waiting'",
             params![self.id,self.session(),self.key(),self.tool,self.scope(resource),self.args.to_string(),result.to_string(),now])?;
@@ -736,6 +739,15 @@ impl Call<'_> {
         details["resource"] = resource.clone();
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
+        // Preserve the meaning of conversation-only clarifications across
+        // fresh hosts. Project-generated picks and questions following a
+        // body read retain only their references in default context.
+        if self.tool == "chat_question"
+            && resource["kind"] == "clarification"
+            && self.turn["review_required"] != true
+        {
+            details["conversation_clarification"] = json!(true);
+        }
         if self.turn["dispatch_protocol"] == 2
             && (kind == "question" || details["operation_id"].is_string())
         {
@@ -1669,16 +1681,54 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
         return Ok(vec![]);
     };
     let mut stmt = db.prepare(
-        "SELECT c.result FROM chat_requests r
+        "SELECT c.result,r.id,r.revision,r.decision->'choices',
+            coalesce(c.tool='chat_question' AND r.body->>'conversation_clarification'=1
+                AND r.body->>'$.resource.kind'='clarification' AND r.body->>'local_choices' IS NOT 1,0)
+        FROM chat_requests r
         JOIN chat_calls c ON c.id=r.call_id AND c.turn=coalesce(r.body->>'call_turn',r.turn) AND c.session=r.session
-        WHERE r.turn=? AND r.session=? AND r.kind='question' AND r.state='answered'
-        AND r.id!=? AND r.expires_ms>? AND json_type(c.result,'$.question')='text' AND r.body->>'root_question_id' IS ?
+        WHERE r.turn=?1 AND r.session=?2 AND r.kind='question' AND r.state='answered'
+        AND r.id!=?3 AND r.expires_ms>?4 AND json_type(c.result,'$.question')='text'
+        AND r.identity=?5 AND r.body->>'$.requester.identity'=?5 AND r.body->>'audience'='human:0'
+        AND c.result->>'state'='answered' AND r.decision->>'decision'='answer'
+        AND r.body->>'root_question_id' IS ?6
         ORDER BY r.seq DESC",
     )?;
-    let rows=stmt.query_map(params![items::parent(turn)?,field(turn,"session")?,latest,now_ms(),turn["root_question_id"].as_str()],|r|{
-        let value=stored_json(r.get(0)?)?;
-        Ok(json!({"question":value["question"],"choices":value["choices"],"text":value["text"]}))
-    })?;
+    let rows = stmt.query_map(
+        params![
+            items::parent(turn)?,
+            field(turn, "session")?,
+            latest,
+            now_ms(),
+            field(&turn["to"], "identity")?,
+            turn["root_question_id"].as_str()
+        ],
+        |r| {
+            let value = stored_json(r.get(0)?)?;
+            let selected = r
+                .get::<_, Option<String>>(3)?
+                .map(stored_json)
+                .transpose()?;
+            let mut answer = json!({"text":value["text"],"request_id":r.get::<_,String>(1)?,
+                "revision":r.get::<_,i64>(2)?,"selection":selected});
+            if r.get::<_, bool>(4)? {
+                // answer() saved only the chosen labels. Never copy the
+                // original list of choices, the tool input or local paths.
+                let question = value["question"].as_str().and_then(|s| prompt_text(s).ok());
+                let choices = value["choices"].as_array().and_then(|labels| {
+                    labels
+                        .iter()
+                        .map(|label| label.as_str().and_then(|s| prompt_text(s).ok()))
+                        .collect::<Option<Vec<_>>>()
+                });
+                if let (Some(question), Some(choices)) = (question, choices) {
+                    answer["question"] = json!(question);
+                    answer["choices"] = json!(choices);
+                    answer["origin"] = json!("chat_question");
+                }
+            }
+            Ok(answer)
+        },
+    )?;
     let mut answers = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     answers.reverse();
     Ok(answers)
@@ -1694,6 +1744,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "chat_lookup" => &[
             "view",
+            "report_ref",
             "project",
             "person",
             "people",
@@ -1960,7 +2011,7 @@ pub(super) fn scope_denied(db: &Connection, turn: &Value, source: &Value) -> Res
     let Ok(resource) = resource_for_check(&call, source) else {
         return Ok(true);
     };
-    Ok(matches!(call.allowed(&resource), Ok(Some(false))))
+    Ok(call.allowed(&resource)? == Some(false))
 }
 
 pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> Result<bool> {
@@ -2103,6 +2154,13 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                     };
                     (false, Some(why))
                 }
+            };
+            let (reusable, reason) = if reusable
+                && provenance::contains_body(source["view"].as_str().unwrap_or_default(), &result)
+            {
+                (false, Some("body_requires_explicit_read"))
+            } else {
+                (reusable, reason)
             };
             checked.push(json!({
                 "call_id": id,
