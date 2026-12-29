@@ -985,6 +985,11 @@ impl App {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
         let mut scroll = 0;
         let mut message = |f: &mut Frame, body: String| {
+            // A wrapped word ending in a wide glyph can extend one cell
+            // past ratatui's wrap width. Keep that cell inside the border
+            // and count scrollable lines using the same width we render.
+            let mut content = content;
+            content.width = content.width.saturating_sub(1);
             let trim = !extended;
             let para = Paragraph::new(body).wrap(Wrap { trim });
             let extra = para

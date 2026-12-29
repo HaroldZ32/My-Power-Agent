@@ -6,6 +6,17 @@ fn q(v: &Value) -> String {
     format!("{:?}", text(v))
 }
 
+// Only prose may span lines. Quote every line (even empty ones) so a
+// reported test result cannot insert a new label or terminal command.
+fn quoted_lines(v: &Value) -> String {
+    text(v)
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| format!("{line:?}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(super) fn evidence(g: &Value) -> String {
     let p = &g["verification"];
     [
@@ -28,9 +39,9 @@ pub(super) fn evidence(g: &Value) -> String {
         format!(
             "{} {}\n{} {}",
             tr("Checks", "验证要求"),
-            q(&p["checks"]),
+            quoted_lines(&p["checks"]),
             tr("Evidence", "验证证据"),
-            q(&p["evidence"])
+            quoted_lines(&p["evidence"])
         ),
     ]
     .join("\n\n")
@@ -143,19 +154,19 @@ impl<'a> Review<'a> {
                 tr("Goal", "目标"),
                 q(&o["id"]),
                 o["version"],
-                q(&o["outcome"])
+                quoted_lines(&o["outcome"])
             ),
             format!(
                 "{} {}",
                 tr("Acceptance criteria", "验收标准"),
-                q(&o["acceptance"])
+                quoted_lines(&o["acceptance"])
             ),
             format!(
                 "{} {} · {}\n{}",
                 tr("Leader", "负责人"),
                 q(&o["owner"]),
                 q(&o["delivery_run"]),
-                q(&o["result"])
+                quoted_lines(&o["result"])
             ),
             format!(
                 "{}\n{}",
@@ -171,8 +182,8 @@ impl<'a> Review<'a> {
                 tr("Accepted subtask", "已验收子任务"),
                 q(&child["id"]),
                 q(&child["owner"]),
-                q(&child["outcome"]),
-                q(&child["result"])
+                quoted_lines(&child["outcome"]),
+                quoted_lines(&child["result"])
             ));
         }
         lines.join("\n\n")
