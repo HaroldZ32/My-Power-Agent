@@ -71,6 +71,15 @@ def sample(lab, stack, old, scenario):
             lab.write(action="automatic", on=True)
             expected = "SUBMITTED" if scenario == "submitted" else "WAITING"
             lab.until(lambda: lab.board()["orders"][0]["state"], lambda s: s == expected, timeout=40)
+            # M71 commits the order before asynchronously creating its work
+            # memory database. Interrupt only the parked delivery, including
+            # when capture was legitimately skipped and no file is expected.
+            [(run,)] = db.execute("""SELECT id FROM work_runs WHERE project='a' AND order_id=?
+                                     AND owner=? AND ended_ms IS NOT NULL""", (goal, LEADER)).fetchall()
+            capture = lab.until(lambda: lab.work(action="run.capture", run=run),
+                                lambda receipt: receipt["state"] not in ("pending", "collecting"), timeout=40)
+            assert capture["state"] in ("saved", "skipped"), capture["state"]
+            assert capture["run"] == run and capture["final"]["state"] == expected
             api.process.kill()
             api.process.wait(timeout=10)
         finally:
@@ -91,7 +100,7 @@ def sample(lab, stack, old, scenario):
             else:
                 assert q.get("options") is None
             assert q["id"] == order["question_id"] and q["version"] == order["version"]
-    print("M71 parked, one root result", expected, api.posts, leader.posts, flush=True)
+    print("M71 parked, one root result", expected, api.posts, leader.posts, "capture", capture["state"], flush=True)
     return goal, approvals, order
 
 
