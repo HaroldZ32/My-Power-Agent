@@ -299,6 +299,27 @@ fn order_brief(
     review
 }
 
+// Revise and reassign cannot change the existing grants. Do not claim to
+// honor a narrower instruction while retaining the previous access.
+fn unchanged_paths(call: &Call<'_>, board: &Board, order: &Order) -> Option<Preview> {
+    if order.write_paths.is_empty() && !order.planning {
+        return None;
+    }
+    match turn_paths(call.turn, board, &order.write_paths) {
+        Ok(Some(paths))
+            if order.write_paths.is_empty()
+                || order
+                    .write_paths
+                    .iter()
+                    .any(|path| !crate::snapshot::includes(&paths, path)) =>
+        {
+            Some(Preview::Unavailable("outside_user_write_scope"))
+        }
+        Err(reason) => Some(Preview::Unavailable(reason)),
+        _ => None,
+    }
+}
+
 // Resolve the same order for the consultation and the final approval.
 pub(in crate::store::work::personal::requests::plans) fn select_assignment_target(
     call: &Call<'_>,
@@ -413,6 +434,9 @@ pub(in crate::store::work::personal::requests::plans) fn select_assignment_targe
             return Ok(Err(Preview::Unavailable("active_work_run")));
         }
 
+        if let Some(need) = unchanged_paths(call, b, o) {
+            return Ok(Err(need));
+        }
         Ok(Ok(idx))
     }
 }
@@ -463,7 +487,10 @@ pub(super) fn preview(
                 Err(pr) => return Ok(pr),
             };
 
-            let write_paths = runs::grants(a, Some(parent_order))?;
+            let write_paths = match child_paths(call, &b, parent_order)? {
+                Ok(paths) => paths,
+                Err(need) => return Ok(need),
+            };
 
             let mut dep_ids = Vec::new();
             if let Some(raw_deps) = a.get("depends_on").filter(|v| !v.is_null()) {
@@ -1446,6 +1473,9 @@ pub(super) fn preview(
                 }
             }
 
+            if let Some(need) = unchanged_paths(call, &b, o) {
+                return Ok(need);
+            }
             let new_outcome = match a.get("outcome").filter(|v| !v.is_null()) {
                 Some(_) => field(a, "outcome")?.to_owned(),
                 None => o.outcome.clone(),
@@ -1783,6 +1813,9 @@ pub(super) fn apply(
         "order_version": o.version,
         "board_version": b.version,
     });
+    if action == "create" {
+        step_body["write_paths"] = json!(o.write_paths);
+    }
     if matches!(action, "hold" | "release") {
         step_body["in_flight"] = e["impact"]["in_flight"].clone();
         step_body["keeps_running_attempts"] = json!(true);
@@ -1806,6 +1839,9 @@ pub(super) fn apply(
         "board_version": b.version,
         "version": b.version,
     });
+    if action == "create" {
+        out.value["write_paths"] = step_body["write_paths"].clone();
+    }
     if matches!(action, "hold" | "release") {
         for key in ["in_flight", "keeps_running_attempts", "project_stopped"] {
             out.value[key] = step_body[key].clone();

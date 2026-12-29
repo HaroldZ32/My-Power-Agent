@@ -1,5 +1,6 @@
 //! The original local request limits the root before any technical plan.
 use super::*;
+mod children;
 
 const REQUEST: &str = "请给 delta 项目修复导出，只允许修改 src/a.rs";
 

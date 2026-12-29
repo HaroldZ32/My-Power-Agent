@@ -381,8 +381,28 @@ pub(super) fn assignment_target(
     board: &Board,
     p: &ProjectRecord,
 ) -> PlanCheck<usize> {
+    if let Some(fields) = controls::allowed_fields_for(field(call.args, "action")?) {
+        models::check_fields(call.args, fields)?;
+    }
     let live = load_live_run_orders(call.db, project)?;
     controls::select_assignment_target(call, project, uid, board, p, &live)
+}
+
+pub(super) fn child_paths(
+    call: &Call<'_>,
+    board: &Board,
+    parent: &Order,
+) -> PlanCheck<Vec<String>> {
+    let proposed = runs::grants(call.args, Some(parent))?;
+    // A child has no later planning stage. Missing paths mean no writes,
+    // even if the parent or the current instruction names writable files.
+    if proposed.is_empty() {
+        return Ok(Ok(proposed));
+    }
+    Ok(match turn_paths(call.turn, board, &proposed) {
+        Ok(paths) => Ok(paths.unwrap_or(proposed)),
+        Err(reason) => Err(Preview::Unavailable(reason)),
+    })
 }
 
 fn load_live_run_orders(db: &Connection, project: &str) -> Result<BTreeSet<String>> {

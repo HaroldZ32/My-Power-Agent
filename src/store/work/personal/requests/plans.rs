@@ -51,6 +51,29 @@ fn entries(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
+// Roots and children must respect the same authenticated item, including
+// shared restrictions and later corrections, before any Manager consultation.
+fn turn_paths(
+    turn: &Value,
+    b: &Board,
+    proposed: &[String],
+) -> std::result::Result<Option<Vec<String>>, &'static str> {
+    let item = turn["dispatch_evidence"]
+        .as_str()
+        .or_else(|| turn["prompt"].as_str());
+    let shared = entries(&turn["dispatch_constraints"]["shared_clauses"])
+        .iter()
+        .filter_map(Value::as_str);
+    let corrections = ["text", "change"]
+        .into_iter()
+        .filter_map(|key| turn["continuation"][key].as_str());
+    write_limits::resolve(
+        item.into_iter().chain(shared).chain(corrections),
+        b.dispatch.allowed.as_deref(),
+        proposed,
+    )
+}
+
 pub(super) fn step(db: &Connection, id: &str, key: &str) -> Result<Option<Value>> {
     Ok(db
         .query_row(
