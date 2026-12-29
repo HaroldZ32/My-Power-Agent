@@ -1,0 +1,613 @@
+//! Use the regular v2 mailbox entry to reserve a single structured item. No model session
+//! or natural-language intent is used to create a source or pick a recipient.
+use super::*;
+
+fn reservation() -> (Store, Value) {
+    reserve_for(false)
+}
+
+fn prepare(member: bool) -> (Store, Value) {
+    let mut s = appointment_store();
+    s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
+    let old = director::appointment(&s.db).unwrap();
+    let request = json!({"action":"appoint","agent":"8921","projects":["delta"],"epoch":old["epoch"],"level":2});
+    let (agent, policy) = Store::manager_policy(&s.db, &request, &old).unwrap();
+    director::replace_appointment(&s.db, agent.as_deref(), &policy).unwrap();
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    s.db.execute("UPDATE secretary_service SET policy=json_set(policy,'$.allow',json_array('create'),'$.roots.delta','/unused'),
+        bindings=json_set(bindings,'$.instances.delta',?) WHERE slot=1",[&uid]).unwrap();
+    let mut req = message(&s.db, "mq-parent");
+    req["text"] = json!(mint_random_hex(16).unwrap());
+    req["dispatch_protocol"] = json!(2);
+    begin_with_read_policy(&s.db, &req, true).unwrap();
+    let t = launch(&s.db, "mq-parent").unwrap();
+    let mut args = json!({"action":"create","project_ref":uid,"work_kind":"change","outcome":mint_random_hex(8).unwrap()});
+    if member {
+        let candidate = &t["project_refs"][0]["candidates"][0];
+        assert_eq!(candidate["agent"], "8382");
+        args["assignee_ref"] = candidate["assignee_ref"].clone();
+    }
+    (
+        s,
+        json!({"action":"personal.tool","request_id":"mq-parent","actor":t["to"]["id"],
+        "attempt":t["starts"],"tool":"chat_goal","args":args}),
+    )
+}
+
+fn reserve_for(member: bool) -> (Store, Value) {
+    let (mut s, req) = prepare(member);
+    let out = s.secretary(&req).unwrap();
+    assert_eq!(out.value["state"], "dispatched_to_manager", "{}", out.value);
+    assert!(out.value["goal"].is_null());
+    assert!(out
+        .events
+        .iter()
+        .any(|e| e.kind == "personal_manager_queue"));
+    finish(&s.db, &json!({"request_id":"mq-parent","answer":"ack"})).unwrap();
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    assert_eq!(pending[0]["operation_id"], out.value["operation_id"]);
+    (s, pending[0].clone())
+}
+
+fn phase(s: &mut Store, phase: &str, ticket: &Value) -> Result<Value> {
+    Ok(
+        s.secretary(&json!({"action":"manager.queue","phase":phase,"ticket":ticket}))?
+            .value,
+    )
+}
+
+fn tool(s: &mut Store, ticket: &Value, tool: &str, args: &Value) -> Result<Value> {
+    Ok(s.secretary(&json!({"action":"manager.queue","phase":"tool",
+        "actor":"8921","ticket":ticket,"tool":tool,"args":args}))?
+        .value)
+}
+
+fn submit(ticket: &Value) -> Value {
+    json!({"operation_id":ticket["operation_id"],"assignee_ref":ticket["assignee_ref"],"recommendation":"as_requested"})
+}
+
+#[test]
+fn manager_queue_filters_tools_and_replays_only_the_same_receipt() {
+    let (mut s, target) = reservation();
+    let tools = catalog::personal_chat_tools("delegated_manager", true, true);
+    assert_eq!(
+        tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["chat_lookup", "manager_submit"]
+    );
+    assert!(catalog::personal_chat_tools("delegated_manager", true, false).is_empty());
+    let context = phase(&mut s, "inspect", &target).unwrap();
+    let ticket = &context["ticket"];
+    assert_eq!(ticket["agent"], "8381", "{context}");
+    assert!(context["context"]["text"].is_null());
+    assert!(!context["context"].to_string().contains("mq-attempt"));
+    let args = submit(ticket);
+    assert!(tool(&mut s, ticket, "manager_submit", &args).is_err());
+    assert!(phase(&mut s, "send", ticket).unwrap()["sent"] == true);
+    assert!(phase(&mut s, "send", ticket).is_err());
+    let op = &ticket["operation_id"];
+    assert!(tool(&mut s, ticket, "chat_goal", &args).is_err());
+    for bad in [
+        json!({"operation_id":op,"view":"history"}),
+        json!({"operation_id":op,"project":"delta","view":"item"}),
+        json!({"operation_id":"other","view":"item"}),
+    ] {
+        assert!(tool(&mut s, ticket, "chat_lookup", &bad).is_err());
+    }
+    let assignee = tool(
+        &mut s,
+        ticket,
+        "chat_lookup",
+        &json!({"operation_id":op,"view":"assignee"}),
+    )
+    .unwrap();
+    assert_eq!(assignee["assignee"]["assignee_ref"], args["assignee_ref"]);
+    for key in ["approved", "epoch", "operation_id", "assignee_ref", "scope"] {
+        let mut wrong = args.clone();
+        wrong[key] = json!("other");
+        assert!(tool(&mut s, ticket, "manager_submit", &wrong).is_err());
+    }
+    for replay in [false, true] {
+        assert_eq!(
+            tool(&mut s, ticket, "manager_submit", &args).unwrap()["replay"],
+            replay
+        );
+    }
+    let mut changed = args.clone();
+    changed["recommendation"] = json!("needs_review");
+    assert!(tool(&mut s, ticket, "manager_submit", &changed).is_err());
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    assert_eq!(
+        phase(&mut s, "pending", &target).unwrap()[0]["received"],
+        true
+    );
+    assert!(phase(&mut s, "send", ticket).is_err());
+}
+
+#[test]
+fn manager_queue_restarts_only_unsent_attempts() {
+    let (mut s, target) = reservation();
+    for _ in 0..2 {
+        s.secretary(&json!({"action":"recover_turns"})).unwrap();
+        assert_eq!(
+            phase(&mut s, "pending", &target).unwrap()[0]["received"],
+            false
+        );
+    }
+    let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+    phase(&mut s, "send", &ticket).unwrap();
+    for _ in 0..2 {
+        s.secretary(&json!({"action":"recover_turns","recovery":true}))
+            .unwrap();
+        assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+        let parent = receipt(&s.db, "mq-parent").unwrap();
+        assert_eq!(parent["dispatch_updates"].as_array().unwrap().len(), 1);
+        assert_eq!(parent["dispatch_updates"][0]["state"], "reconcile");
+        assert!(phase(&mut s, "send", &ticket).is_err());
+    }
+}
+
+#[test]
+fn manager_queue_rechecks_term_review_and_pauses_before_sending() {
+    for change in ["term", "review", "paused", "revoke"] {
+        let (mut s, target) = reservation();
+        let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+        let sql=match change{
+            "term"=>"UPDATE director_manager SET epoch=epoch+1",
+            "review"=>"UPDATE personal_turns SET body=json_set(body,'$.review_required',json('true'))",
+            "paused"=>"INSERT INTO project_pauses(uid,actor,reason,created_ms) SELECT uid,'0','explicit_stop',1 FROM dispatch_items",
+            _=>"DELETE FROM chat_sessions",
+        };
+        s.db.execute(sql, []).unwrap();
+        assert!(phase(&mut s, "send", &ticket).is_err());
+        let blocked = phase(&mut s, "inspect", &target).unwrap();
+        if change == "paused" {
+            assert_eq!(blocked["update"]["state"], "blocked");
+            assert_eq!(phase(&mut s, "inspect", &target).unwrap()["changed"], false);
+            s.db.execute("DELETE FROM project_pauses", []).unwrap();
+            assert_eq!(phase(&mut s, "send", &ticket).unwrap()["sent"], true);
+        } else {
+            assert_eq!(
+                blocked["update"]["state"],
+                if change == "review" {
+                    "needs_review"
+                } else {
+                    "denied"
+                }
+            );
+            assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+        }
+    }
+}
+
+#[test]
+fn manager_queue_never_applies_a_recorded_reply_after_revocation() {
+    let (mut s, target) = reservation();
+    let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+    phase(&mut s, "send", &ticket).unwrap();
+    tool(&mut s, &ticket, "manager_submit", &submit(&ticket)).unwrap();
+    s.db.execute("DELETE FROM chat_sessions", []).unwrap();
+    let end = phase(&mut s, "finish", &ticket).unwrap();
+    assert_eq!(end["update"]["state"], "denied");
+    assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+    assert_eq!(
+        s.db.query_row("SELECT count(*) FROM order_dispatch", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn manager_queue_recovery_applies_saved_advice_once() {
+    let (mut s, target) = reservation();
+    let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+    phase(&mut s, "send", &ticket).unwrap();
+    tool(&mut s, &ticket, "manager_submit", &submit(&ticket)).unwrap();
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    let stored = phase(&mut s, "finish", &ticket).unwrap();
+    assert!(stored["update"]["goal"].is_string(), "{stored}");
+    assert_eq!(phase(&mut s, "finish", &ticket).unwrap()["replay"], true);
+    assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+    assert_eq!(
+        receipt(&s.db, "mq-parent").unwrap()["dispatch_updates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        s.db.query_row("SELECT count(*) FROM order_dispatch", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+fn review_card(s: &Store) -> Value {
+    let id: String =
+        s.db.query_row(
+            "SELECT id FROM chat_requests WHERE state='item_pending'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    requests::get(&s.db, &id).unwrap()
+}
+
+fn orders(s: &Store) -> i64 {
+    s.db.query_row("SELECT count(*) FROM order_dispatch", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn new_read(s: &Store) {
+    s.db.execute(
+        "UPDATE personal_turns SET body=json_set(body,'$.review_required',json('true'),
+        '$.review_sources',json_array(json_object('call_id','read'))) WHERE request_id='mq-parent'",
+        [],
+    )
+    .unwrap();
+}
+
+fn later_read(s: &Store) {
+    s.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms)
+          SELECT 'newer',body->>'session',request_id,'chat_lookup','','{}','{}',? FROM personal_turns WHERE request_id='mq-parent'",
+          [now_ms()]).unwrap();
+    s.db.execute(
+        "UPDATE personal_turns SET body=json_insert(body,'$.review_sources[#]',
+        json_object('call_id','newer','audience',identity)) WHERE request_id='mq-parent'",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn manager_queue_reviews_are_bound_to_the_existing_attempt() {
+    for when in ["before_send", "after_reply", "manager_requested"] {
+        let (mut s, target) = reservation();
+        if when == "before_send" {
+            new_read(&s);
+            phase(&mut s, "inspect", &target).unwrap();
+            phase(&mut s, "inspect", &target).unwrap();
+        } else {
+            let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+            phase(&mut s, "send", &ticket).unwrap();
+            let mut advice = submit(&ticket);
+            if when == "manager_requested" {
+                advice["recommendation"] = json!("needs_review");
+            }
+            tool(&mut s, &ticket, "manager_submit", &advice).unwrap();
+            if when == "after_reply" {
+                new_read(&s);
+            }
+            let finished = phase(&mut s, "finish", &ticket).unwrap();
+            assert_eq!(
+                finished["update"]["state"], "needs_review",
+                "{when} {finished}"
+            );
+        }
+        let card = review_card(&s);
+        assert_eq!(card["manager_attempt"], target["attempt"]);
+        assert_eq!(orders(&s), 0);
+        assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+        let approve = json!({"action":"personal.decide","id":card["id"],"revision":card["revision"],"decision":"approve","review_id":card["review_id"]});
+        if when == "after_reply" {
+            later_read(&s);
+        }
+        let outcome = s.secretary(&approve).unwrap();
+        assert_eq!(s.secretary(&approve).unwrap().value["replay"], true);
+        if when == "before_send" {
+            later_read(&s);
+            assert!(outcome
+                .events
+                .iter()
+                .any(|e| e.kind == "personal_manager_queue"));
+            assert_eq!(
+                phase(&mut s, "pending", &target).unwrap()[0]["attempt"],
+                target["attempt"]
+            );
+            let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+            phase(&mut s, "send", &ticket).unwrap();
+            tool(&mut s, &ticket, "manager_submit", &submit(&ticket)).unwrap();
+            phase(&mut s, "finish", &ticket).unwrap();
+        }
+        assert_eq!(orders(&s), 1, "{when}");
+        assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+    }
+}
+
+#[test]
+fn manager_queue_withdrawal_of_pending_review_cancels_reservation() {
+    for (sent, deny) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut s, target) = reservation();
+        if sent {
+            let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+            phase(&mut s, "send", &ticket).unwrap();
+            let mut advice = submit(&ticket);
+            advice["recommendation"] = json!("needs_review");
+            tool(&mut s, &ticket, "manager_submit", &advice).unwrap();
+            phase(&mut s, "finish", &ticket).unwrap();
+        } else {
+            new_read(&s);
+            phase(&mut s, "inspect", &target).unwrap();
+        }
+        let card = review_card(&s);
+        if deny {
+            s.secretary(&json!({"action":"personal.decide","decision":"deny","id":card["id"],"revision":card["revision"]})).unwrap();
+        } else {
+            s.db.execute("UPDATE chat_requests SET expires_ms=0", [])
+                .unwrap();
+            let tx = s.db.transaction().unwrap();
+            requests::expire(&tx).unwrap();
+            tx.commit().unwrap();
+        }
+        let state: String =
+            s.db.query_row(
+                "SELECT state FROM dispatch_attempts WHERE action='manager'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, if sent { "completed" } else { "cancelled" });
+        let turn = receipt(&s.db, "mq-parent").unwrap();
+        assert_eq!(turn["dispatch_updates"][1]["state"], "denied");
+        assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([]));
+        assert_eq!(orders(&s), 0);
+    }
+}
+
+#[test]
+fn manager_queue_advice_is_bound_to_exact_selected_member() {
+    let (mut s, target) = reserve_for(true);
+    let snapshot = phase(&mut s, "inspect", &target).unwrap();
+    let ticket = &snapshot["ticket"];
+    assert_eq!(ticket["agent"], "8382", "{snapshot}");
+    assert_eq!(snapshot["context"]["assignee"]["role"], "member");
+    phase(&mut s, "send", ticket).unwrap();
+    let mut forged = submit(ticket);
+    forged["assignee_ref"] = json!("8381");
+    assert!(tool(&mut s, ticket, "manager_submit", &forged).is_err());
+    tool(&mut s, ticket, "manager_submit", &submit(ticket)).unwrap();
+    phase(&mut s, "finish", ticket).unwrap();
+    assert_eq!(orders(&s), 1);
+    let agent: String =
+        s.db.query_row(
+            "SELECT constraints_json->>'$.resolved_assignee.agent' FROM dispatch_items",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(agent, "8382");
+}
+
+#[tokio::test]
+async fn manager_queue_reservation_returns_before_the_manager_lock_is_released() {
+    use crate::control_plane::{ControlPlaneHandle, EventBus, WorkerJob, WorkerOp, WorkerReply};
+    use crate::memory::service::MemoryService;
+    use crate::orchestrator::{ManagedPaths, OrchestratorState};
+    use crate::store::WorkCommand;
+    use futures_util::FutureExt;
+    use tokio::sync::{mpsc, watch};
+
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    crate::memory::config::ensure_private_dir(&state).unwrap();
+    let paths = ManagedPaths::resolve(&state, Some(&root.path().join("data")));
+    let memory =
+        MemoryService::open(&state, Some(root.path().join("memory")), Default::default()).unwrap();
+    let (tx, mut rx) = mpsc::channel::<WorkerJob>(8);
+    let cp = ControlPlaneHandle::new(
+        state,
+        tx,
+        Default::default(),
+        Default::default(),
+        EventBus::new(32),
+        memory,
+        std::sync::Arc::new(OrchestratorState::new(paths)),
+    );
+    let (mut s, req) = prepare(false);
+    let process = |store: &mut Store, job: WorkerJob, phase: &str| {
+        let WorkerOp::Control(ControlCommand::Work(WorkCommand::Secretary { request })) = job.kind
+        else {
+            panic!("unexpected worker command")
+        };
+        if phase == "reserve" {
+            assert_eq!(request["action"], "personal.tool");
+        } else {
+            assert_eq!(request["phase"], phase);
+        }
+        let outcome = store.secretary(&request).unwrap();
+        for event in outcome.events {
+            cp.event_bus().dispatch_store_event(event);
+        }
+        assert!(job
+            .response
+            .send(WorkerReply::Control(Ok(outcome.value)))
+            .is_ok());
+    };
+    let manager = cp.manager_lock.lock().await;
+    let _secretary = cp.secretary_lock.lock().await;
+    let (_stop, rx_stop) = watch::channel(false);
+    let consumer = cp.watch_manager_queue(rx_stop);
+    tokio::pin!(consumer);
+    // Force the initial empty scan to finish before the post-commit event.
+    assert!(consumer.as_mut().now_or_never().is_none());
+    process(&mut s, rx.try_recv().unwrap(), "pending");
+    assert!(consumer.as_mut().now_or_never().is_none());
+    assert!(rx.try_recv().is_err());
+
+    let reservation = cp.secretary_store(req);
+    tokio::pin!(reservation);
+    assert!(reservation.as_mut().now_or_never().is_none());
+    process(&mut s, rx.try_recv().unwrap(), "reserve");
+    let result = reservation.as_mut().now_or_never().unwrap().unwrap();
+    assert_eq!(result["state"], "dispatched_to_manager");
+    assert!(result["goal"].is_null());
+    assert!(consumer.as_mut().now_or_never().is_none());
+    process(&mut s, rx.try_recv().unwrap(), "pending");
+    assert!(consumer.as_mut().now_or_never().is_none());
+    assert!(rx.try_recv().is_err());
+    finish(&s.db, &json!({"request_id":"mq-parent","answer":"ack"})).unwrap();
+    drop(manager);
+    assert!(consumer.as_mut().now_or_never().is_none());
+    let WorkerOp::Control(ControlCommand::Work(WorkCommand::Secretary { request })) =
+        rx.try_recv().unwrap().kind
+    else {
+        panic!("unexpected worker command")
+    };
+    assert_eq!(request["phase"], "inspect");
+    assert_eq!(request["ticket"]["operation_id"], result["operation_id"]);
+    assert_eq!(orders(&s), 0);
+    // End at the host boundary. Exercise the durable send and callback
+    // protocol with the same operation, without a mock model.
+    let ticket = phase(&mut s, "inspect", &request["ticket"]).unwrap()["ticket"].clone();
+    phase(&mut s, "send", &ticket).unwrap();
+    tool(&mut s, &ticket, "manager_submit", &submit(&ticket)).unwrap();
+    phase(&mut s, "finish", &ticket).unwrap();
+    phase(&mut s, "finish", &ticket).unwrap();
+    assert_eq!(orders(&s), 1);
+}
+
+#[test]
+fn manager_queue_replay_tracks_review_and_final_goal_on_the_original_call() {
+    let (mut s, req) = prepare(false);
+    let first = s.secretary(&req).unwrap().value;
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    let ticket = phase(&mut s, "inspect", &pending[0]).unwrap()["ticket"].clone();
+    phase(&mut s, "send", &ticket).unwrap();
+    let mut advice = submit(&ticket);
+    advice["recommendation"] = json!("needs_review");
+    tool(&mut s, &ticket, "manager_submit", &advice).unwrap();
+    phase(&mut s, "finish", &ticket).unwrap();
+    let waiting = s.secretary(&req).unwrap().value;
+    assert_eq!(waiting["state"], "needs_review");
+    assert_eq!(waiting["operation_id"], first["operation_id"]);
+    let card = review_card(&s);
+    assert_eq!(waiting["request"], card["id"]);
+    let approve = json!({"action":"personal.decide","id":card["id"],"revision":card["revision"],"decision":"approve","review_id":card["review_id"]});
+    let goal = s.secretary(&approve).unwrap().value["goal"].clone();
+    assert!(goal.is_string());
+    assert_eq!(s.secretary(&req).unwrap().value["goal"], goal);
+    assert_eq!(
+        phase(&mut s, "finish", &ticket).unwrap()["update"]["goal"],
+        goal
+    );
+    assert_eq!(orders(&s), 1);
+}
+
+#[test]
+fn manager_queue_initial_approval_replays_the_reservation_before_any_host_runs() {
+    let (mut s, mut req) = prepare(false);
+    req["args"]["review"] = json!("before_dispatch");
+    let first = s.secretary(&req).unwrap().value;
+    assert_eq!(first["state"], "needs_review");
+    let card = review_card(&s);
+    let approve = json!({"action":"personal.decide","id":card["id"],"revision":card["revision"],"decision":"approve","review_id":card["review_id"]});
+    s.secretary(&approve).unwrap();
+    let retry = s.secretary(&req).unwrap().value;
+    assert_eq!(retry["state"], "dispatched_to_manager");
+    assert_eq!(retry["operation_id"], first["operation_id"]);
+    assert_eq!(
+        phase(&mut s, "pending", &Value::Null)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(orders(&s), 0);
+}
+
+#[test]
+fn manager_queue_offline_reservation_reuses_the_attempt_and_question_after_recovery() {
+    let (mut s, mut req) = prepare(false);
+    let mut question = req.clone();
+    question["tool"] = json!("chat_question");
+    question["args"] = json!({"question":"Q","choices":["A","B"]});
+    let root = s.secretary(&question).unwrap().value;
+    let answer = s
+        .secretary(&json!({"action":"personal.decide","id":root["request"],
+        "revision":root["revision"],"decision":"answer","choices":[1]}))
+        .unwrap()
+        .value;
+    finish(
+        &s.db,
+        &json!({"request_id":"mq-parent","attempt":req["attempt"],"answer":"R"}),
+    )
+    .unwrap();
+    let child = launch(&s.db, field(&answer, "resume_id").unwrap()).unwrap();
+    req["request_id"] = child["request_id"].clone();
+    req["attempt"] = child["starts"].clone();
+    let reservation = s.secretary(&req).unwrap().value;
+    let target = phase(&mut s, "pending", &Value::Null).unwrap()[0].clone();
+    let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+    assert_eq!(ticket["operation_id"], reservation["operation_id"]);
+    for changed in [true, false] {
+        let offline = phase(&mut s, "finish", &ticket).unwrap();
+        assert_eq!(offline["changed"], changed);
+        assert_eq!(offline["update"]["reason"], "manager_offline");
+        assert_eq!(s.secretary(&req).unwrap().value["state"], "blocked");
+        assert_eq!(orders(&s), 0);
+    }
+    finish(
+        &s.db,
+        &json!({"request_id":child["request_id"],"attempt":child["starts"],"answer":"R"}),
+    )
+    .unwrap();
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([target]));
+    phase(&mut s, "send", &ticket).unwrap();
+    let mut advice = submit(&ticket);
+    advice["recommendation"] = json!("needs_review");
+    tool(&mut s, &ticket, "manager_submit", &advice).unwrap();
+    phase(&mut s, "finish", &ticket).unwrap();
+    let q = review_card(&s);
+    assert_eq!(q["manager_attempt"], target["attempt"]);
+    assert_eq!(q["root_question_id"], root["request"]);
+    assert_eq!(q["turn"], "mq-parent");
+    assert_eq!(q["call_turn"], child["request_id"]);
+    let approval = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],
+        "review_id":q["review_id"],"decision":"approve"});
+    assert!(s.secretary(&approval).unwrap().value["goal"].is_string());
+    assert_eq!(orders(&s), 1);
+    database::dispatch::verify(&s.db, 59).unwrap();
+}
+
+#[test]
+fn manager_queue_managed_submission_wakes_dependent_reservation_after_chat_finishes() {
+    let (mut s, mut req) = prepare(false);
+    let mut delegated = req["args"].clone();
+    delegated.as_object_mut().unwrap().remove("action");
+    delegated["after"] = json!([{"item":1,"receipt":"submitted"}]);
+    let direct = json!({"route":"leader","work_kind":"read_only","project_ref":delegated["project_ref"],
+        "outcome":mint_random_hex(8).unwrap()});
+    req["args"] = json!({"action":"create","items":[direct,delegated]});
+    let first = s.secretary(&req).unwrap().value;
+    let dependent = &first["items"][1];
+    assert_eq!(dependent["state"], "blocked", "{first}");
+    assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+    finish(&s.db, &json!({"request_id":"mq-parent","answer":"ack"})).unwrap();
+    let job = s.work_control(WorkCommand::Next).unwrap().value;
+    let run = field(&job, "run").unwrap().to_owned();
+    s.work_control(WorkCommand::Stage {
+        run: run.clone(),
+        result: json!({"action":"submit","evidence":mint_random_hex(8).unwrap(),
+        "plan":{"scope":"S","acceptance":"A","verification":"V","write_paths":[]}}),
+    })
+    .unwrap();
+    let out = s.work_control(WorkCommand::Finish { run }).unwrap();
+    assert_eq!(out.value["state"], "SUBMITTED", "{}", out.value);
+    assert!(out
+        .events
+        .iter()
+        .any(|e| e.kind == "personal_manager_queue"));
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    assert_eq!(pending[0]["operation_id"], dependent["operation_id"]);
+    let ticket = phase(&mut s, "inspect", &pending[0]).unwrap()["ticket"].clone();
+    assert_eq!(ticket["operation_id"], dependent["operation_id"]);
+    assert_eq!(orders(&s), 1);
+    s.work_control(WorkCommand::Recover).unwrap();
+    assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), pending);
+}

@@ -169,7 +169,12 @@ fn stale(changes: Vec<&str>) -> Value {
     json!({"status":"stale","changed":changes,"next":"user_or_leader"})
 }
 
-fn move_order(tx: &Transaction<'_>, m: &Value, plan: &Value, auto: bool) -> Result<ControlOutcome> {
+pub(super) fn move_order(
+    tx: &Transaction<'_>,
+    m: &Value,
+    plan: &Value,
+    auto: bool,
+) -> Result<ControlOutcome> {
     let c = &plan["candidate"];
     let name = field(c, "project")?;
     let p =

@@ -183,7 +183,11 @@ impl EventBus {
     }
 
     pub fn dispatch_store_event(&self, ev: StoreEvent) {
-        if ev.kind == "personal_changed" {
+        if ev.kind == "personal_manager_queue" {
+            self.personal_event(json!({"manager_queue":true}));
+        } else if ev.kind == "personal_dispatch_update" {
+            self.personal_event(ev.payload);
+        } else if ev.kind == "personal_changed" {
             // Keep the private stream separate from public project events.
             self.personal_event(json!({}));
         } else {

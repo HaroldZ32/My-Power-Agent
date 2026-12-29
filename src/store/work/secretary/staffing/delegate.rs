@@ -84,6 +84,15 @@ pub(in crate::store::work) fn reconcile_delegation(
 // Never look up a replacement by project name, model name or manager ID.
 // Even a reappointment of the same person advances the epoch.
 fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
+    current_mandate(db, uid, b, true)
+}
+
+fn current_mandate(
+    db: &Connection,
+    uid: &str,
+    b: &Board,
+    retire_stale: bool,
+) -> Result<Option<Value>> {
     let Some((raw, deadline)) = db
         .query_row(
             "SELECT body,expires_ms FROM staffing_delegations WHERE uid=? AND state='active'",
@@ -120,7 +129,9 @@ fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
     } else {
         return Ok(Some(director::authority::recommendation(d)));
     };
-    close(db, &mut d, reason)?;
+    if retire_stale {
+        close(db, &mut d, reason)?;
+    }
     Ok(None)
 }
 
@@ -271,4 +282,37 @@ pub(super) fn ledger(
     Ok(
         json!({"instance":uid,"policy_version":service.version,"project":p.name,"active":current,"offset":page,"history":history,"decisions":decisions}),
     )
+}
+
+/// Restrict nominations to the current delegation, the exact approved
+/// identities and an idle, still valid seat. No other profiles are exported.
+pub(in crate::store::work) fn nomination_pool(
+    db: &Connection,
+    uid: &str,
+    board: &Board,
+    manager: &Value,
+) -> Result<Vec<Value>> {
+    let Some(d) = current_mandate(db, uid, board, false)? else {
+        return Ok(Vec::new());
+    };
+    if d["agent"] != manager["agent"] || d["epoch"] != manager["epoch"] {
+        return conflict("outside_delegation");
+    }
+    let report = availability::snapshot(
+        db,
+        &json!({"project":d["project"],"expected_instance":uid}),
+        None,
+    )?;
+    let mut people = dispatch::candidates(db, &d, None, &report)?;
+    for person in &mut people {
+        let approved = rows(&d["pool"])
+            .iter()
+            .find(|a| a["agent"] == person["id"])
+            .ok_or_else(|| Error::Conflict("outside_delegation".into()))?;
+        person["identity"] = approved["identity"].clone();
+        person["candidate_ref"] = json!(sha256_hex(
+            &json!([uid, d["delegation_id"], manager["epoch"], approved]).to_string()
+        ));
+    }
+    Ok(people)
 }
