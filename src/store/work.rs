@@ -2049,6 +2049,9 @@ impl Store {
         if req["version"].as_u64() != Some(b.version) {
             return conflict("stale_work_version");
         }
+        if action == "answer" && req.get("order_report").is_some() {
+            personal::reports::check_answer(tx, project, actor, req)?;
+        }
         if matches!(action, "join" | "leave" | "leader")
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM work_runs w WHERE project=? AND ended_ms IS NULL

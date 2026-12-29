@@ -86,6 +86,46 @@ fn v19_revoke_also_protects_late_interrupts_and_request_id_replays() {
     }
 }
 
+#[test]
+fn v19_home_answer_is_bound_to_one_live_question_and_the_issuing_permission() {
+    let mut s = store();
+    dispatch(&mut s, 2);
+    change(&mut s, |b| {
+        for o in &mut b.orders {
+            o.state = "WAITING".into();
+            o.note = "Which format?".into();
+            o.version += 1;
+        }
+    })
+    .unwrap();
+    consume(&mut s, false).unwrap();
+    let cards = reports(&s);
+    assert_eq!(cards.len(), 2);
+    let answer = |s: &Store, i: usize| {
+        let q = &cards[i]["order_receipt"];
+        json!({"action":"answer","request_id":format!("home-answer-{i}"),
+            "version":board(&s.db).version,"expected_instance":q["instance"],
+            "id":q["order_id"],"question_id":q["object"],"note":"CSV",
+            "order_report":cards[i]["request_id"],"question_revision":q["revision"]})
+    };
+    let first = answer(&s, 0);
+    let mut wrong = first.clone();
+    wrong["order_report"] = cards[1]["request_id"].clone();
+    assert!(s.work_request("delta", "0", &wrong).is_err());
+    wrong = first.clone();
+    wrong["question_revision"] = json!(99);
+    assert!(s.work_request("delta", "0", &wrong).is_err());
+    let saved = s.work_request("delta", "0", &first).unwrap().value;
+    assert_eq!(s.work_request("delta", "0", &first).unwrap().value, saved);
+    let next = answer(&s, 1);
+    let session = receipt(&s.db, "issue").unwrap()["session"].clone();
+    requests::revoke(&s.db, &json!({"session":session})).unwrap();
+    assert!(s.work_request("delta", "0", &next).is_err());
+    let b = board(&s.db);
+    assert_eq!(b.orders.iter().filter(|o| o.state == "WAITING").count(), 1);
+    assert_eq!(b.orders.iter().filter(|o| o.note == "CSV").count(), 1);
+}
+
 fn issue_from_role(s: &mut Store, address: address::Address, binding: Value) {
     let tx = s.db.transaction().unwrap();
     let mut t = receipt(&tx, "issue").unwrap();
