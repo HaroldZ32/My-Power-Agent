@@ -221,8 +221,18 @@ fn disclosure_frozen_plan_survives_a_later_sibling_read_before_or_after_approval
         change(&mut s, |b| submit(&mut b.orders[0], "v1")).unwrap();
         consume(&mut s, false).unwrap();
         let report = reports(&s).pop().unwrap();
-        let parent = open(&s, "pending-review");
-        s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2) WHERE request_id='pending-review'",[]).unwrap();
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+        s.secretary(
+            &json!({"action":"access","version":v,"project":"delta","instance":uid,"enabled":true}),
+        )
+        .unwrap();
+        let mut msg = message(&s.db, "pending-review");
+        msg["text"] = json!(mint_random_hex(16).unwrap());
+        msg["dispatch_protocol"] = json!(2);
+        begin_with_read_policy(&s.db, &msg, true).unwrap();
+        let parent = launch(&s.db, "pending-review").unwrap();
+        let revision = board(&s.db).orders[0].version;
         let q = s
             .secretary(&json!({"action":"personal.tool","tool":"chat_question",
             "request_id":parent["request_id"],"actor":parent["to"]["id"],"attempt":1,
@@ -237,7 +247,7 @@ fn disclosure_frozen_plan_survives_a_later_sibling_read_before_or_after_approval
         .unwrap();
         let plan=s.secretary(&json!({"action":"personal.tool","tool":"chat_goal",
             "request_id":parent["request_id"],"actor":parent["to"]["id"],"attempt":1,
-            "args":{"action":"rework","project":"delta","goal":order,"note":mint_random_hex(8).unwrap()}})).unwrap().value;
+            "args":{"action":"rework","project_ref":uid,"order_id":order,"revision":revision,"note":mint_random_hex(8).unwrap()}})).unwrap().value;
         let id = field(&plan, "request").unwrap();
         finish(
             &s.db,

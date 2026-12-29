@@ -271,3 +271,79 @@ fn dispatch_v2_frozen_review_survives_later_disclosure_but_not_replacement() {
     assert!(s.secretary(&ok).unwrap().value["goal"].is_string());
     assert_eq!(count(&s.db, "order_dispatch"), 1);
 }
+
+#[test]
+fn dispatch_v2_named_assignee_binds_the_member_not_the_leader() {
+    let (mut s, t, mut spec) = setup();
+    let seat = &t["project_refs"][0]["candidates"][0];
+    assert_eq!(seat["agent"], "8382");
+    spec["assignee_ref"] = seat["assignee_ref"].clone();
+    let a = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+    let b = Board::load(&s.db, &p).unwrap();
+    let order = &b.orders[b.index(field(&a, "goal").unwrap()).unwrap()];
+    assert_eq!(order.owner, "8381");
+    assert_eq!(
+        execution_scope::check_owner(order, "8381")
+            .unwrap_err()
+            .code(),
+        "dispatch_assignee_required"
+    );
+    execution_scope::check_owner(order, "8382").unwrap();
+    assert_eq!(
+        order.dispatch_scope.as_ref().unwrap().assignee.as_deref(),
+        Some("8382")
+    );
+}
+
+#[test]
+fn dispatch_v2_order_body_disclosed_in_resume_requires_one_bound_review() {
+    let (mut s, t, mut spec) = setup();
+    let first = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let question = ask(&mut s, &t);
+    let job = resume(&mut s, &t, &question);
+    let mut lookup = tool(
+        &job,
+        &json!({"project":"delta","view":"progress","order_id":first["goal"]}),
+    );
+    lookup["tool"] = json!("chat_lookup");
+    let detail = s.secretary(&lookup).unwrap().value;
+    assert_eq!(detail["state"], "verified", "{detail}");
+    let original = receipt(&s.db, "p-root").unwrap();
+    assert_eq!(original["review_required"], true);
+    assert_eq!(original["review_sources"][0]["call_id"], detail["call_id"]);
+    spec["outcome"] = json!(mint_random_hex(16).unwrap());
+    let a = s.secretary(&tool(&job, &spec)).unwrap().value;
+    assert_eq!(a["state"], "needs_review", "{a}");
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+    let q = requests::get(&s.db, field(&a, "request").unwrap()).unwrap();
+    assert_eq!(q["limits"]["review_sources"], original["review_sources"]);
+    assert_eq!(q["root_question_id"], question["request"]);
+    let ok = json!({"action":"personal.decide","decision":"approve","revision":q["revision"],"id":q["id"],"review_id":q["review_id"]});
+    let result = s.secretary(&ok).unwrap().value;
+    assert!(result["goal"].is_string());
+    assert_eq!(s.secretary(&ok).unwrap().value["goal"], result["goal"]);
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+}
+
+#[test]
+fn dispatch_v2_standalone_question_can_need_a_project_then_reask() {
+    let (mut s, t, spec) = setup();
+    let first = ask(&mut s, &t);
+    let job = resume(&mut s, &t, &first);
+    let mut pending = spec.clone();
+    pending.as_object_mut().unwrap().remove("project_ref");
+    pending["pending"] = t["project_set_ref"].clone();
+    let pick = s.secretary(&tool(&job, &pending)).unwrap().value;
+    assert_eq!(pick["root_question_id"], first["request"]);
+    let job = resume(&mut s, &job, &pick);
+    let follow = ask(&mut s, &job);
+    assert_eq!(follow["root_question_id"], first["request"]);
+    let job = resume(&mut s, &job, &follow);
+    let effect = s.secretary(&tool(&job, &spec)).unwrap().value;
+    assert_eq!(effect["operation_id"], pick["operation_id"]);
+    assert!(effect["goal"].is_string(), "{effect}");
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+    assert_eq!(count(&s.db, "dispatch_call_items"), 1);
+    database::dispatch::verify(&s.db, 59).unwrap();
+}

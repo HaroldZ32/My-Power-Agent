@@ -2,6 +2,7 @@
 //! the current leaf of a paged question identifies a business operation.
 use super::*;
 pub(in crate::store::work) mod dependencies;
+mod existing;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
 
@@ -121,14 +122,16 @@ pub(super) fn check_choice(db: &Connection, t: &Value, selected: &Value) -> Resu
     Ok(())
 }
 
-fn constraints(db: &Connection, origin: &Value, spec: &Create) -> Result<Value> {
-    let Some(uid) = &spec.project_ref else {
-        return conflict("missing_project_instance");
-    };
+fn project_grant(
+    db: &Connection,
+    origin: &Value,
+    uid: &str,
+    reference: Option<&str>,
+) -> Result<Value> {
     let refs = snapshot(db, origin)?;
     let find = |arr: &Value| {
         arr.as_array()
-            .and_then(|a| a.iter().find(|r| r["project_ref"] == *uid))
+            .and_then(|a| a.iter().find(|r| r["project_ref"] == uid))
             .cloned()
             .ok_or_else(|| Error::Conflict("outside_appointment".into()))
     };
@@ -149,7 +152,7 @@ fn constraints(db: &Connection, origin: &Value, spec: &Create) -> Result<Value> 
     if !limits["leader"].is_string() || limits["appointment"].is_null() {
         return conflict("leader_not_appointed");
     }
-    if let Some(reference) = &spec.assignee_ref {
+    if let Some(reference) = reference {
         let selected = limits["candidates"]
             .as_array()
             .into_iter()
@@ -165,6 +168,18 @@ fn constraints(db: &Connection, origin: &Value, spec: &Create) -> Result<Value> 
         limits["resolved_assignee"] = selected;
     }
     limits.as_object_mut().unwrap().remove("candidates");
+    Ok(limits)
+}
+fn constraints(db: &Connection, origin: &Value, spec: &Create) -> Result<Value> {
+    let Some(uid) = &spec.project_ref else {
+        return conflict("missing_project_instance");
+    };
+    let mut limits = project_grant(db, origin, uid, spec.assignee_ref.as_deref())?;
+    let live = snapshot(db, origin)?
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["project_ref"] == *uid))
+        .cloned()
+        .ok_or_else(|| Error::Conflict("outside_appointment".into()))?;
     if spec.meeting_when == action::MeetingWhen::AfterWork
         || (spec.reserve_decision && spec.meeting_when != action::MeetingWhen::BeforeWork)
     {
@@ -546,7 +561,7 @@ pub(in crate::store::work) fn tool_tx(
     if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
         return conflict("resume_requires_bound_item");
     }
-    let specs = action::decode_create(args, entry(&t)?, t["dispatch_role"] == "leader")?;
+    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let call = Call {
         db: tx,
         turn: &t,
@@ -555,6 +570,10 @@ pub(in crate::store::work) fn tool_tx(
         id: mint_random_hex(16)?,
     };
     let source = source(tx, &origin)?;
+    let specs = match goal {
+        action::Goal::Create(items) => items,
+        action::Goal::Existing(spec) => return existing::propose(&call, &source, &spec),
+    };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;
     for spec in &specs {
@@ -632,39 +651,43 @@ pub(in crate::store::work) fn approve_tx(
         return Ok(ControlOutcome::plain(result));
     }
     current(tx, &parent)?;
-    let op = field(&q, "operation_id")?;
-    let spec: Create = decode(q["limits"]["create"].to_string())?;
-    let mut limits = constraints(tx, &parent, &spec)?;
-    // A later independent lookup cannot have influenced this already
-    // frozen proposal. Keep its evidence only if the original log remains
-    // an exact prefix. Always revalidate all current grants above.
-    let old = q["limits"]["review_sources"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let current = limits["review_sources"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if !current.starts_with(old) {
-        return conflict("stale_review");
-    }
-    for later in &current[old.len()..] {
-        if later["audience"]!=parent["to"]["identity"] || !tx.query_row(
+    let mut out = if q["existing_goal"] == true {
+        existing::apply(tx, &parent, &q, req)?
+    } else {
+        let op = field(&q, "operation_id")?;
+        let spec: Create = decode(q["limits"]["create"].to_string())?;
+        let mut limits = constraints(tx, &parent, &spec)?;
+        // A later independent lookup cannot have influenced this already
+        // frozen proposal. Keep its evidence only if the original log remains
+        // an exact prefix. Always revalidate all current grants above.
+        let old = q["limits"]["review_sources"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let current = limits["review_sources"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if !current.starts_with(old) {
+            return conflict("stale_review");
+        }
+        for later in &current[old.len()..] {
+            if later["audience"]!=parent["to"]["identity"] || !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_calls p JOIN chat_calls d ON p.session=d.session AND d.seq>p.seq
              JOIN personal_turns t ON t.request_id=d.turn AND t.body->>'session'=d.session
              WHERE p.id=? AND p.session=? AND d.id=? AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)",
             params![field(&q,"call_id")?,field(&q,"session")?,field(later,"call_id")?,field(&parent["to"],"identity")?,field(&q,"turn")?],
             |r|r.get::<_,bool>(0))? {return conflict("stale_review");}
-    }
-    limits["review_sources"] = q["limits"]["review_sources"].clone();
-    if q["limits"] != limits
-        || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
-    {
-        return conflict("stale_review");
-    }
-    limits["reviewed"] = json!(true);
-    let mut out = bind(tx, &parent, op, &limits)?;
+        }
+        limits["review_sources"] = q["limits"]["review_sources"].clone();
+        if q["limits"] != limits
+            || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
+        {
+            return conflict("stale_review");
+        }
+        limits["reviewed"] = json!(true);
+        bind(tx, &parent, op, &limits)?
+    };
     out.value["id"] = q["id"].clone();
     out.value["turn"] = q["turn"].clone();
     out.value["revision"] = q["revision"].clone();
