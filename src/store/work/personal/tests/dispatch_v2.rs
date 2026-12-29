@@ -510,3 +510,63 @@ fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() 
     assert!(invoke(&mut s, mv).is_err());
     database::dispatch::verify(&s.db, 59).unwrap();
 }
+
+#[test]
+fn dispatch_v2_review_after_reask_uses_the_first_question_and_only_one_action() {
+    for order in [true, false] {
+        let (mut s, t, mut spec) = setup();
+        spec["dispatch"] = json!("register");
+        let created = s.secretary(&tool(&t, &spec)).unwrap().value;
+        let question = ask(&mut s, &t);
+        let first = resume(&mut s, &t, &question);
+        let repeated = ask(&mut s, &first);
+        let turn = resume(&mut s, &first, &repeated);
+        let root = &question["request"];
+        let mut action = if order {
+            let version = Board::load(
+                &s.db,
+                &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+            )
+            .unwrap()
+            .version;
+            let mut req = tool(
+                &turn,
+                &json!({"action":"priority","board_version":version,"project_ref":spec["project_ref"],"priority":67}),
+            );
+            req["tool"] = json!("chat_order");
+            req
+        } else {
+            tool(
+                &turn,
+                &json!({"action":"publish","project_ref":spec["project_ref"],"order_id":created["goal"],"revision":created["version"]}),
+            )
+        };
+        let review = s.secretary(&action).unwrap().value;
+        assert_eq!(review["state"], "needs_review");
+        assert_eq!(&review["root_question_id"], root);
+        let replay = s.secretary(&action).unwrap().value;
+        assert_eq!(review["request"], replay["request"]);
+        assert_eq!(review["operation_id"], replay["operation_id"]);
+        assert_eq!(
+            s.db.query_row(
+                "SELECT question_id FROM dispatch_call_items WHERE operation_id=?",
+                [field(&review, "operation_id").unwrap()],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            *root
+        );
+        assert!(s.secretary(&tool(&turn, &spec)).is_err());
+        action["args"]["item"] = json!(1);
+        assert!(s.secretary(&action).is_err());
+        let q = requests::get(&s.db, field(&review, "request").unwrap()).unwrap();
+        let decision = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],"review_id":q["review_id"],"decision":"approve"});
+        let result = s.secretary(&decision).unwrap().value;
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["operation_id"], review["operation_id"]);
+        assert_eq!(s.secretary(&decision).unwrap().value["replay"], true);
+        assert_eq!(count(&s.db, "dispatch_call_items"), 2);
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+        database::dispatch::verify(&s.db, 59).unwrap();
+    }
+}
