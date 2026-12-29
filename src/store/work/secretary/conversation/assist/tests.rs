@@ -282,3 +282,14 @@ fn project_assist_old_policy_allows_only_a_scoped_receipt_header() {
     s.secretary(&json!({"action":"access","project":"delta","version":3,"instance":query["expected_instance"],"enabled":false})).unwrap();
     assert!(s.conversation(query, Some(&d)).is_err());
 }
+
+#[test]
+fn project_assist_cannot_share_with_an_unspecified_recipient_model() {
+    let (mut s, d, mut preview) = setup(&["read", "chat", "model"]);
+    s.secretary(&json!({"action":"profile","role":"secretary","version":2,
+        "profile":{"harness":"codex","model":null}}))
+        .unwrap();
+    preview["expected_policy_version"] = json!(3);
+    assert!(matches!(s.conversation(preview, Some(&d)),
+        Err(Error::Conflict(reason)) if reason == "service_host_not_configured"));
+}

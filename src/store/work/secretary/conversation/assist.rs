@@ -55,6 +55,13 @@ impl Grant {
         if service.version != version {
             return conflict("secretary_policy_changed");
         }
+        if seat
+            .model
+            .as_deref()
+            .is_none_or(|model| model.trim().is_empty())
+        {
+            return conflict("service_host_not_configured");
+        }
         let allowed = ["create", "answer", "move", "rework", "automatic"]
             .into_iter()
             .filter(|kind| {
