@@ -180,6 +180,7 @@ fn v25_dispatch_inventory_snapshot_composition_requires_all_inputs() {
     let blocked = offline_inventory(&f, "a");
     assert_eq!(blocked["continue"], json!([]), "{blocked}");
     assert_eq!(blocked["held"][0]["id"], target["id"]);
+    assert_eq!(blocked["held"][0]["reason"], missing);
 
     db.execute(
         "UPDATE snapshot_migrations SET prepared=json_object('mapping',json_object(?,?,?,?))",
