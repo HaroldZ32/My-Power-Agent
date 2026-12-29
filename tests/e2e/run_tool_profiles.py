@@ -20,7 +20,7 @@ class RunTools(Model):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert api.secret in str(self.headers) or api.secret in self.path
             api.posts += 1
-            assert api.posts < 48
+            assert api.posts < getattr(api, "post_limit", 48)
             reply = self.route(api, req)
         except (AssertionError, ValueError, KeyError, StopIteration) as e:
             trace = e.__traceback__
