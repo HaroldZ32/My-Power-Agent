@@ -19,6 +19,31 @@ use std::{
 };
 use tokio::time::Instant;
 
+// A queue ticket is minted by the store after checking the independent
+// project grant. Only its delegated manager gets the item-specific catalog.
+fn channel_tool_flags(
+    role: ServiceRole,
+    context: &Value,
+    chat_tools: bool,
+    chat_plans: bool,
+) -> (&'static str, &'static str) {
+    if context["order_report"].is_object() {
+        return ("off", "off");
+    }
+    if role == ServiceRole::Manager
+        && context["manager_queue"]["project_api"] == true
+        && context["personal_turn"].is_null()
+        && crate::store::manager_tools::manager_role(context)
+            == Some(crate::store::manager_tools::DELEGATED)
+    {
+        return ("on", "on");
+    }
+    (
+        if chat_tools { "on" } else { "off" },
+        if chat_plans { "on" } else { "off" },
+    )
+}
+
 #[derive(Clone)]
 struct Scope {
     assistant: Option<ProjectScope>,
@@ -694,6 +719,12 @@ impl ControlPlaneHandle {
         let base = self.state_dir().join("service-hosts").join(name).join(&sid);
         let working_dir = base.join("empty");
         ensure_private_dir(&working_dir).map_err(|_| invalid("service_directory_unavailable"))?;
+        let (tools, plans) = channel_tool_flags(
+            role,
+            &context,
+            personal::enabled("MPA_CHAT_TOOLS"),
+            personal::enabled("MPA_CHAT_PLANS"),
+        );
         let config = HostConfig {
             harness,
             role: HostRole::Captain,
@@ -746,24 +777,8 @@ impl ControlPlaneHandle {
                     }
                     .into(),
                 ),
-                (
-                    "MPA_CHAT_TOOLS".into(),
-                    if !report && personal::enabled("MPA_CHAT_TOOLS") {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                    .into(),
-                ),
-                (
-                    "MPA_CHAT_PLANS".into(),
-                    if !report && personal::enabled("MPA_CHAT_PLANS") {
-                        "on"
-                    } else {
-                        "off"
-                    }
-                    .into(),
-                ),
+                ("MPA_CHAT_TOOLS".into(), tools.into()),
+                ("MPA_CHAT_PLANS".into(), plans.into()),
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),
                 ("AGENT_CHANNEL_ID".into(), agent.clone()),
                 ("AGENT_CHANNEL_TOKEN".into(), token),
@@ -1087,4 +1102,53 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, ControlError> {
     v[key]
         .as_str()
         .ok_or_else(|| invalid("invalid_service_scope"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_api_manager_flags_only_enable_the_delegated_catalog() {
+        let api = json!({"manager_queue":{"project_api":true}});
+        let role = crate::store::manager_tools::manager_role(&api).unwrap();
+        for (tools, plans) in [(true, false), (false, true), (false, false), (true, true)] {
+            let flags = channel_tool_flags(ServiceRole::Manager, &api, tools, plans);
+            let catalog = crate::store::personal_chat_tools(role, flags.0 == "on", flags.1 == "on");
+            assert_eq!(
+                catalog
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["chat_lookup", "manager_submit"]
+            );
+            let ordinary = (
+                if tools { "on" } else { "off" },
+                if plans { "on" } else { "off" },
+            );
+            for (role, context) in [
+                (ServiceRole::Manager, json!({"manager_queue":{}})),
+                (
+                    ServiceRole::Manager,
+                    json!({"context":{"project_api":true}}),
+                ),
+                (
+                    ServiceRole::Personal,
+                    json!({"dispatch_role":"manager","dispatch_protocol":2}),
+                ),
+                (ServiceRole::Secretary, api.clone()),
+                (
+                    ServiceRole::Manager,
+                    json!({"manager_queue":{"project_api":true},"personal_turn":"x"}),
+                ),
+            ] {
+                assert_eq!(channel_tool_flags(role, &context, tools, plans), ordinary);
+            }
+            let report = json!({"manager_queue":{"project_api":true},"order_report":{}});
+            assert_eq!(
+                channel_tool_flags(ServiceRole::Manager, &report, tools, plans),
+                ("off", "off")
+            );
+        }
+    }
 }

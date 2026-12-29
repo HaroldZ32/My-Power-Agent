@@ -27,6 +27,7 @@ pub(in crate::store) use staffing::{
 };
 pub(in crate::store) mod briefing;
 mod conversation;
+pub(super) use conversation::actions::dispatch as api_dispatch;
 mod events;
 pub(super) mod followups;
 pub(in crate::store) use followups::initialize_followups;
@@ -595,6 +596,13 @@ impl Service {
                 return conflict("secretary_project_changed");
             }
             let mut board = Board::load(tx, &p)?;
+            if conversation::device_origin(tx, field(&plan, "operation_id")?)?.is_some()
+                && (action == "automatic" && step["on"] == true
+                    || matches!(action, "create" | "answer" | "rework")
+                        && !admission::project_execution(tx, &project, &board)?)
+            {
+                return conflict("project_execution_authorization_required");
+            }
             if before != board.version {
                 return conflict("stale_work_version");
             }
@@ -722,6 +730,21 @@ impl Store {
             Some("personal.decide" | "personal.perform" | "personal.reconcile")
         ) {
             personal::advance_dependencies(&tx, &mut outcome)?;
+        }
+        if matches!(
+            req["action"].as_str(),
+            Some(
+                "personal.decide"
+                    | "personal.perform"
+                    | "personal.reconcile"
+                    | "advance"
+                    | "recover_turns"
+                    | "configure"
+                    | "profile"
+                    | "access"
+            )
+        ) {
+            api_dispatch::advance(&tx, &mut outcome)?;
         }
         tx.commit()?;
         if matches!(

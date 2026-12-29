@@ -536,10 +536,17 @@ impl Board {
         self.hydrate_legacy_owners(db, project)
     }
 
-    pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<Vec<StoreEvent>> {
+    pub(super) fn on_status(
+        db: &rusqlite::Transaction<'_>,
+        p: &ProjectRecord,
+    ) -> Result<Vec<StoreEvent>> {
+        let mut pending = ControlOutcome::plain(Value::Null);
+        if p.status == "active" {
+            secretary::api_dispatch::advance(db, &mut pending)?;
+        }
         let mut board = Self::load(db, p)?;
         if board.orders.is_empty() && !board.enabled {
-            return Ok(vec![]);
+            return Ok(pending.events);
         }
         if matches!(p.status.as_str(), "aborted" | "deleted") {
             delivery::invalidate(db, p, None)?;
@@ -558,11 +565,13 @@ impl Board {
         board.save(db, &p.name)?;
         // Leadership changes may reopen an active round with a new roster.
         // Keep every notice pending until the outer status transaction commits.
-        Ok(board
-            .meeting_wake
-            .into_iter()
-            .map(|id| Self::inbox_event(p, id))
-            .collect())
+        pending.events.extend(
+            board
+                .meeting_wake
+                .into_iter()
+                .map(|id| Self::inbox_event(p, id)),
+        );
+        Ok(pending.events)
     }
 
     fn inbox_event(p: &ProjectRecord, id: String) -> StoreEvent {
@@ -1977,6 +1986,10 @@ impl Store {
             Some("submit" | "accept" | "verify" | "review")
         ) {
             personal::advance_dependencies(&tx, &mut out)?;
+            secretary::api_dispatch::advance(&tx, &mut out)?;
+        }
+        if req["action"] == "automatic" && req["on"] == true {
+            secretary::api_dispatch::advance(&tx, &mut out)?;
         }
         tx.commit()?;
         if matches!(
@@ -2767,6 +2780,7 @@ impl Store {
             && matches!(b.orders[i].state.as_str(), "SUBMITTED" | "ACCEPTED")
         {
             personal::advance_dependencies(&tx, &mut out)?;
+            secretary::api_dispatch::advance(&tx, &mut out)?;
         }
         tx.commit()?;
         if reply.get("knowledge").is_some() {
@@ -3107,6 +3121,7 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let mut out = ControlOutcome::plain(runs::pending(&tx, pending)?);
                 personal::advance_dependencies(&tx, &mut out)?;
+                secretary::api_dispatch::advance(&tx, &mut out)?;
                 tx.commit()?;
                 Ok(out)
             }
