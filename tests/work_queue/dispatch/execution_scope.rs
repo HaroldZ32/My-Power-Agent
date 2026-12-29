@@ -56,6 +56,33 @@ fn issue(s: &mut Store, project: &str) -> Value {
         .clone()
 }
 
+#[test]
+fn v09_initial_change_without_technical_paths_uses_the_live_ceiling() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = write(
+        &mut s,
+        "demo",
+        json!({"action":"create","work_kind":"change","planning":true,
+        "dispatch_intent":"execute","outcome":"o1"}),
+    )["id"]
+        .clone();
+    bind(&f, "demo", &id, false);
+    let claim = work(&mut s, "1", json!({"action":"start","id":id})).unwrap();
+    let plan = |path| {
+        json!({"action":"plan","id":id,"attempt":claim["attempt"],
+        "plan":{"scope":"s","acceptance":"a","verification":"v","write_paths":[path]}})
+    };
+    assert_eq!(
+        work(&mut s, "1", plan("src/future")).unwrap_err(),
+        "empty_write_scope"
+    );
+    assert_eq!(
+        work(&mut s, "1", plan(".")).unwrap()["write_paths"],
+        json!(["src"])
+    );
+}
+
 fn planned(s: &mut Store, f: &Fixture) -> (Value, Value, Value) {
     let id = issue(s, "demo");
     bind(f, "demo", &id, true);

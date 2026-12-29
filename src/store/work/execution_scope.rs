@@ -162,8 +162,14 @@ pub(super) fn planned(root: &Order, paths: Vec<String>) -> Result<Vec<String>> {
     if let Some(reason) = grant.denied {
         return conflict(reason);
     }
+    // A change awaiting its first plan has no technical paths yet. An
+    // explicitly empty project policy remains an empty ceiling.
     let ceiling = EffectiveScope {
-        allow: root.write_paths.clone(),
+        allow: if root.planning && !root.bound_to_policy && root.write_paths.is_empty() {
+            grant.ceiling.clone()
+        } else {
+            root.write_paths.clone()
+        },
         exclude: grant.exclude.clone(),
     };
     let scope = action::WriteScope::default().resolve(
