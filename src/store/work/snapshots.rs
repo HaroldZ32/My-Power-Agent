@@ -256,6 +256,7 @@ impl Store {
             // receipt replay have no work change event.
             if request["action"] == "version.promote" && !out.events.is_empty() {
                 personal::advance_dependencies(&tx, &mut out)?;
+                secretary::api_dispatch::advance(&tx, &mut out)?;
             }
             tx.commit()?;
             return Ok(out);

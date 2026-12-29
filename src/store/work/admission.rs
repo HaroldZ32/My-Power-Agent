@@ -16,6 +16,24 @@ pub(super) struct Gate {
     stop_changed: bool,
 }
 
+// A device grant can stop work, never supply the independent project
+// authority to run it. Older writers logged device starts under actor 0.
+// Do not mistake one of those receipts for a local start after upgrading.
+pub(super) fn project_execution(db: &Connection, project: &str, b: &Board) -> Result<bool> {
+    if !b.automatic || b.dispatch.paused() {
+        return Ok(false);
+    }
+    let from_device = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM secretary_requests a WHERE a.input->>'_device' IS NOT NULL
+            AND a.op=(SELECT coalesce(request->>'delegation', CASE WHEN request_id GLOB 'dispatch-*'
+                       THEN substr(request_id,10) END) FROM work_log
+                WHERE project=? AND request->>'action'='automatic' ORDER BY seq DESC LIMIT 1))",
+        [project],
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(!from_device)
+}
+
 impl Gate {
     pub(super) fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
         if b.dispatch.loaded {
@@ -54,26 +72,7 @@ impl Gate {
         // authorization. Re-evaluate it on every board load, including
         // recovery, without needing the device token or a model session.
         if !b.orders.is_empty() && database::has_table(db, "dispatch_call_items")? {
-            let mut stmt=db.prepare_cached(
-                "SELECT d.order_id FROM order_dispatch d
-                 JOIN dispatch_call_items m ON m.source_id=d.source AND m.item=d.slot+1 AND m.op_kind='root'
-                 JOIN secretary_requests a ON a.op=m.api_ref
-                 WHERE d.uid=?1 AND NOT (
-                    ?2 AND d.constraints_json->>'dispatch_protocol' IS 2
-                    AND d.constraints_json->>'project' IS ?3
-                    AND a.input->>'expected_instance' IS ?1
-                    AND EXISTS(SELECT 1 FROM secretary_service v
-                      WHERE v.slot=1 AND v.version=a.input->>'expected_policy_version'
-                        AND v.version=d.constraints_json->>'policy_version'
-                        AND EXISTS (SELECT 1 FROM json_each(v.bindings,'$.instances') WHERE key=?3 AND value=?1)
-                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.roots') g
-                            JOIN projects p ON p.name=g.key AND p.location=g.value WHERE g.key=?3)
-                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.allow') WHERE value='create')))")?;
-            gate.blocked_api = stmt
-                .query_map(params![uid, b.enabled && b.automatic, project], |r| {
-                    r.get(0)
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+            gate.refresh_api(db, project, &uid, project_execution(db, project, b)?)?;
         }
         if b.orders
             .iter()
@@ -82,6 +81,39 @@ impl Gate {
             gate.legacy(db, project, &uid, b)?;
         }
         Ok(gate)
+    }
+
+    fn refresh_api(
+        &mut self,
+        db: &Connection,
+        project: &str,
+        uid: &str,
+        authorized: bool,
+    ) -> Result<()> {
+        let mut stmt=db.prepare_cached(
+                "SELECT d.order_id FROM order_dispatch d
+                 JOIN dispatch_call_items m ON m.source_id=d.source AND m.item=d.slot+1 AND m.op_kind='root'
+                 JOIN secretary_requests a ON a.op=m.api_ref
+                 WHERE d.uid=?1 AND NOT (
+                    ?2 AND d.constraints_json->>'dispatch_protocol' IS 2
+                    AND d.constraints_json->>'project' IS ?3
+                    AND a.input->>'expected_instance' IS ?1
+                    AND (a.input->>'_device' IS NULL OR EXISTS(
+                        SELECT 1 FROM conversation_devices c WHERE c.id=a.input->>'_device'
+                          AND c.uid=?1 AND c.expires_ms>?4
+                          AND EXISTS(SELECT 1 FROM json_each(c.permissions) WHERE value='read')
+                          AND EXISTS(SELECT 1 FROM json_each(c.permissions) WHERE value='create')))
+                    AND EXISTS(SELECT 1 FROM secretary_service v
+                      WHERE v.slot=1 AND v.version=a.input->>'expected_policy_version'
+                        AND v.version=d.constraints_json->>'policy_version'
+                        AND EXISTS (SELECT 1 FROM json_each(v.bindings,'$.instances') WHERE key=?3 AND value=?1)
+                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.roots') g
+                            JOIN projects p ON p.name=g.key AND p.location=g.value WHERE g.key=?3)
+                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.allow') WHERE value='create')))")?;
+        self.blocked_api = stmt
+            .query_map(params![uid, authorized, project, now_ms()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(())
     }
 
     // No legacy decision is inferred from the factory default. A matching
@@ -155,6 +187,16 @@ impl Gate {
                 db.execute("INSERT OR IGNORE INTO project_pauses(uid,actor,reason,created_ms) VALUES(?,'0','explicit_stop',?)",params![uid,at])?;
             } else {
                 db.execute("DELETE FROM project_pauses WHERE uid=? AND actor='0' AND reason IN ('explicit_stop','backfill:explicit_stop')",[&uid])?;
+                self.paused = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_pauses WHERE uid=?)",
+                    [&uid],
+                    |row| row.get(0),
+                )?;
+                if !self.blocked_api.is_empty() && !self.paused {
+                    // The resume was authorized locally. Refresh before
+                    // computing durable notices in this same transaction.
+                    self.refresh_api(db, project, &uid, true)?;
+                }
             }
             self.stop_changed = false;
         }

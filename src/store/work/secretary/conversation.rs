@@ -1,7 +1,7 @@
 //! Authentication and projection for the shared conversation. Plaintext
 //! device secrets are returned once, never stored in a message or receipt.
 use super::*;
-mod actions;
+pub(in crate::store::work) mod actions;
 mod assist;
 pub(super) use assist::recover as recover_assist;
 

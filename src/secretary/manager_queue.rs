@@ -4,11 +4,12 @@ use super::*;
 use crate::orchestrator::{is_host_mode_off_env, ServiceRole};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
-fn enabled() -> bool {
+fn enabled(ticket: &Value) -> bool {
     !is_host_mode_off_env()
-        && personal::enabled("MPA_PERSONAL_CHAT")
-        && personal::enabled("MPA_CHAT_TOOLS")
-        && personal::enabled("MPA_CHAT_PLANS")
+        && (ticket["project_api"] == true
+            || personal::enabled("MPA_PERSONAL_CHAT")
+                && personal::enabled("MPA_CHAT_TOOLS")
+                && personal::enabled("MPA_CHAT_PLANS"))
 }
 
 impl ControlPlaneHandle {
@@ -30,7 +31,7 @@ impl ControlPlaneHandle {
         let tool = req["op"]
             .as_str()
             .ok_or_else(|| invalid("service_operation_denied"))?;
-        if !enabled()
+        if !enabled(ticket)
             || !crate::store::manager_tools::allows(
                 crate::store::manager_tools::DELEGATED,
                 tool,
@@ -79,7 +80,7 @@ impl ControlPlaneHandle {
             return Ok(());
         }
         let status = self.secretary_store(json!({"action":"status"})).await?;
-        if enabled()
+        if enabled(ticket)
             && status["version"] == ticket["version"]
             && status["policy"]["manager"].is_object()
         {
