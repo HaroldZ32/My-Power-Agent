@@ -586,9 +586,6 @@ impl App {
                     if self.draft_control(&value) {
                         return self.start_proposal(value);
                     }
-                    if coordination::command(&value) {
-                        return Some((Op::Coordination, value));
-                    }
                     if self.briefing_command(&value) {
                         return Some((Op::Briefing, value));
                     }
