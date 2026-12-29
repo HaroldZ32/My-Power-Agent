@@ -278,9 +278,19 @@ fn selected_sources(input: &Value) -> Result<Vec<String>> {
         .collect()
 }
 
-// Redact external projections, e.g. legacy report text or a resident error.
-// This is never used to choose attachments or process the user's message.
-fn prompt_text(raw: &str) -> Result<String> {
+// Callers select authorized business fields before making a bounded preview.
+// Neither a slash nor words in those fields identify local files or settings.
+fn display_excerpt(raw: &str, limit: usize) -> String {
+    raw.chars()
+        .filter(|c| !people::unsafe_char(*c))
+        .take(limit)
+        .collect()
+}
+
+// Mixed-origin host diagnostics, submitted evidence, and legacy payloads may
+// include private host metadata. Redact only those external records, never
+// ordinary business fields, user text, target selectors or approval inputs.
+fn external_text(raw: &str) -> Result<String> {
     let lower = raw.to_ascii_lowercase();
     if [
         "-----begin private key",
@@ -2852,10 +2862,10 @@ mod tests {
         assert!(selected_sources(&t).unwrap().is_empty());
         // Third-party error text is still redacted at its own boundary.
         assert_eq!(
-            prompt_text("/private/my project, 1").unwrap(),
+            external_text("/private/my project, 1").unwrap(),
             "[local source]"
         );
-        assert!(prompt_text("Authorization: Bearer fixture-only").is_err());
+        assert!(external_text("Authorization: Bearer fixture-only").is_err());
     }
 
     #[test]

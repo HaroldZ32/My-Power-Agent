@@ -324,8 +324,9 @@ impl Event {
         report["outcome"] = json!(report_text(&root.outcome));
         match self.fact.kind.as_str() {
             SUBMITTED => {
-                report["evidence"] =
-                    json!(report_text(target.result.as_deref().unwrap_or_default()));
+                report["evidence"] = json!(external_report_text(
+                    target.result.as_deref().unwrap_or_default()
+                ));
                 report["submission"] = json!({"run":target.delivery_run,"commit":target.commit,"snapshot":target.snapshot_id});
             }
             QUESTION => {
@@ -350,7 +351,7 @@ impl Event {
                 report["scope_change"] = json!({"previous_count":scope["previous"].as_array().map_or(0, Vec::len),
                     "requested_count":scope["write_paths"].as_array().map_or(0, Vec::len),"extends_goal":scope["extend_goal"]==true});
             }
-            FAILED => report["failure"] = json!(report_text(&target.note)),
+            FAILED => report["failure"] = json!(external_report_text(&target.note)),
             RECONCILE => report["reconcile_required"] = json!(true),
             _ => return Ok(None),
         }
@@ -369,10 +370,14 @@ struct Report {
 // Work fields already have a byte limit at admission. A second cutoff
 // could sever a digest, an option, or a caveat in the middle, presenting
 // different evidence to the user and the summarizer than the board has.
-// Redact first and preserve word boundaries across lines.
+fn external_report_text(value: &str) -> String {
+    external_text(value)
+        .map(|s| report_text(&s))
+        .unwrap_or_else(|_| "[withheld]".into())
+}
+
 fn report_text(value: &str) -> String {
-    let clean = prompt_text(value).unwrap_or_else(|_| "[withheld]".into());
-    clean
+    value
         .chars()
         .map(|c| {
             if matches!(c, '\n' | '\r' | '\t') {

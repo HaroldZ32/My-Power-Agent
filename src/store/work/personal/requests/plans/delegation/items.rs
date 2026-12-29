@@ -509,7 +509,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
         let mut seen = false;
         let mut start = 0;
         for clause in original.split_inclusive(['，', ',', '；', ';', '。', '！', '!', '\n']) {
-            let plain = prompt_text(clause)?;
+            let plain = external_text(clause)?;
             let fragment = json!({"prompt":plain});
             let visible = intent::split_quoted_spans(&plain).0.to_lowercase();
             let part = visible.trim_start();

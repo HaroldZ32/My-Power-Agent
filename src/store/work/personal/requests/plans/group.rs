@@ -62,12 +62,7 @@ fn only_fields(a: &Value, allowed: &[&str], err: &'static str) -> Result<()> {
 }
 
 fn sanitize_short(raw: &str) -> String {
-    prompt_text(raw)
-        .unwrap_or_else(|_| "[withheld]".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
+    display_excerpt(raw, 120)
 }
 
 fn valid_group_name(raw: &str) -> bool {

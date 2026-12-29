@@ -57,32 +57,6 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Input {
-    fn manager_candidate(&self) -> bool {
-        // One seat can list several duties. Match a whole duty, never the
-        // "总经理" substring of a different job such as "总经理助理".
-        self.position.iter().chain(&self.positions).any(|role| {
-            people::fold(role)
-                .replace("兼任", "兼")
-                .replace("并任", "兼")
-                .replace("以及", "及")
-                .replace(" and ", "&")
-                .split([
-                    '、', ',', ';', '/', '|', '+', '&', '·', '兼', '和', '及', '与', '暨', '跟',
-                    '(', ')',
-                ])
-                .any(|part| {
-                    matches!(
-                        part.trim(),
-                        "总经理"
-                            | "总经理候选人"
-                            | "总经理候选"
-                            | "general manager"
-                            | "general manager candidate"
-                    )
-                })
-        })
-    }
-
     fn count(&self) -> Result<usize> {
         let n = self
             .count
@@ -593,22 +567,6 @@ fn group(
     })))
 }
 
-// When no position was supplied, a mention can contextualize a question,
-// but cannot decide whom the human wants to hire or appoint.
-fn mentions_manager(turn: &Value) -> bool {
-    [
-        &turn["prompt"],
-        &turn["text"],
-        &turn["continuation"]["change"],
-    ]
-    .into_iter()
-    .filter_map(Value::as_str)
-    .any(|text| {
-        let text = people::fold(text);
-        text.contains("总经理") || text.contains("general manager")
-    })
-}
-
 fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, Preview>> {
     let db = call.db;
     let mut targets = if call.args["project"]
@@ -685,17 +643,7 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
             choices.push(format!("{} #{id} · 由现有成员负责", contact.name))
         }
         choices.push("Separate plan · 先不办理，另选负责人".into());
-        let question = if input.position.is_none()
-            && input.positions.is_empty()
-            && call.turn["dispatch_protocol"] != 2
-            && mentions_manager(call.turn)
-            && director::appointment(db)?["agent"].is_null()
-        {
-            choices.push("Hire one standalone candidate first · 先单独招聘一位总经理候选人，不入项目、不任命".into());
-            "Project Leader required · 项目尚无负责人。总经理不占项目席位，新候选人须先单独入职、另行任命。请选择职责安排"
-        } else {
-            "Leader required · 项目尚无负责人，请选择职责安排"
-        };
+        let question = "Leader required · 项目尚无负责人，请选择职责安排";
         return Ok(Err(clarify(question, choices)?));
     } else if let Some(leader) = input
         .leader
@@ -1241,9 +1189,6 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         return invalid("candidate_ref_required_for_choice_list_version");
     }
     let n = input.count()?;
-    if input.project.is_some() && input.manager_candidate() {
-        return Ok(Preview::Unavailable("manager_requires_standalone_hire"));
-    }
     let mut target = Value::Null;
     let mut query = json!({});
     if input.project.is_some() {
@@ -1608,6 +1553,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
         };
         person["role"] = json!(if target.is_null() { "person" } else { role });
+        // Position is display text. Only the reviewed seat and a separate
+        // director appointment can establish the respective authorities.
         person["position"] = json!(input
             .positions
             .get(index)
@@ -2002,7 +1949,7 @@ mod tests {
         })
         .unwrap();
         for tool in ["chat_project", "chat_import"] {
-            let turn = json!({"text":"先招一位总经理，然后招项目团队", "continuation":{
+            let turn = json!({"dispatch_protocol":2, "continuation":{
                 "tool":tool,"state":"done","result":{"project":"alpha","action":"create"}
             }});
             let check = |args: Value| {
@@ -2040,50 +1987,38 @@ mod tests {
                     .extend(added.as_object().unwrap().clone());
                 assert!(check(args).is_err());
             }
-            for args in [
-                json!({"mode":"hire","position":"总经理"}),
-                json!({"mode":"hire","leader":"first","position":"项目负责人、总经理候选人"}),
-                json!({"mode":"hire","leader":"first","position":"项目负责人和总经理候选人"}),
-                json!({"mode":"hire","leader":"first","position":"总经理候选人以及项目负责人"}),
-                json!({"mode":"hire","leader":"first","positions":["项目经理及总经理候选人"]}),
-                json!({"mode":"hire","leader":"first","positions":["总经理 与 项目经理"]}),
-                json!({"mode":"hire","leader":"first","positions":["总经理候选人兼项目负责人"]}),
-                json!({"mode":"hire","count":2,"positions":["Developer","General Manager"],"leader":"first"}),
-                json!({"mode":"hire","position":"Project lead and General Manager candidate"}),
-            ] {
-                assert!(matches!(
-                    check(args).unwrap(),
-                    Preview::Unavailable("manager_requires_standalone_hire")
-                ));
-            }
-            let Preview::Clarify(q) = check(json!({"mode":"hire"})).unwrap() else {
-                panic!("a mention alone cannot decide a person's role");
+            let Preview::Clarify(question) = check(json!({"mode":"hire"})).unwrap() else {
+                panic!("missing leader must require a choice");
             };
-            assert!(q["choices"].to_string().contains("不入项目"));
-            let Preview::Clarify(ordinary) =
-                check(json!({"mode":"hire","position":"总经理助理"})).unwrap()
-            else {
-                panic!("the ordinary leader question must still be available");
-            };
-            assert!(!ordinary["choices"].to_string().contains("不入项目"));
             for title in [
-                "总经理助理",
-                "项目经理",
-                "项目负责人和总经理助理",
-                "副总经理与项目经理",
-                "项目经理及总经理助理",
-                "副总经理兼项目负责人",
-                "项目负责人、总经理助理",
+                "总经理",
+                "项目负责人和总经理候选人",
+                "Project lead and General Manager",
+                "X",
             ] {
-                let Preview::Plan(team) =
-                    check(json!({"mode":"hire","harness":"pi","position":title,"leader":"first"}))
-                        .unwrap()
+                let Preview::Clarify(same) =
+                    check(json!({"mode":"hire","position":title})).unwrap()
                 else {
-                    panic!("a requested team leader must still inherit the project");
+                    panic!("a title cannot decide leadership");
                 };
-                assert_eq!(team["target"]["project"], "alpha");
-                assert_eq!(team["target"]["leader"], team["people"][0]["id"]);
+                assert_eq!(same, question);
+                for key in ["position", "positions"] {
+                    let mut args = json!({"mode":"hire","harness":"pi","leader":"first"});
+                    args[key] = if key == "position" {
+                        json!(title)
+                    } else {
+                        json!([title])
+                    };
+                    let Preview::Plan(team) = check(args).unwrap() else {
+                        panic!("explicit project leadership must be reviewable");
+                    };
+                    assert_eq!(team["target"]["project"], "alpha");
+                    assert_eq!(team["target"]["leader"], team["people"][0]["id"]);
+                    assert_eq!(team["people"][0]["position"], title);
+                    assert_eq!(team["people"][0]["role"], "leader");
+                }
             }
+            assert!(director::appointment(&s.db).unwrap()["agent"].is_null());
         }
     }
 

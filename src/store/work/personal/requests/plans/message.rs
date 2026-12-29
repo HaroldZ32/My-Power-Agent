@@ -58,12 +58,7 @@ fn validate_message_text(a: &Value) -> Result<String> {
 }
 
 fn sanitize_short(raw: &str, cap: usize) -> String {
-    prompt_text(raw)
-        .unwrap_or_else(|_| "[withheld]".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(cap)
-        .collect()
+    display_excerpt(raw, cap)
 }
 
 fn resolve_explicit_project(call: &Call<'_>) -> PlanCheck<Value> {
