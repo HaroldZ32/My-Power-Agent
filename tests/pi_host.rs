@@ -1590,3 +1590,12 @@ export async function createAgentSession() { return { session: { subscribe() { r
     assert!(start_info.pid.is_some());
     pi_host.stop_host().await.unwrap();
 }
+
+#[test]
+fn channel_role_tools_cross_host_policy() {
+    let status = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/role_tools.mjs"))
+        .status()
+        .expect("run cross-host tool policy checks");
+    assert!(status.success());
+}
