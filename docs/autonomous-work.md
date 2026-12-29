@@ -79,6 +79,8 @@ The schedule treats a paused project or held order as a normal wait. Only you ca
 5. Repeat the read-only check in step 2. Compare identities, orders, submissions, authority, notifications and outstanding receipts before starting the matching daemon, clients and plugins. The upgraded mailbox requires writer 58.
 6. For rollback, drain again and preserve a verified backup of the newer state. Reconcile new work, publications and outstanding external operations. Restore the matching old backup with the old binaries in isolation. Never downgrade a live database or resend an external operation from a stale backup.
 
+If preflight reports a missing memory table, stop and preserve the files. Check a complete backup in isolation. Never create the missing table by hand. A first initialization interrupted before any tables commit can be retried when preflight recognizes the empty SQLite header.
+
 | Inventory group | Meaning |
 | --- | --- |
 | `continue` | Previously enabled work eligible for another claim. Identity, dependencies and occupancy are checked again |
