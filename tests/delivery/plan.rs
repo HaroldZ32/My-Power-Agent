@@ -36,8 +36,10 @@ fn setup() -> (TestProject, DaemonGuard, Value, Value) {
     assert_eq!(receipt["status"], "confirm", "{receipt}");
     let receipt=p.cli(MPA_PROJECT_BIN,&["secretary",&json!({"action":"confirm","operation_id":receipt["operation_id"],"version":receipt["version"],"approve":true}).to_string()]);
     assert_eq!(receipt["status"], "done", "{receipt}");
-    p.write(json!({"action":"automatic","on":true}));
+    // The confirmed assignment already has its own dispatch. A second
+    // project-wide start races its first claim and can use a stale version.
     let b = submitted(&p, 0);
+    assert_eq!(b["orders"][0]["id"], receipt["order_id"]);
     assert_eq!(b["orders"][0]["owner"], "61");
     assert_ne!(b["orders"][0]["planning"], true);
     assert_eq!(b["orders"][0]["write_paths"], json!(["src/a"]));
