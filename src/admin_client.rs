@@ -237,9 +237,33 @@ fn completed(request: &Value, read: &Value, reply: Value) -> Option<Value> {
                 && row["reply"].is_object()
                 && matches!(
                     row["status"].as_str(),
-                    Some("pending" | "report" | "observation")
+                    Some("pending" | "report" | "observation" | "delegated" | "stale")
                 )
         })?;
+        if matches!(row["status"].as_str(), Some("delegated" | "stale")) {
+            let mut decision = row["decision"].clone();
+            if !matches!(request["action"].as_str(), Some("advise" | "refresh"))
+                || decision["status"] != row["status"]
+                || decision["seq"] != row["seq"]
+            {
+                return None;
+            }
+            if row["status"] == "delegated" {
+                if decision["applied"].is_null() || !decision["version"].is_u64() {
+                    return None;
+                }
+            } else if decision["reply"] != row["reply"]
+                || decision["refresh"]["seq"] != row["seq"]
+                || decision["refresh"]["project"] != request["project"]
+                || decision["refresh"]["expected_instance"] != reply["board"]["instance"]
+                || !decision["observed_version"].is_u64()
+                || !decision["current_version"].is_u64()
+            {
+                return None;
+            }
+            decision["ok"] = json!(true);
+            return Some(decision);
+        }
         return Some(
             json!({"ok":true,"seq":row["seq"],"status":row["status"],"reply":row["reply"]}),
         );
@@ -2190,6 +2214,28 @@ mod probe_tests {
         assert!(completed(&tampered, &check, inbox.clone()).is_none());
         inbox["entries"][0]["input"]["request_id"] = json!("another");
         assert!(completed(&ask, &check, inbox).is_none());
+    }
+
+    #[test]
+    fn probes_recover_only_matching_terminal_manager_decisions() {
+        let ask =
+            json!({"action":"advise","project":"demo","request_id":"one","expected_instance":"i"});
+        let check = activity::read_for("/api/v1/director", &ask).unwrap();
+        for decision in [
+            json!({"seq":42,"status":"delegated","version":12,"applied":{"id":"o"}}),
+            json!({"seq":42,"status":"stale","observed_version":10,"current_version":12,"reply":{},
+                    "refresh":{"seq":42,"action":"refresh","project":"demo","expected_instance":"i"}}),
+        ] {
+            let mut inbox = json!({"board":{"instance":"i"},"entries":[{"seq":42,"input":ask,"reply":{},
+                "status":decision["status"],"decision":decision}]});
+            let mut expected = decision.clone();
+            expected["ok"] = json!(true);
+            assert_eq!(completed(&ask, &check, inbox.clone()), Some(expected));
+            inbox["entries"][0]["decision"]["seq"] = json!(43);
+            assert!(completed(&ask, &check, inbox.clone()).is_none());
+            inbox["entries"][0]["decision"] = Value::Null;
+            assert!(completed(&ask, &check, inbox).is_none());
+        }
     }
 
     #[tokio::test]

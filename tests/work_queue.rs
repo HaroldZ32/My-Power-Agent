@@ -688,6 +688,12 @@ fn manager_proposal_refresh_never_reuses_old_authority_or_loses_an_interrupted_s
     assert_eq!(stale["reply"]["operation"], op);
     assert_eq!(stale["observed_version"], first["version"]);
     assert_eq!(stale["current_version"], other["version"]);
+    let probe = internal(
+        &mut s,
+        direct(json!({"action":"inbox","project":"demo",
+        "receipt_for":{"action":"advise","request_id":ask["request_id"]}})),
+    );
+    assert_eq!(probe["entries"][0]["decision"], stale);
     let refresh = |entry: &Value, key: &str| {
         let mut req = entry["refresh"].clone();
         req["request_id"] = json!(key);
@@ -770,7 +776,15 @@ fn human_retains_authority_over_independent_adviser_and_devices() {
     internal(&mut s, policy(2, 2));
     advise["request_id"] = json!("new");
     let command = proposal(&mut s, &advise, op);
-    assert_eq!(internal(&mut s, command)["status"], "delegated");
+    let delegated = internal(&mut s, command);
+    assert_eq!(delegated["status"], "delegated");
+    let probe = internal(
+        &mut s,
+        direct(json!({"action":"inbox","project":"demo",
+        "receipt_for":{"action":"advise","request_id":advise["request_id"]}})),
+    );
+    assert_eq!(probe["entries"][0]["decision"], delegated);
+    assert!(!delegated["applied"].is_null());
     advise["request_id"] = json!("pause-ready");
     let command = proposal(&mut s, &advise, json!({"action":"hold","id":id}));
     assert_eq!(internal(&mut s, command)["status"], "delegated");

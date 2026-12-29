@@ -147,19 +147,44 @@ fn receipt_feed(
     key: &str,
     epoch: Option<i64>,
 ) -> Result<Value> {
-    let mut stmt = db.prepare(
-        "SELECT seq,input,reply,status FROM director_entries
+    let row = db
+        .query_row(
+            "SELECT seq,input,reply,status,version FROM director_entries
         WHERE project=? AND author=? AND request_id=? AND (?4 IS NULL OR epoch=?4)",
-    )?;
-    let rows = stmt
-        .query_map(params![project, author, key, epoch], |row| {
-            Ok(json!({
-                "seq":row.get::<_,i64>(0)?, "input":stored_json(row.get(1)?)?,
-                "reply":stored_json(row.get(2)?)?, "status":row.get::<_,String>(3)?
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!(rows))
+            params![project, author, key, epoch],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    stored_json(r.get(1)?)?,
+                    stored_json(r.get(2)?)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((seq, input, reply, status, version)) = row else {
+        return Ok(json!([]));
+    };
+    let mut entry = json!({"seq":seq,"input":input,"reply":reply,"status":status});
+    // A proposal is not evidence that it ran. Recover only the decision
+    // written in the same commit by the scoped manager for this entry.
+    if epoch.is_some() {
+        match status.as_str() {
+            "delegated" => {
+                let applied:Option<Value>=db.query_row(
+                    "SELECT response FROM work_log WHERE project=? AND actor=? AND request_id=? AND request=?",
+                    params![project,author,format!("internal:decision-{seq}"),reply.to_string()],
+                    |r|stored_json(r.get(0)?)).optional()?;
+                if let Some(decision) = applied {
+                    entry["decision"] = decision;
+                }
+            }
+            "stale" => entry["decision"] = stale_entry(db, project, seq, version, &reply)?,
+            _ => {}
+        }
+    }
+    Ok(json!([entry]))
 }
 
 fn can_delegate(board: &Board, p: &ProjectRecord, op: &Value) -> bool {

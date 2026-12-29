@@ -52,6 +52,37 @@ pub(in crate::store::work) fn question(
 pub(super) fn handle(tx: &Transaction<'_>, r: &Value, capacity: i64) -> Result<ControlOutcome> {
     let key = field(r, "request_id")?;
     validate_request_id(key)?;
+    if r["action"] == "inquiry.recover" {
+        models::check_fields(r, &["action", "request_id", "project", "expected_instance"])?;
+        let project = field(r, "project")?;
+        let instance = field(r, "expected_instance")?;
+        if knowledge::uid(tx, project)? != instance {
+            return conflict("secretary_project_changed");
+        }
+        if let Some((prior, receipt)) = lookup(tx, key)? {
+            if !matches!(
+                prior["action"].as_str(),
+                Some("inquiry.send" | "inquiry.recover")
+            ) || receipt["project"] != project
+                || receipt["instance"] != instance
+                || receipt["request_id"] != key
+                || prior["_device"].is_string()
+            {
+                return conflict("inquiry_review_changed");
+            }
+            return Ok(ControlOutcome::plain(receipt));
+        }
+        // Retire an absent key before the client can replace it. Both
+        // recovery and the delayed send use this mailbox transaction.
+        let op = mint_random_hex(16)?;
+        let receipt = json!({"operation_id":op,"request_id":key,"project":project,
+            "instance":instance,"status":"interrupted","reason":"inquiry_not_reserved"});
+        tx.execute(
+            "INSERT INTO secretary_requests(op,request_id,input,body,created_ms) VALUES(?,?,?,?,?)",
+            params![op, key, r.to_string(), receipt.to_string(), now_ms()],
+        )?;
+        return Ok(ControlOutcome::plain(receipt));
+    }
     let preview = r["action"] == "inquiry.preview";
     if let Some((prior, reply)) = lookup(tx, key)? {
         check_request_match(&prior, r)?;
