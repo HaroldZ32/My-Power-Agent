@@ -36,7 +36,9 @@ pub(crate) fn extract(reply: &str, active: bool, selected: Option<&str>) -> Opti
         return None;
     }
     let intent = Intent {
-        count: e.count.or_else(|| e.names.as_ref().map(Vec::len)),
+        // A full selection can include the leader. Only the project
+        // review knows whether that appointment is vacant.
+        count: e.count,
         leader: e.leader,
         create: e.action == "create",
         name: e.name.filter(|_| selected.is_none()),
@@ -60,7 +62,9 @@ pub(crate) fn extract(reply: &str, active: bool, selected: Option<&str>) -> Opti
             attention: false,
         }),
         "add" | "create" if !active => Some(Turn::Edit(intent)),
-        "configure" if !active && intent.count.is_none() && !intent.leader => {
+        "configure"
+            if !active && intent.names.is_none() && intent.count.is_none() && !intent.leader =>
+        {
             Some(Turn::Edit(intent))
         }
         "revise" if active && intent != Intent::default() => Some(Turn::Edit(intent)),
