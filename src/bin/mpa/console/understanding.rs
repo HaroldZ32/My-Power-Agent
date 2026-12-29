@@ -56,6 +56,11 @@ impl App {
         }
     }
 
+    pub(in crate::console) fn project_draft_options(&mut self) {
+        self.clear_dialogue();
+        self.begin_assist(assistant::Step::Open);
+    }
+
     pub(super) fn local_only(&mut self) {
         self.composer.assistant = assistant::Session::default();
         self.clear_dialogue();
@@ -576,6 +581,26 @@ mod dialogue_tests {
             "text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5
         }));
         app
+    }
+
+    #[test]
+    fn workbench_keeps_drafts_local_even_with_an_old_session_permission() {
+        let mut app = configured();
+        let instance = app.data["board"]["instance"].clone();
+        app.data["assist_caps"] = json!({"capabilities":["conversation.assist.v2"],"project":app.project,"instance":instance,
+            "permissions":["read","chat","model"],"policy_version":4});
+        app.composer.consent.permitted = Some(app.scope());
+        app.composer.consent.project = Some(app.scope());
+        let draft = mint_random_hex(16).unwrap();
+        app.composer.draft.editor.insert(&draft);
+        app.project_draft_options();
+        assert!(!app.session_permission());
+        assert!(app.composer.consent.request.is_none());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Pick(options,0)) if options.first()==Some(&Op::Local)
+            && options.iter().skip(1).all(|op| matches!(op,Op::Assist(_))))
+        );
+        assert_eq!(app.composer.draft.editor.text, draft);
     }
 
     #[tokio::test]
