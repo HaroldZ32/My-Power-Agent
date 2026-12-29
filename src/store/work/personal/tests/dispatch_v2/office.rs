@@ -154,3 +154,58 @@ fn dispatch_v2_native_board_control_requires_current_board_and_review() {
     do_review(&mut s, &card, Value::Null);
     assert_ne!(board(&s).automatic, initial.automatic);
 }
+
+#[test]
+fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
+    for flag in [None, Some(false)] {
+        let (mut s, t, _) = setup();
+        models::write_model(&s.db,&json!({"action":"create","request_id":"sample","profile_id":"sample","name":"sample","version":models::version(&s.db).unwrap(),"harness":"pi","model":"fixture/chat"})).unwrap();
+        let models=["chat","other"].map(|id|json!({"provider":"fixture","id":id,"display_name":id,"selection":format!("fixture/{id}"),"current":id=="chat","effort":{"kind":"parameter","levels":["low"]}}));
+        let mut req = tool(
+            &t,
+            &json!({"mode":"hire","harness":"pi","standalone":true,"count":1,"choose_model":true}),
+        );
+        req["tool"] = json!("chat_staffing");
+        req["platform"] = json!({"installed":["pi"],"sources":[],"discovery":{"entries":[{"alias":"host login","harness":"pi","source_ref":null,"response":{"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":models}}],"omitted_targets":0}});
+        let first = s.secretary(&req).unwrap().value;
+        assert_eq!(first["state"], "needs_input", "{first}");
+        let q = requests::get(&s.db, field(&first, "request").unwrap()).unwrap();
+        assert_eq!(q["choice_options"].as_array().unwrap().len(), 2);
+        let job = resume(&mut s, &t, &first);
+        let mut args = req["args"].take();
+        args.as_object_mut().unwrap().remove("choose_model");
+        if let Some(v) = flag {
+            args["choose_model"] = json!(v);
+        }
+        args["candidate_ref"] = q["choice_options"][0]["candidate_ref"].clone();
+        args["choice_list_version"] = q["list_version"].clone();
+        let mut answer = tool(&job, &args);
+        answer["tool"] = req["tool"].clone();
+        answer["platform"] = req["platform"].clone();
+        for (key, v) in [
+            ("count", json!(2)),
+            (
+                "candidate_ref",
+                q["choice_options"][1]["candidate_ref"].clone(),
+            ),
+            ("choice_list_version", json!("stale")),
+        ] {
+            let mut wrong = answer.clone();
+            wrong["args"][key] = v;
+            assert_eq!(
+                s.secretary(&wrong).err().unwrap().code(),
+                "dispatch_item_changed"
+            );
+        }
+        let card = s.secretary(&answer).unwrap().value;
+        assert_eq!(card["state"], "needs_review", "{card}");
+        assert_eq!(card["operation_id"], first["operation_id"]);
+        assert_eq!(card["root_question_id"], first["request"]);
+        assert_eq!(
+            s.secretary(&answer).unwrap().value["request"],
+            card["request"]
+        );
+        assert_eq!(count(&s.db, "dispatch_call_items"), 1);
+        do_review(&mut s, &card, json!({"installed":["pi"],"sources":[]}));
+    }
+}

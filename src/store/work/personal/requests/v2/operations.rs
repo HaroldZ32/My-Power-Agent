@@ -56,8 +56,42 @@ pub(super) fn propose(
             && latest["id"] == call.turn["resume_decision_id"]
             && latest["receipt"]["resume_id"] == call.turn["request_id"];
         if answering {
+            // The model picker is a request for a decision, not a permanent
+            // staffing constraint. Consume it only for the selected option
+            // on this exact leaf. A later clarification keeps that choice.
+            let picker = call.tool == "chat_staffing" && original["choose_model"] == true;
+            let selecting = picker && latest["choice_options"].is_array();
+            if selecting {
+                let selected = latest["decision"]["choices"][0]
+                    .as_u64()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| latest["choice_options"].get(i as usize))
+                    .and_then(|option| option["candidate_ref"].as_str());
+                if selected.is_none()
+                    || args["candidate_ref"].as_str() != selected
+                    || args
+                        .get("choice_list_version")
+                        .is_some_and(|v| *v != latest["list_version"])
+                    || args.get("choose_model").is_some_and(|v| *v != false)
+                {
+                    return conflict("dispatch_item_changed");
+                }
+            }
             // A clarification fills gaps. It cannot silently replace a supplied target.
-            for (key, value) in original.as_object().into_iter().flatten() {
+            let frozen = if picker && latest["input"].is_object() {
+                &latest["input"]
+            } else {
+                &original
+            };
+            for (key, value) in frozen.as_object().into_iter().flatten() {
+                if selecting
+                    && matches!(
+                        key.as_str(),
+                        "choose_model" | "candidate_ref" | "choice_list_version"
+                    )
+                {
+                    continue;
+                }
                 if !value.is_null() && args[key] != *value {
                     return conflict("dispatch_item_changed");
                 }
