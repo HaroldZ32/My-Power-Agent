@@ -7,6 +7,7 @@ use crate::store::action::{
 };
 use crate::store::dispatch::Source;
 
+pub(in crate::store::work) mod dispatch;
 pub(super) mod review;
 pub(super) mod roster;
 
@@ -36,7 +37,7 @@ fn validate_fields(req: &Value) -> Result<()> {
 // Authenticate again even on exact receipt replay. Project read access is
 // required independently of both the device scope and the verb grant.
 fn authorize(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     req: &Value,
     device: Option<&Device>,
 ) -> Result<(ProjectRecord, Operation)> {
@@ -88,7 +89,7 @@ fn authorize(
 }
 
 fn constraints(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     req: &Value,
     op: &Operation,
     p: &ProjectRecord,
@@ -97,10 +98,23 @@ fn constraints(
 ) -> Result<Value> {
     let project = field(req, "project")?;
     let uid = field(req, "expected_instance")?;
+    let execution = admission::project_execution(tx, project, b)?;
     let mut data = json!({"dispatch_protocol":2,"project":project,"policy_version":req["expected_policy_version"],
-        "execution_authorized":b.enabled && b.automatic && !b.dispatch.paused()});
+        "execution_authorized":execution});
+    if matches!(op, Operation::Answer(_) | Operation::Rework { .. })
+        && (b.dispatch.paused() || device.is_some() && !execution)
+        || matches!(op, Operation::Automatic { on: true, .. }) && device.is_some() && !execution
+    {
+        return conflict("project_execution_authorization_required");
+    }
     match op {
         Operation::Create(create) => {
+            // A proposal can show a missing recipient. It cannot appoint
+            // one or preauthorize a future, as yet unknown Leader.
+            if b.leader.is_some() || req["action"] != "work.preview" {
+                dispatch::bind(tx, &mut data, p, b, uid, device)?;
+            }
+            dispatch::ready(tx, uid, device, b, &create.after)?;
             let inbound = b
                 .dispatch
                 .allowed
@@ -113,13 +127,21 @@ fn constraints(
                 plan: None,
             })?;
             let bound = execution_scope::Bound::load(create, &inbound, p, b)?;
-            data["execution_blocker"] = json!(bound.initial_blocker());
+            data["execution_blocker"] = json!(if b.leader.is_none() {
+                Some("leader_not_appointed")
+            } else {
+                bound.initial_blocker()
+            });
             let office = director::appointment(tx)?;
             if create.route == Route::Appointed
                 && director::authority::permits_dispatch(&office["policy"], project, uid, now_ms())
             {
                 data["manager"] = office["agent"].clone();
                 data["manager_epoch"] = office["epoch"].clone();
+                let manager = field(&office, "agent")?;
+                data["manager_identity"] = json!(address::person(tx, manager)?.address.identity);
+                data["manager_version"] = req["expected_policy_version"].clone();
+                data["manager_configured"] = json!(Service::load(tx)?.policy.manager.is_some());
             } else {
                 data["manager"] = Value::Null;
             }
@@ -223,7 +245,13 @@ pub(super) fn request(
         req["_device"] = json!(origin);
     }
     if let Some((input, body)) = lookup(tx, &key)? {
-        if preview || body["dispatch_protocol"] != 2 || body["device"] != origin {
+        if body["dispatch_protocol"] != 2 || body["device"] != origin {
+            return conflict("request_id_conflict");
+        }
+        if req["revision"] == 2 || preview && body["receipt"]["status"] == "needs_review" {
+            return dispatch::decide(tx, &input, &body, &req, device);
+        }
+        if preview {
             return conflict("request_id_conflict");
         }
         check_request_match(&input, &req)?;
@@ -329,20 +357,11 @@ pub(super) fn request(
         {
             return conflict("unbound_dispatch_item");
         }
-        let blocked = if expected["manager"].is_string() {
-            Some("manager_authorization_required")
-        } else if !c.after.is_empty() {
-            Some("dependency_receipt_required")
-        } else if c.dispatch == Dispatch::Execute && expected["execution_authorized"] != true {
-            Some("project_execution_authorization_required")
-        } else {
-            None
-        };
-        if let Some(reason) = blocked {
-            ControlOutcome::plain(json!({"status":"waiting","blocked":reason,"claimed":false}))
-        } else {
-            issuance::create(tx, operation, &expected)?
-        }
+        dispatch::start(tx, &source, operation, &expected, c, &b, device)?
+    } else if device.is_some() && matches!(op, Operation::Automatic { on: true, .. }) {
+        // Already running under independent authority. A device confirmation
+        // must never clear a pause or release queued roots as the administrator.
+        ControlOutcome::plain(json!({"version":b.version,"automatic":true}))
     } else {
         execute(tx, &p, &b, uid, &op, operation)?
     };
@@ -370,6 +389,12 @@ pub(super) fn request(
         "UPDATE secretary_requests SET body=? WHERE op=?",
         params![body.to_string(), operation],
     )?;
+    if matches!(op, Operation::Automatic { on: true, .. })
+        && device.is_none()
+        && req["approve"] == true
+    {
+        dispatch::advance(tx, &mut out)?;
+    }
     Ok(out)
 }
 

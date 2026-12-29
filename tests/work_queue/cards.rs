@@ -1,4 +1,6 @@
 use super::*;
+#[path = "cards/project_execution.rs"]
+mod project_execution;
 
 fn conversation(req: Value) -> W {
     W::Conversation {

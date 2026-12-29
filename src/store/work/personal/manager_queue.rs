@@ -4,15 +4,18 @@ use super::*;
 use crate::store::dispatch::{Action::Manager, Binding};
 
 // Older workbench, chat-plan and structured API operations share this ledger.
-// Join both the item and the exact chat call before considering a reservation.
+// Join either the exact chat call or the sealed project API request. Both
+// transports share the send fence, recovery, and manager receipt semantics.
 const QUEUE: &str = " FROM dispatch_actions a
     JOIN dispatch_attempts t USING(action,operation,attempt)
     JOIN dispatch_items i USING(uid,source,slot)
     JOIN dispatch_sources s ON s.id=i.source
     JOIN dispatch_call_items m ON m.source_id=s.id AND m.item=i.slot+1 AND m.op_kind='root'
         AND m.operation_id=a.operation AND m.operation_id=i.evidence
-    JOIN chat_calls c ON c.id=m.call_id
-    WHERE a.action='manager' AND m.protocol=2 AND m.call_id IS NOT NULL
+    LEFT JOIN chat_calls c ON c.id=m.call_id
+    LEFT JOIN secretary_requests r ON r.op=m.api_ref AND r.input=s.original
+    WHERE a.action='manager' AND m.protocol=2 AND (c.id IS NOT NULL OR
+        (r.op=m.operation_id AND s.sealed=1 AND r.body->>'source_id'=s.id))
         AND i.constraints_json->>'dispatch_protocol'=2";
 
 struct Job {
@@ -22,7 +25,7 @@ struct Job {
     state: String,
     receipt: Option<Value>,
     parent: String,
-    call: String,
+    call: Option<String>,
     constraints: Value,
 }
 
@@ -178,6 +181,9 @@ impl Job {
     ) -> Result<Value> {
         let change =
             json!({"operation_id":self.operation,"state":state,"goal":goal,"reason":reason});
+        if self.call.is_none() {
+            return secretary::api_dispatch::manager_update(db, &self.operation, &change);
+        }
         let changed = record_dispatch_update(
             db,
             &self.binding.source,
@@ -197,6 +203,11 @@ impl Job {
         let reason = err.code();
         let state = match reason {
             "manager_project_paused" | "manager_offline" => "blocked",
+            "project_execution_authorization_required" | "dependency_receipt_required"
+                if self.call.is_none() =>
+            {
+                "blocked"
+            }
             "manager_review_pending" => return Ok(ControlOutcome::plain(Value::Null)),
             "review_required" => {
                 // A new disclosure can race the original reservation or
@@ -280,7 +291,9 @@ impl Job {
     }
 
     fn current_context(&self, db: &Connection) -> Result<Value> {
-        self.check_source(db)?;
+        if self.call.is_some() {
+            self.check_source(db)?;
+        }
         let limits = &self.constraints;
         let project = field(limits, "project")?;
         let uid = &self.binding.uid;
@@ -317,12 +330,23 @@ impl Job {
             return conflict("project_not_active");
         }
         let board = Board::load(db, &project_row)?;
-        let origin = receipt(db, &self.parent)?;
-        let mut live = requests::v2::constraints(db, &origin, &create)?;
-        live["reviewed"] = limits["reviewed"].clone();
-        live["review_sources"] = limits["review_sources"].clone();
-        if live != *limits {
-            return conflict("dispatch_item_changed");
+        if let Some(call) = &self.call {
+            let origin = receipt(db, &self.parent)?;
+            let mut live = requests::v2::constraints(db, &origin, &create)?;
+            live["reviewed"] = limits["reviewed"].clone();
+            live["review_sources"] = limits["review_sources"].clone();
+            if live != *limits {
+                return conflict("dispatch_item_changed");
+            }
+            if limits["reviewed"] == true {
+                requests::v2::check_sources(db, &origin, call, &limits["review_sources"])?;
+            } else if origin["review_required"] == true
+                || create.review == action::Review::BeforeDispatch
+            {
+                return conflict("review_required");
+            }
+        } else {
+            secretary::api_dispatch::check_manager(db, &self.operation)?;
         }
         let selected = &limits["resolved_assignee"];
         let owner = if selected.is_object() {
@@ -353,39 +377,53 @@ impl Job {
         if limits["manager_version"] != version {
             return conflict("manager_service_changed");
         }
-        if limits["reviewed"] == true {
-            requests::v2::check_sources(db, &origin, &self.call, &limits["review_sources"])?;
-        } else if origin["review_required"] == true
-            || create.review == action::Review::BeforeDispatch
-        {
-            return conflict("review_required");
-        }
+        // An API manager recommends one sealed creation. A new, unrelated
+        // order does not change the recipient, policy or execution grant
+        // rechecked above. Older persisted replies included the board
+        // revision in the reference. Reproduce only their original encoding.
+        let bound_version = if self.call.is_some() {
+            Some(board.version)
+        } else {
+            self.receipt
+                .as_ref()
+                .and_then(|reply| reply["ticket"]["board_version"].as_u64())
+                .filter(|v| *v <= board.version)
+        };
         let reference = sha256_hex(
-            &json!([
-                self.operation,
-                uid,
-                owner,
-                person.identity,
-                term,
-                board.version
-            ])
+            &match bound_version {
+                Some(v) => json!([self.operation, uid, owner, person.identity, term, v]),
+                None => json!([self.operation, uid, owner, person.identity, term]),
+            }
             .to_string(),
         );
-        let ticket = json!({"operation_id":self.operation,"attempt":self.attempt,
+        let mut ticket = json!({"operation_id":self.operation,"attempt":self.attempt,
             "manager":manager,"epoch":active["epoch"],"version":version,
             "assignee_ref":reference,"agent":owner,"identity":person.identity,
-            "appointment":term,"board_version":board.version});
+            "appointment":term});
+        if let Some(v) = bound_version {
+            ticket["board_version"] = json!(v);
+        }
+        if self.call.is_none() {
+            ticket["project_api"] = json!(true);
+        }
         let assignee =
             json!({"assignee_ref":reference,"role":if board.leader(owner){"leader"}else{"member"}});
         let mut brief = create.safe_args();
-        brief["outcome"] = json!(prompt_text(&create.outcome)?);
+        let text = |raw: &str| {
+            if self.call.is_none() {
+                Ok(raw.to_owned())
+            } else {
+                prompt_text(raw)
+            }
+        };
+        brief["outcome"] = json!(text(&create.outcome)?);
         for (key, raw) in [
             ("scope", create.scope),
             ("acceptance", create.acceptance),
             ("verification", create.verification),
         ] {
             if let Some(raw) = raw {
-                brief[key] = json!(prompt_text(&raw)?)
+                brief[key] = json!(text(&raw)?)
             }
         }
         Ok(
@@ -496,6 +534,17 @@ impl Job {
             .complete(tx, Manager, &self.attempt, reply)?;
         let result = match reply["submission"]["recommendation"].as_str() {
             Some("as_requested") => issuance::create(tx, &self.operation, &self.constraints),
+            Some("needs_review") if self.call.is_none() => {
+                // A caller who already confirmed the same frozen effect
+                // does not have to confirm it a second time.
+                if self.constraints["create"]["review"] == "before_dispatch" {
+                    issuance::create(tx, &self.operation, &self.constraints)
+                } else {
+                    Ok(ControlOutcome::plain(
+                        json!({"state":"needs_review","reason":"manager_review_required"}),
+                    ))
+                }
+            }
             Some("needs_review") => {
                 requests::v2::manager_review(tx, &self.operation, &self.constraints)
             }
@@ -522,7 +571,7 @@ impl Job {
     }
 }
 
-pub(super) fn validate_approval(
+pub(in crate::store::work) fn validate_approval(
     tx: &Transaction<'_>,
     operation: &str,
     attempt: &str,
@@ -593,8 +642,17 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
         _ => return conflict("stale_dispatch_attempt"),
     };
     if out.value["changed"] == true {
-        out.events
-            .push(dispatch_update_event(&job.parent, &job.operation));
+        if job.call.is_some() {
+            out.events
+                .push(dispatch_update_event(&job.parent, &job.operation));
+        } else if out.events.is_empty() {
+            out.events.push(StoreEvent {
+                project_name: field(&job.constraints, "project")?.to_owned(),
+                kind: "work_changed".into(),
+                agent_id: None,
+                payload: json!({}),
+            });
+        }
     }
     Ok(out)
 }
