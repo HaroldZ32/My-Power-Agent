@@ -223,6 +223,27 @@ fn card(item: &Value) -> String {
     lines.join("\n")
 }
 
+#[test]
+fn held_goals_still_count_toward_the_project_total() {
+    let mut project = serde_json::json!({"project":"Fern", "version":12, "mode":"on_demand",
+        "goals":2, "active_dispatch":{"count":1}});
+    for active in [1, 0] {
+        let text = overview(&project);
+        assert!(
+            text.contains(&format!("{} 2", tr("Total goals", "目标总数"))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "{} {active}",
+                tr("Active dispatches", "当前有效派发")
+            )),
+            "{text}"
+        );
+        project["active_dispatch"] = Value::Null;
+    }
+}
+
 fn overview(p: &Value) -> String {
     let mut lines = vec![
         format!(
@@ -258,8 +279,10 @@ fn overview(p: &Value) -> String {
             );
         } else {
             lines.push(format!(
-                "{}  {}",
-                tr("Dispatched goals", "已派发目标"),
+                "{} {} · {} {}",
+                tr("Total goals", "目标总数"),
+                p["goals"].as_u64().unwrap_or_default(),
+                tr("Active dispatches", "当前有效派发"),
                 p["active_dispatch"]["count"].as_u64().unwrap_or_default()
             ));
         }
