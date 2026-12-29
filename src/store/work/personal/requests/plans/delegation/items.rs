@@ -316,6 +316,60 @@ fn variants(text: &str) -> usize {
     1
 }
 
+// Keep byte offsets into the original instruction, including punctuation.
+// A period between words can separate two explicit assignments. Dots in
+// paths, project names, versions and quoted examples cannot start a new one.
+fn clauses(original: &str) -> Vec<(usize, &str)> {
+    let plain = intent::quote_mask(original);
+    let mut start = 0;
+    let mut result = Vec::new();
+    for (offset, ch) in plain.char_indices() {
+        let end = offset + ch.len_utf8();
+        if ch == '.' {
+            if !original[end..].starts_with(char::is_whitespace) {
+                continue;
+            }
+            let word = plain[start..end]
+                .split_whitespace()
+                .next_back()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(
+                word.as_str(),
+                "e.g." | "i.e." | "mr." | "mrs." | "ms." | "dr." | "vs."
+            ) {
+                continue;
+            }
+        } else if matches!(ch, '，' | ',') {
+            // A leading timing phrase travels with the second brief.
+            let prefix = plain[start..offset].trim().to_ascii_lowercase();
+            if matches!(
+                prefix.as_str(),
+                "after acceptance"
+                    | "after approval"
+                    | "once accepted"
+                    | "once complete"
+                    | "after the first is accepted"
+                    | "then"
+                    | "完成后"
+                    | "验收后"
+                    | "通过后"
+                    | "然后"
+            ) {
+                continue;
+            }
+        } else if !matches!(ch, '；' | ';' | '。' | '！' | '!' | '\n') {
+            continue;
+        }
+        result.push((start, &original[start..end]));
+        start = end;
+    }
+    if start < original.len() {
+        result.push((start, &original[start..]));
+    }
+    result
+}
+
 fn dependency(text: &str) -> bool {
     any(
         text,
@@ -342,21 +396,39 @@ fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
     let previous = intent::split_quoted_spans(previous).0.to_lowercase();
     let before = find_non_overlapping(instruction, &project.to_lowercase(), &[], true)
         .map_or(instruction, |(i, _)| &instruction[..i]);
-    if any(
-        instruction,
-        &[
-            "不用等",
-            "不必等",
-            "无需等",
-            "别等",
-            "不要等",
-            "不依赖",
-            "without waiting",
-            "do not wait",
-            "don't wait",
-            "independent of",
-        ],
-    ) {
+    let independent = |text: &str| {
+        any(
+            text,
+            &[
+                "不用等",
+                "不必等",
+                "无需等",
+                "别等",
+                "不要等",
+                "不依赖",
+                "without waiting",
+                "do not wait",
+                "don't wait",
+                "independent of",
+            ],
+        )
+    };
+    if independent(before)
+        || clauses(instruction).iter().any(|(_, clause)| {
+            independent(clause)
+                && any(
+                    clause,
+                    &[
+                        "前一项",
+                        "上一项",
+                        "第一项",
+                        "the first",
+                        "previous",
+                        "prior item",
+                    ],
+                )
+        })
+    {
         return false;
     }
     any(
@@ -374,10 +446,10 @@ fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
             "after the first",
             "once complete",
             "once accepted",
-            "then ",
         ],
-    ) || (any(instruction, &["前一项", "上一项", "第一项"])
-        && any(instruction, &["后", "依赖", "等", "基于"]))
+    ) || intent::contains_target_token(before, "then")
+        || (any(instruction, &["前一项", "上一项", "第一项"])
+            && any(instruction, &["后", "依赖", "等", "基于"]))
         || any(
             instruction,
             &["after the first", "once the first", "after its acceptance"],
@@ -392,10 +464,10 @@ fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
             "once accepted",
             "once complete",
             "然后",
-            "then",
         ]
         .iter()
         .any(|ending| previous.ends_with(ending))
+        || previous.split_whitespace().next_back() == Some("then")
         || (any(before, &["再给", "再让", "再请", "接下来"]) && any(&previous, &["先", "first "]))
 }
 
@@ -415,6 +487,9 @@ fn reference(text: &str) -> bool {
         "refer to ",
         "as in ",
         "for example ",
+        "for instance ",
+        "e.g. ",
+        "i.e. ",
     ]
     .iter()
     .any(|prefix| s.starts_with(prefix))
@@ -436,11 +511,10 @@ fn split_ordered_clause(original: &str, names: &mut [(usize, Named)]) {
     if first.start != next.start || first.uid == next.uid {
         return;
     }
-    let clause = original[first.start..]
-        .split(['，', ',', '；', ';', '。', '！', '!', '\n'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let Some((_, clause)) = clauses(&original[first.start..]).into_iter().next() else {
+        return;
+    };
+    let clause = clause.to_ascii_lowercase();
     if !intent::split_quoted_spans(&clause).1.is_empty() {
         return;
     }
@@ -526,7 +600,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let mut universal = false;
     let mut common = Vec::new();
     let mut limits = Vec::new();
-    for segment in original.split_inclusive(['，', ',', '；', ';', '。', '！', '!', '\n']) {
+    for (_, segment) in clauses(original) {
         let clause = segment
             .trim_matches(['，', ',', '；', ';', '。', '！', '!', '\n'])
             .trim();
@@ -575,11 +649,13 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 common.push(clause);
             }
         }
-        if segment.ends_with(['；', ';', '。', '！', '!', '\n']) {
+        if segment.ends_with(['；', ';', '。', '！', '!', '.', '\n']) {
             universal = false;
         }
     }
-    let global = json!({"prompt":limits.join("，")});
+    let shared_instructions = limits.join("，");
+    let (meet_first, user_decides) = intent::meeting_limits(&shared_instructions);
+    let global = json!({"prompt":shared_instructions});
     let global_hold = intent::turn_holds_execution(&global);
     let global_read_only = intent::investigation::read_only(&global);
     let global_direct = limits.iter().any(|c| direct_to_leader(c));
@@ -630,8 +706,8 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 "direct_to_leader":global_direct || direct_to_leader(&intent::split_quoted_spans(&local).0.to_lowercase()),
                 "read_only":intent::investigation::read_only(&part) || global_read_only});
             let (first, decision) = intent::meeting_limits(evidence);
-            let decision = decision || decision_all;
-            if first || first_all || decision {
+            let decision = decision || decision_all || user_decides;
+            if first || first_all || meet_first || decision {
                 constraints["meeting_first"] = json!(true);
                 constraints["meeting_decision"] = json!(decision);
             }
@@ -677,6 +753,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
     let (outer, _) = intent::split_quoted_spans(prompt);
     let lower = outer.to_lowercase();
     let distributive = separate(&lower);
+    let segments = clauses(original);
     let mut named = Vec::new();
     let mut stmt = call
         .db
@@ -691,12 +768,22 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
             .then(|| manager::initials(&project))
             .flatten();
         let mut seen = false;
-        let mut start = 0;
-        for clause in original.split_inclusive(['，', ',', '；', ';', '。', '！', '!', '\n']) {
+        for &(start, clause) in &segments {
             let plain = prompt_text(clause)?;
-            let fragment = json!({"prompt":plain});
+            let fragment = json!({"prompt":plain,"source":call.turn["source"]});
             let visible = intent::split_quoted_spans(&plain).0.to_lowercase();
             let part = visible.trim_start();
+            // A neighboring English sentence can describe another project
+            // without asking its team to do anything. Require its own action.
+            let sentence = original[..start].ends_with('.')
+                || (clause.ends_with('.') && start + clause.len() < original.trim_end().len());
+            if sentence
+                && !distributive
+                && part.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !intent::delegated_change(&fragment, "goal")
+            {
+                continue;
+            }
             // A repeated target is an additional item only under an explicit
             // distributive instruction. References, negations and verification
             // of the first result are not additional independent assignments.
@@ -736,7 +823,6 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
                 ));
                 seen = true;
             }
-            start += clause.len();
         }
     }
     named.sort_by_key(|(order, n)| (n.start, *order));
@@ -771,6 +857,28 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_source_offsets_for_english_sentences_and_quoted_examples() {
+        let text = "Check API.v2.md for project delta, e.g. “第一句。Please ask project omega. No changes.”. After acceptance, please assign import to project omega.";
+        let parts = clauses(text);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].1, "Check API.v2.md for project delta,");
+        assert_eq!(
+            parts[1].1,
+            " e.g. “第一句。Please ask project omega. No changes.”."
+        );
+        assert_eq!(
+            parts[2].1,
+            " After acceptance, please assign import to project omega."
+        );
+        for (start, clause) in parts {
+            assert_eq!(&text[start..start + clause.len()], clause);
+        }
+        let quoted =
+            "Don't split 'please assign project omega. Then test.' or v1.2.3 here. Next sentence.";
+        assert_eq!(clauses(quoted).len(), 2);
+    }
 
     #[test]
     fn timing_and_file_restrictions_follow_the_addressed_item() {
