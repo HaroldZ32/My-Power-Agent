@@ -328,7 +328,7 @@ impl<'a> Review<'a> {
             } else {
                 "change"
             });
-            request = protocol::task(&request)?;
+            request = protocol::task(&request, b.dispatch.allowed.as_deref())?;
             planning::validate_create(&request, None, &runs::grants(&request, None)?)?;
         }
         let may_start = !draft

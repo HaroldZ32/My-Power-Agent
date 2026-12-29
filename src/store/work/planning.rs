@@ -3,6 +3,18 @@
 use super::*;
 use crate::snapshot::includes;
 
+// Grants denote complete subtrees. Two overlapping grants intersect at the
+// more specific path. A lexical prefix alone is never a directory boundary.
+pub(super) fn intersect(left: &[String], right: &[String]) -> Vec<String> {
+    left.iter()
+        .filter(|p| includes(right, p))
+        .chain(right.iter().filter(|p| includes(left, p)))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 pub(super) fn details<'a>(r: &'a Value, key: &str, planning: bool) -> Result<&'a str> {
     if planning && r.get(key).is_none() {
         Ok("")

@@ -2177,7 +2177,8 @@ impl Store {
         } else if action == "issue." || action.starts_with("issue.") {
             issue::edit(tx, &p, &mut b, actor, req, None)?
         } else if action == "create" && req["dispatch_protocol"] == protocol::DISPATCH {
-            b.apply(&p, actor, &protocol::task(req)?)?
+            let task = protocol::task(req, b.dispatch.allowed.as_deref())?;
+            b.apply(&p, actor, &task)?
         } else if matches!(action, "resume" | "merge_history") {
             history::decide(tx, &p, &mut b, req)?
         } else if action == "cancel.batch" {

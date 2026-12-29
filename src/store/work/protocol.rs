@@ -32,7 +32,7 @@ pub(super) fn check_create(req: &Value) -> Result<()> {
 
 // Preserve the user's request verbatim in the log. Derive the actual limits
 // only for the board mutation, so a retry never depends on new parser rules.
-pub(super) fn task(req: &Value) -> Result<Value> {
+pub(super) fn task(req: &Value, allowed: Option<&[String]>) -> Result<Value> {
     let mut input = req.clone();
     let (read_only, hold) = personal::task_limits(field(req, "outcome")?);
     if hold && req["draft"] != true && req["dispatch_intent"] != "draft" {
@@ -45,6 +45,15 @@ pub(super) fn task(req: &Value) -> Result<Value> {
         input["planning"] = json!(true);
         if input.get("work_kind").is_none() {
             input["work_kind"] = json!("change");
+        }
+    }
+    if input["work_kind"] != "read_only" {
+        let proposed = runs::grants(req, None)?;
+        if let Some(paths) =
+            personal::write_limits::resolve([field(req, "outcome")?], allowed, &proposed)
+                .map_err(|why| Error::Request(why.into()))?
+        {
+            input["write_paths"] = json!(paths);
         }
     }
     Ok(input)
@@ -97,7 +106,8 @@ pub(super) fn direct(
         source: &source,
         slot: 0,
     };
-    let mut constraints = task(req)?;
+    let allowed = planning::project_paths(tx, project)?;
+    let mut constraints = task(req, allowed.as_deref())?;
     for k in [
         "dispatch_protocol",
         "version",

@@ -4,6 +4,7 @@ mod dependencies;
 mod recovery_between_items;
 mod report_followup;
 mod scoped_requests;
+mod write_limits;
 
 fn count(db: &Connection, query: &str) -> i64 {
     db.query_row(query, [], |r| r.get(0)).unwrap()
