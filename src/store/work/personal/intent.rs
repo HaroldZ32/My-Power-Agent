@@ -121,11 +121,16 @@ fn delivery_acceptance(before: &str, after: &str) -> bool {
     let subject = before.strip_suffix('由').unwrap_or(before).trim_end();
     if object.is_empty() {
         return matches!(
-            subject,
+            subject.strip_prefix("是否").unwrap_or(subject).trim_start(),
             "验收" | "交付验收" | "最终验收" | "最后验收" | "最终验收结果" | "验收结果"
         );
     }
-    if subject.is_empty() && matches!(object, "最终验收" | "验收结果" | "验收与否") {
+    if subject.is_empty()
+        && matches!(
+            object.strip_prefix("是否").unwrap_or(object).trim_start(),
+            "验收" | "最终验收" | "验收结果" | "验收与否"
+        )
+    {
         return true;
     }
     let Some(delivery) = object.strip_prefix("whether to accept ") else {
@@ -138,6 +143,78 @@ fn delivery_acceptance(before: &str, after: &str) -> bool {
     )
 }
 
+const MEETING_FIRST: &[&str] = &[
+    "先开会",
+    "先开个会",
+    "先讨论再",
+    "开会后再",
+    "先开技术会",
+    "meet first",
+    "hold a meeting first",
+    "discuss before",
+];
+
+const USER_DECIDES: &[&str] = &[
+    "我来决定",
+    "由我决定",
+    "本人决定",
+    "我来拍板",
+    "我拍板",
+    "我来定",
+    "由我定",
+    "我亲自决定",
+    "我最终确认",
+    "i will decide",
+    "i'll decide",
+    "leave the decision to me",
+    "my final decision",
+];
+
+fn meeting_question(clause: &str) -> bool {
+    // Spoken questions often omit the question mark. Check the outer
+    // instruction first so “我来决定是否先开会” remains a reservation.
+    let Some((before, after, marker)) = MEETING_FIRST
+        .iter()
+        .chain(USER_DECIDES)
+        .filter_map(|&marker| {
+            let (before, after) = clause.split_once(marker)?;
+            Some((before, after, marker))
+        })
+        .min_by_key(|(before, ..)| before.len())
+    else {
+        return false;
+    };
+    clause.ends_with(['?', '？', '吗', '么'])
+        || questions_directive(
+            before.trim_end(),
+            after.trim_start(),
+            USER_DECIDES.contains(&marker),
+        )
+}
+
+// “是否由我决定” questions who decides. In “是否切换由我决定” the
+// preceding indirect question is the topic of a user decision instead.
+fn questions_directive(before: &str, after: &str, decision: bool) -> bool {
+    if after.starts_with("是否") && !decision {
+        return true;
+    }
+    if ["should we", "should i", "can we", "do we need to"]
+        .iter()
+        .any(|intro| contains_target_token(before, intro))
+        || before.ends_with("whether")
+        || (!decision && before.contains("whether "))
+    {
+        return true;
+    }
+    before.rsplit_once("是否").is_some_and(|(_, topic)| {
+        !decision
+            || matches!(
+                topic.trim().trim_end_matches('由'),
+                "" | "应" | "该" | "应该" | "要" | "需要" | "可以" | "必须"
+            )
+    })
+}
+
 // These restrictions only narrow how an already-authorized item may proceed.
 // They cannot grant permission to dispatch or to change an existing goal.
 pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
@@ -145,22 +222,21 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
     let mut first = false;
     let mut reserved = false;
     for clause in split_clauses(&plain) {
-        if has_any(
-            &clause,
-            &[
-                "记录里",
-                "示例",
-                "文档写",
-                "例子",
-                "example",
-                "the phrase",
-                "是否",
-                "要不要",
-                "吗？",
-                "should we ",
-                "can we ",
-            ],
-        ) {
+        if meeting_question(&clause)
+            || clause_has_strict_readonly_meta(&clause)
+            || has_any(
+                &clause,
+                &[
+                    "记录里",
+                    "示例",
+                    "文档写",
+                    "例子",
+                    "example",
+                    "the phrase",
+                    "要不要",
+                ],
+            )
+        {
             continue;
         }
         let directive = |patterns: &[&str], decision: bool| {
@@ -171,7 +247,9 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
                     }
                     let before = clause[..i].trim_end();
                     let after = clause[i + matched.len()..].trim_start();
-                    if decision && delivery_acceptance(before, after) {
+                    if questions_directive(before, after, decision)
+                        || (decision && delivery_acceptance(before, after))
+                    {
                         return false;
                     }
                     // 定 in 定义, 定位 or 定制 describes work, not a
@@ -212,37 +290,8 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
                 })
             })
         };
-        first |= directive(
-            &[
-                "先开会",
-                "先开个会",
-                "先讨论再",
-                "开会后再",
-                "先开技术会",
-                "meet first",
-                "hold a meeting first",
-                "discuss before",
-            ],
-            false,
-        );
-        reserved |= directive(
-            &[
-                "我来决定",
-                "由我决定",
-                "本人决定",
-                "我来拍板",
-                "我拍板",
-                "我来定",
-                "由我定",
-                "我亲自决定",
-                "我最终确认",
-                "i will decide",
-                "i'll decide",
-                "leave the decision to me",
-                "my final decision",
-            ],
-            true,
-        );
+        first |= directive(MEETING_FIRST, false);
+        reserved |= directive(USER_DECIDES, true);
     }
     (first, reserved)
 }
@@ -273,6 +322,61 @@ mod meeting_limit_tests {
         meeting_constraints("Fix export", &mut reserved);
         assert_eq!(reserved["meeting_first"], true);
         assert_eq!(reserved["meeting_decision"], true);
+    }
+
+    #[test]
+    fn v13_distinguish_a_decision_topic_from_a_question_about_meeting() {
+        for (source, expected) in [
+            (
+                "先开会再决定是否切换存储方案，然后实现导出。",
+                (true, false),
+            ),
+            ("修复导出，先开会，是否切换存储方案由我决定。", (true, true)),
+            ("我来决定是否切换存储方案。", (false, true)),
+            ("我来决定是否先开会。", (false, true)),
+            (
+                "Meet first to decide whether to switch storage.",
+                (true, false),
+            ),
+            (
+                "Meet first, I will decide whether to change storage.",
+                (true, true),
+            ),
+            (
+                "Fix export. Whether we change storage is my final decision.",
+                (false, true),
+            ),
+            ("是否应该先开会？", (false, false)),
+            ("是否先开会再实施？", (false, false)),
+            ("是否由我决定切换存储方案？", (false, false)),
+            ("是否先开会", (false, false)),
+            ("是否由我决定", (false, false)),
+            ("是否需要由我决定", (false, false)),
+            ("先开会再决定是否切换存储方案吗？", (false, false)),
+            (
+                "Do we need to meet first to decide whether to switch storage?",
+                (false, false),
+            ),
+            ("Should we meet first?", (false, false)),
+            ("Can we meet first to discuss this?", (false, false)),
+            ("Can we meet first to discuss this", (false, false)),
+            ("Should we meet first", (false, false)),
+            ("Should I leave the decision to me?", (false, false)),
+            ("只讨论是否先开会。", (false, false)),
+            ("讨论一下先开会是否有帮助。", (false, false)),
+            ("Only discuss whether to meet first.", (false, false)),
+            ("不要先开会再决定是否切换存储方案。", (false, false)),
+            ("是否切换存储方案不由我决定。", (false, false)),
+            ("“先开会再决定是否切换”是文档示例。", (false, false)),
+            ("先开会，是否验收由我决定。", (true, false)),
+            ("先开会，我来决定是否验收。", (true, false)),
+            (
+                "Meet first. I will decide whether to accept the final result.",
+                (true, false),
+            ),
+        ] {
+            assert_eq!(meeting_limits(source), expected, "{source}");
+        }
     }
 
     #[test]
@@ -1049,7 +1153,9 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let has_deliberative_question = (trimmed.ends_with(['?', '？'])
         || asks_for_opinion(&outer_lower))
         && has_deliberative_terms(&outer_lower);
-    if has_deliberative_question && !trailing_override {
+    if (has_deliberative_question || clauses.iter().any(|c| meeting_question(c)))
+        && !trailing_override
+    {
         signals.push("deliberative_consultation");
         return TurnIntent {
             disposition: TurnDisposition::AmbiguousConsultation,
