@@ -2656,6 +2656,74 @@ impl CaptainWakeupDispatcher {
         }
     }
 
+    // The database survives a daemon restart, the in-memory host registry does
+    // not. A wakeup may restore an existing appointment only when the current
+    // instance and person still have actionable, durable work. A missing slot
+    // alone is not permission to launch an account or undo a deliberate stop.
+    async fn restore_resident(&self, id: &str, project: &str) {
+        if self.registry.is_host_mode_off() || self.registry.slot_state(id).is_some() {
+            return;
+        }
+        let Some(cp) = self.cp() else { return };
+        let _guard = cp.lifecycle_lock.lock().await;
+        if self.cp().is_none() || self.registry.slot_state(id).is_some() {
+            return;
+        }
+        let Ok(agent) = cp.get_agent(id).await else {
+            return;
+        };
+        if agent.project_name.as_deref() != Some(project)
+            || !matches!(agent.lifecycle_status.as_str(), "idle" | "running")
+            || agent.host_session_id.is_none()
+            || !agent
+                .harness
+                .as_deref()
+                .is_some_and(|h| HarnessKind::parse(h).is_ok())
+        {
+            return;
+        }
+        let pending = cp
+            .work(crate::store::WorkCommand::ResidentPending {
+                agent: id.into(),
+                project: project.into(),
+            })
+            .await;
+        let Ok(pending) = pending else {
+            self.logs
+                .append_line(id, "[wakeup] could not verify pending work");
+            return;
+        };
+        // Only a live, authenticated order or a frozen seat notice can
+        // restore a process. A legacy plan or a prior session alone cannot.
+        let actionable = pending["work"] == true
+            || pending["meetings"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty());
+        if actionable && cp.restart_agent_locked(id, None).await.is_err() {
+            self.logs
+                .append_line(id, "[wakeup] could not restore resident for pending work");
+        }
+        // Restart fences the previous session and checks the inbox again after
+        // installing the slot. That first prompt already includes the hint.
+    }
+
+    async fn restore_missing(&self, project: Option<&str>) {
+        if self.registry.is_host_mode_off() {
+            return;
+        }
+        let Some(cp) = self.cp() else { return };
+        let Ok(agents) = cp.list_agents().await else {
+            return;
+        };
+        for agent in agents {
+            if let Some(name) = agent.project_name.as_deref() {
+                if agent.host_session_id.is_some() && project.is_none_or(|p| p == name) {
+                    self.restore_resident(&agent.id, name).await;
+                }
+            }
+        }
+    }
+
     async fn replay_work(&self, project: Option<&str>) {
         for agent in self.registry.active_agent_ids() {
             let Some(slot) = self.registry.slot_state(&agent) else {
@@ -2669,6 +2737,7 @@ impl CaptainWakeupDispatcher {
                     .await;
             }
         }
+        self.restore_missing(project).await;
     }
 
     pub async fn handle_project_event(&self, ev: ProjectEvent) {
@@ -2679,16 +2748,11 @@ impl CaptainWakeupDispatcher {
                     dispatches.push((id.clone(),"Check project_plan action=queue. Members submit evidence for their assignment with revision, task_id, submission_id and request_id. Leader: independently check the member delivery and cite its delivery_id on accept.".into()));
                 }
             }
-            "leader_changed" => {
+            "leader_changed" | "work_inbox" => {
                 if let Some(id) = &ev.agent_id {
-                    if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {
-                        dispatches.push((id.clone(), prompt));
-                    }
-                }
-            }
-            "work_inbox" => {
-                if let Some(id) = &ev.agent_id {
-                    if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {
+                    if self.registry.slot_state(id).is_none() {
+                        self.restore_resident(id, &ev.project_name).await;
+                    } else if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {
                         dispatches.push((id.clone(), prompt));
                     }
                 }
@@ -2800,6 +2864,11 @@ impl CaptainWakeupDispatcher {
         mut rx: broadcast::Receiver<ProjectEvent>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
+        // Subscribe before replaying so a dispatch concurrent with startup
+        // cannot fall between the durable check and the event subscription.
+        if !*shutdown_rx.borrow() {
+            self.restore_missing(None).await;
+        }
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -3776,6 +3845,11 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
     fn shutdown_runtime<'a>(&'a self) -> HookFuture<'a, ()> {
         Box::pin(async move {
             let _ = self.internal_shutdown_tx.send(true);
+            // Fence an in-flight restore before draining the host registry.
+            if let Some(cp) = self.cp() {
+                let _guard = cp.lifecycle_lock.lock().await;
+                self.wakeups.clear_runtime_refs();
+            }
             let drained = self.registry.drain_all();
             for (agent_id, cap, sub) in drained {
                 self.watchdog.deregister_agent(&agent_id);
@@ -3813,7 +3887,6 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
             }
             self.subagents.clear_runtime_refs();
             self.watchdog.clear_runtime_refs();
-            self.wakeups.clear_runtime_refs();
             Ok(())
         })
     }
