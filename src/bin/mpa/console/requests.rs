@@ -109,6 +109,12 @@ pub(super) fn order_update(o: &Value) -> String {
             line.push_str(tr(" · Recommended", " · 建议"));
         }
     }
+    if o["kind"] == "root_question" {
+        line.push_str(tr(
+            "\n/answer  Reply to this order",
+            "\n/answer  答复这条工单",
+        ));
+    }
     line
 }
 
@@ -802,21 +808,26 @@ fn show_only_current_decision_details_and_the_original_run() {
     let mut receipt = json!({"status":"current","kind":"root_reconcile","object":"original-24",
         "order_id":"WO-1","revision":2,"project":"alpha"});
     assert!(order_update(&receipt).contains("original-24"));
+    assert!(!order_update(&receipt).contains("/answer"));
     receipt["kind"] = json!("root_scope");
     receipt["scope_change"] = json!({"previous_count":1,"requested_count":3,"extends_goal":true});
     let scope = order_update(&receipt);
+    assert!(!scope.contains("/answer"));
     assert!(
         scope.contains("1 → 3") && scope.contains(tr("Extends the goal scope", "超出原目标范围"))
     );
     receipt["kind"] = json!("root_question");
     receipt["options"] = json!({"multiple":true,"choices":["A","B"],"recommended":2});
     let choices = order_update(&receipt);
+    assert!(choices.contains("/answer"));
     assert!(choices.contains(tr("Multiple selections allowed", "可多选")));
     assert!(choices.contains(tr("2. B · Recommended", "2. B · 建议")));
     receipt["status"] = json!("superseded");
     assert!(!order_update(&receipt).contains("2. B"));
+    assert!(!order_update(&receipt).contains("/answer"));
     receipt["status"] = json!("unavailable");
     assert!(!order_update(&receipt).contains("alpha"));
+    assert!(!order_update(&receipt).contains("/answer"));
 }
 
 #[test]

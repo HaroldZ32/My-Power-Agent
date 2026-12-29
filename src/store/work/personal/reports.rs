@@ -366,6 +366,40 @@ pub(super) fn validate(db: &Connection, turn: &Value) -> Result<Value> {
     Ok(facts)
 }
 
+/// The permission that made a report visible can be revoked while the user
+/// is typing, without changing the board version. Check it in the write.
+pub(in crate::store::work) fn check_answer(
+    db: &Connection,
+    project: &str,
+    actor: &str,
+    req: &Value,
+) -> Result<()> {
+    if actor != "0" || req.get("_device").is_some() {
+        return invalid("requires_local_admin");
+    }
+    let turn = receipt(db, field(req, "order_report")?)?;
+    peer(db, &turn)?;
+    let Some(event) = Event::load(db, &turn)? else {
+        return conflict("report_unavailable");
+    };
+    let Some(report) = event.resolve(db)? else {
+        return conflict("report_unavailable");
+    };
+    let q = report.view;
+    if turn["source"] != "order_result"
+        || q["kind"] != QUESTION
+        || q["status"] != "current"
+        || q["project"] != project
+        || q["instance"] != req["expected_instance"]
+        || q["order_id"] != req["id"]
+        || q["object"] != req["question_id"]
+        || q["revision"] != req["question_revision"]
+    {
+        return conflict("stale_child_question");
+    }
+    Ok(())
+}
+
 pub(super) fn display(db: &Connection, t: &mut Value) -> Result<()> {
     if !t["result_event"].is_number() {
         return Ok(());
