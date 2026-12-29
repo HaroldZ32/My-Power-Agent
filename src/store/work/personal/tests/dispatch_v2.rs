@@ -3,6 +3,7 @@ use super::*;
 mod dismiss;
 mod managed;
 mod office;
+mod offline;
 
 fn setup() -> (Store, Value, Value) {
     let mut s = store();
