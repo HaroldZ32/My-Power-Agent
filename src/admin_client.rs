@@ -1,3 +1,4 @@
+pub mod assistant;
 #[cfg(target_os = "linux")]
 mod upgrade;
 use crate::admin::{activity, build_router, ADMIN_SOCK_FILE};
@@ -75,6 +76,37 @@ impl ProjectAction {
             request_id,
             operation,
         })
+    }
+
+    fn submission(&self, review: Option<&Value>, approve: Option<bool>) -> Result<Value, String> {
+        let mut req = self.envelope("work.submit");
+        if let Some(review) = review {
+            if review["project"] != self.project
+                || review["instance"] != self.expected_instance
+                || review["request_id"] != self.request_id
+                || review["policy_version"] != self.expected_policy_version
+            {
+                return Err("action_review_changed".into());
+            }
+            // Assistant reviews bind the exact wire operation. A typed
+            // round-trip alone adds omitted defaults to create requests.
+            if let Some(original) = review.get("operation") {
+                let checked =
+                    crate::store::action::api::Operation::decode(original, &self.expected_instance)
+                        .map_err(|_| "action_review_changed")?;
+                if json!(checked) != req["operation"] {
+                    return Err("action_review_changed".into());
+                }
+                req["operation"] = original.clone();
+            }
+            for key in ["operation_id", "revision", "review_id"] {
+                req[key] = review[key].clone();
+            }
+        }
+        if let Some(value) = approve {
+            req["approve"] = json!(value);
+        }
+        Ok(req)
     }
 
     fn envelope(&self, action: &str) -> Value {
@@ -222,6 +254,18 @@ fn completed(request: &Value, read: &Value, reply: Value) -> Option<Value> {
     }
     let status = reply["status"].as_str()?;
     let done = match read["action"].as_str()? {
+        "assist.receipt" => {
+            matches!(status, "done" | "cancelled" | "interrupted")
+                && request["action"] == "assist.submit"
+                && request["project"].is_string()
+                && reply["project"] == request["project"]
+                && request["operation_id"].is_string()
+                && reply["operation_id"] == request["operation_id"]
+                && request["revision"].is_u64()
+                && reply["revision"] == request["revision"]
+                && (reply["share"] == request["share"] || assistant::metadata_only(&reply))
+                && reply["policy_version"] == request["expected_policy_version"]
+        }
         "receipt" => matches!(
             status,
             "done" | "interrupted" | "confirm" | "waiting" | "clarify"
@@ -1275,22 +1319,7 @@ impl AdminClient {
         review: Option<&Value>,
         approve: Option<bool>,
     ) -> Result<Value, String> {
-        let mut req = action.envelope("work.submit");
-        if let Some(review) = review {
-            if review["project"] != action.project
-                || review["instance"] != action.expected_instance
-                || review["request_id"] != action.request_id
-                || review["policy_version"] != action.expected_policy_version
-            {
-                return Err("action_review_changed".into());
-            }
-            for key in ["operation_id", "revision", "review_id"] {
-                req[key] = review[key].clone();
-            }
-        }
-        if let Some(value) = approve {
-            req["approve"] = json!(value);
-        }
+        let req = action.submission(review, approve)?;
         self.conversation(req).await
     }
 

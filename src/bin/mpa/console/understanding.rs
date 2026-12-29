@@ -57,6 +57,7 @@ impl App {
     }
 
     pub(super) fn local_only(&mut self) {
+        self.composer.assistant = assistant::Session::default();
         self.clear_dialogue();
         self.composer.consent.permitted = None;
         self.composer.consent.request = None;
