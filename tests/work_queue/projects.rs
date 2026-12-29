@@ -451,15 +451,36 @@ fn directional_exports_are_live_projections_only() {
 }
 #[test]
 fn two_rounds_verify_actual_release_before_unlocking_and_survive_restart() {
-    release_workflow(false);
+    release_workflow(None);
 }
 
 #[test]
 fn revocation_prevents_pending_verification_from_reusing_release() {
-    release_workflow(true);
+    release_workflow(Some(|_f, mut s, link| {
+        let before = availability::people(&mut s);
+        let prior = availability::person(&before, "2");
+        assert_eq!(prior["queued"], 1);
+        write(&mut s, "a", json!({"action":"relation.revoke","id":link}));
+        assert!(internal(&mut s, W::Next).is_null());
+        let board = list(&mut s, "a");
+        assert_eq!(
+            board["orders"][4]["blockers"],
+            json!(["verification_requires_coordination"])
+        );
+        let screen = availability::people(&mut s);
+        assert_eq!(availability::person(&screen, "2")["queued"], 0);
+        assert_eq!(
+            availability::person(&screen, "2")["blocked"],
+            prior["blocked"].as_u64().unwrap() + 1
+        );
+        assert!(!board.to_string().contains("artifact-1"));
+    }));
 }
 
-fn release_workflow(revoke: bool) {
+#[path = "verification_inventory.rs"]
+mod verification_inventory;
+
+fn release_workflow(on_pending: Option<fn(Fixture, Store, Value)>) {
     let (f, mut s) = setup();
     automatic(&mut s, "b");
     seat(&mut s, "b", "4");
@@ -547,25 +568,8 @@ fn release_workflow(revoke: bool) {
             &lead,
             json!({"action":"wait","note":"test","actions":[check,verify]}),
         );
-        if revoke {
-            let before = availability::people(&mut s);
-            let prior = availability::person(&before, "2");
-            assert_eq!(prior["queued"], 1);
-            write(&mut s, "a", json!({"action":"relation.revoke","id":link}));
-            assert!(internal(&mut s, W::Next).is_null());
-            let board = list(&mut s, "a");
-            assert_eq!(
-                board["orders"][4]["blockers"],
-                json!(["verification_requires_coordination"])
-            );
-            let screen = availability::people(&mut s);
-            assert_eq!(availability::person(&screen, "2")["queued"], 0);
-            assert_eq!(
-                availability::person(&screen, "2")["blocked"],
-                prior["blocked"].as_u64().unwrap() + 1
-            );
-            assert!(!board.to_string().contains("artifact-1"));
-            return;
+        if let Some(inspect) = on_pending {
+            return inspect(f, s, link);
         }
         let test = next(&mut s, "2");
         assert_eq!(test["order"]["verifying"]["round"], round);
