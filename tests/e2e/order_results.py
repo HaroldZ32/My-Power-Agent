@@ -10,6 +10,7 @@ from autonomy_lab import Gate, HostTrace
 from autonomy_legacy import LegacyLab
 from matter_recovery import restart, send
 from personal_tools import model_input, setup, turns
+from plan_lab import wait_for_dispatch
 from roadmap_lab import BINS, Lab
 from terminal_lab import Terminal
 
@@ -59,22 +60,28 @@ def post(lab, text, tty=None):
 def issue(lab, legacy, tty=None):
     issued = post(lab, ORIGINAL, tty)
     key = issued["request_id"]
-    read = lambda: lab.api("secretary", action="personal.receipt", request_id=key)
-    state = lab.until(read, lambda t: t["status"] in ("waiting", "done", "interrupted"), timeout=45)
+    state, pending = wait_for_dispatch(lab, lambda t: t["request_id"] == key, timeout=45)
     approvals = 0
     if state["status"] == "waiting":
         assert legacy, "an ordinary handoff must not require user approval"
         approvals += 1
-        plan, = turns(lab)["pending"]
+        plan, = pending
         assert plan["tool"] == "chat_goal" and plan["kind"] == "plan"
+        assert plan["state"] == "pending" and plan["turn"] == key
         if tty is not None:
             tty.wait("方案核对", also=("批准本版",), timeout=25)
             tty.keys("1", "Enter")
         else:
             lab.api("secretary", action="personal.decide", id=plan["id"], revision=plan["revision"],
                     review_id=plan["review_id"], decision="approve")
-        state = lab.until(read, lambda t: t["status"] in ("done", "interrupted"), timeout=45)
+        state = lab.until(lambda: lab.api("secretary", action="personal.receipt", request_id=key),
+                          lambda t: t["status"] in ("done", "interrupted"), timeout=45)
+    else:
+        assert not pending
     assert state["status"] == "done" and state["starts"] == (2 if legacy else 1), state.get("reason")
+    if not legacy:
+        plan = lab.api("secretary", action="personal.request", id=state["decision_id"])
+        assert plan["turn"] == key and plan["state"] == "done" and plan["decision"]["decision"] == "dispatch"
     assert state["business"]["confirmed"] and not state["progress"].get("wake")
     if tty is not None:
         tty.wait("平台回执", timeout=25)

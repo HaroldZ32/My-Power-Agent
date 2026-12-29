@@ -30,14 +30,33 @@ def send(api, tty, utterance, **params):
     say(tty, utterance)
 
 
+def dispatch_settled(turn, pending):
+    if not turn or turn["status"] != "waiting":
+        return bool(turn) and turn["status"] in ("done", "interrupted")
+    # A direct dispatch briefly leaves its turn waiting on the executor.
+    # Only that exact in-flight request may postpone the approval assertion.
+    if len(pending) != 1:
+        return True
+    request, = pending
+    return not (request["kind"] == "plan" and request["state"] == "executing"
+                and request["turn"] == turn["request_id"] and request["id"] == turn["waiting"]
+                and (request.get("decision") or {}).get("decision") in ("dispatch", "manager_execute"))
+
+
+def wait_for_dispatch(lab, matches, timeout):
+    def snapshot():
+        page = turns(lab)
+        turn = next((t for t in reversed(page["items"]) if matches(t)), None)
+        return turn, page["pending"]
+
+    return lab.until(snapshot, lambda pair: dispatch_settled(*pair), timeout=timeout)
+
+
 def dispatched(lab, prompt, tool="chat_goal", action="create"):
     """Require an actual delegated write, with no user decision or fake approval."""
-    page = lab.until(lambda: turns(lab), lambda p: any(
-        t.get("text") == prompt and t["status"] in ("waiting", "done", "interrupted")
-        for t in p["items"]), timeout=55)
-    turn = next(t for t in reversed(page["items"]) if t.get("text") == prompt)
-    assert not page["pending"] and turn["status"] == "done", (
-        turn["status"], turn.get("reason"), [p["kind"] for p in page["pending"]])
+    turn, requests = wait_for_dispatch(lab, lambda t: t.get("text") == prompt, timeout=55)
+    assert not requests and turn["status"] == "done", (
+        turn["status"], turn.get("reason"), [p["kind"] for p in requests])
     path = lab.root / "state/mailbox.sqlite3"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
         (request, decision), = conn.execute("""SELECT id,decision->>'decision' FROM chat_requests
