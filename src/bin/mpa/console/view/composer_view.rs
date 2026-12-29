@@ -483,17 +483,24 @@ impl App {
                             .foldable(format!("#{seq} {}", tr("Tool log", "工具日志"))),
                     );
                 }
-                for receipt in items(&turn["earlier_dispatches"])
+                let earlier = items(&turn["earlier_dispatches"]);
+                for (index, receipt) in earlier
                     .iter()
                     .chain(turn.get("business").filter(|r| r.is_object()))
+                    .enumerate()
                 {
+                    // Preserve existing fold state when the next item arrives.
+                    let key = if index == 0 {
+                        format!("{id}/receipt")
+                    } else {
+                        format!("{id}/receipt/{}", text(&receipt["id"]))
+                    };
+                    let mut label = format!("#{seq} {}", tr("Receipt", "回执"));
+                    if !earlier.is_empty() {
+                        label.push_str(&format!(" {}", index + 1));
+                    }
                     sections.push(
-                        Section::new(
-                            format!("{id}/receipt/{}", text(&receipt["id"])),
-                            requests::receipt(receipt),
-                            Style::new(),
-                        )
-                        .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),
+                        Section::new(key, requests::receipt(receipt), Style::new()).foldable(label),
                     );
                 }
                 for (i, item) in items(&turn["inquiry_answers"]).iter().enumerate() {

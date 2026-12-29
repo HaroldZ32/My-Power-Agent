@@ -341,6 +341,35 @@ mod tests {
     }
 
     #[test]
+    fn f3_folding_one_assignment_keeps_the_other_receipt_visible() {
+        let mut app = chat();
+        app.personal.turns = vec![json!({"seq":1,"request_id":"a","text":"two projects",
+            "earlier_dispatches":[{"id":"first-assignment","revision":1}],
+            "business":{"id":"second-assignment","revision":1}})];
+        let original = screen(&mut app, 80, 25);
+        assert!(
+            original.contains("first-assignment") && original.contains("second-assignment"),
+            "{original}"
+        );
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste(&format!(" {}", tr("Collapse", "折叠")));
+        let menu = app.composer.menu.as_mut().unwrap();
+        menu.selected = menu
+            .matches()
+            .iter()
+            .position(
+                |(_, choice)| matches!(choice, composer::Choice::Fold(id) if id == "a/receipt"),
+            )
+            .unwrap();
+        app.key(KeyCode::Enter.into());
+        let folded = screen(&mut app, 80, 25);
+        assert!(
+            !folded.contains("first-assignment") && folded.contains("second-assignment"),
+            "{folded}"
+        );
+    }
+
+    #[test]
     fn f3_pinned_pages_survive_refresh_overlap_and_stream_updates() {
         let mut app = chat();
         let turn = |seq: i64| json!({"seq":seq,"request_id":seq.to_string(),"text":format!("question-{seq}"),"answer":format!("answer-{seq}")});
