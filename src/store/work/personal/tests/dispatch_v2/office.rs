@@ -235,3 +235,113 @@ fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
         do_review(&mut s, &card, json!({"installed":["pi"],"sources":[]}));
     }
 }
+
+#[test]
+fn dispatch_v2_follow_requires_the_exact_live_project() {
+    let (mut s, t, spec) = setup();
+    for project in ["elt", "DELTA", "ｄｅｌｔａ"] {
+        let args = json!({"action":"status","project":project});
+        assert!(matters::resolve_project_from_args(&s.db, &args).is_none());
+        let mut req = tool(&t, &args);
+        req["tool"] = json!("chat_follow");
+        let result = s.secretary(&req).unwrap().value;
+        assert_eq!(result["reason"], "project_not_found", "{result}");
+    }
+    let exact = matters::resolve_project_from_args(&s.db, &json!({"project":"delta"})).unwrap();
+    assert_eq!(exact.0, "delta");
+    assert_eq!(exact.1, spec["project_ref"]);
+}
+
+#[test]
+fn dispatch_v2_staff_title_never_confers_manager_authority() {
+    let (mut s, t, _) = setup();
+    models::write_model(&s.db,&json!({"action":"create","request_id":"sample","profile_id":"sample","name":"sample","version":models::version(&s.db).unwrap(),"harness":"pi","model":"fixture/chat"})).unwrap();
+    let title = "Project lead and General Manager candidate";
+    let mut req = tool(
+        &t,
+        &json!({"mode":"hire","harness":"pi","project":"delta","position":title}),
+    );
+    req["tool"] = json!("chat_staffing");
+    req["platform"] = json!({"installed":["pi"],"sources":[]});
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    let person = &q["effect"]["people"][0];
+    assert_eq!(person["position"], title);
+    assert_eq!(person["role"], "member");
+    let before = director::appointment(&s.db).unwrap();
+    do_review(&mut s, &card, req["platform"].clone());
+    assert_eq!(director::appointment(&s.db).unwrap(), before);
+    let mut appoint = tool(
+        &t,
+        &json!({"action":"appoint","person":person["id"],"projects":["delta"]}),
+    );
+    appoint["tool"] = json!("chat_assignment");
+    assert_eq!(
+        s.secretary(&appoint).err().unwrap().code(),
+        "manager_requires_free_agent"
+    );
+    assert_eq!(director::appointment(&s.db).unwrap(), before);
+}
+
+#[test]
+fn dispatch_v2_shared_tracking_preserves_reviewed_business_text() {
+    let (mut s, t, _) = setup();
+    let text = "/api/v1/conversation";
+    let next = "password=";
+    let mut req = tool(
+        &t,
+        &json!({"action":"track","project":"delta","text":text,"next":next}),
+    );
+    req["tool"] = json!("chat_briefing");
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    assert_eq!(q["effect"]["input"]["text"], text);
+    assert_eq!(q["effect"]["input"]["next"], next);
+    let mut approve = json!({"action":"personal.decide","id":q["id"],"decision":"approve","revision":q["revision"],"review_id":q["review_id"]});
+    assert_eq!(
+        s.secretary(&approve).err().unwrap().code(),
+        "explicit_project_share_required"
+    );
+    approve["share_project"] = json!(true);
+    assert_eq!(s.secretary(&approve).unwrap().value["state"], "executing");
+    let done = s
+        .secretary(&json!({"action":"personal.perform","id":q["id"],"resume":true}))
+        .unwrap()
+        .value;
+    assert_eq!(done["state"], "done", "{done}");
+    assert!(done["result"]["after"]["text"].is_null());
+    let mut read = tool(&t, &json!({"view":"tracking","project":"delta"}));
+    read["tool"] = json!("chat_lookup");
+    let reply = s.secretary(&read).unwrap().value;
+    assert_eq!(reply["items"][0]["text"], text, "{reply}");
+    assert_eq!(reply["items"][0]["next"], next);
+}
+
+#[test]
+fn dispatch_v2_governance_keeps_content_and_protects_knowledge_paths() {
+    let (mut s, t, _) = setup();
+    let entry = json!({"kind":"lesson","title":"/api/v1","basis":"X","content":"password="});
+    let mut req = tool(
+        &t,
+        &json!({"action":"kb_seed","project":"delta","entry":entry}),
+    );
+    req["tool"] = json!("chat_governance");
+    let mut invalid = req.clone();
+    invalid["args"]["entry"]["paths"] = json!(["../config"]);
+    assert!(s.secretary(&invalid).is_err());
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    assert_eq!(q["effect"]["input"]["entry"], entry);
+    do_review(&mut s, &card, Value::Null);
+    let mut read = tool(&t, &json!({"view":"project_knowledge","project":"delta"}));
+    read["tool"] = json!("chat_lookup");
+    let reply = s.secretary(&read).unwrap().value;
+    assert_eq!(
+        reply["items"][0]["entry"]["title"], entry["title"],
+        "{reply}"
+    );
+    assert_eq!(reply["items"][0]["entry"]["content"], entry["content"]);
+}

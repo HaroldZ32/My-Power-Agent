@@ -259,7 +259,7 @@ function fail(s,err){
   if(s!==active)return
   if(err.code===401){reset(true);status('设备已过期、被撤销或令牌无效。请重新配对。',true);return}
   if(err.code===403){status('设备没有此项目或动作的权限。',true);return}
-  if(err.code===404){status('对话入口或项目不存在。使用旧版提案时请选择旧版入口。',true);return}
+  if(err.code===404){status('对话入口或项目不存在。请刷新项目列表并核对当前设备的权限。',true);return}
   if(err.code===409){status('版本已变更。请核对最新记录后再操作。',true);return}
   status(err.message||'连接暂时不可用。',true)
 }

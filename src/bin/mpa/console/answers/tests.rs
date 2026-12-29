@@ -260,3 +260,33 @@ fn home_links_freeze_only_verified_local_targets_and_ignore_quoted_actions() {
     app.home_choices(false);
     assert!(app.composer.menu.is_none());
 }
+
+#[test]
+fn home_links_use_verified_people_without_prose_annotations() {
+    let mut app = scoped();
+    let row = json!({"id":"8131","identity":"member-1","project":"demo","instance":"v1","call_id":"lookup"});
+    let mut other = row.clone();
+    other["id"] = json!("8132");
+    other["identity"] = json!("member-2");
+    let mut missing = row.clone();
+    missing["identity"] = Value::Null;
+    let mut stale = other.clone();
+    stale["instance"] = Value::Null;
+    let mut hidden = other.clone();
+    hidden["id"] = json!("8133");
+    hidden["mentioned"] = json!(false);
+    app.personal.turns =
+        vec![json!({"status":"done","references":{"people":[row,other,missing,stale,hidden,row]}})];
+    app.home_choices(false);
+    let options = &app.composer.menu.as_ref().unwrap().options;
+    assert_eq!(options.len(), 2);
+    for (option, person) in options.iter().zip([row, other]) {
+        let composer::Choice::Related(Op::People, target) = &option.1 else {
+            panic!()
+        };
+        assert_eq!(
+            *target,
+            json!({"view":"person","project":"demo","instance":"v1","identity":person["identity"],"agent_id":person["id"]})
+        );
+    }
+}

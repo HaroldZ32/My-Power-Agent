@@ -119,7 +119,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             } else if act == "pause" {
                 lines.push(
                     tr(
-                        "  Pauses project & resident hosts (distinct from grant_pause which only pauses automatic queue)",
+                        "  Pauses the project and its resident hosts",
                         "  暂停整个项目与常驻宿主",
                     )
                     .into(),

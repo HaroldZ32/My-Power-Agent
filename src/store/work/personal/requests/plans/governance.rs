@@ -21,7 +21,6 @@ fn validate_text(v: &Value) -> Result<()> {
         Value::String(s) => {
             if s.trim().is_empty()
                 || s.len() > 4096
-                || prompt_text(s)? != *s
                 || s.chars().any(|c| c != '\n' && people::unsafe_char(c))
             {
                 return invalid("invalid_governance_text");
@@ -81,7 +80,7 @@ fn command(a: &Value) -> Result<Value> {
                 }
             }
             "reference" => models::check_fields(v, &["id", "revision"])?,
-            "entry" if v.is_object() => (),
+            "entry" if v.is_object() => check_origin(v)?,
             _ => {
                 field(a, k)?;
             }
@@ -112,25 +111,24 @@ fn local_document(db: &Connection, uid: &str, id: &str, revision: i64) -> Result
     .ok_or_else(|| Error::NotFound("unknown_knowledge".into()))
 }
 
-// Local review text never enters the tool result, previous-turn context or a
-// receipt. Avoid saving secrets in a plan or publishing local source paths.
-fn local_text(v: &Value) -> Result<Value> {
-    if let Some(s) = v.as_str() {
-        return Ok(json!(prompt_text(s)?));
+// The publication source is metadata, distinct from the work's body.
+// The knowledge writer separately enforces relative project paths.
+fn check_origin(entry: &Value) -> Result<()> {
+    if let Some(source) = entry["source"].as_str() {
+        if external_text(source)? != source {
+            return invalid("private_field");
+        }
     }
-    Ok(Value::Null)
+    Ok(())
 }
 
 fn checked_text(v: &Value) -> Result<Value> {
-    let text = local_text(v)?;
-    if &text != v
-        || text
-            .as_str()
-            .is_none_or(|s| s.chars().any(|c| c != '\n' && people::unsafe_char(c)))
+    if v.as_str()
+        .is_none_or(|s| s.chars().any(|c| c != '\n' && people::unsafe_char(c)))
     {
         return invalid("private_field");
     }
-    Ok(text)
+    Ok(v.clone())
 }
 
 fn proposal(call: &Call<'_>) -> Result<Value> {
@@ -173,7 +171,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
                 before = json!({"id":view["id"],"state":view["state"],"round":view["round"],"serial":view["serial"]});
                 if view["state"] != "MANUAL" {
                     for key in ["category", "actual", "expected", "impact", "reproduce"] {
-                        review[key] = local_text(&view[key])?;
+                        review[key] = view[key].clone();
                     }
                     for key in [
                         "repair",
@@ -214,9 +212,6 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
             if action == "relation_revoke" {
                 before = json!({"id":link["id"],"state":"ACTIVE"});
             }
-            for key in ["module", "applies_to", "group"] {
-                link[key] = local_text(&link[key])?;
-            }
         }
     }
     if (action.starts_with("kb_") || action == "relation_publish") && a.get("id").is_some() {
@@ -233,7 +228,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
         )?;
         before = json!({"id":doc["id"],"state":doc["state"],"revision":revision,"base":doc["base"],
             "digest":sha256_hex(&doc.to_string())});
-        review = json!({"title":local_text(&doc["entry"]["title"])?,
+        review = json!({"title":doc["entry"]["title"].clone(),
             "kind":doc["entry"]["kind"],"author":doc["author"],"order":doc["origin"]["order"],
             "run":doc["origin"]["run"], "order_version":doc["origin"]["order_version"]});
         if action == "relation_publish" {
@@ -245,7 +240,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
             }
         } else if action == "kb_approve" {
             // An approval publishes the entire entry, including its scope.
-            // Never sign off on a field hidden by local path redaction.
+            check_origin(&doc["entry"])?;
             for (k, value) in doc["entry"]
                 .as_object()
                 .ok_or_else(|| Error::Request("invalid_knowledge_entry".into()))?
@@ -258,7 +253,7 @@ fn proposal(call: &Call<'_>) -> Result<Value> {
             }
         } else {
             for k in ["content", "basis", "tests", "applies_to"] {
-                review[k] = local_text(&doc["entry"][k])?;
+                review[k] = doc["entry"][k].clone();
             }
         }
     }

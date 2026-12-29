@@ -10,12 +10,7 @@
 use super::*;
 
 fn sanitize_short(raw: &str, cap: usize) -> String {
-    prompt_text(raw)
-        .unwrap_or_else(|_| "[withheld]".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(cap)
-        .collect()
+    display_excerpt(raw, cap)
 }
 
 fn resolve_item(

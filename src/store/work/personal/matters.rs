@@ -77,66 +77,23 @@ fn kind_from_tool(tool: &str) -> &'static str {
     }
 }
 
-pub(super) enum LiveProjectMatch {
-    Exact(String, String),
-    Ambiguous(Vec<Value>),
-    NotFound,
-}
-
-pub(super) fn match_live_project(db: &Connection, raw_input: &str) -> Result<LiveProjectMatch> {
-    let raw = raw_input.trim();
-    if raw.is_empty() {
-        return Ok(LiveProjectMatch::NotFound);
-    }
-    if let Some((name, uid)) = db
+// A project argument is a target, not a catalog search. Keep the same
+// exact identifier semantics as Call::targets, including for follow-ups.
+pub(super) fn match_live_project(
+    db: &Connection,
+    raw_input: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(db
         .query_row(
             "SELECT project,uid FROM project_instances WHERE project=?",
-            [raw],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            [raw_input.trim()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-    {
-        return Ok(LiveProjectMatch::Exact(name, uid));
-    }
-    let needle = people::fold(raw);
-    let mut stmt = db.prepare("SELECT project,uid FROM project_instances ORDER BY project")?;
-    let mut rows = stmt.query([])?;
-    let mut folded_exact = Vec::new();
-    let mut partial = Vec::new();
-    while let Some(r) = rows.next()? {
-        let name: String = r.get(0)?;
-        let uid: String = r.get(1)?;
-        let f = people::fold(&name);
-        if f == needle {
-            folded_exact.push((name.clone(), uid.clone()));
-        }
-        if f.contains(&needle) {
-            partial.push(json!({"project": name, "instance": uid}));
-        }
-    }
-    if folded_exact.len() == 1 {
-        let (n, u) = folded_exact.pop().unwrap();
-        return Ok(LiveProjectMatch::Exact(n, u));
-    }
-    if partial.len() == 1 {
-        let item = partial.pop().unwrap();
-        return Ok(LiveProjectMatch::Exact(
-            item["project"].as_str().unwrap_or_default().to_owned(),
-            item["instance"].as_str().unwrap_or_default().to_owned(),
-        ));
-    }
-    if partial.len() > 1 {
-        return Ok(LiveProjectMatch::Ambiguous(partial));
-    }
-    Ok(LiveProjectMatch::NotFound)
+        .optional()?)
 }
 
 pub(super) fn resolve_project_from_args(db: &Connection, args: &Value) -> Option<(String, String)> {
-    let raw = args["project"].as_str()?.trim();
-    match match_live_project(db, raw).ok()? {
-        LiveProjectMatch::Exact(name, uid) => Some((name, uid)),
-        _ => None,
-    }
+    match_live_project(db, args["project"].as_str()?).ok()?
 }
 
 /// Only link a personal-chat open matter to a shared `secretary_matters` row when
@@ -828,7 +785,7 @@ pub(super) fn dismiss(
         let Some(m_proj) = matter["project"].as_str() else {
             return conflict("conflicting_follow_scope");
         };
-        if people::fold(m_proj) != people::fold(want_proj) {
+        if m_proj != want_proj {
             return conflict("conflicting_follow_scope");
         }
         if matter["instance"].as_str() != Some(want_uid.as_str()) {
