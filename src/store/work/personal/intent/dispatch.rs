@@ -3,10 +3,35 @@
 //! The same checks apply to creating a goal and assigning an existing task.
 use super::*;
 
+/// Acceptance at the end of a delivery is different from an instruction
+/// to wait for user approval before starting, or for a prerequisite.
+fn waits_for_user(lower: &str) -> bool {
+    let Some((before, after)) = lower.split_once("等我") else {
+        return false;
+    };
+    let end =
+        after.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '。' | '！' | '!' | '.'));
+    end != "验收"
+        || !has_any(
+            before,
+            &[
+                "做完",
+                "完成后",
+                "改完",
+                "跑过后",
+                "交付后",
+                "提交后",
+                "现在开工",
+                "同时开工",
+            ],
+        )
+}
+
 /// Explicit review, discussion and status requests do not authorize work.
 /// A question mark or an address to the secretary carries no such meaning.
 fn reserved(lower: &str) -> bool {
     crate::secretary::intent::requests_review(lower)
+        || waits_for_user(lower)
         || has_evaluation(lower)
         || asks_for_opinion(lower)
         || has_deliberative_terms(lower)
@@ -14,7 +39,6 @@ fn reserved(lower: &str) -> bool {
             lower,
             &[
                 "先让我",
-                "等我",
                 "可行性",
                 "只是问",
                 "只看方案",
@@ -574,6 +598,28 @@ mod tests {
             args["work_kind"] = json!("read_only");
             args["write_paths"] = json!(["src"]);
             assert_eq!(check(&args), Some(TurnDisposition::ExplicitHold));
+        }
+    }
+
+    #[test]
+    fn final_acceptance_never_releases_a_prior_review_or_a_dependency() {
+        let local = |prompt: &str| json!({"source":"local_human_composer","prompt":prompt});
+        for user in [
+            "请给 delta 改一下接口，做完跑测试，等我验收。",
+            "请安排 delta 现在开工，提交后等我验收！",
+        ] {
+            assert!(permitted(&local(user), "goal"), "{user}");
+        }
+        for user in [
+            "请给 delta 改接口，做完先等我确认，最后等我验收。",
+            "请等我验收上一个改动以后，再给 delta 安排开工。",
+            "请给 delta 做方案，完成后等我审批。",
+            "请给 delta 改一下接口，等我验收后再提交。",
+            "只讨论一下，假如让 delta 现在开工，等我验收。",
+            "先给我审核，给 delta 做接口，完成后等我验收。",
+            "请暂停 delta，等我验收。",
+        ] {
+            assert!(!permitted(&local(user), "goal"), "{user}");
         }
     }
 

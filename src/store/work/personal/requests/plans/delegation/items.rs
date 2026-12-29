@@ -580,6 +580,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     // brief, even when they happen to contain words such as “all”.
     let mut preamble = true;
     let mut universal = false;
+    let mut after_shared = false;
     let mut common = Vec::new();
     let mut limits = Vec::new();
     for (_, segment) in clauses(original) {
@@ -642,13 +643,30 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
         if shared && !refers_to_project {
             universal = true;
         }
-        if preamble || universal {
+        // A standalone local-only boundary can finish an instruction
+        // addressed to both teams. Carry just the restriction, never a
+        // new example, private path or the rest of a project-specific note.
+        let local_only = after_shared
+            && !refers_to_project
+            && matches!(
+                subject.trim_end_matches('.').trim(),
+                "只在本地做"
+                    | "只在本地执行"
+                    | "只在本地修改"
+                    | "仅限本地"
+                    | "local only"
+                    | "keep it local"
+                    | "work locally only"
+            );
+        after_shared = false;
+        if preamble || universal || local_only {
             limits.push(plain);
-            if universal && quoted.is_empty() && !clause.is_empty() {
+            if (universal || local_only) && quoted.is_empty() && !clause.is_empty() {
                 common.push(clause);
             }
         }
         if segment.ends_with(['；', ';', '。', '！', '!', '.', '\n']) {
+            after_shared = universal;
             universal = false;
         }
     }

@@ -980,6 +980,39 @@ fn a_code_restriction_keeps_named_documentation_in_its_own_project() {
 }
 
 #[test]
+fn v05_final_acceptance_does_not_require_a_second_decision_to_start_work() {
+    let mut s = store();
+    manager(&mut s, "Orchid-e9f7");
+    another_team(&mut s, true, "Kestrel-5e63");
+    let user = "手上有两件小改动，请让两边同时开工，各自做完各自交给我看。Orchid-e9f7 这边，我建 Agent 的时候想按需指定 harness 和 model，两个可以单独选，也可以一起选。只填名字还得跟现在一样，没填的那一项也要沿用原来的默认值。Kestrel-5e63 那边想加个把分钟数换成小时数的函数，叫 hours_from_minutes，算出来保留小数，比如 90 分钟是 1.5 小时，负数也照算，原来的天数换算别受影响。两边都请补自动化测试，跑过后给我看改了什么、测试命令和结果。只在本地做，等我验收。";
+    ask(&s.db, "parallel", user);
+    for (i, project) in ["Orchid-e9f7", "Kestrel-5e63"].into_iter().enumerate() {
+        if i > 0 {
+            launch(&s.db, "parallel").unwrap();
+        }
+        let done = next(
+            &mut s,
+            "parallel",
+            json!({"action":"create","project":project,
+            "work_kind":"change","dispatch":"execute"}),
+        );
+        let b = current(&s, project);
+        assert_eq!(b.orders.len(), 1, "unexpected review on project {project}");
+        assert_eq!(done["result"]["item"], i + 1);
+        assert_eq!(b.orders[0].state, "READY");
+        let brief = orders::leader_brief(&s.db, project, &b.orders[0].id)
+            .unwrap()
+            .unwrap();
+        let text = brief["user"].as_str().unwrap();
+        assert!(text.contains(["harness", "90 分钟"][i]), "{text}");
+        assert!(!text.contains(["90 分钟", "harness"][i]), "{text}");
+        assert!(text.contains("自动化测试"), "{text}");
+        assert!(text.contains("只在本地"), "{text}");
+    }
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+}
+
+#[test]
 fn two_named_documents_are_the_only_exceptions_to_the_other_files_restriction() {
     let mut s = store();
     manager(&mut s, "Orchid-d2c0");
