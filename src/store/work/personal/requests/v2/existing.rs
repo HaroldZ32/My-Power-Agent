@@ -1,9 +1,12 @@
-//! Reviewed actions on a specific existing goal. No title, ordinal or
+//! Reviewed actions on a specific existing object. No title, ordinal or
 //! conversation text is a selector. Only the operator receives the preview.
 use super::*;
 use action::ExistingGoal;
 
 fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value> {
+    if tool == "chat_follow" {
+        return follow::preview(db, t, spec);
+    }
     if tool == "chat_order" {
         return order::preview(db, t, spec);
     }
@@ -65,7 +68,10 @@ pub(super) fn propose(
     let root = call.turn["root_question_id"].as_str();
     let db = call.db;
     let name = field(spec, "action")?;
-    let kind = if call.tool == "chat_order" && name == "create" {
+    let dismiss = call.tool == "chat_follow";
+    let kind = if dismiss {
+        "chat_follow:dismiss"
+    } else if call.tool == "chat_order" && name == "create" {
         "child"
     } else {
         name
@@ -87,7 +93,7 @@ pub(super) fn propose(
         } else {json!({"state":q["state"]})};
         result["operation_id"]=json!(op);
         result["replay"]=json!(true);
-        return Ok(ControlOutcome::plain(call.record(&json!({"kind":"goal"}),result)?));
+        return Ok(ControlOutcome::plain(call.record(&json!({"kind":if dismiss {"open_matters"} else {"goal"}}),result)?));
     }
     if let Some(root) = root {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE body->>'call_turn'=? AND body->>'root_question_id'=? AND kind='question')",
@@ -95,6 +101,21 @@ pub(super) fn propose(
         item=db.query_row("SELECT coalesce(max(item),0)+1 FROM dispatch_call_items WHERE source_id=? AND op_kind=?",params![source,kind],|r|r.get(0))?;
     }
     let effect = preview(db, call.turn, call.tool, spec)?;
+    if dismiss
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE identity=? AND kind='plan'
+          AND state IN ('item_pending','item_deferred') AND body->>'matter_dismiss'=1
+          AND body->>'$.effect.matter_id'=? AND body->>'$.effect.revision'=?)",
+            params![
+                field(&call.turn["to"], "identity")?,
+                field(&effect, "matter_id")?,
+                effect["revision"].as_i64()
+            ],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return conflict("item_request_pending");
+    }
     let op = mint_random_hex(16)?;
     let mut envelope = json!({"identity":call.turn["to"]["identity"],"session":call.session(),"source_turn":items::parent(call.turn)?});
     if call.turn["review_required"] == true {
@@ -102,12 +123,16 @@ pub(super) fn propose(
         envelope["review_sources"] = call.turn["review_sources"].clone();
     }
     let digest = sha256_hex(&json!([op, effect, envelope]).to_string());
-    let mut reply = call.ask(
-        "plan",
-        &json!({"kind":"goal_review"}),
-        json!({"operation_id":op,"existing_goal":true,"effect":effect,"envelope":envelope,
-        "review_id":digest,"input":spec,"original":call.turn["prompt"]}),
-    )?;
+    let mut details = json!({"operation_id":op,"effect":effect,"envelope":envelope,
+        "review_id":digest,"input":spec,"original":call.turn["prompt"]});
+    let resource = if dismiss {
+        details["matter_dismiss"] = json!(true);
+        json!({"kind":"matter_dismiss"})
+    } else {
+        details["existing_goal"] = json!(true);
+        json!({"kind":"goal_review"})
+    };
+    let mut reply = call.ask("plan", &resource, details)?;
     map_call(call, source, kind, item, &op)?;
     reply["operation_id"] = json!(op);
     Ok(ControlOutcome::plain(reply))
@@ -127,6 +152,9 @@ pub(super) fn apply(
            WHERE m.operation_id=? AND m.call_id=? AND s.request=? AND s.session=? AND s.audience=? AND s.sealed=1)",
            params![op,field(q,"call_id")?,field(q,"turn")?,field(q,"session")?,field(&parent["to"],"identity")?],|r|r.get::<_,bool>(0))? {
         return conflict("stale_review");
+    }
+    if q["matter_dismiss"] == true {
+        return follow::apply(tx, parent, op, &effect);
     }
     let project = field(&effect["target"], "project")?;
     let mut input = effect["input"].clone();

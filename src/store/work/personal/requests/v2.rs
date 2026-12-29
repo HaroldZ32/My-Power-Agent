@@ -4,6 +4,7 @@ use super::*;
 pub(in crate::store::work) mod dependencies;
 pub(super) mod direct;
 mod existing;
+mod follow;
 mod manager;
 pub(super) mod operations;
 mod order;
@@ -617,6 +618,7 @@ pub(in crate::store::work) fn tool_tx(
             req["tool"].as_str(),
             Some("chat_staffing" | "chat_meeting" | "chat_coordination")
         );
+    let dismiss = req["tool"] == "chat_follow" && req["args"]["action"] == "dismiss";
     let office_action = t["model"]["origin"] == "secretary"
         && (req["tool"].as_str().is_some_and(operations::handles)
             || req["tool"] == "chat_order"
@@ -625,6 +627,7 @@ pub(in crate::store::work) fn tool_tx(
                     .any(|(name, _)| req["args"]["action"] == *name));
     if t["dispatch_protocol"] != 2
         || (!office_action
+            && !dismiss
             && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
             && !manager_action)
     {
@@ -668,6 +671,9 @@ pub(in crate::store::work) fn tool_tx(
     };
     if !call.secretary() && !plans::manager::routing::direct_tool(&origin, call.tool, args) {
         return conflict("office_dispatch_not_authorized");
+    }
+    if dismiss {
+        return follow::propose(&call, &origin);
     }
     if office_action {
         return operations::propose(&call, &origin, &req["platform"], capacity);
@@ -767,7 +773,7 @@ pub(in crate::store::work) fn approve_tx(
     }
     current(tx, &parent)?;
     let op = field(&q, "operation_id")?;
-    let mut out = if q["existing_goal"] == true {
+    let mut out = if q["existing_goal"] == true || q["matter_dismiss"] == true {
         existing::apply(tx, &parent, &q, req)?
     } else if q["manager_direct"] == true {
         direct::approve(tx, &parent, &q)?
