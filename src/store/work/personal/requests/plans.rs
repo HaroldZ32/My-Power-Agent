@@ -810,8 +810,12 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         if !call.secretary() || !call.turn["review_operation"].is_string() {
             return conflict("missing_authenticated_instruction");
         }
-        let proposal = preview(call, env, &Value::Null, capacity)?;
-        return present_proposal(call, proposal, &Value::Null);
+        // Only this operation's latest edited plan may supply replacement
+        // context, including after an intervening clarification or read.
+        let prior = call.db.query_row(&format!("{REQUEST} WHERE turn=? AND body->>'operation_id'=? AND kind='plan' AND state='superseded' AND decision->>'decision'='edit' ORDER BY seq DESC LIMIT 1"),
+            params![items::parent(call.turn)?,field(call.turn,"review_operation")?],read).optional()?.unwrap_or(Value::Null);
+        let proposal = preview(call, env, &prior, capacity)?;
+        return present_proposal(call, proposal, &prior);
     }
     use crate::store::work::personal::intent;
     let resolved_topic = effective_plan_topic(call);
@@ -1848,7 +1852,7 @@ pub(in crate::store::work::personal) fn cancel_pending(
     Ok(None)
 }
 
-fn check_plan_turn(db: &Connection, turn: &Value, r: &Value) -> Result<()> {
+pub(super) fn check_plan_turn(db: &Connection, turn: &Value, r: &Value) -> Result<()> {
     if r["reviewed_operation"] == true {
         items::check(db, r, turn)?;
         if turn["model"]["origin"]!="secretary" || turn["reason"]=="cancelled"

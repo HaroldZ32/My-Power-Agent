@@ -59,7 +59,8 @@ pub(super) fn ask(
             LEFT JOIN dispatch_items i ON i.evidence=m.operation_id
             WHERE (m.question_id=?1 AND m.operation_id IS NOT ?2)
                OR (m.operation_id=?2 AND (i.uid IS NOT NULL OR EXISTS(
-                   SELECT 1 FROM chat_requests q WHERE q.kind='plan' AND q.body->>'operation_id'=?2))))",
+                   SELECT 1 FROM chat_requests q WHERE q.kind='plan' AND q.body->>'operation_id'=?2
+                     AND NOT (q.state='superseded' AND q.decision->>'decision' IS 'edit')))))",
             params![root, operation],
             |row| row.get::<_, bool>(0),
         )? {
@@ -132,12 +133,31 @@ pub(super) fn enqueue(
         "dispatch_protocol":2,"reply_protocol":1,"round":request["revision"],
         "to":turn["to"],"session":turn["session"],"progress":progress::initial(now)});
     result["resume_id"] = json!(resume_id);
+    let editing = decision["decision"] == "edit";
+    if editing {
+        // A plan issued without a prior question becomes the root of its
+        // revision chain. Never replace an earlier clarification root.
+        if db.is_autocommit()
+            || db.execute(
+                "UPDATE dispatch_call_items SET question_id=coalesce(question_id,?1)
+            WHERE operation_id=?2 AND protocol=2 AND (question_id IS NULL OR question_id=?1)",
+                params![
+                    field(request, "root_question_id")?,
+                    field(request, "operation_id")?
+                ],
+            )? != 1
+        {
+            return conflict("stale_review");
+        }
+        result["state"] = json!("superseded");
+    }
     if db.is_autocommit()
         || db.execute(
-            "UPDATE chat_requests SET state='answered',decision=?,receipt=?
+            "UPDATE chat_requests SET state=?,decision=?,receipt=?
           WHERE id=? AND turn=? AND revision=? AND expires_ms>? AND decision IS NULL
           AND state IN ('item_pending','item_deferred')",
             params![
+                if editing { "superseded" } else { "answered" },
                 decision.to_string(),
                 result.to_string(),
                 id,
@@ -152,8 +172,21 @@ pub(super) fn enqueue(
     let mut recorded = reply.clone();
     recorded["call_id"] = request["call_id"].clone();
     recorded["tool"] = request["tool"].clone();
-    if db.execute("UPDATE chat_calls SET result=? WHERE id=? AND session=? AND turn=? AND result->>'state'='needs_input'",
-        params![recorded.to_string(),field(request,"call_id")?,field(request,"session")?,field(request,"call_turn")?])?!=1{
+    if db.execute(
+        "UPDATE chat_calls SET result=? WHERE id=? AND session=? AND turn=? AND result->>'state'=?",
+        params![
+            recorded.to_string(),
+            field(request, "call_id")?,
+            field(request, "session")?,
+            field(request, "call_turn")?,
+            if editing {
+                "needs_review"
+            } else {
+                "needs_input"
+            }
+        ],
+    )? != 1
+    {
         return conflict("stale_chat_decision");
     }
     db.execute(
@@ -168,7 +201,7 @@ pub(super) fn enqueue(
             now
         ],
     )?;
-    matters::sync_decision(db, request, "answer", reply)?;
+    matters::sync_decision(db, request, field(decision, "decision")?, reply)?;
     result["resume"] = receipt(db, &resume_id)?;
     Ok(result)
 }
@@ -185,7 +218,8 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
          JOIN chat_requests q ON q.turn=p.request_id AND q.identity=p.identity AND q.session=p.body->>'session'
          JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
          WHERE p.request_id=? AND p.identity=? AND q.session=? AND q.id=? AND q.receipt->>'resume_id'=?
-           AND q.body->>'root_question_id'=? AND q.state='answered' AND q.decision->>'decision'='answer'
+           AND q.body->>'root_question_id'=? AND ((q.kind='question' AND q.state='answered' AND q.decision->>'decision'='answer')
+               OR (q.kind='plan' AND q.state='superseded' AND q.decision->>'decision'='edit' AND q.body->>'reviewed_operation'=1))
            AND p.body->>'resume_id' IS NULL AND p.body->>'dispatch_protocol'=2
            AND c.result->>'state'='answered'",
          params![field(t,"parent_turn")?,field(&t["to"],"identity")?,field(t,"session")?,
@@ -231,7 +265,8 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
              OR (body->>'$.progress.dispatch.phase'='reserved' AND body->>'$.progress.dispatch.attempt'=body->>'starts'))
           AND EXISTS(SELECT 1 FROM chat_requests q WHERE q.id=personal_turns.body->>'resume_decision_id'
            AND q.turn=personal_turns.body->>'parent_turn' AND q.identity=personal_turns.identity
-           AND q.state='answered' AND q.receipt->>'resume_id'=personal_turns.request_id)",[if arm {"turn"}else{"unsent"}])?;
+           AND (q.state='answered' OR (q.state='superseded' AND q.decision->>'decision'='edit' AND q.body->>'reviewed_operation'=1))
+           AND q.receipt->>'resume_id'=personal_turns.request_id)",[if arm {"turn"}else{"unsent"}])?;
     let mut interrupted=db.prepare("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
         WHERE body->>'resume_id' IS NOT NULL AND status IN ('queued','generating')
           AND (status='generating' OR body->>'$.progress.wake' IS NOT ?) RETURNING body")?;

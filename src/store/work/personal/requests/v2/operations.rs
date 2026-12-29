@@ -39,7 +39,7 @@ pub(super) fn propose(
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,stored_json(r.get(3)?)?))).optional()?;
     let bound = call.turn["operation_id"].as_str();
     let operation = if let Some((op, old_kind, slot, original)) = prior {
-        if bound.is_some_and(|id| id != op) {
+        if bound.is_some_and(|id| id != op || (call.args.get("item").is_some() && item != slot)) {
             return conflict("resume_requires_bound_item");
         }
         item = slot;
@@ -50,9 +50,11 @@ pub(super) fn propose(
             params![items::parent(call.turn)?, op],
             read,
         )?;
+        let editing = latest["kind"] == "plan"
+            && latest["state"] == "superseded"
+            && latest["decision"]["decision"] == "edit";
         let answering = bound.is_some()
-            && latest["kind"] == "question"
-            && latest["state"] == "answered"
+            && (editing || (latest["kind"] == "question" && latest["state"] == "answered"))
             && latest["id"] == call.turn["resume_decision_id"]
             && latest["receipt"]["resume_id"] == call.turn["request_id"];
         if latest["tool"] != call.tool {
@@ -63,8 +65,11 @@ pub(super) fn propose(
             let question = get(db, field(call.turn, "resume_decision_id")?)?;
             if question["operation_id"] != bound
                 || question["receipt"]["resume_id"] != call.key()
-                || question["kind"] != "question"
-                || question["state"] != "answered"
+                || !((question["kind"] == "question" && question["state"] == "answered")
+                    || (question["kind"] == "plan"
+                        && question["state"] == "superseded"
+                        && question["reviewed_operation"] == true
+                        && question["decision"]["decision"] == "edit"))
                 || question["root_question_id"] != call.turn["root_question_id"]
             {
                 return conflict("resume_requires_bound_item");
@@ -94,7 +99,7 @@ pub(super) fn propose(
         {
             return conflict("resume_requires_bound_item");
         }
-        if answering && latest["office_options"].is_null() {
+        if answering && !editing && latest["office_options"].is_null() {
             // The model picker is a request for a decision, not a permanent
             // staffing constraint. Consume it only for the selected option
             // on this exact leaf. A later clarification keeps that choice.
