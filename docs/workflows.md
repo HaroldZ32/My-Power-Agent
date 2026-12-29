@@ -244,13 +244,11 @@ mpa -p app status
 
 ## 秘书、总经理和设备
 
-本机用户可以通过[秘书直办](secretary.zh-CN.md)一次完成导入、组队和下单，随后按项目名追问进度。直办使用独立授权和回执。下文介绍原提案接口。
+本机用户可以通过[秘书直办](secretary.zh-CN.md)完成导入、组队和下单。项目 `/ask` 在本次授权范围内只读查询。需要提交工作建议时，打开项目助手，核对接收端和本轮资料，再逐项选择是否提交。
 
-`mpa_project director JSON` 对应 `POST /api/v1/director`。本机管理接口可以直接下单。未配置独立宿主时，自然语言提案使用临时的 Codex 只读会话，可用 `MPA_CODEX_BIN` 指定可执行文件。该模式忽略用户配置和仓库规则，需要 Codex 默认登录方式可用。项目工单、最近报告、请示和同角色最近对话会进入模型上下文。每个守护进程只同时处理一条秘书请求，独立的总经理可以并行工作。两者都不持有 0 号 Agent 凭据。
+`mpa_project director JSON` 对应 `POST /api/v1/director`。旧版 `ask`、`advise`、`refresh` 仅在原权限仍有效时按原请求号和内容重读已有回执。新请求返回 `upgrade_required_use_project_assistant`。回复正文不会生成操作。可在收件箱查看已有提案和记录。
 
 ```bash
-mpa_project director '{"action":"ask","project":"demo","text":"汇总阻塞项，列出证据","request_id":"summary-1"}'
-mpa_project director '{"action":"ask","project":"demo","text":"请给 Leader 新建一张补充使用文档的工单，验收标准是包含可运行的例子","request_id":"docs-1"}'
 mpa_project director '{"action":"inbox","project":"demo","after":0,"after_entry":0,"after_report":0}'
 ```
 
@@ -267,17 +265,17 @@ mpa_agent spawn --id 73 --name manager
 mpa_project director '{"action":"manager"}'
 until_ms=$(( ($(date +%s) + 86400) * 1000 ))
 mpa_project director "{\"action\":\"appoint\",\"agent\":\"73\",\"epoch\":0,\"projects\":[\"demo\"],\"expires_ms\":$until_ms,\"level\":1,\"watch\":true}"
-mpa_project director '{"action":"advise","project":"demo","request_id":"review-week","text":"检查依赖和排期风险"}'
+mpa_project director '{"action":"coordination.list"}'
 mpa_project director '{"action":"dismiss","epoch":1}'
 ```
 
 L0 只观察，L1 可以提供建议，均不能代为派单。L2 在授权项目内可调整就绪工单顺序、暂挂就绪工单、要求已提交的子工单返工。一对一对话中的[项目委托](secretary.zh-CN.md#让总经理安排项目)还可由总经理安排目标和工单，给现有成员分工。新增任职由用户决定。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 可单独委托限定范围的跨项目修复目标，默认关闭。
 
-总经理生成或用户确认提案时若看板已变化，会返回 `status=stale`，保留原提案、观察版本和当前版本，未执行任何调整。管理员可在返回的 `refresh` 对象中补入新 `request_id` 后调用 `mpa_project director`，让同一任期的总经理按当前看板重新核实。新建议使用独立编号，即使原委托允许自动调序，也要先核对再批准。撤任、过期或实例变化后不能沿用这次复核。
+总经理审查使用配置的专属宿主和当次身份。排期冲突只可通过 `manager_submit` 建议等待、按给定候选调序或另行审查人手。跨项目问题只可建议等待或选择当前获准的待处理问题。执行前重新核对任期、权限、问题与看板版本。旧提案出现 `status=stale` 时请查看最新看板，通过当前入口重新提议。旧 `refresh` 字段仅为兼容已有回执保留。
 
 网页通过守护进程的 `/desk` 接入[项目对话](conversation.zh-CN.md)。共享输入框仅发送消息或添加待办。模型咨询在独立的「项目助手」中核对接收端与本次范围。以下旧设备接口限原提案令牌使用，网页不再提供切换入口。
 
-旧版设备的工单历史每页至多 50 项，仅含序号、时间、操作人和动作名。分页仍使用 `history.cursor`。请在管理端查看完整请求与回执。提案设备的工单板和提案模型上下文不含交付单列表或准备单的交付关联。需要核对交付时，另用[项目对话的交付权限](conversation.zh-CN.md#核对交付)。
+旧版设备的工单历史每页至多 50 项，仅含序号、时间、操作人和动作名。分页仍使用 `history.cursor`。请在管理端查看完整请求与回执。提案设备的工单板不含交付单列表或准备单的交付关联。需要核对交付时，另用[项目对话的交付权限](conversation.zh-CN.md#核对交付)。
 
 ```bash
 mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'

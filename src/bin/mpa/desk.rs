@@ -69,7 +69,7 @@ const GUIDE_EN: &str = r#"MPA · Local console
   knowledge app WORD          Search published project knowledge
   start app / stop app        Toggle auto-run. Model calls may incur charges
   answer app ID TEXT          Reply to a WAITING task. Also accept, rework or retry
-  ask app List blockers       Ask Codex. Charges may apply. Proposals need approval
+  Open the project assistant in the dashboard to review sharing before sending.
   inbox app                   Read reports, questions and proposals
   approve app NUMBER          Approve a proposal, or use reject
   memory / memory-status      Configure models or check usage
@@ -86,7 +86,7 @@ const GUIDE_ZH: &str = r#"MPA · 0 号指挥台    本机管理员
   知识 app 关键词             查已发布的项目知识
   启动 app / 停止 app         开关自动执行，开启后会调用模型，可能产生费用
   答复 app 工单号 答复内容    也可使用 验收、退回、重试
-  秘书 app 汇总阻塞项         调用 Codex，可能产生费用。提案需要另行批准
+  请在面板中打开项目助手，核对分享范围后再发送。
   收件箱 app                  查看报告、请示和提案
   批准 app 提案号             或使用 拒绝
   记忆设置 / 记忆状态         配置模型或查看实际调用
@@ -141,8 +141,12 @@ fn entry(name: &str, item: &Value) {
 
 async fn director(action: &str, name: &str, content: &str) -> Result<()> {
     let mut req = match action {
-        "秘书" if !content.is_empty() => {
-            json!({"action":"ask","text":content,"request_id":mint_random_hex(16).map_err(|e|e.to_string())?})
+        "秘书" => {
+            return Err(tr(
+                "Open the project assistant in the dashboard. No message was sent.",
+                "请在面板中打开项目助手。消息尚未发送。",
+            )
+            .into())
         }
         "收件箱" if content.is_empty() => json!({"action":"inbox"}),
         "批准" | "拒绝" => {
@@ -150,8 +154,8 @@ async fn director(action: &str, name: &str, content: &str) -> Result<()> {
         }
         _ => {
             return Err(tr(
-                "Enter help for assistant and inbox commands.",
-                "请用 帮助 查看秘书和收件箱用法。",
+                "Enter help for inbox commands.",
+                "请用 帮助 查看收件箱用法。",
             )
             .into())
         }
@@ -200,8 +204,6 @@ async fn director(action: &str, name: &str, content: &str) -> Result<()> {
                 "以上为 {name} 收件箱首页，每类报告和提案最多显示 50 条。"
             )
         );
-    } else if action == "秘书" {
-        entry(name, &response);
     } else {
         let decision = if action == "批准" {
             tr("Approved", "已批准")

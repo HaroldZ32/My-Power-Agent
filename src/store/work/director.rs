@@ -57,11 +57,27 @@ fn entry(
     project: &str,
     author: &str,
     key: &str,
+    epoch: Option<i64>,
+    watch: bool,
     req: &Value,
 ) -> Result<Option<Value>> {
-    let row=db.query_row("SELECT seq,input,reply,status,version FROM director_entries WHERE project=? AND author=? AND request_id=?",
-        params![project,author,key],|r|Ok((r.get::<_,i64>(0)?,stored_json(r.get(1)?)?,stored_json(r.get(2)?)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).optional()?;
-    if let Some((seq, input, reply, status, version)) = row {
+    let row=db.query_row("SELECT seq,input,reply,status,version,epoch FROM director_entries WHERE project=? AND author=? AND request_id=?",
+        params![project,author,key],|r|Ok((r.get::<_,i64>(0)?,stored_json(r.get(1)?)?,stored_json(r.get(2)?)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?))).optional()?;
+    if let Some((seq, input, reply, status, version, term)) = row {
+        if epoch.is_some_and(|current| term != current) {
+            return conflict("appointment_changed");
+        }
+        // Older daemons used the same hash of the pending snapshot but
+        // recorded a prose request. Never rebill an already observed set.
+        // The trusted scheduler needs no data from the historical reply.
+        if watch
+            && input["action"] == "advise"
+            && input.get("pending").is_none()
+            && input["expected_instance"] == req["expected_instance"]
+            && input["expected_epoch"] == req["expected_epoch"]
+        {
+            return Ok(Some(json!({"status":"recorded"})));
+        }
         check_request_match(&input, req)?;
         if status == "stale" {
             return Ok(Some(stale_entry(db, project, seq, version, &reply)?));
@@ -69,6 +85,50 @@ fn entry(
         return Ok(Some(json!({"seq":seq,"reply":reply,"status":status})));
     }
     Ok(None)
+}
+
+// Only the scheduler can select a pending snapshot. Rebuild the same
+// authorized choices at commit. Neither issue text nor its originating
+// project's private details are part of this service's context.
+fn issue_candidates(
+    tx: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    m: &Value,
+    req: &Value,
+) -> Result<Vec<Value>> {
+    let uid = knowledge::uid(tx, &p.name)?;
+    if req["expected_instance"] != uid
+        || req["expected_epoch"] != m["epoch"]
+        || m["policy"]["watch"] != true
+        || !b.enabled
+        || p.status != "active"
+        || migration_pending(tx, &p.name)?
+        || (p.hub_git_path.is_empty() && p.snapshot_id.is_none())
+    {
+        return conflict("coordination_changed");
+    }
+    let mut pending = vec![];
+    let mut candidates = vec![];
+    for v in issue::list(tx, &uid)?
+        .into_iter()
+        .filter(|v| v["next"] == "0")
+    {
+        pending.push(json!([v["id"], v["serial"]]));
+        if v["to"] == uid
+            && matches!(v["state"].as_str(), Some("REPORTED" | "REOPENED"))
+            && v["reference_stale"] != true
+            && (m["policy"]["level"] != 3
+                || authority::permits_issue(&m["policy"], &v, &p.name, now_ms()))
+        {
+            candidates.push(json!({"id":v["id"],"serial":v["serial"],"round":v["round"],
+                "state":v["state"],"category":v["category"]}));
+        }
+    }
+    if req["pending"] != Value::Array(pending) {
+        return conflict("coordination_changed");
+    }
+    Ok(candidates)
 }
 
 fn stale_entry(
@@ -447,7 +507,7 @@ impl Store {
     pub(in crate::store) fn director(
         &mut self,
         req: &Value,
-        generated: Option<Value>,
+        mut generated: Option<Value>,
         device: Option<&str>,
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
@@ -464,6 +524,22 @@ impl Store {
             }
         }
         let m = appointment(&tx)?;
+        if let Some(gen) = generated
+            .as_mut()
+            .filter(|g| g.get("manager_version").is_some())
+        {
+            let version: i64 = tx.query_row(
+                "SELECT version FROM secretary_service WHERE slot=1",
+                [],
+                |r| r.get(0),
+            )?;
+            if gen["manager_version"] != version {
+                if action != "coordination.review" {
+                    return conflict("secretary_policy_changed");
+                }
+                gen["error"] = json!("secretary_policy_changed");
+            }
+        }
         if action.starts_with("coordination.") {
             let result = coordination::handle(&tx, &m, req, generated.as_ref())?;
             tx.commit()?;
@@ -615,7 +691,10 @@ impl Store {
             "ask" | "advise" | "refresh" => {
                 let key = name(req.get("request_id"), "missing_request_id")?;
                 let refresh = action == "refresh";
-                if !refresh {
+                let watch = action == "advise"
+                    && device.is_none()
+                    && generated.as_ref().is_some_and(|g| g["issue_watch"] == true);
+                if !refresh && !watch {
                     field(req, "text")?;
                 }
                 let manager = action != "ask";
@@ -633,8 +712,50 @@ impl Store {
                 } else {
                     "secretary"
                 };
-                if let Some(prior) = entry(&tx, project, author, key, req)? {
+                if let Some(prior) = entry(
+                    &tx,
+                    project,
+                    author,
+                    key,
+                    if manager { m["epoch"].as_i64() } else { None },
+                    watch,
+                    req,
+                )? {
                     return Ok(ControlOutcome::plain(prior));
+                }
+                if generated
+                    .as_ref()
+                    .is_some_and(|g| g["receipt_only"] == true)
+                {
+                    return conflict("upgrade_required_use_project_assistant");
+                }
+                if watch {
+                    let issues = issue_candidates(&tx, &p, &b, &m, req)?;
+                    let gen = generated.as_ref().unwrap();
+                    if gen.get("reply").is_none() {
+                        if issues.is_empty() {
+                            return Ok(ControlOutcome::plain(json!({})));
+                        }
+                        return Ok(ControlOutcome::plain(
+                            json!({"issue_watch":true,"author":author,
+                            "instance":knowledge::uid(&tx,project)?,"version":b.version,"epoch":m["epoch"],
+                            "created_ms":p.created_ms,"context":{"author":author,"epoch":m["epoch"],
+                            "project":project,"issues":issues}}),
+                        ));
+                    }
+                    let reply = &gen["reply"];
+                    let op = &reply["operation"];
+                    let valid = match reply["choice"].as_str() {
+                        Some("wait") => op.is_null(),
+                        Some("repair") => issues.iter().any(|i| {
+                            *op == json!({"action":"issue.authorize",
+                            "id":i["id"],"round":i["round"],"serial":i["serial"]})
+                        }),
+                        _ => false,
+                    };
+                    if !valid || !gen["manager_version"].is_number() {
+                        return conflict("coordination_changed");
+                    }
                 }
                 let source = if refresh {
                     refresh_source(&tx, &p, req, &m)?
@@ -717,6 +838,26 @@ impl Store {
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
+
+    #[test]
+    fn watch_upgrade_skips_an_existing_snapshot_without_relaxing_client_replay() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(name TEXT PRIMARY KEY); INSERT INTO projects VALUES('p');",
+        )
+        .unwrap();
+        initialize(&db).unwrap();
+        let mut input = json!({"action":"advise","expected_instance":"u","expected_epoch":2,
+            "request_id":"watch","project":"p","text":"opaque"});
+        db.execute("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms)
+            VALUES('p','9',2,1,'watch',?,'{}','report',0)",[input.to_string()]).unwrap();
+        input.as_object_mut().unwrap().remove("text");
+        input["pending"] = json!([["i", 2]]);
+        let read = |epoch, watch| entry(&db, "p", "9", "watch", Some(epoch), watch, &input);
+        assert_eq!(read(2, true).unwrap(), Some(json!({"status":"recorded"})));
+        assert!(read(2, false).is_err());
+        assert!(read(3, true).is_err());
+    }
 
     #[test]
     fn v21_service_receipt_crosses_page_without_crossing_author_project_or_term() {

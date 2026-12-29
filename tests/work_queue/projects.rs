@@ -663,6 +663,82 @@ fn cycle_rejection_preserves_existing_locks_and_revocation_requires_human() {
 }
 
 #[test]
+fn manager_watch_binds_repair_to_pending_issue_grant_term_and_service_version() {
+    let (f, mut s) = setup();
+    automatic(&mut s, "b");
+    let link = grant(&mut s, "a", "b");
+    let issue = write(&mut s, "a", report(&link, json!([])));
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "9".into(),
+        name: "manager".into(),
+        token_hash: sha256_hex("9"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    let term = internal(
+        &mut s,
+        direct(
+            json!({"action":"appoint","agent":"9","projects":["a","b"],"epoch":0,
+        "watch":true,"level":3,"expires_ms":4102444800000_i64,
+        "delegation":{"provider":"b","relation":link,"category":"schema"}}),
+        ),
+    );
+    let view = internal(&mut s, direct(json!({"action":"coordination.list"})));
+    let project = view["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["project"] == "b")
+        .unwrap();
+    let req = json!({"action":"advise","request_id":"watch","project":"b","pending":project["pending"],
+        "expected_instance":project["instance"],"expected_epoch":term["epoch"]});
+    let check = |gen: Value| W::Director {
+        request: req.clone(),
+        generated: Some(gen),
+        device: None,
+    };
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(req.clone())))
+        .is_err());
+    let mut prepared = internal(&mut s, check(json!({"issue_watch":true})));
+    let candidate = &prepared["context"]["issues"][0];
+    assert_eq!(candidate["id"], issue["id"]);
+    assert_eq!(candidate.as_object().unwrap().len(), 5);
+    let version: i64 = f
+        .db()
+        .query_row(
+            "SELECT version FROM secretary_service WHERE slot=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    prepared["reply"] =
+        json!({"choice":"repair","summary":"repair","operation":command(&issue,"authorize")});
+    prepared["manager_version"] = json!(version + 1);
+    assert!(s
+        .execute_control(ControlCommand::Work(check(prepared.clone())))
+        .is_err());
+    prepared["manager_version"] = json!(version);
+    let mut forged = prepared.clone();
+    forged["reply"]["operation"]["serial"] = json!(-1);
+    assert!(s
+        .execute_control(ControlCommand::Work(check(forged)))
+        .is_err());
+    assert_eq!(list(&mut s, "b")["orders"], json!([]));
+    let result = internal(&mut s, check(prepared.clone()));
+    assert_eq!(result["status"], "delegated");
+    assert_eq!(internal(&mut s, check(prepared))["seq"], result["seq"]);
+    assert_eq!(list(&mut s, "b")["orders"].as_array().unwrap().len(), 1);
+    internal(
+        &mut s,
+        direct(json!({"action":"dismiss","epoch":term["epoch"]})),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(check(json!({"issue_watch":true}))))
+        .is_err());
+}
+
+#[test]
 fn delegated_repair_checks_each_issue_and_stops_after_revocation() {
     let (_f, mut s) = setup();
     automatic(&mut s, "b");

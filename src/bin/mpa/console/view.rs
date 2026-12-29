@@ -284,14 +284,6 @@ impl App {
                         tr("Fetch the next page.", "获取下一页记录。"),
                     ));
                 }
-                rows.push(Row::action(
-                    Op::Ask,
-                    tr("Codex · Charges may apply", "Codex · 可能收费"),
-                    tr(
-                        "Ask about project progress or blockers. Proposals require your approval.",
-                        "让秘书整理进展或阻塞项。秘书提案需你批准才会执行。",
-                    ),
-                ));
             }
         }
         rows
@@ -1107,7 +1099,6 @@ impl App {
                     Op::ApproveOrder | Op::ReleaseOrder => tr("Remove this task lock? Existing scheduling can start paid work.","解除此工单的限制？现有调度授权可能启动付费任务。"),
                     Op::Answer | Op::Rework => tr("Send this response? Work may resume and incur charges.","发送这条答复？可能恢复执行并计费。"),
                     Op::Stop => tr("Current tasks can finish.","当前任务仍会收尾。"),
-                    Op::Ask => tr("Codex receives project context, reports and questions. Charges may apply.","项目上下文、报告和请示将发送给 Codex，可能产生费用。"),
                     Op::Join(_) => tr("Use this signed-in client to set up a leader and a member?","使用此已登录的客户端组建团队？"),
                     Op::Add => tr("New or empty folders get an initial Git commit. Only committed files are imported.","新建或空目录会创建首次 Git 提交。已有仓库只导入已提交的文件。"),
                     Op::Approve => tr("Apply the reviewed operation? This can start billable work.","确认应用已核对的提案？可能触发付费执行。"),

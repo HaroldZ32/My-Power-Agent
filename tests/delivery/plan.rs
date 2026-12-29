@@ -332,23 +332,24 @@ async fn devices_can_page_work_events_without_private_delivery_data() {
     assert_eq!(count, expected);
     assert_eq!(admin.director(inbox).await.unwrap(), full);
 
-    // Replies to both administrators and devices enter the same proposal feed.
+    // A forged watch marker or a fresh legacy request cannot send even
+    // the public board to a host. Check this on both sides of the device grant.
+    let bin = p.ws.root.join("stub-bin");
     fs::write(
-        p.ws.root.join("stub-bin/codex"),
+        bin.join("codex"),
         r#"#!/usr/bin/env python3
-import json,sys
-board=json.load(sys.stdin)["context"]["context"]
-assert "deliveries" not in board and "delivery_plan" not in board["orders"][3]
-print(json.dumps({"summary":"checked","operation":None}))
+from pathlib import Path
+Path(__file__).with_name("unexpected-exec").touch()
 "#,
     )
     .unwrap();
     for (id, client) in [("admin", &admin), ("device", &device)] {
-        let answer = client
-            .director(json!({"action":"ask","project":"snap",
-            "text":"progress","request_id":id}))
+        let error = client
+            .director(json!({"action":"ask","project":"snap","issue_watch":true,
+            "text":id,"request_id":id}))
             .await
-            .unwrap();
-        assert_eq!(answer["reply"]["summary"], "checked");
+            .unwrap_err();
+        assert_eq!(error, "HTTP 409: upgrade_required_use_project_assistant");
     }
+    assert!(!bin.join("unexpected-exec").exists());
 }
