@@ -1,4 +1,8 @@
-"""Call whoami inside one real CLI using an isolated local roster. No model turns."""
+"""Check a real host's channel catalog and call whoami. No model or login.
+
+--role selects the MCP launch profile under test. The disposable account
+remains a normal roster identity without a work seat or service grant.
+"""
 import argparse
 import asyncio
 from contextlib import asynccontextmanager, suppress
@@ -15,7 +19,29 @@ import time
 
 HERE = Path(__file__).resolve().parent
 SERVER = "agent_channel"
-TOOL = "mcp__agent_channel__whoami"
+PREFIX = "mcp__agent_channel__"
+TOOL = PREFIX + "whoami"
+
+# The test contract is intentionally independent of Rust's generated list.
+# Counts alone would accept a missing tool swapped for an unauthorized one.
+PERSONAL = {"whoami", "chat_lookup", "chat_question"}
+DISPATCH = PERSONAL | {"chat_goal", "chat_order"}
+DIRECT = DISPATCH | {"chat_coordination", "chat_meeting", "chat_staffing"}
+SECRETARY = DIRECT | {
+    "chat_follow", "chat_inquiry", "chat_message", "chat_assignment",
+    "chat_person", "chat_model_config", "chat_group", "chat_import",
+    "chat_project", "chat_delivery", "chat_briefing", "chat_governance",
+}
+CATALOGS = {
+    "delegated_manager": {"whoami", "chat_lookup", "manager_submit"},
+    "direct_manager": DIRECT,
+    "personal": PERSONAL,
+    "personal_dispatch": DISPATCH,
+    "personal_secretary": SECRETARY,
+    "meeting": {"whoami"},
+}
+ORDINARY = ("channel", "member", "leader")
+RESIDENT_ONLY = {"requirement_meeting_get", "requirement_meeting_submit"}
 
 
 class CheckFailed(Exception):
@@ -25,6 +51,31 @@ class CheckFailed(Exception):
 def require(ok, reason):
     if not ok:
         raise CheckFailed(reason)
+
+
+def tool_names(names):
+    require(isinstance(names, (list, dict)) and names, "empty tool directory")
+    require(all(isinstance(n, str) and re.fullmatch(r"[a-z][a-z_0-9]{0,63}", n)
+                for n in names), "invalid tool name")
+    require(len(names) == len(set(names)), "duplicate channel tool")
+    return set(names)
+
+
+def check_catalog(role, names):
+    require("whoami" in names, "missing whoami")
+    # No test account holds a frozen resident seat, even if the launch
+    # profile is member or leader. Discovery must consult the mailbox.
+    require(not names.intersection(RESIDENT_ONLY), "unassigned account has meeting tools")
+    if role in ORDINARY:
+        require("project_plan" in names, "missing ordinary channel tools")
+        require("manager_submit" not in names and
+                not any(n.startswith(("chat_", "secretary_")) for n in names),
+                "service tools exposed to ordinary account")
+    else:
+        expected = CATALOGS[role]
+        require(names == expected,
+                f"role directory mismatch ({len(expected - names)} missing, "
+                f"{len(names - expected)} unexpected)")
 
 
 def executable(value):
@@ -99,6 +150,7 @@ async def rpc(proc, method, params, *, notify=False):
 async def codex(home, args, settings):
     config = home / ".codex"
     config.mkdir()
+    environment = "\n".join(f"{key} = {json.dumps(value)}" for key, value in settings.items())
     # No provider is running here. There is no turn/start or response emulator.
     (config / "config.toml").write_text(f'''model_provider = "v27"
 model = "gpt-5.4"
@@ -116,8 +168,7 @@ command = {json.dumps(args.channel, ensure_ascii=False)}
 args = ["mcp"]
 enabled = true
 [mcp_servers.agent_channel.env]
-AGENT_CHANNEL_STATE_DIR = "{settings['AGENT_CHANNEL_STATE_DIR']}"
-AGENT_CHANNEL_CREDENTIALS_FILE = "{settings['AGENT_CHANNEL_CREDENTIALS_FILE']}"
+{environment}
 ''')
     async with process(home, [args.host, "app-server"]) as proc:
         await rpc(proc, "initialize", dict(clientInfo=dict(name="v27", version="1"),
@@ -133,7 +184,7 @@ AGENT_CHANNEL_CREDENTIALS_FILE = "{settings['AGENT_CHANNEL_CREDENTIALS_FILE']}"
             threadId=thread, server=SERVER, tool="whoami", arguments={}))
         require(not result.get("isError"), "Codex tool rejected")
         body = json.loads(next(v["text"] for v in result["content"] if v["type"] == "text"))
-        return len(tools), body
+        return tool_names(tools), body
 
 
 async def extension_result(proc):
@@ -143,7 +194,10 @@ async def extension_result(proc):
         if line.startswith(b"V27 "):
             proof = json.loads(line[4:])
             require(proof.get("name") == TOOL, "active whoami missing or rejected")
-            return proof["count"], proof
+            tools = proof.get("tools")
+            require(isinstance(tools, list) and all(isinstance(n, str) and n.startswith(PREFIX)
+                                                     for n in tools), "invalid channel tool list")
+            return tool_names([n.removeprefix(PREFIX) for n in tools]), proof
 
 
 async def dsh(home, args, settings):
@@ -151,7 +205,12 @@ async def dsh(home, args, settings):
     # Add an observer to a temporary overlay without editing a profile.
     probe = (HERE / "v27/dsh.mjs").as_uri()
     patch = home / "overlay.yml"
-    patch.write_text(source.read_text() + f"\n    - id: v27-check\n      name: '{probe}'\n")
+    overlay = source.read_text()
+    for key in ("MPA_PROJECT_ROLE", "MPA_CHAT_PROTOCOL"):
+        if key in settings:
+            overlay = overlay.replace("        env:\n",
+                                      f"        env:\n          {key}: '{settings[key]}'\n", 1)
+    patch.write_text(overlay + f"\n    - id: v27-check\n      name: '{probe}'\n")
     env = dict(settings, AGENT_CHANNEL_BIN=args.channel)
     async with process(home, [args.host, "--profile", "acp", "--patch", patch], env) as proc:
         return await extension_result(proc)
@@ -167,9 +226,9 @@ async def pi(home, args, settings):
     require(not listing["errors"] and "whoami" in tools, "Pi discovery failed")
     probe = HERE / "v27/pi.mjs"
     async with process(home, [args.host, "--mode", "rpc", "--no-session", "-e", probe]) as proc:
-        count, result = await extension_result(proc)
-        require(count == len(tools), "Pi tool counts differ between discovery and session")
-        return count, result
+        active, result = await extension_result(proc)
+        require(active == tool_names(tools), "Pi tool names differ between discovery and session")
+        return active, result
 
 
 async def agy(home, args, settings):
@@ -202,20 +261,29 @@ async def check(args, report):
         (home / "credential").write_text(json.dumps(dict(agent_id=agent, token=token)))
         settings = dict(AGENT_CHANNEL_STATE_DIR=str(home / "s"),
                         AGENT_CHANNEL_CREDENTIALS_FILE=str(home / "credential"))
+        if args.role != "channel":
+            settings["MPA_PROJECT_ROLE"] = args.role
+        if args.role in CATALOGS and args.role != "meeting":
+            settings["MPA_CHAT_PROTOCOL"] = "2"
+            report["chat_protocol"] = 2
         daemon = [args.channel, "--state-dir", home / "s", "serve", "--roster", home / "roster",
                   "--memory-dir", home / "mem", "--data-dir", home / "data"]
         async with process(home, daemon) as proc:
             ready = await asyncio.wait_for(proc.stderr.readline(), 5)
             require(ready.startswith(b"Listening"), "temporary daemon did not start")
-            count, reply = await PROBES[args.kind](home, args, settings)
-            require(count > 0 and reply.get("ok") is True and reply.get("agent_id") == agent,
+            names, reply = await PROBES[args.kind](home, args, settings)
+            require(reply.get("ok") is True and reply.get("agent_id") == agent,
                     "authenticated identity did not match")
-            report.update(tools=count, whoami_match=True)
+            report.update(tools=len(names), whoami_match=True, catalog_match=False)
+            check_catalog(args.role, names)
+            report.update(catalog_match=True, tool_names=sorted(names))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=PROBES)
+    parser.add_argument("--role", choices=(*ORDINARY, *CATALOGS), default="channel",
+                        help="MCP launch profile to verify with disposable channel credentials")
     parser.add_argument("--host", type=executable, required=True)
     parser.add_argument("--channel", type=executable, required=True)
     parser.add_argument("--node", type=executable)
@@ -226,7 +294,7 @@ def main():
     start = time.monotonic()
     with open(args.channel, "rb") as channel:
         digest = hashlib.file_digest(channel, "sha256").hexdigest()
-    report = dict(host=args.kind, channel_sha256=digest, started=datetime.now(timezone.utc).isoformat())
+    report = dict(host=args.kind, role=args.role, channel_sha256=digest, started=datetime.now(timezone.utc).isoformat())
     try:
         asyncio.run(asyncio.wait_for(check(args, report), 25))
     except CheckFailed as error:
@@ -235,7 +303,7 @@ def main():
         report["error"] = type(error).__name__
     report["elapsed_s"] = round(time.monotonic() - start, 2)
     print(json.dumps(report))
-    return 0 if report.get("whoami_match") else 1
+    return 0 if report.get("whoami_match") and report.get("catalog_match") else 1
 
 
 if __name__ == "__main__":
