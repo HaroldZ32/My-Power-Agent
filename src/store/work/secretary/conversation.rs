@@ -583,8 +583,11 @@ impl Store {
                 {
                     names.push("briefing.read.v1");
                 }
+                // Match the board's two meeting modes. Resident membership
+                // exists independently of the first persisted work board.
                 if meeting_read && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled')=1)",
+                    "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=?1 AND json_extract(body,'$.enabled')=1)
+                         OR EXISTS(SELECT 1 FROM project_members WHERE project_name=?1)",
                     [project.as_deref()], |r| r.get::<_,bool>(0),
                 )? {
                     names.extend(["meetings.v1","meetings.events.v1","meetings.search.v1","meetings.receipts.v1"]);

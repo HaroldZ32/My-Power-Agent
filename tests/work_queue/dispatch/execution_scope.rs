@@ -244,3 +244,133 @@ fn v10_managed_batches_keep_exclusions_and_stop_on_an_empty_project_grant() {
         .unwrap();
     assert!(next(&mut s).is_null());
 }
+
+#[test]
+fn v09_resident_hub_is_scoped_before_an_unassigned_member_first_claims() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let peer = |s: &mut Store| {
+        internal(
+            s,
+            W::ResidentScope {
+                project: "demo".into(),
+                agent: "3".into(),
+            },
+        )
+    };
+    // Independent resident Git remains available without an issued assignment.
+    assert!(peer(&mut s).is_null());
+    let (_root, _child, _attempt) = planned(&mut s, &f);
+    assert_eq!(
+        count(&f, "SELECT count(*) FROM order_attempts WHERE owner='3'"),
+        0
+    );
+    assert_eq!(peer(&mut s)["order"]["write_paths"], json!([]));
+    assert_eq!(current(&mut s)["order"]["write_paths"], json!(["src"]));
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(peer(&mut s)["order"]["write_paths"], json!([]));
+    assert!(s
+        .execute_control(ControlCommand::Work(W::ResidentScope {
+            project: "demo".into(),
+            agent: "4".into()
+        }))
+        .is_err());
+}
+
+#[test]
+fn v10_resident_read_only_root_denies_peer_publication_before_any_claim() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    assert!(current(&mut s).is_null());
+    let mut request = goal();
+    request["work_kind"] = json!("read_only");
+    write(&mut s, "demo", request);
+    assert_eq!(count(&f, "SELECT count(*) FROM order_attempts"), 0);
+    let scope = current(&mut s);
+    assert_eq!(scope["order"]["write_paths"], json!([]));
+    assert!(!scope["owner"].is_string());
+}
+
+#[test]
+fn v10_resident_local_only_stops_new_push_requests_and_old_grants() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let grant = |project: &str, operation: &str| ControlCommand::CreateGitGrant {
+        id: mint_random_hex(10).unwrap(),
+        project_name: project.into(),
+        scope: "once".into(),
+        branch: None,
+        operation: operation.into(),
+        question_id: None,
+    };
+    let ask = || json!({"op":"ask_human","kind":"git_push","prompt":mint_random_hex(8).unwrap()});
+    let prior = s.execute("1", &ask()).unwrap().0;
+    s.execute_control(grant("demo", "all")).unwrap();
+    let check = json!({"op":"mpa_git_check","operation":"push_remote"});
+    assert_eq!(s.execute("1", &check).unwrap().0["allowed"], true);
+    let id = issue(&mut s, "demo");
+    bind(&f, "demo", &id, false);
+    drop(s);
+    let mut s = f.open();
+    let push = json!({"op":"mpa_git_request","operation":"push_remote","branch":"agent-1"});
+    assert_eq!(
+        s.execute("2", &push).unwrap_err().code(),
+        "only_leader_can_ask_human"
+    );
+    let before = count(&f, "SELECT count(*) FROM submissions");
+    for request in [
+        ask(),
+        push,
+        check,
+        json!({"op":"mpa_git_consume","operation":"push_remote"}),
+        json!({"op":"mpa_git_consume","operation":"all"}),
+    ] {
+        assert_eq!(
+            s.execute("1", &request).unwrap_err().code(),
+            "local_delivery_only"
+        );
+    }
+    assert_eq!(count(&f, "SELECT count(*) FROM submissions"), before);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM human_questions WHERE kind='git_push'"
+        ),
+        1
+    );
+    for operation in ["all", "push_remote"] {
+        assert!(
+            matches!(s.execute_control(grant("demo",operation)),Err(e) if e.code()=="local_delivery_only")
+        );
+    }
+    let answer = ControlCommand::AnswerQuestion {
+        project_name: "demo".into(),
+        expected_instance: None,
+        question_id: prior["question_id"].as_str().unwrap().into(),
+        answer_text: mint_random_hex(8).unwrap(),
+        grant_git_once: Some(("push_remote".into(), None)),
+        grant_git_branch: None,
+    };
+    assert!(matches!(s.execute_control(answer),Err(e) if e.code()=="local_delivery_only"));
+    assert_eq!(count(&f, "SELECT count(*) FROM git_grants WHERE used=0"), 1);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM human_questions WHERE status='pending'"
+        ),
+        1
+    );
+    // The project still permits local integration and the restriction does
+    // not leak into independent instances.
+    let local = json!({"op":"mpa_git_request","operation":"merge_to_origin","branch":"agent-1"});
+    assert_eq!(s.execute("1", &local).unwrap().0["status"], "pending");
+    s.execute_control(grant("demo", "merge_to_origin")).unwrap();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "other".into(),
+        location: "/other".into(),
+        hub_git_path: "/other/hub.git".into(),
+    })
+    .unwrap();
+    s.execute_control(grant("other", "push_remote")).unwrap();
+}
