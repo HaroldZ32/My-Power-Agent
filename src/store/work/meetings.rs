@@ -10,12 +10,13 @@ mod execution;
 mod questions;
 mod receipt;
 mod roster;
+pub(super) use agenda::migrate;
 pub(super) use execution::{active, candidate, claim, deadline, expire, finish, recover, stage};
 pub(super) use roster::{manager_changed, reconcile};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "requirement_meetings")? {
-        return agenda::migrate(db);
+        return Ok(());
     }
     let tx = db.transaction()?;
     tx.execute_batch(include_str!("meetings/schema.sql"))?;
