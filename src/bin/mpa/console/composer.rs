@@ -815,9 +815,17 @@ mod tests {
             tab: Tab::Conversation,
             ..App::default()
         };
-        app.room.status = json!({"capabilities":["personal.chat.v1"]});
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2"]});
         app.personal.model = json!({"harness":"pi","model":"fixture"});
         app
+    }
+
+    #[test]
+    fn dispatch_v2_requires_capability_before_sending_to_an_older_daemon() {
+        let mut app = home();
+        assert!(app.personal_block(personal::Operation::Send).is_none());
+        app.room.status = json!({"capabilities":["personal.chat.v1"]});
+        assert!(app.personal_block(personal::Operation::Send).is_some());
     }
 
     #[test]
@@ -978,7 +986,7 @@ mod tests {
             tab: Tab::Conversation,
             ..Default::default()
         };
-        app.room.status = json!({"capabilities":["personal.chat.v1","personal.budget.v1"]});
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2","personal.budget.v1"]});
         app.personal.model = json!({"harness":"pi","model":"fixture"});
         press(&mut app, Char('/'));
         app.paste("budget");
@@ -1084,7 +1092,7 @@ mod tests {
             app.room.status = json!({"capabilities":["conversation.v1"]});
             press(&mut app, Enter);
             assert!(app.dialog.is_none() && !app.notice.is_empty());
-            app.room.status = json!({"capabilities":["personal.chat.v1"]});
+            app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2"]});
             press(&mut app, Enter);
             assert_eq!(app.composer.draft.editor.text, value);
             assert!(app.dialog.is_none() && !app.notice.is_empty());

@@ -67,14 +67,8 @@ pub(super) struct Thread {
     transfer_review: Option<Value>,
 }
 
-// Keep the choice explicit until the four-host delivery gate is complete.
-// An ambiguous send retains its protocol together with its request ID.
-pub(super) fn dispatch_v2() -> bool {
-    std::env::var("MPA_DISPATCH_PROTOCOL").as_deref() == Ok("2")
-}
-
 impl Thread {
-    fn outgoing(&self, value: &str, v2: bool, sources: &[String]) -> Result<Value> {
+    fn outgoing(&self, value: &str, sources: &[String]) -> Result<Value> {
         let local = (!sources.is_empty()).then(|| json!(sources));
         if let Some(old) = self
             .retry
@@ -83,14 +77,11 @@ impl Thread {
         {
             return Ok(old.clone());
         }
-        let mut req = json!({"action":"personal.send","to":self.peer["address"],
+        let mut req = json!({"action":"personal.send","dispatch_protocol":2,"to":self.peer["address"],
             "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,
             "text":value,"fingerprint":self.model["fingerprint"]});
         if let Some(local) = local {
             req["local_sources"] = local;
-        }
-        if v2 {
-            req["dispatch_protocol"] = json!(2);
         }
         Ok(req)
     }
@@ -705,11 +696,9 @@ impl App {
             }
             Operation::Send => {
                 let id = self.personal.identity().to_owned();
-                let req = self.personal.outgoing(
-                    value,
-                    dispatch_v2(),
-                    &self.composer.draft.local_sources,
-                )?;
+                let req = self
+                    .personal
+                    .outgoing(value, &self.composer.draft.local_sources)?;
                 self.personal.retry.insert(id.clone(), req.clone());
                 let result = match client.secretary(req).await {
                     Ok(result) => result,
@@ -735,7 +724,7 @@ impl App {
 
     pub(super) fn personal_block(&self, op: Operation) -> Option<&'static str> {
         let capability = match op {
-            Operation::Send => "personal.chat.v1",
+            Operation::Send => "personal.dispatch.v2",
             Operation::Contacts | Operation::Profiles | Operation::Defaults => {
                 "personal.contacts.v1"
             }
@@ -896,20 +885,22 @@ mod progress_tests {
             ..Thread::default()
         };
         let raw = mint_random_hex(16).unwrap();
-        let req = thread.outgoing(&raw, true, &[]).unwrap();
+        let req = thread.outgoing(&raw, &[]).unwrap();
         assert_eq!(req["dispatch_protocol"], 2);
         thread.retry.insert("p".into(), req.clone());
-        assert_eq!(thread.outgoing(&raw, false, &[]).unwrap(), req);
-        let source = thread
-            .outgoing(&raw, true, &["/private/path".into()])
-            .unwrap();
+        assert_eq!(thread.outgoing(&raw, &[]).unwrap(), req);
+        // A lost reply belongs to the request originally sent. Resending
+        // with a new protocol could create work the user never approved.
+        let mut legacy = req.clone();
+        legacy.as_object_mut().unwrap().remove("dispatch_protocol");
+        thread.retry.insert("p".into(), legacy.clone());
+        assert_eq!(thread.outgoing(&raw, &[]).unwrap(), legacy);
+        let source = thread.outgoing(&raw, &["/private/path".into()]).unwrap();
         assert_eq!(source["text"], raw);
         assert_eq!(source["local_sources"], json!(["/private/path"]));
         assert_ne!(source["request_id"], req["request_id"]);
-        let new = thread
-            .outgoing(&mint_random_hex(16).unwrap(), false, &[])
-            .unwrap();
-        assert!(new.get("dispatch_protocol").is_none());
+        let new = thread.outgoing(&mint_random_hex(16).unwrap(), &[]).unwrap();
+        assert_eq!(new["dispatch_protocol"], 2);
         assert_ne!(new["request_id"], req["request_id"]);
     }
 
