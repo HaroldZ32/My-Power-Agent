@@ -499,6 +499,31 @@ impl App {
         Some(summary)
     }
 
+    /// A previous result is evidence only. Never install it as the current
+    /// editable draft, a selected candidate, or authority to apply a change.
+    pub(super) async fn draft_receipt(&mut self, client: &AdminClient, key: &str) -> Result<()> {
+        let instance = self.data["board"]["instance"]
+            .as_str()
+            .ok_or("stale_project_instance")?;
+        let reply = client
+            .secretary(json!({"action":"draft","step":"receipt",
+            "request_id":key,"project":self.project,"expected_instance":instance}))
+            .await?;
+        // Old records omit the key in the body. Lookup is restricted to
+        // (instance, owner, key) and any embedded scope must also agree.
+        if reply["instance"] != instance
+            || reply.get("project").is_some_and(|v| v != &self.project)
+            || reply.get("request_id").is_some_and(|v| v != key)
+        {
+            return Err("stale_draft_receipt".into());
+        }
+        self.dialog = Some(Dialog::Receipt(format!(
+            "{}\n{reply:#}",
+            view::visible(key)
+        )));
+        Ok(())
+    }
+
     pub(super) async fn proposal_action(
         &mut self,
         client: &AdminClient,
@@ -758,4 +783,68 @@ fn team_effort_proposals_only_report_applied_assignments() {
             assert!(body.contains(tr("after this run", "在途结束后")));
         }
     }
+}
+
+#[tokio::test]
+async fn draft_lookup_sends_only_the_scoped_number_and_cannot_replace_a_current_review() {
+    use axum::{routing::post, Json, Router};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("draft.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/api/v1/secretary",
+        post(move |Json(req): Json<Value>| {
+            tx.send(req.clone()).unwrap();
+            async move {
+                let mut reply = json!({"ok":true,"status":"review","project":"p","instance":"i",
+                "request_id":req["request_id"],"draft_id":"past","review_id":"prior"});
+                if let Some(field @ ("request_id" | "instance" | "project")) =
+                    req["request_id"].as_str()
+                {
+                    reply[field] = json!("other");
+                } else if req["request_id"] == "legacy" {
+                    reply.as_object_mut().unwrap().remove("request_id");
+                }
+                Json(reply)
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = AdminClient::connect_unix(path);
+    let mut app = App {
+        project: "p".into(),
+        data: json!({"board":{"instance":"i"},"proposal":{"draft_id":"current"}}),
+        ..App::default()
+    };
+    let local = mint_random_hex(16).unwrap();
+    app.composer.draft.editor.insert(&local);
+    for key in ["legacy", "original", "request_id", "instance", "project"] {
+        app.dialog = None;
+        app.begin(Op::DraftReceipt);
+        app.paste(key);
+        let Some((Op::DraftReceipt, value)) = app.key(KeyEvent::from(KeyCode::Enter)) else {
+            panic!("draft number required");
+        };
+        let outcome = app.draft_receipt(&client, &value).await;
+        assert_eq!(
+            seen.try_recv().unwrap(),
+            json!({"action":"draft","step":"receipt",
+            "project":"p","expected_instance":"i","request_id":key})
+        );
+        if matches!(key, "legacy" | "original") {
+            outcome.unwrap();
+            assert!(matches!(app.dialog,Some(Dialog::Receipt(ref text)) if text.contains("past")));
+        } else {
+            assert_eq!(outcome.unwrap_err(), "stale_draft_receipt");
+            assert!(app.dialog.is_none());
+        }
+        assert_eq!(app.data["proposal"]["draft_id"], "current");
+        assert_eq!(app.composer.draft.editor.text, local);
+        assert!(
+            app.composer.pending_proposal.is_none() && app.composer.reviewed_proposal.is_none()
+        );
+    }
+    assert!(seen.try_recv().is_err());
+    task.abort();
 }

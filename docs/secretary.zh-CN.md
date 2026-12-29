@@ -150,6 +150,8 @@ mpa_project secretary '{"action":"intake","step":"list"}'
 
 本机管理端用 `POST /api/v1/secretary` 查询 `status`，检查 `capabilities` 中的 `secretary.drafts.controls.v2`、`secretary.drafts.v1`、`secretary.drafts.read.v1`、`secretary.drafts.preview.v1` 和 `secretary.drafts.apply.v1`。同一工程实例下，用户 0 的各个本机终端共用一份当前草案。使用 `action=draft`，始终提交 `project` 和 `expected_instance`。先用 `step=current` 查当前状态。初次 `edit` 传展示原文 `text`、结构化约束 `intent` 和新 `request_id`，续办还需原 `draft_id` 和 `revision`。只含原文的旧请求仅支持匹配已有回执。返回 `choose` 时用 `step=pick`、所选条目的 `candidate_ref` 和当前草案编号、修订、新请求号选择候选。过期时先取回当前草案。只有 `review` 能用 `step=apply` 加相同草案编号、修订、`review_id` 和新请求号提交。客户端不能传入 `plan`、授权或身份凭据。丢失回包时先用 `step=receipt` 和原请求号查回执。办理成功后返回的 `receipt_id` 就是这次 `apply` 的 `request_id`。旧记录只显示内部步骤编号时，仍需使用原草案提交请求号查回。服务拒绝同号异参、旧版本和已变更的任职。刷新后返回的 `changes` 逐项列出 `field`、`old`、`new`，涉及某人时还会附上 `agent`。配对端没有本机草案接口。
 
+要查本机人事草案的历史回执，在原项目的工作台选择 `/draft-receipt`，输入原请求号。查看回执不会替换当前草案、恢复审批或重新发送原文。
+
 旧的 `secretary.interpret.v1` 已退役。`action=draft` 的 `step=interpret` 返回 `use_project_assistant_v2`。旧客户端仍可在原项目实例用已有请求号执行 `recover_interpretation` 或 `interrupt`，无需重发正文。
 
 ## 选择项目团队

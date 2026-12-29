@@ -33,11 +33,6 @@ pub(super) struct Room {
 }
 
 impl Room {
-    pub(super) fn forget_request(&mut self, key: &Value) {
-        if self.retry.as_ref().is_some_and(|(_, k)| key == k.as_str()) {
-            self.retry = None;
-        }
-    }
     pub(super) fn forget_review(&mut self) {
         self.reviewed_action = None;
         self.review = None;
@@ -623,9 +618,11 @@ impl App {
     }
 
     fn make_request(&mut self, action: Action, value: &str) -> Result<Value> {
-        self.scoped_request(action, value, false)
-    }
-    fn scoped_request(&mut self, action: Action, value: &str, dialogue: bool) -> Result<Value> {
+        if action.hosted() && self.composer.draft.action() == action {
+            // A menu selection must still identify a current seat. It never
+            // grants project access or becomes a selector in a chat request.
+            self.composer.draft.mention(&self.data["board"])?;
+        }
         use Action::*;
         let selected = self.selected_source();
         let mut req = match action {
@@ -706,15 +703,6 @@ impl App {
         {
             req["team_read"] = json!(true);
         }
-        if dialogue {
-            if action != ModelChat
-                || req["team_read"] != true
-                || !self.capability("secretary.dialogue.v1")
-            {
-                return Err("project_dialogue_unavailable".into());
-            }
-            req["project_read"] = json!(true);
-        }
         if !matches!(action, Decide(_) | Pair(_) | Revoke) {
             if !matches!(&self.room.retry,Some((prior,_)) if *prior==req) {
                 self.room.retry =
@@ -759,7 +747,6 @@ impl App {
         action: Action,
         value: String,
         terminal: &mut ConsoleTerminal,
-        dialogue: bool,
     ) -> Result<()> {
         use Action::*;
         let mut notice = format!("✓  {}", action.label());
@@ -783,7 +770,7 @@ impl App {
                 self.update_service(client, action, &value).await?;
             }
             _ => {
-                let request = self.scoped_request(action, &value, dialogue)?;
+                let request = self.make_request(action, &value)?;
                 let response = if action.hosted() {
                     self.pointer.check_interrupt()?;
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
@@ -801,11 +788,7 @@ impl App {
                     .await
                     .ok()
                     .and_then(std::result::Result::ok);
-                    if dialogue {
-                        self.reserve_dialogue(&request)?;
-                    } else {
-                        self.pointer.check_interrupt()?;
-                    }
+                    self.pointer.check_interrupt()?;
                     let interrupt = self.pointer.interrupt.clone();
                     model_reply(client, request, stream, interrupt, |chunk| {
                         if self.composer.live.len().saturating_add(chunk.len()) <= 32768 {
@@ -819,12 +802,7 @@ impl App {
                     client.conversation(request).await?
                 };
                 self.room.retry = None;
-                if dialogue {
-                    self.remember_suggestions(&response);
-                    self.composer.draft.sent(Action::Write, &value);
-                } else {
-                    self.composer.draft.sent(action, &value);
-                }
+                self.composer.draft.sent(action, &value);
                 if let Some(token) = response["token"].as_str() {
                     secret = Some(format!(
                         "{} · {value}\n{}\n\n{token}",

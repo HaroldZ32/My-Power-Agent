@@ -1,55 +1,32 @@
+//! Structured draft edits and compatibility with old, already persisted receipts.
 use super::*;
 
-fn setup_call() -> (Fixture, Store, Value, Value) {
-    let (fixture, mut s, q) = setup();
+fn retired(q: &Value) -> Value {
+    let mut request = control(q, &Value::Null, "cost", "interpret");
+    request["text"] = json!(mint_random_hex(12).unwrap());
+    request["permit"] = json!("utterance_only");
+    request["expected_policy_version"] = json!(1);
+    request
+}
+
+#[test]
+fn retired_interpretation_cannot_dispatch_or_consume_output_in_any_phase() {
+    let (f, mut s, q) = setup();
     internal(
         &mut s,
         delegation(json!({"action":"profile","version":0,"role":"secretary",
             "profile":{"harness":"pi","model":"review"}})),
     );
-    let mut input = control(&q, &Value::Null, "cost", "interpret");
-    input["text"] = json!("opaque");
-    input["permit"] = json!("utterance_only");
-    input["expected_policy_version"] = json!(1);
-    (fixture, s, q, input)
-}
-
-fn finish(s: &mut Store, request: &Value, answer: Value) -> Value {
-    internal(
-        s,
-        W::Secretary {
-            request: json!({"action":"staffing","input":request,
-        "phase":"finish","answer": answer.to_string(),"installed":["codex","pi"]}),
-        },
-    )
-}
-
-#[test]
-fn interpretation_checks_scope_and_size_without_classifying_the_payload() {
-    let (_fixture, mut s, _, mut input) = setup_call();
-    for raw in [" ".into(), "a".repeat(1025)] {
-        input["text"] = json!(raw);
-        assert!(staff(&mut s, input.clone()).is_err());
+    let input = retired(&q);
+    let before = staff(&mut s, q.clone()).unwrap();
+    assert!(staff(&mut s, input.clone()).is_err());
+    for phase in ["reserve", "check", "finish"] {
+        let outcome = s.execute_control(ControlCommand::Work(W::Secretary {
+            request: json!({"action":"staffing","input":input,"phase":phase,
+                "answer":json!({"action":"add","count":1}).to_string(),"installed":["codex","pi"]}),
+        }));
+        assert!(outcome.is_err());
     }
-    for (i, raw) in ["2", "!opaque/path", "data\nopaque", "a,b?"]
-        .iter()
-        .enumerate()
-    {
-        input["text"] = json!(raw);
-        input["request_id"] = json!(format!("key-{i}"));
-        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
-        let result = finish(&mut s, &input, json!({"action":"add","count":1}));
-        assert_eq!(result["original"], *raw);
-        assert_eq!(result["intent"]["count"], 1);
-        let mut cancel = control(&input, &result, &format!("cancel-{i}"), "cancel");
-        cancel["expected_instance"] = input["expected_instance"].clone();
-        staff(&mut s, cancel).unwrap();
-    }
-}
-
-#[test]
-fn consent_and_exact_revision_precede_dispatch_and_replay_never_calls_again() {
-    let (fixture, mut s, q, input) = setup_call();
     for field in [
         "permit",
         "expected_instance",
@@ -60,95 +37,155 @@ fn consent_and_exact_revision_precede_dispatch_and_replay_never_calls_again() {
         invalid.as_object_mut().unwrap().remove(field);
         assert!(staff(&mut s, invalid).is_err(), "{field}");
     }
-    let mut blocked = input.clone();
-    blocked["permit"] = json!("not_authorized");
-    assert!(staff(&mut s, blocked).is_err());
-    let ticket = staff(&mut s, input.clone()).unwrap();
-    assert_eq!(ticket["dispatch"], true);
-    assert!(ticket.get("policy").is_none());
-    let retry = staff(&mut s, input.clone()).unwrap();
-    assert_eq!(retry["status"], "unknown");
-    assert!(retry.get("dispatch").is_none());
-    let mut conflict = input.clone();
-    conflict["text"] = json!("other-payload");
-    assert!(staff(&mut s, conflict).is_err());
-    let draft = finish(&mut s, &input, json!({"action":"add","count":1}));
-    assert_eq!(draft["reason"], "missing_leader");
-    assert_eq!(draft["intent"]["count"], 1);
-    assert_eq!(draft["original"], input["text"]);
-    assert_eq!(draft["origin"], "interpreted");
+    assert_eq!(staff(&mut s, q).unwrap(), before);
+    for table in ["secretary_draft_receipts", "secretary_drafts"] {
+        let count: i64 = f
+            .db()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
+fn draft_descriptions_are_opaque_and_replay_is_bound_to_the_exact_edit() {
+    let (f, mut s, q) = setup();
+    for raw in [" ".into(), "a".repeat(4097)] {
+        let mut invalid = turn(&q, &Value::Null, "bad-size", json!({"count":1}));
+        invalid["text"] = json!(raw);
+        assert!(staff(&mut s, invalid).is_err());
+    }
+    for (i, raw) in ["2", "!opaque/path", "data\nopaque", "a,b?"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut input = turn(&q, &Value::Null, &format!("key-{i}"), json!({"count":1}));
+        input["text"] = json!(raw);
+        let draft = staff(&mut s, input.clone()).unwrap();
+        assert_eq!(draft["original"], raw);
+        assert_eq!(draft["intent"]["count"], 1);
+        assert_eq!(draft["reason"], "missing_leader");
+        assert!(draft.get("dispatch").is_none() && draft.get("policy").is_none());
+        let mut conflict = input.clone();
+        conflict["text"] = json!(mint_random_hex(12).unwrap());
+        assert!(staff(&mut s, conflict).is_err());
+        drop(s);
+        s = f.open();
+        assert_eq!(staff(&mut s, input).unwrap(), draft);
+        let cancel = control(&q, &draft, &format!("cancel-{i}"), "cancel");
+        staff(&mut s, cancel).unwrap();
+    }
     assert_eq!(staff(&mut s, q).unwrap()["team"], json!([]));
-    drop(s);
-    let mut s = fixture.open();
-    assert_eq!(staff(&mut s, input).unwrap(), draft);
 }
 
 #[test]
-fn stale_late_cancelled_or_untrusted_output_creates_no_proposal() {
+fn invalid_constraints_cannot_authorize_a_change_or_choose_a_review() {
+    let (_fixture, mut s, q) = setup();
+    let before = staff(&mut s, q.clone()).unwrap();
     for bad in [
-        json!({"action":"add","count":0}),
-        json!({"action":"add","count":-1}),
-        json!({"action":"add","request_id":"special","review_id":"permission"}),
-        json!({"action":"add","agent_id":"1"}),
+        Value::Null,
+        json!({}),
+        json!({"count":0}),
+        json!({"count":-1}),
+        json!({"action":"pick","candidate_ref":"x"}),
+        json!({"action":"apply","review_id":"x"}),
+        json!({"count":1,"request_id":"special","review_id":"permission"}),
+        json!({"count":1,"negative":true}),
+        json!({"create":true,"agent_id":"1"}),
+        json!({"agent_id":"other"}),
+        json!({"agent_id":"1","name":"1"}),
+        json!({"change":true,"shortage":true}),
         json!({"action":"team","leader":"2","add":[{"agent":"3"}]}),
-        json!({"action":"add","model":"$(id)"}),
+        json!({"model":"$(id)"}),
+        json!({"harness":"other"}),
+        json!({"name":"A","names":["A"]}),
         json!({"action":"execute","command":"ignored"}),
-        json!({"action":"add","negative":true}),
     ] {
-        let (_f, mut s, q, input) = setup_call();
-        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
-        let answer = finish(&mut s, &input, bad);
-        assert_eq!(answer["reason"], "not_understood");
-        assert!(answer["draft_id"].is_null());
-        assert_eq!(staff(&mut s, input).unwrap(), answer);
-        assert_eq!(staff(&mut s, q).unwrap()["team"], json!([]));
+        assert!(staff(&mut s, turn(&q, &Value::Null, "invalid", bad)).is_err());
     }
-    for change in ["policy", "revision", "cancel"] {
-        let (_f, mut s, q, input) = setup_call();
-        staff(&mut s, input.clone()).unwrap();
-        match change {
-            "policy" => {
-                internal(
-                    &mut s,
-                    delegation(
-                        json!({"action":"profile","version":1,"role":"secretary","profile":null}),
-                    ),
-                );
-            }
-            "revision" => {
-                staff(&mut s, turn(&q, &Value::Null, "local", json!({"count":3}))).unwrap();
-            }
-            _ => {
-                let mut stop = q.clone();
-                stop["action"] = json!("draft");
-                stop["step"] = json!("interrupt");
-                stop["request_id"] = input["request_id"].clone();
-                assert_eq!(staff(&mut s, stop).unwrap()["status"], "interrupted");
-            }
-        }
-        let late = finish(&mut s, &input, json!({"action":"add","count":1}));
-        assert!(late["draft_id"].is_null());
-        let mut current = q.clone();
-        current["action"] = json!("draft");
-        current["step"] = json!("current");
-        let draft = staff(&mut s, current).unwrap();
-        if change == "revision" {
-            assert_eq!(draft["intent"]["count"], 3);
-        } else {
-            assert!(draft.is_null());
-        }
-    }
+    let current = json!({"action":"draft","expected_instance":q["expected_instance"],
+        "project":"demo","step":"current"});
+    assert!(staff(&mut s, current).unwrap().is_null());
+    assert_eq!(staff(&mut s, q).unwrap(), before);
 }
 
 #[test]
-fn cancellation_before_reservation_fences_a_delayed_request() {
-    let (_f, mut s, q, request) = setup_call();
-    let cancel = json!({"action":"draft","step":"interrupt","project":"demo",
-        "expected_instance":q["expected_instance"],"request_id":request["request_id"]});
-    let reply = staff(&mut s, cancel.clone()).unwrap();
-    assert_eq!(reply["status"], "interrupted");
-    assert_eq!(staff(&mut s, cancel).unwrap(), reply);
-    assert!(staff(&mut s, request).is_err());
+fn historical_receipts_survive_restart_and_interruption_remains_scoped_to_one_key() {
+    let (f, mut s, q) = setup();
+    let pending = json!({"kind":"interpret","status":"unknown","request_id":"cost","instance":q["expected_instance"]});
+    let complete = json!({"kind":"interpret","status":"answer","request_id":"old","instance":q["expected_instance"]});
+    let other = json!({"kind":"interpret","status":"answer","request_id":"foreign","instance":q["expected_instance"]});
+    // These legacy records have no writer in the current version.
+    for (owner, record) in [("0", &pending), ("0", &complete), ("1", &other)] {
+        f.db()
+            .execute(
+                "INSERT INTO secretary_draft_receipts VALUES(?,?,?,?,?,1)",
+                params![
+                    q["expected_instance"].as_str().unwrap(),
+                    owner,
+                    record["request_id"].as_str().unwrap(),
+                    sha256_hex(&record.to_string()),
+                    record.to_string()
+                ],
+            )
+            .unwrap();
+    }
+    let before = staff(&mut s, q.clone()).unwrap();
+    for step in ["receipt", "recover_interpretation"] {
+        assert_eq!(
+            staff(&mut s, control(&q, &Value::Null, "cost", step)).unwrap(),
+            pending
+        );
+        assert_eq!(
+            staff(&mut s, control(&q, &Value::Null, "old", step)).unwrap(),
+            complete
+        );
+        let mut wrong = control(&q, &Value::Null, "cost", step);
+        wrong["expected_instance"] = json!("other");
+        assert!(staff(&mut s, wrong).is_err());
+    }
+    assert!(staff(&mut s, control(&q, &Value::Null, "foreign", "receipt")).is_err());
+    assert!(staff(&mut s, control(&q, &Value::Null, "old", "interrupt")).is_err());
+    let cancel = control(&q, &Value::Null, "cost", "interrupt");
+    let stopped = staff(&mut s, cancel.clone()).unwrap();
+    assert_eq!(stopped["status"], "interrupted");
+    assert!(staff(&mut s, retired(&q)).is_err());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(staff(&mut s, cancel).unwrap(), stopped);
+    assert_eq!(
+        staff(&mut s, control(&q, &Value::Null, "cost", "receipt")).unwrap(),
+        stopped
+    );
+    assert_eq!(
+        staff(&mut s, control(&q, &Value::Null, "old", "receipt")).unwrap(),
+        complete
+    );
+    assert_eq!(staff(&mut s, q).unwrap(), before);
+}
+
+#[test]
+fn closing_a_missing_key_fences_late_submissions_without_reusing_other_drafts() {
+    for (step, status) in [
+        ("interrupt", "interrupted"),
+        ("recover_interpretation", "unreserved"),
+    ] {
+        let (_f, mut s, q) = setup();
+        let close = control(&q, &Value::Null, "cost", step);
+        let result = staff(&mut s, close.clone()).unwrap();
+        assert_eq!(result["status"], status);
+        assert_eq!(staff(&mut s, close).unwrap(), result);
+        assert!(staff(&mut s, retired(&q)).is_err());
+        assert!(staff(&mut s, turn(&q, &Value::Null, "cost", json!({"count":1}))).is_err());
+        let draft = staff(&mut s, turn(&q, &Value::Null, "fresh", json!({"count":3}))).unwrap();
+        assert_eq!(draft["intent"]["count"], 3);
+        assert_eq!(
+            staff(&mut s, control(&q, &Value::Null, "cost", "receipt")).unwrap(),
+            result
+        );
+    }
 }
 
 #[test]
@@ -165,8 +202,8 @@ fn typed_lists_require_unique_exact_names_and_preserve_their_order() {
         (json!(["Nora", "Missing"]), None),
         (json!(["Nora"]), None),
     ] {
-        for interpreted in [true, false] {
-            let (_fixture, mut s, q, input) = setup_call();
+        for step in ["edit", "new"] {
+            let (_fixture, mut s, q) = setup();
             let initial = approve(
                 &mut s,
                 &q,
@@ -186,27 +223,14 @@ fn typed_lists_require_unique_exact_names_and_preserve_their_order() {
                 .unwrap();
             }
             let before = staff(&mut s, q.clone()).unwrap();
-            let request = if interpreted {
-                input
-            } else {
-                turn(
-                    &q,
-                    &Value::Null,
-                    "local",
-                    json!({"count":2,"names":names,"harness":"codex"}),
-                )
-            };
-            let reply = staff(&mut s, request.clone()).unwrap();
-            let draft = if interpreted {
-                assert_eq!(reply["dispatch"], true);
-                finish(
-                    &mut s,
-                    &request,
-                    json!({"action":"add","count":2,"names":names,"harness":"codex"}),
-                )
-            } else {
-                reply
-            };
+            let mut request = turn(
+                &q,
+                &Value::Null,
+                "local",
+                json!({"count":2,"names":names,"harness":"codex"}),
+            );
+            request["step"] = json!(step);
+            let draft = staff(&mut s, request.clone()).unwrap();
             if let Some(ids) = expected {
                 assert_eq!(draft["status"], "review", "{draft}");
                 assert_eq!(draft["preview"]["added"], json!(ids));
@@ -359,8 +383,8 @@ fn numeric_mentions_never_select_a_different_member_with_the_same_display_name()
 }
 
 #[test]
-fn an_unnamed_interpreted_headcount_can_still_review_two_recommendations() {
-    let (_fixture, mut s, q, mut input) = setup_call();
+fn an_unnamed_headcount_can_still_review_two_recommendations() {
+    let (_fixture, mut s, q) = setup();
     let initial = approve(
         &mut s,
         &q,
@@ -369,17 +393,15 @@ fn an_unnamed_interpreted_headcount_can_still_review_two_recommendations() {
     );
     staff(&mut s, initial).unwrap();
     let before = staff(&mut s, q.clone()).unwrap();
-    input["text"] = json!("opaque-pair");
-    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
-    let d = finish(&mut s, &input, json!({"action":"add","count":2}));
+    let d = staff(&mut s, turn(&q, &Value::Null, "pair", json!({"count":2}))).unwrap();
     assert_eq!(d["status"], "review", "{d}");
     assert_eq!(d["preview"]["added"].as_array().unwrap().len(), 2);
     assert_eq!(staff(&mut s, q).unwrap(), before);
 }
 
 #[test]
-fn interpreted_member_is_bound_to_the_menu_selection_before_and_after_the_call() {
-    let (f, mut s, q, mut input) = setup_call();
+fn exact_member_and_revision_are_rechecked_before_apply() {
+    let (f, mut s, q) = setup();
     let seed = approve(
         &mut s,
         &q,
@@ -397,52 +419,30 @@ fn interpreted_member_is_bound_to_the_menu_selection_before_and_after_the_call()
     }
     let board =
         internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone();
-    let mention = &board["member_refs"]["2"];
-    assert_eq!(mention["agent_id"], "2");
-    for bad in [
-        Value::Null,
-        json!({"agent_id":"2"}),
-        json!({"agent_id":"3","member_ref":mention["member_ref"]}),
-    ] {
-        input["mention"] = bad;
-        assert!(staff(&mut s, input.clone()).is_err());
-    }
-    input["mention"] = mention.clone();
-    for (i, answer) in [
-        json!({"action":"progress"}),
-        json!({"action":"progress","name":"2"}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        input["request_id"] = json!(format!("read-{i}"));
-        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
-        let result = finish(&mut s, &input, answer);
-        assert_eq!(result["people"][0]["id"], "2");
-        assert_eq!(result["people"][0]["name"], "other");
-        assert_eq!(staff(&mut s, input.clone()).unwrap(), result);
-    }
-    input["request_id"] = json!("stale");
-    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+    let mut input = control(&q, &Value::Null, "progress", "progress");
+    input["agent_id"] = json!("2");
+    let answer = staff(&mut s, input.clone()).unwrap();
+    assert_eq!(answer["people"][0]["id"], "2");
+    assert_eq!(answer["people"][0]["name"], "other");
+    input["name"] = json!("2");
+    assert!(staff(&mut s, input).is_err());
+    let change = json!({"change":true,"agent_id":"2","harness":"codex"});
+    let draft = staff(&mut s, turn(&q, &Value::Null, "review", change)).unwrap();
+    assert_eq!(draft["preview"]["effects"][0]["agent"], "2", "{draft}");
+    assert_eq!(draft["selected"][0]["name"], "other");
     db.execute(
         "UPDATE person_profiles SET revision=revision+1 WHERE agent='2'",
         [],
     )
     .unwrap();
-    let answer = json!({"action":"configure","name":"2","harness":"codex"});
-    assert_eq!(
-        finish(&mut s, &input, answer.clone())["status"],
-        "discarded"
-    );
-    input["request_id"] = json!("fresh");
-    assert!(staff(&mut s, input.clone()).is_err());
+    assert!(staff(&mut s, confirm(&q, &draft, "stale")).is_err());
     let current =
         internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone();
-    input["mention"] = current["member_refs"]["2"].clone();
-    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
-    let draft = finish(&mut s, &input, answer);
-    assert_eq!(draft["preview"]["effects"][0]["agent"], "2", "{draft}");
-    assert_eq!(draft["selected"][0]["name"], "other");
+    assert_ne!(current["member_refs"]["2"], board["member_refs"]["2"]);
+    assert_eq!(current["seats"], board["seats"]);
+    let refreshed = staff(&mut s, control(&q, &draft, "refresh", "refresh")).unwrap();
+    assert_eq!(refreshed["preview"]["effects"][0]["agent"], "2");
+    assert_ne!(draft["review_id"], refreshed["review_id"]);
     assert_eq!(
         current,
         internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone()
@@ -458,7 +458,7 @@ fn named_team_infers_only_members_after_filling_a_vacant_leader_slot() {
         (false, None, json!(["Nora"]), "4"),
         (true, None, json!(["Nora", "Ellis"]), "1"),
     ] {
-        let (_fixture, mut s, q, input) = setup_call();
+        let (_fixture, mut s, q) = setup();
         if incumbent {
             let initial = approve(
                 &mut s,
@@ -478,12 +478,11 @@ fn named_team_infers_only_members_after_filling_a_vacant_leader_slot() {
             .unwrap();
         }
         let before = staff(&mut s, q.clone()).unwrap();
-        let mut answer = json!({"action":"add","leader":true,"names":names,"harness":"codex"});
+        let mut answer = json!({"leader":true,"names":names,"harness":"codex"});
         if let Some(count) = explicit {
             answer["count"] = json!(count);
         }
-        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
-        let draft = finish(&mut s, &input, answer);
+        let draft = staff(&mut s, turn(&q, &Value::Null, "team", answer)).unwrap();
         if leader.is_empty() {
             assert_eq!(draft["reason"], "unverified_member_list");
             assert!(draft["review_id"].is_null());
