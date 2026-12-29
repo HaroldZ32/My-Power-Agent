@@ -2,6 +2,7 @@
 //! snapshot until the user refreshes or completes an action.
 mod answers;
 mod appearance;
+mod assistant;
 mod briefing;
 mod composer;
 mod conversation;
@@ -77,6 +78,7 @@ enum Op {
     Drafts,
     Preview,
     Actions,
+    Assist(assistant::Step),
     Availability,
     Form(conversation::Form),
     ReviewAction,
@@ -118,6 +120,7 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::Assist(step) => step.label(),
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
@@ -211,6 +214,7 @@ impl Op {
 
     fn prompt(self) -> Option<&'static str> {
         match self {
+            Self::Assist(step) => step.prompt(),
             Self::Talk(action) => action.prompt(),
             Self::Add => Some(tr(
                 "Folder path · use . for the current folder",
@@ -480,7 +484,11 @@ impl App {
             Op::Local if self.personal_home() => {
                 return self.begin(Op::Personal(personal::Operation::Workspace))
             }
-            Op::Local => self.local_only(),
+            Op::Local => {
+                let cancel = self.discard_assist();
+                self.local_only();
+                return cancel;
+            }
             Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
@@ -513,6 +521,7 @@ impl App {
                 return self.start_staffing(self.linked_intake().cloned().unwrap_or_default())
             }
             Op::Availability => return Some((op, String::new())),
+            Op::Assist(step) => return self.begin_assist(step),
             Op::Actions => return self.begin_action(None),
             Op::Form(mode) => return self.begin_action(Some(mode)),
             Op::Preview => return self.begin_action(Some(conversation::Form::Query)),
@@ -636,6 +645,12 @@ impl App {
                     self.briefing_menu();
                     return None;
                 }
+                (
+                    Dialog::Confirm(Op::Assist(assistant::Step::Submit), _),
+                    Esc | Char('n' | 'N'),
+                ) => {
+                    return self.discard_assist();
+                }
                 (_, Esc)
                 | (Dialog::Notice(_) | Dialog::Receipt(_), Enter)
                 | (Dialog::Confirm(..), Char('n' | 'N')) => {
@@ -672,6 +687,11 @@ impl App {
                         self.nav.picker = Editor::default();
                         return self.begin(op);
                     }
+                }
+                (Dialog::Write(op @ Op::Assist(_), editor), Enter)
+                    if !editor.text.trim().is_empty() =>
+                {
+                    return Some((*op, std::mem::take(&mut editor.text)));
                 }
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
@@ -936,6 +956,7 @@ impl App {
                 return self.dialogue_turn(&client, raw, terminal).await;
             }
             Op::Availability => return self.availability(&client).await,
+            Op::Assist(step) => return self.assist_action(&client, step, value).await,
             Op::ReviewAction => return self.review_action(&client, &value).await,
             Op::SubmitAction => return self.submit_action(&client, value).await,
             Op::Preview => return self.preview_message(&client, value, terminal).await,
@@ -1324,7 +1345,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 return Ok(());
             }
             let model = matches!(op, Op::Talk(a) if a.hosted())
-                || matches!(op, Op::Interpret(_))
+                || matches!(op, Op::Interpret(_) | Op::Assist(assistant::Step::Submit))
                 || op == Op::Dialogue
                 || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
             // Paging uses the last painted anchor. Render once the older
@@ -1498,6 +1519,7 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
     loop {
         let mut listener = briefing::Listener::start();
         let result = session(&mut app, &mut listener).await;
+        app.end_assist().await;
         listener.stop().await;
         result.map_err(|e| e.to_string())?;
         if app.quit {

@@ -38,7 +38,7 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
 #matters article:first-child{border:0;padding-top:0}#matters article p{margin:4px 0}
 #matters small{display:block}#status,#link,#subject{overflow-wrap:anywhere}
 #compose{border-top:1px solid var(--line);padding:14px 16px}#compose textarea{display:block;width:100%;resize:vertical;border-radius:9px;min-height:68px;margin:10px 0}
-#actions{border-top:1px solid var(--line);padding:14px 16px}#actions form{display:grid;gap:10px;margin-top:10px}#actions label{display:grid;gap:4px}#actions input{width:100%}#actionResult{max-height:18em;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;margin-top:10px}
+#assistant,#actions{border-top:1px solid var(--line);padding:14px 16px}#assistant form,#actions form{display:grid;gap:10px;margin-top:10px}#assistant label,#actions label{display:grid;gap:4px}#assistant input,#assistant select,#assistant textarea,#actions input{width:100%}#assistant pre,#actionResult{max-height:18em;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;margin-top:10px}
 #compose label{font-size:13px}#compose input[type=checkbox]{width:auto;min-width:auto}
 #compose input[type=datetime-local]{width:auto;max-width:100%;font-size:14px}
 .end{justify-content:space-between}#mode{font-size:14px}
@@ -133,6 +133,30 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
 <div class="row end"><small id="tip">仅在项目授权范围内办理</small>
 <button type="button" id="stop" hidden>中断生成</button><button id="send" class="primary" disabled>发送</button></div>
 </form>
+<details id="assistant" hidden>
+<summary>项目助手 · 本次单独授权</summary>
+<p id="assistHint"></p>
+<form id="assistForm" autocomplete="off">
+<label>本次可发送的内容<textarea id="assistText" rows="3" required placeholder="只填写本次同意发送的内容。保留原草稿。"></textarea></label>
+<label>允许发送的资料<select id="assistShare" required>
+<option value="">请选择本次范围</option>
+<option value="message">仅上方原话 · 无工具</option>
+<option value="project">原话和获授权的项目资料</option>
+<option value="history">原话、项目资料和本设备在本项目的助手摘要</option>
+</select></label>
+<button id="assistCheck">核对接收端与范围</button>
+</form>
+<pre id="assistResult" aria-live="polite"></pre>
+<div class="row">
+<button type="button" id="assistAllow" hidden>同意本次模型调用</button>
+<button type="button" id="assistCancel" hidden>取消并保留原稿</button>
+</div>
+<form id="assistLookup" autocomplete="off">
+<label>查原回执<input id="assistKey" required placeholder="原请求号"></label>
+<button id="assistRead">仅查回执</button>
+</form>
+<div id="assistProposals"></div>
+</details>
 <details id="actions" hidden>
 <summary>办理项目操作 · 不调用对话模型</summary>
 <form id="actionForm">
@@ -322,6 +346,7 @@ function status(text,bad=false){
   el('status').textContent=text
 }
 function reset(clear=false){
+  leaveAssistant(active)
   closeMeeting()
   el('actions').hidden=true
   el('actions').open=false
@@ -374,6 +399,163 @@ async function api(s,params){
   }
   return data
 }
+const assistantCapability='conversation.assist.v2'
+const sharing={
+  message:'仅以下原话，无工具。',
+  project:'以下原话及授权范围内的项目资料。',
+  history:'以下原话、项目资料及本设备在此项目实例的既往助手摘要。'
+}
+const nonblank=x=>typeof x==='string'&&x.trim().length>0
+function assistEnvelope(ticket,action){
+  return {action,requires:assistantCapability,expected_instance:ticket.instance,
+    expected_policy_version:ticket.policy,request_id:ticket.key}
+}
+function leaveAssistant(s){
+  const ticket=s?.assistant
+  if(ticket&&['review','generating'].includes(ticket.state)){
+    const body={...assistEnvelope(ticket,'assist.cancel'),project:s.project}
+    fetch('/api/v1/conversation',{method:'POST',keepalive:true,headers:{
+      'Content-Type':'application/json',Authorization:'Bearer '+s.token
+    },body:JSON.stringify(body)}).catch(()=>{})
+  }
+  if(s)s.assistant=null
+  el('assistant').hidden=true
+  el('assistant').open=false
+  el('assistForm').reset()
+  el('assistLookup').reset()
+  el('assistResult').textContent=''
+  el('assistProposals').replaceChildren()
+}
+function assistControls(s){
+  const phase=s.assistant?.state,locked=['checking','review','generating','lookup','cancelling'].includes(phase)
+  for(const id of ['assistText','assistShare','assistCheck','assistKey','assistRead'])el(id).disabled=!s.canAssist||locked
+  el('assistAllow').hidden=phase!=='review'
+  el('assistCancel').hidden=!['review','generating'].includes(phase)
+}
+function assistStart(s,info){
+  s.canAssist=info.capabilities.includes(assistantCapability)&&['read','chat','model'].every(s.can)&&
+    info.project===s.project&&nonblank(info.instance)&&Number.isSafeInteger(info.policy_version)
+  s.assistPolicy=info.policy_version
+  el('assistant').hidden=false
+  el('assistHint').textContent=s.canAssist?'助手使用单独输入框。不会自动读取共享草稿、路径或个人资料。':
+    '当前不支持项目助手。请检查服务版本、模型配置以及读取、对话和模型权限。'
+  assistControls(s)
+}
+function assistMatch(s,ticket,reply){
+  return reply.project===s.project&&reply.instance===ticket.instance&&reply.request_id===ticket.key&&reply.policy_version===ticket.policy
+}
+function assistReview(s,ticket,reply){
+  if(!assistMatch(s,ticket,reply)||reply.status!=='review'||reply.share!==ticket.share||
+    !nonblank(reply.recipient?.harness)||!nonblank(reply.recipient?.model)||!nonblank(reply.operation_id)||
+    !nonblank(reply.review_id)||!Number.isSafeInteger(reply.revision)||reply.revision<1||
+    !Number.isSafeInteger(reply.expires_ms)||reply.expires_ms<=Date.now())throw Error('接收端、范围或原预览已变化，请重新核对。')
+  ticket.review=reply
+  ticket.state='review'
+  el('assistResult').textContent=[s.project+' · '+s.instance,reply.recipient.harness+' / '+reply.recipient.model,
+    '本次项目咨询可能收费。建议操作须逐项核对。',sharing[ticket.share],ticket.text].join('\n')
+}
+function assistOffers(s,ticket,offers){
+  const list=el('assistProposals')
+  list.replaceChildren()
+  for(const offer of offers){
+    const row=node('article','',list),kind=offer.operation?.kind
+    node('b','建议操作 · 另行核对后提交',row)
+    node('pre',pretty(offer.card),row)
+    const valid=offer.project===s.project&&offer.instance===s.instance&&offer.policy_version===s.policy&&
+      Object.keys(offer.operation||{}).every(k=>JSON.stringify(offer.operation[k])===JSON.stringify(offer.card?.[k]))&&
+      offer.status==='review'&&offer.card?.action===kind&&['create','answer','move','rework','automatic'].includes(kind)&&
+      ['operation_id','request_id','review_id'].every(k=>nonblank(offer[k]))&&
+      Number.isSafeInteger(offer.revision)&&Number.isSafeInteger(offer.expires_ms)&&offer.expires_ms>Date.now()&&
+      typeof offer.requires_confirm==='boolean'&&s.can(kind)&&(!offer.requires_confirm||s.can('confirm'))
+    if(!valid){node('p','建议已失效或缺少操作权限。',row);continue}
+    const submit=node('button','核对无误，提交这项操作',row,'primary')
+    submit.type='button'
+    const result=node('pre','',row)
+    submit.onclick=async()=>{
+      if(active!==s||s.assistant!==ticket||submit.disabled)return
+      submit.disabled=true
+      const body={action:'work.submit',requires:'conversation.actions.v2',expected_instance:s.instance,
+        expected_policy_version:s.policy,request_id:offer.request_id,operation:offer.operation,
+        review_id:offer.review_id,operation_id:offer.operation_id,revision:offer.revision}
+      if(offer.requires_confirm)body.approve=true
+      try{
+        const receipt=await api(s,body)
+        if(active!==s||s.assistant!==ticket)return
+        if(receipt.instance!==s.instance||receipt.request_id!==offer.request_id)throw Error('操作回执不匹配。')
+        result.textContent=pretty(receipt)
+      }catch(err){
+        if(active!==s||s.assistant!==ticket)return
+        fail(s,err)
+        result.textContent='请核对原操作回执。请求号 '+offer.request_id
+      }
+    }
+  }
+}
+async function assistCall(action){
+  const s=active
+  if(!s?.canAssist)return
+  let ticket=s.assistant
+  const out=el('assistResult')
+  if(action==='assist.preview'||action==='assist.receipt'){
+    if(ticket&&['checking','review','generating','lookup','cancelling'].includes(ticket.state))return
+    const checking=action==='assist.preview'
+    const key=checking?uuid():el('assistKey').value.trim()
+    if(!key)return
+    const next={key,policy:!checking&&ticket?.key===key?ticket.policy:s.assistPolicy,instance:s.instance,state:checking?'checking':'lookup'}
+    if(checking){
+      next.share=el('assistShare').value
+      next.text=el('assistText').value
+      if(!Object.hasOwn(sharing,next.share)||!next.text.trim())return
+    }
+    s.assistant=ticket=next
+    el('assistKey').value=key
+    el('assistProposals').replaceChildren()
+  }else if(!ticket)return
+  const body=assistEnvelope(ticket,action)
+  if(action==='assist.submit'){
+    if(ticket.state!=='review'||ticket.text!==el('assistText').value||ticket.share!==el('assistShare').value)return
+    ticket.state='generating'
+    for(const key of ['operation_id','review_id','revision'])body[key]=ticket.review[key]
+    body.approve=true
+  }
+  if(action==='assist.preview'||action==='assist.submit'){
+    Object.assign(body,{share:ticket.share,text:ticket.text,use_host:true})
+  }
+  if(action==='assist.cancel'){
+    if(!['review','generating'].includes(ticket.state))return
+    ticket.state='cancelling'
+  }
+  assistControls(s)
+  const stage=ticket.state
+  out.textContent=stage==='generating'?'生成中，可取消。':'正在核对…'
+  const current=()=>active===s&&ticket===s.assistant&&ticket.state===stage
+  try{
+    const reply=await api(s,body)
+    if(!current())return
+    if(action==='assist.preview'){
+      assistReview(s,ticket,reply)
+    }else{
+      if(!assistMatch(s,ticket,reply)||!['done','cancelled','interrupted','generating'].includes(reply.status)||
+        ticket.review&&['operation_id','revision'].some(k=>reply[k]!==ticket.review[k]))throw Error('回执不匹配，请按原请求号查询。')
+      ticket.state='recorded'
+      const titles={done:'本次咨询已完成',cancelled:'已取消',interrupted:'已中断',generating:'尚在生成，请按原请求号再查回执'}
+      out.textContent=[titles[reply.status],reply.summary||reply.reason||'',ticket.key].join('\n')
+      if(reply.status==='done'&&Array.isArray(reply.proposals))assistOffers(s,ticket,reply.proposals)
+    }
+  }catch(err){
+    if(!current())return
+    ticket.state='uncertain'
+    out.textContent='未收到有效回执，不会重发。请求号 '+ticket.key
+    fail(s,err)
+  }finally{
+    if(active===s&&ticket===s.assistant)assistControls(s)
+  }
+}
+el('assistForm').onsubmit=e=>{e.preventDefault();assistCall('assist.preview')}
+el('assistLookup').onsubmit=e=>{e.preventDefault();assistCall('assist.receipt')}
+el('assistAllow').onclick=()=>assistCall('assist.submit')
+el('assistCancel').onclick=()=>assistCall('assist.cancel')
+window.addEventListener('pagehide',()=>leaveAssistant(active))
 function quote(s,m){
   s.reply=m?.message_id
   el('link').hidden=!m
@@ -1071,6 +1253,7 @@ async function connect(){
     s.can=name=>info.permissions.includes(name)
     s.expires=info.expires_ms
     s.instance=info.instance
+    assistStart(s,info)
     s.meetings=Boolean(info.instance&&info.capabilities.includes('meetings.v1')&&s.can('meeting_read'))
     s.updates=s.meetings&&info.capabilities.includes('meetings.events.v1')
     s.minuteSearch=s.meetings&&info.capabilities.includes('meetings.search.v1')

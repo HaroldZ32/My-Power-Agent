@@ -24,6 +24,18 @@ pub(crate) fn read_for(path: &str, request: &Value) -> Option<Value> {
         ("/api/v1/director", "coordination.review") => {
             return Some(json!({"action":"coordination.owner"}))
         }
+        ("/api/v1/conversation", "assist.submit")
+            if request["requires"] == "conversation.assist.v2"
+                && request["use_host"] == true
+                && request["approve"] == true
+                && request["project"].is_string()
+                && request["expected_instance"].is_string()
+                && request["expected_policy_version"].is_u64()
+                && key.is_string() =>
+        {
+            json!({"action":"assist.receipt","request_id":key,"requires":request["requires"],
+                "expected_policy_version":request["expected_policy_version"]})
+        }
         ("/api/v1/conversation", "chat" | "send" | "follow_up") if request["use_host"] == true => {
             json!({"action":"receipt","request_id":key})
         }
@@ -54,7 +66,7 @@ pub(crate) fn read_for(path: &str, request: &Value) -> Option<Value> {
 fn read_only(path: &str, request: &Value) -> bool {
     match (path, request["action"].as_str()) {
         ("/api/v1/director", Some("inbox" | "coordination.owner"))
-        | ("/api/v1/conversation", Some("receipt"))
+        | ("/api/v1/conversation", Some("receipt" | "assist.receipt"))
         | ("/api/v1/secretary", Some("receipt" | "status")) => true,
         ("/api/v1/secretary", Some("draft" | "staffing")) => request["step"] == "receipt",
         _ => false,
