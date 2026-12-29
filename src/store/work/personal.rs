@@ -5,6 +5,7 @@ use rusqlite::Transaction;
 pub(in crate::store) mod catalog;
 mod intent;
 mod legacy;
+pub(super) mod manager_queue;
 mod matters;
 mod orders;
 pub(super) mod profile;
@@ -19,7 +20,7 @@ pub(in crate::store) use requests::plans::project::{
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::{inquiry, manager::brief as dispatch_brief, message, perform};
-pub(super) use requests::tool_with_capacity;
+pub(super) use requests::v2::{approve_tx, dependencies::advance_dependencies, tool_tx};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
@@ -308,7 +309,20 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
 // Bind read policy once. Pending turns from earlier releases retain their
 // original permission checks, including after a daemon restart.
 fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) -> Result<Value> {
-    models::check_fields(req, &["action", "to", "request_id", "text", "fingerprint"])?;
+    models::check_fields(
+        req,
+        &[
+            "action",
+            "to",
+            "request_id",
+            "text",
+            "fingerprint",
+            "dispatch_protocol",
+        ],
+    )?;
+    if req.get("dispatch_protocol").is_some_and(|v| v != 2) {
+        return invalid("invalid_dispatch_protocol");
+    }
     let key = field(req, "request_id")?;
     validate_request_id(key)?;
     let digest = sha256_hex(&req.to_string());
@@ -327,6 +341,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         // its public ID cannot serve as a replay of an old private answer.
         if reply["resume_id"].is_string()
             || reply["result_event"].is_number()
+            || reply["dispatch_protocol"] != req["dispatch_protocol"]
             || reply["text"] != req["text"]
             || reply["to"] != json!(current.address)
         {
@@ -345,8 +360,11 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     let office = director::appointment(db)?;
     let manager = office["agent"] == contact.address.id;
     let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
-    let classified = intent::classify_utterance(&prompt);
-    let turn_intent = classified.to_json(&prompt, "local_human_composer");
+    let turn_intent = if req["dispatch_protocol"] == 2 {
+        Value::Null
+    } else {
+        intent::classify_utterance(&prompt).to_json(&prompt, "local_human_composer")
+    };
     let mut body = json!({
         "session": session,
         "reply_protocol": 1,
@@ -373,6 +391,11 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         let board = Board::load(db, &p)?;
         body["leader_appointment"] = json!(board.appointments.get(&contact.address.id));
         body["dispatch_role"] = json!("leader");
+    }
+    if req["dispatch_protocol"] == 2 {
+        body["dispatch_protocol"] = json!(2);
+        body["project_refs"] = requests::v2::snapshot(db, &body)?;
+        body["project_set_ref"] = json!(mint_random_hex(16)?);
     }
     body["progress"] = progress::initial(time);
     if db.execute(
@@ -1275,6 +1298,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             return Ok(waiting);
         }
         db.execute("UPDATE chat_requests SET state='cancelled' WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred')",[id])?;
+        manager_queue::cancel_declined(db)?;
         reason = json!("inactive_chat_request");
     }
     if req["action"] == "personal.interrupt" || turn["cancelling"] == true {
@@ -1442,6 +1466,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    mod dispatch_v2;
     mod governance;
     mod item_queue;
     use super::*;

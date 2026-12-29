@@ -31,11 +31,16 @@ impl ControlPlaneHandle {
     }
 
     pub async fn secretary_watch(&self, stop: watch::Receiver<bool>) {
-        if personal::recovery_enabled() {
-            tokio::join!(self.watch_recovery(stop.clone()), self.watch_timeline(stop));
-        } else {
-            self.watch_timeline(stop).await;
-        }
+        let recovery = async {
+            if personal::recovery_enabled() {
+                self.watch_recovery(stop.clone()).await;
+            }
+        };
+        tokio::join!(
+            recovery,
+            self.watch_manager_queue(stop.clone()),
+            self.watch_timeline(stop.clone())
+        );
     }
 
     async fn watch_timeline(&self, mut stop: watch::Receiver<bool>) {

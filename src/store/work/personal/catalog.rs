@@ -2,6 +2,7 @@
 //! personal-chat tool schema/dispatch contract verification.
 use serde_json::{json, Value};
 pub(super) mod governance;
+pub(crate) mod manager;
 mod routing;
 
 fn mcp_tool(
@@ -44,6 +45,9 @@ pub fn personal_chat_tools(
     chat_tools_enabled: bool,
     chat_plans_enabled: bool,
 ) -> Vec<Value> {
+    if matches!(role, manager::DIRECT | manager::DELEGATED) {
+        return manager::tools(role, chat_tools_enabled, chat_plans_enabled);
+    }
     if !matches!(
         role,
         "personal" | "personal_secretary" | "personal_dispatch"

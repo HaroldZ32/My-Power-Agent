@@ -1,6 +1,7 @@
 //! Role decisions use real personal-turn receipts. A deliberately fabricated
 //! tool invocation is checked by the store even if the host never offered it.
 use super::*;
+mod direct;
 
 fn appoint(s: &Store, level: i64) {
     let current = director::appointment(&s.db).unwrap();

@@ -1920,7 +1920,13 @@ impl Store {
         installed: Option<&[&str]>,
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let out = Self::work_tx(&tx, project, actor, req, installed)?;
+        let mut out = Self::work_tx(&tx, project, actor, req, installed)?;
+        if matches!(
+            req["action"].as_str(),
+            Some("submit" | "accept" | "verify" | "review")
+        ) {
+            personal::advance_dependencies(&tx, &mut out)?;
+        }
         tx.commit()?;
         if matches!(
             req["action"].as_str(),

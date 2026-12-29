@@ -37,7 +37,8 @@ pub(super) fn ask(
     let root = call.turn["root_question_id"].as_str().unwrap_or(id);
     let operation = details["operation_id"]
         .as_str()
-        .or_else(|| call.turn["operation_id"].as_str());
+        .or_else(|| call.turn["operation_id"].as_str())
+        .map(str::to_owned);
     if call.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=?1
            AND state IN ('item_pending','item_deferred')
@@ -51,6 +52,27 @@ pub(super) fn ask(
         "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND body->>'call_turn'=? AND body->>'root_question_id'=?)",
         params![key,call.key(),root],|r|r.get::<_,bool>(0))? {
         return conflict("resume_already_consumed");
+    }
+    if kind == "question" && call.turn["resume_id"].is_string() {
+        if call.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch_call_items m
+            LEFT JOIN dispatch_items i ON i.evidence=m.operation_id
+            WHERE (m.question_id=?1 AND m.operation_id IS NOT ?2)
+               OR (m.operation_id=?2 AND (i.uid IS NOT NULL OR EXISTS(
+                   SELECT 1 FROM chat_requests q WHERE q.kind='plan' AND q.body->>'operation_id'=?2))))",
+            params![root, operation],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return conflict("resume_already_consumed");
+        }
+        if operation.is_some() && details["create"].is_null() {
+            let previous = get(call.db, field(call.turn, "resume_decision_id")?)?;
+            details["create"] = previous["create"].clone();
+            details["selected_instance"] = previous["selected_instance"].clone();
+            if let Some(uid) = call.turn["continuation"]["instance"].as_str() {
+                details["selected_instance"] = json!(uid);
+            }
+        }
     }
     details["operation_id"] = json!(operation);
     details["root_question_id"] = json!(root);
@@ -182,6 +204,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
         "review_required",
         "review_sources",
         "project_refs",
+        "project_set_ref",
     ] {
         if let Some(v) = parent.get(k) {
             t[k] = v.clone();

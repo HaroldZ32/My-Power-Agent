@@ -315,6 +315,9 @@ impl Panel {
     fn plan(&self) -> bool {
         self.request["kind"] == "plan"
     }
+    fn item_review(&self) -> bool {
+        self.plan() && self.request["dispatch_protocol"] == 2
+    }
     fn executing(&self) -> bool {
         self.request["state"] == "executing"
     }
@@ -322,7 +325,10 @@ impl Panel {
         self.request["kind"] == "permission"
     }
     fn custom_allowed(&self) -> bool {
-        !self.executing() && !self.permission() && self.request["allow_text"] != false
+        !self.item_review()
+            && !self.executing()
+            && !self.permission()
+            && self.request["allow_text"] != false
     }
     fn multiple(&self) -> bool {
         self.request["multiple"] == true
@@ -330,6 +336,12 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
+            if self.item_review() {
+                return vec![
+                    tr("Approve this revision only", "仅批准本版").into(),
+                    tr("Decline", "拒绝").into(),
+                ];
+            }
             if self.executing() && self.request["decision"]["decision"] == "manager_advice" {
                 return vec![
                     tr("Continue in background", "继续在后台咨询").into(),
@@ -388,7 +400,7 @@ impl Panel {
 
     fn send(&self, choice: &str) -> (Op, String) {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
-        if choice == "approve" && self.request["envelope"].is_object() {
+        if choice == "approve" && (self.request["envelope"].is_object() || self.item_review()) {
             req["review_id"] = self.request["review_id"].clone();
         }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
@@ -423,7 +435,7 @@ impl Panel {
                 if self.multiple() {
                     self.toggle()
                 }
-                if self.plan() && !self.executing() && index == 1
+                if self.plan() && !self.item_review() && !self.executing() && index == 1
                     || !self.plan()
                         && self.custom_allowed()
                         && index == items(&self.request["choices"]).len()
@@ -463,7 +475,7 @@ impl Panel {
             if self.executing() {
                 return Some(self.send("cancel"));
             }
-            if index == 1 {
+            if index == 1 && !self.item_review() {
                 self.custom = Some(Editor::default());
                 return None;
             }
@@ -784,4 +796,24 @@ fn governance_permission_discloses_one_read_and_exact_knowledge_scope() {
     assert!(read_scope(&req).contains("PENDING"));
     req["read_filters"] = json!({});
     assert!(read_scope(&req).contains("ACTIVE"));
+}
+
+#[test]
+fn dispatch_v2_console_returns_only_the_presented_review_id() {
+    let mut panel = Panel::new(
+        json!({"id":"Q","kind":"plan","dispatch_protocol":2,"revision":3,"review_id":"V"}),
+    );
+    assert!(!panel.custom_allowed());
+    panel.selection = Some(0);
+    let (_, raw) = panel.commit_choice().unwrap();
+    let decision: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        decision,
+        json!({"action":"personal.decide","id":"Q","revision":3,"decision":"approve","review_id":"V"})
+    );
+    panel.activate(pointer::Target::Choice(1));
+    let (_, raw) = panel.commit_choice().unwrap();
+    let decision: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(decision["decision"], "deny");
+    assert!(decision.get("review_id").is_none());
 }

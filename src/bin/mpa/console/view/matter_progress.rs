@@ -243,7 +243,16 @@ pub(super) fn reason(code: &str) -> &str {
             "Check the original receipt. Reply unknown, request not resent.",
             "待核对 · 答复未知。请核对原始回执，未重发。",
         ),
-        "manager_result_unknown" => tr(
+        "manager_offline" => tr(
+            "Manager offline. The reservation remains queued.",
+            "总经理离线，原预约保留。",
+        ),
+        "manager_project_paused" => tr("The project is paused.", "工程已暂停。"),
+        "manager_service_changed" | "manager_context_changed" => tr(
+            "Check the manager's runtime and the current project version.",
+            "请核对总经理配置和工程版本。",
+        ),
+        "manager_result_unknown" | "manager_reply_unknown" => tr(
             "Check the manager's original request. No repeat consultation.",
             "待核对 · 总经理答复未知，请核对原委托。未再次咨询。",
         ),
