@@ -209,3 +209,56 @@ fn question_marks_alone_do_not_cancel_polite_assignments() {
         assert_eq!(done["result"]["items"], 2);
     }
 }
+
+#[test]
+fn a_negated_request_cannot_borrow_the_other_projects_authority() {
+    for text in [
+        "请给 delta 创建导出目标。omega 项目请不要修复登录问题。",
+        "omega 项目请不要修复登录问题。请给 delta 创建导出目标。",
+        "请给 delta 修复导出。请别为 omega 新增登录入口。",
+        "请给 delta 修复导出。omega 的登录暂时不用修复。",
+        "Please fix export for delta. Please don't fix sign-in for omega.",
+        "Please do not implement sign-in for omega. Please fix export for delta.",
+        "Please don’t refactor omega. Please fix tests that don't pass in delta.",
+        "请给 delta 修复导出。omega 请别重排登录页面。",
+        "请给 delta 修复导出。请勿在 omega 工程启用登录组件。",
+        "请给 delta 增加请勿打扰选项。omega 请别新增选项。",
+        "请给 delta 申请别名。omega 项目请勿申请别名。",
+        "For omega please do not implement login. Please fix export for delta.",
+    ] {
+        only_delta(text);
+    }
+}
+
+#[test]
+fn a_negated_request_never_starts_a_manager_consultation() {
+    for text in [
+        "delta 项目请不要修复登录问题。",
+        "请勿给 delta 实现登录。",
+        "Please do not implement sign-in for delta.",
+        "Please don't fix login for delta.",
+        "Please do not implement sign-in.",
+        "Please don’t fix login.",
+        "请别重排登录页面。",
+        "请不要修复登录问题。",
+    ] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        ask(&s.db, "long", text);
+        let args =
+            json!({"action":"create","project":"delta","dispatch":"execute","outcome":"Sign in"});
+        let reply = propose(&s.db, "long", args);
+        assert_ne!(reply["state"], "waiting", "{text}: {reply}");
+        assert_eq!(
+            count(&s.db, "SELECT count(*) FROM chat_requests"),
+            0,
+            "{text}"
+        );
+        assert_eq!(
+            count(&s.db, "SELECT count(*) FROM dispatch_items"),
+            0,
+            "{text}"
+        );
+        assert!(current(&s, "delta").orders.is_empty());
+    }
+}
