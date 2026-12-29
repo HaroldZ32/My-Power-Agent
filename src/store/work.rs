@@ -1057,8 +1057,8 @@ impl Board {
                     && self.dispatch.allowed.is_some()
                     && (planning || !write_paths.is_empty())
             },
-            // A read-only child can later receive paths through scope.decide.
-            // Revocation must still fence that child and its immutable Run claim.
+            // A child without an initial grant can later request paths unless
+            // explicitly read-only. Keep the parent's policy binding on all children.
             |parent| parent.bound_to_policy,
         );
         if bound_to_policy && planning && write_paths.is_empty() {
@@ -1971,7 +1971,13 @@ impl Store {
         installed: Option<&[&str]>,
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let out = Self::work_tx(&tx, project, actor, req, installed)?;
+        let mut out = Self::work_tx(&tx, project, actor, req, installed)?;
+        if matches!(
+            req["action"].as_str(),
+            Some("submit" | "accept" | "verify" | "review")
+        ) {
+            personal::advance_dependencies(&tx, &mut out)?;
+        }
         tx.commit()?;
         if matches!(
             req["action"].as_str(),
@@ -2754,11 +2760,19 @@ impl Store {
             &audit,
             &res,
         )?;
+        // Managed runs bypass checked_work_request. Only the final persisted
+        // root state can release a receipt dependency, never Stage or preflight.
+        let mut out = changed(&project, res);
+        if b.orders[i].parent.is_none()
+            && matches!(b.orders[i].state.as_str(), "SUBMITTED" | "ACCEPTED")
+        {
+            personal::advance_dependencies(&tx, &mut out)?;
+        }
         tx.commit()?;
         if reply.get("knowledge").is_some() {
             flush_index(&self.db);
         }
-        Ok(changed(&project, res))
+        Ok(out)
     }
 
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
@@ -2902,7 +2916,8 @@ impl Store {
                 };
                 let meetings = meetings::resident::pending(db, &p, &board, &agent)?;
                 Ok(ControlOutcome::plain(
-                    json!({"work":pending,"plan":plan,"meetings":meetings}),
+                    json!({"work":pending,"plan":plan,"meetings":meetings,
+                        "restore":pending || !meetings.is_empty()}),
                 ))
             }
             WorkCommand::RecallWork { run, candidates } => {
@@ -3084,9 +3099,16 @@ impl Store {
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
                 let mut pending = rows;
                 pending.extend(draining);
-                Ok(ControlOutcome::plain(runs::pending(&self.db, pending)?))
+                // Reconcile receipts committed before managed completions
+                // woke their dependents. Staged replies are still uncommitted.
+                let tx = self.db.transaction()?;
+                let mut out = ControlOutcome::plain(runs::pending(&tx, pending)?);
+                personal::advance_dependencies(&tx, &mut out)?;
+                tx.commit()?;
+                Ok(out)
             }
         }
     }

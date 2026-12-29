@@ -1,0 +1,259 @@
+//! A direct conversation is limited to the live L2 appointment intersected
+//! with the original turn. Never borrow the secretary's directory or grants.
+use super::*;
+use crate::store::manager_tools::{allows, manager_role, DIRECT, VIEWS};
+mod proposals;
+
+pub(in crate::store::work::personal::requests) fn is_direct(turn: &Value) -> bool {
+    manager_role(turn) == Some(DIRECT)
+}
+
+fn projects(db: &Connection, turn: &Value) -> Result<Vec<Value>> {
+    if !is_direct(turn) || turn["manager"] != true || turn["model"]["origin"] == "secretary" {
+        return conflict("office_dispatch_not_authorized");
+    }
+    let original = turn["project_refs"]
+        .as_array()
+        .ok_or_else(|| Error::Conflict("outside_appointment".into()))?;
+    let mut current = snapshot(db, turn)?;
+    let mut refs = Vec::new();
+    for mut p in current
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .map(Value::take)
+    {
+        let Some(saved) = original.iter().find(|s| {
+            s["project_ref"] == p["project_ref"]
+                && s["project"] == p["project"]
+                && s["leader"] == p["leader"]
+                && s["appointment"] == p["appointment"]
+        }) else {
+            continue;
+        };
+        if let Some(candidates) = p["candidates"].as_array_mut() {
+            candidates.retain(|c| {
+                saved["candidates"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(c))
+            });
+        }
+        refs.push(p);
+    }
+    Ok(refs)
+}
+
+struct Scope {
+    manager: Value,
+    refs: Vec<Value>,
+    target: Value,
+    project: ProjectRecord,
+    board: Board,
+}
+
+impl Scope {
+    fn load(db: &Connection, turn: &Value, uid: &str) -> Result<Self> {
+        let refs = projects(db, turn)?;
+        let target = refs
+            .iter()
+            .find(|p| p["project_ref"] == uid)
+            .cloned()
+            .ok_or_else(|| Error::Conflict("outside_appointment".into()))?;
+        let name = field(&target, "project")?;
+        let manager = director::appointment(db)?;
+        if manager["agent"] != turn["to"]["id"]
+            || manager["epoch"] != turn["manager_epoch"]
+            || !director::authority::permits_dispatch(&manager["policy"], name, uid, now_ms())
+        {
+            return conflict("outside_appointment");
+        }
+        let project = Store::query_project(db, name)?
+            .ok_or_else(|| Error::Conflict("project_changed".into()))?;
+        let board = Board::load(db, &project)?;
+        if project.status != "active" || !board.enabled || migration_pending(db, name)? {
+            return conflict("inactive_project");
+        }
+        Ok(Self {
+            manager,
+            refs,
+            target,
+            project,
+            board,
+        })
+    }
+
+    fn visible_member(&self, id: &str) -> bool {
+        self.target["leader"] == id
+            || self.target["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["agent"] == id)
+    }
+
+    fn people(&self, db: &Connection) -> Result<Vec<Value>> {
+        let mut people = Vec::new();
+        for id in self.board.seats.keys() {
+            let person = address::person(db, id)?;
+            let mut row = json!({"id":id,"identity":person.address.identity,"name":person.name,
+                "role":if self.board.leader(id){"leader"}else{"member"}});
+            if !self.board.leader(id) {
+                let Some(member) = self.target["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["agent"] == *id && c["identity"] == person.address.identity)
+                else {
+                    continue;
+                };
+                row["assignee_ref"] = member["assignee_ref"].clone();
+            }
+            people.push(row);
+        }
+        Ok(people)
+    }
+
+    // The immutable stamp includes both instances, the shared identity and
+    // its appointments, each board version, authority and the active links.
+    // The model receives only the projected demands and an opaque reference.
+    fn conflicts(&self, db: &Connection, uid: &str) -> Result<Vec<Value>> {
+        let page = director::coordination::scoped_snapshot(db, &self.manager)?;
+        let links = relation::list(db, uid)?;
+        let mut result = Vec::new();
+        for row in page["conflicts"].as_array().into_iter().flatten() {
+            let requests = row["requests"]
+                .as_array()
+                .ok_or_else(|| Error::Conflict("coordination_changed".into()))?;
+            if !requests.iter().any(|r| r["instance"] == uid) {
+                continue;
+            }
+            let mut relations = Vec::new();
+            let covered =
+                requests.iter().all(|r| {
+                    let Some(p) = self.refs.iter().find(|p| {
+                        p["project_ref"] == r["instance"] && p["project"] == r["project"]
+                    }) else {
+                        return false;
+                    };
+                    if p["leader"] != row["agent"]
+                        && !p["candidates"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|c| c["agent"] == row["agent"] && c["identity"] == row["identity"])
+                    {
+                        return false;
+                    }
+                    if r["instance"] != uid {
+                        let Some(link) = links.iter().find(|l| {
+                            (l["from"] == r["instance"] || l["to"] == r["instance"])
+                                && relation::enabled(l, "report")
+                                && relation::enabled(l, "receipt")
+                        }) else {
+                            return false;
+                        };
+                        relations.push(link);
+                    }
+                    true
+                });
+            if !covered {
+                result.push(json!({"agent":row["agent"],"blocked":true}));
+                continue;
+            }
+            let stamp = director::coordination::scoped_observation(db, &self.manager, row)?;
+            let candidate = &stamp["candidate"];
+            let token = sha256_hex(&json!([uid, row["problem"], stamp, relations]).to_string());
+            let runnable = stamp["available"] == true
+                && candidate["project"] == self.project.name
+                && candidate["owner"]
+                    .as_str()
+                    .is_some_and(|id| self.visible_member(id));
+            result.push(json!({"agent":row["agent"],"name":row["name"],"requests":requests,
+                "conflict_ref":token,"runnable":runnable,"candidate":if runnable{candidate.clone()}else{Value::Null},
+                "boards":stamp["boards"]}));
+        }
+        Ok(result)
+    }
+
+    fn rows(&self, db: &Connection, uid: &str, view: &str) -> Result<Vec<Value>> {
+        let b = &self.board;
+        match view {
+            "people" => self.people(db),
+            "candidates" => secretary::nomination_pool(db, uid, b, &self.manager),
+            "coordination" => self.conflicts(db, uid),
+            "meetings" => meetings::chat::manager_meetings(db, uid, &self.manager),
+            "reports" | "progress" => {
+                let gate = admission::Gate::load(db, &self.project.name, b)?;
+                let mut rows = Vec::new();
+                for o in &b.orders {
+                    if !o.owner_verified || !self.visible_member(&o.owner) {
+                        continue;
+                    }
+                    if view == "reports" {
+                        if matches!(o.state.as_str(), "SUBMITTED" | "ACCEPTED")
+                            && o.result.is_some()
+                        {
+                            let report = sha256_hex(
+                                &json!([
+                                    uid,
+                                    self.manager["epoch"],
+                                    o.id,
+                                    o.version,
+                                    o.delivery_run
+                                ])
+                                .to_string(),
+                            );
+                            rows.push(json!({"order_id":o.id,"revision":o.version,"state":o.state,"report_ref":report}));
+                        }
+                    } else {
+                        rows.push(json!({"order_id":o.id,"revision":o.version,"state":o.state,"owner":o.owner,
+                            "parent":o.parent,"running":o.run.is_some(),"paused":gate.paused(),
+                            "eligible":o.state=="READY" && gate.order(b,o) && o.run.is_none() && b.blockers(o,&self.project).is_empty()}));
+                    }
+                }
+                Ok(rows)
+            }
+            _ => invalid("invalid_chat_view"),
+        }
+    }
+}
+
+pub(in crate::store::work::personal::requests) fn lookup(call: &Call<'_>) -> Result<Value> {
+    let a = call.args;
+    models::check_fields(a, &["view", "project_ref", "offset"])?;
+    let view = field(a, "view")?;
+    if !VIEWS.contains(&view) {
+        return invalid("invalid_chat_view");
+    }
+    let offset = match a.get("offset") {
+        None => 0,
+        Some(v) => integer(Some(v), 0, i64::MAX, "invalid_cursor")? as usize,
+    };
+    let mut resource = json!({"kind":"manager_metadata","view":view});
+    let mut result = json!({"state":"verified","view":view,"offset":offset});
+    let rows = if view == "projects" {
+        if a.get("project_ref").is_some() {
+            return invalid("invalid_tool_arguments");
+        }
+        projects(call.db, call.turn)?
+            .into_iter()
+            .map(|p| json!({"name":p["project"],"project_ref":p["project_ref"]}))
+            .collect()
+    } else {
+        let uid = field(a, "project_ref")?;
+        let scope = Scope::load(call.db, call.turn, uid)?;
+        resource["project"] = json!(scope.project.name);
+        resource["instance"] = json!(uid);
+        result["board_version"] = json!(scope.board.version);
+        scope.rows(call.db, uid, view)?
+    };
+    let start = offset.min(rows.len());
+    let end = (start + 16).min(rows.len());
+    result["project_ref"] = resource["instance"].clone();
+    result["items"] = json!(rows[start..end]);
+    result["total"] = json!(rows.len());
+    result["next_offset"] = json!((end < rows.len()).then_some(end));
+    call.record(&resource, result)
+}
+
+pub(super) use proposals::{approve, propose};

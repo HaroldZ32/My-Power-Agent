@@ -2,7 +2,7 @@
 //! grants first and pass the exact constraints stored for this operation.
 use super::*;
 use crate::store::dispatch::{Action, Item};
-use action::{Create, Dispatch, MeetingWhen, WorkKind, WriteLimits};
+use action::{Create, Dispatch, WorkKind, WriteLimits};
 use rusqlite::Transaction;
 
 pub(super) fn create(
@@ -98,8 +98,8 @@ pub(super) fn create(
     let mut input = json!({"action":"create","request_id":format!("dispatch-{operation}"),
         "expected_instance":uid,"version":board.version,"outcome":spec.outcome,"dispatch_intent":mode,
         "planning":planning,"work_kind":spec.work_kind,"write_paths":limits.allow,
-        "require_independent":spec.require_independent,"meeting_first":spec.meeting_when==MeetingWhen::BeforeWork,
-        "meeting_decision":spec.reserve_decision});
+        "require_independent":spec.require_independent,"meeting_when":spec.meeting_when,
+        "reserve_decision":spec.reserve_decision});
     if let Some(scope) = spec.scope {
         input["scope"] = json!(scope);
     }

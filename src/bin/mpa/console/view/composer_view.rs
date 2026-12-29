@@ -488,6 +488,43 @@ impl App {
                         .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),
                     );
                 }
+                for (i, update) in items(&turn["dispatch_updates"]).iter().enumerate() {
+                    let reason = update["reason"]
+                        .as_str()
+                        .or_else(|| update["blocked"].as_str());
+                    let status = match text(&update["state"]) {
+                        "dispatched_to_manager" => {
+                            tr("Registered · awaiting manager", "已登记，待经理处理")
+                        }
+                        "blocked" => tr("Waiting", "等待处理"),
+                        "denied" => tr("Declined", "未获授权"),
+                        "needs_review" => tr("Review required", "待核对"),
+                        "reconcile" => tr("Check receipt", "待对账"),
+                        "registered" => tr("Registered", "已登记"),
+                        "DRAFT" => tr("Registered draft", "已登记草稿"),
+                        "READY" if reason.is_none() => {
+                            tr("Queued · awaiting claim", "已排队，待领取")
+                        }
+                        "READY" | "issued" => tr("Order issued", "已建单"),
+                        value => value,
+                    };
+                    let mut parts = vec![
+                        tr("Dispatch", "交办"),
+                        text(&update["operation_id"]),
+                        status,
+                    ];
+                    if let Some(goal) = update["goal"].as_str() {
+                        parts.push(goal)
+                    }
+                    if let Some(reason) = reason.filter(|r| *r != "draft") {
+                        parts.push(matter_progress::reason(reason))
+                    }
+                    sections.push(Section::new(
+                        format!("{id}/dispatch/{i}"),
+                        visible(&parts.join(" · ")),
+                        Style::new(),
+                    ));
+                }
                 for (i, item) in items(&turn["inquiry_answers"]).iter().enumerate() {
                     let role = tr("Leader reply", "负责人答复");
                     sections.push(Section::new(

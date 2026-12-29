@@ -107,6 +107,16 @@ pub(in crate::store::work) fn review(
     input: &mut Value,
     installed: &[&str],
 ) -> Result<Value> {
+    preview(db, p, b, input, Some(installed))
+}
+
+fn preview(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    input: &mut Value,
+    installed: Option<&[&str]>,
+) -> Result<Value> {
     let op = field(input, "action")?.to_owned();
     let uid = field(input, "expected_instance")?;
     if op == "meeting.policy" {
@@ -151,7 +161,7 @@ pub(in crate::store::work) fn review(
         }
     }
 
-    let mut review = m.preview(db, b, Some(installed))?;
+    let mut review = m.preview(db, b, installed)?;
     if op == "meeting.resume" && review["can_open"] != true {
         return conflict("meeting_participant_unavailable");
     }
@@ -182,13 +192,13 @@ pub(in crate::store::work) fn review(
         });
         // The caller runs the original edit under a rollback-only savepoint.
         // Only the final meeting request may publish an invitation or decision.
-        let result = m.edit(db, p, b, input, "0", Some(installed))?;
+        let result = m.edit(db, p, b, input, "0", installed)?;
         if op == "meeting.decide" {
             review["selection"] = result["selection"].clone();
         }
         if op == "meeting.reopen" {
             let next = Meeting::load(db, uid, field(&result, "meeting_id")?)?;
-            let mut rep = next.preview(db, b, Some(installed))?;
+            let mut rep = next.preview(db, b, installed)?;
             if rep["can_open"] != true {
                 return conflict("meeting_participant_unavailable");
             }
@@ -214,6 +224,40 @@ pub(in crate::store::work) fn review(
             review["after_next"] = json!(m.next_step());
             review["next_responsible"] = m.responsible_actor();
         }
+    }
+    Ok(review)
+}
+
+// The meeting policy is checked again by Meeting::new. Hosts see only
+// metadata about meetings in which this exact appointment participates.
+pub(in crate::store::work) fn manager_meetings(
+    db: &Connection,
+    uid: &str,
+    manager: &Value,
+) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT body FROM requirement_meetings WHERE uid=? AND phase<>'CLOSED'
+        AND body->>'$.manager.agent'=? AND body->>'$.manager.epoch'=? ORDER BY created_ms,id",
+    )?;
+    let rows=stmt.query_map(params![uid,field(manager,"agent")?,manager["epoch"].as_i64()],|r|{
+        let m=stored_json(r.get(0)?)?;
+        Ok(json!({"meeting_id":m["id"],"goal":m["goal"],"revision":m["revision"],"phase":m["phase"],"round":m["round"]}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(in crate::store::work) fn manager_proposal(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    input: &mut Value,
+) -> Result<Value> {
+    if input["action"] != "meeting.open" {
+        return conflict("office_dispatch_not_authorized");
+    }
+    let review = preview(db, p, &mut b.clone(), input, None)?;
+    if review["can_open"] != true {
+        return conflict("meeting_participant_unavailable");
     }
     Ok(review)
 }

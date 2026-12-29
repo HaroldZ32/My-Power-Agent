@@ -8,6 +8,7 @@ mod provenance;
 pub(super) use provenance::inherit;
 pub(super) mod native;
 pub(in crate::store) mod plans;
+pub(in crate::store::work) mod v2;
 
 // Bound the model context, not the ledger. Keep the tail in chronological
 // order so recent decisions and receipts survive long research turns.
@@ -177,6 +178,7 @@ fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
     }
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
     db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
+    manager_queue::cancel_declined(db)?;
     release_empty_reservations(db)?;
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
     Ok(())
@@ -228,6 +230,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?1)",[now])?;
     db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",[now])?;
     if !expired.is_empty() {
+        manager_queue::cancel_declined(db)?;
         release_empty_reservations(db)?;
     }
     for (id, revision) in expired {
@@ -541,13 +544,19 @@ impl Call<'_> {
             // An appointment is part of the local permission, not a model input.
             source.remove("membership");
         }
+        if self.turn["dispatch_protocol"] == 2
+            && self.tool == "chat_lookup"
+            && result["state"] == "verified"
+        {
+            v2::assignee_refs(self.turn, resource, &mut result);
+        }
         summarize_staffing_receipt(&mut result);
         if result.to_string().len() > MAX_TOOL_RESULT_BYTES {
             return invalid("tool_result_too_large");
         }
         self.record_disclosure(resource, &result)?;
         self.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state'='waiting'",
+            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state' IN ('waiting','accepting')",
             params![self.id,self.session(),self.key(),self.tool,self.scope(resource),self.args.to_string(),result.to_string(),now])?;
         let event = json!({"tool":self.tool,"call_id":self.id,"observed_ms":now,"source":resource,"state":result["state"],"request":result["request"],"input_version":result["input_version"]});
         self.db.execute("UPDATE personal_turns SET body=json_insert(json_set(body,'$.restricted',json('true'),'$.calls',coalesce(body->'calls',json('[]'))->'$'),'$.calls[#]',json(?)) WHERE request_id=?",
@@ -855,6 +864,14 @@ impl Call<'_> {
 
     fn run(&self, platform: &Value, capacity: i64) -> Result<Value> {
         use super::catalog::PersonalTool;
+        if v2::direct::is_direct(self.turn) {
+            if self.tool == "chat_lookup" {
+                return v2::direct::lookup(self);
+            }
+            if self.tool != "chat_question" {
+                return invalid("tool_not_available");
+            }
+        }
         match PersonalTool::parse(self.tool) {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
@@ -961,7 +978,9 @@ pub(in crate::store::work) fn tool_with_capacity(
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
-    if turn["resume_id"].is_string() && !matches!(tool, "chat_lookup" | "chat_question") {
+    if (turn["resume_id"].is_string() || turn["dispatch_protocol"] == 2)
+        && !matches!(tool, "chat_lookup" | "chat_question")
+    {
         return conflict("resume_requires_bound_item");
     }
     let call = Call {
@@ -1276,6 +1295,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ if expired => json!({"state":"expired"}),
         (_, "cancel") => json!({"state":"cancelled"}),
         ("permission" | "plan", "deny") => json!({"state":"denied"}),
+        ("plan", "approve" | "edit") if item => return conflict("item_review_required"),
         ("plan", "approve") => return plans::authorize(db, &request, req),
         (kind, choice) => {
             current(db, &turn)?;
@@ -1376,6 +1396,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "local_choices",
                                     "root_question_id",
                                     "operation_id",
+                                    "create",
+                                    "selected_instance",
                                     "dispatch_protocol",
                                     "call_turn",
                                 ] {
@@ -1494,7 +1516,11 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                         let selected = options
                             .get(index - 1)
                             .ok_or_else(|| Error::Request("invalid_choice".into()))?;
-                        call.check_project_choice(selected)?;
+                        if item {
+                            v2::check_choice(db, &turn, selected)?;
+                        } else {
+                            call.check_project_choice(selected)?;
+                        }
                         let selected_reply = json!({"state":"answered","project":selected["project"],"instance":selected["instance"],"source":{"kind":"selected_project"}});
                         if item {
                             selected_reply
@@ -1579,6 +1605,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ => {}
     }
     if item {
+        if matches!(state, "denied" | "expired" | "cancelled" | "revoked") {
+            manager_queue::cancel_declined(db)?;
+        }
         return Ok(result);
     }
     let mut body = receipt(db, key)?;
@@ -1659,8 +1688,10 @@ pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
     }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
-    db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred','item_pending','item_deferred') AND turn IN
-        (SELECT request_id FROM personal_turns WHERE status='generating' AND body->>'cancelling'=1)",[])?;
+    if db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred','item_pending','item_deferred') AND turn IN
+        (SELECT request_id FROM personal_turns WHERE status='generating' AND body->>'cancelling'=1)",[])? > 0 {
+        manager_queue::cancel_declined(db)?;
+    }
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
         EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred','item_pending','item_deferred'))",[])?;
     db.execute(
@@ -2354,7 +2385,11 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             .flatten()
             .find(|o| o["project"] == c["project"] && o["instance"] == c["instance"])
             .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
-        call()?.check_project_choice(selected)?;
+        if turn["dispatch_protocol"] == 2 {
+            v2::check_choice(db, turn, selected)?;
+        } else {
+            call()?.check_project_choice(selected)?;
+        }
     }
     if r["kind"] == "permission" {
         let call = call()?;
