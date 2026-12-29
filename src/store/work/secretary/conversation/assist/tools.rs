@@ -30,7 +30,7 @@ pub(super) fn call(
                         "automatic":b.automatic,"paused":b.dispatch.paused(),"orders":page["orders"]}))
                 }
                 "roster" => Ok(json!({"view":"roster","board_version":b.version,
-                    "members":roster(tx,grant,&b)?})),
+                    "members":actions::roster::visible(tx,&grant.project,&b,req,device,grant.allowed.contains(&"create"))?})),
                 _ => deny(),
             }
         }
@@ -46,30 +46,6 @@ pub(super) fn call(
     }
 }
 
-fn roster(db: &Connection, grant: &Grant, board: &Board) -> Result<Vec<Value>> {
-    let mut members = Vec::new();
-    for id in board.seats.keys() {
-        let person = address::person(db, id)?;
-        let leader = board.leader(id);
-        let name = person
-            .name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(96)
-            .collect::<String>();
-        let mut member = json!({"name":name,"role":if leader {"leader"} else {"member"}});
-        if !leader && grant.allowed.contains(&"create") {
-            if let Some(term) = board.appointments.get(id) {
-                member["assignee_ref"] = json!(sha256_hex(
-                    &json!([grant.binding, id, person.address.identity, term]).to_string()
-                ));
-            }
-        }
-        members.push(member);
-    }
-    Ok(members)
-}
-
 fn propose(
     tx: &Transaction<'_>,
     req: &Value,
@@ -83,17 +59,6 @@ fn propose(
     let op = Operation::decode(operation, field(req, "expected_instance")?)?;
     if !grant.allowed.contains(&op.kind()) {
         return deny();
-    }
-    if let Operation::Create(create) = &op {
-        if let Some(reference) = &create.assignee_ref {
-            let b = Board::load(tx, &grant.project)?;
-            if !roster(tx, grant, &b)?
-                .iter()
-                .any(|m| m["assignee_ref"] == *reference)
-            {
-                return deny();
-            }
-        }
     }
     let id = format!(
         "assist-{}",
