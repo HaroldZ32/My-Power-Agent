@@ -19,7 +19,7 @@ pub(in crate::store) use requests::plans::project::{
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::{inquiry, manager::brief as dispatch_brief, message, perform};
-pub(super) use requests::v2::{approve_tx, tool_tx};
+pub(super) use requests::v2::{approve_tx, dependencies::advance_dependencies, tool_tx};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {

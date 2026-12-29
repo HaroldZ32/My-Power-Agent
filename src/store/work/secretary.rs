@@ -900,7 +900,7 @@ impl Service {
 impl Store {
     pub(super) fn secretary(&mut self, req: &Value) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let outcome = if matches!(
+        let mut outcome = if matches!(
             req["action"].as_str(),
             Some("inquiry.preview" | "inquiry.send")
         ) {
@@ -914,6 +914,12 @@ impl Store {
         } else {
             Self::secretary_tx(&tx, req)?
         };
+        if matches!(
+            req["action"].as_str(),
+            Some("personal.decide" | "personal.perform" | "personal.reconcile")
+        ) {
+            personal::advance_dependencies(&tx, &mut outcome)?;
+        }
         tx.commit()?;
         if matches!(
             req["action"].as_str(),

@@ -223,3 +223,51 @@ fn dispatch_v2_revoked_grant_does_not_survive_review_or_enable_siblings() {
     assert_eq!(count(&s.db, "dispatch_items"), 0);
     assert_eq!(count(&s.db, "order_dispatch"), 0);
 }
+
+#[test]
+fn dispatch_v2_forward_dependency_waits_for_the_reviewed_effect() {
+    let (mut s, t, mut spec) = setup();
+    spec.as_object_mut().unwrap().remove("action");
+    let mut child = spec.clone();
+    child["after"] = json!([{"item":2,"receipt":"approved"}]);
+    spec["review"] = json!("before_dispatch");
+    let req = tool(&t, &json!({"action":"create","items":[child,spec]}));
+    let a = s.secretary(&req).unwrap().value;
+    assert_eq!(a["items"][0]["state"], "blocked");
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+    let q = requests::get(&s.db, field(&a["items"][1], "request").unwrap()).unwrap();
+    let ok = json!({"action":"personal.decide","decision":"approve","revision":q["revision"],"id":q["id"],"review_id":q["review_id"]});
+    let issued = s.secretary(&ok).unwrap().value;
+    assert!(issued["goal"].is_string());
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+    s.secretary(&ok).unwrap();
+    let b = s.secretary(&req).unwrap().value;
+    assert_ne!(b["items"][0]["goal"], b["items"][1]["goal"]);
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+    assert_eq!(count(&s.db, "dispatch_actions"), 2);
+    database::dispatch::verify(&s.db, 59).unwrap();
+}
+
+#[test]
+fn dispatch_v2_frozen_review_survives_later_disclosure_but_not_replacement() {
+    let (mut s, t, mut spec) = setup();
+    let sources = |db: &Connection, ids: Value| {
+        db.execute("UPDATE personal_turns SET body=json_set(body,'$.review_required',json('true'),'$.review_sources',json(?)) WHERE request_id='p-root'",[ids.to_string()]).unwrap();
+    };
+    sources(&s.db, json!([{"call_id":"A"}]));
+    spec["review"] = json!("policy");
+    let a = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let q = requests::get(&s.db, field(&a, "request").unwrap()).unwrap();
+    let ok = json!({"action":"personal.decide","decision":"approve","revision":q["revision"],"id":q["id"],"review_id":q["review_id"]});
+    sources(&s.db, json!([{"call_id":"B"}]));
+    assert!(s.secretary(&ok).is_err());
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+    sources(
+        &s.db,
+        json!([{"call_id":"A"},{"call_id":"B","audience":t["to"]["identity"]}]),
+    );
+    assert!(s.secretary(&ok).is_err());
+    s.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES('B',?,'p-root','chat_lookup','','{}','{}',?)",params![field(&t,"session").unwrap(),now_ms()]).unwrap();
+    assert!(s.secretary(&ok).unwrap().value["goal"].is_string());
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+}

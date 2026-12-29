@@ -1,6 +1,7 @@
 //! A transport call can carry several operations. Neither its random ID nor
 //! the current leaf of a paged question identifies a business operation.
 use super::*;
+pub(in crate::store::work) mod dependencies;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
 
@@ -244,9 +245,25 @@ fn bind(
         AND (u.request_id=s.request OR (u.body->>'parent_turn'=s.request AND u.body->>'root_question_id'=m.question_id))
       RETURNING source",params![limits.to_string(),field(limits,"project")?,uid,operation,spec.item,field(origin,"request_id")?],|r|r.get::<_,String>(0)).optional()?
       .ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
+    if !dependencies::ready(tx, &source, &spec.after)? {
+        return Ok(ControlOutcome::plain(
+            json!({"operation_id":operation,"item":spec.item,"state":"blocked","reason":"waiting_for_dependency"}),
+        ));
+    }
+    start(tx, &source, operation, limits, &spec)
+}
+
+fn start(
+    tx: &Transaction<'_>,
+    source: &str,
+    operation: &str,
+    limits: &Value,
+    spec: &Create,
+) -> Result<ControlOutcome> {
+    let uid = field(limits, "project_ref")?;
     if limits["manager"].is_string() {
         let item = Item {
-            source: &source,
+            source,
             slot: (spec.item - 1) as u64,
             uid,
         };
@@ -540,6 +557,13 @@ pub(in crate::store::work) fn tool_tx(
     let source = source(tx, &origin)?;
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;
+    for spec in &specs {
+        for dep in &spec.after {
+            if let action::After::Operation { operation_id, .. } = dep {
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND operation_id=? AND call_id IS NOT NULL)",params![source,operation_id],|r|r.get::<_,bool>(0))?{return invalid("unknown_dispatch_operation");}
+            }
+        }
+    }
     let mut replies = Vec::new();
     let mut out = ControlOutcome::plain(Value::Null);
     for mut spec in specs {
@@ -553,9 +577,6 @@ pub(in crate::store::work) fn tool_tx(
         let mut reply = json!({"operation_id":operation,"item":spec.item});
         if spec.pending.is_some() {
             reply = card(&call, &spec, &operation, None)?;
-        } else if !spec.after.is_empty() {
-            reply["state"] = json!("blocked");
-            reply["reason"] = json!("waiting_for_dependency");
         } else {
             match constraints(tx, &origin, &spec) {
                 Err(e @ Error::Storage(_)) => return Err(e),
@@ -614,6 +635,29 @@ pub(in crate::store::work) fn approve_tx(
     let op = field(&q, "operation_id")?;
     let spec: Create = decode(q["limits"]["create"].to_string())?;
     let mut limits = constraints(tx, &parent, &spec)?;
+    // A later independent lookup cannot have influenced this already
+    // frozen proposal. Keep its evidence only if the original log remains
+    // an exact prefix. Always revalidate all current grants above.
+    let old = q["limits"]["review_sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let current = limits["review_sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !current.starts_with(old) {
+        return conflict("stale_review");
+    }
+    for later in &current[old.len()..] {
+        if later["audience"]!=parent["to"]["identity"] || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_calls p JOIN chat_calls d ON p.session=d.session AND d.seq>p.seq
+             JOIN personal_turns t ON t.request_id=d.turn AND t.body->>'session'=d.session
+             WHERE p.id=? AND p.session=? AND d.id=? AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)",
+            params![field(&q,"call_id")?,field(&q,"session")?,field(later,"call_id")?,field(&parent["to"],"identity")?,field(&q,"turn")?],
+            |r|r.get::<_,bool>(0))? {return conflict("stale_review");}
+    }
+    limits["review_sources"] = q["limits"]["review_sources"].clone();
     if q["limits"] != limits
         || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
     {
