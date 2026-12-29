@@ -407,7 +407,7 @@ fn effects(e: &Value, lines: &mut Vec<String>, delegated: bool) {
             lines.push(view::visible(&intake::describe(e)));
         }
         _ => {
-            if e["coordination"].is_object() {
+            if e["coordination"]["agent"].is_string() && e["coordination"]["requests"].is_array() {
                 lines.extend(coordination::impact(&e["coordination"], "staff"));
             }
             staffing(e, lines)
