@@ -13,6 +13,13 @@ class CatalogChecks(unittest.TestCase):
         with self.assertRaises(CheckFailed):
             check_catalog("delegated_manager", manager | {"chat_question"})
 
+    def test_review_roles_have_no_general_project_access(self):
+        for role in ("manager_coordination", "manager_issue"):
+            check_catalog(role, {"whoami", "manager_submit"})
+            for unexpected in ("chat_lookup", "secretary_context", "secretary_step"):
+                with self.subTest(role=role, unexpected=unexpected), self.assertRaises(CheckFailed):
+                    check_catalog(role, {"whoami", "manager_submit", unexpected})
+
     def test_a_truncated_secretary_is_not_the_dispatch_role(self):
         dispatch = {"whoami", "chat_lookup", "chat_question", "chat_goal", "chat_order"}
         check_catalog("personal_dispatch", dispatch)

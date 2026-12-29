@@ -36,24 +36,6 @@ impl Scope {
 }
 
 impl Services {
-    /// A tool-free legacy proposal can only complete or remain in the
-    /// same thinking phase. Probe the original authority without opening
-    /// another session, publishing a partial answer or renewing on bytes.
-    pub(crate) async fn proposal_stall<F, Fut>(probe: F) -> ControlError
-    where
-        F: FnMut() -> Fut,
-        Fut: std::future::Future<Output = Result<(), ControlError>>,
-    {
-        let (clock, rx) = watch::channel(Window::thinking());
-        let reason = monitor(rx, probe).await;
-        drop(clock);
-        if reason.code() == "service_timeout" {
-            ControlError::Internal("director_timeout".into())
-        } else {
-            reason
-        }
-    }
-
     // An interrupt removes the scope under this same lock. No delayed tool
     // response can reinsert a token or renew an expired attempt.
     pub(super) fn advance(&self, key: &TokenDigest) -> Result<(), ControlError> {
@@ -172,14 +154,15 @@ mod tests {
     async fn v21_read_only_proposal_probes_twice_without_resending() {
         let start = Instant::now();
         let mut probes = vec![];
-        let reason = Services::proposal_stall(|| {
+        let (_clock, rx) = watch::channel(Window::thinking());
+        let reason = monitor(rx, || {
             probes.push(start.elapsed());
             async { Ok(()) }
         })
         .await;
         assert_eq!(probes, [SLOW, SLOW * 2]);
         assert_eq!(start.elapsed(), STALLED);
-        assert!(matches!(reason, ControlError::Internal(text) if text == "director_timeout"));
+        assert_eq!(reason.code(), "service_timeout");
     }
 
     #[tokio::test(start_paused = true)]
