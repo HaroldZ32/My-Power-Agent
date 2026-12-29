@@ -201,6 +201,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
         "dispatch_role",
         "business_reads",
         "prompt",
+        "local_sources",
         "review_required",
         "review_sources",
         "project_refs",

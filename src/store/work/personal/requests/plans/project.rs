@@ -1,6 +1,6 @@
 //! M68 E1 (`O20`–`O23`, `O47`): Narrow typed domain tool `chat_project` for
 //! ordinary project creation (empty managed workspace or user-supplied
-//! 1-based `[local source]`), status transitions (`pause`, `resume`, `abort`),
+//! 1-based locally selected source index), status transitions (`pause`, `resume`, `abort`),
 //! safe deletion with `uid` cascade invalidation, digest-pinned `GitAction`
 //! operations (`git_apply`, `git_revoke`, `git_reconcile` — never arbitrary
 //! shell commands), and formal snapshot `version_restore`.

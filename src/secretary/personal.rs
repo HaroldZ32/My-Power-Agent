@@ -529,6 +529,9 @@ impl ControlPlaneHandle {
             "personal_attempt":turn["starts"],
         });
         if secretary {
+            if let Some(sources) = turn["local_sources"].as_array() {
+                input["local_source_count"] = json!(sources.len());
+            }
             input["open_matters"] = context::open_matters(&turn["open_matters"]);
             input["report_references"] = turn["report_references"].clone();
             let p = &turn["progress"];

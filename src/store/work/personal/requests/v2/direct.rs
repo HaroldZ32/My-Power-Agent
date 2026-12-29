@@ -219,7 +219,30 @@ impl Scope {
 }
 
 pub(in crate::store::work::personal::requests) fn lookup(call: &Call<'_>) -> Result<Value> {
-    let a = call.args;
+    let (resource, result) = projection(call.db, call.turn, call.args)?;
+    call.record(&resource, result)
+}
+
+// Recompute the visible page without logging another call. Comparing the
+// entire projection also detects changed names, pagination, and appointments.
+pub(in crate::store::work::personal::requests) fn reusable(
+    db: &Connection,
+    turn: &Value,
+    prior: &Value,
+) -> bool {
+    let mut args = json!({"view":prior["view"],"offset":prior["offset"]});
+    if !prior["project_ref"].is_null() {
+        args["project_ref"] = prior["project_ref"].clone();
+    }
+    projection(db, turn, &args).is_ok_and(|(source, page)| {
+        source == prior["source"]
+            && page
+                .as_object()
+                .is_some_and(|m| m.iter().all(|(k, v)| prior.get(k) == Some(v)))
+    })
+}
+
+fn projection(db: &Connection, turn: &Value, a: &Value) -> Result<(Value, Value)> {
     models::check_fields(a, &["view", "project_ref", "offset"])?;
     let view = field(a, "view")?;
     if !VIEWS.contains(&view) {
@@ -235,17 +258,17 @@ pub(in crate::store::work::personal::requests) fn lookup(call: &Call<'_>) -> Res
         if a.get("project_ref").is_some() {
             return invalid("invalid_tool_arguments");
         }
-        projects(call.db, call.turn)?
+        projects(db, turn)?
             .into_iter()
             .map(|p| json!({"name":p["project"],"project_ref":p["project_ref"]}))
             .collect()
     } else {
         let uid = field(a, "project_ref")?;
-        let scope = Scope::load(call.db, call.turn, uid)?;
+        let scope = Scope::load(db, turn, uid)?;
         resource["project"] = json!(scope.project.name);
         resource["instance"] = json!(uid);
         result["board_version"] = json!(scope.board.version);
-        scope.rows(call.db, uid, view)?
+        scope.rows(db, uid, view)?
     };
     let start = offset.min(rows.len());
     let end = (start + 16).min(rows.len());
@@ -253,7 +276,7 @@ pub(in crate::store::work::personal::requests) fn lookup(call: &Call<'_>) -> Res
     result["items"] = json!(rows[start..end]);
     result["total"] = json!(rows.len());
     result["next_offset"] = json!((end < rows.len()).then_some(end));
-    call.record(&resource, result)
+    Ok((resource, result))
 }
 
 pub(super) use proposals::{approve, propose};

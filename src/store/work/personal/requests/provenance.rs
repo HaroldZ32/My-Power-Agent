@@ -8,8 +8,13 @@ pub(super) fn contains_body(view: &str, result: &Value) -> bool {
         // These projections are built from the local directory and structured
         // state. None includes work descriptions or retrieved notes.
         "people" | "projects" | "team_names" | "team_leader" | "team_count" | "team_load"
-        | "team_members" | "staff_config" | "residents" | "models" | "candidates"
-        | "coordination" | "history" | "deliveries" => false,
+        | "team_members" | "staff_config" | "models" | "candidates" | "coordination"
+        | "history" | "deliveries" => false,
+        "residents" => result["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["last_error"].as_str().is_some_and(|e| !e.is_empty())),
         // Queue rows only contain status. Explicit order detail includes the
         // outcome, scope and acceptance text.
         "progress" | "attention" => {
@@ -209,4 +214,24 @@ pub(super) fn check_review(
         }
     }
     Ok(())
+}
+
+#[test]
+fn residents_only_register_external_errors_and_progress_omits_body_text() {
+    assert!(!contains_body(
+        "residents",
+        &json!({"items":[{"last_error":null},{"last_error":""}]})
+    ));
+    assert!(contains_body(
+        "residents",
+        &json!({"items":[{"last_error":"e"}]})
+    ));
+    assert!(!contains_body(
+        "progress",
+        &json!({"orders":[{"order_id":"w","version":2}]})
+    ));
+    assert!(contains_body(
+        "progress",
+        &json!({"orders":[{"title":"t"}]})
+    ));
 }

@@ -53,72 +53,7 @@ fn resolve_item(
         return Ok(Ok(found.clone()));
     }
 
-    let needle = people::fold(raw);
-    let exact: Vec<&Value> = items
-        .iter()
-        .filter(|v| {
-            v[title_key]
-                .as_str()
-                .is_some_and(|t| people::fold(t) == needle)
-        })
-        .collect();
-    match exact.as_slice() {
-        [only] => return Ok(Ok((*only).clone())),
-        many if many.len() > 1 => {
-            let choices = many
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{} · {}",
-                        sanitize_short(v[title_key].as_str().unwrap_or_default(), 96),
-                        v["id"].as_str().unwrap_or_default()
-                    )
-                })
-                .collect();
-            return Ok(Err(clarify(prompt_label, choices)?));
-        }
-        _ => {}
-    }
-
-    for tok in raw.split(|c: char| {
-        c.is_whitespace() || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
-    }) {
-        let t = tok.trim().trim_start_matches('#');
-        if !t.is_empty() {
-            if let Some(found) = items.iter().find(|v| v["id"].as_str() == Some(t)) {
-                return Ok(Ok(found.clone()));
-            }
-        }
-    }
-
-    let matches: Vec<&Value> = items
-        .iter()
-        .filter(|v| {
-            v[title_key]
-                .as_str()
-                .is_some_and(|t| people::fold(t).contains(&needle))
-                || v["id"]
-                    .as_str()
-                    .is_some_and(|id| people::fold(id).contains(&needle))
-        })
-        .collect();
-    match matches.as_slice() {
-        [only] => Ok(Ok((*only).clone())),
-        [] => Ok(Err(Preview::Unavailable(empty_reason))),
-        many => {
-            let choices = many
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{} · {}",
-                        sanitize_short(v[title_key].as_str().unwrap_or_default(), 96),
-                        v["id"].as_str().unwrap_or_default()
-                    )
-                })
-                .collect();
-            Ok(Err(clarify(prompt_label, choices)?))
-        }
-    }
+    Ok(Err(Preview::Unavailable(empty_reason)))
 }
 
 fn names(input: &Value, k: &str) -> Result<Vec<String>> {
@@ -146,71 +81,8 @@ fn orders(board: &Board, parent: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-fn resolve_goal_for_open(
-    call: &Call<'_>,
-    project: &str,
-    uid: &str,
-    board: &Board,
-    selector: Option<&str>,
-) -> PlanCheck<Value> {
+fn resolve_goal_for_open(board: &Board, selector: Option<&str>) -> PlanCheck<Value> {
     let candidates = orders(board, None);
-    if let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(ord) = order::parse_order_ordinal(raw) {
-            if let Some(obs) = order::load_recent_observed_orders(call.db, call.turn, project, uid)?
-            {
-                if obs["ordinal_ambiguous"] == true {
-                    if candidates.is_empty() {
-                        return Ok(Err(Preview::Unavailable("no_matching_meeting_or_goal")));
-                    }
-                    let choices = candidates
-                        .iter()
-                        .map(|v| {
-                            format!(
-                                "{} · {}",
-                                sanitize_short(v["title"].as_str().unwrap_or_default(), 96),
-                                v["id"].as_str().unwrap_or_default()
-                            )
-                        })
-                        .collect();
-                    return Ok(Err(clarify(
-                        "Order list was paged or multi-section; please confirm the goal · 工单列表曾翻页或含多个分段，请确认要发起会议的目标",
-                        choices,
-                    )?));
-                }
-                let items = entries(&obs["items"]);
-                let Some(item) = items
-                    .iter()
-                    .find(|row| row["ordinal"].as_u64() == Some(ord as u64))
-                else {
-                    return Ok(Err(Preview::Unavailable("order_ordinal_out_of_range")));
-                };
-                if let Some(oid) = item["order_id"].as_str() {
-                    if let Some(found) = candidates.iter().find(|v| v["id"].as_str() == Some(oid)) {
-                        return Ok(Ok(found.clone()));
-                    }
-                    return Ok(Err(Preview::Unavailable("invalid_meeting_goal")));
-                }
-                return Ok(Err(Preview::Unavailable("no_matching_meeting_or_goal")));
-            }
-            if candidates.is_empty() {
-                return Ok(Err(Preview::Unavailable("no_matching_meeting_or_goal")));
-            }
-            let choices = candidates
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{} · {}",
-                        sanitize_short(v["title"].as_str().unwrap_or_default(), 96),
-                        v["id"].as_str().unwrap_or_default()
-                    )
-                })
-                .collect();
-            return Ok(Err(clarify(
-                "Order list has not been shown yet; please confirm the goal · 尚未展示工单列表，请确认要发起会议的目标",
-                choices,
-            )?));
-        }
-    }
     resolve_item(
         &candidates,
         selector,
@@ -445,7 +317,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             .filter(|_| same_arg("goal") && same_arg("project"))
             .and_then(|pe| pe["input"]["goal"].as_str())
             .or(raw_goal);
-        let goal = match resolve_goal_for_open(call, project, uid, &board, eff_goal)? {
+        let goal = match resolve_goal_for_open(&board, eff_goal)? {
             Ok(g) => g,
             Err(q) => return Ok(q),
         };
@@ -610,31 +482,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     {
                         input["run"] = exact["run"].clone();
                     } else {
-                        let profiles = secretary::overview_people(db)?;
-                        let needle = people::fold(sel_run);
-                        let bare = sel_run.trim_start_matches('#');
-                        let mut by_agent_or_tok: Vec<&Value> = failed_runs
-                            .iter()
-                            .filter(|f| {
-                                let aid = f["agent"].as_str().unwrap_or_default();
-                                let rid = f["run"].as_str().unwrap_or_default();
-                                aid == bare
-                                    || profiles
-                                        .get(aid)
-                                        .is_some_and(|(nm, _)| people::fold(nm) == needle)
-                                    || sel_run
-                                        .split(|c: char| {
-                                            c.is_whitespace() || matches!(c, '·' | '(' | ')')
-                                        })
-                                        .any(|tok| tok.trim() == rid)
-                            })
-                            .collect();
-                        by_agent_or_tok.dedup_by_key(|f| f["run"].as_str().unwrap_or_default());
-                        if by_agent_or_tok.len() == 1 {
-                            input["run"] = by_agent_or_tok[0]["run"].clone();
-                        } else {
-                            input["run"] = json!(sel_run);
-                        }
+                        return Ok(Preview::Unavailable("meeting_run_not_found"));
                     }
                 } else if failed_runs.len() == 1 {
                     input["run"] = failed_runs[0]["run"].clone();

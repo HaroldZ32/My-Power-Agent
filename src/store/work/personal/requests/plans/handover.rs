@@ -54,9 +54,7 @@ fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order
                 && o.integration
                     .as_ref()
                     .is_some_and(|i| i["promoted_revision"].is_number())
-                && query.is_none_or(|s| {
-                    o.id == s || people::fold(&o.outcome).contains(&people::fold(s))
-                })
+                && query.is_none_or(|s| o.id == s)
         })
         .collect::<Vec<_>>();
     match choices.as_slice() {

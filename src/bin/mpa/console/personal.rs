@@ -32,6 +32,8 @@ pub(super) enum Operation {
     Review,
     Bind,
     Workspace,
+    Source,
+    ClearSources,
     Send,
     Update,
     Interrupt,
@@ -62,6 +64,7 @@ pub(super) struct Thread {
     binding: Option<Value>,
     hidden: BTreeMap<String, (i64, BTreeSet<String>)>,
     retry: BTreeMap<String, Value>,
+    transfer_review: Option<Value>,
 }
 
 // Keep the choice explicit until the four-host delivery gate is complete.
@@ -71,17 +74,21 @@ pub(super) fn dispatch_v2() -> bool {
 }
 
 impl Thread {
-    fn outgoing(&self, value: &str, v2: bool) -> Result<Value> {
+    fn outgoing(&self, value: &str, v2: bool, sources: &[String]) -> Result<Value> {
+        let local = (!sources.is_empty()).then(|| json!(sources));
         if let Some(old) = self
             .retry
             .get(self.identity())
-            .filter(|r| r["text"] == value)
+            .filter(|r| r["text"] == value && r.get("local_sources") == local.as_ref())
         {
             return Ok(old.clone());
         }
         let mut req = json!({"action":"personal.send","to":self.peer["address"],
             "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,
             "text":value,"fingerprint":self.model["fingerprint"]});
+        if let Some(local) = local {
+            req["local_sources"] = local;
+        }
         if v2 {
             req["dispatch_protocol"] = json!(2);
         }
@@ -486,7 +493,11 @@ impl App {
             _ => options()?.connect_client().await?,
         };
         match op {
-            Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::Workspace
+            | Operation::Clear
+            | Operation::Restore
+            | Operation::Source
+            | Operation::ClearSources => unreachable!(),
             Operation::Related | Operation::Suggest => {
                 self.home_choices(op == Operation::Suggest);
                 return Ok(());
@@ -694,7 +705,11 @@ impl App {
             }
             Operation::Send => {
                 let id = self.personal.identity().to_owned();
-                let req = self.personal.outgoing(value, dispatch_v2())?;
+                let req = self.personal.outgoing(
+                    value,
+                    dispatch_v2(),
+                    &self.composer.draft.local_sources,
+                )?;
                 self.personal.retry.insert(id.clone(), req.clone());
                 let result = match client.secretary(req).await {
                     Ok(result) => result,
@@ -769,6 +784,56 @@ impl App {
         None
     }
 
+    pub(super) fn add_local_source(&mut self, path: &str) {
+        let sources = &mut self.composer.draft.local_sources;
+        if !self.personal.secretary()
+            || sources.len() >= 32
+            || !(std::path::Path::new(path).is_absolute() || path.starts_with("~/"))
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+        {
+            self.notice = tr(
+                "Use an absolute path · up to 32 local sources",
+                "请填写绝对路径 · 最多 32 个本机来源",
+            )
+            .into();
+            return;
+        }
+        sources.push(path.into());
+        self.notice = format!(
+            "{} {} · /clear-sources",
+            tr("Local sources", "本机来源"),
+            sources.len()
+        );
+    }
+
+    fn current_transfer(&self) -> Value {
+        json!([
+            self.personal.peer["address"],
+            self.personal.model,
+            self.composer.draft.editor.text,
+            self.composer.draft.local_sources
+        ])
+    }
+
+    pub(super) fn confirm_personal(&mut self) -> Option<(Op, String)> {
+        if !self.personal_home()
+            || self.send_block().is_some()
+            || self.personal.transfer_review.take().as_ref() != Some(&self.current_transfer())
+        {
+            self.notice = tr(
+                "Recipient or draft changed · review again",
+                "接收方或草稿已变更，请重新核对",
+            )
+            .into();
+            return None;
+        }
+        Some((
+            Op::Personal(Operation::Send),
+            self.composer.draft.editor.text.trim().to_owned(),
+        ))
+    }
+
     pub(super) fn send_personal(&mut self, value: String) -> Option<(Op, String)> {
         if let Some(reason) = self.send_block() {
             if !self.personal.model.is_object()
@@ -783,6 +848,37 @@ impl App {
                 return Some((Op::Personal(Operation::Profiles), String::new()));
             }
             self.notice = reason;
+            return None;
+        }
+        let draft = &self.composer.draft;
+        if draft.review_transfer || !draft.local_sources.is_empty() {
+            let model = &self.personal.model;
+            let account = model["source"]
+                .as_str()
+                .unwrap_or(tr("default account", "默认账号"));
+            let selected = model["model"]
+                .as_str()
+                .unwrap_or(tr("host default", "宿主默认模型"));
+            let mut preview = format!("{} · {} · {} / {} · {}\n{}\n",
+                tr("Private chat", "个人对话"), self.personal.caption(),
+                view::visible(text(&model["harness"])), view::visible(selected), view::visible(account),
+                tr("The message below will be shared with the selected model and authorized chat context. Remove private data first. Esc to edit.",
+                   "以下原话与已授权的对话上下文将发送给所选模型。请先移除隐私内容，Esc 返回编辑。"));
+            if !draft.local_sources.is_empty() {
+                preview.push_str(tr(
+                    "Local only · /clear-sources",
+                    "仅本机使用 · /clear-sources",
+                ));
+                for (i, path) in draft.local_sources.iter().enumerate() {
+                    preview.push_str(&format!("\n{} · {}", i + 1, view::visible(path)));
+                }
+            }
+            preview.push_str(&format!(
+                "\n\n{}\n{value}",
+                tr("Message to share", "本次发送的原话")
+            ));
+            self.personal.transfer_review = Some(self.current_transfer());
+            self.dialog = Some(Dialog::Confirm(Op::Personal(Operation::Send), preview));
             return None;
         }
         Some((Op::Personal(Operation::Send), value))
@@ -800,12 +896,18 @@ mod progress_tests {
             ..Thread::default()
         };
         let raw = mint_random_hex(16).unwrap();
-        let req = thread.outgoing(&raw, true).unwrap();
+        let req = thread.outgoing(&raw, true, &[]).unwrap();
         assert_eq!(req["dispatch_protocol"], 2);
         thread.retry.insert("p".into(), req.clone());
-        assert_eq!(thread.outgoing(&raw, false).unwrap(), req);
+        assert_eq!(thread.outgoing(&raw, false, &[]).unwrap(), req);
+        let source = thread
+            .outgoing(&raw, true, &["/private/path".into()])
+            .unwrap();
+        assert_eq!(source["text"], raw);
+        assert_eq!(source["local_sources"], json!(["/private/path"]));
+        assert_ne!(source["request_id"], req["request_id"]);
         let new = thread
-            .outgoing(&mint_random_hex(16).unwrap(), false)
+            .outgoing(&mint_random_hex(16).unwrap(), false, &[])
             .unwrap();
         assert!(new.get("dispatch_protocol").is_none());
         assert_ne!(new["request_id"], req["request_id"]);

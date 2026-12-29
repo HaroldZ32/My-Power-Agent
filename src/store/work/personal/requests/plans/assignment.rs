@@ -74,69 +74,12 @@ pub(super) fn select_for_turn(
         }
     };
 
-    if let Some(ord) = crate::store::work::personal::parse_display_ordinal(trimmed) {
-        if recent_refs.is_empty() {
-            return Ok(Err(Preview::Unavailable("no_displayed_person_reference")));
-        }
-        let Some(ref_entry) = recent_refs
-            .iter()
-            .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
-        else {
-            return Ok(Err(Preview::Unavailable("ordinal_not_displayed")));
-        };
-        if ref_entry["ambiguous_order"] == true {
-            let found: Vec<&Value> = recent_refs
-                .iter()
-                .filter(|r| r["ambiguous_order"] == true)
-                .filter_map(|r| {
-                    let ident = r["identity"].as_str()?;
-                    rows.iter().find(|p| p["identity"].as_str() == Some(ident))
-                })
-                .collect();
-            if found.len() > 1 {
-                return Ok(Err(clarify(
-                    "Which person? · 请选择同名人员",
-                    found
-                        .iter()
-                        .map(|p| {
-                            format!(
-                                "{} #{} · {}",
-                                p["name"].as_str().unwrap_or_default(),
-                                p["id"].as_str().unwrap_or_default(),
-                                p["role"].as_str().unwrap_or_default()
-                            )
-                        })
-                        .collect(),
-                )?));
-            }
-            return Ok(Err(Preview::Unavailable("ambiguous_displayed_person")));
-        }
-        let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
-        if let Some(p) = rows
-            .iter()
-            .find(|p| p["identity"].as_str() == Some(want_ident))
-        {
-            let diff = build_diff(ref_entry, p);
-            return Ok(Ok((p.clone(), diff)));
-        }
-        let still_exists: bool = !want_ident.is_empty()
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM person_profiles WHERE identity=?1)",
-                [want_ident],
-                |r| r.get(0),
-            )?;
-        if still_exists && project_scope.is_some() {
-            return Ok(Err(Preview::Unavailable("person_left_project")));
-        }
-        return Ok(Err(Preview::Unavailable("person_identity_changed")));
-    }
-
     let mut found = rows
         .iter()
         .filter(|p| named(p, trimmed))
         .collect::<Vec<_>>();
     // Guard against homonym re-hire ("同名重聘"): if a single person on the project
-    // matched by bare name, check whether recent_references had a displayed person
+    // matched by bare name, check whether recent_references had a person
     // with that exact name digest whose immutable identity is DIFFERENT and left!
     if found.len() == 1
         && trimmed != found[0]["id"].as_str().unwrap_or_default()
@@ -1148,37 +1091,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         {
                             idx
                         } else {
-                            let folded = people::fold(order_sel);
-                            let matched: Vec<usize> = b
-                                .orders
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, o)| {
-                                    o.parent.is_some()
-                                        && o.owner == id
-                                        && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                                        && people::fold(&o.outcome).contains(&folded)
-                                })
-                                .map(|(idx, _)| idx)
-                                .collect();
-                            match matched.as_slice() {
-                                [idx] => *idx,
-                                [] => return Ok(Preview::Unavailable("order_not_found")),
-                                many => {
-                                    return clarify(
-                                        "Which subtask to transfer? · 请选择要移交的子工单",
-                                        many.iter()
-                                            .map(|&idx| {
-                                                format!(
-                                                    "{} · {}",
-                                                    b.orders[idx].id,
-                                                    sanitize_outcome(&b.orders[idx].outcome)
-                                                )
-                                            })
-                                            .collect(),
-                                    );
-                                }
-                            }
+                            return Ok(Preview::Unavailable("order_not_found"));
                         }
                     };
                     let child = &b.orders[child_idx];
