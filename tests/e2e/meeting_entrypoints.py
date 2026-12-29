@@ -1,4 +1,5 @@
 """V13/V15. Preserve meeting and decision limits from CLI, workbench and Home."""
+import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -98,13 +99,20 @@ def project(lab):
     return lab.board("app")["instance"]
 
 
-def exercise(lab):
+def scenarios(rows, case):
+    # Keep the no-meeting controls in either subset. Without a selector
+    # every original instruction runs once, including all questions below.
+    return [(prompt, (meeting, decision)) for prompt, (meeting, decision) in rows
+            if case is None or not meeting or decision == (case == "V15")]
+
+
+def exercise(lab, case):
     uid = project(lab)
     lab.api("secretary", action="access", project="app", instance=uid, enabled=True, version=0)
     for route in ("cli", "workbench"):
         # An explicit task command still creates an order when its text
         # describes a question. It must not turn the question into a meeting.
-        cases = CASES + ([(q, (False, False)) for q in QUESTIONS] if route == "cli" else [])
+        cases = scenarios(CASES, case) + ([(q, (False, False)) for q in QUESTIONS] if route == "cli" else [])
         for text, expected in cases:
             n = len(lab.board("app")["orders"])
             if route == "cli":
@@ -131,7 +139,7 @@ def exercise(lab):
         assert reply["status"] == "clarify" and lab.board("app") == before, prompt
 
 
-def home(lab, stack):
+def home(lab, stack, case):
     api = setup(lab, stack, proposed)
     api.tool = "chat_goal"
     uid = project(lab)
@@ -141,7 +149,8 @@ def home(lab, stack):
                 scope="Export", acceptance="Check export", verification="Run tests",
                 work_kind="change", write_paths=["src"])
     with Terminal(lab).open("zh", 130, 43) as tty:
-        for text, expected in TOPICS:
+        topics = scenarios(TOPICS, case)
+        for text, expected in topics:
             source = ("Please give project app this task. " if text.isascii() else "请让 app ") + text
             send(api, tty, source, **args)
             receipt = dispatched(lab, source)
@@ -155,14 +164,18 @@ def home(lab, stack):
             assert turn["status"] == "done" and not pending, prompt
             assert lab.board("app") == before, prompt
         assert not turns(lab)["pending"]
-        print("home", len(TOPICS), "meeting constraints and", len(QUESTIONS), "questions verified")
+        print("home", len(topics), "meeting constraints and", len(QUESTIONS), "questions verified")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=("V13", "V15"),
+                        help="V13 team meetings, V15 user decisions. Run both by default.")
+    selected = parser.parse_args().case
     with tempfile.TemporaryDirectory(prefix="meeting-entry-") as root:
         lab = Lab(Path(root))
         with lab.serve():
-            exercise(lab)
+            exercise(lab, selected)
     with ExitStack() as stack:
         root = stack.enter_context(tempfile.TemporaryDirectory(prefix="meeting-home-"))
-        home(Lab(Path(root)), stack)
+        home(Lab(Path(root)), stack, selected)
