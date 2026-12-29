@@ -68,7 +68,10 @@ fn confirmed(db: &Connection, turn: &Value) -> Result<bool> {
     Ok(r["turn"] == turn["request_id"]
         && r["session"] == turn["session"]
         && r["state"] == "done"
-        && r["receipt"] == *receipt)
+        && r["receipt"] == *receipt
+        // The previous item's receipt remains visible during the next
+        // attempt. Its own reservation or send marker governs recovery.
+        && !orders::pending_items(db, &r)?)
 }
 
 // A final report can be reconstructed from the original local receipt.

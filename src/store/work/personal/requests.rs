@@ -2199,9 +2199,22 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             && turn["continuation"]["remaining_items"]
                 .as_array()
                 .is_some_and(|v| !v.is_empty()))
-        || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
         return conflict("stale_chat_decision");
+    }
+    if r["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+        // A completed root is evidence of work already issued. It may still
+        // be the latest receipt when another frozen item becomes runnable.
+        // Never extend a permission, pending decision or unverified receipt.
+        let completed_item = r["kind"] == "plan"
+            && r["state"] == "done"
+            && r["receipt"] == turn["business"]
+            && r["receipt"]["reconcile_required"] != true
+            && orders::pending_items(db, &r)?
+            && plans::delegation::saved(db, &r)?.as_ref() == Some(&turn["business"]);
+        if !completed_item {
+            return conflict("stale_chat_decision");
+        }
     }
     if r["state"] == "done" {
         let source: Option<String> = db.query_row(
