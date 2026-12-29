@@ -97,6 +97,80 @@ fn the_publication_limit_travels_with_the_shared_local_boundary() {
 }
 
 #[test]
+fn v28_local_results_with_a_coordinated_publication_limit() {
+    automatic("测完分别汇报", "我只需要本地结果，别推送或发布");
+    // A positive delegation can leave the turn open. The external action
+    // must still be blocked independently, including a retry.
+    let turn = json!({"source":"local_human_composer",
+        "prompt":"给 pine 创建目标，只要本地成果，先别推送和发布。"});
+    assert!(intent::check_turn_allows_write_proposal(&turn).is_none());
+    for (tool, action) in [
+        ("chat_goal", "publish"),
+        ("chat_order", "publish"),
+        ("chat_delivery", "publish"),
+        ("chat_delivery", "retry"),
+    ] {
+        assert_eq!(
+            intent::check_turn_allows_tool_proposal(
+                &turn,
+                tool,
+                &json!({"action":action, "method":"git"}),
+                Some("pine")
+            ),
+            Some(intent::TurnDisposition::ExplicitHold),
+        );
+    }
+}
+
+#[test]
+fn v28_preserving_a_function_is_local_to_its_own_assignment() {
+    let only = "已有的 meters(cm) 别动。";
+    let turn = json!({"source":"local_human_composer","prompt":only,"dispatch_evidence":only});
+    assert_eq!(
+        intent::check_turn_allows_tool_proposal(&turn, "chat_goal", &goal("pine"), Some("pine")),
+        Some(intent::TurnDisposition::ExplicitHold)
+    );
+    for tail in [
+        "仅限本地，先别发布",
+        "只要本地结果，不要发布或推送",
+        "各自汇报结果",
+    ] {
+        let (mut s, names) = projects();
+        let [a, b] = &names;
+        let text = format!(
+            "麻烦让两个团队同时开工。{a} 的 jobs.py 增加可选队列。\
+             {b} 的 length.py 请增加反向换算，已有的 meters(cm) 别动。\
+             两边都补单测并跑过，各自做好就汇报。{tail}。"
+        );
+        ask(&s.db, "long", &text);
+        for (i, project) in names.iter().enumerate() {
+            if i > 0 {
+                launch(&s.db, "long").unwrap();
+            }
+            let done = next(&mut s, "long", goal(project));
+            assert!(done["next_review"].is_null());
+            assert_eq!(done["result"]["items"], 2);
+            for brief in briefs(&s, project) {
+                assert_eq!(brief.contains("已有的 meters(cm) 别动"), i == 1);
+                assert_eq!(brief.contains("jobs.py"), i == 0);
+                assert_eq!(brief.contains("length.py"), i == 1);
+                for shared in tail.split('，') {
+                    assert!(brief.contains(shared), "{brief}");
+                }
+            }
+        }
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_requests WHERE state='pending'"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
 fn a_shared_limit_cannot_forward_a_private_note_or_example() {
     for tail in [
         "先别发布 internal.md",
@@ -248,6 +322,13 @@ fn a_local_assignment_never_permits_publication_or_overrides_personal_review() {
 #[test]
 fn an_order_hold_or_another_reservation_keeps_its_scope() {
     for limits in [
+        "只要本地结果，别推送或发布这张工单",
+        "只要本地结果，别推送或发布，先别开工",
+        "已有的 meters(cm) 别动，暂时别改",
+        "已有的文件别动，只要本地结果，别推送或发布",
+        "已有的工程别动，仅限本地，先别发布",
+        "已有的 meters(cm) 和其他文件别动，仅限本地，先别发布",
+        "已有的 meters(cm) 别动，别推送或发布",
         "仅限本地，先别发布这张工单",
         "只在本地做，不要发布草稿",
         "只在本地做，先别发布，先别开工",
