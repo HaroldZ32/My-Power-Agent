@@ -469,22 +469,27 @@ impl App {
                         return Err("inquiry_review_changed".into());
                     }
                     let receipt = client
-                        .secretary(json!({"action":"receipt","request_id":prior["request_id"]}))
-                        .await;
-                    if matches!(&receipt,Err(e) if e.starts_with("HTTP 404: unknown_secretary_request"))
-                    {
-                        self.composer.draft.inquiry = None;
-                        return Err(tr(
-                            "No receipt found. Review a new inquiry before sending.",
-                            "未找到原回执。请重新核对代问内容后发送。",
-                        )
-                        .into());
-                    }
-                    let receipt = receipt?;
+                        .secretary(json!({"action":"inquiry.recover",
+                        "request_id":prior["request_id"],"project":prior["project"],
+                        "expected_instance":prior["expected_instance"]}))
+                        .await?;
                     if receipt["request_id"] != prior["request_id"]
                         || receipt["project"] != prior["project"]
                         || receipt["instance"] != prior["expected_instance"]
                     {
+                        return Err("inquiry_review_changed".into());
+                    }
+                    if receipt["status"] == "interrupted"
+                        && receipt["reason"] == "inquiry_not_reserved"
+                    {
+                        self.composer.draft.inquiry = None;
+                        return Err(tr(
+                            "The original key is closed. Review a new inquiry before sending.",
+                            "原代问未送达，请求号已关闭。请重新核对后再发送。",
+                        )
+                        .into());
+                    }
+                    if !receipt["matter_id"].is_string() || !receipt["summary"].is_string() {
                         return Err("inquiry_review_changed".into());
                     }
                     self.composer.draft.inquiry = None;
