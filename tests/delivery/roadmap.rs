@@ -4,7 +4,7 @@ use super::*;
 
 include!("../fixtures/previous_writer.rs");
 
-const INTAKE: &str = "接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。明天早上告诉我进度。";
+const INTAKE: &str = "补齐登录测试";
 
 fn secretary(p: &TestProject, r: Value) -> Value {
     p.cli(MPA_PROJECT_BIN, &["secretary", &r.to_string()])
@@ -23,7 +23,7 @@ fn login_project() -> TestProject {
     p
 }
 
-fn intake(p: &TestProject, commit: Option<&str>, text: &str) -> Value {
+fn intake(p: &TestProject, commit: Option<&str>, text: &str, follow_up: bool) -> Value {
     for id in ["61", "62", "63"] {
         p.cli(
             MPA_AGENT_BIN,
@@ -51,7 +51,11 @@ fn intake(p: &TestProject, commit: Option<&str>, text: &str) -> Value {
             "snapshots":{"snap":{"commit":commit,"digest":preview["digest"],"write_paths":["src/test_login.py"]}}
         }}),
     );
-    let req = json!({"action":"send","request_id":"intake","text":text});
+    let mut req = json!({"action":"delegate","project":"snap","request_id":"intake","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":text});
+    if follow_up {
+        req["operation"]["follow_up"] =
+            json!({"archive":true,"pull_request_base":"develop","next_morning":true});
+    }
     let pending = secretary(p, req.clone());
     assert_eq!(pending["status"], "confirm");
     assert_eq!(pending["personnel_changes"].as_array().unwrap().len(), 3);
@@ -382,7 +386,7 @@ async fn roadmap_login_survives_replacement_conflict_upgrade_and_lost_pr_receipt
     let refs = git(&p.source, &["show-ref"]);
     p.assignment(LOGIN);
     let daemon = p.start();
-    let receipt = intake(&p, Some(&base), INTAKE);
+    let receipt = intake(&p, Some(&base), INTAKE, true);
     let (_, device) = cards::pair(&p, &daemon, "viewer", json!(["read", "delivery_read"])).await;
     assert_eq!(
         receipt["follow_up"]["deliveries"],
@@ -455,7 +459,7 @@ fn roadmap_plain_directory_rework_restore_and_export_need_no_repository() {
     assert!(!p.source.join(".git").exists());
     p.assignment(LOGIN);
     let daemon = p.start();
-    intake(&p, None, "接管这个项目，让团队补齐登录回归测试。");
+    intake(&p, None, "补齐登录回归测试", false);
     assert!(!p.source.join(".git").exists());
     p.write(json!({"action":"automatic","on":true}));
     let b = submitted(&p, 0);

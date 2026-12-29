@@ -1,34 +1,28 @@
 //! The compatibility workbench creates at most one root per accepted plan.
 //! The transport-normalized key remains in secretary_requests for old receipts.
-//! Source identity uses the authenticated device and the original client key.
+//! New operations here come only from the local administrator.
 use super::*;
 use crate::store::dispatch::{self, Action, Item, Source};
 
-pub(super) fn begin(
-    tx: &Transaction<'_>,
-    req: &Value,
-    plan: &mut Value,
-    origin: Option<(&str, &str)>,
-) -> Result<()> {
+pub(super) fn begin(tx: &Transaction<'_>, req: &Value, plan: &mut Value) -> Result<()> {
     if !plan["pending"]
         .as_array()
         .is_some_and(|steps| steps.iter().any(|s| s["action"] == "create"))
     {
         return Ok(());
     }
-    let (device, key) = origin.unwrap_or(("local", field(req, "request_id")?));
     let contact = address::role(tx, "0", "secretary", None)?;
     let id = Source {
         issuer: "0",
-        device,
-        request: key,
+        device: "local",
+        request: field(req, "request_id")?,
         audience: &contact.address.identity,
         session: field(plan, "operation_id")?,
         original: field(req, "text")?,
     }
     .record(tx)?;
     plan["_dispatch_source"] = json!(id);
-    routing::pin(tx, plan, field(req, "text")?)?;
+    routing::pin(tx, plan)?;
     Ok(())
 }
 

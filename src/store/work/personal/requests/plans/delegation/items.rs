@@ -1,7 +1,6 @@
 //! Selectors refer to the human's order of deliverables, including equal
 //! titles. A test, implementation step or additional path is not a new item.
 use super::*;
-use crate::store::work::director::authority::direct_to_leader;
 
 fn any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|s| text.contains(s))
@@ -406,7 +405,6 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let unquoted = intent::split_quoted_spans(original).0.to_lowercase();
     let mut global_read_only = false;
     let mut global_hold = false;
-    let mut global_direct = false;
     for clause in unquoted.split(['，', ',', '；', ';', '。', '！', '!', '\n']) {
         if any(
             clause,
@@ -422,7 +420,6 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             let part = json!({"prompt":clause});
             global_read_only |= intent::investigation::read_only(&part);
             global_hold |= intent::turn_holds_execution(&part);
-            global_direct |= direct_to_leader(clause);
         }
     }
     for (index, current) in named.iter().enumerate() {
@@ -463,7 +460,6 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             let slot = list.len() as u64;
             let mut constraints = json!({"project":current.project, "clause":current.start,
                 "hold":intent::turn_holds_execution(&part) || global_hold,
-                "direct_to_leader":global_direct || direct_to_leader(&instruction),
                 "read_only":intent::investigation::read_only(&part) || global_read_only});
             let (first, decision) = intent::meeting_limits(evidence);
             let decision = decision || decision_all;
@@ -592,42 +588,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_selected_project_bypasses_the_manager_unless_directed_globally() {
-        for (text, expected) in [
-            (
-                "请把 delta 项目直接交给负责人。另给 omega 项目登记导出任务。",
-                [true, false],
-            ),
-            (
-                "请把 delta 项目交给总经理。另给 omega 项目直接交给负责人。",
-                [false, true],
-            ),
-            (
-                "全部直接交给负责人，请给 delta 项目登记任务。另给 omega 项目登记导出任务。",
-                [true, true],
-            ),
-            (
-                "示例“直接交给负责人”，请给 delta 项目登记任务。另给 omega 项目登记导出任务。",
-                [false, false],
-            ),
-        ] {
-            let named = [
-                Named {
-                    project: "delta".into(),
-                    uid: "a".into(),
-                    start: 0,
-                },
-                Named {
-                    project: "omega".into(),
-                    uid: "b".into(),
-                    start: text.find("另给").unwrap(),
-                },
-            ];
-            let list = parts(text, &named).unwrap();
-            assert_eq!(list.len(), expected.len());
-            for (item, direct) in list.iter().zip(expected) {
-                assert_eq!(item.constraints["direct_to_leader"], direct, "{text}");
-            }
+    fn no_legacy_item_can_infer_a_dispatcher_from_its_evidence() {
+        let text = crate::store::mint_random_hex(18).unwrap();
+        let named = [
+            Named {
+                project: "delta".into(),
+                uid: "a".into(),
+                start: 0,
+            },
+            Named {
+                project: "omega".into(),
+                uid: "b".into(),
+                start: 18,
+            },
+        ];
+        let list = parts(&text, &named).unwrap();
+        assert_eq!(list.len(), 2);
+        for item in list {
+            assert!(item.constraints.get("direct_to_leader").is_none());
         }
     }
 

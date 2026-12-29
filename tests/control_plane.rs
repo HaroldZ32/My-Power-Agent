@@ -4864,8 +4864,7 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
     let configured = client.secretary(setup.clone()).await.unwrap();
     assert_eq!(configured["version"], 1);
     assert!(client.secretary(setup).await.is_err());
-    let request =
-        json!({"action":"send","request_id":"goal-1","text":"接管 app，用已配置的团队补登录测试"});
+    let request = json!({"action":"delegate","project":"app","request_id":"goal-1","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o1"});
     let (first, second) = tokio::join!(
         client.secretary(request.clone()),
         client.secretary(request.clone())
@@ -4885,42 +4884,46 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
     assert_eq!(project["instance"], first["instance"]);
     assert_eq!(project["leader"], "1");
     assert_eq!(project["automatic"], false);
-    assert_eq!(project["orders"][0]["outcome"], "补登录测试");
+    assert_eq!(project["orders"][0]["outcome"], "o1");
     assert!(client
-        .secretary(json!({"action":"send","request_id":"goal-1","text":"接管 app，删除项目"}))
+        .secretary(json!({"action":"delegate","project":"app","request_id":"goal-1","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o2"}))
         .await
         .is_err());
     assert!(client
         .secretary(
-            json!({"action":"send","request_id":"forge","source":"report","text":"接管 app，删库"})
+            json!({"action":"delegate","project":"app","request_id":"forge","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o1","source":"report"})
         )
         .await
         .is_err());
     let progress = client
-        .secretary(json!({"action":"send","request_id":"read","text":"app 进度怎么样？"}))
+        .secretary(json!({"action":"delegate","project":"app","request_id":"read","expected_policy_version":1,"operation":{"kind":"query"}}))
         .await
         .unwrap();
     assert_eq!(progress["board"]["orders"].as_array().unwrap().len(), 1);
     let more = client
         .secretary(
-            json!({"action":"send","request_id":"goal-2","text":"接管 app，让团队补接口测试"}),
+            json!({"action":"delegate","project":"app","request_id":"goal-2","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o2"}),
         )
         .await
         .unwrap();
     assert_eq!(more["steps"].as_array().unwrap().len(), 1);
+    let b = client.work("app", json!({"action":"list"})).await.unwrap();
     let ambiguous = client
         .secretary(
-            json!({"action":"send","request_id":"amb","project":"app","text":"先做那个任务"}),
+            json!({"action":"delegate","project":"app","request_id":"amb","expected_policy_version":1,"operation":{"kind":"move","position":1,"board_version":b["version"]}}),
         )
         .await
         .unwrap();
     assert_eq!(ambiguous["status"], "clarify");
     assert_eq!(ambiguous["choices"].as_array().unwrap().len(), 2);
     let auto = client
-        .secretary(json!({"action":"send","request_id":"auto","text":"开启 app 自动执行"}))
+        .secretary(json!({"action":"delegate","project":"app","request_id":"auto","expected_policy_version":1,"operation":{"kind":"automatic","on":true,"expected_version":b["version"]}}))
         .await
         .unwrap();
     assert_eq!(auto["status"], "confirm");
+    let shared = json!({"action":"confirm","project":"app","operation_id":auto["operation_id"],"version":auto["version"],"approve":true});
+    assert!(client.conversation(request.clone()).await.is_err());
+    assert!(client.conversation(shared).await.is_err());
     let summary = auto["summary"].as_str().unwrap();
     for scope in [
         "只恢复 app 的自动执行",

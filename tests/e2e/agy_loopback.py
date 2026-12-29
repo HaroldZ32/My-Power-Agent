@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -173,8 +174,10 @@ def exercise(root, api):
                       snapshots={"snap": dict(digest=preview["digest"], write_paths=["README.md"])},
                       team=[dict(agent=agent, **profile) for agent in (LEAD, MEMBER)],
                       allow=["import", "team", "create"])
-        secretary(action="configure", policy=policy, version=0)
-        take = dict(action="send", text="接管这个项目，让团队补文档。", request_id="take", use_host=True)
+        configured = secretary(action="configure", policy=policy, version=0)
+        take = dict(action="delegate", project="snap", expected_policy_version=configured["version"],
+                    operation=dict(kind="create", work_kind="change", takeover=True),
+                    text=secrets.token_hex(12), request_id="take", use_host=True)
         pending = secretary(**take)
         assert pending["status"] == "confirm" and len(pending["personnel_changes"]) == 2
         intake = secretary(action="confirm",operation_id=pending["operation_id"],
@@ -208,7 +211,9 @@ def exercise(root, api):
         print("Verified scoped tools, file collection and review", orders[1]["snapshot_id"])
 
         api.stage = "secretary"
-        request = dict(action="send", text="snap 交办 补测试", request_id="task", use_host=True)
+        request = dict(action="delegate", project="snap", expected_policy_version=configured["version"],
+                       operation=dict(kind="create", work_kind="change"),
+                       text=secrets.token_hex(12), request_id="task", use_host=True)
         receipt = secretary(**request)
         assert receipt["status"] == "done", receipt.get("reason")
         assert api.calls[10:] == [(api.secretary, n) for n in range(4)]

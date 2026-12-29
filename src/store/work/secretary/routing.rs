@@ -1,4 +1,4 @@
-//! The compatibility parser accepts a concrete order. A dispatcher can
+//! The local operator supplies a concrete order. A dispatcher can
 //! summarize and schedule it, never choose a different scope or recipient.
 //! The same sealed item owns both the external send and the local order.
 use super::*;
@@ -6,18 +6,19 @@ use crate::store::dispatch::{self, Action::Manager};
 use director::authority::{self, Route};
 use personal::dispatch_brief;
 
-pub(super) fn pin(tx: &Transaction<'_>, plan: &mut Value, text: &str) -> Result<()> {
+pub(super) fn pin(tx: &Transaction<'_>, plan: &mut Value) -> Result<()> {
     let Some(instance) = plan["instance"].as_str() else {
         // A project which is not yet imported has no incumbent dispatcher.
         return Ok(());
     };
     let m = director::appointment(tx)?;
     let verb = authority::route(
-        &json!({"source":"local_human_composer","model":{"origin":"secretary"}}),
+        authority::Sender::Secretary {
+            direct: plan["_constraints"]["direct_to_leader"] == true,
+        },
         &m,
         field(plan, "project")?,
         instance,
-        &personal::workbench_instruction(text),
         now_ms(),
     )
     .map_err(|why| Error::Conflict(why.into()))?;
