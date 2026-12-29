@@ -2290,6 +2290,75 @@ fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
 }
 
 #[test]
+fn v25_dispatch_inventory_rechecks_current_project_write_permissions() {
+    let f = Fixture::new();
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO agents(id,name,token_hash,credentials_path,created_ms,updated_ms)
+             VALUES('801','Lead','test','/unused',1,1);",
+        )
+        .unwrap();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 55);
+    db.execute_batch(
+        r#"UPDATE projects SET status='active',leader_id='801';
+           UPDATE work_boards SET body=json_set(body,'$.automatic',json('true'),
+              '$.leader','801','$.seats.801',json('{"harness":"codex"}'));
+           UPDATE secretary_service SET policy='{"snapshots":{"app":{"write_paths":["tests"]}}}';"#,
+    )
+    .unwrap();
+    // WO-2 predates policy bindings. WO-4 is still planning in read-only mode.
+    for (id, path) in [("WO-2", "src/lib.rs"), ("WO-3", "tests/a"), ("WO-4", "src")] {
+        let mut order = serde_json::json!({"id":id,"issuer":"0","owner":"801","state":"READY",
+            "outcome":id,"scope":path,"write_paths":[path],"acceptance":"ok","note":"",
+            "depends_on":[],"hold":false,"approval":false,"version":1});
+        if id != "WO-2" {
+            order["bound_to_policy"] = true.into();
+        }
+        if id == "WO-4" {
+            order["planning"] = true.into();
+        }
+        db.execute(
+            "UPDATE work_boards SET body=json_insert(body,'$.orders[#]',json(?))",
+            [order.to_string()],
+        )
+        .unwrap();
+        db.execute(
+            r#"INSERT INTO work_log(project,actor,request_id,request,response,created_ms)
+               VALUES('app','0',?1,'{"action":"create"}',json_object('id',?1),8)"#,
+            [id],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let check = |report: &Value, blocked: &str, allowed: &str| {
+        let project = &report["dispatch_inventory"][0];
+        assert_eq!(project["held"][0]["id"], blocked, "{project}");
+        assert_eq!(project["held"].as_array().unwrap().len(), 1);
+        assert_eq!(project["held"][0]["reason"], "write_permission_changed");
+        assert_eq!(project["continue"].as_array().unwrap().len(), 2);
+        assert_eq!(project["continue"][0]["id"], allowed);
+        assert_eq!(project["continue"][1]["id"], "WO-4");
+    };
+    let preview = f.report("storage-check");
+    check(&preview, "WO-2", "WO-3");
+    let migrated = f.report("storage-migrate");
+    assert_eq!(
+        preview["dispatch_inventory"],
+        migrated["dispatch_inventory"]
+    );
+
+    // Removing the project permission revokes only the bound write.
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("UPDATE secretary_service SET policy='{}'", [])
+        .unwrap();
+    check(&f.report("storage-check"), "WO-3", "WO-2");
+}
+
+#[test]
 fn v25_dispatch_inventory_and_stop_are_read_only_atomic_and_replayable() {
     for version in [54, 55, 56, 57] {
         let f = Fixture::new();
