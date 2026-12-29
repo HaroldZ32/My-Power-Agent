@@ -98,6 +98,8 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 > [!IMPORTANT]
 > **Pause writes and verify a backup before upgrading to 0.7.1.** The minimum writer versions are unchanged from 0.7.0 at 54 for the mailbox, 3 for private and work memory, and 2 for shared knowledge. Upgrading from 0.6.0 raises the mailbox minimum from 53 to 54. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
 
+> **Development builds** require mailbox writer **59**. Verify a backup before migrating a supported database at 57 or earlier. Experimental format 58 supports read-only preflight. Keep the original compatible backup for rollback. See [storage preflight](docs/storage-preflight.zh-CN.md).
+
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
 
@@ -417,6 +419,8 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
 | **M64–M70 (proposed)** | [Home secretary repair plan](docs/plan-m64-m70.zh-CN.md) · [46 user operation groups](docs/secretary-actions-m64-m70.zh-CN.md) · [Acceptance criteria](docs/plan-m64-m70.zh-CN.md#verification) |
+| **M71** | [Plan](docs/plan-m71.zh-CN.md) · [Acceptance record](docs/acceptance-m71.zh-CN.md) |
+| **M72–M78 (in development)** | [Revised plan](docs/plan-m72-m78-agent-tools.zh-CN.md) · [Verification and remaining gaps](docs/acceptance-m72-m78.zh-CN.md) |
 | **M57–M63** | [Acceptance report & open items](docs/acceptance-m57-m63.zh-CN.md) · [Secretary continuity, staff directory and hiring plan](docs/plan-m57-m63.zh-CN.md) · [Permissions](docs/plan-m57-m63.zh-CN.md#access) · [Acceptance criteria](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [Verification and gaps](docs/acceptance-m50-m56.zh-CN.md) · [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |

@@ -875,3 +875,57 @@ fn dispatch_v2_order_read_only_child_cannot_receive_a_later_scope_grant() {
     assert_eq!(b.orders[j].write_paths, ["src/a", "src/b"]);
     assert!(b.orders[i].write_paths.is_empty());
 }
+
+#[test]
+fn dispatch_v2_missing_scope_keeps_one_item_through_repeated_clarification() {
+    let (mut s, t, mut spec) = setup();
+    spec["work_kind"] = json!("change");
+    let mut missing = spec.clone();
+    missing["write_scope"] = json!({"mode":"restricted","allow":[],"exclude":null});
+    let q = s.secretary(&tool(&t, &missing)).unwrap().value;
+    assert_eq!(q["state"], "needs_input", "{q}");
+    assert_eq!(q["reason"], "missing_write_scope");
+    let replay = s.secretary(&tool(&t, &missing)).unwrap().value;
+    assert_eq!(replay["request"], q["request"]);
+    assert_eq!(count(&s.db, "chat_requests"), 1);
+    let answer = |s: &mut Store, t: &Value, q: &Value| {
+        let decision = s
+            .secretary(&json!({"action":"personal.decide","decision":"answer",
+            "id":q["request"],"revision":q["revision"],"text":mint_random_hex(8).unwrap()}))
+            .unwrap()
+            .value;
+        finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":"R"})).unwrap();
+        launch(&s.db, field(&decision, "resume_id").unwrap()).unwrap()
+    };
+    let first = answer(&mut s, &t, &q);
+    let again = s.secretary(&tool(&first, &spec)).unwrap().value;
+    assert_eq!(again["state"], "needs_input", "{again}");
+    assert_ne!(again["request"], q["request"]);
+    assert_eq!(again["root_question_id"], q["request"]);
+    assert_eq!(count(&s.db, "dispatch_items"), 0);
+    let next = answer(&mut s, &first, &again);
+    spec["write_scope"] = json!({"mode":"restricted","allow":["src"]});
+    let receipt = s.secretary(&tool(&next, &spec)).unwrap().value;
+    assert!(receipt["goal"].is_string(), "{receipt}");
+    assert_eq!(receipt["operation_id"], q["operation_id"]);
+    assert_eq!(count(&s.db, "dispatch_call_items"), 1);
+    assert_eq!(count(&s.db, "dispatch_items"), 1);
+    let root: String =
+        s.db.query_row("SELECT question_id FROM dispatch_call_items", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(q["request"], root);
+}
+
+#[test]
+fn dispatch_v2_empty_intersection_is_still_denied() {
+    let (mut s, t, mut spec) = setup();
+    spec["work_kind"] = json!("change");
+    spec["write_scope"] = json!({"mode":"restricted","allow":["src"],"exclude":["src"]});
+    let result = s.secretary(&tool(&t, &spec)).unwrap().value;
+    assert_eq!(result["state"], "denied", "{result}");
+    assert_eq!(result["reason"], "empty_write_scope");
+    assert_eq!(count(&s.db, "dispatch_items"), 0);
+    assert_eq!(count(&s.db, "chat_requests"), 0);
+}

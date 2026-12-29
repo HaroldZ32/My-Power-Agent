@@ -438,3 +438,105 @@ fn v22_meeting_only_seat_requests_restore_until_its_stage_is_acknowledged() {
     assert_eq!(pending(&mut s, "1")["restore"], true);
     assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
 }
+
+fn conversation(s: &mut Store, device: Option<&str>, mut request: Value) -> Result<Value, String> {
+    request["project"] = json!("demo");
+    s.execute_control(ControlCommand::Work(W::Conversation {
+        request,
+        device: device.map(str::to_owned),
+    }))
+    .map(|out| out.value)
+    .map_err(|e| e.code().to_owned())
+}
+
+#[test]
+fn v13_resident_conversation_discovers_and_decides_only_with_current_authority() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let pair = |s: &mut Store, permissions: Value| {
+        let paired = conversation(
+            s,
+            None,
+            json!({"action":"pair","label":mint_random_hex(8).unwrap(),"permissions":permissions}),
+        )
+        .unwrap();
+        sha256_hex(paired["token"].as_str().unwrap())
+    };
+    let no_access = pair(&mut s, json!(["read"]));
+    let reader = pair(&mut s, json!(["read", "meeting_read"]));
+    let decider = pair(&mut s, json!(["read", "meeting_read", "meeting_decide"]));
+    let caps = |s: &mut Store, d| conversation(s, d, json!({"action":"capabilities"})).unwrap();
+    let has = |c: &Value, name: &str| {
+        c["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == name)
+    };
+    let local = caps(&mut s, None);
+    assert!(has(&local, "meetings.v1"));
+    assert!(!has(&caps(&mut s, Some(&no_access)), "meetings.v1"));
+    let (id, attempt) = issued(&mut s, "before_work", true);
+    let open = open_request(&mut s, &id, &attempt);
+    s.execute("1", &open).unwrap();
+    ready(&mut s, "1");
+    ready(&mut s, "2");
+    opinions(&mut s);
+    let review = fetch(&mut s, "1");
+    assert_eq!(
+        s.execute("1", &conclude(&review)).unwrap().0["phase"],
+        "WAITING_USER"
+    );
+    drop(s);
+    let mut s = f.open();
+    let caps = caps(&mut s, Some(&reader));
+    for name in [
+        "meetings.v1",
+        "meetings.events.v1",
+        "meetings.search.v1",
+        "meetings.receipts.v1",
+    ] {
+        assert!(has(&caps, name));
+    }
+    let list = json!({"action":"meeting.list","expected_instance":caps["instance"]});
+    assert_eq!(
+        conversation(&mut s, Some(&no_access), list.clone()).unwrap_err(),
+        "conversation_action_denied"
+    );
+    let page = conversation(&mut s, Some(&reader), list).unwrap();
+    assert_eq!(page["items"][0]["meeting_id"], review["meeting_id"]);
+    let get = json!({"action":"meeting.get","meeting_id":page["items"][0]["meeting_id"],"expected_instance":caps["instance"]});
+    let card = conversation(&mut s, Some(&decider), get.clone()).unwrap();
+    assert_eq!(card["phase"], "WAITING_USER");
+    assert!(card["question"]["invitation"].is_number());
+    let decision = command(&card, json!({"action":"meeting.decide","choice":"B"}));
+    assert_eq!(
+        conversation(&mut s, Some(&reader), decision.clone()).unwrap_err(),
+        "conversation_action_denied"
+    );
+    let mut stale = decision.clone();
+    stale["expected_instance"] = json!(mint_random_hex(8).unwrap());
+    assert_eq!(
+        conversation(&mut s, Some(&decider), stale).unwrap_err(),
+        "stale_project_instance"
+    );
+    assert_eq!(pending(&mut s, "1")["meetings"], json!([]));
+    let first = conversation(&mut s, Some(&decider), decision.clone()).unwrap();
+    assert_eq!(first["selection"], card["question"]["options"][1]);
+    assert_eq!(
+        conversation(&mut s, Some(&decider), decision).unwrap(),
+        first
+    );
+    assert_eq!(
+        conversation(&mut s, None, get).unwrap()["question"]["decision"],
+        first
+    );
+    let current = fetch(&mut s, "1");
+    assert_eq!(current["question"]["decision"]["source"], first["source"]);
+    assert_eq!(
+        s.execute("1", &conclude(&current)).unwrap().0["phase"],
+        "CLOSED"
+    );
+    assert_eq!(pending(&mut s, "1")["work"], true);
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+}
