@@ -56,7 +56,7 @@ fn frozen(call: &Call<'_>, name: &str, uid: &str) -> Result<(String, Vec<FrozenI
     write(call.db, || {
         let origin = source(call)?;
         let id = origin.record(call.db)?;
-        let mut list = dispatch::items(call.db, &id)?;
+        let mut list = dependencies::items(call.db, &id)?;
         if list.is_empty() {
             list = items::identify(call, name, uid)?;
             dependencies::pin(call.db, call.turn, &mut list)?;
@@ -149,6 +149,13 @@ fn details(item: &FrozenItem) -> Result<String> {
         brief.push('\n');
         brief.push_str(&prompt_text(clause)?);
     }
+    if item.constraints["clarify_after"] == true {
+        if let Some(slot) = item.constraints["after"].as_u64() {
+            brief.push_str(&format!(
+                "\nThe user selected item {0} as the prerequisite. · 用户已澄清，以第 {0} 项为前置项。", slot + 1
+            ));
+        }
+    }
     Ok(brief)
 }
 
@@ -228,6 +235,37 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
     let Some(selected) = select(&list, uid, call.args)? else {
         return Ok(Preview::Unavailable("outside_dispatch_items"));
     };
+    if selected.constraints["clarify_after"] == true && selected.constraints["after"].is_null() {
+        let slot = selected.slot;
+        if slot == 0 {
+            return Ok(Preview::Clarify(json!({
+                "question":"Item 1 has no earlier item in this request. Which result did you mean? · 本次第一项之前没有交办项，请说明要等哪项结果。",
+                "choices":[], "allow_text":true, "multiple":false
+            })));
+        }
+        let mut question = super::super::build_paged_question(
+            &format!(
+                "Which earlier item must be accepted before item {0}? · 第 {0} 项需先验收哪一项？",
+                slot + 1
+            ),
+            (1..=slot)
+                .map(|n| format!("Item {n} · 第 {n} 项"))
+                .collect(),
+            None,
+            0,
+            false,
+        )?;
+        super::super::attach_paged_choice_options(
+            &mut question,
+            (0..slot)
+                .map(|_| json!({"dependency_for":slot+1}))
+                .collect(),
+            0,
+            call.session(),
+            call.key(),
+        )?;
+        return Ok(Preview::Clarify(question));
+    }
     let brief = project_brief(call, selected, name)?;
     let mut binding = json!({"source":origin,"slot":selected.slot});
     if let Some(prev) = selected.constraints["after"].as_u64() {
@@ -697,7 +735,7 @@ pub(in crate::store::work::personal) fn decline(db: &Connection, r: &Value) -> R
         }
         i.cancel(db, Action::Root, id)?;
         let mut pending = Vec::new();
-        for part in dispatch::items(db, i.source)? {
+        for part in dependencies::items(db, i.source)? {
             let item = Item {
                 source: i.source,
                 uid: &part.uid,
