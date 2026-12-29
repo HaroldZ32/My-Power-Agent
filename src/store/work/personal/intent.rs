@@ -518,6 +518,12 @@ fn clause_has_explicit_hold(clause: &str) -> bool {
         "办",
         "动",
         "改",
+        "修复",
+        "修好",
+        "开发",
+        "实现",
+        "添加",
+        "重构",
         "建",
         "招",
         "聘",
@@ -1044,8 +1050,13 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let last_clause_retraction = clauses
         .last()
         .is_some_and(|c| clause_has_turn_retraction(c));
-    let any_hold = clauses.iter().any(|c| clause_has_explicit_hold(c));
-    let any_positive_clause = clauses.iter().any(|c| clause_has_positive_delegation(c));
+    // Without a project name there is no per-target check to catch an
+    // instruction made up entirely of prohibitions. Keep this separate
+    // from a delivery constraint following a positive delegation.
+    let only_negative = !clauses.is_empty() && clauses.iter().all(|c| negative_imperative(c));
+    let any_hold = only_negative || clauses.iter().any(|c| clause_has_explicit_hold(c));
+    let any_positive_clause =
+        !only_negative && clauses.iter().any(|c| clause_has_positive_delegation(c));
     if any_hold {
         signals.push("explicit_hold_or_negation");
     }
@@ -1473,8 +1484,31 @@ fn text_holds_reply(lower: &str) -> bool {
         )
 }
 
+// A polite negative imperative can rule out a task with an unfamiliar
+// verb. “Tests don't pass” describes a condition, not an imperative.
+fn negative_imperative(clause: &str) -> bool {
+    let head = clause.trim_start();
+    let boundary = |topic: &str| {
+        topic.is_empty() || topic.ends_with(char::is_whitespace) || topic.ends_with([':', '：'])
+    };
+    let command = head
+        .split_once("please ")
+        .filter(|(topic, _)| boundary(topic))
+        .map_or(head, |(_, request)| request.trim_start());
+    ["do not ", "don't ", "don’t "]
+        .iter()
+        .any(|prefix| command.starts_with(prefix))
+        || head.split_once('请').is_some_and(|(topic, request)| {
+            (boundary(topic) || topic.ends_with("项目") || topic.ends_with("工程"))
+                && ["勿", "不要", "别"]
+                    .iter()
+                    .any(|neg| request.trim_start().starts_with(neg))
+        })
+}
+
 fn clause_has_target_negation(clause: &str) -> bool {
     clause_has_explicit_hold(clause)
+        || negative_imperative(clause)
         || has_any(
             &clause.replace("分别", "各自"),
             &[
