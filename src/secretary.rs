@@ -334,6 +334,7 @@ impl ControlPlaneHandle {
                     | "work.answer"
                     | "inquiry.preview"
                     | "inquiry.send"
+                    | "inquiry.recover"
                     | "briefing.settings"
                     | "briefing.set"
                     | "briefing.track"

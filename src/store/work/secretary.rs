@@ -902,7 +902,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let mut outcome = if matches!(
             req["action"].as_str(),
-            Some("inquiry.preview" | "inquiry.send")
+            Some("inquiry.preview" | "inquiry.send" | "inquiry.recover")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
         } else if req["action"] == "manager.queue" {
