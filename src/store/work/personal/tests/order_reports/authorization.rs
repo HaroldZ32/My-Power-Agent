@@ -115,7 +115,7 @@ fn issue_from_role(s: &mut Store, address: address::Address, binding: Value) {
 #[test]
 fn v19_leader_binding_survives_board_progress_but_not_a_new_appointment() {
     let mut s = store();
-    dispatch(&mut s, 1);
+    legacy_dispatch(&mut s, 1);
     let address = address::role(&s.db, "0", "leader", Some("delta"))
         .unwrap()
         .address;
@@ -139,7 +139,7 @@ fn v19_leader_binding_survives_board_progress_but_not_a_new_appointment() {
 fn v19_manager_reports_check_the_specific_term_level_and_project() {
     for role in ["manager", "person"] {
         let mut s = store();
-        dispatch(&mut s, 1);
+        legacy_dispatch(&mut s, 1);
         let uid = knowledge::uid(&s.db, "delta").unwrap();
         let policy = json!({"level":2,"projects":{"delta":uid},"expires_ms":now_ms()+120_000});
         s.db.execute(
@@ -179,7 +179,7 @@ fn v19_manager_reports_check_the_specific_term_level_and_project() {
 #[test]
 fn v19_local_admin_requires_the_matching_project_receipt_and_never_borrows_a_chat() {
     let mut s = store();
-    let roots = dispatch(&mut s, 1);
+    let roots = legacy_dispatch(&mut s, 1);
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     s.db.execute("UPDATE dispatch_sources SET device='local-admin',session=?1,audience=?1 WHERE request='issue'",[&uid]).unwrap();
     s.db.execute(
@@ -224,7 +224,7 @@ fn v19_local_admin_requires_the_matching_project_receipt_and_never_borrows_a_cha
 #[test]
 fn v19_local_workbench_never_uses_the_private_chat_model() {
     let mut s = store();
-    dispatch(&mut s, 1);
+    legacy_dispatch(&mut s, 1);
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
     s.secretary(
@@ -261,7 +261,7 @@ fn v19_local_workbench_never_uses_the_private_chat_model() {
 #[test]
 fn v19_device_grants_are_checked_again_before_acknowledgment_and_display() {
     let mut s = store();
-    dispatch(&mut s, 1);
+    legacy_dispatch(&mut s, 1);
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
     s.secretary(

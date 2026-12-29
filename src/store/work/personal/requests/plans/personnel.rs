@@ -1,7 +1,33 @@
 //! Compare actual appointments in a validated preview. A task owner, a
 //! candidate or a scheduling recommendation does not constitute an office.
-use serde_json::{json, Value};
+use super::*;
 use std::collections::BTreeMap;
+
+pub(super) fn annotate(db: &Connection, effect: &mut Value) -> Result<()> {
+    if !matches!(
+        effect["kind"].as_str(),
+        Some("staffing" | "assignment" | "person" | "order" | "goal")
+    ) {
+        return Ok(());
+    }
+    let people = if let Some(name) = effect["target"]["project"].as_str() {
+        let p = Store::query_project(db, name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let b = Board::load(db, &p)?;
+        if b.enabled {
+            assignment::roster(db, Some(&b))?
+        } else {
+            assignment::resident_roster(db, &p)?
+        }
+    } else {
+        Vec::new()
+    };
+    let diff = changes(effect, &people);
+    if !diff.is_empty() {
+        effect["personnel_changes"] = json!(diff);
+    }
+    Ok(())
+}
 
 fn entry(person: &Value, role: &str) -> Value {
     let identity = person["identity"]
@@ -13,7 +39,7 @@ fn entry(person: &Value, role: &str) -> Value {
 /// The input is a server-side dry run plus the live, project-local roster.
 /// The resulting identity-bearing delta participates in the review digest
 /// and is recomputed immediately before a write in the same transaction.
-pub(crate) fn changes(effect: &Value, roster: &[Value]) -> Vec<Value> {
+fn changes(effect: &Value, roster: &[Value]) -> Vec<Value> {
     let mut before = BTreeMap::new();
     for p in roster {
         if let (Some(id), Some(role)) = (p["id"].as_str(), p["role"].as_str()) {

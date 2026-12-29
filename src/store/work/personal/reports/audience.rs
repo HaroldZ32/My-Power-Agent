@@ -193,11 +193,8 @@ pub(super) fn access(
             && t["business_reads"] == true
             && target == secretary.address.identity
             && t["model"]["origin"] == "secretary"
-            && if structured {
-                source.limits["create"]["no_reply"] == false
-            } else {
-                !intent::turn_holds_reply(&t)
-            };
+            && structured
+            && source.limits["create"]["no_reply"] == false;
         return Ok(Some(if permit {
             Route::Secretary
         } else {

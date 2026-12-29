@@ -4,7 +4,6 @@
 use super::*;
 
 const BACKOFF_MS: i64 = 1_000;
-const RECONCILE_MS: i64 = 60_000;
 
 pub(super) fn dispatch(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
@@ -136,8 +135,8 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     }
     if recovered.iter().any(|code| code == reason)
         || p["failed"] == true
-        || (turn["dispatch_protocol"] != 2 && intent::turn_holds_reply(turn))
-        || (turn["dispatch_protocol"] == 2 && !unsent)
+        || turn["dispatch_protocol"] != 2
+        || !unsent
         || turn["continuation"]["reconcile_required"] == true
         || (stalled && p["stalls"].as_i64().unwrap_or(0) < 5)
     {
@@ -175,31 +174,6 @@ fn pause(db: &Connection, r: &Value, reason: &str) -> Result<()> {
 }
 
 pub(super) fn plan_failed(db: &Connection, req: &Value) -> Result<Value> {
-    let why = req["reason"].as_str().unwrap_or_default();
-    let transient = matches!(
-        why,
-        "manager_service_changed"
-            | "service_timeout"
-            | "service_probe_failed"
-            | "empty_service_reply"
-    ) || why.ends_with("_host_unavailable");
-    if req["recovery"] == true && transient {
-        let r = requests::get(db, field(req, "id")?)?;
-        if r["state"] == "executing" && r["effect"]["action"] == "consult_manager" {
-            let key = field(&r, "turn")?;
-            let t = receipt(db, key)?;
-            if t["progress"]["protocol"] == 1 && t["status"] == "waiting" && t["waiting"] == r["id"]
-            {
-                recover_plan(db, &t, &r)?;
-                let t = receipt(db, key)?;
-                if t["progress"]["wake"].is_string() {
-                    let mut result = r["receipt"].clone();
-                    result["recover"] = json!(true);
-                    return Ok(result);
-                }
-            }
-        }
-    }
     requests::plans::pause(db, req)
 }
 
@@ -217,11 +191,8 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
     let key = field(t, "request_id")?;
     let mut p = t["progress"].clone();
     let now = now_ms();
-    let manager = r["effect"]["action"] == "consult_manager";
-    let local = matches!(
-        r["decision"]["decision"].as_str(),
-        Some("approve" | "dispatch")
-    ) && r["effect"]["grant"].is_null()
+    let local = r["decision"]["decision"] == "approve"
+        && r["effect"]["grant"].is_null()
         && matches!(
             (r["effect"]["kind"].as_str(), r["effect"]["action"].as_str()),
             (Some("goal"), Some("create"))
@@ -235,68 +206,14 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
                 r["effect"]["dispatch"].as_str(),
                 Some("register" | "queue" | "hold" | "execute")
             ));
-    if !manager && !local {
+    if !local {
         return Ok(());
     }
     if let Err(e) = current(db, t) {
         return pause(db, r, e.code());
     }
     let mut check = now + BACKOFF_MS;
-    if manager {
-        let step = |name: &str| {
-            db.query_row(
-                "SELECT body FROM chat_plan_steps WHERE request=? AND step=?",
-                params![id, name],
-                |r| stored_json(r.get(0)?),
-            )
-            .optional()
-        };
-        let sent = step("manager_sent")?;
-        let result = step("manager_result")?;
-        if sent.is_some() {
-            if result.is_none() {
-                requests::plans::delegation::interrupt(
-                    db,
-                    r,
-                    requests::plans::delegation::Interruption::Unknown,
-                )?;
-            }
-            // Preserve the original deadline across repeated restarts.
-            let until = if p["wake"] == "manager" {
-                p["wait"]["check_ms"].as_i64().unwrap_or(now)
-            } else {
-                now + RECONCILE_MS
-            };
-            p["wake"] = json!("manager");
-            p["stage"] = json!("reconcile");
-            p["wait"]["kind"] = json!("manager");
-            p["wait"]["check_ms"] = json!(until.min(r["expires_ms"].as_i64().unwrap_or(now)));
-            return progress::save(db, key, &p);
-        }
-        if p["wake"] == "manager_service" {
-            // A restart may restore the host without changing its profile.
-            // Recheck once. If it is still absent, park on the new facts.
-            p["wait"]["service_version"] = Value::Null;
-            return progress::save(db, key, &p);
-        }
-        if result.is_some() {
-            return pause(db, r, "manager_result_unknown");
-        }
-        if let Some(d) = step("manager_dispatch")? {
-            if d["operation"] != id || d["review_id"] != r["review_id"] {
-                return pause(db, r, "manager_result_unknown");
-            }
-            requests::plans::delegation::interrupt(
-                db,
-                r,
-                requests::plans::delegation::Interruption::BeforeSend,
-            )?;
-            db.execute(
-                "DELETE FROM chat_plan_steps WHERE request=? AND step='manager_dispatch'",
-                [id],
-            )?;
-        }
-    } else if db.query_row(
+    if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=?)",
         [id],
         |r| r.get::<_, bool>(0),
@@ -318,14 +235,7 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
 
 pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
     orders::retire_legacy(db)?;
-    // Only these reservations were still awaiting host teardown when
-    // the process exited. Never reclassify an existing human decision.
-    let mut pending=db.prepare("SELECT request_id FROM personal_turns WHERE status='generating'
-        AND body->>'waiting' IS NOT NULL AND body->>'$.progress.protocol'=1 AND coalesce(body->>'cancelling',0)=0")?;
-    let unfinished = pending
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
-    requests::recover(db, true)?;
+    requests::recover(db)?;
     requests::items::recover(db, true)?;
     let mut stmt = db.prepare(&format!(
         "{SELECT} WHERE status IN ('queued','generating','waiting') AND body->>'resume_id' IS NULL ORDER BY seq"
@@ -336,10 +246,14 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
     for t in turns {
         let key = field(&t, "request_id")?;
         let p = &t["progress"];
-        if t["reply_protocol"] != 1 {
+        if t["reply_protocol"] != 1
+            || (t["dispatch_protocol"] != 2
+                && !t["result_event"].is_number()
+                && t["status"] != "waiting")
+        {
             // Legacy automatic waits and reservations never imply consent
             // to a new invocation. Keep pending decisions available for an
-            // explicit answer, denial or cancellation. Preserve issued steps.
+            // explicit denial or cancellation. Preserve issued steps.
             if t["status"] == "waiting" && t["waiting"].is_string() {
                 let req = requests::get(db, field(&t, "waiting")?)?;
                 if matches!(req["state"].as_str(), Some("pending" | "deferred")) {
@@ -364,15 +278,7 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
         }
         if t["status"] == "waiting" {
             if let Some(id) = t["waiting"].as_str() {
-                if unfinished.contains(key)
-                    && current(db, &t).is_ok()
-                    && requests::plans::manager::reserve(db, &t, id)?
-                {
-                    recover_plan(db, &receipt(db, key)?, &requests::get(db, id)?)?;
-                } else {
-                    let request = requests::get(db, id)?;
-                    recover_plan(db, &t, &request)?;
-                }
+                recover_plan(db, &t, &requests::get(db, id)?)?;
             }
         } else if t["status"] == "generating" {
             failed(db, &t, "service_restarted")?;
@@ -400,30 +306,18 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut jobs = Vec::new();
     let mut changed = false;
     let mut next = None::<i64>;
-    let mut projects = std::collections::BTreeSet::new();
     for mut t in turns {
         requests::items::hydrate(db, &mut t)?;
         let p = &t["progress"];
         let key = field(&t, "request_id")?;
         let wait = &p["wait"];
         let wake = field(p, "wake")?;
-        if wake == "manager_service" && !requests::plans::manager::service::changed(db, wait, now)?
-        {
-            projects.insert(field(wait, "project")?.to_owned());
-            if let Some(due) = wait["check_ms"].as_i64() {
-                next = Some(next.map_or(due, |n| n.min(due)));
-            }
-            continue;
-        }
-        let due = if wait["kind"] == "queue" || wake == "manager_service" {
+        let due = if wait["kind"] == "queue" {
             now
         } else {
             wait["check_ms"].as_i64().unwrap_or(now)
         };
-        let manager = wake == "manager";
-        let ready=manager && db.query_row("SELECT EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=? AND step='manager_result')",
-            [field(wait,"id")?],|r|r.get::<_,bool>(0))?;
-        if !ready && due > now {
+        if due > now {
             next = Some(next.map_or(due, |n| n.min(due)));
             continue;
         }
@@ -434,8 +328,7 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
                 continue;
             }
             json!({"turn":key})
-        } else if matches!(wake, "manager" | "manager_service" | "plan") && t["status"] == "waiting"
-        {
+        } else if wake == "plan" && t["status"] == "waiting" {
             let id = field(wait, "id")?;
             let r = requests::get(db, id)?;
             if r["state"] != "executing"
@@ -445,10 +338,6 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
                 || r["session"] != t["session"]
             {
                 report(db, key, "inactive_plan")?;
-                continue;
-            }
-            if manager && !ready {
-                pause(db, &r, "manager_result_unknown")?;
                 continue;
             }
             if let Err(e) = current(db, &t) {
@@ -484,5 +373,5 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"jobs":jobs,"changed":changed,"projects":projects,"next_ms":next}))
+    Ok(json!({"jobs":jobs,"changed":changed,"projects":[],"next_ms":next}))
 }
