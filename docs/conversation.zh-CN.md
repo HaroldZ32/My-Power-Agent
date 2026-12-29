@@ -223,6 +223,8 @@ mpa_project conversation '{"action":"pair","project":"app","label":"phone","perm
 | `rework` | 根单的 `order_id`、`submission_version` 和 `note` |
 | `automatic` | `expected_version` 为看板版本，`on` 为目标开关 |
 
+项目和当前设备均允许创建时，`query` 的 `candidates` 提供可选成员的姓名和 `assignee_ref`。点名创建时原样传入该引用，预览卡用 `assignee_name` 显示核实过的名字。姓名只用于显示。不同设备、不同实例、策略变化或同一成员重新任职后，均须从当前目录重新选择。只读设备的项目查询不返回这些创建候选。
+
 预览仅保留短期核对凭据，不创建业务记录。按 `expires_ms` 在有效期内将动作改成 `work.submit`，原样保留请求号、实例、策略和操作，附上 `review_id`、`operation_id`、`revision`。当 `requires_confirm` 为真时必须提供以上凭据和布尔决定 `approve`，另核 `confirm` 权限。自动领取和指定 `review: before_dispatch` 的创建始终需要核准。决定须由原设备提交。重启会使未提交的预览失效，已提交的操作可按原号补读或原样重放。
 
 仅有设备动作权限时不调用对话模型。需要在任经理转交或缺少独立项目执行授权时，回执显示 `waiting` 和 `blocked`，可持操作号核对。Rust 客户端提供 `ProjectAction::from_capabilities`、`work_preview` 和 `work_submit`。

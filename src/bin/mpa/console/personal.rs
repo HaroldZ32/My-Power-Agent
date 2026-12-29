@@ -64,7 +64,30 @@ pub(super) struct Thread {
     retry: BTreeMap<String, Value>,
 }
 
+// Keep the choice explicit until the four-host delivery gate is complete.
+// An ambiguous send retains its protocol together with its request ID.
+pub(super) fn dispatch_v2() -> bool {
+    std::env::var("MPA_DISPATCH_PROTOCOL").as_deref() == Ok("2")
+}
+
 impl Thread {
+    fn outgoing(&self, value: &str, v2: bool) -> Result<Value> {
+        if let Some(old) = self
+            .retry
+            .get(self.identity())
+            .filter(|r| r["text"] == value)
+        {
+            return Ok(old.clone());
+        }
+        let mut req = json!({"action":"personal.send","to":self.peer["address"],
+            "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,
+            "text":value,"fingerprint":self.model["fingerprint"]});
+        if v2 {
+            req["dispatch_protocol"] = json!(2);
+        }
+        Ok(req)
+    }
+
     fn identity(&self) -> &str {
         text(&self.peer["address"]["identity"])
     }
@@ -671,12 +694,7 @@ impl App {
             }
             Operation::Send => {
                 let id = self.personal.identity().to_owned();
-                let req = match self.personal.retry.get(&id).filter(|v| v["text"] == value) {
-                    Some(r) => r.clone(),
-                    None => json!({"action":"personal.send","to":self.personal.peer["address"],
-                        "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,
-                        "text":value,"fingerprint":self.personal.model["fingerprint"]}),
-                };
+                let req = self.personal.outgoing(value, dispatch_v2())?;
                 self.personal.retry.insert(id.clone(), req.clone());
                 let result = match client.secretary(req).await {
                     Ok(result) => result,
@@ -774,6 +792,24 @@ impl App {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
+
+    #[test]
+    fn dispatch_v2_retry_retains_the_same_protocol_and_request_id() {
+        let mut thread = Thread {
+            peer: json!({"address":{"identity":"p","role":"secretary"}}),
+            ..Thread::default()
+        };
+        let raw = mint_random_hex(16).unwrap();
+        let req = thread.outgoing(&raw, true).unwrap();
+        assert_eq!(req["dispatch_protocol"], 2);
+        thread.retry.insert("p".into(), req.clone());
+        assert_eq!(thread.outgoing(&raw, false).unwrap(), req);
+        let new = thread
+            .outgoing(&mint_random_hex(16).unwrap(), false)
+            .unwrap();
+        assert!(new.get("dispatch_protocol").is_none());
+        assert_ne!(new["request_id"], req["request_id"]);
+    }
 
     #[test]
     fn esc_and_live_text_ignore_legacy_order_waits() {

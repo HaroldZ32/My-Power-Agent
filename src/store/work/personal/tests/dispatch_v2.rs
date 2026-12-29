@@ -561,6 +561,111 @@ fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() 
 }
 
 #[test]
+fn dispatch_v2_resume_hides_an_instance_revoked_while_queued() {
+    let (mut s, t, spec) = setup();
+    let q = ask(&mut s, &t);
+    let next=s.secretary(&json!({"action":"personal.decide","decision":"answer","id":q["request"],"revision":q["revision"],"choices":[1]})).unwrap().value;
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":"R"})).unwrap();
+    let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+    s.secretary(&json!({"action":"access","version":v,"project":"delta","instance":spec["project_ref"],"enabled":false})).unwrap();
+    recover(&s.db).unwrap();
+    let jobs = requests::items::unsent(&s.db).unwrap();
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["request_id"], next["resume_id"]);
+    let resumed = launch(&s.db, field(&jobs[0], "request_id").unwrap()).unwrap();
+    assert_eq!(resumed["project_refs"], json!([]));
+    assert_eq!(
+        receipt(&s.db, "p-root").unwrap()["project_refs"],
+        t["project_refs"]
+    );
+    let result = s.secretary(&tool(&resumed, &spec)).unwrap().value;
+    assert_eq!(result["state"], "denied");
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+}
+
+// Counts are acceptance thresholds, never product limits. Exercise the
+// actual admission and review transactions, without simulating a host.
+#[test]
+fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
+    let (mut s, t, spec) = setup();
+    let mut decisions = Vec::new();
+    let mut goals = std::collections::BTreeSet::new();
+    let mut item = 0;
+    for call in 0..25 {
+        let mut batch = Vec::new();
+        for _ in 0..if call < 20 { 3 } else { 1 } {
+            item += 1;
+            let mut entry = spec.clone();
+            entry.as_object_mut().unwrap().remove("action");
+            entry["item"] = json!(item);
+            entry["outcome"] = json!(mint_random_hex(16).unwrap());
+            if item <= 9 {
+                entry["review"] = json!("before_dispatch");
+            }
+            batch.push(entry);
+        }
+        let request = tool(&t, &json!({"action":"create","items":batch}));
+        let r = s.secretary(&request).unwrap().value;
+        for outcome in r["items"].as_array().unwrap() {
+            if let Some(id) = outcome["request"].as_str() {
+                let q = requests::get(&s.db, id).unwrap();
+                decisions.push(json!({"action":"personal.decide","id":id,"revision":q["revision"],"review_id":q["review_id"],"decision":"approve"}));
+            } else {
+                assert!(goals.insert(field(outcome, "goal").unwrap().to_owned()));
+            }
+        }
+    }
+    assert_eq!(
+        s.db.query_row(
+            "SELECT COUNT(DISTINCT call_id) FROM dispatch_call_items",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        25
+    );
+    assert_eq!(count(&s.db, "dispatch_sources"), 1);
+    assert_eq!(goals.len(), 56);
+    assert_eq!(decisions.len(), 9);
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
+    for decision in decisions.iter().rev() {
+        let receipt = s.secretary(decision).unwrap().value;
+        assert!(goals.insert(field(&receipt, "goal").unwrap().to_owned()));
+        assert_eq!(
+            s.secretary(decision).unwrap().value["goal"],
+            receipt["goal"]
+        );
+    }
+    assert_eq!(goals.len(), 65);
+    assert_eq!(count(&s.db, "dispatch_call_items"), 65);
+    assert_eq!(count(&s.db, "order_dispatch"), 65);
+    for turn in 0..21 {
+        let id = mint_random_hex(16).unwrap();
+        let mut msg = message(&s.db, &id);
+        msg["text"] = json!(mint_random_hex(16).unwrap());
+        msg["dispatch_protocol"] = json!(2);
+        s.secretary(&msg).unwrap();
+        let next = launch(&s.db, &id).unwrap();
+        assert_eq!(next["session"], t["session"]);
+        assert_eq!(next["to"], t["to"]);
+        if turn == 20 {
+            let mut pending = spec.clone();
+            pending["review"] = json!("before_dispatch");
+            let request = tool(&next, &pending);
+            let plan = s.secretary(&request).unwrap().value;
+            let deny = json!({"action":"personal.decide","id":plan["request"],"revision":plan["revision"],"decision":"deny"});
+            assert_eq!(s.secretary(&deny).unwrap().value["state"], "denied");
+            let frozen = s.secretary(&request).unwrap().value;
+            assert_eq!(frozen["operation_id"], plan["operation_id"]);
+            assert_eq!(frozen["state"], "denied");
+            assert_eq!(count(&s.db, "order_dispatch"), 65);
+        }
+        finish(&s.db,&json!({"action":"personal.finish","request_id":id,"attempt":next["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
+    }
+    database::dispatch::verify(&s.db, 59).unwrap();
+}
+
+#[test]
 fn dispatch_v2_review_after_reask_uses_the_first_question_and_only_one_action() {
     for order in [true, false] {
         let (mut s, t, mut spec) = setup();

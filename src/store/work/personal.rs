@@ -149,11 +149,13 @@ fn contacts(db: &Connection, req: &Value) -> Result<Value> {
         .flatten()
         .filter(|c| c["address"]["id"] != "0" && c["address"]["id"] != secretary.address.id);
     contacts.extend(people.cloned());
-    let mut counts=db.prepare("SELECT count(*) FILTER (WHERE seen_ms IS NULL AND status IN ('done','interrupted')),
+    // A hidden continuation may itself be waiting for permission. Count
+    // that card, while keeping the queue row out of unread and activity.
+    let mut counts=db.prepare("SELECT count(*) FILTER (WHERE seen_ms IS NULL AND status IN ('done','interrupted') AND body->>'resume_id' IS NULL),
          count(*) FILTER (WHERE status='waiting') + (SELECT count(*) FROM chat_requests WHERE identity=?1
              AND state IN ('item_pending','item_deferred') AND expires_ms>?2),
-         count(*) FILTER (WHERE status IN ('queued','generating'))
-         FROM personal_turns WHERE identity=?1 AND body->>'resume_id' IS NULL")?;
+         count(*) FILTER (WHERE status IN ('queued','generating') AND body->>'resume_id' IS NULL)
+         FROM personal_turns WHERE identity=?1")?;
     let mut active =
         db.prepare("SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)")?;
     for c in &mut contacts {
@@ -1255,6 +1257,29 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         history.reverse();
         turn["history"] = json!(history);
         turn["recent_references"] = json!({});
+    }
+    if turn["dispatch_protocol"] == 2 {
+        // The assignment ceiling remains immutable. Restrict the directory
+        // exported to a new host to still-current appointments at launch.
+        let live = requests::v2::snapshot(db, &turn)?;
+        if let Some(captured) = turn["project_refs"].as_array_mut() {
+            captured.retain(|r| {
+                live.as_array().is_some_and(|refs| {
+                    refs.iter().any(|cur| {
+                        [
+                            "project",
+                            "project_ref",
+                            "manager_version",
+                            "manager_epoch",
+                            "leader",
+                            "appointment",
+                        ]
+                        .iter()
+                        .all(|field| cur[*field] == r[*field])
+                    })
+                })
+            });
+        }
     }
     let (turn_evidence, checked_scopes) = requests::turn_evidence(db, &turn)?;
     turn["turn_evidence"] = json!(turn_evidence);
