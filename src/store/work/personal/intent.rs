@@ -1013,20 +1013,44 @@ fn conditional(text: &str) -> bool {
     )
 }
 
+const PUBLICATION_HOLDS: &[&str] = &[
+    "先不要发布",
+    "先别发布",
+    "暂不发布",
+    "暂时不要发布",
+    "不要发布",
+    "别发布",
+    "先不发布",
+    "不发布",
+    "don't publish",
+    "do not publish",
+];
+
 fn text_holds_publish(lower: &str) -> bool {
-    has_any(
-        lower,
-        &[
-            "先不要发布",
-            "先别发布",
-            "暂不发布",
-            "暂时不要发布",
-            "不要发布",
-            "别发布",
-            "don't publish",
-            "do not publish",
-        ],
+    has_any(lower, PUBLICATION_HOLDS)
+}
+
+fn local_only(subject: &str) -> bool {
+    matches!(
+        subject.trim_end_matches('.').trim(),
+        "只在本地做"
+            | "只在本地执行"
+            | "只在本地修改"
+            | "仅限本地"
+            | "local only"
+            | "keep it local"
+            | "work locally only"
     )
+}
+
+fn publication_limit(subject: &str) -> bool {
+    PUBLICATION_HOLDS.contains(&subject.trim_end_matches('.').trim())
+}
+
+// Require a whole restriction. A named draft or order is a different object,
+// and a private example or path must stay with the team it was addressed to.
+pub(super) fn delivery_limit(subject: &str) -> bool {
+    local_only(subject) || publication_limit(subject)
 }
 
 // A request to record an assignment can be a standalone timing clause
@@ -1756,7 +1780,8 @@ pub(super) fn check_turn_allows_tool_proposal(
     {
         return Some(TurnDisposition::ExplicitHold);
     }
-    if let Some(disp) = check_turn_allows_write_proposal(turn) {
+    let creating_goal = tool == "chat_goal" && args["action"] == "create";
+    if let Some(disp) = dispatch::proposal_block(turn, creating_goal) {
         if disp != TurnDisposition::ExplicitHold
             || tool != "chat_goal"
             || !(restricted || document)

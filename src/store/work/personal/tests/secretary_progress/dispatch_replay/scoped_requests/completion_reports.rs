@@ -157,3 +157,110 @@ fn requesting_only_a_report_cannot_authorize_changes() {
     assert!(pending["next_review"].is_string());
     assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 0);
 }
+
+fn local_job([first, second]: &[String; 2], limits: &str) -> String {
+    format!(
+        "请让两个项目各自开工。{first} 录入作业时需要能选队列。\
+         {second} 帮我加个长度换算。两边都补单测，测完各自汇报测试结果如何。{limits}"
+    )
+}
+
+#[test]
+fn publication_is_distinct_from_starting_the_work() {
+    let (mut s, names) = projects();
+    ask(&s.db, "long", &local_job(&names, "只在本地做，先别发布。"));
+    for (i, project) in names.iter().enumerate() {
+        if i > 0 {
+            launch(&s.db, "long").unwrap();
+        }
+        let done = next(&mut s, "long", goal(project));
+        assert!(done["next_review"].is_null());
+        for text in briefs(&s, project) {
+            assert!(text.contains("只在本地做") && text.contains("先别发布"));
+        }
+    }
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+}
+
+#[test]
+fn local_delivery_limits_keep_their_scope_at_sentence_boundaries() {
+    for (before, after) in [
+        ("Local only", "do not publish"),
+        ("Work locally only", "don't publish"),
+        ("Keep it local", "先别发布"),
+        ("先别发布", "Keep it local"),
+        ("仅限本地", "先不发布"),
+        ("仅限本地", "不发布"),
+    ] {
+        let (mut s, names) = projects();
+        let [first, second] = &names;
+        let text = format!(
+            "Please fix spacing in project {first}. Please correct headers in project {second}. \
+             Both teams should add tests and report the results. {before}, {after}."
+        );
+        ask(&s.db, "long", &text);
+        for (i, project) in names.iter().enumerate() {
+            if i > 0 {
+                launch(&s.db, "long").unwrap();
+            }
+            let done = next(&mut s, "long", goal(project));
+            assert!(done["next_review"].is_null(), "{text}");
+            for brief in briefs(&s, project) {
+                assert!(brief.contains(before) && brief.contains(after), "{brief}");
+            }
+        }
+        let turn = receipt(&s.db, "long").unwrap();
+        for tool in ["chat_delivery", "chat_order", "chat_goal"] {
+            assert_eq!(
+                intent::check_turn_allows_tool_proposal(
+                    &turn,
+                    tool,
+                    &json!({"action":"publish", "method":"git"}),
+                    Some(first)
+                ),
+                Some(intent::TurnDisposition::ExplicitHold),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_local_assignment_never_permits_publication_or_overrides_personal_review() {
+    let (mut s, names) = projects();
+    let text = local_job(&names, "仅限本地，先别发布");
+    let turn = json!({"source":"local_human_composer","prompt":text,"dispatch_evidence":text});
+    let check =
+        |tool, args| intent::check_turn_allows_tool_proposal(&turn, tool, &args, Some(&names[0]));
+    assert_eq!(check("chat_goal", goal(&names[0])), None);
+    for tool in ["chat_delivery", "chat_order", "chat_goal"] {
+        assert_eq!(
+            check(tool, json!({"action":"publish"})),
+            Some(intent::TurnDisposition::ExplicitHold)
+        );
+    }
+    ask(&s.db, "long", &format!("先给我审核，批准后再办。{text}"));
+    let result = next(&mut s, "long", goal(&names[0]));
+    assert!(result["next_review"].is_string());
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 0);
+}
+
+#[test]
+fn an_order_hold_or_another_reservation_keeps_its_scope() {
+    for limits in [
+        "仅限本地，先别发布这张工单",
+        "只在本地做，不要发布草稿",
+        "只在本地做，先别发布，先别开工",
+        "只在本地做，先别发布，暂时别改",
+        "只在本地做，先别发布，先别办",
+        "先别发布",
+    ] {
+        let (s, names) = projects();
+        ask(&s.db, "long", &local_job(&names, limits));
+        for name in names {
+            let p = propose(&s.db, "long", goal(&name));
+            assert_eq!(p["state"], "blocked_by_turn_intent", "{limits}");
+        }
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    }
+}
