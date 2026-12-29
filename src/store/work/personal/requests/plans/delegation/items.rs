@@ -597,31 +597,48 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             preamble = false;
             universal = false;
         }
-        let shared = any(
-            &plain,
-            &[
-                "两边",
-                "两项都",
-                "两项均",
-                "每一项",
-                "每个项目",
-                "两个团队",
-                "所有项目",
-                "所有工程",
-                "全部",
-                "一律",
-                "各自",
-                "双方",
-                "两个项目都",
-                "所有任务",
-                "both ",
-                "all projects",
-                "all tasks",
-                "each team",
-                "each project",
-                "neither ",
-            ],
-        );
+        // Once a project has been named, a quantifier in the middle of
+        // that project's example ("show both inputs", "两项都选时") is
+        // not an instruction to forward the example to the other project.
+        let scope = [
+            "两边",
+            "两项都",
+            "两项均",
+            "每一项",
+            "每个项目",
+            "两个团队",
+            "所有项目",
+            "所有工程",
+            "全部",
+            "一律",
+            "各自",
+            "双方",
+            "两个项目都",
+            "所有任务",
+            "both ",
+            "all projects",
+            "all tasks",
+            "each team",
+            "each project",
+            "neither ",
+        ];
+        let subject = [
+            "请让",
+            "我希望",
+            "希望",
+            "麻烦",
+            "请",
+            "please ",
+            "for ",
+            "i want ",
+            "i need ",
+        ]
+        .iter()
+        .find_map(|lead| plain.strip_prefix(lead))
+        .unwrap_or(&plain)
+        .trim_start();
+        let shared =
+            (preamble && any(&plain, &scope)) || scope.iter().any(|word| subject.starts_with(word));
         if shared && !refers_to_project {
             universal = true;
         }
@@ -942,6 +959,22 @@ mod tests {
         for (i, item) in list.iter().enumerate() {
             assert_eq!(item.constraints["read_only"], i == 0, "{text} {i}");
             assert_eq!(item.constraints["hold"], i == 1, "{text} {i}");
+        }
+    }
+
+    #[test]
+    fn an_example_with_two_inputs_is_private_but_the_following_constraint_is_shared() {
+        for (text, local, shared) in [
+            ("请给 delta 准备清单，记录全部内部样例。另给 omega 准备指南。请两边都只读。", "内部样例", "只读"),
+            ("Prepare a report for delta, compare both internal modes. Prepare instructions for omega. Both teams must wait.", "internal modes", "must wait"),
+        ] {
+            let entries = parts(text, &[
+                Named { project:"delta".into(), uid:"a".into(), start:0 },
+                Named { project:"omega".into(), uid:"b".into(), start:text.find("omega").unwrap() },
+            ]).unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(!entries[1].constraints["shared_clauses"].to_string().contains(local));
+            assert!(entries[0].constraints["shared_clauses"].to_string().contains(shared));
         }
     }
 

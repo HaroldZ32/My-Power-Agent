@@ -309,12 +309,14 @@ pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
     if !quoted.is_empty() || reserved(&plain.to_lowercase()) {
         return false;
     }
-    let mut code_only = false;
+    let mut restricted = false;
     let mut request = Vec::new();
     let mut documents_only = false;
     for clause in split_clauses(&plain) {
-        if investigation::code_restriction(&clause) {
-            code_only = true;
+        if investigation::code_restriction(&clause)
+            || investigation::other_files_restriction(&clause)
+        {
+            restricted = true;
             continue;
         }
         if clause_has_target_negation(&clause)
@@ -361,8 +363,16 @@ pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
                 .rsplit_once('.')
                 .is_some_and(|(_, ext)| matches!(ext.to_lowercase().as_str(), "md" | "rst" | "txt"))
         });
-    code_only
-        && documents_only
+    // "Only add X.md" can be local to the item while a shared clause
+    // describes the type of deliverable for the two projects.
+    let local_only = split_clauses(item).iter().any(|clause| {
+        clause
+            .split_once(&path.to_lowercase())
+            .is_some_and(|(prefix, _)| has_any(prefix, &["只", "仅", "only "]))
+    });
+    restricted
+        && (documents_only
+            || (local_only && has_any(&plain.to_lowercase(), &["文档", "documentation", "docs"])))
         && request.iter().any(|clause| directive(clause, None))
         && classify_utterance(&request.join("，")).disposition == TurnDisposition::ActionOrOpen
         && documents.next() == Some(path)
@@ -421,6 +431,10 @@ mod tests {
             "请给 alpha 和 beta 各写一份 GUIDE.md 和 NOTES.md，只交付文档，别改代码。",
             "请只读调查 alpha 的 GUIDE.md，只总结文档，别改代码。",
             "Please read GUIDE.md, documentation only, do not edit code.",
+            "请给 alpha 只新增 GUIDE.md 文档，不要改代码、测试或任何文件。",
+            "请给 alpha 准备 GUIDE.md 文档，不要改 GUIDE.md 和其他文件。",
+            "请给 alpha 只新增 GUIDE.md 文档，不要改代码、测试或其他文件。先别派工。",
+            "Please only add GUIDE.md as documentation. Do not edit any files.",
         ] {
             assert!(!named_document(&local(text), &args), "{text}");
         }

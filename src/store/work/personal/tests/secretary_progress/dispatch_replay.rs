@@ -979,6 +979,57 @@ fn a_code_restriction_keeps_named_documentation_in_its_own_project() {
     assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
 }
 
+#[test]
+fn two_named_documents_are_the_only_exceptions_to_the_other_files_restriction() {
+    let mut s = store();
+    manager(&mut s, "Orchid-d2c0");
+    another_team(&mut s, true, "Kestrel-b11e");
+    let user = "请同时安排两边各写一份给新同事看的中文速查文档，做完分别交我验收。Orchid-d2c0 只新增根目录的 AGENT_QUICKSTART.md，举例说明新建 Agent 只给名字、单选 Harness、单选模型和两项都选时的默认值与结果。Kestrel-b11e 只新增根目录的 TIME_UNITS.md，说明天数和小时怎么双向换算，用半天和 36 小时各举一个例子。两边各交这一份文档就好，都不要改代码、测试或任何其他文件。";
+    ask(&s.db, "long", user);
+    for (i, (project, file, other)) in [
+        ("Orchid-d2c0", "AGENT_QUICKSTART.md", "TIME_UNITS.md"),
+        ("Kestrel-b11e", "TIME_UNITS.md", "AGENT_QUICKSTART.md"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let args = |path: &str| {
+            json!({"action":"create","project":project,
+            "work_kind":"change","write_paths":[path]})
+        };
+        if i > 0 {
+            launch(&s.db, "long").unwrap();
+        }
+        for forbidden in [other, "src", "factory.py", "EXTRA.md", "test_units.py"] {
+            let blocked = propose(&s.db, "long", args(forbidden));
+            assert_eq!(blocked["state"], "blocked_by_turn_intent", "{blocked}");
+        }
+        let done = next(&mut s, "long", args(file));
+        assert_eq!(done["result"]["item"], i + 1, "{done}");
+        let b = current(&s, project);
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].write_paths, [file]);
+        assert_eq!(b.orders[0].state, "READY");
+        let brief = orders::leader_brief(&s.db, project, &b.orders[0].id)
+            .unwrap()
+            .unwrap();
+        let text = brief["user"].as_str().unwrap();
+        for phrase in [
+            file,
+            "中文速查文档",
+            "不要改代码",
+            ["Harness", "36 小时"][i],
+        ] {
+            assert!(text.contains(phrase), "{phrase}: {text}");
+        }
+        assert!(
+            !text.contains(other) && !text.contains(["36 小时", "Harness"][i]),
+            "{text}"
+        );
+    }
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+}
+
 fn assert_document_details(s: &Store, project: &str, file: &str, other: &str, i: usize) {
     let message:String=s.db.query_row("SELECT body->>'$.effect.context.user' FROM chat_requests WHERE decision->>'decision'='manager_advice' AND body->>'$.effect.target.project'=? ORDER BY seq DESC LIMIT 1", [project], |r| r.get(0)).unwrap();
     let b = current(s, project);

@@ -144,6 +144,40 @@ fn restriction_only(clause: &str) -> bool {
     no_edits(clause) && (rest == "只读" || FILE_HOLDS.contains(&rest.as_str()))
 }
 
+// A ban on *other* files explicitly excludes the named deliverable.
+// Only accept an entire constraint, never a substring of a broader ban
+// ("do not change any files") or a prohibition on the document itself.
+pub(super) fn other_files_restriction(clause: &str) -> bool {
+    let clause = clause.trim_end_matches('.').trim();
+    let clause = clause.strip_prefix("please ").unwrap_or(clause);
+    let clause = clause.trim_start_matches(['请', '都']);
+    FILE_HOLDS.iter().any(|verb| {
+        let Some(rest) = clause.strip_prefix(verb) else {
+            return false;
+        };
+        if verb.is_ascii() {
+            return matches!(
+                rest.trim(),
+                "other files"
+                    | "any other files"
+                    | "code or any other files"
+                    | "tests or any other files"
+            );
+        }
+        let mut other = false;
+        for item in rest.split(['、', '或', '和', '及', '与']) {
+            let item = item.trim();
+            let item = item.strip_prefix("任何").unwrap_or(item);
+            match item {
+                "其他文件" | "其它文件" => other = true,
+                "代码" | "测试" | "测试文件" | "源码" | "源代码" => (),
+                _ => return false,
+            }
+        }
+        other
+    })
+}
+
 pub(super) fn code_restriction(clause: &str) -> bool {
     restriction_only(clause)
         && has_any(clause, &["代码", "源码", "code"])
