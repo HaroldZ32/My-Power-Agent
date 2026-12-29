@@ -428,12 +428,32 @@ fn addressed_sequence(clauses: &[String], project: &str) -> bool {
         return false;
     }
     following.iter().enumerate().all(|(i, clause)| {
-        clause
-            .strip_prefix("然后")
-            .or_else(|| clause.strip_prefix("接着"))
-            .or_else(|| clause.strip_prefix('再'))
-            .is_some_and(|step| sequence_step(step.trim_start(), i + 1 == following.len()))
+        next_step(clause).is_some_and(|step| sequence_step(step, i + 1 == following.len()))
     })
+}
+
+fn next_step(clause: &str) -> Option<&str> {
+    clause
+        .strip_prefix("然后")
+        .or_else(|| clause.strip_prefix("接着"))
+        .or_else(|| clause.strip_prefix('再'))
+        .map(str::trim_start)
+}
+
+// The completion question can govern a sequence across commas. A polite
+// question mark on an instruction, or a separate question, does not.
+pub(super) fn meeting_progress_question(clauses: &[String]) -> bool {
+    let [first, middle @ .., last] = clauses else {
+        return false;
+    };
+    has_any(first, MEETING_FIRST)
+        && middle.iter().all(|c| next_step(c).is_some())
+        && next_step(last).is_some_and(|step| {
+            let body = step.trim_end_matches(['?', '？']);
+            ["了吗", "了么", "了没", "了没有", "过吗", "过么"]
+                .iter()
+                .any(|suffix| body.ends_with(suffix))
+        })
 }
 
 // Only the governing phrase has to look like a subjectless imperative.
@@ -1060,6 +1080,36 @@ mod tests {
             let remote = json!({"source":"order_result","prompt":text});
             assert!(!delegated_plan(&remote, &plan), "{text}");
         }
+    }
+
+    #[test]
+    fn v05_a_question_about_completion_after_a_meeting_stays_in_chat() {
+        let local = |prompt: &str| json!({"source":"local_human_composer","prompt":prompt});
+        let plan = json!({"kind":"goal","action":"create","target":{"project":"app"}});
+        for prompt in [
+            "app 先开会再决定是否切换存储方案，然后实现导出了吗？",
+            "app 先开个会，接着核对字段，再更新 CSV 导出了没",
+            "app 先开会，然后试过新方案了吗？",
+        ] {
+            let turn = local(prompt);
+            assert_eq!(
+                proposal_block(&turn, true),
+                Some(TurnDisposition::AmbiguousConsultation),
+                "{prompt}"
+            );
+            assert!(!delegated_plan(&turn, &plan));
+        }
+        for prompt in [
+            "麻烦 app 先开会再决定是否切换存储方案，然后实现导出？",
+            "请让 app 先开会，再更新 CSV 导出，可以吗？",
+        ] {
+            let turn = local(prompt);
+            assert_eq!(proposal_block(&turn, true), None, "{prompt}");
+            assert!(delegated_plan(&turn, &plan));
+        }
+        let unclear = local("先开会，然后实现导出。");
+        assert_eq!(proposal_block(&unclear, true), None);
+        assert!(!delegated_plan(&unclear, &plan));
     }
 
     #[test]
