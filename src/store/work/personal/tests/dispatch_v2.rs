@@ -1,5 +1,6 @@
 //! Protocol fixtures use opaque values. No prompt or host is simulated.
 use super::*;
+mod dismiss;
 mod managed;
 mod office;
 
