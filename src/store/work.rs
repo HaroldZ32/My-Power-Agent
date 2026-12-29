@@ -3143,8 +3143,8 @@ impl Board {
         reply: &Value,
     ) -> Result<()> {
         let run = completion.run();
-        admission::validate_reply(db, run, reply)?;
         let index = self.index(id)?;
+        admission::validate_reply(db, run, &self.orders[index], reply)?;
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
