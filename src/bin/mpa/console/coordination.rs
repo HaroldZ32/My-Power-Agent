@@ -203,10 +203,23 @@ fn render(v: &Value) -> String {
             tr("For you", "待你决定"),
             count(&counts["user_action"])
         ));
-        for item in items(&p["examples"])
-            .iter()
-            .filter(|v| v["kind"] == "leader_action")
-        {
+        for item in items(&p["examples"]) {
+            if item["kind"] == "normal_wait" {
+                let held = match text(&item["next"]) {
+                    "resume_project" => tr("Project paused", "项目暂停"),
+                    "release_hold" => tr("Order on hold", "工单暂缓"),
+                    _ => continue,
+                };
+                lines.push(format!(
+                    "  {} · {held} · {}",
+                    text(&item["order"]),
+                    work::label(text(&item["next"]))
+                ));
+                continue;
+            }
+            if item["kind"] != "leader_action" {
+                continue;
+            }
             lines.push(format!(
                 "  {} · #{} · {}",
                 text(&item["order"]),
@@ -236,6 +249,20 @@ fn render(v: &Value) -> String {
         ));
     }
     lines.join("\n")
+}
+
+#[test]
+fn user_holds_are_normal_waits_with_distinct_recovery_steps() {
+    let view = json!({"projects":[{"project":"demo","open":3,"counts":{"normal_wait":2,"user_action":1},
+        "examples":[{"order":"O-1","kind":"normal_wait","next":"resume_project"},
+                    {"order":"O-2","kind":"normal_wait","next":"release_hold"},
+                    {"order":"O-3","kind":"user_action","next":"approval"}]}]});
+    let page = render(&view);
+    assert!(page.contains(&format!("{} 1", tr("For you", "待你决定"))));
+    for (id, step) in [("O-1", "resume_project"), ("O-2", "release_hold")] {
+        let row = page.lines().find(|v| v.contains(id)).unwrap();
+        assert!(row.contains(work::label(step)), "{row}");
+    }
 }
 
 fn change_label(code: &str) -> &str {

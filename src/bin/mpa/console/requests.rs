@@ -773,6 +773,31 @@ impl Panel {
 }
 
 #[test]
+fn manager_progress_keeps_real_reviews_actionable() {
+    let mut request = json!({"kind":"plan","state":"executing","unified_state":"pending",
+        "decision":{"decision":"manager_advice"},"effect":{"action":"consult_manager","kind":"goal"}});
+    assert!(consulting_manager(&request));
+    assert_eq!(progress_label(&request), Some(tr("In progress", "办理中")));
+    assert!(title(&request).contains(tr("Consulting manager", "总经理拟案中")));
+    let panel = Panel::new(request.clone());
+    assert_eq!(
+        panel.options()[0],
+        tr("Continue in background", "继续在后台咨询")
+    );
+    request["state"] = json!("pending");
+    request["decision"] = Value::Null;
+    assert!(!consulting_manager(&request));
+    assert_eq!(
+        progress_label(&request),
+        Some(tr("Pending approval", "待批"))
+    );
+    assert_eq!(
+        Panel::new(request).options()[0],
+        tr("Approve this revision only", "仅批准本版")
+    );
+}
+
+#[test]
 fn show_only_current_decision_details_and_the_original_run() {
     let mut receipt = json!({"status":"current","kind":"root_reconcile","object":"original-24",
         "order_id":"WO-1","revision":2,"project":"alpha"});

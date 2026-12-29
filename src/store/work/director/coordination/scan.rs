@@ -9,6 +9,17 @@ struct Demand {
 
 fn classification(card: &Value) -> &'static str {
     match card["actor"].as_str() {
+        // Choosing to pause is itself a decision. Only the user can
+        // resume, but no answer is due while the hold is in effect.
+        Some("user")
+            if card["decision"] == false
+                && matches!(
+                    card["next"].as_str(),
+                    Some("resume_project" | "release_hold")
+                ) =>
+        {
+            "normal_wait"
+        }
         Some("leader") => "leader_action",
         Some("user") => "user_action",
         Some("team" | "meeting" | "staffing") => "normal_wait",

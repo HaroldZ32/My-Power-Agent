@@ -783,6 +783,49 @@ fn v10_cancellation_fences_before_and_after_staging_until_resource_cleanup() {
 }
 
 #[test]
+fn v10_a_deliberate_pause_is_not_a_pending_user_decision_in_the_schedule() {
+    let (_f, mut s) = setup();
+    let id = write(&mut s, "a", task("Pause for a release window"))["id"].clone();
+    let mut approval = task("Check the final changes");
+    approval["approval"] = json!(true);
+    let review = write(&mut s, "a", approval)["id"].clone();
+    let uid = board(&mut s)["instance"].clone();
+    for (op, recovery) in [
+        (json!({"action":"hold","id":id}), "release_hold"),
+        (json!({"action":"automatic","on":false}), "resume_project"),
+        (json!({"action":"automatic","on":true}), "release_hold"),
+    ] {
+        write(&mut s, "a", op);
+        let decisions = super::overview::overview(
+            &mut s,
+            json!({"view":"decisions","project":"a","instance":uid}),
+        );
+        let rows = decisions["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], review);
+        let scan = internal(&mut s, direct(json!({"action":"coordination.owner"})));
+        let a = scan["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["project"] == "a")
+            .unwrap();
+        assert_eq!(a["counts"]["user_action"], rows.len(), "{a}");
+        assert_eq!(a["counts"]["normal_wait"], 1);
+        let locked = a["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["order"] == id)
+            .unwrap();
+        assert_eq!(locked["kind"], "normal_wait");
+        assert_eq!(locked["actor"], "user");
+        assert_eq!(locked["next"], recovery);
+        assert!(next(&mut s).is_null());
+    }
+}
+
+#[test]
 fn v10_progress_and_overview_agree_on_the_reason_owner_and_recovery() {
     let (_f, mut s) = setup();
     let id = write(&mut s, "a", task("停下这项"))["id"].clone();
