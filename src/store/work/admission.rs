@@ -154,6 +154,9 @@ impl Gate {
             && (o.planning || permits(self.allowed.as_deref(), &o.write_paths, o.bound_to_policy))
     }
     pub(super) fn reason(&self, o: &Order) -> Option<&'static str> {
+        if o.merged_into.is_some() {
+            return Some("historical_order_merged");
+        }
         if o.reconciliation.is_some() {
             return Some("pending_reconciliation");
         }

@@ -328,6 +328,17 @@ impl App {
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
             ));
+            if self.personal_home() {
+                for turn in self.personal.order_questions() {
+                    options.push((
+                        format!("/answer  {}", requests::order_line(&turn["order_receipt"])),
+                        Choice::Personal(
+                            personal::Operation::AnswerOrder,
+                            turn["request_id"].clone(),
+                        ),
+                    ));
+                }
+            }
         }
         if !mention {
             if self.personal_home() || self.direct.open() {
