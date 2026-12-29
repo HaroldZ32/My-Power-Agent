@@ -153,7 +153,11 @@ pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
                     && scheduling_live
             }
             Some("publish") => order_unheld_and_released && scheduling_live,
-            Some("release") => effect["keeps_approval_flag"] != true && scheduling_live,
+            Some("release") => {
+                effect["keeps_approval_flag"] != true
+                    && effect["impact"]["project_stopped"] != true
+                    && scheduling_live
+            }
             Some("approve") => effect["keeps_hold_flag"] != true && scheduling_live,
             Some("revise") => {
                 let target_runnable =
@@ -786,7 +790,10 @@ fn answered_scope(call: &Call<'_>, id: &str, uid: &str) -> bool {
         && request["resource"]["topic_instance"] == uid
         && request["resource"]["topic_project"] == call.args["project"]
         && match call.tool {
-            "chat_order" => order::matches_clear_scope(&request, call.args),
+            "chat_order" => {
+                order::matches_clear_scope(&request, call.args)
+                    || order::matches_hold_scope(&request, call.args)
+            }
             "chat_delivery" => handover::matches_archive_source(&request, call.args),
             _ => false,
         }

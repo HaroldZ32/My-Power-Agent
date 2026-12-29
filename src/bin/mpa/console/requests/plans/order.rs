@@ -27,7 +27,7 @@ fn action_title(action: &str) -> &'static str {
         "accept" => tr("Accept submitted work order", "验收工单成果"),
         "rework" => tr("Return work order for rework", "退回工单返工"),
         "move" => tr("Reorder work order in queue", "调整队列顺序"),
-        "hold" => tr("Hold queued work order", "暂挂就绪工单"),
+        "hold" => tr("Pause new claims for this order", "暂停这张工单的新领取"),
         "release" => tr("Release held work order", "解除工单暂挂"),
         "approve" => tr("Release awaiting-approval order", "放行待放行工单"),
         "retry" => tr("Retry failed work order", "重试失败工单"),
@@ -390,14 +390,30 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
             }
         }
         "hold" | "release" => {
-            lines.push(format!(
-                "{}  hold: {} → {} · awaiting_release={} · automatic={}",
-                tr("Flags", "状态标记"),
-                e["before_hold"] == true,
-                e["after_hold"] == true,
-                e["keeps_approval_flag"] == true,
-                e["keeps_board_automatic"] == true,
-            ));
+            let scope = if action == "hold" {
+                tr(
+                    "Pause new claims for this order and its subtasks. Work already claimed can finish.",
+                    "暂停这张工单及其子单的新领取。已领取的工作仍可收尾。",
+                )
+            } else {
+                tr(
+                    "Lift only this hold. Project scheduling, approvals and other locks stay in place.",
+                    "仅解除这张工单的暂停。项目派工设置、审批及其他限制保留。",
+                )
+            };
+            lines.push(scope.into());
+            if let Some(count) = e["impact"]["in_flight"].as_u64() {
+                lines.push(format!(
+                    "{}  {count}",
+                    tr("Orders in progress", "在途工单数")
+                ));
+            }
+            if e["impact"]["project_stopped"] == true {
+                lines.push(tr("Project dispatch stays paused.", "项目仍停止派工。").into());
+            }
+            if e["keeps_approval_flag"] == true {
+                lines.push(tr("Approval is still required.", "仍需审批放行。").into());
+            }
             let ch_total = e["impact"]["child_subtasks_total"].as_u64().unwrap_or(0);
             if ch_total > 0 {
                 lines.push(format!(
@@ -609,7 +625,11 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
                 && scheduling_live
         }
         "publish" => order_unheld_and_released && scheduling_live,
-        "release" => e["keeps_approval_flag"] != true && scheduling_live,
+        "release" => {
+            e["keeps_approval_flag"] != true
+                && e["impact"]["project_stopped"] != true
+                && scheduling_live
+        }
         "approve" => e["keeps_hold_flag"] != true && scheduling_live,
         "revise" => {
             let target_runnable =

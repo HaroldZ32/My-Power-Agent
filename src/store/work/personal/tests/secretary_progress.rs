@@ -1,6 +1,7 @@
 use super::*;
 mod dispatch_replay;
 mod manager_routing;
+mod order_hold;
 
 fn call(db: &Connection, tool: &str, args: Value) -> Value {
     requests::tool(

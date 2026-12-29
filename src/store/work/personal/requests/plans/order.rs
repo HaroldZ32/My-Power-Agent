@@ -187,12 +187,43 @@ fn format_order_choice(board: &Board, idx: usize) -> String {
     format!("#{} {tag} {title} · {} · {}", idx + 1, o.state, o.id)
 }
 
+fn pause_candidates(turn: &Value, project: &str, b: &Board) -> Vec<usize> {
+    let Some(subject) = intent::scoped::pause_target(turn, project) else {
+        return vec![];
+    };
+    let title = people::fold(&subject);
+    b.orders
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+                && (intent::contains_target_token(&subject, &o.id)
+                    || people::fold(&o.outcome).contains(&title))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn clarify_open_orders(board: &Board, indices: &[usize], question: &str) -> Result<Preview> {
     let choices: Vec<String> = indices
         .iter()
         .map(|&idx| format_order_choice(board, idx))
         .collect();
     clarify(question, choices)
+}
+
+// The server appends the canonical order ID after the title. A model
+// cannot use a clarification for a different order in the same project.
+pub(super) fn matches_hold_scope(request: &Value, args: &Value) -> bool {
+    let Some(index) = super::scope_answer_index(request, "chat_order", "hold", args) else {
+        return false;
+    };
+    let Some(label) = request["choices"][index].as_str() else {
+        return false;
+    };
+    label.rsplit_once(" · ").is_some_and(|(_, id)| {
+        id.starts_with("WO-") && (args["order"] == id || args["order"] == label)
+    })
 }
 
 fn resolve_selector(
@@ -1229,6 +1260,12 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, previous: &Value) -> Result
     let b = Board::load(db, &p)?;
 
     match op {
+        "hold" if intent::scoped::declines_pause(call.turn) => {
+            Ok(Preview::Unavailable("hold_declined"))
+        }
+        "automatic" | "release" if !pause_candidates(call.turn, &project, &b).is_empty() => {
+            Ok(Preview::Unavailable("order_hold_requested"))
+        }
         "cancel" => preview_single_cancel(call, note, target, project, uid, p, b),
         "clear_queue" => preview_clear_queue(call, previous, note, target, project, uid, p, b),
         _ if controls::allowed_fields_for(op).is_some() => {

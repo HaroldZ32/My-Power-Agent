@@ -80,13 +80,17 @@ fn order_row(board: &Value, order: &Value) -> Row {
         "FAILED" => vec![Op::Retry],
         _ => vec![],
     };
-    if matches!(state, "READY" | "LOCKED") {
-        if order["approval"] == true {
-            ops.push(Op::ApproveOrder);
-        }
-        if order["hold"] == true {
+    if matches!(state, "READY" | "LOCKED") && order["approval"] == true {
+        ops.push(Op::ApproveOrder);
+    }
+    match order_hold_action(board, order) {
+        Some("hold") => ops.push(Op::HoldOrder),
+        Some("release") => {
+            detail.push_str("\n\n");
+            detail.push_str(order_hold_notice());
             ops.push(Op::ReleaseOrder);
         }
+        _ => {}
     }
     Row {
         title: text(&order["outcome"]).into(),
@@ -1110,7 +1114,9 @@ impl App {
                 let warning = match op {
                     Op::Talk(a)=>a.warning(),
                     Op::Start => scheduling_notice(),
-                    Op::ApproveOrder | Op::ReleaseOrder => tr("Remove this lock? Eligible work may resume.","解除此限制后，符合条件的任务可以继续。"),
+                    Op::ApproveOrder => tr("Remove this lock? Eligible work may resume.","解除此限制后，符合条件的任务可以继续。"),
+                    Op::HoldOrder => tr("Pause new claims for this order and its subtasks? Current attempts can finish.","暂停这张工单及其子单的新领取？已领取的工作仍可收尾。"),
+                    Op::ReleaseOrder => tr("Lift only this hold? Eligible work may resume. Project stops and other locks remain.","仅解除这张工单的暂停？符合条件的工作可继续，项目停派和其他限制保留。"),
                     Op::Answer | Op::Rework => tr("Send this response and let the team continue?","发送答复并让团队继续工作？"),
                     Op::Stop => tr("Current tasks can finish.","当前任务仍会收尾。"),
                     Op::Ask => tr("Codex receives project context, reports and questions.","项目上下文、报告和请示将发送给 Codex。"),
@@ -1126,7 +1132,7 @@ impl App {
                 };
                 let preview = if matches!(
                     op,
-                    Op::Approve | Op::Reject | Op::ApproveOrder | Op::ReleaseOrder
+                    Op::Approve | Op::Reject | Op::ApproveOrder | Op::HoldOrder | Op::ReleaseOrder
                 ) {
                     &self.rows[self.selected].detail
                 } else {

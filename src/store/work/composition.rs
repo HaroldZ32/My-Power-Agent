@@ -43,7 +43,7 @@ pub(in crate::store::work) fn inspect(db: &Connection, uid: &str, id: &str) -> R
 // exact delivered Run was sealed and accepted, or cutover proved a legacy SHA.
 pub(super) fn member(db: &Connection, uid: &str, o: &Order) -> Result<Value> {
     let missing = || Error::Conflict("unproved_integration_source".into());
-    if o.state != "ACCEPTED" || !o.issues.is_empty() || o.hold || o.approval {
+    if o.state != "ACCEPTED" || o.snapshot_locked() {
         return conflict("integration_requires_acceptance");
     }
     let id = o.snapshot_id.as_deref().ok_or_else(missing)?;
@@ -245,7 +245,9 @@ fn enqueue(
 ) -> Result<Value> {
     let uid = knowledge::uid(db, &p.name)?;
     let target = &b.orders[i];
-    if !target.issues.is_empty() || target.hold || target.approval {
+    // A root hold blocks the next composition claim in Gate::composition.
+    // Keep a running Leader's plan and previously verified inputs intact.
+    if target.snapshot_locked() {
         return conflict("work_order_locked");
     }
     let (head, revision): (String, i64) = db.query_row(
@@ -404,9 +406,7 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
         || (!input
             && (plan["leader"] != json!(b.leader)
                 || o.owner != plan["owner"]
-                || !o.issues.is_empty()
-                || o.hold
-                || o.approval
+                || o.snapshot_locked()
                 || o.integration.as_ref().is_some_and(|g| {
                     g.get("submission_version").is_some() && g["submission_version"] != o.version
                 })
@@ -465,9 +465,7 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
     for src in sources.chain(row["resolutions"].as_array().into_iter().flatten()) {
         let member = &b.orders[b.index(field(src, "order_id")?)?];
         if member.state != "ACCEPTED"
-            || !member.issues.is_empty()
-            || member.hold
-            || member.approval
+            || member.snapshot_locked()
             || member.version != src["version"]
             || member.owner != src["owner"]
             || json!(member.delivery_run) != src["run"]

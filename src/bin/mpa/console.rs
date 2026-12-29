@@ -96,6 +96,7 @@ enum Op {
     Stop,
     Answer,
     ApproveOrder,
+    HoldOrder,
     ReleaseOrder,
     Accept,
     Promote,
@@ -186,6 +187,7 @@ impl Op {
             Self::Stop => tr("Pause new claims", "暂停领取新任务"),
             Self::Answer => tr("Answer task", "答复任务"),
             Self::ApproveOrder => tr("Approve task", "批准工单"),
+            Self::HoldOrder => tr("Pause this order", "暂停这张工单"),
             Self::ReleaseOrder => tr("Release hold", "解除暂停"),
             Self::Retry => tr("Retry task", "重试任务"),
             Self::Respond(_) => tr("Answer question", "答复问题"),
@@ -977,11 +979,11 @@ impl App {
                 .await?;
             }
             Op::Retry => change(&client, &name, board, &["retry", &id]).await?,
-            Op::ApproveOrder | Op::ReleaseOrder => {
-                let action = if op == Op::ApproveOrder {
-                    "approve"
-                } else {
-                    "release"
+            Op::ApproveOrder | Op::HoldOrder | Op::ReleaseOrder => {
+                let action = match op {
+                    Op::ApproveOrder => "approve",
+                    Op::HoldOrder => "hold",
+                    _ => "release",
                 };
                 edit(&client, &name, board, json!({"action":action,"id":id})).await?;
             }
@@ -1062,7 +1064,9 @@ impl App {
         } else if op == Op::New {
             self.selected = self.rows.len().saturating_sub(1);
         }
-        self.notice = if op == Op::Start && is_host_mode_off_env() {
+        self.notice = if op == Op::HoldOrder {
+            order_hold_notice().into()
+        } else if op == Op::Start && is_host_mode_off_env() {
             tr(
                 "MPA_HOST_MODE is off. Check the daemon settings.",
                 "MPA_HOST_MODE 已关闭，请检查服务设置。",

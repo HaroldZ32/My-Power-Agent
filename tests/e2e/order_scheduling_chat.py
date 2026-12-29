@@ -956,7 +956,7 @@ def exercise(truth, home):
                 approve_plan(
                     "hold_s2",
                     "暂挂 SUB-LIVE-02",
-                    "暂挂就绪工单",
+                    "暂停这张工单的新领取",
                     "C5-HOLD-S2-DONE",
                     action="hold", id=obs["s2"],
                 )

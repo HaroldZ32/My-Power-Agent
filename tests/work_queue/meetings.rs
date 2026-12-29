@@ -1533,6 +1533,31 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
 }
 
 #[test]
+fn v10_order_pause_keeps_meeting_evidence_and_defers_only_new_claims() {
+    let (_f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
+    let current = step(&mut s, "ready");
+    write(&mut s, "a", json!({"action":"hold","id":spec["goal"]}));
+    assert!(internal(&mut s, W::Next).is_null());
+    let done = complete(&mut s, &current, json!({"action":"ready"}));
+    assert_eq!(done["state"], "recorded", "{done}");
+    let paused = get(&mut s, &m);
+    assert_eq!(paused["ready"], 1);
+    assert_eq!(paused["project_paused"], false);
+    assert_eq!(paused["dispatched"], false);
+    assert_eq!(
+        board(&mut s)["orders"][0]["meeting_waits"],
+        json!([m["meeting_id"]])
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+    write(&mut s, "a", json!({"action":"release","id":spec["goal"]}));
+    let next = step(&mut s, "ready");
+    assert_ne!(current["owner"], next["owner"]);
+    complete(&mut s, &next, json!({"action":"ready"}));
+    assert_eq!(get(&mut s, &m)["ready"], 2);
+}
+
+#[test]
 fn v10_project_pause_controls_meetings_without_a_separate_approval() {
     let (_f, mut s, spec) = setup(2);
     let m = open(&mut s, &spec);
