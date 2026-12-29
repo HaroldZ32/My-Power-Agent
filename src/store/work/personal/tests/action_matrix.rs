@@ -2,6 +2,7 @@
 //! workers, open external destinations or execute a plan in a copied lab.
 use super::*;
 use crate::control_plane::ControlPlaneHandle;
+mod v26;
 
 pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     let mut approve = json!({"action":"personal.decide","decision":"approve",
@@ -101,11 +102,54 @@ fn snapshot_review() {
     let ids: Vec<String> =
         serde_json::from_slice(&std::fs::read(root.join("ids.json")).unwrap()).unwrap();
     let mut results = Vec::new();
+    if root.join("check-roots").is_file() {
+        v26::root_replays(&mut db, &mut results);
+    }
     for id in ids {
         let r = requests::get(&db, &id).unwrap();
         assert_eq!(r["kind"], "plan");
         let check = match r["state"].as_str().unwrap() {
             "pending" => check_pending(&mut db, &r),
+            "done"
+                if matches!(
+                    r["decision"]["decision"].as_str(),
+                    Some("dispatch" | "manager_execute")
+                ) =>
+            {
+                // No public approval exists for a direct plan. Check the
+                // original logged business write and replay only its completed
+                // callback. Nothing can advance a pending plan in this branch.
+                let tx = db.transaction().unwrap();
+                let changes = tx.total_changes();
+                let op = field(&r["input"], "action").unwrap();
+                let key = match (field(&r, "tool").unwrap(), op) {
+                    ("chat_goal", "create") => format!("chat-{id}-goal"),
+                    ("chat_order", "create" | "reassign" | "move" | "priority") => {
+                        format!("chat-{id}-order-{op}")
+                    }
+                    route => panic!("unexpected direct action {route:?}"),
+                };
+                let project = field(&r["effect"]["target"], "project").unwrap();
+                let count:i64=tx.query_row("SELECT count(*) FROM work_log WHERE project=? AND actor='0' AND request_id=? AND request->>'action'=?",
+                    params![project,key,op],|row|row.get(0)).unwrap();
+                assert_eq!(count, 1);
+                let replay = requests::plans::perform(&tx, &json!({"id":id}), 256).unwrap();
+                assert_eq!(replay.value, r["receipt"]);
+                assert!(replay.wake.is_none() && replay.events.is_empty());
+                assert_eq!(tx.total_changes(), changes);
+                "direct_replay"
+            }
+            "denied" => {
+                let tx = db.transaction().unwrap();
+                let changes = tx.total_changes();
+                assert_eq!(r["decision"]["decision"], "deny");
+                let mut repeated = requests::decide(&tx, &r["decision"]).unwrap();
+                assert_eq!(repeated["replay"], true);
+                repeated.as_object_mut().unwrap().remove("replay");
+                assert_eq!(repeated, r["receipt"]);
+                assert_eq!(tx.total_changes(), changes);
+                "denied_replay"
+            }
             "done" => {
                 let tx = db.transaction().unwrap();
                 let changes = tx.total_changes();
