@@ -780,7 +780,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
             if sentence
                 && !distributive
                 && part.starts_with(|c: char| c.is_ascii_alphabetic())
-                && !intent::delegated_change(&fragment, "goal")
+                && !intent::addressed_goal(&fragment, &project)
             {
                 continue;
             }

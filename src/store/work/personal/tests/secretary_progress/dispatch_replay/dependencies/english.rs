@@ -200,3 +200,36 @@ fn v13_shared_decisions_reach_both_roots_but_local_or_quoted_ones_do_not_spread(
         }
     }
 }
+
+#[test]
+fn v05_short_imperatives_match_each_resolved_project_with_or_without_the_article() {
+    for text in [
+        "Fix the login bug in delta. Stabilize the flaky tests for omega.",
+        "Fix the login bug in the delta project. Stabilize the flaky tests for the omega project.",
+    ] {
+        let mut s = store();
+        projects(&mut s);
+        ask(&s.db, "long", text);
+        for (item, project) in [(2, "omega"), (1, "delta")] {
+            if item == 1 {
+                launch(&s.db, "long").unwrap();
+            }
+            let done = next(
+                &mut s,
+                "long",
+                json!({"action":"create","item":item,"project":project,
+                "work_kind":"change","write_paths":["src"]}),
+            );
+            assert_eq!(done["result"]["item"], item, "{text}");
+            assert_eq!(done["result"]["items"], 2, "{text}");
+            assert_eq!(current(&s, project).orders.len(), 1);
+        }
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_requests WHERE decision->>'decision'='approve'"
+            ),
+            0
+        );
+    }
+}
