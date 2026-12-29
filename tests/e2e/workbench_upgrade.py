@@ -16,6 +16,8 @@ from model_meeting import LEAD, MGR, OPS, change, order
 from roadmap_lab import BINS, Lab, Local, nonce, REPO
 from terminal_lab import Terminal
 
+CURRENT_MAILBOX_WRITER = 58
+
 
 def readonly(path):
     return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1))
@@ -132,6 +134,21 @@ def writer(path):
         return db.execute("SELECT min_writer FROM mpa_format WHERE slot=1").fetchone()[0]
 
 
+def check_writer_upgrade(lab, old):
+    box = lab.root / "state/mailbox.sqlite3"
+    assert writer(box) == CURRENT_MAILBOX_WRITER
+    assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    for cmd in ("storage-migrate", "serve"):
+        error = lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
+        assert b"unsupported_storage_format" in error, cmd
+    assert writer(box) == CURRENT_MAILBOX_WRITER
+
+
+def retired_grant(lab, **request):
+    reply = lab.request("projects/a/work", request, code=400)
+    assert reply["error"] == "goal_execution_grants_retired_upgrade_client"
+
+
 def migrate(lab, old):
     box = lab.root / "state/mailbox.sqlite3"
     memory = lab.root / "memory/agents" / LEAD / "memory.sqlite3"
@@ -143,15 +160,13 @@ def migrate(lab, old):
         error = lab.invoke("agent-channel", "storage-migrate", fail=True, timeout=20)
         assert b"memory storage error: database is locked" in error, error[:160]
         locked.rollback()
-    assert writer(box) == 57 and writer(memory) == 2
-    assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
-    lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
-    lab.invoke("agent-channel", "serve", bins=old, fail=True, timeout=10)
+    assert writer(memory) == 2
+    check_writer_upgrade(lab, old)
     assert writer(memory) == 2
     first = lab.cli("agent-channel", "storage-migrate")
     second = lab.cli("agent-channel", "storage-migrate")
     assert first["writable"] and first["counts"] == second["counts"]
-    assert writer(box) == 57 and writer(memory) == 3
+    assert writer(box) == CURRENT_MAILBOX_WRITER and writer(memory) == 3
     print(f"Stopped migration after mailbox 29→{writer(box)}, old writer refused, resumed memory 2→3 twice", flush=True)
 
 
@@ -166,7 +181,9 @@ def compatible(lab, context, old):
         assert order(board, context["report"])["result"] == "Before upgrade"
         m = get(lab, context["meeting"])
         assert not m["active"] and m["phase"] != "CLOSED"
-        assert not lab.work(action="grant.list", expected_instance=board["instance"])["grants"]
+        retired_grant(lab, action="grant.list", expected_instance=board["instance"])
+        with readonly(lab.root / "state/mailbox.sqlite3") as db:
+            assert not db.execute("SELECT 1 FROM goal_grants").fetchone()
         people = {p["id"]: p for p in lab.api("people", action="list")["people"]}
         lead, member = people[LEAD], people[context["member"]]
         assert lead["origin"] == "custom" and lead["display_name"] == "Custom Lead"
@@ -207,7 +224,10 @@ def pause(lab, context):
         until = int(time.time() * 1000) + 600000
         staff = dict(action="staffing", project="a", expected_instance=uid)
         plan = dict(kind="delegate", agent=MGR, epoch=1, roles=["tester"],
-                    pool=[dict(agent=OPS, harness="pi")], max_people=1, max_calls=1, deadline_ms=until)
+                    pool=[dict(agent=OPS, harness="pi")])
+        legacy = dict(plan, max_people=1, max_calls=1, deadline_ms=until)
+        rejected = lab.request("secretary", dict(staff, step="preview", plan=legacy), code=400)
+        assert rejected["error"] == "invalid_staffing_fields"
         review = lab.api("secretary", step="preview", plan=plan, **staff)
         delegation = lab.api("secretary", step="apply", request_id=nonce(), plan=plan,
                              review_id=review["review_id"], **staff)
@@ -215,9 +235,12 @@ def pause(lab, context):
         task = lab.write(action="create", scope="Held", hold=True, outcome="Do not start", acceptance="Wait")
         cfg = dict(expected_instance=uid, goal=task["id"], children="none", max_calls=3,
                    meetings=False, deadline_ms=until)
-        review = lab.work(action="grant.preview", **cfg)
-        grant = lab.work(action="grant.apply", request_id=nonce(), review_id=review["review_id"], **cfg)
-        context["grant"] = grant["grant_id"]
+        # v0.2.2 predates grants. Only a real later release can create one
+        # for the transfer check in team_050_upgrade.py.
+        retired_grant(lab, action="grant.preview", **cfg)
+        retired_grant(lab, action="grant.apply", request_id=nonce(), review_id=nonce(), **cfg)
+        context["held"] = task["id"]
+        assert order(lab.board(), context["held"])["hold"]
         context["pause"] = doctor(lab, "--pause")["maintenance"]
         assert proc.wait(25) == 0 and context["pause"]["phase"] == "paused"
 
@@ -230,8 +253,11 @@ def rebound(lab, context):
         assert board["instance"] == uid and board["display_names"][members[1]] == context["display"]
         assert board["runtime_errors"] == {a: "model_source_unavailable" for a in members}
         assert not board.get("goal_execution") and not board["automatic"]
-        past, = lab.work(action="grant.list", expected_instance=uid)["grants"]
-        assert past["state"] == "transferred" and past["grant_id"] == context["grant"]
+        retired_grant(lab, action="grant.list", expected_instance=uid)
+        assert order(board, context["held"])["hold"] and not board["active_runs"]
+        with readonly(lab.root / "state/mailbox.sqlite3") as db:
+            assert not db.execute("SELECT 1 FROM goal_grants").fetchone()
+            assert not db.execute("SELECT 1 FROM work_runs WHERE order_id=?", (context["held"],)).fetchone()
         ledger = lab.api("secretary", action="staffing", step="delegations", project="a", expected_instance=uid)
         assert not ledger["active"]
         previous, = ledger["history"]
@@ -249,7 +275,7 @@ def rebound(lab, context):
         assert lab.board()["runtime_errors"] == board["runtime_errors"]
         lab.batch([dict(agent=a, profile_id=board["seats"][a]["profile_id"], revision=2) for a in members])
         assert not lab.board().get("runtime_errors") and not lab.board().get("goal_execution")
-        print("Two old sources blocked until rebind, grants and delegation retired, old credentials refused", flush=True)
+        print("Two old sources blocked until rebind, grants refused, delegation retired, old credentials refused", flush=True)
 
 
 def restore_legacy(lab, context, old):
@@ -316,12 +342,12 @@ def managed_upgrade(home, old, version="0.2.2"):
         current = pid.read_text()
         assert b"Verified backup" not in lab.invoke("mpa", "install", "--no-plugins")
         assert pid.read_text() == current
-        assert writer(box) == 57
+        assert writer(box) == CURRENT_MAILBOX_WRITER
     finally:
         lab.invoke("mpa", "doctor", "--pause", bins=installed, timeout=90)
 
     for name, bins, mailbox_version, memory_version in [
-        ("original", old, old_writer, old_memory), ("upgraded", installed, 57, 3)
+        ("original", old, old_writer, old_memory), ("upgraded", installed, CURRENT_MAILBOX_WRITER, 3)
     ]:
         lab.roots(home / ("check-" + name))
         lab.env["AGENT_CHANNEL_BIN"] = str(bins / "agent-channel")

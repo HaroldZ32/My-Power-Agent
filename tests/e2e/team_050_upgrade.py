@@ -8,10 +8,11 @@ import sys
 import tempfile
 import time
 
-from model_handover import doctor
+from model_handover import doctor, transfer
 from roadmap_lab import BINS, nonce
 from terminal_lab import Terminal
-from workbench_upgrade import UpgradeLab, managed_upgrade, readonly, writer
+from workbench_upgrade import (CURRENT_MAILBOX_WRITER, UpgradeLab, check_writer_upgrade, managed_upgrade,
+                               readonly, retired_grant, writer)
 
 LEAD, DEV, SENDER, READER = "8561", "8562", "8563", "8564"
 NOTE = "fixturepineapple"
@@ -69,13 +70,33 @@ def create_work(lab, old, stack, version):
         b = lab.until(lab.board, lambda b: len(b["orders"]) == 3
                       and b["orders"][2]["state"] == "SUBMITTED" and not b["active_runs"], timeout=50)
         assert b["orders"][2]["snapshot_id"] and not b["automatic"]
-        assert not lab.work(action="grant.list", expected_instance=uid)["grants"][0]["remaining"]
+        spent, = lab.work(action="grant.list", expected_instance=uid)["grants"]
+        assert spent["state"] == "exhausted" and spent["remaining"] == 0
+        # Only a real old writer can issue the second grant. Its unused
+        # authority must never follow the project to the receiving machine.
+        held = lab.write(action="create", scope="Held", hold=True, outcome="Do not start", acceptance="Wait")
+        transfer_cfg = dict(cfg, goal=held["id"], children="none", max_calls=3)
+        preview = lab.work(action="grant.preview", **transfer_cfg)
+        active = lab.work(action="grant.apply", request_id=nonce(), review_id=preview["review_id"], **transfer_cfg)
+        assert active["state"] == "active" and active["remaining"] == 3
+        b = lab.board()
+        assert not b["active_runs"] and b["orders"][-1]["hold"]
         memory = channel(lab, DEV, op="memory_add", tier="l1", content=NOTE,
                          title="Private example", request_id=nonce())
         assert memory
-    print(f"v{version} created held work, a pending candidate and an exhausted goal grant", flush=True)
-    return dict(board=b, request=request, grant=grant, pair=legacy_pair, subscription=subscription,
-                receipt=receipt)
+    print(f"v{version} created held work, a pending candidate, exhausted and unused goal grants", flush=True)
+    return dict(board=b, request=request, grant=grant, active=active, pair=legacy_pair,
+                subscription=subscription, receipt=receipt)
+
+
+def verify_grants(db, ctx, transferred=False):
+    uid = ctx["board"]["instance"]
+    states = db.execute("SELECT id,goal,state,body->>'remaining' FROM goal_grants WHERE uid=? ORDER BY rowid",
+                        (uid,)).fetchall()
+    active = ctx["active"]
+    assert states == [(ctx["grant"]["grant_id"], ctx["request"]["goal"], "exhausted", 0),
+                      (active["grant_id"], active["goal"], "transferred" if transferred else "active", 3)]
+    assert db.execute("SELECT id,order_id FROM work_runs ORDER BY id").fetchall() == ctx["runs"]
 
 
 def legacy_mail(lab, old, ctx, version, original_writer):
@@ -113,7 +134,11 @@ def legacy_mail(lab, old, ctx, version, original_writer):
     image = doctor(lab, "--backup", ctx["bundle"])
     ctx["digest"] = image["sha256"]
     assert doctor(lab, "--verify-backup", ctx["bundle"], "--digest", ctx["digest"]) == image
-    assert writer(lab.root / "state/mailbox.sqlite3") == original_writer
+    box = lab.root / "state/mailbox.sqlite3"
+    assert writer(box) == original_writer
+    with readonly(box) as db:
+        ctx["runs"] = db.execute("SELECT id,order_id FROM work_runs ORDER BY id").fetchall()
+        assert sorted(key for _, key in ctx["runs"]) == sorted(o["id"] for o in ctx["board"]["orders"][1:3])
     print(f"v{version} writer {original_writer} paused, legacy mail, report, subscription and private memory backed up", flush=True)
 
 
@@ -125,6 +150,15 @@ def verify_project(lab, old, ctx):
     for before, after in zip(original["orders"], b["orders"], strict=True):
         assert "assistant_limit" not in after
         expected = dict(before)
+        expected.pop("assistant_limit", None)
+        if before["state"] == "SUBMITTED":
+            expected["report_version"] = before["version"]
+        if before["id"] == original["orders"][0]["id"]:
+            expected.update(dispatch_intent="historical", dispatch_blocker="historical_hold")
+        else:
+            # Children inherit the root's original finite authorization.
+            assert (before.get("parent") or before["id"]) in (ctx["request"]["goal"], ctx["active"]["goal"])
+            expected.update(dispatch_intent="reconcile", dispatch_blocker="pending_reconciliation")
         if before["state"] == "WAITING" and before["note"]:
             q, = after["questions"]
             assert q["id"] == after["question_id"] and q["question"] == before["note"]
@@ -138,8 +172,10 @@ def verify_project(lab, old, ctx):
     with Terminal(lab).open("en", 112, 32, bins=old) as tty:
         tty.wait("Conversation")
     assert lab.work(**ctx["request"]) == ctx["grant"]
-    past, = lab.work(action="grant.list", expected_instance=uid)["grants"]
-    assert past["remaining"] == 0 and past["state"] == "exhausted"
+    retired_grant(lab, action="grant.list", expected_instance=uid)
+    retired_grant(lab, **dict(ctx["request"], request_id=nonce()))
+    with readonly(lab.root / "state/mailbox.sqlite3") as db:
+        verify_grants(db, ctx)
     assert not lab.board().get("goal_execution") and not lab.board()["automatic"]
     assert lab.api("secretary", **ctx["subscription"]) == ctx["receipt"]
     assert lab.api("secretary", action="subscriptions", project="a") == ctx["subscriptions"]
@@ -192,6 +228,7 @@ def restore(lab, bins, ctx, label, expected):
     assert writer(box) == expected
     with readonly(box) as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        verify_grants(db, ctx)
         assert db.execute("SELECT count(*) FROM submissions WHERE payload LIKE '%UPGRADE-DRAFT-ONLY%'").fetchone() == (0,)
         if expected >= 48:
             assert db.execute("SELECT count(*) FROM personal_turns").fetchone() == (0,)
@@ -218,15 +255,23 @@ def exercise(lab, old, stack, version="0.4.0"):
     lab.roots(primary)
     doctor(lab, "--resume", ctx["pause"]["id"])
     lab.select(BINS)
-    for _ in range(2):
-        assert lab.cli("agent-channel", "storage-migrate")["writable"]
-    current = writer(primary / "state/mailbox.sqlite3")
-    assert current == 57 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
-    for cmd in ("storage-migrate", "serve"):
-        lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
-    with lab.serve():
+    first = lab.cli("agent-channel", "storage-migrate")
+    second = lab.cli("agent-channel", "storage-migrate")
+    assert first["writable"] and second["writable"] and first["counts"] == second["counts"]
+    check_writer_upgrade(lab, old)
+    with lab.serve() as daemon:
         verify_project(lab, old, ctx)
-    restore(lab, BINS, ctx, "new", current)
+        pause = doctor(lab, "--pause")["maintenance"]
+        assert daemon.wait(22) == 0 and pause["phase"] == "paused"
+    secret = json.loads((primary / "state/credentials" / f"agent-{LEAD}.json").read_text())
+    transfer(lab, dict(secret=secret, token=ctx["pair"], pause=pause))
+    with lab.serve():
+        board = lab.board()
+        assert board["instance"] == ctx["board"]["instance"] and not board.get("goal_execution")
+        assert not board["active_runs"] and board["orders"][-1]["hold"]
+        with readonly(lab.root / "state/mailbox.sqlite3") as db:
+            verify_grants(db, ctx, transferred=True)
+    restore(lab, BINS, ctx, "new", CURRENT_MAILBOX_WRITER)
 
 
 if __name__ == "__main__":
