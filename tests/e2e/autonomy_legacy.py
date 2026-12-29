@@ -40,6 +40,11 @@ class LegacyLab(UpgradeLab):
 
 def capture(lab, old, stack, *, prepare_work=False):
     """Return a paused, verified backup and stable references for comparison."""
+    if prepare_work:
+        # Keep the interrupted watcher separate from the clean pause and
+        # rollback sample. Both are mandatory for the joint V25 exercise.
+        from autonomy_notifications import exercise
+        exercise(old)
     lab.select(old)
     assert lab.invoke("mpa", "--version").strip() == b"mpa 0.7.1"
     lab.roots(lab.home / "legacy")
