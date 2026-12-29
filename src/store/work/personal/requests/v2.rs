@@ -5,6 +5,7 @@ pub(in crate::store::work) mod dependencies;
 pub(super) mod direct;
 mod existing;
 mod manager;
+mod order;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
 pub(in crate::store::work::personal) use manager::manager_review;
@@ -541,7 +542,9 @@ pub(in crate::store::work) fn tool_tx(
             req["tool"].as_str(),
             Some("chat_staffing" | "chat_meeting" | "chat_coordination")
         );
-    if t["dispatch_protocol"] != 2 || (req["tool"] != "chat_goal" && !manager_action) {
+    if t["dispatch_protocol"] != 2
+        || (!matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order")) && !manager_action)
+    {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
     current(tx, &t)?;
@@ -573,31 +576,28 @@ pub(in crate::store::work) fn tool_tx(
     if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
         return conflict("resume_requires_bound_item");
     }
-    if manager_action {
-        let call = Call {
-            db: tx,
-            turn: &t,
-            args,
-            tool: field(req, "tool")?,
-            id: mint_random_hex(16)?,
-        };
-        if !plans::manager::routing::direct_tool(&t, call.tool, args) {
-            return conflict("office_dispatch_not_authorized");
-        }
-        return direct::propose(tx, &call, &origin);
-    }
-    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let call = Call {
         db: tx,
         turn: &t,
         args,
-        tool: "chat_goal",
+        tool: field(req, "tool")?,
         id: mint_random_hex(16)?,
     };
+    if !call.secretary() && !plans::manager::routing::direct_tool(&origin, call.tool, args) {
+        return conflict("office_dispatch_not_authorized");
+    }
+    if manager_action {
+        return direct::propose(tx, &call, &origin);
+    }
     let source = source(tx, &origin)?;
+    if call.tool == "chat_order" {
+        let (item, op) = action::decode_order(args, entry(&t)?)?;
+        return existing::propose(&call, &source, &json!(op), item);
+    }
+    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let specs = match goal {
         action::Goal::Create(items) => items,
-        action::Goal::Existing(spec) => return existing::propose(&call, &source, &spec),
+        action::Goal::Existing(spec) => return existing::propose(&call, &source, &json!(spec), 1),
     };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;

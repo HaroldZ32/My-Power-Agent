@@ -131,3 +131,53 @@ pub fn goal_schema(entry: Entry<'_>, technical: bool) -> Value {
     variants.push(branch(&keys, &["accept", "rework"], &required));
     schema
 }
+
+pub fn order_schema(entry: Entry<'_>) -> Value {
+    let mut properties = json!({"action":{"type":"string","enum":["create","reassign","move","priority"]},
+        "item":number(),"project_ref":reference(),"parent":reference(),"parent_version":number(),
+        "assignee_ref":reference(),"order_id":reference(),"revision":number(),"board_version":number(),
+        "position":number(),"priority":{"type":"integer","minimum":0,"maximum":100},
+        "outcome":text(),"scope":text(),"acceptance":text(),"work_kind":WorkKind::schema(),
+        "write_scope":closed(json!({"mode":{"enum":["restricted","unrestricted"]},"allow":{"type":"array","items":reference()}}),&["mode"])});
+    if let Entry::Bound(uid) = entry {
+        if !uid.is_empty() {
+            properties["project_ref"]["const"] = json!(uid);
+        }
+    }
+    let mut schema = closed(properties, &["action"]);
+    let mut variants = Vec::new();
+    for (action, mut required) in [
+        (
+            "create",
+            vec![
+                "parent",
+                "parent_version",
+                "assignee_ref",
+                "outcome",
+                "scope",
+                "acceptance",
+                "work_kind",
+            ],
+        ),
+        ("reassign", vec!["order_id", "revision", "assignee_ref"]),
+        (
+            "move",
+            vec!["order_id", "revision", "board_version", "position"],
+        ),
+        ("priority", vec!["board_version", "priority"]),
+    ] {
+        if matches!(entry, Entry::Directory) {
+            required.push("project_ref");
+        }
+        let mut keys = json!({"item":{},"project_ref":{}});
+        for k in &required {
+            keys[*k] = json!({});
+        }
+        if action == "create" {
+            keys["write_scope"] = json!({});
+        }
+        variants.push(branch(&keys, &[action], &required));
+    }
+    schema["oneOf"] = json!(variants);
+    schema
+}

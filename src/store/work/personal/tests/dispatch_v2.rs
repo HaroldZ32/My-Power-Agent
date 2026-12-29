@@ -453,6 +453,65 @@ fn dispatch_v2_approved_dependency_accepts_only_later_authenticated_disclosures(
 }
 
 #[test]
+fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() {
+    let (mut s, t, spec) = setup();
+    let r = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let board = |s: &Store| {
+        Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let observed = board(&s);
+    let invoke = |s: &mut Store, mut a: Value| {
+        a["project_ref"] = spec["project_ref"].clone();
+        let mut c = tool(&t, &a);
+        c["tool"] = json!("chat_order");
+        s.secretary(&c).map(|o| o.value)
+    };
+    let approve = |s: &mut Store, q: &Value| {
+        let r = requests::get(&s.db, field(q, "request").unwrap()).unwrap();
+        s.secretary(&json!({"action":"personal.decide","id":r["id"],"revision":r["revision"],"decision":"approve","review_id":r["review_id"]})).map(|o|o.value)
+    };
+    let candidate = &t["project_refs"][0]["candidates"][0]["assignee_ref"];
+    let mut create = json!({"action":"create","parent":r["goal"],"parent_version":r["version"],"assignee_ref":candidate,
+        "outcome":mint_random_hex(8).unwrap(),"scope":"S","acceptance":"A","work_kind":"read_only"});
+    let mut bad = create.clone();
+    bad["assignee_ref"] = json!("8382");
+    assert!(invoke(&mut s, bad).is_err());
+    let priority = invoke(
+        &mut s,
+        json!({"action":"priority","board_version":observed.version,"priority":76}),
+    )
+    .unwrap();
+    let child = invoke(&mut s, create.clone()).unwrap();
+    assert_eq!(child["state"], "needs_review");
+    assert_eq!(
+        invoke(&mut s, create.clone()).unwrap()["request"],
+        child["request"]
+    );
+    create["scope"] = json!("S2");
+    assert_eq!(invoke(&mut s, create).unwrap()["state"], "conflict");
+    assert_ne!(child["operation_id"], priority["operation_id"]);
+    assert_eq!(board(&s).orders.len(), 1);
+    let id = approve(&mut s, &child).unwrap()["order_id"].clone();
+    assert!(id.is_string());
+    assert!(approve(&mut s, &priority).is_err());
+    let b = board(&s);
+    let o = &b.orders[b.index(id.as_str().unwrap()).unwrap()];
+    assert_eq!(o.owner, "8382");
+    assert_eq!(json!(o.parent), r["goal"]);
+    let mut mv = json!({"action":"move","order_id":id,"revision":o.version,"board_version":b.version,"position":1});
+    let move_card = invoke(&mut s, mv.clone()).unwrap();
+    approve(&mut s, &move_card).unwrap();
+    assert_eq!(board(&s).orders[0].id, id);
+    mv["item"] = json!(2);
+    assert!(invoke(&mut s, mv).is_err());
+    database::dispatch::verify(&s.db, 59).unwrap();
+}
+
+#[test]
 fn dispatch_v2_resume_hides_an_instance_revoked_while_queued() {
     let (mut s, t, spec) = setup();
     let q = ask(&mut s, &t);

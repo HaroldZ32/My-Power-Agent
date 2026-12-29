@@ -650,7 +650,70 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
     }
 }
 
+fn review_versioned(e: &Value, lines: &mut Vec<String>) {
+    let t = &e["target"];
+    let order = &e["order"];
+    let input = &e["input"];
+    let action = match text(&e["action"]) {
+        "create" => tr("Create child order", "创建子单"),
+        "move" => tr("Move order", "调整工单顺序"),
+        "priority" => tr("Change project priority", "调整项目优先级"),
+        "reassign" => tr("Reassign order", "改派工单"),
+        _ => return,
+    };
+    lines.push(format!(
+        "{action} · {} · {} · {} v{}",
+        label(&t["project"]),
+        label(&t["instance"]),
+        tr("Board", "看板"),
+        t["version"]
+    ));
+    if order.is_object() {
+        lines.push(format!(
+            "{} v{} · {} · #{} · {}",
+            label(&order["id"]),
+            order["version"],
+            label(&order["state"]),
+            label(&order["owner"]),
+            label(&order["outcome"])
+        ));
+    }
+    for (key, en, zh) in [
+        ("owner", "New assignee", "经办人"),
+        ("outcome", "Outcome", "成果"),
+        ("scope", "Scope", "范围"),
+        ("acceptance", "Acceptance", "验收"),
+    ] {
+        if input[key].is_string() {
+            lines.push(format!("{} · {}", tr(en, zh), label(&input[key])));
+        }
+    }
+    if let Some(paths) = input["write_paths"].as_array() {
+        if paths.is_empty() {
+            lines.push(tr("No file writes", "无文件写入").into());
+        }
+        for path in paths {
+            lines.push(format!(
+                "{} · {}",
+                tr("Writable path", "允许写入"),
+                label(path)
+            ));
+        }
+    }
+    for (key, prior, en, zh) in [
+        ("priority", "prior_priority", "Priority", "优先级"),
+        ("position", "prior_position", "Position", "队列位置"),
+    ] {
+        if input[key].is_number() {
+            lines.push(format!("{} · {} → {}", tr(en, zh), e[prior], input[key]));
+        }
+    }
+}
+
 pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
+    if e["dispatch_protocol"] == 2 {
+        return review_versioned(e, lines);
+    }
     let action = text(&e["action"]);
     if action == "clear_queue" {
         review_clear_queue(e, lines);
@@ -825,4 +888,17 @@ pub(super) fn receipt(item: &Value) -> String {
         tr("Board", "看板"),
         item["board_version"],
     )
+}
+
+#[test]
+fn dispatch_v2_order_card_shows_the_exact_revision_and_effect() {
+    let mut lines = vec![];
+    let effect = serde_json::json!({"dispatch_protocol":2,"kind":"order","action":"move","prior_position":3,
+        "target":{"project":"delta","instance":"u9","version":13},"order":{"id":"WO-7","version":17,"owner":"83","state":"READY","outcome":"O7"},
+        "input":{"id":"WO-7","position":1}});
+    review(&effect, &mut lines);
+    let text = lines.join(" ");
+    for part in ["u9", "v13", "WO-7", "v17", "O7", "3 → 1"] {
+        assert!(text.contains(part), "{text}");
+    }
 }
