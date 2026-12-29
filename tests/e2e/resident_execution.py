@@ -1,12 +1,14 @@
-"""V09. Real resident local Git acceptance using an isolated v2 dispatch row."""
-import json
-from pathlib import Path
-import socket
-import sqlite3
-import subprocess
-import tempfile
+"""V09 protocol check with actual Git, authenticated captains and no model.
 
-from roadmap_lab import Lab, nonce
+The device records a request via the public endpoint before the local project
+owner enables execution. Every state transition goes through the daemon.
+"""
+from functools import partial
+from pathlib import Path
+import subprocess
+
+from project_protocol import channel as authenticated_channel, isolated, records, work as resident_work
+from roadmap_lab import nonce
 
 
 def run(lab):
@@ -26,47 +28,43 @@ def run(lab):
     git(source, "add", "src/a")
     git(source, "commit", "-qm", "s0")
 
-    def channel(actor, op, fail=False, **args):
-        path = lab.root / "state/credentials" / f"agent-{actor}.json"
-        request = dict(json.loads(path.read_text()), op=op, **args)
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(8)
-            client.connect(str(lab.root / "state/channel.sock"))
-            client.sendall((json.dumps(request) + "\n").encode())
-            with client.makefile() as reply:
-                answer = json.loads(reply.readline())
-                assert answer["ok"] == (not fail), (op, answer.get("error"))
-                return answer
-
-    def work(actor, action, fail=False, **fields):
-        request = dict(action=action, request_id=nonce(), version=lab.board()["version"], **fields)
-        return channel(actor, "project_plan", action="work", request=request, fail=fail)
+    channel = partial(authenticated_channel, lab)
+    work = partial(resident_work, lab)
 
     with lab.serve():
         lab.cli("mpa_project", "--no-auto-launch", "--json", "new", "--name", "a", "--location", str(source))
         for actor in (lead, member):
             lab.spawn(actor)
             lab.api(f"orchestrator/agents/{actor}/hire", project_name="a", harness="codex", is_leader=actor == lead)
-        order = lab.write(action="create", outcome="o1", work_kind="change", planning=True,
-                          write_paths=["src"], dispatch_intent="execute")["id"]
         uid = lab.board()["instance"]
+        access = lab.api("secretary", action="access", enabled=True, project="a",
+                         instance=uid, version=lab.api("secretary", action="status")["version"])
+        device = lab.api("conversation", action="pair", project="a", label="form",
+                         permissions=["read", "create"])
+        draft = dict(action="work.preview", requires="conversation.actions.v2",
+                     project="a", expected_instance=uid, expected_policy_version=access["version"],
+                     request_id=nonce(), operation=dict(kind="create", outcome=nonce(), work_kind="change",
+                         delivery="local_only", write_scope=dict(
+                             mode="restricted", allow=["src"], exclude=["src/future"])))
+        review = lab.request("conversation", draft, token=device["token"])
+        assert review["status"] == "review" and not review["card"]["may_start"]
+        req = dict(draft, action="work.submit", review_id=review["review_id"],
+                   operation_id=review["operation_id"], revision=review["revision"])
+        waiting = lab.request("conversation", req, token=device["token"])
+        assert waiting["status"] == "waiting" and not lab.board()["orders"]
+        assert waiting["blocked"] == "project_execution_authorization_required"
+        lab.write(action="automatic", on=True)
+        issued = lab.request("conversation", req, token=device["token"])
+        assert issued["status"] == "done" and issued["operation_id"] == waiting["operation_id"]
+        order = issued["order_id"]
+        assert len(lab.board()["orders"]) == 1
 
-    dbpath = lab.root / "state/mailbox.sqlite3"
-    # Seed only the issuing transport's normalized row while the daemon is off.
-    create = dict(project_ref=uid, item=1, outcome="o1", work_kind="change", review="policy",
-                  dispatch="execute", route="appointed", meeting_when="none", reserve_decision=False,
-                  delivery="local_only", after=[], require_independent=False, no_reply=False,
-                  write_scope=dict(mode="restricted", allow=["src"], exclude=["src/future"]))
-    with sqlite3.connect(dbpath) as db:
-        assert db.execute("UPDATE order_dispatch SET constraints_json=? WHERE uid=? AND order_id=?",
-                          [json.dumps(dict(project="a", dispatch_protocol=2, create=create, inbound=["src"])),
-                           uid, order]).rowcount == 1
-        path, branch, hub = db.execute("SELECT workspace_path,branch_name,hub_git_path FROM project_members "
-                                       "JOIN projects ON project_name=projects.name WHERE agent_id=?", [member]).fetchone()
+    [(path, branch, hub)] = records(lab, """SELECT workspace_path,branch_name,hub_git_path FROM project_members
+        JOIN projects ON project_name=projects.name WHERE agent_id=?""", member)
     workspace = Path(path)
     with lab.serve():
         claim = work(lead, "start", id=order)
-        assert claim["write_paths"] == []
+        assert claim["write_paths"] == [] and claim["dispatch_scope"]["local_only"]
         attempt = claim["attempt"]
         plan = work(lead, "plan", id=order, attempt=attempt,
                     plan=dict(scope="s", acceptance="a", verification="v", write_paths=["src"]))
@@ -99,10 +97,17 @@ def run(lab):
         work(lead, "accept", id=child, note="n2")
         work(lead, "submit", id=order, attempt=claim["attempt"], evidence="e2")
         assert lab.board()["orders"][0]["state"] == "SUBMITTED"
+        assert lab.request("conversation", req, token=device["token"]) == issued
+        assert len(lab.board()["orders"]) == 2
+        assert records(lab, "SELECT count(*) FROM work_runs") == [(0,)]
+        assert records(lab, """SELECT m.operation_id,d.order_id FROM dispatch_call_items m
+            JOIN order_dispatch d ON d.source=m.source_id AND d.slot=m.item-1
+            WHERE m.op_kind='root' AND m.api_ref=m.operation_id""") == [(issued["operation_id"], order)]
         assert (source / "src/a").read_text() == "v0"
-        print("V09 resident plan, exclusion, local hub, restart and submission passed")
+        print("V09 protocol only. Public device submission, local activation, resident plan,"
+              " exclusion, Git refs, restart and final submission verified. No model exercised.")
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="resident-") as directory:
-        run(Lab(Path(directory)))
+    with isolated() as sandbox:
+        run(sandbox)
