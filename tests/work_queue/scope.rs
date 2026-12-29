@@ -79,8 +79,7 @@ fn meeting_hold_keeps_an_inflight_members_scope_request_pending() {
     assert!(child["write_paths"].is_null());
 }
 
-#[test]
-fn scope_request_resumes_only_that_child_and_only_within_the_ceiling() {
+fn approved_child() -> (Fixture, Store, Value) {
     let (f, mut s, _) = setup();
     let (board, mut answer) = ask(&mut s, json!(["src/parser"]));
     assert_eq!(board["orders"][1]["scope_request"]["requires_user"], false);
@@ -95,14 +94,58 @@ fn scope_request_resumes_only_that_child_and_only_within_the_ceiling() {
         json!({"action":"wait","note":"continue","actions":[answer]}),
     );
     assert_eq!(done["state"], "WAITING", "{done}");
+    (f, s, answer["id"].clone())
+}
+
+#[test]
+fn scope_request_resumes_only_that_child_and_only_within_the_ceiling() {
+    let (_f, mut s, id) = approved_child();
     let resumed = internal(&mut s, W::Next);
     assert_eq!(resumed["order"]["write_paths"], json!(["src/parser"]));
-    assert_eq!(resumed["order_id"], answer["id"]);
+    assert_eq!(resumed["order_id"], id);
     assert_eq!(resumed["order"]["scope_request"]["resumed"], resumed["run"]);
     assert_eq!(
         user(&mut s, "a", json!({"action":"list"}))["orders"][0]["write_paths"],
         json!(["src"])
     );
+}
+
+#[test]
+fn v25_dispatch_inventory_rechecks_approved_scope_after_rejoin() {
+    use super::projects::verification_inventory::offline_inventory;
+
+    let (f, mut s, id) = approved_child();
+    // Leaving wakes the parent. Keep the child first so the next claim
+    // rechecks the approval against the member's new appointment.
+    write(&mut s, "a", json!({"action":"move","id":id,"position":1}));
+    assert_eq!(offline_inventory(&f, "a")["continue"][0]["id"], id);
+    write(&mut s, "a", json!({"action":"leave","agent":"2"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"2","harness":"codex"}),
+    );
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let child = &board["orders"][0];
+    assert_eq!(child["id"], id);
+    assert_eq!(child["owner_verified"], true);
+    assert_eq!(child["scope_request"]["status"], "approved");
+    assert!(child["scope_request"]["resumed"].is_null());
+
+    let inventory = offline_inventory(&f, "a");
+    assert_eq!(internal(&mut s, W::Next)["stale"], true);
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let child = &board["orders"][0];
+    assert_eq!(child["state"], "WAITING");
+    assert_eq!(child["scope_request"]["status"], "stale");
+    assert!(child["write_paths"].is_null());
+    assert_eq!(child["note"], "scope_baseline_changed");
+    assert_eq!(internal(&mut s, W::Next)["order_id"], child["parent"]);
+
+    assert_eq!(inventory["held"][0]["id"], id, "{inventory}");
+    assert_eq!(inventory["held"][0]["reason"], child["note"]);
+    assert_eq!(inventory["continue"].as_array().unwrap().len(), 1);
+    assert_eq!(inventory["continue"][0]["id"], child["parent"]);
 }
 
 #[test]
