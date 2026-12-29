@@ -663,7 +663,7 @@ impl StorageGuard {
                 }
                 match db.kind {
                     Kind::Mailbox => {
-                        Store::open(&db.path, 256, Default::default())?;
+                        Store::migrate_offline(&db.path)?;
                     }
                     Kind::Knowledge => {
                         SharedKbStore::open(&db.path)?;

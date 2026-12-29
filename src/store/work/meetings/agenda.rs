@@ -2,7 +2,7 @@
 //! the parent assignment admits the agenda and freezes its participants.
 use super::*;
 
-pub(super) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
+pub(in crate::store::work) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     // The previous deadline was calculated from round_seconds. Preserve the
     // original clock and counts in the audit log, never turn them into a
     // deadline supplied by the user. Keep all holds, votes and invitations.

@@ -762,7 +762,20 @@ fn table_has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Res
 }
 
 impl Store {
-    pub fn open(
+    pub fn open(path: &Path, capacity: i64, roster: BTreeSet<String>) -> rusqlite::Result<Self> {
+        let mut store = Self::open_schema(path, capacity, roster)?;
+        work::reconcile_online(&mut store.db)?;
+        Ok(store)
+    }
+
+    // Offline upgrades and isolated restores verify the original business
+    // rows before a live mailbox can reconcile them. Never expose the
+    // unreconciled Store to a caller.
+    pub(crate) fn migrate_offline(path: &Path) -> rusqlite::Result<()> {
+        Self::open_schema(path, 256, BTreeSet::new()).map(drop)
+    }
+
+    fn open_schema(
         path: &Path,
         capacity: i64,
         mut roster: BTreeSet<String>,

@@ -382,6 +382,12 @@ impl Order {
     }
 }
 
+// Run only when opening a live mailbox. Each reconciliation must tolerate
+// a restart, including a failed launch before the first request.
+pub(super) fn reconcile_online(db: &mut Connection) -> rusqlite::Result<()> {
+    meetings::migrate(db)
+}
+
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     director::initialize(db)?;
     knowledge::initialize(db)?;
