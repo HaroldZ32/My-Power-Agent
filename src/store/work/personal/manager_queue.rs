@@ -1,0 +1,591 @@
+//! The mailbox owns all transitions. Reserving an item does not start a host,
+//! and receiving advice does not itself authorize a work order.
+use super::*;
+use crate::store::dispatch::{Action::Manager, Binding};
+
+// Older workbench, chat-plan and structured API operations share this ledger.
+// Join both the item and the exact chat call before considering a reservation.
+const QUEUE: &str = " FROM dispatch_actions a
+    JOIN dispatch_attempts t USING(action,operation,attempt)
+    JOIN dispatch_items i USING(uid,source,slot)
+    JOIN dispatch_sources s ON s.id=i.source
+    JOIN dispatch_call_items m ON m.source_id=s.id AND m.item=i.slot+1 AND m.op_kind='root'
+        AND m.operation_id=a.operation AND m.operation_id=i.evidence
+    JOIN chat_calls c ON c.id=m.call_id
+    WHERE a.action='manager' AND m.protocol=2 AND m.call_id IS NOT NULL
+        AND i.constraints_json->>'dispatch_protocol'=2";
+
+struct Job {
+    binding: Binding,
+    operation: String,
+    attempt: String,
+    state: String,
+    receipt: Option<Value>,
+    parent: String,
+    call: String,
+    constraints: Value,
+}
+
+pub(super) fn last_update(db: &Connection, operation: &str) -> Result<Option<Value>> {
+    let update=db.query_row("SELECT u.value FROM dispatch_actions a
+        JOIN dispatch_sources s ON s.id=a.source
+        JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience AND p.body->>'session'=s.session
+        JOIN json_each(p.body,'$.dispatch_updates') u
+        WHERE a.action='manager' AND a.operation=? AND u.value->>'operation_id'=a.operation
+        ORDER BY u.key DESC LIMIT 1",[operation],|r|stored_json(r.get(0)?)).optional()?;
+    if update.is_some() {
+        return Ok(update);
+    }
+    // The initial approval can commit the reservation before the consumer
+    // has written any update. Its receipt already supersedes needs_review.
+    Ok(db
+        .query_row(
+            "SELECT q.receipt FROM dispatch_actions a
+        JOIN dispatch_sources s ON s.id=a.source
+        JOIN chat_requests q ON q.turn=s.request AND q.identity=s.audience AND q.session=s.session
+        WHERE a.action='manager' AND a.operation=? AND q.body->>'operation_id'=a.operation
+          AND q.state='done' AND q.receipt->>'state'='dispatched_to_manager'
+        ORDER BY q.seq DESC LIMIT 1",
+            [operation],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?)
+}
+
+fn pending(db: &Connection, after: i64) -> Result<Value> {
+    let mut query = db.prepare(&format!(
+        "SELECT t.rowid,a.operation,a.attempt,t.receipt IS NOT NULL{QUEUE}
+         AND t.rowid>? AND (t.state='reserved' OR
+            (t.state IN ('sent','unknown') AND t.receipt IS NOT NULL))
+         AND NOT EXISTS(SELECT 1 FROM chat_requests q WHERE q.kind='plan'
+            AND q.state IN ('item_pending','item_deferred') AND q.body->>'operation_id'=a.operation)
+         ORDER BY t.rowid LIMIT 32"
+    ))?;
+    let rows = query.query_map([after], |r| {
+        Ok(
+            json!({"cursor":r.get::<_,i64>(0)?,"operation_id":r.get::<_,String>(1)?,
+              "attempt":r.get::<_,String>(2)?,"received":r.get::<_,bool>(3)?}),
+        )
+    })?;
+    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+}
+
+// The caller has already persisted the terminal decision in this
+// transaction. A prior approval cannot override a later declined review.
+pub(super) fn cancel_declined(db: &Connection) -> Result<()> {
+    let declined = db
+        .prepare(&format!(
+            "SELECT a.operation,a.attempt{QUEUE} AND t.state IN ('reserved','completed')
+        AND (a.operation,a.attempt) IN (
+            SELECT q.body->>'operation_id',q.body->>'manager_attempt' FROM chat_requests q
+            WHERE q.kind='plan' AND q.state IN ('denied','cancelled','revoked','expired')
+               AND q.body->>'manager_attempt' IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM dispatch_actions d WHERE d.action='root' AND d.operation=a.operation)"
+        ))?
+        .query_map([], |r| {
+            Ok(json!({"operation_id":r.get::<_,String>(0)?,"attempt":r.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for target in declined {
+        let job = Job::load(db, &target)?;
+        if job.state == "reserved" {
+            job.binding.item().cancel(db, Manager, &job.attempt)?;
+        }
+        job.update(db, "denied", None, Some("review_declined"))?;
+    }
+    Ok(())
+}
+
+pub(in crate::store::work) fn recover(db: &Connection) -> Result<()> {
+    cancel_declined(db)?;
+    let pending = db
+        .prepare(&format!(
+            "SELECT a.operation,a.attempt{QUEUE}
+            AND t.state='sent' AND t.receipt IS NULL"
+        ))?
+        .query_map([], |r| {
+            Ok(json!({"operation_id":r.get::<_,String>(0)?,"attempt":r.get::<_,String>(1)?}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for target in pending {
+        let job = Job::load(db, &target)?;
+        job.binding.item().unknown(db, Manager, &job.attempt)?;
+        job.update(db, "reconcile", None, Some("manager_reply_unknown"))?;
+    }
+    Ok(())
+}
+
+impl Job {
+    fn load(db: &Connection, target: &Value) -> Result<Self> {
+        db.query_row(
+            &format!(
+                "SELECT a.uid,a.source,a.slot,a.operation,a.attempt,t.state,t.receipt,
+            s.request,i.constraints_json,m.call_id{QUEUE} AND a.operation=? AND a.attempt=?"
+            ),
+            params![field(target, "operation_id")?, field(target, "attempt")?],
+            |r| {
+                Ok(Self {
+                    binding: Binding {
+                        uid: r.get(0)?,
+                        source: r.get(1)?,
+                        slot: r.get::<_, i64>(2)? as u64,
+                    },
+                    operation: r.get(3)?,
+                    attempt: r.get(4)?,
+                    state: r.get(5)?,
+                    receipt: r
+                        .get::<_, Option<String>>(6)?
+                        .map(stored_json)
+                        .transpose()?,
+                    parent: r.get(7)?,
+                    constraints: stored_json(r.get(8)?)?,
+                    call: r.get(9)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("stale_dispatch_attempt".into()))
+    }
+
+    fn update(
+        &self,
+        db: &Connection,
+        state: &str,
+        goal: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Value> {
+        let change =
+            json!({"operation_id":self.operation,"state":state,"goal":goal,"reason":reason});
+        let changed = db.execute(
+            "UPDATE personal_turns SET seen_ms=NULL,updated_ms=?1,
+                body=json_insert(json_set(body,'$.dispatch_updates',
+                    json(coalesce(body->'dispatch_updates','[]'))),'$.dispatch_updates[#]',json(?2))
+             WHERE request_id=?3 AND EXISTS(SELECT 1 FROM dispatch_sources s
+                WHERE s.id=?5 AND s.request=personal_turns.request_id AND s.audience=personal_turns.identity
+                    AND s.session=personal_turns.body->>'session')
+             AND (SELECT value FROM json_each(body,'$.dispatch_updates')
+                WHERE value->>'operation_id'=?4 ORDER BY key DESC LIMIT 1) IS NOT ?2",
+            params![now_ms(), change.to_string(), self.parent, self.operation,self.binding.source],
+        )?;
+        Ok(json!({"update":change,"changed":changed>0,"request_id":self.parent}))
+    }
+
+    // A paused or offline service can re-use this unsent reservation. A
+    // changed issuer, appointment or approval cannot acquire a new grant.
+    fn blocked(&self, db: &Transaction<'_>, err: Error) -> Result<ControlOutcome> {
+        if matches!(err, Error::Storage(_)) {
+            return Err(err);
+        }
+        let reason = err.code();
+        let state = match reason {
+            "manager_project_paused" | "manager_offline" => "blocked",
+            "manager_review_pending" => return Ok(ControlOutcome::plain(Value::Null)),
+            "review_required" => {
+                // A new disclosure can race the original reservation or
+                // the eventual reply. Preserve the send fence in either
+                // case; approval must never generate a second consultation.
+                if let Some(reply) = &self.receipt {
+                    self.binding
+                        .item()
+                        .complete(db, Manager, &self.attempt, reply)?;
+                }
+                let mut limits = self.constraints.clone();
+                limits["reviewed"] = json!(false);
+                limits["review_sources"] = receipt(db, &self.parent)?["review_sources"].clone();
+                let mut out = requests::v2::manager_review(db, &self.operation, &limits)?;
+                out.value = self.update(db, "needs_review", None, Some("review_required"))?;
+                return Ok(out);
+            }
+            _ => {
+                self.binding.item().cancel(db, Manager, &self.attempt)?;
+                "denied"
+            }
+        };
+        Ok(ControlOutcome::plain(self.update(
+            db,
+            state,
+            None,
+            Some(reason),
+        )?))
+    }
+
+    fn check_source(&self, db: &Connection) -> Result<()> {
+        let origin = receipt(db, &self.parent)?;
+        if origin["dispatch_protocol"] != 2
+            || origin["parent_turn"].is_string()
+            || origin["source"] != "local_human_composer"
+            || origin["model"]["origin"] != "secretary"
+            || origin["cancelling"] == true
+            || origin["reason"] == "cancelled"
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dispatch_sources s
+                JOIN dispatch_call_items m ON s.id=m.source_id
+                JOIN chat_calls c ON c.id=m.call_id AND c.session=s.session
+                JOIN personal_turns t ON t.request_id=c.turn AND t.identity=s.audience
+                WHERE s.id=?1 AND s.issuer='0' AND s.device='local' AND s.sealed=1
+                  AND s.request=?2 AND s.session=?3 AND s.original=?4 AND s.audience=?5
+                  AND m.operation_id=?6 AND c.tool IN ('chat_goal','chat_order')
+                  AND (c.turn=s.request OR (t.body->>'parent_turn'=s.request
+                    AND t.body->>'resume_id'=c.turn AND t.body->>'session'=s.session
+                    AND (m.question_id IS NULL OR t.body->>'root_question_id'=m.question_id))))",
+                params![
+                    self.binding.source,
+                    self.parent,
+                    field(&origin, "session")?,
+                    field(&origin, "text")?,
+                    field(&origin["to"], "identity")?,
+                    self.operation
+                ],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return conflict("missing_authenticated_instruction");
+        }
+        current(db, &origin)?;
+        Ok(())
+    }
+
+    fn inspect(&self, db: &Connection) -> Result<Value> {
+        let last = db
+            .query_row(
+                "SELECT state FROM chat_requests WHERE kind='plan'
+                AND body->>'operation_id'=? ORDER BY seq DESC LIMIT 1",
+                [&self.operation],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match last.as_deref() {
+            Some("item_pending" | "item_deferred") => conflict("manager_review_pending"),
+            Some("denied" | "expired" | "revoked" | "cancelled") => conflict("review_declined"),
+            _ => self.current_context(db),
+        }
+    }
+
+    fn current_context(&self, db: &Connection) -> Result<Value> {
+        self.check_source(db)?;
+        let limits = &self.constraints;
+        let project = field(limits, "project")?;
+        let uid = &self.binding.uid;
+        let manager = field(limits, "manager")?;
+        let active = director::appointment(db)?;
+        if active["agent"] != manager
+            || active["epoch"] != limits["manager_epoch"]
+            || limits["manager_identity"] != address::person(db, manager)?.address.identity
+            || !director::authority::permits_dispatch(&active["policy"], project, uid, now_ms())
+        {
+            return conflict("appointment_changed");
+        }
+        let create: action::Create = decode(limits["create"].to_string())?;
+        if create.item != self.binding.slot as i64 + 1
+            || create.route != action::Route::Appointed
+            || create.project_ref.as_ref() != Some(uid)
+            || limits["project_ref"] != *uid
+            || knowledge::uid(db, project)? != *uid
+        {
+            return conflict("dispatch_item_changed");
+        }
+        let project_row = Store::query_project(db, project)?
+            .ok_or_else(|| Error::Conflict("project_not_found".into()))?;
+        if project_row.status == "paused"
+            || db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_pauses WHERE uid=?)",
+                [uid],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return conflict("manager_project_paused");
+        }
+        if project_row.status != "active" {
+            return conflict("project_not_active");
+        }
+        let board = Board::load(db, &project_row)?;
+        let origin = receipt(db, &self.parent)?;
+        let mut live = requests::v2::constraints(db, &origin, &create)?;
+        live["reviewed"] = limits["reviewed"].clone();
+        live["review_sources"] = limits["review_sources"].clone();
+        if live != *limits {
+            return conflict("dispatch_item_changed");
+        }
+        let selected = &limits["resolved_assignee"];
+        let owner = if selected.is_object() {
+            field(selected, "agent")?
+        } else {
+            if create.assignee_ref.is_some() {
+                return conflict("stale_appointment");
+            }
+            board
+                .leader
+                .as_deref()
+                .ok_or_else(|| Error::Conflict("leader_not_appointed".into()))?
+        };
+        let person = address::person(db, owner)?.address;
+        let term = if selected.is_object() {
+            &selected["appointment"]
+        } else {
+            &limits["appointment"]
+        };
+        if term.is_null()
+            || !board.seats.contains_key(owner)
+            || (selected.is_object() && selected["identity"] != person.identity)
+        {
+            return conflict("stale_appointment");
+        }
+        let version = secretary::dispatch_access(db, project, uid)?
+            .ok_or_else(|| Error::Conflict("manager_not_authorized".into()))?;
+        if limits["manager_version"] != version {
+            return conflict("manager_service_changed");
+        }
+        if limits["reviewed"] == true {
+            requests::v2::check_sources(db, &origin, &self.call, &limits["review_sources"])?;
+        } else if origin["review_required"] == true
+            || create.review == action::Review::BeforeDispatch
+        {
+            return conflict("review_required");
+        }
+        let reference = sha256_hex(
+            &json!([
+                self.operation,
+                uid,
+                owner,
+                person.identity,
+                term,
+                board.version
+            ])
+            .to_string(),
+        );
+        let ticket = json!({"operation_id":self.operation,"attempt":self.attempt,
+            "manager":manager,"epoch":active["epoch"],"version":version,
+            "assignee_ref":reference,"agent":owner,"identity":person.identity,
+            "appointment":term,"board_version":board.version});
+        let assignee =
+            json!({"assignee_ref":reference,"role":if board.leader(owner){"leader"}else{"member"}});
+        let mut brief = create.safe_args();
+        brief["outcome"] = json!(prompt_text(&create.outcome)?);
+        for (key, raw) in [
+            ("scope", create.scope),
+            ("acceptance", create.acceptance),
+            ("verification", create.verification),
+        ] {
+            if let Some(raw) = raw {
+                brief[key] = json!(prompt_text(&raw)?)
+            }
+        }
+        Ok(
+            json!({"ticket":ticket,"context":{"operation_id":self.operation,"author":manager,
+            "epoch":active["epoch"],"project":project,"project_ref":uid,"board_version":board.version,
+            "assignee":assignee,"item":brief}}),
+        )
+    }
+
+    fn validate_ticket(&self, db: &Connection, ticket: &Value) -> Result<Value> {
+        let fresh = self.inspect(db)?;
+        if fresh["ticket"] != *ticket {
+            return conflict("manager_context_changed");
+        }
+        Ok(fresh["context"].clone())
+    }
+
+    fn tool(&self, db: &Connection, req: &Value) -> Result<Value> {
+        let ticket = &req["ticket"];
+        let args = &req["args"];
+        let is_submit = req["tool"] == "manager_submit";
+        if req["actor"] != ticket["manager"]
+            || args["operation_id"] != self.operation
+            || !crate::store::manager_tools::allows(
+                crate::store::manager_tools::DELEGATED,
+                req["tool"].as_str().unwrap_or_default(),
+                None,
+            )
+        {
+            return conflict("service_operation_denied");
+        }
+        if !is_submit {
+            models::check_fields(args, &["operation_id", "view"])?;
+            if self.state != "sent" || self.receipt.is_some() {
+                return conflict("manager_request_expired");
+            }
+            let context = self.validate_ticket(db, ticket)?;
+            return match args["view"].as_str() {
+                Some("item") => Ok(json!({"operation_id":self.operation,"item":context["item"]})),
+                Some("assignee") => {
+                    Ok(json!({"operation_id":self.operation,"assignee":context["assignee"]}))
+                }
+                _ => invalid("invalid_chat_view"),
+            };
+        }
+        models::check_fields(args, &["operation_id", "assignee_ref", "recommendation"])?;
+        if args["assignee_ref"] != ticket["assignee_ref"]
+            || !matches!(
+                args["recommendation"].as_str(),
+                Some("as_requested" | "needs_review")
+            )
+        {
+            return invalid("invalid_manager_advice");
+        }
+        let reply = json!({"ticket":ticket,"submission":args});
+        let replay = self.receipt.as_ref() == Some(&reply);
+        if !replay {
+            if self.state != "sent" || self.receipt.is_some() {
+                return conflict("conflicting_dispatch_receipt");
+            }
+            // Authenticate and save the reply first. The separate finish
+            // transaction rechecks the live term, recipient and all grants
+            // even when these changed while the manager was responding.
+            self.binding
+                .item()
+                .record_reply(db, Manager, &self.attempt, &reply)?;
+        }
+        Ok(json!({"operation_id":self.operation,"recorded":true,"replay":replay}))
+    }
+
+    fn finish(&self, tx: &Transaction<'_>) -> Result<ControlOutcome> {
+        if matches!(self.state.as_str(), "completed" | "cancelled") {
+            return Ok(ControlOutcome::plain(
+                json!({"replay":true,"update":last_update(tx,&self.operation)?}),
+            ));
+        }
+        let Some(reply) = &self.receipt else {
+            let (state, reason) = match self.state.as_str() {
+                "sent" => {
+                    self.binding.item().unknown(tx, Manager, &self.attempt)?;
+                    ("reconcile", "manager_reply_unknown")
+                }
+                "reserved" => {
+                    if let Err(e) = self.inspect(tx) {
+                        return self.blocked(tx, e);
+                    }
+                    ("blocked", "manager_offline")
+                }
+                _ => return Ok(ControlOutcome::plain(Value::Null)),
+            };
+            return Ok(ControlOutcome::plain(self.update(
+                tx,
+                state,
+                None,
+                Some(reason),
+            )?));
+        };
+        let ticket = &reply["ticket"];
+        if let Err(err) = self.validate_ticket(tx, ticket) {
+            return self.blocked(tx, err);
+        }
+        // Commit the original manager attempt with exactly one local
+        // effect. The root writer itself requires a completed manager
+        // attempt. Rolling back this savepoint preserves only the advice.
+        tx.execute_batch("SAVEPOINT manager_root")?;
+        self.binding
+            .item()
+            .complete(tx, Manager, &self.attempt, reply)?;
+        let result = match reply["submission"]["recommendation"].as_str() {
+            Some("as_requested") => issuance::create(tx, &self.operation, &self.constraints),
+            Some("needs_review") => {
+                requests::v2::manager_review(tx, &self.operation, &self.constraints)
+            }
+            _ => invalid("invalid_manager_advice"),
+        };
+        if result.is_err() {
+            tx.execute_batch("ROLLBACK TO manager_root")?
+        }
+        tx.execute_batch("RELEASE manager_root")?;
+        let mut outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => return self.blocked(tx, err),
+        };
+        let value = &outcome.value;
+        outcome.value = self.update(
+            tx,
+            field(value, "state")?,
+            value["goal"].as_str(),
+            value["reason"]
+                .as_str()
+                .or_else(|| value["blocked"].as_str()),
+        )?;
+        Ok(outcome)
+    }
+}
+
+pub(super) fn validate_approval(
+    tx: &Transaction<'_>,
+    operation: &str,
+    attempt: &str,
+    reply: &Value,
+) -> Result<()> {
+    let job = Job::load(tx, &json!({"operation_id":operation,"attempt":attempt}))?;
+    if job.state != "completed"
+        || job.receipt.as_ref() != Some(reply)
+        || job.current_context(tx)?["ticket"] != reply["ticket"]
+    {
+        return conflict("manager_context_changed");
+    }
+    Ok(())
+}
+
+pub(super) fn approved_update(
+    tx: &Transaction<'_>,
+    operation: &str,
+    attempt: &str,
+    out: &mut ControlOutcome,
+) -> Result<()> {
+    let job = Job::load(tx, &json!({"operation_id":operation,"attempt":attempt}))?;
+    let value = &out.value;
+    let updated = job.update(
+        tx,
+        field(value, "state")?,
+        value["goal"].as_str(),
+        value["reason"]
+            .as_str()
+            .or_else(|| value["blocked"].as_str()),
+    )?;
+    if updated["changed"] == true {
+        out.events.push(job.event());
+    }
+    Ok(())
+}
+
+impl Job {
+    fn event(&self) -> StoreEvent {
+        StoreEvent {
+            project_name: String::new(),
+            kind: "personal_dispatch_update".into(),
+            agent_id: None,
+            payload: json!({"request_id":self.parent,"operation_id":self.operation}),
+        }
+    }
+}
+
+pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+    let phase = field(req, "phase")?;
+    if phase == "pending" {
+        return Ok(ControlOutcome::plain(pending(
+            tx,
+            req["after"].as_i64().unwrap_or_default(),
+        )?));
+    }
+    let job = Job::load(tx, &req["ticket"])?;
+    let mut out = match phase {
+        "finish" => job.finish(tx)?,
+        "inspect" if job.state == "reserved" => match job.inspect(tx) {
+            Ok(value) => ControlOutcome::plain(value),
+            Err(e) => job.blocked(tx, e)?,
+        },
+        "send" if job.state == "reserved" => {
+            job.validate_ticket(tx, &req["ticket"])?;
+            let (revision, _) = roles::service_seat(tx, "manager")?;
+            if req["ticket"]["version"] != revision {
+                return conflict("manager_service_changed");
+            }
+            job.binding.item().sent(tx, Manager, &job.attempt)?;
+            ControlOutcome::plain(json!({"sent":true}))
+        }
+        "live" if job.state == "sent" && job.receipt.is_none() => {
+            job.validate_ticket(tx, &req["ticket"])?;
+            ControlOutcome::plain(json!({"valid":true}))
+        }
+        "tool" => ControlOutcome::plain(job.tool(tx, req)?),
+        _ => return conflict("stale_dispatch_attempt"),
+    };
+    if out.value["changed"] == true {
+        out.events.push(job.event());
+    }
+    Ok(out)
+}

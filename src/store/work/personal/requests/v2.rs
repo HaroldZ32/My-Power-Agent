@@ -2,8 +2,11 @@
 //! the current leaf of a paged question identifies a business operation.
 use super::*;
 pub(in crate::store::work) mod dependencies;
+pub(super) mod direct;
+mod manager;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
+pub(in crate::store::work::personal) use manager::manager_review;
 
 pub(in crate::store::work::personal) fn snapshot(db: &Connection, turn: &Value) -> Result<Value> {
     let mut refs = Vec::new();
@@ -121,7 +124,11 @@ pub(super) fn check_choice(db: &Connection, t: &Value, selected: &Value) -> Resu
     Ok(())
 }
 
-fn constraints(db: &Connection, origin: &Value, spec: &Create) -> Result<Value> {
+pub(in crate::store::work::personal) fn constraints(
+    db: &Connection,
+    origin: &Value,
+    spec: &Create,
+) -> Result<Value> {
     let Some(uid) = &spec.project_ref else {
         return conflict("missing_project_instance");
     };
@@ -314,7 +321,12 @@ fn replay(db: &Connection, origin: &Value, spec: &Create, operation: &str) -> Re
     } else {
         result
     };
-    let mut reply=db.query_row("SELECT t.receipt FROM dispatch_attempts t WHERE t.operation=? AND t.action='root' AND t.state='completed'",[operation],|r|stored_json(r.get(0)?)).optional()?.unwrap_or(old);
+    let root=db.query_row("SELECT t.receipt FROM dispatch_attempts t WHERE t.operation=? AND t.action='root' AND t.state='completed'",[operation],|r|stored_json(r.get(0)?)).optional()?;
+    let mut reply = match root {
+        Some(receipt) => receipt,
+        None => manager_queue::last_update(db, operation)?.unwrap_or(old),
+    };
+    reply["item"] = json!(spec.item);
     if let Some((id,revision,state))=db.query_row("SELECT id,revision,state FROM chat_requests WHERE body->>'operation_id'=? ORDER BY rowid DESC LIMIT 1",[operation],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).optional()? {
         if matches!(state.as_str(),"denied"|"expired"|"cancelled"|"revoked"){reply=json!({"state":state,"item":spec.item,"operation_id":operation});}
@@ -514,7 +526,12 @@ pub(in crate::store::work) fn tool_tx(
     capacity: i64,
 ) -> Result<ControlOutcome> {
     let t = receipt(tx, field(req, "request_id")?)?;
-    if t["dispatch_protocol"] != 2 || req["tool"] != "chat_goal" {
+    let manager_action = direct::is_direct(&t)
+        && matches!(
+            req["tool"].as_str(),
+            Some("chat_staffing" | "chat_meeting" | "chat_coordination")
+        );
+    if t["dispatch_protocol"] != 2 || (req["tool"] != "chat_goal" && !manager_action) {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
     current(tx, &t)?;
@@ -545,6 +562,19 @@ pub(in crate::store::work) fn tool_tx(
     }
     if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
         return conflict("resume_requires_bound_item");
+    }
+    if manager_action {
+        let call = Call {
+            db: tx,
+            turn: &t,
+            args,
+            tool: field(req, "tool")?,
+            id: mint_random_hex(16)?,
+        };
+        if !plans::manager::routing::direct_tool(&t, call.tool, args) {
+            return conflict("office_dispatch_not_authorized");
+        }
+        return direct::propose(tx, &call, &origin);
     }
     let specs = action::decode_create(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let call = Call {
@@ -633,16 +663,49 @@ pub(in crate::store::work) fn approve_tx(
     }
     current(tx, &parent)?;
     let op = field(&q, "operation_id")?;
-    let spec: Create = decode(q["limits"]["create"].to_string())?;
-    let mut limits = constraints(tx, &parent, &spec)?;
+    let mut out = if q["manager_direct"] == true {
+        direct::approve(tx, &parent, &q)?
+    } else {
+        let spec: Create = decode(q["limits"]["create"].to_string())?;
+        let mut limits = constraints(tx, &parent, &spec)?;
+        check_sources(
+            tx,
+            &parent,
+            field(&q, "call_id")?,
+            &q["limits"]["review_sources"],
+        )?;
+        limits["review_sources"] = q["limits"]["review_sources"].clone();
+        if q["limits"] != limits
+            || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
+        {
+            return conflict("stale_review");
+        }
+        limits["reviewed"] = json!(true);
+        if q["manager_attempt"].is_string() {
+            manager::approve(tx, &q, &limits)?
+        } else {
+            bind(tx, &parent, op, &limits)?
+        }
+    };
+    out.value["id"] = q["id"].clone();
+    out.value["turn"] = q["turn"].clone();
+    out.value["revision"] = q["revision"].clone();
+    if tx.execute("UPDATE chat_requests SET state='done',decision=?,receipt=? WHERE id=? AND turn=? AND revision=? AND expires_ms>? AND decision IS NULL
+          AND state IN ('item_pending','item_deferred')",params![req.to_string(),out.value.to_string(),field(&q,"id")?,field(&q,"turn")?,q["revision"].as_i64(),now_ms()])?!=1{return conflict("inactive_chat_request");}
+    Ok(out)
+}
+
+pub(in crate::store::work::personal) fn check_sources(
+    tx: &Connection,
+    parent: &Value,
+    call: &str,
+    saved: &Value,
+) -> Result<()> {
     // A later independent lookup cannot have influenced this already
     // frozen proposal. Keep its evidence only if the original log remains
     // an exact prefix. Always revalidate all current grants above.
-    let old = q["limits"]["review_sources"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let current = limits["review_sources"]
+    let old = saved.as_array().map(Vec::as_slice).unwrap_or_default();
+    let current = parent["review_sources"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
@@ -654,21 +717,8 @@ pub(in crate::store::work) fn approve_tx(
             "SELECT EXISTS(SELECT 1 FROM chat_calls p JOIN chat_calls d ON p.session=d.session AND d.seq>p.seq
              JOIN personal_turns t ON t.request_id=d.turn AND t.body->>'session'=d.session
              WHERE p.id=? AND p.session=? AND d.id=? AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)",
-            params![field(&q,"call_id")?,field(&q,"session")?,field(later,"call_id")?,field(&parent["to"],"identity")?,field(&q,"turn")?],
+            params![call,field(parent,"session")?,field(later,"call_id")?,field(&parent["to"],"identity")?,field(parent,"request_id")?],
             |r|r.get::<_,bool>(0))? {return conflict("stale_review");}
     }
-    limits["review_sources"] = q["limits"]["review_sources"].clone();
-    if q["limits"] != limits
-        || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
-    {
-        return conflict("stale_review");
-    }
-    limits["reviewed"] = json!(true);
-    let mut out = bind(tx, &parent, op, &limits)?;
-    out.value["id"] = q["id"].clone();
-    out.value["turn"] = q["turn"].clone();
-    out.value["revision"] = q["revision"].clone();
-    if tx.execute("UPDATE chat_requests SET state='done',decision=?,receipt=? WHERE id=? AND turn=? AND revision=? AND expires_ms>? AND decision IS NULL
-          AND state IN ('item_pending','item_deferred')",params![req.to_string(),out.value.to_string(),field(&q,"id")?,field(&q,"turn")?,q["revision"].as_i64(),now_ms()])?!=1{return conflict("inactive_chat_request");}
-    Ok(out)
+    Ok(())
 }

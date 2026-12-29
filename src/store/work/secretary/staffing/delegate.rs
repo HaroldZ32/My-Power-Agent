@@ -272,3 +272,36 @@ pub(super) fn ledger(
         json!({"instance":uid,"policy_version":service.version,"project":p.name,"active":current,"offset":page,"history":history,"decisions":decisions}),
     )
 }
+
+/// Restrict nominations to the current delegation, the exact approved
+/// identities and an idle, still valid seat. No other profiles are exported.
+pub(in crate::store::work) fn nomination_pool(
+    db: &Connection,
+    uid: &str,
+    board: &Board,
+    manager: &Value,
+) -> Result<Vec<Value>> {
+    let Some(d) = active(db, uid, board)? else {
+        return Ok(Vec::new());
+    };
+    if d["agent"] != manager["agent"] || d["epoch"] != manager["epoch"] {
+        return conflict("outside_delegation");
+    }
+    let report = availability::snapshot(
+        db,
+        &json!({"project":d["project"],"expected_instance":uid}),
+        None,
+    )?;
+    let mut people = dispatch::candidates(db, &d, None, &report)?;
+    for person in &mut people {
+        let approved = rows(&d["pool"])
+            .iter()
+            .find(|a| a["agent"] == person["id"])
+            .ok_or_else(|| Error::Conflict("outside_delegation".into()))?;
+        person["identity"] = approved["identity"].clone();
+        person["candidate_ref"] = json!(sha256_hex(
+            &json!([uid, d["delegation_id"], manager["epoch"], approved]).to_string()
+        ));
+    }
+    Ok(people)
+}

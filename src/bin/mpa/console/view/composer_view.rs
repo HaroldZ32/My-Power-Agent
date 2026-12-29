@@ -484,6 +484,33 @@ impl App {
                         .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),
                     );
                 }
+                for (i, update) in items(&turn["dispatch_updates"]).iter().enumerate() {
+                    let status = match text(&update["state"]) {
+                        "blocked" => tr("Waiting", "等待处理"),
+                        "denied" => tr("Declined", "未获授权"),
+                        "needs_review" => tr("Review required", "待核对"),
+                        "reconcile" => tr("Check receipt", "待对账"),
+                        "registered" => tr("Registered", "已登记"),
+                        "issued" => tr("Order issued", "已建单"),
+                        value => value,
+                    };
+                    let mut parts = vec![
+                        tr("Manager", "总经理"),
+                        text(&update["operation_id"]),
+                        status,
+                    ];
+                    if let Some(goal) = update["goal"].as_str() {
+                        parts.push(goal)
+                    }
+                    if let Some(reason) = update["reason"].as_str() {
+                        parts.push(matter_progress::reason(reason))
+                    }
+                    sections.push(Section::new(
+                        format!("{id}/dispatch/{i}"),
+                        visible(&parts.join(" · ")),
+                        Style::new(),
+                    ));
+                }
                 for (i, item) in items(&turn["inquiry_answers"]).iter().enumerate() {
                     let role = tr("Leader reply", "负责人答复");
                     sections.push(Section::new(

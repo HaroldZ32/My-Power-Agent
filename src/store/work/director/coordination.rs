@@ -7,6 +7,28 @@ mod actions;
 pub(in crate::store::work) mod owner;
 mod scan;
 
+/// A personal Manager host has only the appointed scope. Never use the
+/// operator's all-project scan or expose the internal availability stamp.
+pub(in crate::store::work) fn scoped_snapshot(db: &Connection, m: &Value) -> Result<Value> {
+    scan::snapshot(db, m)
+}
+
+pub(in crate::store::work) fn scoped_observation(
+    db: &Connection,
+    m: &Value,
+    row: &Value,
+) -> Result<Value> {
+    actions::observation(db, Some(m), row, &Value::Null)
+}
+
+pub(in crate::store::work) fn scoped_move(
+    tx: &Transaction<'_>,
+    m: &Value,
+    plan: &Value,
+) -> Result<ControlOutcome> {
+    actions::move_order(tx, m, plan, true)
+}
+
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "manager_reviews")? {
         return Ok(());

@@ -8,6 +8,12 @@ pub(in crate::store::work::personal) fn direct_tool(
     tool: &str,
     args: &Value,
 ) -> bool {
+    if let Some(role) = crate::store::manager_tools::manager_role(turn) {
+        return matches!(
+            turn["source"].as_str(),
+            Some("local_human_composer" | "decision_resume")
+        ) && crate::store::manager_tools::allows(role, tool, args["action"].as_str());
+    }
     turn["source"] == "local_human_composer"
         && matches!(turn["dispatch_role"].as_str(), Some("manager" | "leader"))
         && matches!(

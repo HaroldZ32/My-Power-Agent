@@ -217,3 +217,34 @@ pub(in crate::store::work) fn review(
     }
     Ok(review)
 }
+
+// The meeting policy is checked again by Meeting::new. Hosts see only
+// metadata about meetings in which this exact appointment participates.
+pub(in crate::store::work) fn manager_meetings(
+    db: &Connection,
+    uid: &str,
+    manager: &Value,
+) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare(
+        "SELECT body FROM requirement_meetings WHERE uid=? AND phase<>'CLOSED'
+        AND body->>'$.manager.agent'=? AND body->>'$.manager.epoch'=? ORDER BY created_ms,id",
+    )?;
+    let rows=stmt.query_map(params![uid,field(manager,"agent")?,manager["epoch"].as_i64()],|r|{
+        let m=stored_json(r.get(0)?)?;
+        Ok(json!({"meeting_id":m["id"],"goal":m["goal"],"revision":m["revision"],"phase":m["phase"],"round":m["round"]}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(in crate::store::work) fn manager_proposal(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    input: &mut Value,
+) -> Result<Value> {
+    let meeting = Meeting::new(db, p, b, "0", input, None)?;
+    let mut review = meeting.preview(db, b, None)?;
+    input["preview"] = review["preview"].clone();
+    review["names"] = json!(meeting.display_names);
+    Ok(review)
+}

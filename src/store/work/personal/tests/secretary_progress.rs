@@ -1,5 +1,6 @@
 use super::*;
 mod dispatch_replay;
+mod manager_queue_checks;
 mod manager_routing;
 
 fn call(db: &Connection, tool: &str, args: Value) -> Value {
