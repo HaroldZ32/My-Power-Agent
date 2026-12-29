@@ -474,7 +474,8 @@ fn v13_explicit_personal_decision_survives_a_leader_requesting_a_technical_meeti
         "acceptance":"Use the accepted duration","meeting_decision":true}),
     );
     let lead = internal(&mut s, W::Next);
-    assert_eq!(lead["order"]["meeting_first"], true);
+    assert_ne!(lead["order"]["meeting_first"], true);
+    assert_eq!(lead["order"]["meeting_decision"], true);
     let opened = complete(
         &mut s,
         &lead,
@@ -607,7 +608,8 @@ fn v13_new_user_reservation_cannot_be_satisfied_by_a_prior_internal_conclusion()
         "acceptance":prior["acceptance"],"meeting_decision":true}),
     );
     let lead = internal(&mut s, W::Next);
-    assert_eq!(lead["order"]["meeting_first"], true);
+    assert_ne!(lead["order"]["meeting_first"], true);
+    assert_eq!(lead["order"]["meeting_decision"], true);
     spec.as_object_mut().unwrap().remove("expected_instance");
     spec["action"] = json!("meeting.open");
     assert_eq!(complete(&mut s, &lead, spec)["state"], "READY");

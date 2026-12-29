@@ -46,7 +46,8 @@ impl Meeting {
                 targets.push(json!({"id":id,"phase":"unavailable","claimable":false}));
                 continue;
             };
-            let mut blockers = if matches!(o.state.as_str(), "ACCEPTED" | "SUBMITTED" | "CANCELLED")
+            let mut blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+                || (o.state == "SUBMITTED" && o.meeting_waits.is_empty())
             {
                 vec![]
             } else {
