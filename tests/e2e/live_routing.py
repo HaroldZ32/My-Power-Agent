@@ -70,6 +70,19 @@ def generate(args, binary, folder, scenario, history):
     return generated["utterance"]
 
 
+def verify_root(roots, order, scenario):
+    [root] = roots
+    bounds = root["constraints"]
+    spec = bounds["create"]
+    assert root["id"] == order["id"] and bounds["dispatch_protocol"] == 2
+    if scenario == "change":
+        assert spec["work_kind"] == "change"
+        assert spec["write_scope"] == dict(mode="restricted", allow=["README.md"], exclude=[])
+        assert any(path in (".", "README.md") for path in bounds["inbound"])
+    else:
+        assert spec["work_kind"] == "read_only"
+
+
 def trial(lab, folder, utterance, scenario):
     page = lab.api("secretary", action="personal.list")
     key = nonce()
@@ -79,10 +92,11 @@ def trial(lab, folder, utterance, scenario):
                        lambda t: t["status"] not in ("queued", "generating"), timeout=55)
     calls = records(lab, "SELECT tool, result->>'state' FROM chat_calls WHERE turn=? ORDER BY seq", key)
     decisions = records(lab, "SELECT kind, state FROM chat_requests WHERE turn=? ORDER BY seq", key)
-    roots = records(lab, """SELECT d.order_id, d.constraints_json->>'$.create.work_kind'
+    issued = records(lab, """SELECT d.order_id, d.constraints_json
         FROM order_dispatch d JOIN dispatch_sources s ON s.id=d.source
         JOIN dispatch_call_items m ON m.source_id=s.id AND m.item=d.slot+1
         WHERE s.request=? AND m.protocol=2 AND m.op_kind='root'""", key)
+    roots = [dict(id=oid, constraints=json.loads(bounds)) for oid, bounds in issued]
     board = lab.board()
     evidence = dict(request_id=key, status=result["status"], answer=result.get("answer"),
                     calls=calls, decisions=decisions, issued=roots,
@@ -95,8 +109,8 @@ def trial(lab, folder, utterance, scenario):
         assert all(tool == "chat_lookup" for tool, _ in calls)
     else:
         [order] = board["orders"]
-        expected = "change" if scenario == "change" else "read_only"
-        assert roots == [(order["id"], expected)] and any(t == "chat_goal" for t, _ in calls)
+        verify_root(roots, order, scenario)
+        assert any(t == "chat_goal" for t, _ in calls)
     confirm("Did the actual reply, calls, decisions and effects match the reviewed facts?", evidence)
     record(folder / "verified.json", dict(verified=True, at=time.time()))
     return result.get("answer")
