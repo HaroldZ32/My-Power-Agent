@@ -485,7 +485,7 @@ impl App {
                 return self.begin(Op::Personal(personal::Operation::Workspace))
             }
             Op::Local => {
-                let cancel = self.discard_assist();
+                let cancel = self.close_assist();
                 self.local_only();
                 return cancel;
             }

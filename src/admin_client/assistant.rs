@@ -13,7 +13,7 @@ pub enum Share {
     History,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct Ticket {
     project: String,
     expected_instance: String,

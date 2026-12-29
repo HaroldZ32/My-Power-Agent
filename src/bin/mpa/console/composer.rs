@@ -23,6 +23,8 @@ pub(super) struct Composer {
     pub(super) reviewed_proposal: Option<Value>,
     pub consent: understanding::Consent,
     pub(super) assistant: assistant::Session,
+    // Ticket metadata only. A panel refresh cannot discard a cancellation.
+    pub(super) assist_active: Vec<agent_channel::admin_client::assistant::Ticket>,
 }
 
 #[derive(Default)]
