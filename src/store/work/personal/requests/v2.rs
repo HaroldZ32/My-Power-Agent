@@ -682,21 +682,7 @@ pub(in crate::store::work) fn approve_tx(
     } else if q["manager_direct"] == true {
         direct::approve(tx, &parent, &q)?
     } else {
-        let spec: Create = decode(q["limits"]["create"].to_string())?;
-        let mut limits = constraints(tx, &parent, &spec)?;
-        check_sources(
-            tx,
-            &parent,
-            field(&q, "call_id")?,
-            &q["limits"]["review_sources"],
-        )?;
-        limits["review_sources"] = q["limits"]["review_sources"].clone();
-        if q["limits"] != limits
-            || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
-        {
-            return conflict("stale_review");
-        }
-        limits["reviewed"] = json!(true);
+        let limits = approved_constraints(tx, &parent, &q)?;
         if q["manager_attempt"].is_string() {
             manager::approve(tx, &q, &limits)?
         } else {
@@ -737,4 +723,24 @@ pub(in crate::store::work::personal) fn check_sources(
             |r|r.get::<_,bool>(0))? {return conflict("stale_review");}
     }
     Ok(())
+}
+
+fn approved_constraints(tx: &Transaction<'_>, parent: &Value, q: &Value) -> Result<Value> {
+    let op = field(q, "operation_id")?;
+    let spec: Create = decode(q["limits"]["create"].to_string())?;
+    let mut limits = constraints(tx, parent, &spec)?;
+    check_sources(
+        tx,
+        parent,
+        field(q, "call_id")?,
+        &q["limits"]["review_sources"],
+    )?;
+    limits["review_sources"] = q["limits"]["review_sources"].clone();
+    if q["limits"] != limits
+        || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
+    {
+        return conflict("stale_review");
+    }
+    limits["reviewed"] = json!(true);
+    Ok(limits)
 }
