@@ -203,7 +203,14 @@ fn consume(
             params![now,uid,body["sender"].as_str(),seq])?;
         message(tx, scope, "project", "report", &body, now)?;
     } else {
-        let (state, next) = if kind == "blocked" {
+        // Old events did not record who was expected to respond. Keep the
+        // subscription payload intact and resolve only its linked matter.
+        let child_wait = kind == "blocked"
+            && body["state"] == "WAITING"
+            && followups::linked_child_wait(tx, scope, &body)?;
+        let (state, next) = if child_wait {
+            followups::CHILD_WAIT
+        } else if kind == "blocked" {
             state("WAITING")
         } else {
             state(field(&body, "state")?)
@@ -217,9 +224,20 @@ fn consume(
             followups::accepted(tx, uid, field(&body, "order_id")?, seq, now)?;
         }
         tx.execute(
-            "UPDATE secretary_matters SET state=?,next_action=?,waiting_for=?,updated_ms=?
-            WHERE uid=? AND order_id=? AND state NOT IN ('done','cancelled') AND since_event<?",
-            params![state, next, who, now, uid, field(&body, "order_id")?, seq],
+            "UPDATE secretary_matters AS m SET state=?,next_action=?,waiting_for=?,updated_ms=?
+            WHERE uid=? AND order_id=? AND state NOT IN ('done','cancelled') AND since_event<?
+            AND (NOT ? OR EXISTS(SELECT 1 FROM secretary_messages s WHERE s.seq=m.source_seq
+                AND s.body->>'waiting_for' IS NULL AND s.body->>'next' IS NULL))",
+            params![
+                state,
+                next,
+                who,
+                now,
+                uid,
+                field(&body, "order_id")?,
+                seq,
+                child_wait
+            ],
         )?;
     }
     if tx.execute(

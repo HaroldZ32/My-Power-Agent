@@ -147,8 +147,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
 fn insert_matter(tx: &Transaction<'_>, scope: &Value, input: &Value, time: i64) -> Result<()> {
     let zone = input["timezone"].as_str().unwrap_or("UTC");
     events::offset(zone)?;
-    let who = input["waiting_for"].as_str();
-    let (mut state, mut next) = match who {
+    let mut who = input["waiting_for"].as_str().map(str::to_owned);
+    let (mut state, mut next) = match who.as_deref() {
         Some("0") => ("waiting_user", "等待用户答复"),
         Some(agent) => {
             validate_ai_agent_id(agent)?;
@@ -161,7 +161,15 @@ fn insert_matter(tx: &Transaction<'_>, scope: &Value, input: &Value, time: i64) 
         let p = Store::query_project(tx, field(scope, "project")?)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let b = Board::load(tx, &p)?;
-        (state, next) = events::state(&b.orders[b.index(id)?].state);
+        let order = &b.orders[b.index(id)?];
+        if followups::waiting_on_children(&b, order) {
+            if who.is_none() {
+                (state, next) = followups::CHILD_WAIT;
+                who = (!order.owner.is_empty()).then(|| order.owner.clone());
+            }
+        } else {
+            (state, next) = events::state(&order.state);
+        }
     }
     let next = if input["next"].is_null() {
         next

@@ -621,6 +621,180 @@ fn v26_only_old_read_receipts_survive_and_no_client_can_mint_a_grant() {
 }
 
 #[test]
+fn v25_legacy_wait_upgrades_without_replaying_or_losing_the_leaders_question() {
+    for kind in ["child", "text", "choices", "later_child"] {
+        let (f, mut s) = setup();
+        write(&mut s, "a", json!({"action":"automatic","on":true}));
+        let root = write(&mut s, "a", task("upgrade"));
+        let leader = next(&mut s);
+        let mut child = json!({"action":"create","owner":"2","outcome":"child",
+            "scope":"src","acceptance":"tested","write_paths":["src"]});
+        let mut wait = json!({"action":"wait","note":"What happens next?"});
+        if kind != "later_child" {
+            wait["actions"] = json!([child]);
+        }
+        match kind {
+            "text" => wait["options"] = json!([]),
+            "choices" => wait["options"] = json!(["Yes", "No"]),
+            _ => {}
+        }
+        assert_eq!(complete(&mut s, &leader, wait)["state"], "WAITING");
+        if kind == "later_child" {
+            child["parent"] = root["id"].clone();
+            write(&mut s, "a", child);
+        }
+        drop(s);
+        let db = f.db();
+        db.execute("UPDATE work_boards SET body=json_remove(body,'$.orders[0].questions[0].internal') WHERE project='a'", []).unwrap();
+        previous_writer(&db, 55);
+        let read = || {
+            db.query_row("SELECT body FROM work_boards WHERE project='a'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let original = read();
+        let raw: Value = serde_json::from_str(&original).unwrap();
+        let qid = &raw["orders"][0]["question_id"];
+        assert!(qid.is_string());
+        for _ in 0..2 {
+            let mut s = f.open();
+            assert_eq!(board(&mut s)["orders"][0]["state"], "WAITING");
+            assert_eq!(read(), original);
+            assert_eq!(
+                count(
+                    &f,
+                    "SELECT count(*) FROM order_events WHERE kind='root_question'"
+                ),
+                0
+            );
+        }
+        let mut s = f.open();
+        let job = next(&mut s);
+        assert_eq!(job["owner"], "2", "{kind} {job}");
+        submit(&mut s, &job);
+        drop(s);
+        let mut s = f.open();
+        let restored = board(&mut s);
+        if kind == "child" {
+            assert_eq!(restored["orders"][0]["state"], "READY");
+            assert_eq!(next(&mut s)["order_id"], root["id"]);
+        } else {
+            assert_eq!(restored["orders"][0]["state"], "WAITING", "{kind}");
+            assert_eq!(&restored["orders"][0]["question_id"], qid);
+            assert!(next(&mut s).is_null());
+            write(
+                &mut s,
+                "a",
+                json!({"action":"answer","id":root["id"],"question_id":qid,"note":"Continue."}),
+            );
+            assert_eq!(next(&mut s)["order_id"], root["id"]);
+        }
+        assert_eq!(
+            count(
+                &f,
+                "SELECT count(*) FROM order_events WHERE kind='root_question'"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn v25_legacy_wait_linked_followups_keep_real_decisions_and_subscription_cursors() {
+    let clock = 1_910_000_000_000i64;
+    for (version, pending, decision) in [
+        (54, false, false),
+        (55, true, false),
+        (55, false, true),
+        (54, true, true),
+    ] {
+        let (f, mut s) = setup();
+        let api = |s: &mut Store, r| internal(s, delegation(r));
+        write(&mut s, "a", json!({"action":"automatic","on":true}));
+        let root = write(&mut s, "a", task("upgrade follow-up"));
+        let leader = next(&mut s);
+        api(
+            &mut s,
+            json!({"action":"subscribe","request_id":"sub","project":"a","kind":"blocked","enabled":true}),
+        );
+        let follow = api(
+            &mut s,
+            json!({"action":"track","request_id":"follow","project":"a","order_id":root["id"],"text":"Status","due_ms":clock}),
+        );
+        let mut wait = json!({"action":"wait","note":"What happens next?","actions":[
+            {"action":"create","owner":"2","outcome":"child","scope":"src","acceptance":"tested","write_paths":["src"]}
+        ]});
+        if decision {
+            wait["options"] = json!([]);
+        }
+        assert_eq!(complete(&mut s, &leader, wait)["state"], "WAITING");
+        let explicit = api(
+            &mut s,
+            json!({"action":"track","request_id":"ask","project":"a","order_id":root["id"],"text":"Ask","waiting_for":"0","next":"Ask me first"}),
+        );
+        if !pending {
+            api(&mut s, json!({"action":"tick","now_ms":clock-1}));
+        }
+        drop(s);
+        let db = f.db();
+        db.execute("UPDATE work_boards SET body=json_remove(body,'$.orders[0].questions[0].internal') WHERE project='a'", []).unwrap();
+        db.execute("INSERT INTO secretary_followups SELECT op,uid,order_id,'[]' FROM secretary_matters WHERE goal='Status'", []).unwrap();
+        if !pending {
+            db.execute("UPDATE secretary_matters SET state='waiting_user',waiting_for='0',next_action='等待答复或解除阻塞' WHERE goal='Status'", []).unwrap();
+        }
+        previous_writer(&db, version);
+        let messages = |kind: &str| {
+            db.query_row(
+                "SELECT count(*) FROM secretary_messages WHERE kind=?",
+                [kind],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        let cursor = || count(&f, "SELECT seq FROM secretary_cursor");
+        let last = cursor();
+        for i in 0..2 {
+            let mut s = f.open();
+            if i == 0 {
+                assert_eq!(cursor(), last);
+                assert_eq!(messages("blocked"), i64::from(!pending));
+                assert_eq!(messages("reminder"), 0);
+            }
+            api(&mut s, json!({"action":"tick","now_ms":clock+i}));
+            let matter = |s: &mut Store, id: &Value| {
+                api(s, json!({"action":"matters","project":"a","matter_id":id}))["matters"][0]
+                    .clone()
+            };
+            let tracked = matter(&mut s, &follow["matter_id"]);
+            assert_eq!(
+                tracked["state"],
+                if decision {
+                    "waiting_user"
+                } else {
+                    "waiting_member"
+                }
+            );
+            assert_eq!(tracked["waiting_for"], if decision { "0" } else { "1" });
+            let user = matter(&mut s, &explicit["matter_id"]);
+            assert_eq!(user["state"], "waiting_user");
+            assert_eq!(user["next"], "Ask me first");
+            assert_eq!(messages("blocked"), 1);
+            assert_eq!(messages("reminder"), 1);
+            let summary: String = db
+                .query_row(
+                    "SELECT body->>'summary' FROM secretary_messages WHERE kind='reminder'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(summary.contains("等待答复"), decision, "{summary}");
+            assert_eq!(summary.contains("等待成员汇报"), !decision, "{summary}");
+        }
+    }
+}
+
+#[test]
 fn v25_resident_upgrade_restores_only_actionable_notices_before_first_poll() {
     let f = Fixture::new();
     let mut s = f.open();

@@ -7,6 +7,156 @@ fn wait(o: &mut Order) {
 }
 
 #[test]
+fn v25_legacy_wait_distinguishes_child_work_from_user_questions() {
+    use crate::store::work::secretary::overview;
+    for (child, options, user) in [
+        (true, None, false),
+        (true, Some(json!([])), true),
+        (true, Some(json!(["Yes", "No"])), true),
+        (false, None, true),
+    ] {
+        let mut s = store();
+        let ids = dispatch(&mut s, 1);
+        let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        if child {
+            change(&mut s, |b| {
+                create(b, Some(&ids[0]), "parallel");
+            })
+            .unwrap();
+        }
+        let mut b = board(&s.db);
+        if child {
+            b.orders[1].state = "RUNNING".into();
+            b.orders[1].version += 1;
+        }
+        b.version += 1;
+        wait(&mut b.orders[0]);
+        if let Some(options) = options {
+            b.orders[0]
+                .attach_options(&json!({"options":options}))
+                .unwrap();
+        }
+        // M71 saved an ID and an asked_ms for *every* wait note.
+        b.orders[0].reconcile_question(false);
+        let qid = b.orders[0].question_id.clone();
+        let mut legacy = json!(b);
+        legacy["orders"][0]["questions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("internal");
+        let raw = legacy.to_string();
+        s.db.execute(
+            "UPDATE work_boards SET body=? WHERE project='delta'",
+            [&raw],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            recovery::recover_pending(&s.db).unwrap();
+            let restored = board(&s.db);
+            assert_eq!(restored.orders[0].question_id, qid);
+            assert_eq!(restored.orders[0].reportable_question().is_some(), user);
+            let cards = overview::current_cards(
+                &s.db,
+                &project,
+                &restored,
+                &std::collections::BTreeSet::from([ids[0].clone()]),
+                &overview::people(&s.db).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cards[&ids[0]]["actor"], if user { "user" } else { "team" });
+            assert_eq!(
+                cards[&ids[0]]["next"],
+                if user { "answer" } else { "children" }
+            );
+        }
+        assert_eq!(
+            s.db.query_row(
+                "SELECT body FROM work_boards WHERE project='delta'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            raw
+        );
+        assert_eq!(count(&s.db, "pending"), 0);
+        if child {
+            change(&mut s, |b| {
+                let id = b.orders[1].id.clone();
+                b.apply(
+                    &project,
+                    "8382",
+                    &json!({"action":"submit","id":id,"evidence":"Implementation tested."}),
+                )
+                .unwrap();
+            })
+            .unwrap();
+            let restored = board(&s.db);
+            assert_eq!(
+                restored.orders[0].state,
+                if user { "WAITING" } else { "READY" }
+            );
+            assert_eq!(
+                restored.orders[0].question_id,
+                if user { qid } else { None }
+            );
+        }
+        consume(&mut s, true).unwrap();
+        assert!(reports(&s).is_empty());
+    }
+}
+
+#[test]
+fn v25_legacy_wait_keeps_the_original_unread_and_in_flight_receipt() {
+    for ticks in 0..=2 {
+        let mut s = store();
+        let ids = dispatch(&mut s, 1);
+        let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        change(&mut s, |b| wait(&mut b.orders[0])).unwrap();
+        let original = board(&s.db).orders[0].question_id.clone();
+        for _ in 0..ticks {
+            consume(&mut s, false).unwrap();
+        }
+        let before = reports(&s);
+        change(&mut s, |b| {
+            create(b, Some(&ids[0]), "parallel");
+            b.orders[1].state = "RUNNING".into();
+            b.orders[1].version += 1;
+        })
+        .unwrap();
+        // Before the writer stored false, only the event distinguished a
+        // plain question from a wait on a later, separately added child.
+        s.db.execute("UPDATE work_boards SET body=json_remove(body,'$.orders[0].questions[0].internal') WHERE project='delta'", []).unwrap();
+        for _ in 0..2 {
+            recovery::recover_pending(&s.db).unwrap();
+            assert!(board(&s.db).orders[0].reportable_question().is_some());
+            assert_eq!(count(&s.db, ["pending", "visible", "acked"][ticks]), 1);
+            assert_eq!(reports(&s), before);
+        }
+        change(&mut s, |b| {
+            let id = b.orders[1].id.clone();
+            b.apply(
+                &project,
+                "8382",
+                &json!({"action":"submit","id":id,"evidence":"Verified"}),
+            )
+            .unwrap();
+        })
+        .unwrap();
+        assert_eq!(board(&s.db).orders[0].question_id, original);
+        for _ in 0..2 {
+            consume(&mut s, false).unwrap();
+        }
+        let after = reports(&s);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["order_receipt"]["object"], json!(original));
+        assert!(after[0]["seen_ms"].is_null());
+        if !before.is_empty() {
+            assert_eq!(before, after);
+        }
+    }
+}
+
+#[test]
 fn v16_implicit_wait_during_child_work_is_not_a_user_question_even_after_the_child_finishes() {
     let mut s = store();
     let ids = dispatch(&mut s, 1);

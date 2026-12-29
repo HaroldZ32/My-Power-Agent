@@ -281,3 +281,39 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+// A restore verifies every original secretary_matters row. Only reconcile
+// its live state online, after the offline migration and fingerprint checks.
+pub(in crate::store) fn reconcile_matters(db: &mut Connection) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    {
+        let mut active = tx.prepare(
+            "SELECT i.project,i.uid,b.body FROM project_instances i
+             JOIN work_boards b ON b.project=i.project
+             WHERE EXISTS(SELECT 1 FROM secretary_matters m
+                WHERE m.uid=i.uid AND m.state='waiting_user' AND m.order_id IS NOT NULL)",
+        )?;
+        let rows = active
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (name, uid, body) in rows {
+            decode::<Board>(body)
+                .and_then(|mut b| secretary::followups::restore_waits(&tx, &name, &uid, &mut b))
+                .map_err(|err| match err {
+                    Error::Storage(db) => db,
+                    other => rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(other),
+                    ),
+                })?;
+        }
+    }
+    tx.commit()
+}

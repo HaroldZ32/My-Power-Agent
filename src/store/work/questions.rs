@@ -112,8 +112,10 @@ pub(super) struct Question {
     asked_by: String,
     asked_ms: Option<i64>,
     question: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    internal: bool,
+    // M71 and early upgrades left this absent for plain wait notes.
+    // Persist false too, so later changes cannot reclassify a decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internal: Option<bool>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     options: Value,
     answer: Option<String>,
@@ -122,6 +124,46 @@ pub(super) struct Question {
 }
 
 impl Question {
+    fn waited_on_children(
+        &self,
+        db: &Connection,
+        project: &str,
+        root: &str,
+        mut children: BTreeSet<&str>,
+    ) -> Result<bool> {
+        let Ok(version) = i64::try_from(self.version) else {
+            return Ok(false);
+        };
+        // Even a still-pending receipt proves that this was a user question.
+        if database::has_table(db, "order_events")?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM order_events e JOIN project_instances i ON i.uid=e.uid
+             WHERE i.project=? AND e.order_id=? AND e.kind='root_question'
+             AND e.object=? AND e.version=? AND e.audience='human:0')",
+                params![project, root, self.id, version],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
+        // A user or Leader could create another child after a plain
+        // question. The audit sequence disambiguates same-millisecond writes.
+        let mut later = db.prepare(
+            "SELECT response->>'id' FROM work_log
+             WHERE project=?1 AND request->>'action'='create' AND request->>'parent'=?2
+             AND created_ms>=?3 AND seq>coalesce((
+               SELECT seq FROM work_log WHERE project=?1 AND actor=?4
+               AND request->>'action'='wait' AND response->>'id'=?2
+               ORDER BY seq DESC LIMIT 1),0)",
+        )?;
+        for id in later.query_map(params![project, root, self.asked_ms, self.asked_by], |r| {
+            r.get::<_, String>(0)
+        })? {
+            children.remove(id?.as_str());
+        }
+        Ok(!children.is_empty())
+    }
+
     pub(in crate::store::work) fn summary_value(&self) -> Value {
         json!({
             "question_id": self.id,
@@ -135,6 +177,53 @@ impl Question {
 }
 
 impl Board {
+    // M71 assigned an ID and a timestamp even to a Leader yielding to
+    // unfinished children. Recover the distinction before applying a child
+    // result, without a board write or a new event during upgrade.
+    pub(super) fn restore_question_intent(&mut self, db: &Connection, project: &str) -> Result<()> {
+        for i in 0..self.orders.len() {
+            let o = &self.orders[i];
+            if o.parent.is_some() || o.state != "WAITING" {
+                continue;
+            }
+            let Some(q) = o.open_question().filter(|q| q.internal.is_none()) else {
+                continue;
+            };
+            let mut internal = false;
+            // Explicit choices, including options=[] for a text answer,
+            // always win. Never infer intent from the wording of the note.
+            if q.options.is_null()
+                && q.asked_ms.is_some()
+                && q.version == o.version
+                && q.asked_by == o.owner
+                && q.question == o.note
+            {
+                let children = self
+                    .orders
+                    .iter()
+                    .filter(|child| {
+                        child.parent.as_ref() == Some(&o.id)
+                            && !matches!(child.state.as_str(), "ACCEPTED" | "CANCELLED")
+                    })
+                    .map(|child| child.id.as_str())
+                    .collect::<BTreeSet<_>>();
+                if !children.is_empty() {
+                    internal = q.waited_on_children(db, project, &o.id, children)?;
+                }
+            }
+            let id = q.id.clone();
+            if let Some(q) = self.orders[i]
+                .questions
+                .iter_mut()
+                .rev()
+                .find(|q| q.id == id)
+            {
+                q.internal = Some(internal);
+            }
+        }
+        Ok(())
+    }
+
     // A Leader can use a plain wait note both for a user decision and
     // to yield to a child, meeting, or resource dependency. Capture the
     // distinction in the same write. Removing a blocker must never turn
@@ -175,7 +264,7 @@ impl Board {
                     )
                 });
             if let Some(q) = self.orders[i].questions.last_mut() {
-                q.internal = internal;
+                q.internal = Some(internal);
             }
         }
         Ok(())
@@ -197,7 +286,7 @@ impl Order {
 
     pub(in crate::store::work) fn reportable_question(&self) -> Option<Value> {
         self.open_question()
-            .filter(|q| !q.internal && q.asked_ms.is_some())
+            .filter(|q| q.internal != Some(true) && q.asked_ms.is_some())
             .map(Question::summary_value)
     }
 
@@ -227,7 +316,7 @@ impl Order {
             asked_by: self.owner.clone(),
             asked_ms: (!legacy).then(now_ms),
             question: self.note.clone(),
-            internal: false,
+            internal: Some(false),
             options: Value::Null,
             answer: None,
             answered_by: None,

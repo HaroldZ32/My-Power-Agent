@@ -392,7 +392,8 @@ impl Order {
 // Run only when opening a live mailbox. Each reconciliation must tolerate
 // a restart, including a failed launch before the first request.
 pub(super) fn reconcile_online(db: &mut Connection) -> rusqlite::Result<()> {
-    meetings::migrate(db)
+    meetings::migrate(db)?;
+    migration::reconcile_matters(db)
 }
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -479,6 +480,7 @@ impl Board {
     // Derived blockers are deliberately absent from the serialized board.
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
+        self.restore_question_intent(db, project)?;
         for o in &mut self.orders {
             // Bind results from older boards before the first mutation.
             o.capture_report_version();
