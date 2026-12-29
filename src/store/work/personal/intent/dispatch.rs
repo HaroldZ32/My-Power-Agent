@@ -351,7 +351,15 @@ fn possessive_task(clause: &str, project: &str) -> bool {
         return false;
     };
     !object.trim().is_empty()
-        && (1..=3).contains(&prefix.chars().count())
+        && subjectless_verb(prefix)
+        && !has_any(
+            object,
+            &["吗", "呢", "有何", "怎样", "什么", "为什么", "如何"],
+        )
+}
+
+fn subjectless_verb(prefix: &str) -> bool {
+    (1..=3).contains(&prefix.chars().count())
         && prefix
             .chars()
             .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
@@ -366,10 +374,6 @@ fn possessive_task(clause: &str, project: &str) -> bool {
                 "有人", "目前", "最近", "讨论", "假如", "如果", "是否", "建议", "查看", "看看",
                 "了解", "咨询", "担心", "报告", "听到", "记录", "说明",
             ],
-        )
-        && !has_any(
-            object,
-            &["吗", "呢", "有何", "怎样", "什么", "为什么", "如何"],
         )
 }
 
@@ -510,6 +514,117 @@ pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
 
 pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     permitted_for(turn, kind, None)
+}
+
+fn after_report_reference(lower: &str) -> Option<&str> {
+    let instruction = lower.trim();
+    let instruction = ["请你", "请", "麻烦", "帮我"]
+        .iter()
+        .find_map(|p| instruction.strip_prefix(p))
+        .unwrap_or(instruction)
+        .trim_start();
+    ["按照", "按", "根据", "依据", "照着", "基于"]
+        .iter()
+        .find_map(|p| instruction.strip_prefix(p))
+        .and_then(|r| {
+            ["刚才", "刚刚", "上一份", "刚验收", "这份", "那份"]
+                .iter()
+                .find_map(|p| r.trim_start().strip_prefix(p))
+        })
+        .and_then(|r| {
+            ["报告", "调查报告", "排查报告", "结论"]
+                .iter()
+                .find_map(|p| r.trim_start_matches('的').strip_prefix(p))
+        })
+        .or_else(|| {
+            [
+                "based on the last report",
+                "using the accepted report",
+                "based on that report",
+            ]
+            .iter()
+            .find_map(|p| instruction.strip_prefix(p))
+        })
+}
+
+/// Recognize an instruction referring back to a specific recent report.
+/// This only establishes the syntax of the request. The caller must bind the
+/// report to an accepted goal and a fresh, authorized read in this turn.
+pub(in crate::store::work::personal) fn report_instruction(turn: &Value) -> bool {
+    if turn["source"] != "local_human_composer"
+        || turn["dispatch_evidence"].is_string()
+        || turn["continuation"]["text"].is_string()
+        || turn["continuation"]["change"].is_string()
+    {
+        return false;
+    }
+    let (outer, quoted) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
+    let lower = outer.to_lowercase();
+    let Some(what) = after_report_reference(&lower) else {
+        return false;
+    };
+    let clauses = split_clauses(&lower);
+    if !quoted.is_empty()
+        || turn_holds_execution(turn)
+        || investigation::read_only(turn)
+        || check_turn_allows_write_proposal(turn).is_some()
+        || reserved(&lower, &clauses)
+        || clauses
+            .iter()
+            .any(|c| clause_has_target_negation(c) || clause_has_meta_discussion(c) || reads(c))
+        || has_any(
+            &lower,
+            &[
+                "项目",
+                "工程",
+                "仓库",
+                "project",
+                "workspace",
+                "repo ",
+                "repository",
+            ],
+        )
+    {
+        return false;
+    }
+    let what = what.trim_start_matches([' ', '，', ',']);
+    let Some(first) = split_clauses(what).into_iter().next() else {
+        return false;
+    };
+    if asks_for_explanation(&json!({"prompt":what}))
+        || classify_utterance(what).disposition != TurnDisposition::ActionOrOpen
+        || has_any(
+            what,
+            &[
+                "建议", "讨论", "思路", "意见", "方案", "什么", "是否", "怎么", "等我", "suggest",
+                "discuss", "do not ", "don't ", "never ", "only ",
+            ],
+        )
+        || conditional(what)
+        || what
+            .trim_end_matches(['?', '？', '。'])
+            .ends_with(['呢', '吗'])
+    {
+        return false;
+    }
+    // Require an actual imperative following the reference. A politeness
+    // marker alone, or the report's own text, is never a command.
+    if let Some(action) = first.strip_prefix("please ") {
+        let mut words = action.split_ascii_whitespace();
+        return words.next().is_some_and(|verb| {
+            verb.bytes().all(|c| c.is_ascii_alphabetic())
+                && !matches!(
+                    verb,
+                    "read" | "review" | "check" | "describe" | "advise" | "summarize"
+                )
+        }) && words.next().is_some();
+    }
+    let verb = first.strip_prefix('请').unwrap_or(&first);
+    verb.strip_suffix("一下").is_some_and(|verb| {
+        subjectless_verb(verb)
+            && !verb.contains(['问', '查', '看', '读', '聊', '说', '听', '勿', '需', '应'])
+            && !has_any(verb, &["解释", "总结", "分析", "评估", "审阅", "确认"])
+    })
 }
 
 /// An explicit local-only delivery can forbid publishing the result without

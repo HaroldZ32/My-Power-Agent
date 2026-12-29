@@ -187,16 +187,15 @@ pub(in crate::store::work::personal::requests::plans) fn annotate(
 
 /// These plans issue only the authenticated human's routine instruction.
 /// Other operations and every change to the roster require their own review.
-pub(super) fn routine(turn: &Value, plan: &Value) -> bool {
+pub(super) fn routine(db: &Connection, turn: &Value, plan: &Value) -> Result<bool> {
     if !plan["personnel_changes"].is_null()
         || !plan["grant"].is_null()
         || plan["reference_diff"].is_object()
         || plan["reference_diffs"].is_array()
-        || !intent::delegated_plan(turn, plan)
     {
-        return false;
+        return Ok(false);
     }
-    match plan["kind"].as_str() {
+    let ordinary = match plan["kind"].as_str() {
         Some("goal") => {
             plan["action"] == "create" && !matches!(plan["dispatch"].as_str(), Some("run"))
         }
@@ -205,7 +204,22 @@ pub(super) fn routine(turn: &Value, plan: &Value) -> bool {
             Some("create" | "reassign" | "move" | "priority")
         ),
         _ => false,
+    };
+    if !ordinary {
+        return Ok(false);
     }
+    if let Some(authorized) = report::authority(db, turn, plan)? {
+        return Ok(authorized);
+    }
+    let name = field(&plan["target"], "project")?;
+    let uid = field(&plan["target"], "instance")?;
+    let goal = plan["kind"] == "goal";
+    Ok(intent::delegated_plan(turn, plan)
+        && ((turn["to"]["role"] == "leader"
+            && turn["to"]["instance"] == uid
+            && plan["coordination"]["binding"]["source"] == "leader")
+            || named_project(db, turn, name)?
+            || goal && only_investigation(db, turn, name)?))
 }
 
 /// A direct hand-off can be claimed by this server-side decision only.
@@ -223,19 +237,15 @@ pub(in crate::store::work::personal) fn direct_decision(
     else {
         return Ok(None);
     };
-    if !routine(turn, effect) || r["session"] != turn["session"] || r["turn"] != turn["request_id"]
+    if r["session"] != turn["session"]
+        || r["turn"] != turn["request_id"]
+        || !routine(db, turn, effect)?
     {
         return Ok(None);
     }
     let name = field(&effect["target"], "project")?;
     let uid = field(&effect["target"], "instance")?;
     let m = director::appointment(db)?;
-    if !(turn["to"]["role"] == "leader" && turn["to"]["instance"] == uid)
-        && !named_project(db, turn, name)?
-        && !(effect["kind"] == "goal" && only_investigation(db, turn, name)?)
-    {
-        return Ok(None);
-    }
     let route = decide(turn, &m, name, uid)?;
     let p = Store::query_project(db, name)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
