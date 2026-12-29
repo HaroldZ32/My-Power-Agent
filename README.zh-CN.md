@@ -486,6 +486,8 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
+| **M72–M78** | [交办、暂停与恢复](docs/autonomous-work.zh-CN.md) · [用户旅程](docs/roadmap-m72-m78.zh-CN.md) · [实施计划](docs/plan-m72-m78.zh-CN.md) · [联合验收](docs/acceptance-m72-m78.zh-CN.md) |
+| **M71** | [进展与恢复](docs/plan-m71.zh-CN.md) · [验收记录](docs/acceptance-m71.zh-CN.md) |
 | **M64–M70（拟议）** | [首页秘书修复计划](docs/plan-m64-m70.zh-CN.md) · [46 组用户操作对照](docs/secretary-actions-m64-m70.zh-CN.md) · [验收矩阵](docs/plan-m64-m70.zh-CN.md#verification) |
 | **M57–M63** | [联合验收记录与待验项](docs/acceptance-m57-m63.zh-CN.md) · [秘书对话接续、人事查询与招聘实施计划](docs/plan-m57-m63.zh-CN.md) · [权限边界](docs/plan-m57-m63.zh-CN.md#access) · [验收矩阵](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [验收记录与待验项](docs/acceptance-m50-m56.zh-CN.md) · [与 Agent 直接对话、按需授权和代办](docs/roadmap-m50-m56.zh-CN.md) · [实施计划](docs/plan-m50-m56.zh-CN.md) · [自主性验收](docs/plan-m50-m56.zh-CN.md#blind) |

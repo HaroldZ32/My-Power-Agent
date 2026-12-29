@@ -22,6 +22,10 @@ You can keep chatting after dispatch. The Leader inspects the project, plans the
 | Submission | The Leader submitted a version with evidence | Read the report, accept or request changes on the same order |
 | Acceptance | You accepted this version | Review each [delivery destination](delivery.zh-CN.md) separately |
 
+When Home shows work awaiting review, press **F6**. Select a project and order if several are ready. For versioned work, check the changes, tests and independent verification. Press **Y** to accept only, **R** for rework and other actions, or **Esc** to decide later. Where available, **D** accepts the version and prepares a directory delivery for separate approval before any write. Other orders open the project’s decision view.
+
+Home shows one report per submission. If a model is unavailable, the local receipt preserves the evidence. After acceptance, the notification shows the new status. Open `/tasks` and select the order to inspect its history. A team waiting on subtasks needs no reply from you.
+
 When a report shows `/answer`, open it from Home. Check the project, order ID and current question. Select by number or press **E** to enter your own answer. Press **Enter** to send the selection, or **Esc** to leave it unanswered. A recommendation never selects itself. Your answer returns the same order to the queue under its existing permissions. If another device answered first, reopen the latest question. Replies proposed by a model still require review.
 
 Type `/exit` and press Enter or choose it in the command menu. Ctrl+C and Q in browse mode also close Home. Eligible work continues. Reopen with `mpa` to see reports and questions. Language selection uses `--lang`, then `MPA_LANG`, the language saved on normal exit and finally the system locale. Non-interactive commands leave preferences untouched.
@@ -60,5 +64,7 @@ The schedule treats a paused project or held order as a normal wait. Only you ca
 | `retired` | Historical records for audit. Exhaustion does not block new assignments |
 
 After inspection, the original operator can use `mpa -p app resume OLD_ID "review note"`. Add `--reconciled` only after checking a prior finite permission and its receipts. Outstanding attempts still block resumption. For a confirmed duplicate use `mpa -p app merge-history OLD_ID KEEP_ID "reason"`. The original remains linked and the surviving order keeps its authority. Resolve active dependencies and outstanding decisions first.
+
+A follow-up from an older release may still be waiting for its result. On the first live start, the service checks the original conversation, project instance, order revision, permissions and expiry. An eligible unread result creates a local receipt without repeating the assignment. If the service cannot verify a wait, inspect its original receipt. [Review the discussion](meetings.zh-CN.md) before responding to a legacy meeting invitation of uncertain origin.
 
 Clients check for the `order.dispatch.v1` capability. A legacy queue-only request stays queued. On an error about retired parameters, update the client and check the original request ID for an existing receipt.
