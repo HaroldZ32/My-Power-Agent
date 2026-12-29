@@ -112,14 +112,17 @@ def run():
                     obs["v10_history_ver_2"] = tool_msgs[0].get("version")
                     return "V10-HISTORY-ADVANCED"
 
-                if obs["mode"] == "a3_a4_goal":
+                if obs["mode"] in ("a3_direct", "a3_a4_goal"):
+                    direct = obs["mode"] == "a3_direct"
                     if cont.get("state") == "done":
+                        if direct:
+                            return "A3-DRAFT-SAVED"
                         obs["a4_receipt_summary"] = cont.get("receipt_summary")
                         return "A4-GOAL-CREATED"
                     return "chat_goal", dict(
                         action="create",
                         project="alpha",
-                        outcome="A4-LIVE-GOAL",
+                        outcome="A3-DRAFT" if direct else "A4-LIVE-GOAL",
                         scope="s",
                         acceptance="a",
                         verification="v",
@@ -210,9 +213,19 @@ def run():
                 assert obs["v10_history_ver_2"] != obs["v10_history_ver_1"]
 
                 # 4. A3 / A4: TUI category & unified state + receipt_summary + live drift detection
-                obs["mode"] = "a3_a4_goal"
+                # A routine registration creates a draft immediately. A second
+                # request explicitly reserves approval before registration.
+                obs["mode"] = "a3_direct"
                 say(tty, "给 alpha 登记一个草稿目标")
+                tty.wait("A3-DRAFT-SAVED", also=("已登记草稿",), absent=("方案核对", "正在回复"), timeout=35)
+                assert not turns(lab)["pending"]
+                initial = lab.board("alpha")["orders"]
+                assert len(initial) == 1 and initial[0]["state"] == "DRAFT" and not initial[0].get("run")
+
+                obs["mode"] = "a3_a4_goal"
+                say(tty, "给 alpha 再登记一个独立的草稿目标，先给我审核，批准后再登记。")
                 tty.wait("方案核对", also=("未批方案", "待批", "A4-LIVE-GOAL"), timeout=35)
+                assert lab.board("alpha")["orders"] == initial
                 pending_card = turns(lab)["pending"][0]
                 obs["goal_req_id"] = pending_card["id"]
                 assert pending_card["category"] == "unapproved_plan"
@@ -222,6 +235,9 @@ def run():
                 tty.wait("A4-GOAL-CREATED", also=("平台回执", "已完成"), absent=("正在回复",), timeout=35)
                 assert obs["a4_receipt_summary"]["target"]["project"] == "alpha"
                 assert obs["a4_receipt_summary"]["after"]["confirmed"] is True
+                drafts = lab.board("alpha")["orders"]
+                assert len(drafts) == 2 and initial[0] in drafts
+                assert all(o["state"] == "DRAFT" and not o.get("run") for o in drafts)
 
                 obs["mode"] = "a4_status_before"
                 say(tty, "核对刚才那个方案现在的状态")

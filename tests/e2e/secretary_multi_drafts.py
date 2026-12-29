@@ -126,7 +126,7 @@ def exercise(lab):
     assert restore["phase"] == "isolated"
     mailbox = dest / "copy/state/mailbox.sqlite3"
     with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        assert db.execute("SELECT min_writer FROM mpa_format").fetchone() == (57,)
+        assert db.execute("SELECT min_writer FROM mpa_format").fetchone() == (58,)
         assert db.execute("SELECT id,revision FROM secretary_deferred_drafts").fetchall() == [
             (resumed["draft_id"], resumed["revision"])]
         assert db.execute("SELECT id,revision FROM secretary_drafts").fetchall() == [
