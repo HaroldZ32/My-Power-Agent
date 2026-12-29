@@ -242,7 +242,14 @@ pub(super) fn receipt(v: &Value) -> String {
         label(&v["project"]),
         label(&v["id"]),
         v["version"],
-        state(&v["state"])
+        if v["action"] == "create" && v["state"] == "READY" {
+            tr(
+                "Queued at dispatch · see Work for current status",
+                "派发时已排队，当前状态见工作看板",
+            )
+        } else {
+            state(&v["state"])
+        }
     );
     if let Some(owner) = v["owner"].as_str().filter(|id| !id.is_empty()) {
         s.push_str(&format!(
@@ -328,4 +335,13 @@ fn v05_goal_paths_distinguish_planned_changes_from_read_only_work() {
     assert!(render("read_only", serde_json::json!([]))
         .iter()
         .any(|line| line == read_only));
+}
+
+#[test]
+fn v05_goal_paths_receipt_is_a_snapshot_at_dispatch() {
+    let receipt = receipt(&serde_json::json!({"action":"create","project":"Archive",
+        "owner":"9202","id":"WO-sample","version":1,"state":"READY","planning":true}));
+    assert!(receipt.contains(tr("at dispatch", "派发时")), "{receipt}");
+    assert!(receipt.contains(tr("Work", "工作看板")), "{receipt}");
+    assert!(receipt.contains("WO-sample") && receipt.contains("9202"));
 }
