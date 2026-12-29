@@ -365,7 +365,13 @@ impl ControlPlaneHandle {
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
             }
-            let needs_platform = (planning && scope.context["dispatch_protocol"] != 2)
+            let needs_platform = (planning
+                && (scope.context["dispatch_protocol"] != 2
+                    || (scope.role == ServiceRole::Secretary
+                        && !matches!(
+                            req["op"].as_str(),
+                            Some("chat_goal" | "chat_order" | "chat_follow")
+                        ))))
                 || (req["op"] == "chat_lookup"
                     && scope.role == ServiceRole::Secretary
                     && matches!(

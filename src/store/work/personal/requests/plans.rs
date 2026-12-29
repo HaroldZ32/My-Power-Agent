@@ -91,6 +91,9 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
 }
 
 fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
+    if call.turn["dispatch_protocol"] == 2 {
+        return ordinary(call, env, previous, capacity);
+    }
     if let Some(question) = delegation::clarify_alias(call)? {
         return Ok(question);
     }
@@ -540,7 +543,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     let mut envelope = json!({
         "identity": call.turn["to"]["identity"],
         "session": call.turn["session"],
-        "source_turn": call.key(),
+        "source_turn": items::parent(call.turn).unwrap_or_else(|_|call.key()),
         "project": proj,
         "instance": inst,
         "immutable_targets": immutable_targets,
@@ -561,7 +564,7 @@ fn review_id_with_envelope(call: &Call<'_>, effect: &Value, envelope: Option<&Va
     match envelope {
         Some(env) => sha256_hex(
             &json!([
-                call.key(),
+                items::parent(call.turn).unwrap_or_else(|_| call.key()),
                 call.tool,
                 call.args,
                 call.turn["session"],
@@ -588,7 +591,7 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
     let mut effective_prior = prior.clone();
     let project_instance = effect["target"]["instance"].as_str();
     let mut supersede_old_draft: Option<(String, String)> = None;
-    if effective_prior.is_null() && call.secretary() {
+    if effective_prior.is_null() && call.secretary() && call.turn["dispatch_protocol"] != 2 {
         if let Some(lv) = call.args["choice_list_version"].as_str() {
             let identity = field(&call.turn["to"], "identity")?;
             if let Some((old_id, old_kind)) = matters::pending_draft_request_id(
@@ -796,6 +799,13 @@ fn answered_scope(call: &Call<'_>, id: &str, uid: &str) -> bool {
 }
 
 pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Value> {
+    if call.turn["dispatch_protocol"] == 2 {
+        if !call.secretary() || !call.turn["review_operation"].is_string() {
+            return conflict("missing_authenticated_instruction");
+        }
+        let proposal = preview(call, env, &Value::Null, capacity)?;
+        return present_proposal(call, proposal, &Value::Null);
+    }
     use crate::store::work::personal::intent;
     let resolved_topic = effective_plan_topic(call);
     let prior = match call.turn["decision_id"].as_str() {
@@ -879,9 +889,13 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
     if let Some(block) = continuation::check(call, &proposal)? {
         return Ok(block);
     }
+    present_proposal(call, proposal, &prior)
+}
+
+fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result<Value> {
     match proposal {
         Preview::Plan(effect) => {
-            if crate::store::work::personal::intent::turn_holds_execution(call.turn) {
+            if call.turn["dispatch_protocol"]!=2 && crate::store::work::personal::intent::turn_holds_execution(call.turn) {
                 let enables_execution = may_start_work(&effect)
                     || (effect["kind"] == "order"
                         && effect["action"] == "accept"
@@ -902,7 +916,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
                     );
                 }
             }
-            present(call, effect, &prior)
+            present(call, effect, prior)
         }
         Preview::BlockedByIntent(disp) => {
             record_intent_block(call, effective_plan_topic(call), disp)
@@ -1847,14 +1861,33 @@ pub(in crate::store::work::personal) fn cancel_pending(
     Ok(None)
 }
 
+fn check_plan_turn(db: &Connection, turn: &Value, r: &Value) -> Result<()> {
+    if r["reviewed_operation"] == true {
+        items::check(db, r, turn)?;
+        if turn["model"]["origin"]!="secretary" || turn["reason"]=="cancelled"
+        || !db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_call_items m
+           JOIN dispatch_sources s ON s.id=m.source_id JOIN chat_calls c ON c.id=m.call_id
+           JOIN chat_calls current ON current.id=? AND current.turn=? AND current.session=s.session
+           WHERE m.operation_id=? AND m.protocol=2 AND s.sealed=1 AND s.request=? AND s.audience=? AND s.session=?
+           AND s.issuer='0' AND s.device='local' AND c.tool=? AND current.tool=c.tool
+           AND (m.question_id IS NULL OR m.question_id=?))",
+           params![field(r,"call_id")?,field(r,"call_turn")?,field(r,"operation_id")?,field(r,"turn")?,field(&turn["to"],"identity")?,field(turn,"session")?,field(r,"tool")?,field(r,"root_question_id")?],
+           |row|row.get::<_,bool>(0))? {return conflict("stale_review");}
+    } else if turn["session"] != r["session"]
+        || turn["waiting"] != r["id"]
+        || turn["status"] != "waiting"
+    {
+        return conflict("stale_review");
+    }
+    Ok(())
+}
+
 pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value> {
     let id = field(r, "id")?;
     let turn = receipt(db, field(r, "turn")?)?;
-    if turn["status"] != "waiting"
-        || turn["waiting"] != id
-        || turn["session"] != r["session"]
-        || (turn["model"]["origin"] != "secretary"
-            && !manager::routing::direct_tool(&turn, field(r, "tool")?, &r["input"]))
+    check_plan_turn(db, &turn, r)?;
+    if turn["model"]["origin"] != "secretary"
+        && !manager::routing::direct_tool(&turn, field(r, "tool")?, &r["input"])
     {
         return conflict("stale_review");
     }
@@ -1868,6 +1901,9 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
         "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
         params![req.to_string(), result.to_string(), id],
     )?;
+    if r["reviewed_operation"] == true {
+        return Ok(result);
+    }
     progress::waiting(
         db,
         r,
@@ -2936,6 +2972,13 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
         "UPDATE chat_requests SET state=?,receipt=? WHERE id=?",
         params![raw_state, value, id],
     )?;
+    if r["reviewed_operation"] == true {
+        db.execute(
+            "UPDATE personal_turns SET updated_ms=?,seen_ms=NULL WHERE request_id=?",
+            params![now, field(r, "turn")?],
+        )?;
+        return Ok(result);
+    }
     db.execute("UPDATE personal_turns SET body=json_set(body,'$.business',json(?)),updated_ms=?,seen_ms=NULL WHERE request_id=?",
         params![value,now,field(r,"turn")?])?;
     Ok(result)
@@ -3021,8 +3064,16 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     }
     db.execute(
         "UPDATE chat_calls SET result=? WHERE id=? AND turn=?",
-        params![recorded.to_string(), field(r, "call_id")?, turn],
+        params![
+            recorded.to_string(),
+            field(r, "call_id")?,
+            r["call_turn"].as_str().unwrap_or(turn)
+        ],
     )?;
+    if r["reviewed_operation"] == true {
+        outcome.value = result;
+        return Ok(());
+    }
     db.execute("UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
         '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
         params![if resume{"queued"}else{"done"},field(r,"id")?,continuation.to_string(),turn])?;
@@ -3064,7 +3115,9 @@ pub(in crate::store::work) fn perform(
     }
     // A local receipt remains available even when the user declined a follow-up.
     let mut held;
-    let req = if req["resume"] == true && intent::turn_holds_reply(&turn) {
+    let req = if req["resume"] == true
+        && (r["reviewed_operation"] == true || intent::turn_holds_reply(&turn))
+    {
         held = req.clone();
         held["resume"] = json!(false);
         &held
@@ -3095,9 +3148,7 @@ pub(in crate::store::work) fn perform(
         return Ok(ControlOutcome::plain(out));
     }
     current(tx, &turn)?;
-    if turn["session"] != r["session"] || turn["waiting"] != id || turn["status"] != "waiting" {
-        return conflict("stale_review");
-    }
+    check_plan_turn(tx, &turn, &r)?;
     let call = Call {
         db: tx,
         turn: &turn,
@@ -3168,8 +3219,8 @@ pub(in crate::store::work) fn perform(
                 "result":{"kind":"governance","action":r["effect"]["action"],"status":"INVALIDATED","confirmed":false}}),
             )?;
             matters::sync_decision(tx, &r, "obsolete", &result)?;
-            tx.execute("UPDATE personal_turns SET status='interrupted', body=json_set(json_remove(body,'$.waiting'),'$.reason',?) WHERE request_id=?",
-                params![reason,field(&r,"turn")?])?;
+            tx.execute("UPDATE personal_turns SET status='interrupted', body=json_set(json_remove(body,'$.waiting'),'$.reason',?) WHERE request_id=? AND body->>'waiting'=?",
+                params![reason,field(&r,"turn")?,id])?;
             return Ok(ControlOutcome::plain(result));
         }
         Preview::Unavailable(reason) if call.tool == "chat_order" && !issuing => {
@@ -3263,6 +3314,15 @@ pub(in crate::store::work) fn perform(
         return manager::advance(tx, &call, &r, req, capacity);
     }
     if effect != r["effect"] || envelope_changed {
+        if r["reviewed_operation"] == true {
+            let result = publish(
+                tx,
+                &r,
+                json!({"state":"obsolete","reason":"plan_conditions_changed"}),
+            )?;
+            matters::sync_decision(tx, &r, "obsolete", &result)?;
+            return Ok(ControlOutcome::plain(result));
+        }
         if issuing {
             return conflict("plan_conditions_changed");
         }

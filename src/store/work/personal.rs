@@ -153,7 +153,7 @@ fn contacts(db: &Connection, req: &Value) -> Result<Value> {
     // that card, while keeping the queue row out of unread and activity.
     let mut counts=db.prepare("SELECT count(*) FILTER (WHERE seen_ms IS NULL AND status IN ('done','interrupted') AND body->>'resume_id' IS NULL),
          count(*) FILTER (WHERE status='waiting') + (SELECT count(*) FROM chat_requests WHERE identity=?1
-             AND state IN ('item_pending','item_deferred') AND expires_ms>?2),
+             AND (state IN ('item_pending','item_deferred') OR (state='executing' AND body->>'reviewed_operation'=1)) AND expires_ms>?2),
          count(*) FILTER (WHERE status IN ('queued','generating') AND body->>'resume_id' IS NULL)
          FROM personal_turns WHERE identity=?1")?;
     let mut active =

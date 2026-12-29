@@ -92,7 +92,7 @@ pub(super) fn invalidate(db: &Connection, r: &Value) -> Result<Option<Value>> {
         json!({"state":"obsolete","reason":"project_facts_changed"}),
     )?;
     db.execute("UPDATE personal_turns SET status='interrupted',body=json_set(json_remove(body,'$.waiting'),'$.reason','project_facts_changed')
-        WHERE request_id=?", [field(r,"turn")?])?;
+        WHERE request_id=? AND body->>'waiting'=?", params![field(r,"turn")?,field(r,"id")?])?;
     Ok(Some(out))
 }
 
