@@ -37,6 +37,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 pub const ADMIN_SOCK_FILE: &str = "admin.sock";
 pub const ADMIN_TOKEN_FILE: &str = "admin.token";
+pub(crate) mod activity;
 mod conversation;
 
 #[derive(Clone)]
@@ -114,6 +115,21 @@ impl IntoResponse for ApiError {
             "error": code,
             "message": message,
         });
+        if status == StatusCode::NOT_FOUND
+            && matches!(
+                code.as_str(),
+                "unknown_secretary_request"
+                    | "draft_receipt_not_found"
+                    | "staffing_receipt_not_found"
+            )
+        {
+            return (
+                status,
+                axum::Extension(activity::MissingReceipt),
+                Json(body),
+            )
+                .into_response();
+        }
         if code == "structured_action_required" {
             body["requires"] = json!(crate::store::action::api::CAPABILITY);
             body["actions"] = json!(["work.preview", "work.submit"]);
@@ -466,6 +482,7 @@ fn build_router_inner(
             post(verify_orchestrator_session).get(verify_orchestrator_session_get),
         )
         .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
+        .layer(middleware::from_fn_with_state(activity::Calls::default(), activity::track))
         .layer(middleware::from_fn_with_state(state.clone(), admit_request))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
@@ -1445,6 +1462,7 @@ async fn work_events(State(state): State<AdminState>) -> Result<Response, ApiErr
 
 async fn secretary_request(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     if state.bearer_token.is_some() {
@@ -1457,7 +1475,18 @@ async fn secretary_request(
     {
         return Err(ControlError::Invalid("local_secretary_only".into()).into());
     }
-    let result = require_control(&state)?.secretary_request(request).await?;
+    // Legacy draft receipts store the key in the primary key rather than
+    // the public snapshot. Echo it only after a scoped receipt read succeeds.
+    let key = (headers.contains_key(activity::PROBE)
+        && request["action"] == "draft"
+        && request["step"] == "receipt")
+        .then(|| request["request_id"].clone());
+    let mut result = require_control(&state)?.secretary_request(request).await?;
+    if let Some(key) = key {
+        if result.is_object() && result.get("request_id").is_none() {
+            result["request_id"] = key;
+        }
+    }
     Ok(Json(with_ok(result)))
 }
 

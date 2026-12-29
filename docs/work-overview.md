@@ -1,6 +1,6 @@
 # Find a blocker in Work
 
-Open `mpa`. Press **Tab** from Conversation to open **Work**. The page lists active and paused projects on this daemon. An on-demand project shows scheduling and goal authorizations. A resident project shows its current team and any available work records.
+Open `mpa`. Press **Tab** from Conversation to open **Work**. The page lists active and paused projects on this daemon. An on-demand project shows its scheduling status. A resident project shows its current team and any available work records.
 
 1. Press **B** for projects with issues and open one with **Enter**. Press **/** and type part of the task name or ID to narrow the list. **Enter** applies the search. An empty search clears the text.
 2. Open a task to see who can move it forward, its blockers, acceptance criteria and evidence. Open an upstream task to follow a dependency. Use **PgUp/PgDn** to read long details. **Esc** returns one level and keeps the selection and filter.
@@ -64,9 +64,9 @@ The terminal looks up the selected question by ID, even beyond the first 100 pen
 
 ## Ask the secretary about work
 
-Type **blocked projects** in Conversation for a cross-project answer. In an open project, try **blockers**, **my decisions**, **group progress** or **project overview**. A named progress answer can also point to a person or task. For duplicate names, try **What is Alex #42 blocked on?** or **What is @42 doing?** Use ASCII digits for member numbers. An explicit number must match a member of the current project. An invalid number cannot select someone else by name. Press **Ctrl+O** to search the related items, then **Enter** to open one. Long task and member labels show their identifiers on a separate line when space is tight. A meeting opens in its own room. **Esc** returns to the prior page and draft.
+In the `/desk` workbench, press **Ctrl+K** and choose **Blockers** to check the current scope. In an open project, choose **All projects · Blockers** to include other projects. The menu also offers **Progress**, **My decisions** and **Group progress**. To check a specific member, select the person in the project team and verify the ID. Press **Ctrl+O** to search the related items, then **Enter** to open one. Long task and member labels show their identifiers on a separate line when space is tight. A meeting opens in its own room. **Esc** returns to the prior page and draft.
 
-For the reverse path, select a task, project, member, meeting or group and press **A**. The local question editor names the selected object and immediately checks its current progress. Ask about **progress**, **blockers** or **my decisions**. This editor queries only the local daemon. It does not send chat, start a model, authorize an operation or change a task. Press **Esc** to leave it.
+For the reverse path, select a task, project, member, meeting or group and press **A**. The local question editor names the selected object and immediately checks its current progress. Press **Ctrl+K** and select **Progress**, **Blockers** or **My decisions**. Pressing Enter in the draft keeps the text local. This editor queries only the local daemon. It does not send chat, start a model, authorize an operation or change a task. Press **Esc** to leave it.
 
 **Ctrl+O** also opens the reviewed member from a configuration preview or receipt. On a history, delivery or run entry with a related task, **A** asks about that task. On a meeting in **Your decisions**, it asks about the selected meeting. Press **Ctrl+R** in the local editor to refresh the answer.
 

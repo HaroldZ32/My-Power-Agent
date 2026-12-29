@@ -9,63 +9,6 @@ enum Command {
     Item(usize, bool),
 }
 
-fn command(raw: &str) -> Option<Command> {
-    let prompt = raw.trim_end_matches(['?', '？', '。']);
-    match prompt {
-        "简报"
-        | "上线简报"
-        | "看看简报"
-        | "我不在的时候发生了什么"
-        | "我不在时发生了什么"
-        | "briefing"
-        | "/briefing" => Some(Command::Read),
-        "盯一下" | "帮我盯一下" | "track this" => Some(Command::Track(None)),
-        "更多简报" | "下一页简报" | "more briefing" => Some(Command::Next),
-        "开启上线简报" | "开启简报" | "enable briefing" => Some(Command::Set(true)),
-        "关闭上线简报" | "关闭简报" | "disable briefing" => Some(Command::Set(false)),
-        _ => {
-            if let Some(Command::Item(index, false)) = prompt
-                .strip_prefix("盯一下")
-                .filter(|s| s.starts_with("简报第"))
-                .and_then(command)
-            {
-                return Some(Command::Track(Some(index)));
-            }
-            for (prefix, open) in [
-                ("追问简报第", false),
-                ("简报第", false),
-                ("办理简报第", true),
-                ("办理第", true),
-                ("briefing ", false),
-                ("handle ", true),
-            ] {
-                if let Some(rest) = prompt.strip_prefix(prefix) {
-                    let n = if prefix.is_ascii() {
-                        rest
-                    } else {
-                        rest.strip_suffix('条')?
-                    };
-                    let index = match n {
-                        "一" => 1,
-                        "二" => 2,
-                        "三" => 3,
-                        "四" => 4,
-                        "五" => 5,
-                        "六" => 6,
-                        "七" => 7,
-                        "八" => 8,
-                        "九" => 9,
-                        "十" => 10,
-                        _ => n.parse::<usize>().ok()?,
-                    };
-                    return Some(Command::Item(index.checked_sub(1)?, open));
-                }
-            }
-            None
-        }
-    }
-}
-
 fn stale() -> String {
     tr(
         "The briefing changed. Open it again with Ctrl+B.",
@@ -75,21 +18,6 @@ fn stale() -> String {
 }
 
 impl App {
-    pub(in crate::console) fn briefing_command(&self, raw: &str) -> bool {
-        match command(raw) {
-            Some(Command::Track(None)) => {
-                self.briefing.page.is_object() || self.briefing.focus.is_some()
-            }
-            Some(Command::Item(_, _))
-                if raw.starts_with("办理第") || raw.starts_with("handle ") =>
-            {
-                self.briefing.page.is_object()
-            }
-            Some(_) => true,
-            None => false,
-        }
-    }
-
     pub(in crate::console) fn briefing_menu(&mut self) {
         let page = &self.briefing.page;
         let mut options = Vec::new();
@@ -128,6 +56,14 @@ impl App {
         });
     }
 
+    pub(in crate::console) fn can_track_focus(&self) -> bool {
+        self.briefing.focus.as_ref().is_some_and(|(_, row)| {
+            row["kind"] == "order"
+                && row["category"] != "complete"
+                && row["current"]["version"].is_number()
+                && row["instance"] == self.data["board"]["instance"]
+        })
+    }
     fn review_briefing_tracking(&mut self, index: Option<usize>) -> Result<()> {
         let page = &self.briefing.page;
         let (id, row) = if let Some(i) = index {
@@ -135,20 +71,7 @@ impl App {
         } else if let Some((id, row)) = &self.briefing.focus {
             (id, row)
         } else {
-            let mut orders = items(&page["items"])
-                .iter()
-                .filter(|v| v["kind"] == "order" && v["category"] != "complete");
-            let single = orders
-                .next()
-                .filter(|_| orders.next().is_none())
-                .ok_or_else(|| {
-                    tr(
-                        "Pick one open order by number.",
-                        "请指定一件未结工单，例如「盯一下简报第1条」。",
-                    )
-                    .to_string()
-                })?;
-            (&page["id"], single)
+            return Err(stale());
         };
         if row["kind"] != "order"
             || row["category"] == "complete"
@@ -260,7 +183,9 @@ impl App {
                 Pick::Open(i) => Command::Item(i, true),
                 Pick::Detail(i) => Command::Item(i, false),
                 Pick::Track(i) => Command::Track(Some(i)),
+                Pick::TrackFocus => Command::Track(None),
                 Pick::Next => Command::Next,
+                Pick::Set(on) => Command::Set(on),
                 Pick::Later => return Ok(()),
             }
         } else if value.is_empty() {
@@ -270,7 +195,7 @@ impl App {
                 Command::Read
             }
         } else {
-            command(value).ok_or_else(stale)?
+            return Err(stale());
         };
         match action {
             Command::Set(on) => self.briefing_setting(client, on).await?,

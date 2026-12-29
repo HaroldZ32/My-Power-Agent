@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 mod follow_up;
-pub(crate) use follow_up::{require_support, FollowUp};
+pub(crate) use follow_up::FollowUp;
 
 pub(crate) struct Intent {
     pub project: Option<String>,

@@ -59,7 +59,7 @@ pub(super) fn process(
         return conflict("missing_interpretation_reservation");
     }
 
-    let raw = field(input, "text")?.trim();
+    let raw = field(input, "text")?;
     let continuing = active(d);
     let valid = active_project
         && service.policy.secretary.is_some()
@@ -71,7 +71,7 @@ pub(super) fn process(
             input.get("draft_id").is_none() && input.get("revision").is_none()
         }
         && previous.as_ref().is_none_or(|r| r["anchor"] == anchor(d));
-    if !valid || !proposal::interpret::eligible(raw, continuing) {
+    if !valid || raw.trim().is_empty() || raw.len() > 1024 {
         if phase == "finish" {
             return complete(json!({"kind":"interpret","instance":uid,"request_id":key,
                 "status":"discarded","reason":"stale_interpretation"}));
@@ -97,7 +97,7 @@ pub(super) fn process(
         // A transport failure leaves dispatch uncertain.
         return Ok(Next::Return(previous.unwrap_or_default()));
     };
-    let Some(turn) = proposal::interpret::extract(raw, reply, continuing) else {
+    let Some(turn) = proposal::interpret::extract(reply, continuing) else {
         return complete(json!({"kind":"interpret","instance":uid,"request_id":key,
             "status":"answer","reason":"not_understood"}));
     };

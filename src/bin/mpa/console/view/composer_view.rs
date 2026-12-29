@@ -63,6 +63,7 @@ impl App {
             Action::Private => tr("Local only · no model", "仅本机 · 不调用模型"),
             Action::Chat => tr("Shared message · no model", "共享原话 · 不调用模型"),
             Action::Track => tr("Track a shared matter", "共享待办"),
+            _ if draft.review_transfer => tr("Preview before sending", "发送前核对原稿"),
             _ if self.dialogue_permitted() => {
                 tr("Project chat · /local to revoke", "项目对话 · /local 撤销")
             }
@@ -125,9 +126,12 @@ impl App {
                         tr("Private message…", "一对一消息…")
                     }
                 } else if self.nav.focus.is_object() {
-                    tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
+                    tr("Ctrl+K · Progress and blockers", "Ctrl+K · 查看进度和阻塞")
                 } else {
-                    tr("Try “status” or /help", "试试「进度怎么样？」或 /help")
+                    tr(
+                        "Write a message or open Ctrl+K",
+                        "撰写消息或按 Ctrl+K 打开菜单",
+                    )
                 })
                 .fg(MUTED),
                 inside,
