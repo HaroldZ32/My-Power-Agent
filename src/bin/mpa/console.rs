@@ -36,6 +36,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::time::Duration;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -222,7 +223,9 @@ impl Op {
             )),
             Self::Promote => Some(tr("Review note for this version", "本次正式版本验收意见")),
             Self::Rework => Some(tr("What needs changing?", "需要修改什么？")),
-            Self::Answer | Self::Reply | Self::Send => Some(tr("Your message", "输入消息")),
+            Self::Answer | Self::Reply | Self::Send | Self::Inquiry(false) => {
+                Some(tr("Your message", "输入消息"))
+            }
             Self::Ask => Some(tr(
                 "What should the assistant look into?",
                 "希望秘书帮你了解什么？",
@@ -324,7 +327,6 @@ struct App {
     composer: composer::Composer,
     direct: direct::Mailbox,
     personal: personal::Thread,
-    inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     staffing: Option<staffing::Panel>,
     intake: Option<intake::Panel>,
@@ -483,8 +485,18 @@ impl App {
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
             }
+            Op::Inquiry(false)
+                if self
+                    .composer
+                    .draft
+                    .inquiry
+                    .as_ref()
+                    .is_some_and(|(_, prior)| prior["sent"] == true) =>
+            {
+                return Some((op, String::new()))
+            }
             Op::Theme => self.appearance.open(),
-            Op::Intake => return self.start_intake(""),
+            Op::Intake => return self.start_intake(),
             Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::DefaultModel(role))
                 if self.room.status["policy"][role]["profile_id"].is_string() =>
@@ -497,7 +509,9 @@ impl App {
             Op::ScopeMenu => self.scope_menu(),
             Op::Scope(i, approve) => self.review_scope(i, approve),
             Op::StaffingNeed => return self.open_staffing_need(),
-            Op::Staffing => return self.start_staffing(Value::Null),
+            Op::Staffing => {
+                return self.start_staffing(self.linked_intake().cloned().unwrap_or_default())
+            }
             Op::Availability => return Some((op, String::new())),
             Op::Actions => return self.begin_action(None),
             Op::Form(mode) => return self.begin_action(Some(mode)),
@@ -661,32 +675,6 @@ impl App {
                 }
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
-                    if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
-                        self.composer.draft.editor = std::mem::take(editor);
-                        return self.start_intake(&value);
-                    }
-                    if *op == Op::Talk(Action::Write)
-                        && !self.project.is_empty()
-                        && self.proposal_route(&value)
-                    {
-                        self.composer.draft.editor = std::mem::take(editor);
-                        return self.start_proposal(value);
-                    }
-                    if *op == Op::Talk(Action::Write)
-                        && (staffing::leader_hint(&value).is_some()
-                            || staffing::recommend_hint(&value))
-                    {
-                        self.composer.draft.editor = std::mem::take(editor);
-                        return self.lead_by_name(&value);
-                    }
-                    if *op == Op::Talk(Action::Write)
-                        && staffing::goal_hint(&value)
-                        && self.linked_intake().is_some()
-                        && self.staffing_supported()
-                    {
-                        self.composer.draft.editor = std::mem::take(editor);
-                        return self.open_import_goal(&value);
-                    }
                     if *op == Op::Talk(Action::Write) {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
@@ -878,11 +866,14 @@ impl App {
         op: Op,
         value: String,
         terminal: &mut ConsoleTerminal,
+        service: watch::Sender<bool>,
     ) -> Result<()> {
         if matches!(op, Op::Coordination | Op::Coordinate | Op::Conflict(_)) {
-            return self
-                .coordination_action(&options()?.connect_client().await?, op, &value)
-                .await;
+            let client = options()?
+                .connect_client()
+                .await?
+                .watch_service_wait(service);
+            return self.coordination_action(&client, op, &value).await;
         }
         if matches!(op, Op::Briefing | Op::BriefingPick(_) | Op::BriefingApply) {
             return self
@@ -903,7 +894,10 @@ impl App {
             }
             return Ok(());
         }
-        let client = options()?.connect_client().await?;
+        let client = options()?
+            .connect_client()
+            .await?
+            .watch_service_wait(service);
         let name = self.project.clone();
         let id = self
             .rows
@@ -921,12 +915,7 @@ impl App {
         match op {
             Op::Respond(subject) => return self.respond(&client, subject, &value).await,
             Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
-            Op::WorkQuestion => {
-                let raw = self.composer.draft.editor.text.trim().to_owned();
-                self.query_work(&client, &value).await?;
-                self.composer.draft.sent(Action::Write, &raw);
-                return Ok(());
-            }
+            Op::WorkQuestion => return self.query_work(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
@@ -1187,6 +1176,42 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
 
 type ConsoleTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
+async fn wait_for_action(
+    action: impl std::future::Future<Output = Result<()>>,
+    local_limit: Duration,
+    mut service: watch::Receiver<bool>,
+    mut interrupt: watch::Receiver<bool>,
+) -> Result<()> {
+    // Local setup and refresh are bounded separately from a monitored
+    // service turn. Esc still bounds cleanup even if the socket goes quiet.
+    let local_timeout = async {
+        loop {
+            if *service.borrow_and_update() {
+                if service.changed().await.is_err() {
+                    return;
+                }
+            } else if !matches!(
+                tokio::time::timeout(local_limit, service.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    };
+    let cancelling = async {
+        let _ = interrupt.changed().await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    };
+    tokio::select! {
+        biased;
+        result = action => result,
+        _ = cancelling => Err(tr("Interrupt unconfirmed. Check the original receipt.",
+            "中断尚未确认，请核对原回执。").into()),
+        _ = local_timeout => Err(tr("Timed out. Refresh before retrying.",
+            "请求超时，请刷新后核对结果。").into()),
+    }
+}
+
 async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
@@ -1342,9 +1367,13 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
-                let result = tokio::time::timeout(
+                let (service, waiting) = watch::channel(false);
+                let cancel = interrupt.subscribe();
+                let result = wait_for_action(
+                    app.execute(op, value, &mut terminal, service.clone()),
                     Duration::from_secs(if long { 150 } else { 30 }),
-                    app.execute(op, value, &mut terminal),
+                    waiting,
+                    cancel,
                 );
                 tokio::pin!(result);
                 loop {
@@ -1391,15 +1420,18 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 }
             }
             app.composer.live.clear();
-            if let Err(e) = result.unwrap_or_else(|_| {
-                Err(tr(
-                    "Timed out. Refresh before retrying.",
-                    "请求超时，请刷新后核对结果。",
-                )
-                .into())
-            }) {
+            if let Err(e) = result {
+                if model {
+                    app.clear_dialogue();
+                }
                 app.composer.locating = false;
-                let e = if e.contains("review_required_after_upgrade") {
+                let e = if e == "service_unreachable_check_receipt" {
+                    tr(
+                        "The service is unreachable. Check the original receipt before retrying.",
+                        "暂时连不上服务，请先核对原回执。",
+                    )
+                    .to_owned()
+                } else if e.contains("review_required_after_upgrade") {
                     tr(
                         "Review the original receipt and submit a new request if needed.",
                         "请核对升级前的原始回执。如需继续，请重新提出请求。",
@@ -1484,6 +1516,39 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_service_turn_can_outlive_the_local_action_deadline() {
+        use tokio::time::{sleep, Instant};
+        let local = Duration::from_secs(30);
+        let work = Duration::from_secs(3601);
+        let (active, service) = watch::channel(false);
+        let (stop, cancel) = watch::channel(false);
+        let action = async {
+            active.send_replace(true);
+            sleep(work).await;
+            active.send_replace(false);
+            // A stalled refresh after an otherwise healthy turn is still bounded.
+            std::future::pending().await
+        };
+        let start = Instant::now();
+        assert!(wait_for_action(action, local, service, cancel)
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), work + local);
+
+        active.send_replace(true);
+        let start = Instant::now();
+        let cancel = stop.subscribe();
+        let action = async {
+            stop.send_replace(true);
+            std::future::pending().await
+        };
+        assert!(wait_for_action(action, local, active.subscribe(), cancel)
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
     }
 
     fn project() -> App {

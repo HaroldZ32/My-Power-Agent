@@ -135,7 +135,7 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        if self.pending_dialogue(&value).is_some() {
+        if self.pending_dialogue().is_some() {
             return self.dialogue_turn(client, value, terminal).await;
         }
         // Free text is never projected into an operation. Existing

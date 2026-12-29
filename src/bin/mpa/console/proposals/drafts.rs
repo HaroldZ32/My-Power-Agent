@@ -1,111 +1,89 @@
-//! Local commands never send draft text to a provider. A number selects an
-//! immutable id and revision from the last displayed page, never a new query.
+//! Local controls retain the exact ID and revision shown to the user.
 use super::*;
 
-enum Command<'a> {
-    List,
-    Previous,
-    Next,
-    Defer,
-    Select(&'a str),
-    New(&'a str),
-}
-
-fn parse(raw: &str) -> Option<Command<'_>> {
-    let raw = raw.trim();
-    Some(match raw {
-        "列出草案" | "查看草案" | "暂缓草案列表" | "list drafts" => Command::List,
-        "下一页草案" | "next drafts" => Command::Next,
-        "上一页草案" | "previous drafts" => Command::Previous,
-        "暂缓草案" | "暂存草案" | "defer draft" => Command::Defer,
-        _ => {
-            for prefix in ["另起草案", "新开草案", "new draft "] {
-                if let Some(text) = raw.strip_prefix(prefix) {
-                    return Some(Command::New(text.trim_start_matches([' ', '：', ':'])));
-                }
-            }
-            for prefix in ["继续草案", "恢复草案", "resume draft"] {
-                if let Some(n) = raw.strip_prefix(prefix) {
-                    return Some(Command::Select(n.trim()));
-                }
-            }
-            return None;
+impl App {
+    pub(in crate::console) fn draft_choices(&self) -> Vec<(String, composer::Choice)> {
+        let mut choices = vec![];
+        if self.project.is_empty()
+            || !self.capability("secretary.drafts.multiple.v1")
+            || !self.data["board"]["instance"].is_string()
+        {
+            return choices;
         }
-    })
-}
-
-pub(super) fn matches(raw: &str) -> bool {
-    parse(raw).is_some()
-}
-
-pub(super) fn request(app: &App, raw: &str, req: &mut Value) -> Result<()> {
-    let Some(cmd) = parse(raw) else {
-        req["step"] = json!("edit");
-        req["text"] = json!(raw);
-        return Ok(());
-    };
-    if !app.capability("secretary.drafts.multiple.v1") {
-        return Err(tr(
-            "Upgrade the daemon to keep multiple drafts.",
-            "请升级服务以保存多份草案。",
-        )
-        .into());
-    }
-    let page = &app.data["local_answer"];
-    let visible = page["status"] == "drafts"
-        && page["instance"] == req["expected_instance"]
-        && page["project"] == req["project"];
-    let list = |offset: u64| json!({"action":"draft","step":"list","project":app.project,"expected_instance":app.data["board"]["instance"],"offset":offset});
-    match cmd {
-        Command::List => *req = list(0),
-        Command::Next if visible && page["next"].is_u64() => {
-            *req = list(page["next"].as_u64().unwrap())
-        }
-        Command::Previous if visible => {
-            *req = list(page["offset"].as_u64().unwrap_or(0).saturating_sub(6))
-        }
-        Command::Next | Command::Previous => *req = list(0),
-        Command::Defer if app.proposal_active() => req["step"] = json!("defer"),
-        Command::Defer => *req = list(0),
-        Command::New(text) => {
-            if text.is_empty() {
-                return Err(tr(
-                    "Add a staffing request after new draft.",
-                    "请在“另起草案”后写下增员要求。",
-                )
-                .into());
+        let current = &self.data["proposal"];
+        let page = &self.data["local_answer"];
+        let mut add = |label: String, mut value: Value| {
+            value["project"] = json!(self.project);
+            value["expected_instance"] = self.data["board"]["instance"].clone();
+            if self.proposal_active() && value["step"] != "list" {
+                value["draft_id"] = current["draft_id"].clone();
+                value["revision"] = current["revision"].clone();
             }
-            req["step"] = json!("new");
-            req["text"] = json!(text);
+            choices.push((label, composer::Choice::Related(Op::Proposal, value)));
+        };
+        add(
+            tr("Deferred drafts", "暂缓草案").into(),
+            json!({"step":"list","offset":0}),
+        );
+        if self.proposal_active() {
+            add(
+                tr("Defer current draft", "暂缓当前草案").into(),
+                json!({"step":"defer"}),
+            );
+            add(
+                format!(
+                    "{} {} r{}",
+                    tr("Cancel draft", "取消草案"),
+                    text(&current["draft_id"]),
+                    current["revision"]
+                ),
+                json!({"step":"cancel"}),
+            );
+            add(
+                tr("Refresh current draft", "复核当前草案").into(),
+                json!({"step":"refresh"}),
+            );
         }
-        Command::Select(n) => {
-            if !visible || n.is_empty() {
-                *req = list(0);
-                return Ok(());
+        if page["status"] == "drafts"
+            && page["project"] == self.project
+            && page["instance"] == self.data["board"]["instance"]
+        {
+            if page["next"].is_u64() {
+                add(
+                    tr("Next page", "下一页").into(),
+                    json!({"step":"list","offset":page["next"]}),
+                );
             }
-            let choice = n
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|i| items(&page["items"]).get(i))
-                .ok_or_else(|| {
-                    tr("Choose a draft on this page.", "请选择本页中的草案。").to_string()
-                })?;
-            if page["current"]["draft_id"] != req["draft_id"]
-                || page["current"]["revision"] != req["revision"]
+            if let Some(offset) = page["offset"].as_u64().filter(|n| *n > 0) {
+                add(
+                    tr("Previous page", "上一页").into(),
+                    json!({"step":"list","offset":offset.saturating_sub(6)}),
+                );
+            }
+            if (!self.proposal_active() && page["current"].is_null())
+                || (self.proposal_active()
+                    && page["current"]["draft_id"] == current["draft_id"]
+                    && page["current"]["revision"] == current["revision"])
             {
-                return Err(tr(
-                    "Focused draft changed. List drafts again.",
-                    "当前草案有变化，请重新列出草案。",
-                )
-                .into());
+                for item in items(&page["items"]) {
+                    if !item["draft_id"].is_string() || !item["revision"].is_u64() {
+                        continue;
+                    }
+                    add(
+                        format!(
+                            "{} {} r{} · {:.48}",
+                            tr("Resume", "恢复"),
+                            text(&item["draft_id"]),
+                            item["revision"],
+                            view::visible(text(&item["original"]))
+                        ),
+                        json!({"step":"select","selected_id":item["draft_id"],"selected_revision":item["revision"]}),
+                    );
+                }
             }
-            req["step"] = json!("select");
-            req["selected_id"] = choice["draft_id"].clone();
-            req["selected_revision"] = choice["revision"].clone();
         }
+        choices
     }
-    Ok(())
 }
 
 pub(super) fn display(page: &Value) -> String {
@@ -123,19 +101,7 @@ pub(super) fn display(page: &Value) -> String {
             view::visible(&text(&d["original"]).replace(['\n', '\r'], " "))
         ));
     }
-    let mut commands = vec![];
-    if !items(&page["items"]).is_empty() {
-        commands.push(tr("resume draft 1", "继续草案 1"));
-    }
-    if page["next"].is_u64() {
-        commands.push(tr("next drafts", "下一页草案"));
-    }
-    if page["offset"].as_u64().unwrap_or(0) > 0 {
-        commands.push(tr("previous drafts", "上一页草案"));
-    }
-    if !commands.is_empty() {
-        lines.push(commands.join(" · "));
-    }
+    lines.push(tr("Ctrl+K · Choose a draft or page", "Ctrl+K · 选择草案或翻页").into());
     if page["current"].is_object() {
         lines.push(
             tr(
@@ -146,4 +112,41 @@ pub(super) fn display(page: &Value) -> String {
         );
     }
     lines.join("\n")
+}
+
+#[test]
+fn draft_menu_uses_visible_keys_and_revisions_even_for_identical_labels() {
+    let mut app = App {
+        project: "p".into(),
+        data: json!({"board":{"instance":"i"},"proposal":{"status":"review","draft_id":"d","revision":7},
+        "local_answer":{"status":"drafts","project":"p","instance":"i","next":6,"offset":0,
+            "current":{"draft_id":"d","revision":7},"items":[
+            {"draft_id":"a","revision":9,"original":"x"},
+            {"draft_id":"b","revision":2,"original":"x"}
+        ]}}),
+        ..Default::default()
+    };
+    app.room.status = json!({"capabilities":["secretary.drafts.multiple.v1"]});
+    let picks = |app: &App| {
+        app.draft_choices()
+            .into_iter()
+            .filter_map(|(_, choice)| match choice {
+                composer::Choice::Related(Op::Proposal, r) if r["step"] == "select" => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let choices = picks(&app);
+    assert_eq!(choices.len(), 2);
+    assert_eq!(
+        choices[1],
+        json!({"project":"p","expected_instance":"i","step":"select","selected_id":"b","selected_revision":2,"draft_id":"d","revision":7})
+    );
+    app.data["proposal"]["revision"] = json!(8);
+    assert!(picks(&app).is_empty());
+    app.data["proposal"]["status"] = json!("done");
+    app.data["local_answer"]["current"] = Value::Null;
+    assert_eq!(picks(&app).len(), 2);
+    app.data["board"]["instance"] = json!("new");
+    assert!(picks(&app).is_empty());
 }

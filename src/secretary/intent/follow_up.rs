@@ -33,22 +33,6 @@ fn requested(tail: &str) -> bool {
         || (tail.contains('提') && tail.to_ascii_uppercase().contains("PR"))
 }
 
-// A v23 service would otherwise accept the entire utterance as one goal.
-// A transport requirement is consumed before idempotency and never changes
-// the meaning or identity of requests from older clients.
-pub(crate) fn require_support(mut r: Value) -> Value {
-    if r["action"] == "send"
-        && r.get("requires").is_none()
-        && r["text"]
-            .as_str()
-            .and_then(|s| s.trim().split_once(['。', '\n']))
-            .is_some_and(|(_, tail)| requested(tail))
-    {
-        r["requires"] = json!("secretary.followups.v1");
-    }
-    r
-}
-
 pub(super) fn split(text: &str) -> Option<(&str, Option<FollowUp>)> {
     let Some((head, tail)) = text.split_once(['。', '\n']) else {
         return Some((text, None));
