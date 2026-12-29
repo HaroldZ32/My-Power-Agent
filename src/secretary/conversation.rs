@@ -191,6 +191,13 @@ impl ControlPlaneHandle {
         if input.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
+        // Internal check, lookup and finish phases are never client actions.
+        if input["action"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("assist."))
+        {
+            return self.project_assist(input, device).await;
+        }
         if matches!(
             input["action"].as_str(),
             Some("work.preview" | "work.submit")
