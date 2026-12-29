@@ -506,6 +506,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     }
     let mut input = args.clone();
     let mut selected = Value::Null;
+    let mut child_constraints = None;
     if c.tool == "chat_order" && matches!(args["action"].as_str(), Some("create" | "reassign")) {
         let idx = match order::assignment_target(&clean, &name, &uid, &b, &p)? {
             Ok(idx) => idx,
@@ -522,6 +523,13 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
             "version":o.version,"state":o.state,"outcome":o.outcome,"scope":o.scope,
             "acceptance":o.acceptance});
         if args["action"] == "create" {
+            if !applying && route == Route::Manager {
+                let paths = match order::child_paths(&clean, &b, o)? {
+                    Ok(paths) => paths,
+                    Err(need) => return Ok(need),
+                };
+                child_constraints = Some(json!({"write_paths":paths}));
+            }
             for key in ["scope", "acceptance"] {
                 if input.get(key).is_none() {
                     input[key] = selected[key].clone();
@@ -589,6 +597,9 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     } else if kind == "order" {
         context["selected_order"] = selected;
         context["assigned_member"] = input["owner"].clone();
+        if let Some(constraints) = child_constraints {
+            context["constraints"] = constraints;
+        }
         if matches!(args["action"].as_str(), Some("priority" | "move")) {
             match order::preview(&clean, env, prior)? {
                 Preview::Plan(effect) => context["selected_order"] = effect["work_order"].clone(),
@@ -965,8 +976,11 @@ pub(super) fn advance(
     } else {
         "secretary_selection"
     };
-    let receipt = json!({"kind":kind,"project":e["target"]["project"],"instance":e["target"]["instance"],
+    let mut receipt = json!({"kind":kind,"project":e["target"]["project"],"instance":e["target"]["instance"],
         "version":e["target"]["version"],"agent":e["manager"]["agent"],"epoch":e["manager"]["epoch"]});
+    if plan["kind"] == "order" && plan["action"] == "create" {
+        receipt["write_paths"] = plan["subtask"]["write_paths"].clone();
+    }
     register(tx, id, kind, &receipt)?;
     // ordinary() has just validated the new order on the live board in
     // this same transaction. Bind its own review and write to that version.

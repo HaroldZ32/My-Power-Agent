@@ -70,21 +70,8 @@ pub(super) fn bounded_paths(
     if args["work_kind"] == "read_only" || intent::goal_read_only(turn, args) {
         return Ok(None);
     }
-    let item = turn["dispatch_evidence"]
-        .as_str()
-        .or_else(|| turn["prompt"].as_str());
-    let shared = entries(&turn["dispatch_constraints"]["shared_clauses"])
-        .iter()
-        .filter_map(Value::as_str);
-    let corrections = ["text", "change"]
-        .into_iter()
-        .filter_map(|key| turn["continuation"][key].as_str());
     let proposed = runs::grants(args, None).map_err(|_| "invalid_write_paths")?;
-    write_limits::resolve(
-        item.into_iter().chain(shared).chain(corrections),
-        b.dispatch.allowed.as_deref(),
-        &proposed,
-    )
+    turn_paths(turn, b, &proposed)
 }
 
 fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
