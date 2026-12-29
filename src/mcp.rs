@@ -682,6 +682,11 @@ fn tools_for_env(
     verification_run: bool,
 ) -> Vec<Value> {
     let mut available = tools();
+    if matches!(role, Some("leader" | "member")) && !work_run {
+        if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
+            plan["description"]=json!(format!("{} For a dispatched order use start.attempt on plan, wait, submit and delegation. Set parent_version to the current parent order version when creating a child. Respect dispatch_scope.exclude, assignee and local_only. For a writable child publish to the assigned local branch with mpa_git_sync push and include its exact commit on submit.",plan["description"].as_str().unwrap_or_default()));
+        }
+    }
     if let Some(role) = role {
         if matches!(
             role,

@@ -105,4 +105,36 @@ async fn accepted_git_dependency_is_input_but_scope_still_checks_member_history(
             .unwrap(),
         json!(["tests"])
     );
+
+    job["order"] = json!({"write_paths":["."],"dispatch_scope":{"exclude":["future","blocked"]}});
+    let changed = commit("future", "f1");
+    assert_eq!(
+        delivered(&job, &repo, &fast, &changed, "downstream")
+            .await
+            .unwrap_err(),
+        "outside_write_paths"
+    );
+    git(&["mv", "future", "approved"]);
+    git(&["commit", "-qm", "r1"]);
+    let renamed = git(&["rev-parse", "HEAD"]);
+    for baseline in [&fast, &changed] {
+        assert_eq!(
+            delivered(&job, &repo, baseline, &renamed, "downstream")
+                .await
+                .unwrap_err(),
+            "outside_write_paths"
+        );
+    }
+    std::os::unix::fs::symlink("approved", root.join("link")).unwrap();
+    git(&["add", "link"]);
+    git(&["commit", "-qm", "l1"]);
+    git(&["rm", "-q", "link"]);
+    git(&["commit", "-qm", "l2"]);
+    let no_link = git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        delivered(&job, &repo, &renamed, &no_link, "downstream")
+            .await
+            .unwrap_err(),
+        "outside_write_paths"
+    );
 }

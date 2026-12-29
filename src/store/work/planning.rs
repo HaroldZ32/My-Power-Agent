@@ -111,8 +111,11 @@ impl Board {
         let acceptance = field(plan, "acceptance")?;
         let verification = field(plan, "verification")?;
         let paths = runs::grants(plan, None)?;
+        if root.meeting_first || !root.meeting_waits.is_empty() {
+            return conflict("meeting_required");
+        }
+        let paths = execution_scope::planned(root, paths)?;
         permitted(db, p, root, &paths)?;
-        issuance::check_plan(db, p, root, &paths)?;
         if !root.read_only && paths.is_empty() {
             return invalid("missing_planned_paths");
         }
