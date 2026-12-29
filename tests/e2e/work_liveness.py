@@ -1,5 +1,6 @@
 """M77 V20–V22. Real Pi, private daemons and authenticated work checkpoints.
 
+V20 --faults injects recoverable 503s before, during and beyond the old hour boundary.
 The --short path exercises the same protocol without claiming hour-long coverage.
 Only --legacy uses M71's explicit queue switch.
 """
@@ -53,6 +54,8 @@ def start_run(lab, stack, api, legacy=False):
     stack.callback(api.stop.set)
     lab.new_project("a")
     lab.spawn(api.owner)
+    if getattr(api, "renewal_faults", False):
+        lab.spawn("8168")
     lab.write(action="join", agent=api.owner, harness="pi")
     lab.write(action="leader", agent=api.owner)
     lab.profile("reader")
@@ -103,7 +106,7 @@ def local_results(lab, kind, accepted=()):
     return set(page)
 
 
-def long_run(lab, duration, legacy):
+def long_run(lab, duration, legacy, faults=False):
     with ExitStack() as stack:
         api = lab.account(stack, "reader", "8167", "pi")
         api.RequestHandlerClass = RunTools
@@ -112,6 +115,10 @@ def long_run(lab, duration, legacy):
         api.interval = 150 if duration > 3600 else 1
         api.stop, api.received = threading.Event(), threading.Event()
         api.acknowledged = 0
+        if faults:
+            from work_renewal import configure, verify
+            api.renewal_faults = True
+            configure(lab, api, attempt)
         item = start_run(lab, stack, api, legacy)
         start = time.monotonic()
         deadline = start + duration + 90
@@ -159,6 +166,8 @@ def long_run(lab, duration, legacy):
             assert counts["progress"] == api.acknowledged and counts["confirm"] == 1
             assert board["orders"][0]["result"] == "Checked each batch in the isolated reader."
         notices = None if legacy else len(local_results(lab, "root_submitted"))
+        if faults:
+            verify(lab, api, run, item["id"], notices)
         print("AUTONOMY " + json.dumps(dict(user_actions=2 if legacy else 1, notifications=notices,
             model_requests=api.posts, roots=len(board["orders"]), runs=len(runs),
             approvals=approvals, dispatches=dispatches,
@@ -420,7 +429,10 @@ if __name__ == "__main__":
     parser.add_argument("--short", action="store_true", help="V20 protocol smoke only")
     parser.add_argument("--native", action="store_true", help="Linux V20 silent test and cancellation")
     parser.add_argument("--assistant", action="store_true", help="V20 long excerpt helpers and cancellation")
+    parser.add_argument("--faults", action="store_true", help="V20: three recoverable Pi transport faults")
     args = parser.parse_args()
+    if args.faults and (not __debug__ or args.legacy or args.native or args.assistant or args.case != "V20"):
+        parser.error("--faults requires V20 with assertions enabled, optionally --short")
     if args.assistant:
         assert args.case == "V20" and not args.native and not args.legacy
         from work_readers import readers
@@ -431,7 +443,7 @@ if __name__ == "__main__":
         native_test()
     elif args.case == "V20":
         with tempfile.TemporaryDirectory(prefix="v20-") as folder:
-            long_run(Lab(Path(folder)), 3 if args.short else 3660, args.legacy)
+            long_run(Lab(Path(folder)), 3 if args.short else 3660, args.legacy, args.faults)
     else:
         assert not args.legacy and not args.short
         modes = ["stream", "lookup", "exit", "limit"] if args.case == "V21" else ["crash"]
