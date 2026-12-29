@@ -1,4 +1,4 @@
-"""M71 V4. Real Pi and real time, with two private loopback responders.
+"""M77 V21 and M76 V19. Real Pi and real time with two private loopback responders.
 
 Runs in about five minutes. Neither provider returns a final response.
 Only the streaming one sends transient text while the host is still up.
@@ -44,7 +44,7 @@ class Unfinished(Model):
 
 def exercise(stream):
     mode = "stream" if stream else "silent"
-    with tempfile.TemporaryDirectory(prefix="mpa-m71-wait-") as tmp, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix="mpa-silence-") as tmp, ExitStack() as stack:
         lab = Lab(Path(tmp))
         api = setup(lab, stack, None)
         api.RequestHandlerClass = Unfinished
@@ -53,7 +53,7 @@ def exercise(stream):
         stack.callback(api.release.set)
         with Terminal(lab).open("en", 84, 26) as tty:
             start = time.monotonic()
-            send(lab, "Summarize the previous turn without changing anything.")
+            issuing = send(lab, "Summarize the previous turn without changing anything.")
             assert api.accepted.wait(30)
             tty.wait("Slow response", timeout=145, also=("Esc to interrupt",))
             slow = time.monotonic() - start
@@ -61,7 +61,8 @@ def exercise(stream):
             assert 119 <= slow < 150 and live["status"] == "generating"
             assert live["progress"]["version"] == 0 and live["starts"] == api.posts == 1
             print(mode, "slow response at", round(slow, 1), "s", flush=True)
-            tty.wait("provider bill", timeout=215, absent=("still thinking",))
+            tty.wait("Check the original receipt", timeout=215, also=("not resent",),
+                     absent=("still thinking",))
             elapsed = time.monotonic() - start
             api.release.set()
             stopped = turns(lab)["items"][-1]
@@ -72,8 +73,12 @@ def exercise(stream):
             if stream:
                 assert api.frames >= 23
                 assert progress["last_activity_ms"] - progress["dispatch"]["sent_ms"] > 220_000
-        restart(lab, stack, api)
-        assert turns(lab)["items"][-1]["status"] == "interrupted" and api.posts == 1
+        for _ in range(2):
+            restart(lab, stack, api)
+            original, = turns(lab)["items"]
+            assert original["request_id"] == issuing["request_id"] and original["status"] == "interrupted"
+            assert original["starts"] == api.posts == 1 and original.get("source") != "order_result"
+            assert not original["progress"].get("wake") and "still thinking" not in str(original)
         print(mode, "stopped at", round(elapsed, 1), "s,", api.frames, "frames, no replay", flush=True)
 
 

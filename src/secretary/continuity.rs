@@ -31,9 +31,16 @@ impl ControlPlaneHandle {
         let backoff = WatchdogConfig::from_env();
         let mut failures = 0u32;
         while !*stop.borrow() {
-            let delay = match self.secretary_store(json!({"action":"tick"})).await {
+            let delay = match self
+                .secretary_store(json!({"action":"tick","reports":personal::recovery_enabled()}))
+                .await
+            {
                 Ok(next) => {
                     failures = 0;
+                    if next["reports"] == true {
+                        self.event_bus()
+                            .personal_event(json!({"order_results":true,"recover":true}));
+                    }
                     next["next_ms"].as_i64().map(|due| {
                         Duration::from_millis(due.saturating_sub(now_ms()).max(0) as u64)
                     })

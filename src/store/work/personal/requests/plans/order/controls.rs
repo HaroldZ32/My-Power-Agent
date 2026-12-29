@@ -268,7 +268,7 @@ fn order_brief(
     };
     let blockers_count = blockers.len();
     let blockers_preview: Vec<String> = blockers.into_iter().take(16).collect();
-    json!({
+    let mut review = json!({
         "id": o.id,
         "kind": if o.parent.is_some() { "subtask" } else { "goal" },
         "parent": o.parent,
@@ -294,7 +294,11 @@ fn order_brief(
         "artifact_id": o.artifact_id,
         "commit": o.commit,
         "result": o.result.as_deref().map(|s| clean_short_title(s, 240)),
-    })
+    });
+    if let Some(reference) = reports::result_ref(o) {
+        review["result_ref"] = reference;
+    }
+    review
 }
 
 // Resolve the same order for the consultation and the final approval.
