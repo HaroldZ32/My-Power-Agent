@@ -2,6 +2,8 @@
 //! deliverable, nor can it revoke a separate instruction to the first team.
 use super::*;
 
+mod completion_reports;
+
 fn only_delta(text: &str) {
     let mut s = store();
     manager(&mut s, "delta");
