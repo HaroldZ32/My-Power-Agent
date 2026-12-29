@@ -495,10 +495,10 @@ impl Board {
         self.hydrate_legacy_owners(db, project)
     }
 
-    pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
+    pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<Vec<StoreEvent>> {
         let mut board = Self::load(db, p)?;
         if board.orders.is_empty() && !board.enabled {
-            return Ok(());
+            return Ok(vec![]);
         }
         if matches!(p.status.as_str(), "aborted" | "deleted") {
             delivery::invalidate(db, p, None)?;
@@ -512,7 +512,23 @@ impl Board {
             }
         }
         board.version += 1;
-        board.save(db, &p.name)
+        board.save(db, &p.name)?;
+        // Leadership changes may reopen an active round with a new roster.
+        // Keep every notice pending until the outer status transaction commits.
+        Ok(board
+            .meeting_wake
+            .into_iter()
+            .map(|id| Self::inbox_event(p, id))
+            .collect())
+    }
+
+    fn inbox_event(p: &ProjectRecord, id: String) -> StoreEvent {
+        StoreEvent {
+            project_name: p.name.clone(),
+            agent_id: Some(id),
+            kind: "work_inbox".into(),
+            payload: json!({}),
+        }
     }
 
     fn save(&mut self, db: &Connection, project: &str) -> Result<()> {
@@ -663,14 +679,8 @@ impl Board {
             .map(|(_, owner)| owner)
             .chain(self.meeting_wake.iter().cloned())
             .collect();
-        for id in targets {
-            out.events.push(StoreEvent {
-                project_name: p.name.clone(),
-                agent_id: Some(id),
-                kind: "work_inbox".into(),
-                payload: json!({}),
-            });
-        }
+        out.events
+            .extend(targets.into_iter().map(|id| Self::inbox_event(p, id)));
         out
     }
 
