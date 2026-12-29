@@ -122,7 +122,8 @@ pub(in crate::store::work) fn board_changes(
         |r| r.get(0),
     )?;
     let retain = briefing::enabled(db, &uid)?;
-    if !interested && !retain {
+    let results = personal::reports::interested(db, &uid, board)?;
+    if !interested && !retain && !results {
         return Ok(());
     }
     let prior: Option<String> = db
@@ -133,6 +134,9 @@ pub(in crate::store::work) fn board_changes(
         )
         .optional()?;
     let previous = prior.map(decode::<Board>).transpose()?.unwrap_or_default();
+    if results {
+        personal::reports::changes(db, &uid, &previous, board)?;
+    }
     let before: BTreeMap<_, _> = previous.orders.iter().map(|o| (&o.id, o)).collect();
     for o in &board.orders {
         let old = before.get(&o.id);
@@ -148,6 +152,7 @@ pub(in crate::store::work) fn board_changes(
         let kind = match o.state.as_str() {
             "FAILED" => "failed",
             "ACCEPTED" => "accepted",
+            "SUBMITTED" => "submitted",
             "WAITING" => "blocked",
             _ if o.hold || o.approval => "blocked",
             _ => "order",
@@ -318,8 +323,13 @@ pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
         json!({"event_id":r.get::<_,i64>(0)?,"instance":r.get::<_,String>(1)?,"project":r.get::<_,String>(2)?}),
         r.get::<_,String>(3)?,stored_json(r.get(4)?)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut cursor = before;
+    let mut refresh = false;
     for (scope, kind, body) in rows {
-        consume(tx, &scope, &kind, body, now)?;
+        if kind == "order_result_changed" {
+            refresh = true;
+        } else {
+            consume(tx, &scope, &kind, body, now)?;
+        }
         cursor = scope["event_id"].as_i64().unwrap();
     }
     if cursor != before {
@@ -329,7 +339,7 @@ pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
     // Catch up before calculating deadlines. An acceptance may have happened
     // while the daemon was down or while an earlier batch was being processed.
     if latest(tx)? > cursor {
-        return Ok(json!({"next_ms":now,"cursor":cursor}));
+        return Ok(json!({"next_ms":now,"cursor":cursor,"reports":refresh}));
     }
     tx.execute("UPDATE secretary_matters SET state='review',next_action='项目实例已移除，请核对',due_ms=NULL,
             waiting_for=NULL,updated_ms=? WHERE uid IS NOT NULL AND state NOT IN ('done','cancelled')
@@ -340,5 +350,5 @@ pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
     let next:Option<i64>=tx.query_row("SELECT min(due) FROM (
         SELECT min(due_ms) AS due FROM secretary_matters WHERE reminded IS NULL AND state NOT IN ('done','cancelled')
         UNION ALL SELECT min(next_ms) FROM secretary_subscriptions WHERE enabled)",[],|r|r.get(0))?;
-    Ok(json!({"next_ms":next,"cursor":cursor}))
+    Ok(json!({"next_ms":next,"cursor":cursor,"reports":refresh}))
 }

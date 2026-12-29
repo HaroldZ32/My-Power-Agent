@@ -30,7 +30,6 @@ mod permissions;
 
 const AGY_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
-const AGY_PROMPT_TIMEOUT: Duration = Duration::from_secs(3600);
 const AGY_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 static PRIVATE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 const GEMINI_KEY_FILE: &str = "MPA_AGY_GEMINI_KEY_FILE";
@@ -1379,25 +1378,19 @@ impl AgyHost {
 
         let sessions_ref = self.sessions.clone();
         let events = self.events.clone();
-        let pending_ref = pending;
         let meta_dir = self.meta_dir.read().ok().and_then(|g| g.clone());
         let intentional_stop = self.intentional_stop.clone();
 
         let task_sid = session_id.clone();
         let native = self.interactions.clone();
         let jh = tokio::spawn(async move {
-            let outcome = match tokio::time::timeout(AGY_PROMPT_TIMEOUT, rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err(HostError::HostStopped(
+            // The attempt monitor owns progress and cancellation. Session
+            // teardown or EOF resolves any pending transport waiter.
+            let outcome = rx.await.unwrap_or_else(|_| {
+                Err(HostError::HostStopped(
                     "agy acp closed during session/prompt".into(),
-                )),
-                Err(_) => {
-                    pending_ref.lock().await.remove(&req_key);
-                    Err(HostError::Protocol(
-                        "timed out waiting for agy session/prompt".into(),
-                    ))
-                }
-            };
+                ))
+            });
 
             native.close(&task_sid);
             let (output, cancelled_by_host, meta_to_persist) = {
@@ -2541,6 +2534,7 @@ impl HarnessHost for AgyHost {
                     )
                     .await
                 {
+                    self.probe.reject_configuration();
                     self.ext_to_mpa.lock().await.remove(&ext_id);
                     self.active_ext_sessions.lock().await.remove(&ext_id);
                     self.sessions.lock().await.remove(&spec.session_id);

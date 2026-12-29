@@ -147,7 +147,7 @@ pub(super) fn load_recent_observed_orders(
     let current_seq = turn["seq"].as_i64().unwrap_or(i64::MAX);
     let mut stmt = db.prepare(
         "SELECT body FROM personal_turns
-         WHERE identity=?1 AND seq<?2 AND status='done'
+         WHERE identity=?1 AND seq<?2 AND status='done' AND body->>'result_event' IS NULL
          ORDER BY seq DESC LIMIT 6",
     )?;
     let mut rows = stmt.query(params![identity, current_seq])?;

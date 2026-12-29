@@ -32,6 +32,22 @@ fn resume(db: &Connection, request: &Value, decision: Value) -> Value {
     launch(db, "long").unwrap()
 }
 
+fn dispatch_receipt(db: &Connection) -> Value {
+    let turn = receipt(db, "long").unwrap();
+    assert_eq!(turn["status"], "done");
+    assert_eq!(turn["starts"], 1);
+    assert_eq!(turn["continuation"]["confirmed"], true);
+    assert_eq!(turn["progress"]["attempt"], 1);
+    assert_eq!(turn["progress"]["last_kind"], "receipt");
+    assert!(turn["progress"]["wait"].is_null());
+    assert!(turn["progress"]["wake"].is_null());
+    assert_eq!(
+        launch(db, "long").unwrap_err().code(),
+        "personal_turn_inactive"
+    );
+    turn
+}
+
 #[test]
 fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
     let mut s = store();
@@ -72,17 +88,10 @@ fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
     assert_eq!(replay["result"], done["result"]);
     assert!(replay.get("resume").is_none());
     assert_eq!(Board::load(&s.db, &project).unwrap().orders.len(), 1);
-    let next = launch(&s.db, "long").unwrap();
-    assert_eq!(next["continuation"]["confirmed"], true);
-    assert_eq!(
-        next["checked_scopes"].as_array().unwrap().last().unwrap()["call_id"],
-        goal["call_id"]
-    );
-    finish(
-        &s.db,
-        &json!({"request_id":"long","answer":"Report queued."}),
-    )
-    .unwrap();
+    assert!(done["resume"].is_null());
+    let turn = dispatch_receipt(&s.db);
+    let (_, checked) = requests::turn_evidence(&s.db, &turn).unwrap();
+    assert_eq!(checked.last().unwrap()["call_id"], goal["call_id"]);
     begin(&s.db, &message(&s.db, "next")).unwrap();
     let history = launch(&s.db, "next").unwrap()["history"].clone();
     assert_eq!(
@@ -244,6 +253,16 @@ fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
         assert_eq!(b.orders[0].write_paths, ["src"]);
         assert_eq!(b.orders[0].state == "DRAFT", mode == "register");
         let effect: Value=s.db.query_row("SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute'",[],|r|stored_json(r.get(0)?)).unwrap();
+        if mode == "register" {
+            assert_eq!(done["resume"]["status"], "queued");
+            let turn = receipt(&s.db, "long").unwrap();
+            assert_eq!(turn["status"], "queued");
+            assert_eq!(turn["starts"], 1);
+            assert_eq!(turn["continuation"]["confirmed"], true);
+        } else {
+            assert!(done["resume"].is_null(), "{mode} {done}");
+            dispatch_receipt(&s.db);
+        }
         assert_eq!(effect["dispatch"], mode);
         assert_eq!(effect["input"]["planning"], true);
         assert_eq!(effect["input"]["work_kind"], "change");
@@ -379,11 +398,9 @@ fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
             )
             .unwrap();
         assert_eq!(approvals, 0);
-        let next = launch(&s.db, "long").unwrap();
-        assert_eq!(next["continuation"]["confirmed"], true);
-        assert_eq!(next["progress"]["attempt"], 2);
-        assert_eq!(next["progress"]["last_kind"], "receipt");
-        assert!(next["progress"]["wait"].is_null());
+        assert!(result["resume"].is_null());
+        let turn = dispatch_receipt(&s.db);
+        assert_eq!(turn["continuation"]["result"]["goal"], b.orders[0].id);
     }
 }
 
@@ -631,6 +648,34 @@ fn repeated_page(db: &Connection) {
             json!({"view":"history","query":format!("unknown item {n}")}),
         );
         assert_eq!(r["state"], "verified");
+    }
+}
+
+#[test]
+fn v20_independent_failures_after_verified_progress_can_recover_again() {
+    let s = store();
+    let db = &s.db;
+    start(db);
+    for attempt in 1..=4 {
+        dispatch(db, attempt);
+        let evidence = json!({"state":"verified","source":{"view":"progress","instance":"uid"},
+            "orders":[{"id":format!("new-{attempt}"),"state":"ready"}]});
+        let p = progress::observe(db, "long", &evidence).unwrap();
+        assert!(p["recovered_causes"].is_null());
+        assert_eq!(p["stalls"], 0);
+        repeated_page(db);
+        let pause = fail(db, attempt, "secretary_no_progress_loop");
+        assert_eq!(pause["status"], "queued", "{pause}");
+        let due = pause["progress"]["wait"]["check_ms"].as_i64().unwrap();
+        assert_eq!(
+            recovery::tick(db, due).unwrap()["jobs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let fresh = launch(db, "long").unwrap();
+        assert_eq!(fresh["starts"], attempt + 1);
     }
 }
 
@@ -1015,25 +1060,6 @@ fn manager_before_send_and_timeout_reconcile_under_the_original_id() {
     ));
 }
 
-fn register_order(s: &mut Store) -> (Value, Value) {
-    team(s, "delta");
-    let req = tool_request(
-        &s.db,
-        "order-source",
-        "chat_goal",
-        &json!({"action":"create","project":"delta","dispatch":"register",
-        "outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Unit test"}),
-    );
-    let id = req["request"].as_str().unwrap();
-    let r = requests::get(&s.db, id).unwrap();
-    s.secretary(&json!({"action":"personal.decide","id":id,"revision":r["revision"],"review_id":r["review_id"],"decision":"approve"})).unwrap();
-    let applied = s
-        .secretary(&json!({"action":"personal.perform","id":id}))
-        .unwrap()
-        .value;
-    (r["id"].clone(), applied["result"]["goal"].clone())
-}
-
 fn change_order(s: &mut Store, mut action: Value) {
     let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
     action["version"] = json!(Board::load(&s.db, &p).unwrap().version);
@@ -1046,202 +1072,38 @@ fn change_order(s: &mut Store, mut action: Value) {
 }
 
 #[test]
-fn order_events_are_scoped_and_wake_once_across_subscription_and_restart() {
-    for phase in [
-        "before",
-        "teardown",
-        "during",
-        "restart",
-        "cancel",
-        "timeout",
-        "changed_after_timeout",
-        "review",
-        "recreated",
-    ] {
-        let mut s = store();
-        let (id, order) = register_order(&mut s);
-        let mut msg = message(&s.db, "long");
-        msg["text"] = json!("等 delta 工单状态变化后告诉我");
-        if phase == "review" {
-            reviewed_begin(&s.db, &msg).unwrap();
-        } else {
-            begin(&s.db, &msg).unwrap();
-        }
-        launch(&s.db, "long").unwrap();
-        let change = json!({"action":"publish","id":order});
-        if phase == "before" {
-            change_order(&mut s, change.clone());
-        }
-        let args = json!({"action":"status","request":id,"wait_for_change":true});
-        let follow = |db: &Connection| {
-            requests::tool(
-                db,
-                &json!({"request_id":"long","actor":secretary_id(db).unwrap(),
-            "tool":"chat_follow","args":args}),
-            )
-        };
-        if phase == "review" {
-            assert_eq!(follow(&s.db).unwrap_err().code(), "order_wait_unavailable");
-            continue;
-        }
-        let result = follow(&s.db).unwrap();
-        if phase == "before" {
-            assert_eq!(result["state"], "verified");
-            assert_ne!(result["order"]["status"], "DRAFT");
-            continue;
-        }
-        assert_eq!(result["state"], "waiting_for_order", "{result}");
-        assert!(follow(&s.db).is_err());
-        if phase == "teardown" {
-            change_order(&mut s, change.clone());
-        }
-        if phase == "restart" {
-            recovery::recover_pending(&s.db).unwrap();
-        } else {
-            fail(&s.db, 1, "service_interrupted");
-        }
-        let waiting = receipt(&s.db, "long").unwrap();
-        assert_eq!(waiting["status"], "waiting");
-        assert_eq!(waiting["progress"]["wait"]["order"]["order_id"], order);
-        assert_eq!(waiting["starts"], 1);
-        if phase != "teardown" {
-            change_order(
-                &mut s,
-                json!({"action":"create","scope":"other","outcome":"other","acceptance":"other"}),
-            );
-            let batch = recovery::tick(&s.db, now_ms()).unwrap();
-            assert_eq!(batch["jobs"], json!([]));
-            assert_eq!(batch["projects"], json!(["delta"]));
-            let next = recovery::tick(&s.db, batch["next_ms"].as_i64().unwrap()).unwrap();
-            assert_eq!(batch["changed"], false);
-            assert!(next["next_ms"].as_i64() > batch["next_ms"].as_i64());
-            assert_eq!(next["changed"], true);
-            assert_eq!(
-                next["next_ms"],
-                receipt(&s.db, "long").unwrap()["progress"]["wait"]["check_ms"]
-            );
-            assert_eq!(
-                recovery::tick(&s.db, batch["next_ms"].as_i64().unwrap()).unwrap()["changed"],
-                false
-            );
-            assert_eq!(receipt(&s.db, "long").unwrap()["starts"], 1);
-            if phase == "cancel" {
-                finish(
-                    &s.db,
-                    &json!({"action":"personal.interrupt","request_id":"long"}),
-                )
-                .unwrap();
-            }
-            if phase == "timeout" {
-                recovery::tick(&s.db, i64::MAX).unwrap();
-                assert_eq!(
-                    receipt(&s.db, "long").unwrap()["reason"],
-                    "order_wait_timeout"
-                );
-            }
-            if phase == "recreated" {
-                s.db.execute(
-                    "UPDATE project_instances SET uid='different' WHERE project='delta'",
-                    [],
-                )
-                .unwrap();
-            } else {
-                change_order(&mut s, change);
-            }
-            if phase == "changed_after_timeout" {
-                recovery::recover_pending(&s.db).unwrap();
-                let deadline = waiting["progress"]["wait"]["expires_ms"].as_i64().unwrap();
-                let expired = recovery::tick(&s.db, deadline).unwrap();
-                assert_eq!(expired["jobs"], json!([]));
-                let t = receipt(&s.db, "long").unwrap();
-                assert_eq!(t["reason"], "order_wait_timeout");
-                assert_eq!(t["starts"], 1);
-                assert!(t["order_receipt"].is_null());
-            }
-            if phase == "restart" {
-                recovery::recover_pending(&s.db).unwrap();
-            }
-        }
-        let batch = recovery::tick(&s.db, now_ms()).unwrap();
-        assert_eq!(recovery::tick(&s.db, i64::MAX).unwrap()["jobs"], json!([]));
-        let t = receipt(&s.db, "long").unwrap();
-        if matches!(
-            phase,
-            "cancel" | "timeout" | "changed_after_timeout" | "recreated"
-        ) {
-            assert_eq!(t["status"], "interrupted", "{phase}");
-            assert_eq!(batch["jobs"], json!([]));
-        } else {
-            assert_eq!(t["order_receipt"]["order_id"], order);
-            assert_ne!(t["order_receipt"]["status"], "DRAFT");
-            assert_eq!(batch["jobs"].as_array().unwrap().len(), 1);
-            assert_eq!(launch(&s.db, "long").unwrap()["starts"], 2);
-        }
-    }
-}
-
-#[test]
-fn queued_and_backoff_deadlines_survive_restarts_and_precede_launch() {
-    for phase in ["armed", "launch", "backoff", "resume"] {
+fn queued_and_backoff_recover_after_three_days_without_expiring() {
+    for phase in ["queue", "legacy", "backoff"] {
         let s = store();
         let db = &s.db;
         let original = begin(db, &message(db, "long")).unwrap();
-        if phase == "armed" || phase == "launch" {
-            recovery::recover_pending(db).unwrap();
-            let deadline = original["progress"]["wait"]["check_ms"].as_i64().unwrap();
-            if phase == "armed" {
-                recovery::recover_pending(db).unwrap();
-                assert_eq!(recovery::tick(db, deadline).unwrap()["jobs"], json!([]));
-                assert_eq!(
-                    receipt(db, "long").unwrap()["reason"],
-                    "personal_queue_timeout"
-                );
-            } else {
-                assert_eq!(
-                    recovery::tick(db, deadline - 1).unwrap()["jobs"]
-                        .as_array()
-                        .unwrap()
-                        .len(),
-                    1
-                );
-                db.execute(
-                    "UPDATE personal_turns SET body=json_set(body,'$.progress.wait.check_ms',0)
-                    WHERE request_id='long'",
-                    [],
-                )
-                .unwrap();
-                assert_eq!(
-                    launch(db, "long").unwrap_err().code(),
-                    "personal_queue_timeout"
-                );
-            }
-            assert_eq!(
-                receipt(db, "long").unwrap()["starts"].as_u64().unwrap_or(0),
-                0
-            );
-            continue;
+        assert!(original["progress"]["wait"]["check_ms"].is_null());
+        if phase == "legacy" {
+            db.execute(
+                "UPDATE personal_turns SET body=json_set(body,'$.progress.wait.check_ms',0)
+                WHERE request_id='long'",
+                [],
+            )
+            .unwrap();
         }
-        launch(db, "long").unwrap();
-        let scheduled = fail(db, 1, "service_timeout");
-        let since = scheduled["progress"]["wait"]["since_ms"].as_i64().unwrap();
-        let deadline = since + crate::secretary::QUEUE_LIMIT_MS;
-        recovery::recover_pending(db).unwrap();
         if phase == "backoff" {
-            assert_eq!(recovery::tick(db, deadline).unwrap()["jobs"], json!([]));
-            assert_eq!(
-                receipt(db, "long").unwrap()["reason"],
-                "personal_queue_timeout"
-            );
-        } else {
-            let job = recovery::tick(db, deadline - 1).unwrap();
-            assert_eq!(
-                job["jobs"][0]["turn"]["progress"]["wait"]["check_ms"],
-                deadline
-            );
+            launch(db, "long").unwrap();
+            let scheduled = fail(db, 1, "service_timeout");
+            let due = scheduled["progress"]["wait"]["check_ms"].as_i64().unwrap();
+            assert_eq!(recovery::tick(db, due - 1).unwrap()["jobs"], json!([]));
         }
+        recovery::recover_pending(db).unwrap();
+        recovery::recover_pending(db).unwrap();
+        let later = now_ms() + 72 * 3_600_000;
+        let batch = recovery::tick(db, later).unwrap();
+        assert_eq!(batch["jobs"].as_array().unwrap().len(), 1);
+        let turn = &batch["jobs"][0]["turn"];
+        assert_eq!(turn["request_id"], "long");
+        assert!(turn["progress"]["wait"]["check_ms"].is_null());
+        assert_eq!(recovery::tick(db, later).unwrap()["jobs"], json!([]));
         assert_eq!(
-            receipt(db, "long").unwrap()["starts"].as_u64().unwrap_or(0),
-            1
+            launch(db, "long").unwrap()["starts"],
+            if phase == "backoff" { 2 } else { 1 }
         );
     }
 }

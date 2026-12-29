@@ -204,8 +204,8 @@ impl Meet {
                 "暂缓决定并更新问题版本？旧按钮将失效。",
             ),
             _ => tr(
-                "Confirm for this project? Automatic runs may incur charges.",
-                "确认用于当前项目？自动执行可能产生费用。",
+                "Apply this action to the current project meeting?",
+                "确认对当前项目的会议执行此操作？",
             ),
         }
     }
@@ -259,6 +259,13 @@ impl App {
                 );
             }
             if let Meet::Retry(Some(i)) = action {
+                if items(&m["reconciliation"]).contains(&m["failures"][i]["run"]) {
+                    return format!(
+                        "{} · {}",
+                        tr("Verify no effect and retry", "核实未生效后重试"),
+                        text(&m["failures"][i]["agent"])
+                    );
+                }
                 if let Some(a) = m["failures"][i]["agent"].as_str() {
                     return format!("{} · #{}", action.label(), a);
                 }
@@ -286,6 +293,12 @@ impl App {
                 out.push_str(&format!("{value}\n"));
             }
             if let Retry(Some(i)) = action {
+                if items(&m["reconciliation"]).contains(&m["failures"][i]["run"]) {
+                    out.push_str(tr(
+                        "Confirm only if you checked the original receipt and it had no effect.\n",
+                        "确认即表示你已核对原回执并证实请求未生效。无法核实时请取消。\n",
+                    ));
+                }
                 out.push_str(&format!("{}\n", m["failures"][i]));
             }
             out.push_str(&render::card(m));
@@ -343,6 +356,11 @@ impl App {
                 r["run"] = json!(m["failures"][i]["run"]
                     .as_str()
                     .ok_or("stale meeting attempt")?);
+                if items(&m["reconciliation"]).contains(&r["run"]) {
+                    r["no_effect"] = json!(true);
+                    r["note"] =
+                        json!("User verified no prior effect in the meeting recovery review");
+                }
             }
             return Ok(r);
         }

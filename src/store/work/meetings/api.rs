@@ -11,6 +11,8 @@ pub(in crate::store::work) fn hide(board: &mut serde_json::Map<String, Value>) {
     {
         if let Some(fields) = item.as_object_mut() {
             fields.remove("meeting_waits");
+            fields.remove("meeting_proposal");
+            fields.remove("meeting_review");
             fields.remove("decisions");
             if let Some(reasons) = fields.get_mut("blockers").and_then(Value::as_array_mut) {
                 reasons
@@ -118,7 +120,7 @@ impl Meeting {
             .iter()
             .map(|c| json!({"agent":c.agent,"role":c.role}))
             .collect();
-        row["automatic"] = json!(b.automatic);
+        row["project_paused"] = json!(p.status == "paused" || gate.paused());
         row["dispatched"] = json!(gate.meeting(b, &self.goal, self.targets.keys()));
         row["project_status"] = json!(p.status);
         row
@@ -228,27 +230,48 @@ impl Meeting {
         decode(body)
     }
     fn retry(&mut self, db: &Connection, r: &Value) -> Result<()> {
-        if self.terminal()
-            || self.calls >= self.policy.max_calls
-            || self.phase == WaitingUser
-            || self.stopped.as_deref() == Some("discussion_limit")
-        {
+        if let Some(next) = r.get("deadline_ms") {
+            self.deadline_ms = Some(
+                next.as_i64()
+                    .filter(|t| *t > now_ms())
+                    .ok_or_else(|| Error::Request("invalid_meeting_deadline".into()))?,
+            );
+        }
+        if self.terminal() || self.phase == WaitingUser || self.expired() {
             return conflict("meeting_retry_unavailable");
         }
         if let Some(run) = r.get("run").and_then(Value::as_str) {
-            let cell = self
+            let unknown = self.unconfirmed.contains(run);
+            if unknown {
+                let note = field(r, "note")?;
+                if r["no_effect"] != true || note.trim().is_empty() || note.len() > 2048 {
+                    return conflict("meeting_receipt_check_required");
+                }
+                self.event(
+                    db,
+                    "0",
+                    "receipt_checked",
+                    &json!({"run":run,"no_effect":true,"note":note}),
+                )?;
+                self.unconfirmed.remove(run);
+            }
+            if let Some(cell) = self
                 .cells
                 .iter_mut()
                 .find(|c| c.failed.as_deref() == Some(run))
-                .ok_or_else(|| Error::Conflict("stale_meeting_attempt".into()))?;
-            cell.failed = None;
+            {
+                cell.failed = None;
+            } else if !unknown || self.phase != Review {
+                return conflict("stale_meeting_attempt");
+            }
+        } else if !self.unconfirmed.is_empty() {
+            return conflict("meeting_receipt_check_required");
         } else if self.stopped.is_none() {
             return conflict("failed_run_required");
         }
         if self.stopped.is_some() {
             if db.query_row("SELECT EXISTS(SELECT 1 FROM meeting_runs WHERE uid=? AND meeting=? AND receipt IS NULL)",
                 [&self.instance,&self.id],|r|r.get::<_,bool>(0))?{return conflict("meeting_run_closing")}
-            self.deadline_ms = now_ms() + i64::from(self.policy.round_seconds) * 1000;
             self.stopped = None;
         }
         self.event(
@@ -294,14 +317,13 @@ impl Meeting {
             "meeting.resume" => {
                 if !matches!(self.phase, Preparing | Exchange)
                     || self.stopped.is_some()
-                    || self.deadline_ms <= now_ms()
-                    || self.calls >= self.policy.max_calls
+                    || self.expired()
                     || self.cells.iter().any(|c| c.failed.is_some())
                 {
                     return conflict("meeting_resume_unavailable");
                 }
                 // Rechecking availability wakes the existing scheduler. Keep
-                // the admitted callers, deadline, consumed budget and material.
+                // the admitted callers, explicit deadline and material.
                 self.event(db, actor, "runtime_restored", &json!({}))?;
             }
             "meeting.cancel" => {
@@ -327,11 +349,6 @@ impl Meeting {
                 self.close(db, b, "user", &review)?;
             }
             _ => return invalid("invalid_meeting_action"),
-        }
-        if !self.terminal()&&self.phase!=WaitingUser&&self.calls>=self.policy.max_calls&&
-            !db.query_row("SELECT EXISTS(SELECT 1 FROM meeting_runs WHERE uid=? AND meeting=? AND receipt IS NULL)",
-                [&self.instance,&self.id],|row|row.get::<_,bool>(0))?{
-            self.stop(db,"call_limit")?;
         }
         self.save(db)?;
         Ok(result.unwrap_or_else(|| self.card()))
@@ -373,6 +390,41 @@ pub(in crate::store::work) fn request(
         return invalid("caller_identity_forbidden");
     }
     let op = field(r, "action")?;
+    let replay = |key: &str| -> Result<Option<Value>> {
+        let prior = tx.query_row(
+            "SELECT digest,reply FROM meeting_receipts WHERE uid=? AND actor=? AND request_id=?",
+            params![uid, actor, key],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        ).optional()?;
+        if let Some((digest, reply)) = prior {
+            check_request_match(&digest, &sha256_hex(&r.to_string()))?;
+            return decode(reply).map(Some);
+        }
+        Ok(None)
+    };
+    if [
+        "max_rounds",
+        "round_seconds",
+        "max_calls",
+        "timeout_seconds",
+        "technical_meeting",
+        "meeting_technical",
+    ]
+    .iter()
+    .any(|key| r.get(key).is_some() || r["policy"].get(key).is_some())
+    {
+        // New requests cannot amend the old limits. An exact receipt
+        // remains readable by its original authorized caller only.
+        if actor == "0" || matches!(op, "meeting.speak" | "meeting.decide") {
+            if let Some(key) = r["request_id"].as_str() {
+                validate_request_id(key)?;
+                if let Some(reply) = replay(key)? {
+                    return Ok(ControlOutcome::plain(reply));
+                }
+            }
+        }
+        return invalid("retired_meeting_settings_upgrade_client");
+    }
     let meeting = || Meeting::load(tx, &uid, field(r, "meeting_id")?);
     let data = match op {
         "meeting.list" => Some(list(tx, &uid, r, b, p)?),
@@ -396,18 +448,10 @@ pub(in crate::store::work) fn request(
     }
     let key = field(r, "request_id")?;
     validate_request_id(key)?;
-    let digest = sha256_hex(&r.to_string());
-    if let Some((prior, reply)) = tx
-        .query_row(
-            "SELECT digest,reply FROM meeting_receipts WHERE uid=? AND actor=? AND request_id=?",
-            params![uid, actor, key],
-            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
-        )
-        .optional()?
-    {
-        check_request_match(&prior, &digest)?;
-        return Ok(ControlOutcome::plain(decode(reply)?));
+    if let Some(reply) = replay(key)? {
+        return Ok(ControlOutcome::plain(reply));
     }
+    let digest = sha256_hex(&r.to_string());
     if matches!(op, "meeting.open" | "meeting.policy") && r["version"] != b.version {
         return conflict("stale_work_version");
     }
@@ -422,12 +466,11 @@ pub(in crate::store::work) fn request(
             if review["can_open"] != true {
                 return conflict("meeting_participant_unavailable");
             }
-            m.open(tx, b, false)?;
+            m.open(tx, b)?;
             m.card()
         }
         "meeting.policy" => {
-            let policy: Policy = decode(r["policy"].to_string())?;
-            policy.validate()?;
+            let policy = Policy::input(&r["policy"])?;
             tx.execute("INSERT INTO meeting_policy VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET body=excluded.body",
                 params![uid,json!(policy).to_string()])?;
             json!({"policy":policy})

@@ -443,11 +443,46 @@ SPAWN = "给 MPA 项目发个需求，spawn 新 Agent 时可以直接配 Harness
 PROJECT = "My-Power-Agent"
 
 
-def dispatch_replay(lab, baseline=False, prompt=SPAWN):
-    """V01. A changed continuation is still the initial human instruction."""
-    from autonomy_lab import HostTrace
-    first = dict(project=PROJECT, action="create", dispatch="queue", goal="Spawn config",
-                 work_kind="change", write_paths=["src"], **SPEC)
+def replay_lost_dispatch(lab, prompt):
+    """The terminal went away before the Manager replied. Lose the first
+    receipt body after commit, then replay the exact operation on a new host.
+    """
+    from dispatch_replay import read_rows
+    from roadmap_lab import Local
+
+    def completed():
+        return read_rows(lab, """SELECT request_id, status FROM personal_turns
+                         WHERE body->>'source'='local_human_composer' ORDER BY seq""")
+
+    rows = lab.until(completed, lambda rows: rows and rows[0][1] in ("done", "interrupted"), timeout=45)
+    (key, status), = rows
+    assert status == "done"
+    order, = lab.board(PROJECT)["orders"]
+    with closing(Local(str(lab.root / "state/admin.sock"))) as connection:
+        connection.request("POST", "/api/v1/secretary",
+                           json.dumps(dict(action="personal.receipt", request_id=key)),
+                           {"Content-Type": "application/json"})
+        with connection.getresponse() as reply:
+            assert reply.status == 200
+            # Intentionally discard the entire receipt before parsing a byte.
+    retry = dict(action="personal.send", request_id=key, text=prompt, fingerprint="changed-host")
+    replay = lab.api("secretary", **retry)
+    assert replay["replay"] and replay["status"] == "done"
+    assert replay["continuation"]["result"]["goal"] == order["id"]
+    assert replay["starts"] == 1 and not replay["progress"].get("wake")
+    changed = lab.request("secretary", dict(retry, text=prompt + " 另外扩大到 tests 和 docs。"), code=409)
+    assert "request_id_conflict" in str(changed)
+    assert completed() == rows
+
+
+def dispatch_replay(lab, baseline=False, prompt=SPAWN, registration=False):
+    """V01. An ordinary dispatch ends locally. A draft still permits an
+    adversarial continuation on the same human instruction.
+    """
+    from autonomy_lab import Gate, HostTrace
+    ordinary = not (baseline or registration)
+    first = dict(project=PROJECT, action="create", dispatch="register" if registration else "queue",
+                 goal="Spawn config", work_kind="change", write_paths=["src"], **SPEC)
     second = dict(reversed(list(dict(first, goal="Spawn harness selection",
                                      write_paths=["src", "tests", "docs"]).items())))
     prior = []
@@ -475,13 +510,29 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN):
                 level=2, expires_ms=4102444800000, **(dict(advice_calls=4) if baseline else {}))
         manager.advice = dict(SPEC, outcome="Spawn options", scope="src")
         api.script = script
+        if ordinary:
+            gate = Gate(timeout=45)
+            stack.callback(gate.release.set)
+            answer = manager.workflow
+
+            def hold_dispatch(*args):
+                gate.hold()
+                return answer(*args)
+
+            manager.workflow = hold_dispatch
         wire = stack.enter_context(HostTrace(manager))
-        # Drop the model's first reply after the root has committed. A retry
-        # gets a reordered call and a changed title and scope.
-        desk = stack.enter_context(HostTrace(api, drop_reply=None if baseline else 2))
+        # Only a draft can still issue a continuation. Drop that changed
+        # model response and check the original receipt after the retry.
+        desk = stack.enter_context(HostTrace(api, drop_reply=2 if registration else None))
         reviews = []
-        with Terminal(lab).open("zh", 144, 48) as tty:
+        with ExitStack() as terminal:
+            tty = terminal.enter_context(Terminal(lab).open("zh", 144, 48))
             say(tty, prompt)
+            if ordinary:
+                assert gate.entered.wait(35) and not lab.board(PROJECT)["orders"]
+                terminal.close()
+                gate.release.set()
+                replay_lost_dispatch(lab, prompt)
             while True:
                 page = lab.until(lambda: turns(lab), lambda p: p["items"] and (
                     p["items"][-1]["status"] in ("done", "interrupted")
@@ -498,6 +549,13 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN):
             orders = lab.board(PROJECT)["orders"]
             db_path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
             with closing(sqlite3.connect(db_path, uri=True)) as db:
+                # A completed Run disappears from the board's active field.
+                # Count persisted effects, including any very short attempt.
+                runs, = db.execute("SELECT count(*) FROM work_runs").fetchone()
+                notifications, = db.execute("""SELECT count(*) FROM personal_turns
+                                              WHERE body->>'source'='order_result'""").fetchone()
+                if first["dispatch"] in ("queue", "register"):
+                    assert runs == notifications == 0
                 if not baseline:
                     operations = db.execute("""SELECT id FROM chat_requests WHERE turn=?
                                             ORDER BY seq""", (turn["request_id"],)).fetchall()
@@ -509,13 +567,22 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN):
                         assert result["replay"] and result["result"]["goal"] == orders[0]["id"]
                         assert not result.get("resume")
                     assert lab.board(PROJECT)["orders"] == orders
-                    receipt, = db.execute("""SELECT result FROM chat_calls WHERE turn=? AND
-                                            result->>'replay'=1""", (turn["request_id"],)).fetchone()
-                    receipt = json.loads(receipt)
-                    assert receipt["result"]["goal"] == orders[0]["id"]
-                    assert receipt["scope_changes"]["write_paths"] == dict(
-                        original=["src"], ignored=["src", "tests", "docs"])
-                    assert any(event == "dropped" for event, *_ in desk.events())
+                    receipts = db.execute("""SELECT result FROM chat_calls WHERE turn=? AND
+                                             result->>'replay'=1""", (turn["request_id"],)).fetchall()
+                    if registration:
+                        (receipt,), = receipts
+                        receipt = json.loads(receipt)
+                        assert receipt["result"]["goal"] == orders[0]["id"]
+                        assert receipt["scope_changes"]["write_paths"] == dict(
+                            original=["src"], ignored=["src", "tests", "docs"])
+                        assert any(event == "dropped" for event, *_ in desk.events())
+                        assert orders[0]["state"] == "DRAFT"
+                    else:
+                        assert not receipts and not prior and desk.posts == 1 and turn["starts"] == 1
+                        assert orders[0]["state"] != "DRAFT"
+                    approvals, = db.execute("""SELECT count(*) FROM chat_requests WHERE turn=? AND
+                                             decision->>'decision'='approve'""", (turn["request_id"],)).fetchone()
+                    assert approvals == 0
                 ledger = db.execute("""SELECT r.revision, r.body->>'$.effect.action', r.state,
                                       r.decision->>'decision', r.receipt->>'$.result.goal'
                                       FROM chat_requests r WHERE r.turn=? ORDER BY r.seq""",
@@ -531,7 +598,7 @@ def dispatch_replay(lab, baseline=False, prompt=SPAWN):
                               orders=[(o["id"], o["write_paths"]) for o in orders]), flush=True)
             print("AUTONOMY " + json.dumps(dict(user_actions=1+len(reviews),
                   model_requests=manager.posts+api.posts, dispatches=manager.checked,
-                  approvals=len(reviews), roots=len(orders), runs=sum(o.get("run") is not None for o in orders))),
+                  approvals=len(reviews), roots=len(orders), runs=runs, notifications=notifications)),
                   flush=True)
             assert turn["status"] == "done" and not page["pending"]
             assert wire.accepted == manager.checked == dict(steps)["manager_sent"] == len(orders) == (2 if baseline else 1)
@@ -548,12 +615,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--case", choices=["V01", "V02", "V03"])
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--registration", action="store_true",
+                        help="V01 control using the same request with a resumable draft")
     args = parser.parse_args()
+    if args.registration and (args.case != "V01" or args.baseline):
+        parser.error("--registration applies only to candidate V01")
     if args.case:
         with tempfile.TemporaryDirectory(prefix="mpa-replay-") as home:
             lab = Lab(Path(home))
             if args.case == "V01":
-                dispatch_replay(lab, args.baseline)
+                dispatch_replay(lab, args.baseline, registration=args.registration)
             else:
                 assert not args.baseline
                 from dispatch_replay import device_races, independent_goals

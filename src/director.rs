@@ -3,10 +3,30 @@
 use crate::control_plane::{ControlError, ControlPlaneHandle};
 use crate::store::WorkCommand;
 use serde_json::{json, Value};
-use std::{process::Stdio, time::Duration};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use std::process::Stdio;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 use tokio::sync::watch;
+
+// The legacy Codex CLI is read-only, ephemeral and tool-free. Cancellation
+// must also stop any launcher children which inherited its pipes.
+struct Proposal(Child);
+
+impl Drop for Proposal {
+    fn drop(&mut self) {
+        if let Some(group) = self
+            .0
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|id| *id > 1)
+        {
+            // SAFETY: process_group(0) gave this unreaped child its own group.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 impl ControlPlaneHandle {
     async fn director_call(
@@ -91,7 +111,23 @@ impl ControlPlaneHandle {
             .join(if manager { "manager" } else { "secretary" });
         crate::memory::config::ensure_private_dir(&cwd)
             .map_err(|e| ControlError::Internal(e.to_string()))?;
-        let reply = tokio::time::timeout(Duration::from_secs(120), async {
+        let probe = || async {
+            // The first phase is a read-only lookup. An appointment change,
+            // rejected device or a prior receipt invalidates this proposal.
+            let current = self
+                .director_call(request.clone(), None, device.clone())
+                .await?;
+            if current.get("context").is_none()
+                || current["instance"] != context["instance"]
+                || current["author"] != context["author"]
+                || (manager && current["epoch"] != context["epoch"])
+                || (!manager && current["context"]["version"] != context["context"]["version"])
+            {
+                return Err(ControlError::Conflict("stale_proposal".into()));
+            }
+            Ok(())
+        };
+        let turn = async {
             let mut cmd =
                 Command::new(std::env::var_os("MPA_CODEX_BIN").unwrap_or_else(|| "codex".into()));
             cmd.args([
@@ -114,6 +150,7 @@ impl ControlPlaneHandle {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .kill_on_drop(true);
             for key in [
                 "AGENT_CHANNEL_TOKEN",
@@ -125,21 +162,29 @@ impl ControlPlaneHandle {
             ] {
                 cmd.env_remove(key);
             }
-            let mut child = cmd.spawn()?;
-            let mut input = child.stdin.take().unwrap();
-            input.write_all(prompt.to_string().as_bytes()).await?;
-            drop(input);
-            let out = child.wait_with_output().await?;
-            if !out.status.success() || out.stdout.len() > 32768 {
+            let mut process = Proposal(cmd.spawn()?);
+            let mut input = process.0.stdin.take().unwrap();
+            let mut stdout = process.0.stdout.take().unwrap().take(32769);
+            let mut output = Vec::new();
+            tokio::try_join!(
+                async {
+                    input.write_all(prompt.to_string().as_bytes()).await?;
+                    drop(input);
+                    Ok(())
+                },
+                stdout.read_to_end(&mut output)
+            )?;
+            if output.len() > 32768 || !process.0.wait().await?.success() {
                 return Err(std::io::Error::other(
                     "director process failed or response too large",
                 ));
             }
-            serde_json::from_slice::<Value>(&out.stdout).map_err(std::io::Error::other)
-        })
-        .await
-        .map_err(|_| ControlError::Internal("director_timeout".into()))?
-        .map_err(|e| ControlError::Internal(format!("director: {e}")))?;
+            serde_json::from_slice::<Value>(&output).map_err(std::io::Error::other)
+        };
+        let reply = tokio::select! {
+            result = turn => result.map_err(|e| ControlError::Internal(format!("director: {e}")))?,
+            reason = crate::secretary::Services::proposal_stall(probe) => return Err(reason),
+        };
         context["version"] = context["context"]["version"].clone();
         context["reply"] = reply;
         self.director_call(request, Some(context), device).await

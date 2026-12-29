@@ -362,9 +362,14 @@ struct Named {
     start: usize,
 }
 
-fn listed(evidence: &str) -> Option<Vec<&str>> {
-    let (heading, body) = evidence.split_once([':', '：'])?;
-    let heading = intent::split_quoted_spans(heading).0.to_lowercase();
+struct Listing<'a> {
+    heading: &'a str,
+    items: Vec<&'a str>,
+}
+
+fn listed(evidence: &str) -> Option<Listing<'_>> {
+    let (original, body) = evidence.split_once([':', '：'])?;
+    let heading = intent::split_quoted_spans(original).0.to_lowercase();
     if !separate(&heading)
         || !any(
             &heading,
@@ -390,7 +395,10 @@ fn listed(evidence: &str) -> Option<Vec<&str>> {
         && items
             .iter()
             .all(|v| !intent::split_quoted_spans(v).0.trim().is_empty()))
-    .then_some(items)
+    .then_some(Listing {
+        heading: original,
+        items,
+    })
 }
 
 fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
@@ -433,7 +441,14 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 .iter()
                 .any(|ending| previous.ends_with(ending));
         let shared = named.iter().filter(|p| p.start == current.start).count() > 1;
-        let entries = (!shared).then(|| listed(evidence)).flatten();
+        let listing = (!shared).then(|| listed(evidence)).flatten();
+        // A heading applies to every deliverable in this list, while a
+        // reservation in one entry belongs to that item alone.
+        let (first_all, decision_all) = listing
+            .as_ref()
+            .map(|v| intent::meeting_limits(v.heading))
+            .unwrap_or_default();
+        let entries = listing.map(|v| v.items);
         let count = if shared {
             1
         } else {
@@ -450,6 +465,12 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 "hold":intent::turn_holds_execution(&part) || global_hold,
                 "direct_to_leader":global_direct || direct_to_leader(&instruction),
                 "read_only":intent::investigation::read_only(&part) || global_read_only});
+            let (first, decision) = intent::meeting_limits(evidence);
+            let decision = decision || decision_all;
+            if first || first_all || decision {
+                constraints["meeting_first"] = json!(true);
+                constraints["meeting_decision"] = json!(decision);
+            }
             if slot > 0 && linked {
                 constraints["after"] = json!(slot - 1);
             }
@@ -611,6 +632,49 @@ mod tests {
     }
 
     #[test]
+    fn v13_meeting_constraints_stay_on_the_original_dispatch_item() {
+        let text = "A 先开会，产品方向由我决定；B 不用先开会";
+        let items = parts(
+            text,
+            &[
+                Named {
+                    project: "a".into(),
+                    uid: "a-id".into(),
+                    start: 0,
+                },
+                Named {
+                    project: "b".into(),
+                    uid: "b-id".into(),
+                    start: text.find('B').unwrap(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].constraints["meeting_first"], true);
+        assert_eq!(items[0].constraints["meeting_decision"], true);
+        assert!(items[1].constraints["meeting_first"].is_null());
+        assert!(items[1].constraints["meeting_decision"].is_null());
+    }
+
+    #[test]
+    fn v13_meeting_instruction_in_a_heading_is_shared_but_entry_reservations_are_local() {
+        let items = parts(
+            "请给 a 项目派单，先开会再分别完成这两项任务：调查登录失败原因，最终方向由本人决定；排查输入校验问题",
+            &[Named {
+                project: "a".into(),
+                uid: "a-id".into(),
+                start: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.constraints["meeting_first"] == true));
+        assert_eq!(items[0].constraints["meeting_decision"], true);
+        assert_eq!(items[1].constraints["meeting_decision"], false);
+    }
+
+    #[test]
     fn acceptance_steps_do_not_multiply_deliverables() {
         for text in [
             "请实现并测试这个功能",
@@ -623,7 +687,7 @@ mod tests {
             assert_eq!(variants(text), 1, "{text}");
         }
         assert_eq!(
-            listed("请分别做这些目标：导出；导入").unwrap(),
+            listed("请分别做这些目标：导出；导入").unwrap().items,
             ["导出", "导入"]
         );
         assert!(listed("验收条件：开发；测试").is_none());

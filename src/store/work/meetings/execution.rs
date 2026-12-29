@@ -49,10 +49,9 @@ pub(in crate::store::work) fn candidate(
     for id in open_ids(db, &uid)? {
         let m = Meeting::load(db, &uid, &id)?;
         if !gate.meeting(b, &m.goal, m.targets.keys())
-            || m.calls >= m.policy.max_calls
             || m.phase == WaitingUser
             || m.stopped.is_some()
-            || m.deadline_ms <= now_ms()
+            || m.expired()
             || !m.valid_authority(db, b)?
             || !m.targets_match(b)
             || b.orders
@@ -66,6 +65,12 @@ pub(in crate::store::work) fn candidate(
                             stage: &'static str,
                             role: &str|
          -> Result<()> {
+            if m.recovery_due
+                .get(&format!("{cell}/{stage}"))
+                .is_some_and(|t| *t > now_ms())
+            {
+                return Ok(());
+            }
             let busy: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
                         OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)
@@ -124,10 +129,10 @@ pub(in crate::store::work) fn candidate(
             }
             Review => {
                 consider(
-                    &m.leader,
+                    m.chair(),
                     &format!("MC-{id}-{}-review-{}", m.round, m.material),
                     "review",
-                    "leader",
+                    m.chair_role(),
                 )?;
             }
             _ => {}
@@ -141,7 +146,7 @@ impl Meeting {
         let mut brief = json!({"meeting_id":self.id,"round":self.round,"cell":task.cell,
             "stage":task.stage,"agent":task.owner,"role":task.role,"topic":self.topic,
             "question":self.question,"focus":self.focus,"focus_agent":self.focus_agent,
-            "material":self.material,"limits":self.policy,"calls":self.calls});
+            "material":self.material,"decision_owner":self.chair(),"deadline_ms":self.deadline_ms});
         if task.stage != "ready" {
             brief["requirements"] = json!(self.targets);
             brief["previous"] = json!(self.evidence(db, &self.previous_sources)?);
@@ -152,7 +157,7 @@ impl Meeting {
         }
         if task.stage == "review" {
             brief["draft"] = json!(self.draft);
-            brief["technical_delegation"] = json!(!self.reserved);
+            brief["requires_user_decision"] = json!(self.question.required);
         }
         Ok(brief)
     }
@@ -225,9 +230,13 @@ impl Meeting {
                         label(reply, key, 1024)?;
                     }
                 }
-                if flag(reply, "reserved")? {
-                    self.reserved = true;
-                    self.question.required = true;
+                // A member can raise a risk for the chair to review. Only
+                // the user reserves a decision, or the chair asks for it with
+                // alternatives and the impact of changing the agreed goal.
+                if flag(reply, "reserved")?
+                    && (!reply["question"].is_string() || !reply["impact"].is_string())
+                {
+                    return invalid("meeting_risk_requires_impact");
                 }
                 let seq = self.event(
                     db,
@@ -238,18 +247,8 @@ impl Meeting {
                 self.cells[index].opinion = Some(seq);
                 if self.cells.iter().all(|c| c.opinion.is_some()) {
                     self.phase = Review;
-                    if self.calls >= self.policy.max_calls
-                        || available(db, self, b, &secretary_id(db)?, "secretary")?.is_none()
-                    {
-                        self.summarize(
-                            db,
-                            None,
-                            if self.calls >= self.policy.max_calls {
-                                "call_limit"
-                            } else {
-                                "secretary_unavailable"
-                            },
-                        )?;
+                    if available(db, self, b, &secretary_id(db)?, "secretary")?.is_none() {
+                        self.summarize(db, None, "secretary_unavailable")?;
                     }
                 }
             } else {
@@ -272,16 +271,11 @@ pub(in crate::store::work) fn claim(
     if !gate.meeting(b, &m.goal, m.targets.keys()) {
         return Ok(ControlOutcome::plain(Value::Null));
     }
-    if !m.valid_authority(db, b)? || !m.targets_match(b) || m.deadline_ms <= now_ms() {
+    if !m.valid_authority(db, b)? || !m.targets_match(b) || m.expired() {
         return conflict("meeting_changed");
     }
     if t.stage == "summary" && t.runtime.is_none() {
         m.summarize(db, None, "secretary_unavailable")?;
-        m.save(db)?;
-        return Ok(super::notify(&p.name, json!({"meeting_updated":true})));
-    }
-    if m.calls >= m.policy.max_calls {
-        m.stop(db, "call_limit")?;
         m.save(db)?;
         return Ok(super::notify(&p.name, json!({"meeting_updated":true})));
     }
@@ -291,11 +285,9 @@ pub(in crate::store::work) fn claim(
         .ok_or_else(|| Error::Conflict("meeting_host_unavailable".into()))?;
     seat.available(db)?;
     let run = mint_random_hex(16)?;
-    m.calls += 1;
     let brief = m.brief(db, &t)?;
     let job = json!({"run":run,"owner":t.owner,"order_id":t.cell,"project":p.name,
-        "instance":uid,"seat":seat,"service_version":version,"meeting":brief,"deadline_ms":m.deadline_ms,
-        "timeout_seconds":m.policy.timeout_seconds});
+        "instance":uid,"seat":seat,"service_version":version,"meeting":brief,"deadline_ms":m.deadline_ms});
     db.execute(
         "INSERT INTO work_runs(id,project,owner,order_id,started_ms) VALUES(?,?,?,?,?)",
         params![run, p.name, t.owner, t.cell, now_ms()],
@@ -350,7 +342,7 @@ pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Optio
         matches!(p.status.as_str(), "active" | "paused")
             && !m.terminal()
             && m.round == t.round
-            && m.deadline_ms > now_ms()
+            && !m.expired()
             && m.valid_authority(db, &b)?
             && m.targets_match(&b)
             && (!matches!(t.stage.as_str(), "summary" | "review") || t.material == m.material),
@@ -390,6 +382,55 @@ pub(in crate::store::work) fn stage(
     Ok(Some(ControlOutcome::plain(json!({"run":run}))))
 }
 
+// Only claims carrying the send protocol can prove that a lack of
+// sent_ms means "not sent". Older clients had no such intent marker.
+fn recover_attempt(
+    db: &Connection,
+    m: &mut Meeting,
+    t: &Attempt,
+    run: &str,
+    reply: &Value,
+    error: &str,
+) -> Result<Value> {
+    let interrupted = reply["error"].is_string();
+    let unsent = interrupted
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_environments WHERE run=? AND
+            claim->>'$.meeting.send_protocol'=1 AND host->>'sent_ms' IS NULL AND session IS NULL)",
+            [run],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let key = format!("{}/{}", t.cell, t.stage);
+    if unsent && !m.recovery_due.contains_key(&key) {
+        let due = now_ms() + 1_000;
+        m.recovery_due.insert(key, due);
+        let retry = json!({"state":"retrying","reason":"meeting_not_sent","run":run,"stage":t.stage,"retry_ms":due});
+        m.event(db, &t.owner, "retry_scheduled", &retry)?;
+        return Ok(retry);
+    }
+    let reason = if unsent {
+        "participant_unavailable"
+    } else if interrupted {
+        m.unconfirmed.insert(run.into());
+        "meeting_receipt_check_required"
+    } else {
+        error
+    };
+    if let Some(cell) = m.cells.iter_mut().find(|c| c.id == t.cell) {
+        cell.failed = Some(run.into());
+    }
+    m.event(
+        db,
+        &t.owner,
+        "failed",
+        &json!({"run":run,"stage":t.stage,"reason":reason}),
+    )?;
+    if t.stage == "review" {
+        m.stop(db, reason)?;
+    }
+    Ok(json!({"state":"failed","reason":reason}))
+}
+
 pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Option<ControlOutcome>> {
     let Some(t) = attempt(db, run)? else {
         return Ok(None);
@@ -418,8 +459,8 @@ pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Optio
     {
         reconcile(db, &p, &mut b)?;
         json!({"state":"stale"})
-    } else if m.deadline_ms <= now_ms() {
-        m.stop(db, "round_timeout")?;
+    } else if m.expired() {
+        m.stop(db, "user_deadline")?;
         m.save(db)?;
         json!({"state":"timed_out"})
     } else {
@@ -429,6 +470,7 @@ pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Optio
         let result = next.accept(db, &mut board, run, &t, &reply);
         let receipt = match result {
             Ok(receipt) => {
+                next.recovery_due.remove(&format!("{}/{}", t.cell, t.stage));
                 m = next;
                 b = board;
                 receipt
@@ -436,32 +478,10 @@ pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Optio
             Err(e @ Error::Storage(_)) => return Err(e),
             Err(err) => {
                 db.execute_batch("ROLLBACK TO meeting_reply")?;
-                let reason = if reply["error"].is_string() {
-                    "meeting_attempt_interrupted"
-                } else {
-                    err.code()
-                };
-                if let Some(cell) = m.cells.iter_mut().find(|c| c.id == t.cell) {
-                    cell.failed = Some(run.into());
-                }
-                m.event(
-                    db,
-                    &t.owner,
-                    "failed",
-                    &json!({"run":run,"stage":t.stage,"reason":reason}),
-                )?;
-                if t.stage == "review" {
-                    m.stop(db, reason)?;
-                }
-                json!({"state":"failed","reason":reason})
+                recover_attempt(db, &mut m, &t, run, &reply, err.code())?
             }
         };
         db.execute_batch("RELEASE meeting_reply")?;
-        if !m.terminal() && m.phase!=WaitingUser && m.calls>=m.policy.max_calls &&
-            !db.query_row("SELECT EXISTS(SELECT 1 FROM meeting_runs WHERE uid=? AND meeting=? AND run!=? AND receipt IS NULL)",
-                params![m.instance,m.id,run],|r|r.get::<_,bool>(0))?{
-            m.stop(db,"call_limit")?;
-        }
         m.save(db)?;
         receipt
     };
@@ -515,8 +535,24 @@ pub(in crate::store::work) fn expire(db: &mut Connection) -> Result<ControlOutco
         let mut updated = reconcile(&tx, &p, &mut b)?;
         for id in open_ids(&tx, &uid)? {
             let mut m = Meeting::load(&tx, &uid, &id)?;
-            if m.phase != WaitingUser && m.stopped.is_none() && m.deadline_ms <= now {
-                m.stop(&tx, "round_timeout")?;
+            let mut woke = false;
+            for at in m
+                .recovery_due
+                .values_mut()
+                .filter(|at| **at > 0 && **at <= now)
+            {
+                *at = 0;
+                woke = true;
+            }
+            if woke {
+                m.save(&tx)?;
+                updated = true;
+            }
+            if m.phase != WaitingUser
+                && m.stopped.is_none()
+                && m.deadline_ms.is_some_and(|t| t <= now)
+            {
+                m.stop(&tx, "user_deadline")?;
                 m.save(&tx)?;
                 updated = true;
             }
@@ -550,7 +586,16 @@ pub(in crate::store::work) fn recover(db: &mut Connection) -> Result<()> {
             "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL",
             params![json!({"error":"interrupted"}).to_string(), run],
         )?;
-        finish(&tx, &run)?;
+        // Group ownership survives a restart. Return this staged Run to the
+        // scheduler until all members of its previous writer group are gone.
+        let draining: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_environments WHERE run=? AND host->>'_group'>1)",
+            [&run],
+            |r| r.get(0),
+        )?;
+        if !draining {
+            finish(&tx, &run)?;
+        }
     }
     tx.commit()?;
     Ok(())

@@ -35,7 +35,7 @@ pub(super) fn enqueue(
         WHERE w.id=? AND w.ended_ms IS NOT NULL AND e.claim->>'meeting' IS NULL)",[run],|r|r.get(0))?;
     let private = matches!(
         reply["action"].as_str(),
-        Some("meeting.open" | "staffing.request")
+        Some("meeting.open" | "meeting.propose" | "staffing.request")
     ) || reply["actions"]
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v["action"] == "meeting.open"));
@@ -266,7 +266,13 @@ pub(super) fn assistant(
             return conflict("assistant_scope_changed");
         }
         let allowed = admission::Gate::load(db, &p.name, b)?.order(b, o);
-        if allowed && r["answer"].is_string() {
+        if let Some(answer) = r["answer"]
+            .as_str()
+            .filter(|s| allowed && !s.trim().is_empty())
+        {
+            // Only a verified newly returned finding is useful to the parent.
+            // A fresh ticket, a request replay or an interrupted answer is not.
+            liveness::checkpoint(db, run, answer)?;
             receipt["status"] = json!("completed");
             scope["answer"] = r["answer"].clone();
         } else {

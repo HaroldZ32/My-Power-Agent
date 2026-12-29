@@ -14,7 +14,11 @@ pub(super) fn options(r: &Value) -> Result<Vec<String>> {
             .as_str()
             .filter(|v| !v.trim().is_empty() && v.len() <= 768 && !v.chars().any(char::is_control))
             .ok_or_else(|| Error::Request("invalid_meeting_options".into()))?;
-        if out.contains(&s.to_owned()) {
+        let s = s.trim();
+        if out
+            .iter()
+            .any(|prior: &String| prior.eq_ignore_ascii_case(s))
+        {
             return invalid("duplicate_option");
         }
         out.push(s.to_owned());
@@ -122,7 +126,7 @@ impl Meeting {
                     "review_meeting_question",
                 )?;
             } else {
-                self.matter(db, seq, "review", Some(&self.leader), "leader_review")?;
+                self.matter(db, seq, "review", Some(self.chair()), self.next_step())?;
             }
         }
         Ok(())
@@ -139,7 +143,6 @@ impl Meeting {
         self.material += 1;
         self.review = None;
         if matches!(self.phase, WaitingUser | Finalizing) {
-            self.deadline_ms = now_ms() + i64::from(self.policy.round_seconds) * 1000;
             self.phase = Review;
         }
     }
@@ -155,9 +158,6 @@ impl Meeting {
                 .filter(|k| matches!(*k, "comment" | "clarify" | "defer" | "round"))
                 .ok_or_else(|| Error::Request("invalid_meeting_message".into()))?,
         };
-        if self.inputs.len() >= 128 {
-            return conflict("meeting_messages_full");
-        }
         let text = label(r, "text", 2048)?;
         if kind == "defer" && (!self.question.required || self.question.decision.is_some()) {
             return conflict("no_open_question");
@@ -171,6 +171,12 @@ impl Meeting {
         let source = self.event(db, actor, kind, &json!({"message_id":seq,"message":row}))?;
         self.inputs.push(source);
         self.changed_material();
+        if matches!(kind, "comment" | "clarify")
+            && self.stopped.as_deref() == Some("no_new_material")
+            && self.new_material(db, false)?
+        {
+            self.stopped = None;
+        }
         match kind {
             "defer" => {
                 if self.phase == Review && self.draft.is_some() {
@@ -232,13 +238,8 @@ impl Meeting {
         answer["source"] = json!(event);
         self.inputs.push(event);
         self.question.decision = Some(answer.clone());
-        if self.stopped.as_deref() == Some("discussion_limit") {
-            self.stopped = None;
-        }
         self.changed_material();
-        // Waiting for the user does not consume the next review's time.
-        self.deadline_ms = now_ms() + i64::from(self.policy.round_seconds) * 1000;
-        self.matter(db, seq, "review", Some(&self.leader), "leader_review")?;
+        self.matter(db, seq, "review", Some(self.chair()), self.next_step())?;
         Ok(answer)
     }
 

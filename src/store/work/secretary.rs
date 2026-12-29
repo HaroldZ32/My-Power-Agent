@@ -112,6 +112,15 @@ pub(in crate::store) fn initialize_secretary(
     conversation::initialize(db)
 }
 
+pub(in crate::store::work) fn report_access(
+    db: &Connection,
+    project: &str,
+    uid: &str,
+) -> Result<bool> {
+    let service = Service::load(db)?;
+    Ok(service.policy.roots.contains_key(project) && service.bindings["instances"][project] == uid)
+}
+
 struct Service {
     id: String,
     version: i64,
@@ -977,7 +986,15 @@ impl Store {
             }
             "configure" => service.configure(tx, req)?,
             "profile" | "access" | "timezone" => service.update_settings(tx, req)?,
-            "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
+            "tick" => {
+                let now = req["now_ms"].as_i64().unwrap_or_else(now_ms);
+                let mut batch = events::tick(tx, now)?;
+                if personal::reports::consume(tx, req["reports"] == true)? {
+                    batch["reports"] = json!(true);
+                    batch["next_ms"] = json!(now);
+                }
+                batch
+            }
             "track" | "revise" | "cancel" | "finish" | "subscribe" | "chat" | "remember" => {
                 continuity::request(tx, req, &service.id)?
             }

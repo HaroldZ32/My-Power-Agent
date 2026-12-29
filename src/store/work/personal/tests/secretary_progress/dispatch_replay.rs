@@ -120,7 +120,7 @@ fn transaction_failure_then_lost_reply_and_late_approval_keep_one_receipt() {
 }
 
 #[test]
-fn continuation_cannot_expand_scope_or_change_route_after_commit() {
+fn registration_continuation_cannot_expand_scope_or_change_route_after_commit() {
     let mut s = store();
     manager(&mut s, "My-Power-Agent");
     let text =
@@ -129,9 +129,12 @@ fn continuation_cannot_expand_scope_or_change_route_after_commit() {
         &mut s,
         text,
         json!({"action":"create","project":"My-Power-Agent",
-        "dispatch":"queue","work_kind":"change","write_paths":["src"]}),
+        "dispatch":"register","work_kind":"change","write_paths":["src"]}),
     );
+    // Only a registration keeps the issuing turn open after creation.
+    // The replay must not promote that draft or change its trusted scope.
     let id = done["result"]["goal"].as_str().unwrap();
+    assert_eq!(current(&s, "My-Power-Agent").orders[0].state, "DRAFT");
     director::replace_appointment(&s.db, None, &json!({})).unwrap();
     launch(&s.db, "long").unwrap();
     let replay = call(
@@ -153,6 +156,7 @@ fn continuation_cannot_expand_scope_or_change_route_after_commit() {
     );
     assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 2);
     assert_eq!(current(&s, "My-Power-Agent").orders.len(), 1);
+    assert_eq!(current(&s, "My-Power-Agent").orders[0].state, "DRAFT");
     let mut retry = message(&s.db, "long");
     retry["text"] = json!(text);
     retry["fingerprint"] = json!("a-new-model");
@@ -609,6 +613,42 @@ fn shared_brief_requires_dispatch_permission_in_both_projects() {
             assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_actions"), 0);
         }
     }
+}
+
+#[test]
+fn v02_executable_items_resume_only_until_the_last_independent_dispatch() {
+    let mut s = store();
+    manager(&mut s, "delta");
+    ask(
+        &s.db,
+        "long",
+        "请给 delta 项目下单，交办两项同名独立成果，分别交给甲乙两组各做一版。",
+    );
+    let args = |item| json!({"action":"create","project":"delta","dispatch":"queue","item":item});
+    let first = next(&mut s, "long", args(1));
+    assert_eq!(first["result"]["item"], 1, "{first}");
+    assert_eq!(first["result"]["items"], 2);
+    assert_eq!(receipt(&s.db, "long").unwrap()["status"], "queued");
+    launch(&s.db, "long").unwrap();
+    let last = next(&mut s, "long", args(2));
+    assert_eq!(last["result"]["item"], 2, "{last}");
+    assert_ne!(last["result"]["goal"], first["result"]["goal"]);
+    assert!(last["resume"].is_null());
+    recovery::recover_pending(&s.db).unwrap();
+    let turn = receipt(&s.db, "long").unwrap();
+    assert_eq!(turn["status"], "done");
+    assert_eq!(turn["starts"], 2);
+    assert!(launch(&s.db, "long").is_err());
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
+        ),
+        2
+    );
+    let b = current(&s, "delta");
+    assert!(b.orders.iter().all(|o| o.state == "READY"));
 }
 
 #[test]

@@ -1,11 +1,13 @@
 pub mod agy;
 pub mod codex;
+mod commands;
 pub(crate) mod discovery;
 pub mod dsh;
 pub mod environment;
 pub mod exec;
 pub mod git;
 pub mod host;
+pub(crate) mod liveness;
 pub mod pi;
 pub mod sources;
 pub mod subagent;

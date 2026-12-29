@@ -981,8 +981,34 @@ impl ExecManager {
         agent_id: &str,
         subagent_id: Option<&str>,
     ) -> Option<i64> {
+        self.active_output(agent_id, subagent_id).map(|v| v.0)
+    }
+
+    pub(super) fn active_groups(&self, agent: &str, session: Option<&str>) -> Vec<u32> {
         let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut latest: Option<i64> = None;
+        jobs.values()
+            .filter_map(|job| {
+                if job.owner_agent_id.as_deref() != Some(agent)
+                    || session.is_some() && job.subagent_id.as_deref() != session
+                {
+                    return None;
+                }
+                let rt = job.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                if rt.state.is_terminal() || rt.pgid <= 1 {
+                    return None;
+                }
+                u32::try_from(rt.pgid).ok()
+            })
+            .collect()
+    }
+
+    pub(super) fn active_output(
+        &self,
+        agent_id: &str,
+        subagent_id: Option<&str>,
+    ) -> Option<(i64, Option<String>)> {
+        let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest: Option<(i64, Option<String>)> = None;
         for job in jobs.values() {
             if job.owner_agent_id.as_deref() != Some(agent_id) {
                 continue;
@@ -993,8 +1019,26 @@ impl ExecManager {
                 }
             }
             let rt = job.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            if !rt.state.is_terminal() {
-                latest = Some(latest.map_or(rt.last_output_ms, |prev| prev.max(rt.last_output_ms)));
+            if !rt.state.is_terminal()
+                && latest
+                    .as_ref()
+                    .is_none_or(|(at, _)| rt.last_output_ms > *at)
+            {
+                // A changing byte count can be a progress spinner. Compare
+                // the last visible line, only keeping its digest.
+                let mut line = rt
+                    .buf
+                    .iter()
+                    .rev()
+                    .copied()
+                    .skip_while(u8::is_ascii_whitespace)
+                    .take_while(|b| !matches!(b, b'\n' | b'\r'))
+                    .take(512)
+                    .collect::<Vec<_>>();
+                line.reverse();
+                let key = (!line.is_empty())
+                    .then(|| crate::store::sha256_hex(&String::from_utf8_lossy(&line)));
+                latest = Some((rt.last_output_ms, key));
             }
         }
         latest

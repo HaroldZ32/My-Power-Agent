@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -132,6 +133,9 @@ class Model(BaseHTTPRequestHandler):
             search = search and not requested
             if server.kind == "agy":
                 requested = bool(names) and b"whoami" in raw and b"call_mcp_tool" in raw
+                if requested and hasattr(server, "meeting"):
+                    model = re.search(r"/models/(gemini-[a-z0-9.-]+):", urlsplit(self.path).path)
+                    server.meeting_wire.append((model and model.group(1), wire_level(server.kind, request)))
             patch_exposed = False
             if hasattr(server, "meeting") and requested:
                 assert not any(word in raw for word in (b"project_kb_search", b"project_snapshot",
@@ -337,7 +341,17 @@ def check_effort(api, row):
     assert row["claim"]["requested_model"] == expected["model"]
     session = row["session"]
     if "effort" not in expected:
-        assert session["model"] == expected["model"]
+        if (api.kind == "agy" and expected["model"] == "gemini-3.1-pro-low"
+                and hasattr(api, "meeting_wire") and session["model"] is None):
+            # AGY 1.6.4 can acknowledge set_model without echoing the model.
+            # Keep the report unverified. Separately check the exact model
+            # endpoint and native variant on every real meeting request.
+            assert session["effort_status"] == "unverified" and session["effort"] is None
+            assert session["sent_effort"] == "low", session.get("sent_effort")
+            assert len(api.meeting_wire) >= api.checked > 0
+            assert set(api.meeting_wire) == {("gemini-3.1-pro-preview", 1024)}
+        else:
+            assert session["model"] == expected["model"]
         return
     assert row["claim"]["requested_effort"] == api.level
     check_wire(api)
@@ -637,6 +651,7 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
         api.barrier = threading.Barrier(1)
         api.sent, api.release, api.interrupt = threading.Event(), threading.Event(), False
         api.marker, api.denied = source / "meeting-denied", set()
+        api.meeting_wire = []
         call("mpa_agent", "spawn", "--name", f"Test{api.owner}", "--id", api.owner)
         info = dict(action="create", version=i, request_id=f"profile-{i}", name="same",
                     profile_id=f"src-{i}", source_ref=refs[i], **configuration(api))
@@ -645,9 +660,9 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
               profile_id=saved["profile_id"], revision=saved["revision"])
     write(0, action="leader", agent=endpoints[0].owner)
     goal = write(0, action="create", outcome="Limit logins", scope="threshold", hold=True,
-                 acceptance="Five failures since success")
+                 dispatch_intent="hold", acceptance="Five failures since success")
     instance = board(0)["instance"]
-    spec = dict(goal=goal["id"], question="How long?", options=["10 min", "30 min"],
+    spec = dict(goal=goal["id"], kind="reserved", question="How long?", options=["10 min", "30 min"],
                 topic="Lock duration", impact="Changes the unlock test")
     preview = work(0, action="meeting.preview", expected_instance=instance, **spec)
     meeting = write(0, action="meeting.open", preview=preview["preview"], **spec)
@@ -685,7 +700,8 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
 
     for api in endpoints:
         api.meeting = reply
-    write(0, action="automatic", on=True)
+    assert detail()["ready"] == 0 and not detail()["active"]
+    write(0, action="release", id=goal["id"])
     card = wait(lambda m: m["phase"] == "WAITING_USER")
     assert card["ready"] == card["opinions"] == 2 and card["draft"]["needs_verification"]
     rows = work(0, action="run.history", expected_instance=instance)["items"]
@@ -698,6 +714,7 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
     if kind == "agy":
         assert all(api.denied == {"write_file", "run_command"} and not api.marker.exists() for api in endpoints)
         print("AGY policy blocked file writes and commands", flush=True)
+        print("AGY meeting request models and variant settings", [sorted(set(a.meeting_wire), key=repr) for a in endpoints], flush=True)
     for row in rows:
         i = int(row["owner"]) - 8310
         assert row["claim"]["source_ref"] == refs[i] and row["claim"]["input"] is None

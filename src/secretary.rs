@@ -23,7 +23,6 @@ pub(crate) use service::Services;
 /// Shared by the service deadline and the home screen's local countdown.
 pub const PROBE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
 pub const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
-pub(crate) const QUEUE_LIMIT_MS: i64 = 540_000;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,

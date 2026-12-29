@@ -1,109 +1,127 @@
-"""M71 · upgrade a real v0.7.1 appointment, exhausted advice and open review."""
+"""V25. Upgrade unchanged v0.7.1 or M71 data without replaying prior work."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 
-from manager_handoff import initial, MANAGER
-from matter_recovery import DATE, USER, send, wait
+from autonomy_legacy import LegacyLab, capture, verify_restore
+from matter_recovery import send, wait
 from model_handover import doctor
-from personal_tools import turns
-from roadmap_lab import BINS, nonce
-from workbench_upgrade import UpgradeLab, readonly, writer
+from personal_tools import model_input, turns
+from roadmap_lab import BINS
+from workbench_upgrade import readonly, writer
 
 
-class MatterLab(UpgradeLab):
-    def serve(self, bins=None):
-        return super().serve(bins or self.bins)
+def saved(db):
+    """Fields that the candidate must preserve even after replacing old grants."""
+    return dict(
+        decisions=db.execute("SELECT id,state,revision,body->>'review_id' FROM chat_requests "
+                             "WHERE state IN ('cancelled','denied','pending') ORDER BY seq").fetchall(),
+        legacy=db.execute("SELECT turns,started FROM chat_budgets ORDER BY seq").fetchall(),
+        roots=db.execute("SELECT b.project,o.value->>'id',o.value->>'state' FROM work_boards b, "
+                         "json_each(b.body,'$.orders') o ORDER BY b.project,o.key").fetchall(),
+    )
 
-    def spawn(self, agent, bins=None):
-        return super().spawn(agent, bins or self.bins)
+
+def unchanged(db, expected):
+    assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert saved(db) == expected
+    for table in ("work_runs", "direct_reply_scopes", "dispatch_attempts"):
+        assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), table
+    assert db.execute("SELECT count(*) FROM order_events WHERE kind GLOB 'root_*'").fetchone() == (0,)
+
+
+def migrate(lab, box, ctx):
+    # Hold the real writer lock. The failed attempt must leave the original
+    # mailbox readable by its writer and the same migration must be retryable.
+    with closing(sqlite3.connect(box)) as locked:
+        locked.execute("BEGIN IMMEDIATE")
+        error = lab.invoke("agent-channel", "storage-migrate", fail=True, timeout=25)
+        assert b"locked" in error.lower(), error[:180]
+        locked.rollback()
+    assert writer(box) == ctx["writer"]
+    first = lab.cli("agent-channel", "storage-migrate")
+    second = lab.cli("agent-channel", "storage-migrate")
+    assert first["writable"] and first["counts"] == second["counts"]
+    assert not lab.cli("agent-channel", "storage-check", bins=ctx["bins"])["writable"]
+    for cmd in ("storage-migrate", "serve"):
+        lab.invoke("agent-channel", cmd, bins=ctx["bins"], fail=True, timeout=12)
 
 
 def exercise(lab, old, stack):
-    lab.select(old)
-    assert lab.invoke("mpa", "--version").strip() == b"mpa 0.7.1"
-    original = lab.home / "legacy"
-    lab.roots(original)
-    manager, api = initial(lab, stack)
-    lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
-            level=2, expires_ms=4102444800000, advice_calls=1)
-    page = turns(lab)
-    lab.api("secretary", action="personal.budget", request_id=nonce(),
-            to=page["peer"]["address"], expected=page["budget"], turns=6)
-    api.number, api.tool = 1, "chat_goal"
-    api.params = dict(project="a", action="create", dispatch="register", **DATE)
-    manager.advice = DATE
-    send(lab, USER)
-    # v0.7.1 pays for advice but still requires a separate goal approval.
-    page = lab.until(lambda: turns(lab), lambda p: p["pending"] and p["pending"][0]["state"] == "pending"
-                     and p["pending"][0]["effect"]["action"] != "consult_manager", timeout=30)
-    plan, = page["pending"]
-    assert manager.checked == 1 and not lab.board()["orders"]
-    lab.api("secretary", action="personal.decide", id=plan["id"], revision=plan["revision"],
-            review_id=plan["review_id"], decision="approve")
-    done = wait(lab, "done")
-    assert done["business"]["confirmed"] and manager.checked == 1
-    policy = lab.api("director", action="manager")["policy"]
-    assert policy["advice_calls"] == policy["advice_used"] == 1
-    assert "advice_per_matter" not in policy
-    for index in (2, 3):
-        api.params["outcome"] = f"Deadline {index}"
-        send(lab, f"再给 a 工程登记第 {index} 个目标。")
-        wait(lab, "waiting")
-        request, = turns(lab)["pending"]
-        if index == 2:
-            lab.api("secretary", action="personal.decide", id=request["id"],
-                    revision=request["revision"], decision="cancel")
-            cancelled = wait(lab, "interrupted")
-            assert cancelled["reason"] == "cancelled"
-    prior = turns(lab)
-    assert prior["budget"]["started"] == 4 and manager.checked == 1
-    before = api.posts
-    pause = doctor(lab, "--pause")["maintenance"]
-    assert api.process.wait(timeout=25) == 0
-    bundle = lab.home / "backup"
-    digest = doctor(lab, "--backup", bundle)["sha256"]
-    doctor(lab, "--resume", pause["id"])
-    assert writer(original / "state/mailbox.sqlite3") == 54
+    ctx = capture(lab, old, stack)
+    original = lab.root
+    box = original / "state/mailbox.sqlite3"
+    desk, manager = lab.apis["desk"], lab.apis["director"]
+    counts = desk.posts, manager.posts
+    assert manager.checked == 1
+    with readonly(box) as db:
+        expected = saved(db)
+        assert expected["legacy"][-1][0] == 0
+        assert dict((k, state) for k, state, *_ in expected["decisions"]) == ctx["decisions"]
+        pending, = [(k, review) for k, state, _, review in expected["decisions"] if state == "pending"]
+        policy = json.loads(db.execute("SELECT policy FROM director_manager").fetchone()[0])
+        assert policy["advice_calls"] == policy["advice_used"] == 1
+    doctor(lab, "--resume", ctx["pause"])
+    verify_restore(lab, ctx)
     lab.select(BINS)
-    lab.roots(lab.home / "check")
+    lab.roots(lab.home / "check-upgrade")
     dest = lab.home / "isolated"
-    assert doctor(lab, "--verify-backup", bundle, "--digest", digest)["verified"]
-    result = doctor(lab, "--restore", bundle, "--into", dest, "--digest", digest)
-    assert result["phase"] == "isolated"
+    assert doctor(lab, "--verify-backup", ctx["bundle"], "--digest", ctx["digest"])["verified"]
+    restore = ("--restore", ctx["bundle"], "--into", dest, "--digest", ctx["digest"])
+    result = doctor(lab, *restore)
+    assert result["phase"] == "isolated" and doctor(lab, *restore) == result
     restored = dest / "copy/state/mailbox.sqlite3"
     assert writer(restored) == 57
     with readonly(restored) as db:
-        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        saved, = db.execute("SELECT policy FROM director_manager").fetchone()
-        assert json.loads(saved)["advice_used"] == 1
-        assert db.execute("SELECT COUNT(*) FROM chat_progress_facts").fetchone() == (0,)
-        assert db.execute("SELECT turns, started FROM chat_budgets").fetchone() == (6, 4)
-        assert db.execute("SELECT COUNT(*) FROM direct_reply_scopes").fetchone() == (0,)
-        assert db.execute("SELECT state FROM chat_requests WHERE id=?", (request["id"],)).fetchone() == ("pending",)
+        unchanged(db, expected)
     lab.roots(original)
-    migration = lab.cli("agent-channel", "storage-migrate")
-    assert migration["writable"] and migration["counts"]["chat_progress_facts"] == 0
-    assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    migrate(lab, box, ctx)
+    assert writer(box) == writer(restored)
     for _ in range(2):
         with lab.serve():
-            current = turns(lab)
-            held, = current["pending"]
-            assert held["id"] == request["id"] and held["review_id"] == request["review_id"]
-            assert "budget" not in current
-            assert lab.api("director", action="manager")["policy"] == policy
-            assert [t["status"] for t in current["items"]] == ["done", "interrupted", "waiting"]
-            assert all("progress" not in t for t in current["items"])
-            assert len(lab.board()["orders"]) == 1 and api.posts == before and manager.checked == 1
-    print("V6/V8 v0.7.1 writer 54 → 57, restore and two starts, same open review, cancellation,"
-          " one draft, advice 1/1, historical setting archived, replays=0")
+            page = turns(lab)
+            held, = page["pending"]
+            assert (held["id"], held["review_id"]) == pending
+            assert "budget" not in page
+            assert not any(t.get("source") == "order_result" for t in page["items"])
+            assert [t.get("reason") for t in page["items"][-3:]] == ["cancelled", "denied", None]
+            if ctx["waiting"]:
+                old_wait = lab.api("secretary", action="personal.receipt", request_id=ctx["waiting"])
+                assert old_wait["status"] == "interrupted" and old_wait["starts"] == 1
+                assert old_wait["reason"] == "review_required_after_upgrade"
+                assert not old_wait["progress"].get("wake") and not old_wait["progress"].get("wait")
+            assert lab.board("paused")["status"] == "paused"
+            assert (desk.posts, manager.posts) == counts and manager.checked == 1
+            with readonly(box) as db:
+                unchanged(db, expected)
+                assert db.execute("SELECT count(*) FROM personal_turns WHERE status "
+                                  "IN ('queued','generating')").fetchone() == (0,)
+
+    def answer(_, messages, names):
+        assert model_input(messages)["user"] == question
+        return "FRESH-ANSWER"
+
+    # The old exhausted setting is retained only as historical evidence.
+    question = "请只回复一句收到，不要变更工程。"
+    desk.script = answer
+    with lab.serve():
+        fresh = send(lab, question)
+        done = wait(lab, "done")
+        assert done["request_id"] == fresh["request_id"] and done["answer"] == "FRESH-ANSWER"
+        assert (desk.posts, manager.posts) == (counts[0] + 1, counts[1])
+        with readonly(box) as db:
+            unchanged(db, expected)
+    print("V25 upgraded writer", ctx["writer"], "to", writer(box),
+          "with old writer rejection, interrupted migration and isolated rollback.",
+          "Open review retained, no replay, no unsolicited reports, one new private reply.")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="m71-upgrade-") as home, ExitStack() as stack:
-        exercise(MatterLab(Path(home)), args.legacy_bin_dir.resolve(), stack)
+    with tempfile.TemporaryDirectory(prefix="mpa-order-upgrade-") as home, ExitStack() as stack:
+        exercise(LegacyLab(Path(home)), args.legacy_bin_dir.resolve(), stack)

@@ -77,7 +77,8 @@ class Lane:
 def meetings(lane):
     lane.start()
     lab, uid = lane.lab, lane.uid
-    goal = lab.write(action="create", outcome="Login", scope="Account", acceptance="Verify lockout")["id"]
+    goal = lab.write(action="create", outcome="Login", scope="Account", acceptance="Verify lockout",
+                     dispatch_intent="hold")["id"]
     lane.terminal()
 
     def read(op, **args):
@@ -97,7 +98,8 @@ def meetings(lane):
         if op == "policy":
             manual = dict(policy=dict(policy, **args))
         elif op == "open":
-            manual.update(goal=goal)
+            manual.update(goal=goal, kind="reserved")
+            chat["reserve_decision"] = True
             manual["preview"] = read("preview", **manual)["preview"]
         else:
             chat["meeting"] = mid
@@ -138,7 +140,7 @@ def meetings(lane):
             lane.check(op, rec["policy"])
             return
         card = current(mid)
-        assert card["goal"] == goal and card["policy"] == policy and not card["calls"]
+        assert card["goal"] == goal and card["policy"] == policy and "calls" not in card
         q = card["question"]
         if lane.home:
             assert rec["meeting_revision"] == card["revision"] and rec["question_revision"] == q["revision"]
@@ -157,12 +159,13 @@ def meetings(lane):
             assert [q["text"], q["options"], q["impact"]] == [args[k] for k in ("question", "options", "impact")]
         order, = lab.board()["orders"]
         lane.check(op, (fields(card, "topic", "phase", "revision", "leader", "display_names", "waiting_for",
-                               "participants", "calls", "next", "cancelled_for"),
+                               "participants", "next", "cancelled_for"),
                         fields(q, "revision", "text", "impact", "options"), (q["decision"] or {}).get("selection"),
                         [x["kind"] for x in events(lab, card)], order["state"], mid in order.get("meeting_waits", [])))
         return mid
 
-    step("policy", "把 a 的会议上限改为 4 轮、36 次调用", max_rounds=4, max_calls=36)
+    step("policy", "暂停 a 的新会议", enabled=False)
+    step("policy", "恢复 a 的新会议", enabled=True)
     mid = step("open", "为 a 登录任务开会讨论试错次数，我来拍板。", topic="Login contract",
                question="Attempts?", impact="Lockout", options=["Three", "Five"])
     assert set(current(mid)["display_names"]) == {LEAD, DEV}
@@ -201,7 +204,7 @@ def meetings(lane):
 def messages(lane):
     lane.start()
     lab = lane.lab
-    lab.write(action="create", outcome="Login", scope="Account", acceptance="Check")
+    lab.write(action="create", dispatch_intent="hold", outcome="Login", scope="Account", acceptance="Check")
     board = lab.board()
     order, = board["orders"]
     ref = dict(project="a", instance=lane.uid, order_id=order["id"], version=order["version"])
@@ -484,7 +487,7 @@ def briefing(lane):
         session = nonce() + nonce()
         secretary("presence.open", session=session, client="terminal")
         secretary("presence.close", session=session)
-    lab.write(action="create", outcome="Check login", scope="Login", acceptance="Test")
+    lab.write(action="create", dispatch_intent="hold", outcome="Check login", scope="Login", acceptance="Test")
     board = lab.board()
     order, = board["orders"]
     time.sleep(13)

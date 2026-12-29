@@ -10,6 +10,7 @@ mod orders;
 pub(super) mod profile;
 mod progress;
 mod recovery;
+pub(super) mod reports;
 pub(super) use recovery::recover_pending;
 mod requests;
 pub(super) use intent::{workbench_constraints, workbench_instruction};
@@ -55,12 +56,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
     requests::recover(db, false)?;
-    db.execute(
-        "UPDATE personal_turns SET status='interrupted',updated_ms=?,
-        body=json_set(json_remove(body,'$.progress.wake'),'$.reason','order_wait_disabled')
-        WHERE status='waiting' AND body->>'$.progress.wake'='order'",
-        [now_ms()],
-    )?;
+    orders::retire_legacy(db)?;
     // With recovery disabled, manual review must remain reachable.
     db.execute(
         "UPDATE personal_turns SET body=json_remove(body,'$.progress.wake')
@@ -209,6 +205,9 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         Err(e) => view["unavailable"] = json!(e.code()),
     }
     requests::page(db, &mut view)?;
+    for item in view["items"].as_array_mut().into_iter().flatten() {
+        reports::display(db, item)?;
+    }
     Ok(view)
 }
 
@@ -317,7 +316,12 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         if reply["to"]["identity"] != current.address.identity {
             return conflict("receipt_recipient_changed");
         }
-        if reply["text"] != req["text"] || reply["to"] != json!(current.address) {
+        // A result is a system receipt. An empty composer submission with
+        // its public ID cannot serve as a replay of an old private answer.
+        if reply["result_event"].is_number()
+            || reply["text"] != req["text"]
+            || reply["to"] != json!(current.address)
+        {
             return conflict("request_id_conflict");
         }
         reply["replay"] = json!(true);
@@ -362,9 +366,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         body["leader_appointment"] = json!(board.appointments.get(&contact.address.id));
         body["dispatch_role"] = json!("leader");
     }
-    if selected["origin"] == "secretary" {
-        body["progress"] = progress::initial(time);
-    }
+    body["progress"] = progress::initial(time);
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
          VALUES(?,?,?,'queued',?,?,?) ON CONFLICT DO NOTHING",
@@ -386,13 +388,10 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
 fn current(db: &Connection, turn: &Value) -> Result<()> {
     let contact = peer(db, turn)?;
     requests::check_session(db, turn)?;
-    requests::check_continuation(db, turn)?;
-    if let Some(o) = turn.get("order_receipt") {
-        if turn["business_reads"] != true {
-            return conflict("order_wait_unavailable");
-        }
-        requests::project_ref(db, field(o, "project")?, field(o, "instance")?)?;
+    if turn["result_event"].is_number() {
+        reports::validate(db, turn)?;
     }
+    requests::check_continuation(db, turn)?;
     let office = director::appointment(db)?;
     if (office["agent"] == contact.address.id) != (turn["manager"] == true)
         || turn
@@ -951,7 +950,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
     let mut stmt = db.prepare(
         "SELECT request_id,status,body FROM personal_turns
          WHERE identity=? AND seq<? AND status IN ('done','interrupted')
-         ORDER BY seq DESC LIMIT 24",
+           AND body->>'result_event' IS NULL ORDER BY seq DESC LIMIT 24",
     )?;
     let mut rows = stmt.query(params![
         turn["to"]["identity"].as_str(),
@@ -1119,17 +1118,18 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     }
     let mut turn = receipt(db, key)?;
     current(db, &turn)?;
-    if progress::queue_expired(&turn["progress"]["wait"], now_ms()) {
-        return conflict("personal_queue_timeout");
-    }
     if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
     turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
     turn["status"] = json!("generating");
+    progress::launched(db, &mut turn)?;
     if turn["model"]["origin"] == "secretary" {
-        progress::launched(db, &mut turn)?;
+        if turn["result_event"].is_number() {
+            turn["order_report"] = reports::validate(db, &turn)?;
+            return Ok(turn);
+        }
         let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
         if turn["starts"] == 1 {
             turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;
@@ -1150,7 +1150,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
         // thread. Explicit local notes and unsubmitted drafts cannot enter it.
-        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' ORDER BY seq DESC LIMIT 12")?;
+        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' AND body->>'result_event' IS NULL ORDER BY seq DESC LIMIT 12")?;
         let mut rows = stmt.query(params![
             turn["to"]["identity"].as_str(),
             turn["seq"].as_i64()
@@ -1192,9 +1192,6 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
     if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {
-        if turn["progress"]["wait"]["kind"] == "order" {
-            return recovery::report(db, key, "cancelled");
-        }
         let id = field(&turn, "waiting")?;
         let request = requests::get(db, id)?;
         if request["state"] == "executing" && request["effect"]["action"] == "consult_manager" {
@@ -1209,6 +1206,9 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         }
     }
     if !matches!(turn["status"].as_str(), Some("queued" | "generating")) {
+        // A late interrupt reads the same receipt as personal.receipt.
+        let mut turn = turn;
+        reports::display(db, &mut turn)?;
         return Ok(turn);
     }
     // Ignore stale or duplicate callbacks from an earlier launch attempt or round.
@@ -1228,12 +1228,8 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         db.execute("UPDATE personal_turns SET body=json_set(body,'$.cancelling',json('true')) WHERE request_id=?",[key])?;
         return receipt(db, key);
     }
-    if req["action"] == "personal.finish"
-        && req["recovery"] == true
-        && turn["cancelling"] != true
-        && turn["progress"]["wait"]["kind"] == "order"
-    {
-        return orders::park(db, &turn);
+    if turn["result_event"].is_number() {
+        return reports::finish(db, &turn, req);
     }
     if let Some(id) = turn["waiting"].as_str() {
         let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred'))",[id],|r|r.get(0))?;
@@ -1403,9 +1399,10 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.finish" => finish(tx, req),
         "personal.receipt" => {
             models::check_fields(req, &["action", "request_id"])?;
-            let turn = receipt(tx, field(req, "request_id")?)?;
-            peer(tx, &turn)?;
-            Ok(turn)
+            let mut item = receipt(tx, field(req, "request_id")?)?;
+            peer(tx, &item)?;
+            reports::display(tx, &mut item)?;
+            Ok(item)
         }
         _ => invalid("invalid_personal_request"),
     }
@@ -1417,6 +1414,7 @@ mod tests {
     use super::*;
     mod action_matrix;
     mod briefing_tests;
+    mod order_reports;
     mod reply_scope;
     mod secretary_progress;
 
@@ -1870,7 +1868,7 @@ mod tests {
             &mut store,
             json!({"action":"create","scope":"client","acceptance":"two trials","outcome":"Choose cache policy"}),
         );
-        let mut spec = json!({"action":"meeting.preview","topic":"Cache","goal":goal["id"],"impact":"Response time","question":"Days?","options":["One","Two"]});
+        let mut spec = json!({"action":"meeting.preview","kind":"reserved","topic":"Cache","goal":goal["id"],"impact":"Response time","question":"Days?","options":["One","Two"]});
         let pre = work(&mut store, spec.clone());
         spec["preview"] = pre["preview"].clone();
         spec["action"] = json!("meeting.open");
@@ -9519,23 +9517,8 @@ mod tests {
         assert_eq!(b_rev.orders[b_rev.index(&sub1_id).unwrap()].state, "READY");
         assert_eq!(b_rev.orders[b_rev.index(&sub2_id).unwrap()].state, "READY");
 
-        // Standalone `technical_meeting` revision on root goal applies `technical_meeting = true`!
-        assert!(!b_rev.orders[b_rev.index(&root_id).unwrap()].technical_meeting);
-        let rev_tm = run_order_plan(
-            db,
-            "c5-rev-tm-only",
-            "开启 ROOT-MAIN 的技术会议委托标志",
-            json!({
-                "action": "revise",
-                "project": "alpha",
-                "order": root_id,
-                "technical_meeting": true
-            }),
-        );
-        assert_eq!(rev_tm["state"], "done");
-        let b_tm = Board::load(db, &p_alpha).unwrap();
-        assert!(b_tm.orders[b_tm.index(&root_id).unwrap()].technical_meeting);
-        // Repeating the identical `technical_meeting: true` revision now fails with `no_order_fields_changed`.
+        // A retired approval cannot be issued through the personal tool.
+        assert!(!b_rev.orders[b_rev.index(&root_id).unwrap()].meeting_decision);
         let mut t_tm_dup = message(db, "c5-rev-tm-dup");
         t_tm_dup["text"] = json!("再次设置相同的 technical_meeting");
         begin(db, &t_tm_dup).unwrap();
@@ -9553,7 +9536,7 @@ mod tests {
             )
             .unwrap_err()
             .code(),
-            "no_order_fields_changed"
+            "invalid_model_setting"
         );
         finish(
             db,
@@ -15851,11 +15834,7 @@ mod tests {
         assert_eq!(proj_msg_rec["completed"][0]["recipient"], "7504");
 
         // 3. `chat_meeting` (`O36` & `O37`): policy, open, retry, resume, cancel -> seat leave -> reopen, stale takeover after amend, takeover!
-        open_turn(
-            &s.db,
-            "e4-mtg-policy",
-            "把 alpha 的会议策略改成最多 4 轮、上限 40 次调用",
-        );
+        open_turn(&s.db, "e4-mtg-policy", "暂停 alpha 新会议");
         let pol_plan = requests::tool(
             &s.db,
             &json!({
@@ -15863,7 +15842,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "policy", "project": "alpha", "max_rounds": 4, "max_calls": 40},
+                "args": {"action": "policy", "project": "alpha", "enabled": false},
                 "platform": platform
             }),
         )
@@ -15871,11 +15850,10 @@ mod tests {
         assert_eq!(pol_plan["state"], "waiting");
         let pol_req_id = pol_plan["request"].as_str().unwrap().to_owned();
         let pol_rec = approve_and_perform(&mut s, "e4-mtg-policy", &pol_req_id, 1);
-        assert_eq!(pol_rec["result"]["policy"]["max_rounds"], 4);
-        assert_eq!(pol_rec["result"]["policy"]["max_calls"], 40);
+        assert_eq!(pol_rec["result"]["policy"], json!({"enabled":false}));
 
         // Unchanged policy returns `meeting_policy_unchanged`:
-        open_turn(&s.db, "e4-mtg-pol-same", "把 alpha 会议轮数设为 4");
+        open_turn(&s.db, "e4-mtg-pol-same", "暂停 alpha 新会议");
         let pol_same = requests::tool(
             &s.db,
             &json!({
@@ -15883,7 +15861,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "policy", "project": "alpha", "max_rounds": 4},
+                "args": {"action": "policy", "project": "alpha", "enabled": false},
                 "platform": platform
             }),
         )
@@ -15895,6 +15873,19 @@ mod tests {
             &json!({"request_id": "e4-mtg-pol-same", "attempt": 1, "answer": "policy unchanged"}),
         )
         .unwrap();
+
+        open_turn(&s.db, "e4-enable", "允许 alpha 新会议");
+        let enable = requests::tool(
+            &s.db,
+            &json!({"request_id":"e4-enable","actor":actor,"attempt":1,"tool":"chat_meeting",
+            "args":{"action":"policy","project":"alpha","enabled":true},"platform":platform}),
+        )
+        .unwrap();
+        assert_eq!(
+            approve_and_perform(&mut s, "e4-enable", enable["request"].as_str().unwrap(), 1)
+                ["state"],
+            "done"
+        );
 
         // Open requirement meeting with frozen participants `[Lead Lin, Dev Zhou]`:
         open_turn(
@@ -16017,7 +16008,7 @@ mod tests {
         let look_cont = &look_dec["resume"]["continuation"];
         let look_str = look_cont.to_string();
         assert!(!look_str.contains("display_names") && !look_str.contains("invitation"));
-        assert_eq!(look_cont["policy"]["max_rounds"], 4);
+        assert_eq!(look_cont["policy"], json!({"enabled":true}));
         assert_eq!(
             look_cont["items"][0]["failed_runs"][0]["run"],
             "MR-FAIL-7502"

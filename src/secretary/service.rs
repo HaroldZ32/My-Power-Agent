@@ -46,6 +46,10 @@ pub(crate) struct Lease {
     key: TokenDigest,
 }
 impl Lease {
+    pub(crate) fn renew(&self) -> Result<(), ControlError> {
+        self.services.advance(&self.key)
+    }
+
     pub(crate) fn identified(&self) -> bool {
         self.services.lookup(&self.key).is_some_and(|s| {
             s.identified
@@ -240,6 +244,9 @@ impl ControlPlaneHandle {
         if op == "whoami" {
             let mut live = self.meeting_services.0.lock().ok()?;
             let session = live.get_mut(token)?;
+            if session.expires() <= Instant::now() || session.stop.borrow().is_some() {
+                return Some(denied());
+            }
             session.identified = true;
             return Some(
                 json!({"agent_id":agent,"role":if run.starts_with("DM-") {"dialogue"}else{"meeting"}}),
@@ -283,6 +290,9 @@ impl ControlPlaneHandle {
         {
             return Some(denied());
         }
+        if scope.context["order_report"].is_object() && req["op"] != "whoami" {
+            return Some(denied());
+        }
         if let Some(key) = scope.context["personal_turn"]
             .as_str()
             .filter(|_| req["op"] != "whoami")
@@ -303,12 +313,6 @@ impl ControlPlaneHandle {
             let mut args = req.as_object()?.clone();
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
-            }
-            if req["op"] == "chat_follow"
-                && req["wait_for_change"] == true
-                && !personal::recovery_enabled()
-            {
-                return Some(json!({"ok":false,"error":"order_wait_disabled"}));
             }
             let needs_platform = planning
                 || (req["op"] == "chat_lookup"
@@ -337,12 +341,12 @@ impl ControlPlaneHandle {
                     }
                 }
             }
-            call["monitor"] = json!(scope.role == ServiceRole::Secretary);
+            call["monitor"] = json!(true);
             let result = self.personal_tool_call(token, call).await;
             if !self.services.live(token) {
                 return Some(denied());
             }
-            let failed = if let (Err(error), ServiceRole::Secretary) = (&result, scope.role) {
+            let failed = if let Err(error) = &result {
                 let retryable = req["op"] == "chat_lookup"
                     && matches!(
                         error.code(),
@@ -374,12 +378,9 @@ impl ControlPlaneHandle {
                 .and_then(|v| v.remove("_monitor"))
                 .or(failed)
                 .unwrap_or_default();
-            if output["state"] == "waiting"
-                || output["state"] == "waiting_for_order"
-                || output["hard_stop_loop"] == true
-            {
+            if output["state"] == "waiting" || output["hard_stop_loop"] == true {
                 scope.stop.send_replace(Some("service_interrupted"));
-            } else if scope.role == ServiceRole::Secretary && signal["advanced"] == true {
+            } else if signal["advanced"] == true {
                 // The mailbox validated identity, seat, grants and attempt
                 // inside the transaction that recorded this new fact.
                 if self.services.advance(token).is_err() {
@@ -573,6 +574,7 @@ impl ControlPlaneHandle {
             return Err(invalid("host_mode_off"));
         }
         let version = status["version"].as_i64();
+        let report = context["order_report"].is_object();
         let turn_key = context["personal_turn"].clone();
         let turn_attempt = context["personal_attempt"].clone();
         let preserve_turn_seat =
@@ -658,7 +660,7 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_CHAT_TOOLS".into(),
-                    if personal::enabled("MPA_CHAT_TOOLS") {
+                    if !report && personal::enabled("MPA_CHAT_TOOLS") {
                         "on"
                     } else {
                         "off"
@@ -667,7 +669,7 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_CHAT_PLANS".into(),
-                    if personal::enabled("MPA_CHAT_PLANS") {
+                    if !report && personal::enabled("MPA_CHAT_PLANS") {
                         "on"
                     } else {
                         "off"
@@ -697,7 +699,8 @@ impl ControlPlaneHandle {
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(None);
         let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
-        let binding = if turn_key.is_string()
+        let binding = if !report
+            && turn_key.is_string()
             && personal::enabled("MPA_NATIVE_REQUESTS")
             && personal::enabled("MPA_CHAT_TOOLS")
         {
@@ -705,7 +708,9 @@ impl ControlPlaneHandle {
         } else {
             None
         };
-        let window = Window::fixed(Duration::from_secs(120));
+        // Bound local startup and authorization only. Before the first
+        // prompt every role switches to the renewable, probed window.
+        let window = Window::fixed(crate::secretary::PROBE_AFTER);
         let clock = window.subscribe();
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
@@ -749,9 +754,6 @@ impl ControlPlaneHandle {
         let mut rx = host.subscribe_events();
         let unavailable =
             || ControlError::Conflict(format!("{name}_{}_host_unavailable", harness.as_str()));
-        let monitored = (role == ServiceRole::Secretary && personal.is_string())
-            || (role == ServiceRole::Manager
-                && (manager_review.is_string() || workbench.is_object()));
         let turn = async {
             let info = host.start_host(&config).await.map_err(|_| unavailable())?;
             if info.mode != HostExecutionMode::Multiplexed {
@@ -814,14 +816,12 @@ impl ControlPlaneHandle {
                 self.secretary_store(json!({"action":"dispatch.check","ticket":workbench}))
                     .await?;
             }
-            if monitored {
-                if role == ServiceRole::Secretary {
-                    self.secretary_store(json!({"action":"personal.dispatch","request_id":personal,"attempt":turn_attempt})).await?;
-                    self.event_bus()
-                        .personal_event(json!({"request_id":personal}));
-                }
-                self.services.advance(&key)?;
+            if personal.is_string() {
+                self.secretary_store(json!({"action":"personal.dispatch","request_id":personal,"attempt":turn_attempt})).await?;
+                self.event_bus()
+                    .personal_event(json!({"request_id":personal}));
             }
+            self.services.advance(&key)?;
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
             if !preserve_turn_seat && (opened.is_ok() || probe.is_some_and(|p| p.observed())) {
@@ -854,8 +854,7 @@ impl ControlPlaneHandle {
             let mut next_activity = Instant::now();
             loop {
                 let event = rx.recv().await.map_err(|_| unavailable())?;
-                if role == ServiceRole::Secretary
-                    && personal.is_string()
+                if personal.is_string()
                     && Instant::now() >= next_activity
                     && matches!(&event,HostEvent::Delta {session_id,..} | HostEvent::Heartbeat {session_id,..} if *session_id == sid)
                 {
@@ -867,7 +866,10 @@ impl ControlPlaneHandle {
                 }
                 match event {
                     HostEvent::Delta { session_id, text }
-                        if session_id == sid && personal.is_string() && !text.is_empty() =>
+                        if session_id == sid
+                            && !report
+                            && personal.is_string()
+                            && !text.is_empty() =>
                     {
                         self.event_bus().personal_event(
                             json!({"request_id":personal,"attempt":turn_attempt,"text":text}),
@@ -938,6 +940,8 @@ impl ControlPlaneHandle {
                 if workbench.is_object() {
                     self.secretary_store(json!({"action":"dispatch.live","ticket":workbench}))
                         .await?;
+                }
+                if !manager_review.is_string() {
                     return Ok(());
                 }
                 let request = self

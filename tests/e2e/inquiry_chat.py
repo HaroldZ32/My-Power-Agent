@@ -30,7 +30,8 @@ def failure_fixture(lab, project, known):
         board, = db.execute("SELECT body FROM work_boards WHERE project=?", (project,)).fetchone()
         b = json.loads(board)
         order, = b["orders"]
-        assert order["state"] == "READY" and not b["automatic"]
+        assert order["state"] == "READY" and not order.get("run")
+        assert db.execute("SELECT count(*) FROM work_runs WHERE project=?", (project,)).fetchone() == (0,)
         owner, key = order["owner"], order["id"]
         order["state"], order["note"] = "FAILED", code
         order["version"] += 1
@@ -88,7 +89,9 @@ def exercise(lab, case):
         api.case, api.number = case, 1
         lab.profile("engineering")
         seats(lab)
-        lab.write(action="create", outcome="Login check", scope="Login", acceptance="Pass")
+        # This isolated fixture provides its own failed Run. Do not dispatch
+        # a second real one while constructing the offline diagnostic.
+        lab.write(action="create", dispatch_intent="hold", outcome="Login check", scope="Login", acceptance="Pass")
         api.process.terminate()
         api.process.wait(20)
         failure_fixture(lab, "a", case=="known")

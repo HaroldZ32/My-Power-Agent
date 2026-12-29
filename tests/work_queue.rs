@@ -625,6 +625,7 @@ fn globally_exclusive_and_fair_across_projects() {
     complete(&mut s, &a, json!({"action":"submit","evidence":"done"}));
     let b = internal(&mut s, W::Next);
     assert_eq!(b["project"], "b");
+    liveness::sent(&mut s, &b);
     let lost = internal(&mut s, W::Recover);
     assert!(lost[0]["reply"]["error"].is_string());
     let r = internal(
@@ -633,7 +634,7 @@ fn globally_exclusive_and_fair_across_projects() {
             run: b["run"].as_str().unwrap().into(),
         },
     );
-    assert_eq!(r["state"], "FAILED");
+    assert_eq!(r["state"], "WAITING");
     assert_eq!(internal(&mut s, W::Next)["project"], "a");
 }
 
@@ -1551,6 +1552,8 @@ fn git_verification_cannot_be_independent_of_its_transitive_author() {
 
 #[path = "work_queue/interactive.rs"]
 mod interactive;
+#[path = "work_queue/liveness.rs"]
+mod liveness;
 #[path = "work_queue/scope.rs"]
 mod scope;
 

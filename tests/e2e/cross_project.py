@@ -1,10 +1,10 @@
 """H2. Shared member, scoped manager, an interruption, a shortage and a meeting."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
-import time
 
 from model_meeting import (DEV, LEAD, MGR, OPS, QA, automatic_reply, change,
                            events, memories, order, question_args)
@@ -16,7 +16,7 @@ def snapshot(lab):
     history = lab.work("b", action="run.history", expected_instance=b["instance"])["items"]
     messages = lab.api("conversation", project="b", action="messages", after=0)["messages"]
     delivery = lab.work("b", action="delivery.list", expected_instance=b["instance"])
-    return (b["automatic"], b["seats"], b["preferences"], b["orders"],
+    return (b["stopped"], b["seats"], b["preferences"], b["orders"],
             history, messages, memories(lab, "b"), delivery)
 
 
@@ -31,12 +31,20 @@ def scope(lab, uid):
         assert staff("receipt", request_id=result["request_id"]) == result
         return result
 
-    def grant(goal, meetings):
-        config = dict(expected_instance=uid, goal=goal, deadline_ms=int(time.time()*1000)+600000,
-                      max_calls=32, children="scope", meetings=meetings)
-        preview = lab.work(action="grant.preview", **config)
-        return lab.work(action="grant.apply", request_id=nonce(), review_id=preview["review_id"], **config)
-    return staff, approve, grant
+    return staff, approve
+
+
+def dispatch(lab, uid, orders):
+    """Audit exact project-local intent and Run IDs across a lost response."""
+    db = lab.root / "state/mailbox.sqlite3"
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        roots = conn.execute("SELECT order_id,intent,created_ms FROM order_dispatch WHERE uid=? "
+                             "ORDER BY order_id", (uid,)).fetchall()
+        runs = conn.execute("SELECT order_id,run,ended_ms FROM order_attempts WHERE uid=? "
+                            "ORDER BY started_ms,run", (uid,)).fetchall()
+    assert {order: intent for order, intent, _ in roots} == orders
+    assert len({run for _, run, _ in runs}) == len(runs)
+    return roots, runs
 
 
 def exercise(lab, stack):
@@ -109,27 +117,33 @@ def exercise(lab, stack):
                 expires_ms=4102444800000)
         lab.write("b", action="join", harness="pi", **change(DEV, "other"))
         lab.write("b", action="leader", agent=DEV)
-        lab.write("b", action="create", outcome="B-only", acceptance="Report", scope="Research")
-        lab.write("b", action="create", outcome="B-only next", scope="Later", acceptance="Review", hold=True)
-        lab.write("b", action="automatic", on=True)
+        lab.write("b", action="create", outcome="B-only", dispatch_intent="execute", acceptance="Report", scope="Research")
+        lab.write("b", action="create", outcome="B-only next", scope="Later", acceptance="Review",
+                  dispatch_intent="hold", hold=True)
         lab.until(lambda: lab.board("b"), lambda b: b["orders"][0]["state"] == "SUBMITTED")
         baseline = snapshot(lab)
-        assert baseline[0] and len(baseline[4]) == len(baseline[6]) == 1
+        assert not baseline[0] and len(baseline[4]) == len(baseline[6]) == 1
         uid = lab.board()["instance"]
-        staff, approve, grant = scope(lab, uid)
+        staff, approve = scope(lab, uid)
         advice = dict(kind="advice", count=1, harness="pi", goal="A-only")
         suggested = approve(advice)
         assert suggested["status"] == "done" and not lab.board()["seats"], suggested["status"]
         assert approve(dict(kind="team", advice_id=suggested["request_id"]))["ready"]
         lab.batch([change(LEAD, "leader"), change(DEV, "daily")])
         assert snapshot(lab) == baseline
-        lab.write(action="create", outcome="Out of scope", scope="Later", acceptance="Review")
+        held = lab.write(action="create", outcome="Out of scope", scope="Later", acceptance="Review",
+                         dispatch_intent="hold", hold=True)["id"]
+        # A legacy client cannot execute a held root by creating a privileged grant.
+        for action in ("grant.preview", "grant.apply"):
+            failure = lab.request("projects/a/work", dict(action=action, expected_instance=uid, goal=held,
+                                  request_id=nonce(), max_calls=32, children="scope", meetings=True), code=400)
+            assert failure["error"] == "goal_execution_grants_retired_upgrade_client"
         goal = lab.write(action="create", outcome="A-only", scope="Login", acceptance="Duration",
-                         write_paths=["reports/duration.txt"])["id"]
-        initial = grant(goal, True)
+                         dispatch_intent="execute", write_paths=["reports/duration.txt"])["id"]
+        intents = {goal: "execute", held: "hold"}
         b = lab.until(lab.board, lambda b: b.get("staffing_needs"), timeout=40)
         need, = b["staffing_needs"]
-        assert order(b, goal)["staffing_waits"] and not b["automatic"]
+        assert order(b, goal)["staffing_waits"] and not b["stopped"]
         assert snapshot(lab) == baseline
         print("Manager advice, shared member, isolated B evidence, A-only shortage OK", flush=True)
 
@@ -148,7 +162,7 @@ def exercise(lab, stack):
         offline.rename(source)
         assert snapshot(lab) == baseline
         spec = dict(goal=goal, topic="Login after five failures", impact="Unlock time test",
-                    kind="requirement", question="How long is the lock?", options=["10 minutes", "30 minutes"])
+                    kind="reserved", question="How long is the lock?", options=["10 minutes", "30 minutes"])
         preview = lab.work(action="meeting.preview", expected_instance=uid, **spec)
         m = lab.write(action="meeting.open", preview=preview["preview"], **spec)
         meeting.update(expected_instance=uid, meeting_id=m["meeting_id"])
@@ -168,15 +182,14 @@ def exercise(lab, stack):
         # Lose the connection before reading the receipt. Recover from the journal after restart.
         response.close()
         connection.close()
-        remaining = lab.work(action="grant.list", expected_instance=uid)["grants"][0]["remaining"]
-        assert remaining < 32
+        original, sent = dispatch(lab, uid, intents)
+        assert sent and all(root == goal and end for root, _, end in sent)
         tokens = [lab.pair(label, "meeting_decide") for label in ("phone", "laptop")]
     with lab.serve():
         replay = lab.request("secretary", req)
         assert replay["added"] == [QA] and replay == staff("receipt", request_id=req["request_id"])
         assert detail()["question"] == waiting["question"]
-        current = lab.work(action="grant.list", expected_instance=uid)["grants"][0]
-        assert current["grant_id"] == initial["grant_id"] and current["remaining"] == remaining
+        assert dispatch(lab, uid, intents) == (original, sent)
         pending = order(lab.board(), goal)
         assert not pending.get("staffing_waits") and pending["meeting_waits"] and not pending.get("run")
         assert snapshot(lab) == baseline
@@ -194,19 +207,17 @@ def exercise(lab, stack):
         receipt = closed["return_receipt"]
         assert receipt["selection"] == "10 minutes" and receipt["decided_by"] == "0"
         assert sum(r["kind"] == "decision" for r in events(lab, closed)) == 1
-        prior, = lab.work(action="grant.list", expected_instance=uid)["grants"]
-        # The decision resolves a question on the reviewed requirement. It does not
-        # edit outcome, acceptance, dependency inputs or approved write paths.
-        assert prior["grant_id"] == initial["grant_id"]
-        assert prior["state"] in ("active", "submitted"), prior["state"]
-        print("Lost reply, restart, one decision, original grant only OK", flush=True)
+        assert dispatch(lab, uid, intents)[0] == original
+        print("Lost reply, restart, one decision, exact dispatch preserved OK", flush=True)
         b = lab.until(lab.board, lambda v: order(v, goal)["state"] == "SUBMITTED", timeout=35)
-        assert b["orders"][0]["state"] == "READY" and not b["automatic"]
+        assert order(b, held)["state"] == "LOCKED" and order(b, held)["hold"] and not b["stopped"]
         assert turns == ["recommend", "shortage", "assigned", "tested", "finish"]
         assert lab.apis["test"].checked == 2
-        ended, = lab.work(action="grant.list", expected_instance=uid)["grants"]
-        assert ended["state"] == "submitted" and ended["grant_id"] == initial["grant_id"]
-        assert len(ended["claims"]) == 32 - ended["remaining"]
+        child, = [o for o in b["orders"] if o.get("parent") == goal]
+        final, runs = dispatch(lab, uid, intents)
+        assert original == final and runs[:len(sent)] == sent
+        assert [oid for oid, _, _ in runs[len(sent):]] == [goal, child["id"], goal]
+        assert all(ended for _, _, ended in runs)
         lab.write(action="accept", id=goal, note="Duration verified")
         assert order(lab.board(), goal)["state"] == "ACCEPTED"
         assert snapshot(lab) == baseline and lab.apis["other"].checked == 1

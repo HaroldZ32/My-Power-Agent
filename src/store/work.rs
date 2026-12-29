@@ -297,7 +297,11 @@ struct Order {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     meeting_first: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    technical_meeting: bool,
+    meeting_decision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting_proposal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting_review: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_independent: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -342,6 +346,10 @@ struct Order {
     pending: bool,
     #[serde(default)]
     delivery_run: Option<String>,
+    // Handover changes the order version without a new submission,
+    // failure or unknown receipt. A new execution clears this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_version: Option<u64>,
     #[serde(default)]
     handover: Option<Value>,
     #[serde(default)]
@@ -359,6 +367,16 @@ struct Order {
 impl Order {
     pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
+    }
+
+    fn capture_report_version(&mut self) {
+        if matches!(self.state.as_str(), "SUBMITTED" | "FAILED")
+            || (self.state == "WAITING" && self.reconciliation.is_some())
+        {
+            self.report_version.get_or_insert(self.version);
+        } else {
+            self.report_version = None;
+        }
     }
 
     fn owned_by(&self, actor: &str) -> bool {
@@ -451,6 +469,8 @@ impl Board {
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
         for o in &mut self.orders {
+            // Bind results from older boards before the first mutation.
+            o.capture_report_version();
             o.reconcile_question(true);
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
@@ -495,9 +515,10 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         self.dispatch.save(db, project)?;
-        for order in &mut self.orders {
-            order.reconcile_question(false);
+        for o in &mut self.orders {
+            o.capture_report_version();
         }
+        self.reconcile_questions(db, project)?;
         self.record_assignments(db)?;
         resident::sync(db, project, self)?;
         secretary::board_changes(db, project, self)?;
@@ -816,6 +837,12 @@ impl Board {
     }
 
     fn create(&mut self, actor: &str, r: &Value) -> Result<String> {
+        if r.get("technical_meeting").is_some() {
+            return invalid("retired_meeting_settings_upgrade_client");
+        }
+        if r.get("meeting_decision").is_some() && (actor != "0" || r.get("parent").is_some()) {
+            return invalid("requires_user");
+        }
         if r.get("assistant_limit").is_some() {
             return invalid("assistant_limit_retired_upgrade_client");
         }
@@ -894,7 +921,9 @@ impl Board {
                     && self.dispatch.allowed.is_some()
                     && (planning || !write_paths.is_empty())
             },
-            |parent| parent.bound_to_policy && !write_paths.is_empty(),
+            // A read-only child can later receive paths through scope.decide.
+            // Revocation must still fence that child and its immutable Run claim.
+            |parent| parent.bound_to_policy,
         );
         if bound_to_policy && planning && write_paths.is_empty() {
             // A later project expansion cannot retroactively extend a
@@ -918,7 +947,9 @@ impl Board {
         if require_independent && (parent.is_some() || !self.enabled) {
             return invalid("independent_check_requires_managed_goal");
         }
-        let meeting_first = actor == "0" && parent.is_none() && meetings::requested(r)?;
+        let meeting_decision = actor == "0" && parent.is_none() && flag(r, "meeting_decision")?;
+        let meeting_first =
+            actor == "0" && parent.is_none() && (meetings::requested(r)? || meeting_decision);
         if meeting_first && !self.enabled {
             return invalid("meeting_requires_on_demand");
         }
@@ -941,7 +972,9 @@ impl Board {
             require_independent,
             feedback: vec![],
             git_check,
-            technical_meeting: actor == "0" && parent.is_none() && flag(r, "technical_meeting")?,
+            meeting_decision,
+            meeting_proposal: None,
+            meeting_review: None,
             meeting_first,
             id: id.clone(),
             owner_verified: !owner.is_empty(),
@@ -982,6 +1015,7 @@ impl Board {
             run: None,
             pending: false,
             delivery_run: None,
+            report_version: None,
             handover: None,
             issues: BTreeSet::new(),
             issue_wait: false,
@@ -994,7 +1028,7 @@ impl Board {
     }
     // Reopen only the changed delivery and its downstream dependents.
     // Historical submissions remain in work_log, including after rework.
-    fn revise(&mut self, index: usize, r: &Value) -> Result<Value> {
+    fn revise(&mut self, index: usize, actor: &str, r: &Value) -> Result<Value> {
         let target = &self.orders[index];
         let id = target.id.clone();
         let mut affected = BTreeSet::from([id.clone()]);
@@ -1014,17 +1048,27 @@ impl Board {
                 return conflict("inactive_parent");
             }
         }
-        if self.orders.iter().any(|o| {
-            (affected.contains(&o.id) || o.parent.as_ref().is_some_and(|p| affected.contains(p)))
-                && o.state == "RUNNING"
+        for order in self.orders.iter().filter(|o| {
+            affected.contains(&o.id) || o.parent.as_ref().is_some_and(|p| affected.contains(p))
         }) {
-            return conflict("active_work_run");
+            if order.state == "RUNNING" {
+                return conflict("active_work_run");
+            }
+            // Reopening an upstream delivery must not turn an unanswered
+            // receipt back into READY or change the work it refers to.
+            if order.state != "CANCELLED" && order.reconciliation.is_some() {
+                return conflict("work_receipt_requires_reconciliation");
+            }
         }
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
         if target.parent.is_none()
-            && (r.get("meeting_first").is_some() || r["outcome"] != target.outcome)
+            && (r.get("meeting_first").is_some()
+                || (!target.meeting_first && r["outcome"] != target.outcome))
         {
+            // Rewording the outcome cannot silently lift the user's hold.
+            // The user may still remove it explicitly, independently of an
+            // already-open discussion or a reserved decision.
             target.meeting_first = meetings::requested(r)?;
             if target.meeting_first && !self.enabled {
                 return invalid("meeting_requires_on_demand");
@@ -1035,14 +1079,31 @@ impl Board {
         if r.get("input_baseline").is_some() {
             target.input_baseline = Some(field(r, "input_baseline")?.into());
         }
-        if target.parent.is_some() && r.get("technical_meeting").is_some() {
-            return invalid("technical_meeting_requires_root_goal");
+        if r.get("technical_meeting").is_some() {
+            return invalid("retired_meeting_settings_upgrade_client");
         }
-        if prior != meetings::requirement(target) {
+        let newly_reserved = !target.meeting_decision && r["meeting_decision"] == true;
+        if r.get("meeting_decision").is_some() {
+            if actor != "0" || target.parent.is_some() {
+                return invalid("requires_user");
+            }
+            target.meeting_decision = flag(r, "meeting_decision")?;
+        }
+        let changed = prior != meetings::requirement(target);
+        if changed {
             target.decisions.clear();
-            target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
-        } else if target.parent.is_none() && r.get("technical_meeting").is_some() {
-            target.technical_meeting = flag(r, "technical_meeting")?;
+        }
+        if target.meeting_decision
+            && (newly_reserved
+                || changed
+                || !target.decisions.iter().any(|d| d["decided_by"] == "0"))
+        {
+            // A prior internal conclusion cannot satisfy a new, explicit
+            // personal decision, even if the engineering inputs did not change.
+            if !self.enabled {
+                return invalid("meeting_requires_on_demand");
+            }
+            target.meeting_first = true;
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
@@ -1263,7 +1324,7 @@ impl Board {
             if o.resolution.is_some() || o.has_bound_verifier() {
                 return conflict("revise_integration_source");
             }
-            return self.revise(i, r);
+            return self.revise(i, actor, r);
         }
         if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
             return conflict("closed_work_order");
@@ -1367,8 +1428,23 @@ impl Board {
                 o.note = field(r, "note")?.into();
                 wake = o.parent.clone();
             }
+            "answer" if user && o.state == "WAITING" && o.meeting_review.is_some() => {
+                // This is optional new evidence supplied on the original
+                // order. It is not an invitation and cannot cast a vote.
+                if r.get("question_id").is_some() || r.get("choices").is_some() {
+                    return conflict("stale_child_question");
+                }
+                let note = field(r, "note")?;
+                if note.trim().is_empty() || note == o.note {
+                    return invalid("meeting_evidence_required");
+                }
+                o.meeting_review = None;
+                o.note = note.into();
+                o.state = "READY".into();
+            }
             "answer" if manager && o.state == "WAITING" => {
                 o.answer_question(actor, r)?;
+                o.meeting_proposal = None;
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
                 if op == "accept"
@@ -2028,6 +2104,8 @@ impl Store {
             scope::decide(tx, &p, &mut b, actor, req)?
         } else if action == "integration.retry" && actor == "0" {
             composition::retry(tx, &p, &mut b, field(req, "id")?)?
+        } else if action == "run.reconcile" && actor == "0" {
+            liveness::reconcile(tx, &p, &mut b, req)?
         } else if action.starts_with("knowledge.") {
             knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
@@ -2444,7 +2522,10 @@ impl Store {
         };
         liveness::finish(&tx, run, &reply, &mut b.orders[i])?;
         res["state"] = json!(b.orders[i].state);
-        if res["error"].is_string() && res["state"] != "READY" {
+        if res["error"].is_string()
+            && res["state"] != "READY"
+            && b.orders[i].reconciliation.is_none()
+        {
             if let Some(parent) = b.orders[i].parent.clone() {
                 b.wake_parent(&parent);
             }
@@ -2827,7 +2908,8 @@ impl Board {
     ) -> Result<()> {
         let run = completion.run();
         admission::validate_reply(db, run, reply)?;
-        if !self.dispatch.permits(&self.orders[self.index(id)?]) {
+        let index = self.index(id)?;
+        if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
         let continuing = flag(reply, "continue")?;
@@ -2839,16 +2921,18 @@ impl Board {
         {
             return invalid("invalid_batch_continuation");
         }
-        let prior_len = self.orders.len();
-        self.plan(db, p, actor, id, reply)?;
         if reply["_scope_stale"] == true && reply["action"] == "wait" {
-            let index = self.index(id)?;
             let o = &mut self.orders[index];
             if o.scope_request["resumed"] == run && o.scope_request["status"] == "approved" {
                 o.scope_request["status"] = json!("stale");
                 o.write_paths = decode(o.scope_request["previous"].to_string())?;
             }
         }
+        if meetings::preserve_held_reply(&mut self.orders[index], actor, run, reply)? {
+            return Ok(());
+        }
+        let prior_len = self.orders.len();
+        self.plan(db, p, actor, id, reply)?;
         if reply["action"] == "scope.request" {
             return scope::request(db, p, self, actor, id, run, reply);
         }

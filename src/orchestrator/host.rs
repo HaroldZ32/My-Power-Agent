@@ -4851,6 +4851,23 @@ pub(crate) fn spawn_captain_event_listener_parts(
 
             match ev_res {
                 Ok(host_ev) => {
+                    if !registry
+                        .captain_host(&agent_id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &handle))
+                    {
+                        break;
+                    }
+                    if let HostEvent::Completed { session_id, .. }
+                    | HostEvent::Failed { session_id, .. } = &host_ev
+                    {
+                        if registry.slot_state(&agent_id).is_some_and(|slot| {
+                            slot.captain_session_id
+                                .as_ref()
+                                .is_some_and(|sid| sid != session_id)
+                        }) {
+                            continue;
+                        }
+                    }
                     handle.observe_turn(&host_ev);
                     watchdog
                         .record_host_event(&agent_id, HostRole::Captain, &host_ev)
