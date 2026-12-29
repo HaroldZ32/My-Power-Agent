@@ -429,12 +429,30 @@ fn v12_a_long_history_is_preserved_and_does_not_displace_the_next_claim() {
         )
         .unwrap();
     let created = write(&mut s, "a", task("fresh"));
+    let before = board(&mut s);
+    let invalid = s.execute_control(ControlCommand::Work(W::User {
+        project: "a".into(),
+        request: json!({"action":"move","id":created["id"],"position":1027,
+            "version":before["version"],"request_id":"outside-current-queue"}),
+    }));
+    assert!(invalid
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("invalid_position"));
+    assert_eq!(board(&mut s)["version"], before["version"]);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"move","id":created["id"],"position":1025}),
+    );
+    assert_eq!(board(&mut s)["orders"][1024]["id"], created["id"]);
     let job = next(&mut s);
     assert_eq!(job["order_id"], created["id"]);
     submit(&mut s, &job);
     let current = board(&mut s);
     assert_eq!(current["orders"].as_array().unwrap().len(), 1026);
-    assert_eq!(current["orders"][1024]["id"], "WO-legacy-1024");
+    assert_eq!(current["orders"][1025]["id"], "WO-legacy-1024");
 }
 
 #[test]

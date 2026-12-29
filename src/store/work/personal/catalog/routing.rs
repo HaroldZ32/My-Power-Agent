@@ -3,6 +3,11 @@
 //! again by the store when the call arrives and when the plan is applied.
 use super::*;
 
+pub(super) fn queue_position() -> Value {
+    json!({"type":"integer","minimum":1,
+        "description":"One-based position in the project's current queue. The last position depends on the live board length."})
+}
+
 pub(super) fn goal_paths() -> Value {
     json!({"type":"array","items":{"type":"string"},
         "description":"A binding limit for the whole goal. Set only for an explicit user restriction on which files may change. A source file mentioned as context is not a limit. When related files such as tests are unspecified, omit this field and keep the full request in outcome. The Leader will inspect and plan within project permissions."})
@@ -29,7 +34,7 @@ pub(super) fn tools() -> [Value; 2] {
             &["project","action"],
             json!({"project":target,"action":{"type":"string","enum":["create","reassign","move","priority"]},
                 "order":{"type":"string"},"parent":{"type":"string"},"owner":{"type":"string"},
-                "priority":{"type":"integer","minimum":0,"maximum":100},"position":{"type":"integer","minimum":1},
+                "priority":{"type":"integer","minimum":0,"maximum":100},"position":queue_position(),
                 "outcome":outcome,"write_paths":paths,"note":{"type":"string"}}),false)
     ]
 }

@@ -460,7 +460,7 @@ pub fn personal_chat_tools(
                     "draft":{"type":"boolean"},
                     "hold":{"type":"boolean"},
                     "approval":{"type":"boolean"},
-                    "position":{"type":"integer","minimum":1,"maximum":1024},
+                    "position":routing::queue_position(),
                     "question_id":{"type":"string","maxLength":128},
                     "answer":{"type":"string","maxLength":4096},
                     "choices":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":1,"maximum":32}},
@@ -2330,6 +2330,18 @@ mod tests {
         "send",
         "receive",
     ];
+
+    #[test]
+    fn v12_move_position_is_bounded_by_the_live_board_for_both_roles() {
+        for role in ["personal_secretary", "personal_dispatch"] {
+            let tools = personal_chat_tools(role, true, true);
+            let order = tools.iter().find(|t| t["name"] == "chat_order").unwrap();
+            let position = &order["inputSchema"]["properties"]["position"];
+            assert_eq!(position["type"], "integer");
+            assert_eq!(position["minimum"], 1);
+            assert!(position.get("maximum").is_none(), "{role}: {position}");
+        }
+    }
 
     #[test]
     fn role_and_flag_matrix_exposes_exact_personal_chat_tools() {
