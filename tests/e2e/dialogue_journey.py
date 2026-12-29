@@ -1,7 +1,7 @@
 """G3. Scripted Pi loopback, real default console, tools, runs and files.
 
-The local model fixture supplies the tool calls. Only human decisions in
-the terminal can progress the workflow. This is separate from blind tests.
+The local model fixture supplies the tool calls. New work runs on dispatch.
+Hiring, acceptance and delivery use the terminal's human decisions.
 """
 import argparse
 import json
@@ -10,16 +10,17 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from autonomy_lab import Gate
 from first_project import PROJECT, login_workflow
 from harness_profiles import Model
 from model_meeting import CHECK, CHECKS, MODULE
 from personal_chat import pick
 from personal_tools import Chat, model_input, say, setup, turns
-from plan_lab import approve, pending, proposed, send
+from plan_lab import approve, dispatched, pending, proposed, send
 from roadmap_lab import BINS, nonce
 from terminal_lab import Terminal
 from model_handover import doctor
-from workbench_upgrade import UpgradeLab, readonly, writer
+from workbench_upgrade import CURRENT_MAILBOX_WRITER, UpgradeLab, check_writer_upgrade, readonly, writer
 
 BASE = """revision = 'original'
 def attempt(account, device, now, success=False):
@@ -34,6 +35,13 @@ def secretary(api, messages, names):
     wire = str(messages)
     assert ONLY not in wire and api.home not in wire
     payload = model_input(messages)
+    if "order_report" in payload:
+        report = payload["order_report"]
+        assert report["project"] == PROJECT and report["kind"] == "root_submitted"
+        assert report["status"] == "current" and report["evidence"]
+        assert {"history", "continuation", "user"}.isdisjoint(payload)
+        assert not any("chat_" in name for name in names)
+        return "SUBMITTED-" + report["order_id"]
     cont = payload.get("continuation") or {}
     cont_wire = json.dumps(cont, ensure_ascii=False)
     tools_wire = "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
@@ -109,6 +117,25 @@ def onboarding(lab, api, tty, source):
     return qa, leader, dev
 
 
+def check_report(lab, tty, root, owners):
+    answer = "SUBMITTED-" + root["id"]
+    tty.wait(answer, absent=("正在回复",), timeout=40)
+    page = turns(lab)
+    report, = [t for t in page["items"] if t.get("source") == "order_result" and t["answer"] == answer]
+    assert report["status"] == "done" and not page["pending"]
+    uid = lab.board(PROJECT)["instance"]
+    with readonly(lab.root / "state/mailbox.sqlite3") as db:
+        events = db.execute("SELECT object,version,state,visible_ref FROM order_events "
+                            "WHERE uid=? AND kind='root_submitted' AND order_id=?",
+                            (uid, root["id"])).fetchall()
+        assert events == [(root["delivery_run"], root["report_version"], "acked", report["request_id"])]
+        runs = db.execute("SELECT owner,ended_ms FROM order_attempts WHERE uid=? AND (order_id=? OR order_id IN "
+                          "(SELECT value->>'id' FROM work_boards,json_each(body,'$.orders') "
+                          "WHERE project=? AND value->>'parent'=?)) ORDER BY started_ms,rowid",
+                          (uid, root["id"], PROJECT, root["id"])).fetchall()
+        assert [owner for owner, _ in runs] == owners and all(end for _, end in runs)
+
+
 def investigate(lab, api, tty, engine, lead, qa):
     def work(server, request, _):
         active, = [o for o in lab.board(PROJECT)["orders"] if o.get("run")]
@@ -136,17 +163,19 @@ def investigate(lab, api, tty, engine, lead, qa):
 
     engine.owner, engine.workflow = lead, work
     api.stage, api.tool = "investigate", "chat_goal"
-    send(api, tty, "先查哪种输入会失败，别改代码，最多三次。", project=PROJECT, action="create",
+    prompt = "先查哪种输入会失败，别改代码。"
+    send(api, tty, prompt, project=PROJECT, action="create", work_kind="read_only",
          outcome="Login report", scope="Read only", acceptance="Track repeated invalid passwords",
-         verification="Observe fifth failed login", dispatch="run", max_calls=3, minutes=10, children="scope")
-    req = pending(lab, tty)
-    tty.wait("只读", also=("合计上限 3",))
-    assert approve(lab, api, tty, req)["result"]["state"] == "READY"
+         verification="Observe fifth failed login")
+    req = dispatched(lab, prompt)
+    assert req["effect"]["dispatch"] == "execute" and req["effect"]["order"]["work_kind"] == "read_only"
     observed = lab.until(lambda: lab.board(PROJECT), lambda b: b["orders"][0]["state"] == "SUBMITTED",
                          timeout=75)
     first, child = observed["orders"]
+    assert first["id"] == req["receipt"]["result"]["goal"] and child["parent"] == first["id"]
     assert first["result"] == SUMMARY and child["result"] == FOUND and child["state"] == "ACCEPTED"
     assert not child.get("write_paths") and not first.get("write_paths")
+    check_report(lab, tty, first, [lead, qa, lead])
     print("G3 investigation, three read-only runs, observed five failures, two current reports")
 
 
@@ -191,29 +220,41 @@ def repair(lab, api, tty, engine, leader, dev, qa):
     req = pending(lab, tty)
     tty.wait("验收成果", also=(SUMMARY,))
     assert approve(lab, api, tty, req)["result"]["state"] == "ACCEPTED"
-    api.stage = "repair"
-    send(api, tty, "按刚才的报告修一下，连错五次锁十分钟，补个测试。", project=PROJECT, action="create",
-         outcome="Implement lockout", scope="Login and regression test",
-         write_paths=["login.py", "verify_login.py"],
-         acceptance="Lock for ten minutes after five failures", verification=CHECKS, require_independent=True)
-    req = pending(lab, tty)
-    turn = turns(lab)["items"][-1]
-    assert turn["starts"] == 1 and turn["request_id"] == req["turn"]
-    assert [c["tool"] for c in turn["calls"]] == ["chat_lookup", "chat_goal"]
-    assert turn["calls"][0]["state"] == "verified"
-    tty.wait("要求独立验证", also=("login.py", "verify_login.py", "exact unlock"), absent=("读取许可",))
-    assert len(lab.board(PROJECT)["orders"]) == 2
-    goal = approve(lab, api, tty, req)["result"]["goal"]
+    # The worker may arrive before the terminal receives the new root ID.
+    # Hold its first authenticated request while verifying the actual receipt.
+    gate = Gate()
+
+    def first_request(server, request, identity):
+        gate.hold()
+        assert server.workflow is not first_request
+        return server.workflow(server, request, identity)
+
     before = engine.checked
-    stages, evidence = login_workflow(lab, engine, goal, leader, dev, qa, add_checks=True)
-    api.stage = "run"
-    send(api, tty, "按计划开工，最多五次。", project=PROJECT, action="run", goal="Implement lockout", max_calls=5)
-    req = pending(lab, tty)
-    tty.wait("合计上限 5", also=("包含范围内新增子任务",))
-    approve(lab, api, tty, req)
+    engine.owner, engine.workflow = leader, first_request
+    api.stage = "repair"
+    prompt = "按刚才的报告修一下，连错五次锁十分钟，补个测试。"
+    paths = ["login.py", "verify_login.py"]
+    try:
+        send(api, tty, prompt, project=PROJECT, action="create", work_kind="change",
+             outcome="Implement lockout", scope="Login and regression test", write_paths=paths,
+             acceptance="Lock for ten minutes after five failures", verification=CHECKS, require_independent=True)
+        req = dispatched(lab, prompt)
+        turn, = [t for t in turns(lab)["items"] if t["request_id"] == req["turn"]]
+        assert turn["starts"] == 1 and [c["tool"] for c in turn["calls"]] == ["chat_lookup", "chat_goal"]
+        assert turn["calls"][0]["state"] == "verified"
+        spec = req["effect"]["input"]
+        assert spec["require_independent"] and spec["write_paths"] == paths and "exact unlock" in spec["acceptance"]
+        goal = req["receipt"]["result"]["goal"]
+        assert gate.entered.wait(40)
+        _, _, root = lab.board(PROJECT)["orders"]
+        assert root["id"] == goal and root["run"] and root["owner"] == leader
+        stages, evidence = login_workflow(lab, engine, goal, leader, dev, qa, add_checks=True)
+    finally:
+        gate.release.set()
     order = lab.until(lambda: lab.board(PROJECT)["orders"][2], lambda o: o["state"] == "SUBMITTED", timeout=90)
     assert order["id"] == goal and order["result"] == evidence and len(stages) == 5
     assert engine.checked - before == 8 and not engine.error
+    check_report(lab, tty, order, [leader, dev, leader, qa, leader])
     print("G3 authorized shared evidence, two files, five runs, independent verification", stages)
 
 
@@ -292,12 +333,14 @@ def restore_chat(lab, process, pending_id):
     assert not any((state / "credentials").glob("agent-*.json"))
     assert not any((state / "model-sources").glob("*"))
     box = state / "mailbox.sqlite3"
-    assert writer(box) == 57
+    assert writer(box) == CURRENT_MAILBOX_WRITER
     with readonly(original / "state/mailbox.sqlite3") as source, readonly(box) as copy:
         assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         for table in ["personal_turns", "chat_profiles", "chat_sessions", "chat_calls",
                       "chat_requests", "chat_plan_steps", "chat_inquiries", "chat_budgets",
-                      "chat_open_matters"]:
+                      "chat_open_matters", "dispatch_sources", "dispatch_items", "dispatch_actions",
+                      "dispatch_attempts", "order_dispatch", "project_pauses", "order_attempts",
+                      "order_checkpoints", "order_events", "work_runs"]:
             query = f"SELECT * FROM {table} ORDER BY rowid"
             assert source.execute(query).fetchall() == copy.execute(query).fetchall(), table
         query = "SELECT turn,digest FROM chat_progress_facts ORDER BY turn,digest"
@@ -313,7 +356,8 @@ def restore_chat(lab, process, pending_id):
     assert b"maintenance_active" in lab.invoke("agent-channel", "serve", fail=True, timeout=10)
     lab.roots(original)
     doctor(lab, "--resume", pause["id"])
-    print("V12 writer 57 backup restored in isolation, private turns, steps and deferred question preserved")
+    print(f"V12 writer {CURRENT_MAILBOX_WRITER} backup restored in isolation, "
+          "private turns, steps and deferred question preserved")
 
 
 def journey(lab, old=None):
@@ -326,8 +370,8 @@ def journey(lab, old=None):
         assert writer(box) == 47
     lab.select(BINS)
     if old:
-        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 57
-        lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
+        assert lab.cli("agent-channel", "storage-migrate")["writable"]
+        check_writer_upgrade(lab, old)
     with ExitStack() as stack:
         source = lab.home / ("input-" + PROJECT)
         source.mkdir()

@@ -1,4 +1,4 @@
-"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to writer 57."""
+"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to the current writer."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -13,7 +13,7 @@ from personal_tools import Chat, model_input, say, turns
 import shutil
 from roadmap_lab import BINS, nonce
 from terminal_lab import Terminal
-from workbench_upgrade import UpgradeLab, managed_upgrade, readonly, writer
+from workbench_upgrade import CURRENT_MAILBOX_WRITER, UpgradeLab, check_writer_upgrade, managed_upgrade, readonly, writer
 
 LEAD, DEV = "8611", "8612"
 HISTORY_MARK = "V060-HISTORY-MARKER-9271"
@@ -240,20 +240,15 @@ def exercise(lab, old, stack):
     lab.roots(primary)
     doctor(lab, "--resume", ctx["pause"]["id"])
     lab.select(BINS)
-    # Idempotent upgrade 53 -> 57.
+    # Repeating the migration must preserve all row counts.
     r1 = lab.cli("agent-channel", "storage-migrate")
     r2 = lab.cli("agent-channel", "storage-migrate")
     assert r1["writable"] and r1["counts"] == r2["counts"]
     assert r1["counts"]["chat_open_matters"] == 0
-    box = primary / "state/mailbox.sqlite3"
-    assert writer(box) == 57
-    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 57!
-    assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
-    for cmd in ("storage-migrate", "serve"):
-        lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
+    check_writer_upgrade(lab, old)
     verify_upgraded(lab, old, ctx, stack)
     # Restore the pre-upgrade v0.6.0 backup with the current binary.
-    restore_isolated(lab, BINS, ctx, "dispatch-from-v060", 57)
+    restore_isolated(lab, BINS, ctx, "dispatch-from-v060", CURRENT_MAILBOX_WRITER)
 
 
 if __name__ == "__main__":

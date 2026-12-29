@@ -11,7 +11,7 @@ from model_handover import doctor
 from personal_tools import model_input, say, turns
 from roadmap_lab import BINS
 from terminal_lab import Terminal
-from workbench_upgrade import UpgradeLab, readonly, writer
+from workbench_upgrade import CURRENT_MAILBOX_WRITER, UpgradeLab, check_writer_upgrade, readonly, writer
 
 
 def exercise(lab, old, stack):
@@ -45,10 +45,11 @@ def exercise(lab, old, stack):
     original = lab.root
     pause = doctor(lab, "--pause")["maintenance"]
     assert api.process.wait(timeout=25) == 0
+    assert writer(original / "state/mailbox.sqlite3") == 54
     bundle = lab.home / "v070-backup"
     digest = doctor(lab, "--backup", bundle)["sha256"]
     doctor(lab, "--resume", pause["id"])
-    for label, bins in (("original", old), ("current", BINS)):
+    for label, bins, expected in (("original", old, 54), ("current", BINS, CURRENT_MAILBOX_WRITER)):
         lab.select(bins)
         lab.roots(lab.home / ("check-" + label))
         dest = lab.home / ("restored-" + label)
@@ -58,15 +59,15 @@ def exercise(lab, old, stack):
         assert result["phase"] == "isolated" and result == doctor(lab, *args)
         state = dest / "copy/state"
         assert not list((state / "credentials").glob("agent-*.json"))
+        assert writer(state / "mailbox.sqlite3") == expected
         with readonly(state / "mailbox.sqlite3") as db:
             assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert db.execute("SELECT COUNT(*) FROM personal_turns WHERE body->>'answer'='V070-OLD-HISTORY'").fetchone() == (1,)
     lab.roots(original)
     check = lab.cli("agent-channel", "storage-migrate")
     assert check["writable"] and check["counts"] == lab.cli("agent-channel", "storage-migrate")["counts"]
-    assert writer(original / "state/mailbox.sqlite3") == 57
     assert check["counts"]["chat_progress_facts"] == 0
-    assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    check_writer_upgrade(lab, old)
     api.case = "current"
     with lab.serve(), Terminal(lab).open("zh", 120, 38) as tty:
         tty.wait("V070-OLD-HISTORY")
