@@ -9,6 +9,9 @@
 - Give the Agent the conversation context and the tools for its role. The Agent interprets the request and invokes structured tools. The platform validates the tool schema, authenticated identity, permissions, scope, approvals, current state and replay safety. A tool call alone cannot confer authority.
 - When a necessary detail is genuinely ambiguous, ask for that detail in ordinary language. Never require a special phrasing, slash command, prompt template or retry with different wording. Keep explicit UI controls and CLI commands separate from conversational input.
 - Test equivalent requests expressed in different ways and different requests that share the same words. Verify the tool calls, decisions and actual effects. Fix failures in the Agent context, tool contract or state handling. Never add another phrase to recognize a test case.
+- **本机测试的所有用户提示词必须由实际 Agent 在当次测试中随机生成。** 只向独立的出题 Agent 提供语义场景、可见事实、语言和约束。不得提供示例句、期望工具或实现细节，不得手写、套模板、拼接词库或挑选容易通过的措辞。多轮追问也要根据当时可见的真实回复重新生成。
+- In every local conversation test, have a real Agent independently generate fresh randomized user turns. Feed them verbatim to the product Agent with its real tools. Inspect actual calls, decisions, receipts and side effects, including the absence of effects when appropriate. Keep failures and generation provenance in disposable local state. If a real Agent is unavailable, report the gap and stop that test. Never substitute canned prompts, scripted replies or a longer wait.
+- Keep deterministic protocol tests at the structured boundary. They can check authorization, transactions, recovery and replay with opaque data. They cannot establish that a conversation worked. A saved failing input may support diagnosis only. Verify any fix with fresh independent generations.
 
 ## Repository boundaries
 
