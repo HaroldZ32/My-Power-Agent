@@ -138,7 +138,9 @@ def local(lab, api, tty):
     tty.wait("VERIFIED-ARCHIVE", absent=("正在回复",), timeout=30)
 
     api.script = proposed
-    hidden = lab.home / "release-withheld"
+    # A destination can contain the next revision number while the
+    # terminal is still showing the previous review.
+    hidden = lab.home / "release-withheld-v3"
     original = lab.home / "first-output"
     send(api, tty, "把 my-app 的验收版交到 " + str(original), project=PROJECT, action="publish", method="directory")
     req = pending(lab, tty)
@@ -151,7 +153,8 @@ def local(lab, api, tty):
         tty.keys("2", "Enter")
         tty.paste(text)
         tty.keys("Enter")
-        tty.wait("旧版已失效", also=(f"v{revision}",), timeout=30)
+        effect = "立即交付" if action == "publish" else "仅登记交付单"
+        tty.wait("旧版已失效", also=(f"· v{revision} ", "批准本版", effect, hidden.name), timeout=30)
         assert lab.api("secretary", action="personal.request", id=req["id"])["state"] == "superseded"
         req = pending(lab, tty)
         assert req["revision"] == revision
