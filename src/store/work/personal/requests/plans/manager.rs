@@ -552,6 +552,11 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         let readonly = intent::goal_read_only(c.turn, &args) || args["work_kind"] == "read_only";
         context["constraints"] =
             brief::constraints(&args, readonly, intent::turn_holds_execution(c.turn));
+        match goal::bounded_paths(c.turn, &args, &b) {
+            Ok(Some(paths)) => context["constraints"]["write_paths"] = json!(paths),
+            Ok(None) => {}
+            Err(reason) => return Ok(Preview::Unavailable(reason)),
+        }
     } else {
         context["members"] = roster(c.db, &b, &uid)?;
     }

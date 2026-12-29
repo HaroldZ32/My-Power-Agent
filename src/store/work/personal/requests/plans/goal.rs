@@ -62,6 +62,31 @@ fn review_order(o: &Order) -> Value {
     review
 }
 
+pub(super) fn bounded_paths(
+    turn: &Value,
+    args: &Value,
+    b: &Board,
+) -> std::result::Result<Option<Vec<String>>, &'static str> {
+    if args["work_kind"] == "read_only" || intent::goal_read_only(turn, args) {
+        return Ok(None);
+    }
+    let item = turn["dispatch_evidence"]
+        .as_str()
+        .or_else(|| turn["prompt"].as_str());
+    let shared = entries(&turn["dispatch_constraints"]["shared_clauses"])
+        .iter()
+        .filter_map(Value::as_str);
+    let corrections = ["text", "change"]
+        .into_iter()
+        .filter_map(|key| turn["continuation"][key].as_str());
+    let proposed = runs::grants(args, None).map_err(|_| "invalid_write_paths")?;
+    write_limits::resolve(
+        item.into_iter().chain(shared).chain(corrections),
+        b.dispatch.allowed.as_deref(),
+        &proposed,
+    )
+}
+
 fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
     let paths = runs::grants(a, None)?;
     if (readonly || a["work_kind"] == "read_only") && !paths.is_empty() {
@@ -237,6 +262,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut result;
     if op == "create" {
         input = create(a, dispatch, intent::goal_read_only(call.turn, a))?;
+        match bounded_paths(call.turn, a, &b) {
+            Ok(Some(paths)) => input["write_paths"] = json!(paths),
+            Ok(None) => {}
+            Err(reason) => return Ok(Preview::Unavailable(reason)),
+        }
         b.apply(&p, "0", &input)?;
         // A disposable ID makes the preview stable. The actual
         // work order ID is allocated only in the final write transaction.

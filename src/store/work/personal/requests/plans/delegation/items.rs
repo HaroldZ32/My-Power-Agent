@@ -653,7 +653,10 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             && intent::delivery_limit(subject);
         if preamble || universal || after_shared {
             limits.push(plain);
-            if (universal || after_shared) && quoted.is_empty() && !clause.is_empty() {
+            if !clause.is_empty()
+                && ((universal || after_shared) && quoted.is_empty()
+                    || write_limits::shared_limit(clause, &quoted))
+            {
                 common.push(clause);
             }
         }

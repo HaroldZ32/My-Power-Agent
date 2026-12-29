@@ -344,11 +344,26 @@ impl Service {
             if !self.policy.allow.contains(field(step, "action")?) {
                 return invalid("secretary_action_not_granted");
             }
-            if step["action"] == "create"
-                && step["write_paths"]
-                    != json!(self.policy.snapshots.get(project).map(|g| &g.write_paths))
-            {
-                return conflict("secretary_authority_changed");
+            if step["action"] == "create" {
+                let grant = self
+                    .policy
+                    .snapshots
+                    .get(project)
+                    .map(|g| g.write_paths.as_slice());
+                // Older plans captured only the project grant. New plans
+                // pin the narrower selection through review and handoff.
+                let expected = plan["_constraints"]
+                    .get("write_paths")
+                    .cloned()
+                    .unwrap_or_else(|| json!(grant));
+                let paths = runs::grants(step, None)?;
+                if step["write_paths"] != expected
+                    || grant.is_some_and(|p| {
+                        paths.iter().any(|path| !crate::snapshot::includes(p, path))
+                    })
+                {
+                    return conflict("secretary_authority_changed");
+                }
             }
         }
         Ok(())
@@ -499,26 +514,40 @@ impl Service {
             }
             push(json!({"action":"team"}))?;
         }
-        if action == "create" {
-            if let Some(grant) = self.policy.snapshots.get(&project) {
-                operation["write_paths"] = json!(grant.write_paths);
-            }
-        }
-        if action != "team" {
-            push(operation)?;
-        }
         let constraints = if action == "create" {
-            let Some(c) =
-                personal::workbench_constraints(field(input, "text")?, pending.last().unwrap())
-            else {
+            let raw = field(input, "text")?;
+            let Some(mut c) = personal::workbench_constraints(raw, &operation) else {
                 return Ok(
                     json!({"status":"clarify","project":project,"instance":uid,"reason":"no_delegation","summary":"没有收到明确的交办要求。"}),
                 );
             };
+            let grant = self
+                .policy
+                .snapshots
+                .get(&project)
+                .map(|g| g.write_paths.as_slice());
+            let paths = if c["read_only"] == true {
+                Some(Vec::new())
+            } else {
+                match personal::write_limits::resolve([raw], grant, &[]) {
+                    Ok(paths) => paths.or_else(|| grant.map(<[_]>::to_vec)),
+                    Err(reason) => {
+                        return Ok(json!({"status":"clarify","project":project,
+                        "instance":uid,"reason":reason,"summary":"请核对本项目允许修改的文件或目录。"}))
+                    }
+                }
+            };
+            if let Some(paths) = paths {
+                operation["write_paths"] = json!(paths);
+                c["write_paths"] = operation["write_paths"].clone();
+            }
             c
         } else {
             Value::Null
         };
+        if action != "team" {
+            push(operation)?;
+        }
         let appoint = pending.iter().any(|s| s["action"] == "team");
         let automatic = action == "automatic";
         let review = constraints["review"] == true;
