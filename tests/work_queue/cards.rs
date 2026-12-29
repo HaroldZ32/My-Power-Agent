@@ -15,8 +15,8 @@ fn setup() -> (Fixture, Store, Value) {
     let mut s = f.open();
     automatic(&mut s, "app");
     let b = board(&mut s);
-    let r = json!({"action":"preview","project":"app","expected_instance":b["instance"],"expected_policy_version":0,
-        "request_id":"original","text":"给登录补测试"});
+    let r = json!({"action":"work.preview","requires":"conversation.actions.v2","project":"app","expected_instance":b["instance"],"expected_policy_version":0,
+        "request_id":"original","operation":{"kind":"create","work_kind":"read_only","outcome":mint_random_hex(8).unwrap()}});
     (f, s, r)
 }
 fn allow(s: &mut Store, r: &mut Value) {
@@ -30,7 +30,12 @@ fn allow(s: &mut Store, r: &mut Value) {
 }
 fn approved(req: &Value, view: &Value) -> Value {
     let mut req = req.clone();
-    req["action"] = json!("send");
+    req["action"] = json!("work.submit");
+    if view["requires_confirm"] == true {
+        req["approve"] = json!(true);
+        req["operation_id"] = view["operation_id"].clone();
+        req["revision"] = view["revision"].clone();
+    }
     req["review_id"] = view["review_id"].clone();
     req
 }
@@ -40,23 +45,19 @@ fn denied(s: &mut Store, r: Value) {
         .is_err());
 }
 #[test]
-fn preview_is_private_and_checks_the_reviewed_message_board_and_policy() {
+fn v26_preview_is_private_and_checks_the_reviewed_operation_board_and_policy() {
     let (f, mut s, mut r) = setup();
-    let view = internal(&mut s, conversation(r.clone()));
-    assert_eq!(view["status"], "needs_access");
-    assert!(view["review_id"].is_null());
+    denied(&mut s, r.clone());
     allow(&mut s, &mut r);
     let view = internal(&mut s, conversation(r.clone()));
-    assert_eq!(view["card"]["leader"], "1");
     assert_eq!(view["card"]["action"], "create");
-    assert_eq!(view["card"]["outcome"], "给登录补测试");
+    assert_eq!(view["card"]["outcome"], r["operation"]["outcome"]);
     assert_eq!(view["card"]["may_start"], true);
-    assert!(view["card"]["acceptance"].is_string());
     assert_eq!(view, internal(&mut s, conversation(r.clone())));
     assert!(view["review_id"].is_string());
     let old = approved(&r, &view);
     let mut altered = old.clone();
-    altered["text"] = json!("交办另一件事");
+    altered["operation"]["outcome"] = json!(mint_random_hex(10).unwrap());
     denied(&mut s, altered);
     write(&mut s, "app", goal());
     denied(&mut s, old);
@@ -70,9 +71,10 @@ fn preview_is_private_and_checks_the_reviewed_message_board_and_policy() {
     let fresh = internal(&mut s, conversation(r.clone()));
     assert_ne!(fresh["review_id"], view["review_id"]);
     let sent = approved(&r, &fresh);
-    let start = internal(&mut s, conversation(sent.clone()));
-    assert_eq!(start["review_id"], fresh["review_id"]);
-    let done = internal(&mut s, step(&start));
+    let done = internal(&mut s, conversation(sent.clone()));
+    assert_eq!(done["review_id"], fresh["review_id"]);
+    drop(s);
+    let mut s = f.open();
     assert_eq!(done["status"], "done");
     assert_eq!(internal(&mut s, conversation(sent)), done);
     assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 2);
@@ -87,40 +89,90 @@ fn preview_is_private_and_checks_the_reviewed_message_board_and_policy() {
     denied(&mut s, approved(&r, &next));
 }
 #[test]
-fn questions_reports_and_ambiguous_targets_never_create_an_action_card() {
+fn v26_legacy_receipt_is_read_only_and_new_legacy_text_is_rejected() {
+    let (f, mut s, mut r) = setup();
+    allow(&mut s, &mut r);
+    let old = json!({"action":"send","project":"app","text":mint_random_hex(20).unwrap(),"use_host":false,"request_id":"legacy"});
+    let saved = json!({"instance":r["expected_instance"],"request_id":"legacy","project":"app","operation_id":"prior","status":"running",
+        "pending":[{"action":"create","idempotency_key":"existing"}]});
+    for action in ["preview", "send"] {
+        let mut req = old.clone();
+        req["action"] = json!(action);
+        assert_eq!(
+            s.execute_control(ControlCommand::Work(conversation(req)))
+                .unwrap_err()
+                .code(),
+            "structured_action_required"
+        );
+    }
+    f.db()
+        .execute(
+            "INSERT INTO secretary_requests VALUES('prior','legacy',?,?,0)",
+            params![old.to_string(), saved.to_string()],
+        )
+        .unwrap();
+    for action in ["send", "preview"] {
+        let mut req = old.clone();
+        req["action"] = json!(action);
+        let view = internal(&mut s, conversation(req));
+        assert_eq!(view["status"], "running");
+        assert_eq!(view["operation_id"], "prior");
+    }
+    assert_eq!(board(&mut s)["orders"], json!([]));
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM dispatch_sources", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn v26_operation_rejects_unbound_targets_and_separates_decision_from_preview() {
     let (_f, mut s, mut r) = setup();
     allow(&mut s, &mut r);
-    for v in [
-        "你觉得要不要加个测试？",
-        "成员报告：给登录补测试",
-        "就按刚才说的做",
-        "交办合并分支",
-        "给登录补测试？",
-        "开工这个目标",
+    for op in [
+        json!({"kind":"answer","order_id":"x","order_version":1,"question_id":"q","revision":1,"note":"n"}),
+        json!({"kind":"query","project":"app"}),
+        json!({"kind":"create","outcome":"a","project_ref":r["expected_instance"],"work_kind":"read_only"}),
+        json!({"kind":"create","outcome":"a","work_kind":"read_only","write_scope":{"mode":"restricted","allow":["."]}}),
+        json!({"kind":"move","order_id":"x","order_version":1,"position":1}),
+        json!({"kind":"runtime.set"}),
     ] {
-        r["text"] = json!(v);
-        let view = internal(&mut s, conversation(r.clone()));
-        assert_eq!(view["status"], "clarify", "{v}");
-        assert!(view["review_id"].is_null());
+        let mut invalid = r.clone();
+        invalid["operation"] = op;
+        denied(&mut s, invalid);
     }
-    for outcome in ["登录页面", "登录补测试"] {
-        let mut job = goal();
-        job["outcome"] = json!(outcome);
-        write(&mut s, "app", job);
+    for key in [
+        "use_host",
+        "id",
+        "project_read",
+        "_device",
+        "expected_version",
+    ] {
+        let mut invalid = r.clone();
+        invalid[key] = json!(true);
+        denied(&mut s, invalid);
     }
-    r["text"] = json!("登录做到哪了？");
-    let found = internal(&mut s, conversation(r.clone()));
-    assert_eq!(found["status"], "clarify");
-    assert_eq!(found["choices"].as_array().unwrap().len(), 2);
-    r["text"] = json!("谁在做登录页面？");
-    let found = internal(&mut s, conversation(r.clone()));
-    assert_eq!(found["cards"][0]["owner"], "1");
-    assert!(found["review_id"].is_null());
-    r["text"] = json!("暂停领取新任务");
-    let stop = internal(&mut s, conversation(r.clone()));
-    assert_eq!(stop["card"]["queued"], 2);
-    assert_eq!(stop["card"]["on"], false);
-    assert!(board(&mut s)["automatic"] == true);
+    let current = board(&mut s);
+    r["operation"] = json!({"kind":"automatic","expected_version":current["version"],"on":false});
+    let view = internal(&mut s, conversation(r.clone()));
+    assert_eq!(view["requires_confirm"], true);
+    assert_eq!(board(&mut s)["automatic"], true);
+    let sent = approved(&r, &view);
+    for key in ["approve", "operation_id", "revision", "review_id"] {
+        let mut wrong = sent.clone();
+        wrong.as_object_mut().unwrap().remove(key);
+        denied(&mut s, wrong);
+    }
+    let done = internal(&mut s, conversation(sent.clone()));
+    assert_eq!(done["approved"], true);
+    assert_eq!(board(&mut s)["automatic"], false);
+    assert_eq!(internal(&mut s, conversation(sent.clone())), done);
+    let mut reversed = sent;
+    reversed["approve"] = json!(false);
+    denied(&mut s, reversed);
 }
 #[test]
 fn live_progress_distinguishes_queued_startup_finishing_and_user_review() {
@@ -178,22 +230,49 @@ fn live_progress_distinguishes_queued_startup_finishing_and_user_review() {
 }
 
 #[test]
-fn resident_review_warns_of_direct_dispatch_with_automatic_off() {
-    let f = Fixture::new();
-    let mut s = f.open();
-    let b = user(&mut s, "demo", json!({"action":"list"}));
-    let policy = internal(
+fn v26_resident_or_paused_projects_never_wake_from_a_device_grant() {
+    let (f, mut s, mut r) = setup();
+    allow(&mut s, &mut r);
+    write(&mut s, "app", json!({"action":"automatic","on":false}));
+    let pair = internal(
         &mut s,
-        delegation(
-            json!({"action":"access","version":0,"project":"demo","instance":b["instance"],"enabled":true}),
+        conversation(
+            json!({"action":"pair","project":"app","label":"p","permissions":["read","create"]}),
         ),
     );
-    let r = json!({"action":"preview","project":"demo","expected_instance":b["instance"],"expected_policy_version":policy["version"],"request_id":"direct","text":"给登录补测试"});
-    let view = internal(&mut s, conversation(r));
-    assert_eq!(view["status"], "review", "{view}");
-    assert_eq!(view["card"]["mode"], "resident");
-    assert_eq!(view["card"]["automatic"], false);
-    assert_eq!(view["card"]["may_start"], true);
+    let send = |request: Value| W::Conversation {
+        request,
+        device: Some(sha256_hex(pair["token"].as_str().unwrap())),
+    };
+    let review = internal(&mut s, send(r.clone()));
+    assert_eq!(review["card"]["may_start"], false);
+    let submit = approved(&r, &review);
+    denied(&mut s, submit.clone());
+    let out = s
+        .execute_control(ControlCommand::Work(send(submit.clone())))
+        .unwrap();
+    assert!(out.wake.is_none() && out.events.is_empty());
+    assert_eq!(out.value["status"], "waiting");
+    assert_eq!(
+        out.value["blocked"],
+        "project_execution_authorization_required"
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(out.value, internal(&mut s, send(submit)));
+    assert!(internal(&mut s, W::Next).is_null());
+    let count = f
+        .db()
+        .query_row(
+            "SELECT count(*) FROM dispatch_call_items m JOIN dispatch_sources s ON s.id=m.source_id
+      WHERE s.sealed=1 AND m.api_ref IS NOT NULL AND s.device=?",
+            [pair["device_id"].as_str().unwrap()],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(board(&mut s)["orders"], json!([]));
 }
 
 #[test]
@@ -365,4 +444,218 @@ fn inquiry_turns_do_not_cross_a_change_of_appointment_or_authority() {
     );
     assert!(!messages.to_string().contains("old office"));
     assert!(!messages.to_string().contains("revoked"));
+}
+
+#[test]
+fn v26_versions_bind_move_answer_and_rework_to_the_right_order() {
+    let (_fixture, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    let first = write(&mut s, "app", goal());
+    let second = write(&mut s, "app", goal());
+    req["action"] = json!("work.submit");
+    req["operation"] = json!({"kind":"query"});
+    let initial = internal(&mut s, conversation(req.clone()));
+    let id = second["id"].clone();
+    assert_eq!(initial["orders"][0]["order_id"], first["id"]);
+    assert_eq!(initial["orders"][1]["order_id"], id);
+    req["request_id"] = json!("move");
+    req["operation"] = json!({"kind":"move","order_id":id,"position":1,
+        "order_version":initial["orders"][1]["order_version"],"board_version":initial["board_version"]});
+    let mut stale = req.clone();
+    stale["operation"]["order_version"] = json!(999);
+    denied(&mut s, stale);
+    let moved = internal(&mut s, conversation(req.clone()));
+    assert_eq!(moved["id"], id);
+    assert_eq!(moved, internal(&mut s, conversation(req.clone())));
+    req["request_id"] = json!("again");
+    denied(&mut s, req.clone());
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["id"], id);
+    complete(&mut s, &job, json!({"action":"wait","note":"f"}));
+    let waiting = board(&mut s)["orders"][0].clone();
+    assert_eq!(waiting["state"], "WAITING");
+    req["request_id"] = json!("answer");
+    req["operation"] =
+        json!({"kind":"answer","order_id":id,"order_version":waiting["version"],"note":"a"});
+    let answered = internal(&mut s, conversation(req.clone()));
+    assert_eq!(answered["id"], id);
+    assert_eq!(answered, internal(&mut s, conversation(req.clone())));
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["id"], id);
+    complete(&mut s, &job, json!({"action":"submit","evidence":"e"}));
+    req["request_id"] = json!("progress");
+    req["operation"] = json!({"kind":"query"});
+    let status = internal(&mut s, conversation(req.clone()));
+    let submission = &status["orders"][0]["submission_version"];
+    assert!(submission.is_number());
+    req["request_id"] = json!("rework");
+    req["operation"] = json!({"kind":"rework","order_id":id,"submission_version":0,"note":"r"});
+    denied(&mut s, req.clone());
+    req["operation"]["submission_version"] = submission.clone();
+    let rework = internal(&mut s, conversation(req.clone()));
+    assert_eq!(rework["id"], id);
+    assert_eq!(rework, internal(&mut s, conversation(req)));
+    assert_eq!(board(&mut s)["orders"][0]["state"], "READY");
+}
+
+#[test]
+fn v26_project_execution_is_rechecked_after_dispatch_before_child_claim() {
+    let (fixture, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    let pair = internal(
+        &mut s,
+        conversation(
+            json!({"action":"pair","project":"app","label":"p","permissions":["read","create"]}),
+        ),
+    );
+    req["action"] = json!("work.submit");
+    req["operation"] = json!({"kind":"create","work_kind":"read_only","outcome":"a",
+        "scope":"s","acceptance":"a","verification":"v"});
+    let done = internal(
+        &mut s,
+        W::Conversation {
+            request: req.clone(),
+            device: Some(sha256_hex(pair["token"].as_str().unwrap())),
+        },
+    );
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["id"], done["order_id"]);
+    complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"w","actions":[
+        {"action":"create","owner":"2","outcome":"c","scope":"c","acceptance":"v"}]}),
+    );
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 2);
+    internal(
+        &mut s,
+        delegation(
+            json!({"action":"access","version":1,"project":"app","instance":req["expected_instance"],"enabled":false}),
+        ),
+    );
+    drop(s);
+    let mut s = fixture.open();
+    assert!(internal(&mut s, W::Next).is_null());
+    let current = board(&mut s);
+    assert!(
+        current["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["dispatch_blocker"] == "project_execution_authorization_required"),
+        "{current}"
+    );
+}
+
+#[test]
+fn v26_before_dispatch_requires_the_original_device_and_confirm() {
+    let (fixture, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    req["operation"]["review"] = json!("before_dispatch");
+    let mut pair = |label, permissions| {
+        let d = internal(
+            &mut s,
+            conversation(
+                json!({"action":"pair","project":"app","label":label,"permissions":permissions}),
+            ),
+        );
+        sha256_hex(d["token"].as_str().unwrap())
+    };
+    let creator = pair("c", json!(["read", "create"]));
+    let authorized = pair("a", json!(["read", "create", "confirm"]));
+    let other = pair("b", json!(["read", "create", "confirm"]));
+    let send = |request: Value, device: &str| W::Conversation {
+        request,
+        device: Some(device.to_owned()),
+    };
+    let preview = internal(&mut s, send(req.clone(), &creator));
+    assert!(s
+        .execute_control(ControlCommand::Work(send(
+            approved(&req, &preview),
+            &creator
+        )))
+        .is_err());
+    let view = internal(&mut s, send(req.clone(), &authorized));
+    let mut decision = approved(&req, &view);
+    assert!(s
+        .execute_control(ControlCommand::Work(send(decision.clone(), &other)))
+        .is_err());
+    drop(s);
+    let mut s = fixture.open();
+    assert!(s
+        .execute_control(ControlCommand::Work(send(decision.clone(), &authorized)))
+        .is_err());
+    let fresh = internal(&mut s, send(req.clone(), &authorized));
+    decision = approved(&req, &fresh);
+    decision["approve"] = json!(false);
+    let declined = internal(&mut s, send(decision.clone(), &authorized));
+    assert_eq!(declined["status"], "declined");
+    assert_eq!(
+        declined,
+        internal(&mut s, send(decision.clone(), &authorized))
+    );
+    decision["approve"] = json!(true);
+    assert!(s
+        .execute_control(ControlCommand::Work(send(decision, &authorized)))
+        .is_err());
+    assert_eq!(board(&mut s)["orders"], json!([]));
+}
+
+#[test]
+fn v26_signed_question_requires_current_revision_and_text_answer_wakes_once() {
+    let fixture = Fixture::new();
+    let mut s = fixture.open();
+    let q = s
+        .execute(
+            "1",
+            &json!({"op":"ask_human","prompt":mint_random_hex(12).unwrap()}),
+        )
+        .unwrap()
+        .0;
+    let uid = user(&mut s, "demo", json!({"action":"list"}))["instance"].clone();
+    let access = internal(
+        &mut s,
+        delegation(
+            json!({"action":"access","project":"demo","instance":uid,"enabled":true,"version":0}),
+        ),
+    );
+    let mut req = json!({"action":"work.submit","requires":"conversation.actions.v2",
+        "project":"demo","expected_instance":uid,"expected_policy_version":access["version"],
+        "request_id":"answer-q","operation":{"kind":"answer","question_id":q["question_id"],
+        "revision":999,"note":mint_random_hex(12).unwrap()}});
+    denied(&mut s, req.clone());
+    req["operation"]["revision"] = q["submission_id"].clone();
+    let answer = s
+        .execute_control(ControlCommand::Work(conversation(req.clone())))
+        .unwrap();
+    assert_eq!(answer.value["status"], "answered");
+    assert!(answer.wake.is_some());
+    drop(s);
+    let mut s = fixture.open();
+    let replay = s
+        .execute_control(ControlCommand::Work(conversation(req)))
+        .unwrap();
+    assert_eq!(answer.value, replay.value);
+    assert!(replay.wake.is_none());
+}
+
+#[test]
+fn v26_execution_scope_blocks_preview_and_receipt_before_first_claim() {
+    let (_fixture, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    write(&mut s, "app", json!({"action":"leave","agent":"2"}));
+    req["operation"]["work_kind"] = json!("change");
+    let review = internal(&mut s, conversation(req.clone()));
+    assert_eq!(review["card"]["may_start"], false);
+    assert_eq!(review["card"]["blocked"], "missing_implementation_member");
+    let sent = approved(&req, &review);
+    let issued = internal(&mut s, conversation(sent.clone()));
+    assert_eq!(issued["blocked"], review["card"]["blocked"]);
+    assert_eq!(issued["claimed"], false);
+    assert_eq!(
+        board(&mut s)["orders"][0]["dispatch_blocker"],
+        issued["blocked"]
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(issued, internal(&mut s, conversation(sent)));
 }

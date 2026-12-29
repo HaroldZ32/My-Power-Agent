@@ -297,6 +297,9 @@ impl App {
             add("coordinate", Op::Coordination);
             add("scope", Op::ScopeMenu);
             add("dm", Op::Direct(direct::Operation::Contacts));
+            if self.data["action_caps"].is_object() {
+                add("actions", Op::Actions);
+            }
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
@@ -322,6 +325,7 @@ impl App {
                     add("delegate", Op::Delegations);
                 }
             }
+            add("availability", Op::Availability);
             add("model", Op::Models);
             add("theme", Op::Theme);
             options.push((
@@ -673,6 +677,7 @@ impl App {
                     *index = 0;
                 }
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
+                Some(Dialog::Action(form)) => form.paste(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
                 None if self.conference.is_some() => self.conference_paste(value),

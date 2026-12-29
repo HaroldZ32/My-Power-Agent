@@ -179,7 +179,11 @@ def device_races(lab):
 
         phone, tablet = pair("mobile"), pair("tablet")
         key = nonce()
-        req = dict(project="a", action="send", text="给 a 下单，做一份导出报告", request_id=key)
+        caps = lab.api("conversation", project="a", action="capabilities")
+        assert "conversation.actions.v2" in caps["capabilities"]
+        req = dict(project="a", action="work.submit", requires="conversation.actions.v2", request_id=key,
+                   expected_instance=uid, expected_policy_version=caps["policy_version"],
+                   operation=dict(kind="create", work_kind="read_only", outcome=nonce(), dispatch="hold"))
         first_posts = threading.Barrier(3)
 
         def submit(_index):
@@ -195,17 +199,17 @@ def device_races(lab):
         assert left["status"] == right["status"] == "done"
         assert left["order_id"] != right["order_id"] and left["operation_id"] != right["operation_id"]
         assert "_dispatch_source" not in left
-        lab.request("conversation", dict(req, text="给 a 下单，扩大范围"), token=phone["token"], code=409)
+        lab.request("conversation", dict(req, operation=dict(req["operation"], outcome=nonce())), token=phone["token"], code=409)
         lab.write(action="leader", agent=MEMBER)
-        ref = dict(action="matters", project="a", matter_id=left["operation_id"])
+        ref = dict(action="receipt", project="a", request_id=key)
+        assert lab.request("conversation", ref, token=tablet["token"])["operation_id"] == right["operation_id"]
         barrier = threading.Barrier(6)
 
         def retry(index):
             barrier.wait(timeout=15)
             if index % 2 == 0:
                 return lab.request("conversation", req, token=phone["token"])
-            row, = lab.request("conversation", ref, token=tablet["token"])["matters"]
-            return row["receipt"]
+            return lab.request("conversation", ref, token=phone["token"])
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             replies = list(pool.map(retry, range(6)))
@@ -216,7 +220,7 @@ def device_races(lab):
                          JOIN dispatch_sources s ON s.id=o.source ORDER BY o.created_ms""")
         assert {d for d, _, _ in rows} == {phone["device_id"], tablet["device_id"]}
         assert {k for _, k, _ in rows} == {key}
-        local = lab.api("secretary", **req)
+        local = lab.api("conversation", **req)
         assert local["order_id"] not in {left["order_id"], right["order_id"]}
         assert lab.api("conversation", **req)["order_id"] == local["order_id"]
         assert len(lab.board()["orders"]) == 3
@@ -229,7 +233,7 @@ def device_races(lab):
         lab.new_project("a", {"check.txt": "replacement"})
         assert lab.board()["instance"] != uid
         fresh = pair("new")
-        lab.request("conversation", ref, token=fresh["token"], code=403)
+        lab.request("conversation", ref, token=fresh["token"], code=404)
         lab.request("conversation", req, token=tablet["token"], code=401)
         assert not lab.board()["orders"]
         print("V03", dict(original_ids=[left["order_id"], right["order_id"], local["order_id"]],

@@ -1092,3 +1092,32 @@ fn v26_retired_run_is_never_matched_as_project_start() {
         assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
     }
 }
+
+#[test]
+fn v26_project_forms_never_copy_the_draft_or_downgrade_to_send() {
+    let mut app = room();
+    app.composer.draft.editor.insert("unshared");
+    assert!(app.make_request(Action::Write, "unshared").is_err());
+    assert!(app.begin_action(Some(Form::Read)).is_none());
+    assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+    app.data["action_caps"] = json!({"project":"demo","instance":"u-1","policy_version":4,"capabilities":["conversation.actions.v2"]});
+    let (op, raw) = app.begin_action(Some(Form::Query)).unwrap();
+    assert!(op == Op::ReviewAction);
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap(),
+        json!({"kind":"query"})
+    );
+    assert!(app.begin_action(Some(Form::Move)).is_none());
+    for value in ["WO-1", "2"] {
+        app.paste(value);
+        assert!(key(&mut app, Enter).is_none());
+    }
+    app.paste("1");
+    let (op, raw) = key(&mut app, Enter).unwrap();
+    assert!(op == Op::ReviewAction);
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap(),
+        json!({"kind":"move","order_id":"WO-1","order_version":2,"position":1,"board_version":9})
+    );
+    assert_eq!(app.composer.draft.editor.text, "unshared");
+}

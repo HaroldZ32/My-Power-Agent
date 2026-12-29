@@ -38,6 +38,7 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
 #matters article:first-child{border:0;padding-top:0}#matters article p{margin:4px 0}
 #matters small{display:block}#status,#link,#subject{overflow-wrap:anywhere}
 #compose{border-top:1px solid var(--line);padding:14px 16px}#compose textarea{display:block;width:100%;resize:vertical;border-radius:9px;min-height:68px;margin:10px 0}
+#actions{border-top:1px solid var(--line);padding:14px 16px}#actions form{display:grid;gap:10px;margin-top:10px}#actions label{display:grid;gap:4px}#actions input{width:100%}#actionResult{max-height:18em;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;margin-top:10px}
 #compose label{font-size:13px}#compose input[type=checkbox]{width:auto;min-width:auto}
 #compose input[type=datetime-local]{width:auto;max-width:100%;font-size:14px}
 .end{justify-content:space-between}#mode{font-size:14px}
@@ -124,14 +125,32 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
 <form id="compose">
 <div id="link" hidden><span></span> <button type="button">取消引用</button></div>
 <div class="row">
-<select id="mode" aria-label="发送方式"><option value="send">查询或交办</option><option value="chat">只聊天</option><option value="track">添加待办</option></select>
+<select id="mode" aria-label="发送方式"><option value="chat">只聊天</option><option value="track">添加待办</option></select>
 <label id="modelOption" hidden><input id="model" type="checkbox">调用模型，可能产生费用</label>
 <input id="due" aria-label="提醒时间" type="datetime-local" hidden>
 </div>
-<textarea id="text" required rows="2" maxlength="1200" aria-label="项目消息" placeholder="查询进度，或交办一个明确的目标…" disabled></textarea>
+<textarea id="text" required rows="2" maxlength="1200" aria-label="项目消息" placeholder="在项目内共享消息" disabled></textarea>
 <div class="row end"><small id="tip">仅在项目授权范围内办理</small>
 <button type="button" id="stop" hidden>中断生成</button><button id="send" class="primary" disabled>发送</button></div>
 </form>
+<details id="actions" hidden>
+<summary>办理项目操作 · 不调用对话模型</summary>
+<form id="actionForm">
+<label>操作<select id="actionKind" required>
+<option value="query">查看进度和版本</option>
+<option value="create">新建目标</option>
+<option value="answer">答复工单</option>
+<option value="question">答复请示</option>
+<option value="move">调整优先级</option>
+<option value="rework">退回修改</option>
+<option value="automatic">更改自动领取</option>
+</select></label>
+<div id="actionFields" class="grid"></div>
+<small>操作只使用此处填写的资料。项目已有独立授权时，可由项目执行者领取任务。</small>
+<div class="row"><button id="actionCheck">查看进度</button><button type="button" id="actionSubmit" class="primary" hidden>确认提交</button><button type="button" id="actionCancel" hidden>拒绝</button></div>
+</form>
+<div id="actionResult" aria-live="polite" hidden></div>
+</details>
 </section>
 <aside>
 <section id="meetingPanel" hidden>
@@ -304,6 +323,10 @@ function status(text,bad=false){
 }
 function reset(clear=false){
   closeMeeting()
+  el('actions').hidden=true
+  el('actions').open=false
+  el('actionResult').textContent=''
+  el('actionFields').replaceChildren()
   el('meetingPanel').hidden=true
   el('meetings').replaceChildren()
   el('meetingSearch').value=''
@@ -365,8 +388,8 @@ function changeMode(){
   el('modelOption').hidden=mode!=='chat'||!active?.can('model')
   el('due').hidden=mode!=='track'
   if(mode!=='chat'&&active)quote(active,null)
-  el('text').placeholder=mode==='track'?'记录目标，选择可选的提醒时间':mode==='chat'?'写下消息，不会创建工单':'例如“进度怎么样”或“交办 补登录测试”'
-  el('tip').textContent=mode==='track'?'只跟踪，不下单':mode==='chat'?'此项目内共享':'仅在项目授权范围内办理'
+  el('text').placeholder=mode==='track'?'记录目标，选择可选的提醒时间':'写下消息，不会创建工单'
+  el('tip').textContent=mode==='track'?'只跟踪，不下单':'此项目内共享'
 }
 const deliveryStates={WAITING_APPROVAL:'待授权',QUEUED:'已排队',PREPARING:'正在准备',ISSUED:'已发出，等待回执',SUCCEEDED:'交付完成',FAILED:'执行失败',REVOKED:'已撤权',CANCELLED:'已取消',UNCERTAIN:'结果待核对',DRIFTED:'基线已变更'}
 const methods={archive:'源码包',directory:'还原目录',git:'本地 Git',github:'GitHub'}
@@ -1059,7 +1082,19 @@ async function connect(){
     s.canDeliver=info.delivery_confirmation===true&&s.can('delivery_confirm')&&s.can('delivery_read')&&info.capabilities.includes('delivery.confirm.v1')
     el('mode').querySelector('[value=chat]').disabled=!s.can('chat')
     el('mode').querySelector('[value=track]').disabled=!s.can('track')
-    el('mode').value='send'
+    el('compose').hidden=!s.can('chat')&&!s.can('track')
+    el('mode').value=s.can('chat')?'chat':'track'
+    if(info.capabilities.includes('conversation.actions.v2')&&info.instance&&Number.isSafeInteger(info.policy_version)){
+      s.policy=info.policy_version
+      for(const option of el('actionKind').options){
+        const name=option.value==='question'?'answer':option.value
+        option.disabled=name!=='query'&&(!s.can(name)||name==='automatic'&&!s.can('confirm'))
+      }
+      el('actions').hidden=false
+      el('actions').open=el('compose').hidden
+      el('actionKind').value='query'
+      actionFields()
+    }
     changeMode()
     el('subject').textContent=s.project+' · 项目对话'
     el('text').disabled=false
@@ -1077,7 +1112,7 @@ async function submit(s,body){
   if(!s||s!==active||s.busy)return
   s.busy=true
   el('send').disabled=true
-  const writing=['send','chat','follow_up','track'].includes(body.action)
+  const writing=['chat','follow_up','track'].includes(body.action)
   if(body.use_host&&s.can('interrupt')){
     el('stop').hidden=false
     el('stop').onclick=()=>api(s,{action:'interrupt',request_id:body.request_id}).catch(e=>fail(s,e))
@@ -1100,16 +1135,125 @@ async function submit(s,body){
     if(active===s){s.busy=false;el('send').disabled=false;el('stop').hidden=true}
   }
 }
+// A dedicated form owns these fields. Neither the composer nor quoted
+// messages are consulted. One pending request survives a transport retry.
+function invalidateAction(){
+  if(active)active.form=null
+  el('actionSubmit').hidden=true
+  el('actionCancel').hidden=true
+  el('actionResult').hidden=true
+}
+function actionFields(){
+  invalidateAction()
+  const kind=el('actionKind').value,fields=el('actionFields')
+  el('actionCheck').textContent=kind==='query'?'查看进度':'预览操作'
+  fields.replaceChildren()
+  const add=(key,label,options)=>{
+    const node=document.createElement('label')
+    node.textContent=label
+    const input=document.createElement(Array.isArray(options)?'select':options==='text'?'textarea':'input')
+    input.name=key
+    input.required=true
+    if(Array.isArray(options)){
+      for(const [value,label] of options)input.add(new Option(label,value))
+    }else if(options==='number'){
+      input.type='number'
+      input.min=['board_version','expected_version'].includes(key)?0:1
+      input.max=Number.MAX_SAFE_INTEGER
+    }else input.maxLength=options==='text'?4096:256
+    node.append(input)
+    fields.append(node)
+  }
+  if(kind==='create'){
+    add('outcome','目标','text')
+    add('work_kind','工作性质',[['read_only','只读调查'],['change','允许在项目授权内修改']])
+    add('dispatch','安排',[['register','登记草稿'],['hold','暂缓'],['execute','交办执行']])
+    add('delivery','交付',[['local_only','仅在本机交付'],['policy','按项目策略']])
+  }
+  if(['answer','move','rework'].includes(kind)){
+    add('order_id',kind==='rework'?'根单号':'工单号')
+    if(kind==='rework')add('submission_version','提交版本','number')
+    else add('order_version','工单版本','number')
+  }
+  if(kind==='question'){
+    add('question_id','请示编号')
+    add('revision','请示版本','number')
+  }
+  if(['question','answer','rework'].includes(kind))add('note',kind==='rework'?'返工说明':'答复','text')
+  if(kind==='move'){
+    add('position','目标位置','number')
+    add('board_version','看板版本','number')
+  }
+  if(kind==='automatic'){
+    add('expected_version','看板版本','number')
+    add('on','自动领取',[['false','暂停新领取'],['true','恢复新领取']])
+  }
+}
+async function workAction(decision){
+  const s=active
+  if(!s||s.formBusy||s.policy===undefined)return
+  const chosen=el('actionKind').value,kind=chosen==='question'?'answer':chosen
+  const result=el('actionResult')
+  if(decision===undefined){
+    const operation={kind}
+    for(const node of el('actionFields').querySelectorAll('[name]')){
+      operation[node.name]=node.type==='number'?node.valueAsNumber:node.name==='on'?node.value==='true':node.value.trim()
+    }
+    if(!s.form)s.form={request_id:uuid(),operation}
+  }
+  const form=s.form
+  if(!form||decision!==undefined&&!form.review)return
+  const body={action:kind==='query'||decision!==undefined?'work.submit':'work.preview',
+    requires:'conversation.actions.v2',expected_instance:s.instance,expected_policy_version:s.policy,
+    request_id:form.request_id,operation:form.operation}
+  if(decision!==undefined){
+    for(const key of ['operation_id','review_id','revision'])body[key]=form.review[key]
+    if(form.review.requires_confirm)body.approve=decision
+  }
+  s.formBusy=true
+  try{
+    const reply=await api(s,body)
+    if(active!==s||s.form!==form)return
+    if(reply.instance!==s.instance||reply.request_id!==form.request_id)throw Error('操作回执不匹配，请重新连接。')
+    if(body.action==='work.preview'){
+      if(!reply.review_id||!reply.operation_id||reply.policy_version!==s.policy)throw Error('核对信息不完整。')
+      form.review=reply
+      el('actionSubmit').hidden=reply.requires_confirm&&!s.can('confirm')
+      el('actionCancel').hidden=!reply.requires_confirm||!s.can('confirm')
+      result.textContent=(el('actionSubmit').hidden?'此设备缺少核准权限。':'请核对后再提交。')+'有效至 '+new Date(reply.expires_ms).toLocaleTimeString()+'\n'+JSON.stringify(reply.card,null,2)
+    }else{
+      invalidateAction()
+      if(kind==='query'){
+        result.replaceChildren()
+        node('p','看板 v'+reply.board_version+' · 自动领取'+(reply.automatic?'已启用':'已关闭'),result)
+        for(const order of reply.orders){
+          const row=node('article','',result)
+          node('b',order.order_id+' · '+order.state,row)
+          node('p','位置 '+order.position+' · 工单 v'+order.order_version+(order.submission_version?' · 提交 v'+order.submission_version:''),row)
+          if(s.meetings)meetingTask(row,s.project,s.instance,order.order_id)
+        }
+      }else result.textContent=(reply.status==='waiting'?'已登记，等待授权或前置条件。\n':reply.status==='declined'?'已拒绝。\n':'')+JSON.stringify(reply,null,2)
+    }
+    result.hidden=false
+  }catch(err){
+    if(active!==s||s.form!==form)return
+    if(err.code===409){
+      invalidateAction()
+      if(err.reason==='secretary_policy_changed')status('项目授权已变化，请重新连接。',true)
+      else fail(s,err)
+    }else fail(s,err)
+  }finally{s.formBusy=false}
+}
+el('actionKind').onchange=actionFields
+el('actionFields').oninput=invalidateAction
+el('actionForm').onsubmit=e=>{e.preventDefault();workAction()}
+el('actionSubmit').onclick=()=>workAction(true)
+el('actionCancel').onclick=()=>workAction(false)
 el('compose').onsubmit=e=>{
   e.preventDefault()
   const s=active,text=el('text').value.trim()
   if(!s||!text)return
   const op={action:el('mode').value,text}
-  const end=text.search(/[。\n]/u)
-  const tail=end<0?'':text.slice(end+1)
-  if(op.action==='send'&&(/源码包|明天早上|明天上午|自动合并/u.test(tail)||(tail.includes('提')&&/PR/i.test(tail)))){
-    op.requires='secretary.followups.v1'
-  }
   if(op.action==='track'&&el('due').value){
     const d=new Date(el('due').value)
     op.due_ms=d.getTime()
