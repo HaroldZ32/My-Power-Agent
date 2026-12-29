@@ -103,7 +103,7 @@
 
 配置页可为当前项目配对只读、聊天与跟踪、查看与确认或办理工单的设备。支持交付的快照项目另有「查看交付与回执」和「查看并授权交付」两种选择。原「查看与确认」只办理普通确认。核对动作后按 Y 生成一次性显示的令牌。复制后关闭弹窗，按 R 刷新设备列表。选中设备后可撤销。需要自定义授权时使用下方请求。
 
-本机 `secretary` 提供 `profile` 和 `access`，均要求最近读取的策略版本。修改服务只替换所选角色的宿主与模型，既有项目和人员身份绑定保留。对话请求可带 `expected_instance`，`send` 和 `chat` 还可带 `expected_policy_version`。如果用户核对后目标实例或策略发生变化，服务端会拒绝过期请求。请按 R 复核后再操作。
+本机 `secretary` 提供 `profile` 和 `access`，均要求最近读取的策略版本。修改服务只替换所选角色的宿主与模型，既有项目和人员身份绑定保留。结构化操作须带 `expected_instance` 和 `expected_policy_version`，`chat` 也可附上这两项。如果用户核对后目标实例或策略发生变化，服务端会拒绝过期请求。请按 R 复核后再操作。
 
 `mpa --legacy` 或 `mpa 0 --legacy` 进入旧版面板。若服务端尚不支持新接口，先使用此入口。重定向时无参数 `mpa` 仍显示帮助，`mpa 0` 沿用原交互脚本。上述切换均保留已有记录。
 
@@ -147,17 +147,17 @@ mpa_project conversation '{"action":"pair","project":"app","label":"phone","perm
 
 ```json
 {"ok":true,"project":"app","instance":"项目实例编号","device":true,
- "capabilities":["conversation.v1","conversation.sse.v1","secretary.continuity.v1","secretary.followups.v1"],
+ "policy_version":5,"capabilities":["conversation.v1","conversation.actions.v2","conversation.sse.v1","secretary.continuity.v1","secretary.followups.v1"],
  "permissions":["cancel","chat","confirm","read","track"],"delivery_confirmation":false}
 ```
 
-按能力与动作权限的交集显示控件。[交办后续要求](secretary.zh-CN.md#交付要求和次日进度)需要 `secretary.followups.v1`。设备同时需要 `create` 和 `track`，可用 `send` 把源码包、PR 要求或次日汇报与已有项目中的新目标关联起来。请求附带 `"requires":"secretary.followups.v1"`，避免旧服务把后续要求当成普通目标。登记以后仍需另外授权外部动作。管理端还会报告 `director.proposals`。旧版提案使用独立的 [director 端点和令牌](workflows.md#秘书总经理和设备)，在网页选择「旧版提案」。两种令牌不互通。未声明交付确认能力时，不能用普通确认办理对外操作。
+按能力与动作权限的交集显示控件。项目操作入口需要 `conversation.actions.v2`。网页在「办理项目操作」中选择动作，终端在已选项目用 `/actions` 打开表单。操作和聊天分别填写。旧版服务没有声明能力时保留草稿，不把草稿改写成口令。跟踪、会议、交付各用其专有权限及独立请求。管理端还会报告 `director.proposals`。旧版提案使用独立的 [director 端点和令牌](workflows.md#秘书总经理和设备)，在网页选择「旧版提案」。两种令牌不互通。未声明交付确认能力时，不能用普通确认办理对外操作。
 
 | 权限 | 请求及边界 |
 |---|---|
-| `read` | 必选。查看能力、共享消息、事项、订阅与上下文，按本设备的请求号查回执。允许用 `send` 记录明确的进度查询 |
+| `read` | 必选。查看能力、共享消息、事项、订阅与上下文，按本设备的请求号查回执。在已授权的项目中用 `query` 查询进度 |
 | `chat`、`model` | `chat` 或 `follow_up` 只记录对话。调用已配置模型需另有 `model` 并显式提交 `use_host:true`，可能产生费用 |
-| `create`、`answer`、`move`、`rework` | 通过 `send` 交办、答复、调整优先级或退回，须同时满足项目授权。设备不能导入、接管或更改授权 |
+| `create`、`answer`、`move`、`rework` | 通过 `work.submit` 交办、答复、调整优先级或退回，须同时满足项目授权。设备不能导入、接管或更改授权 |
 | `automatic`、`confirm` | 前者可请求开启自动执行，后者可以确认或拒绝本项目的待确认操作。确认自动执行后可能产生团队模型费用 |
 | `delivery_read`、`delivery_confirm` | 前者查看交付卡片及回执，后者还允许核对和决定交付，必须同时授予前者。普通 `confirm` 无此权限。设备通过独立交付卡片读取交付状态。进度查询、回执和补读的工单板不含交付单列表及准备单的交付关联 |
 | `track`、`revise`、`finish`、`cancel` | 建立、修改、办结或撤销跟踪。修改、办结与撤销须提交当前 `matter_id` 和 `revision` |
@@ -171,7 +171,7 @@ mpa_project conversation '{"action":"pair","project":"app","label":"phone","perm
 {"action":"follow_up","project":"app","request_id":"talk-2","reply_to":15,"text":"上次的结论呢？","use_host":true}
 {"action":"interrupt","project":"app","request_id":"talk-2"}
 {"action":"receipt","project":"app","request_id":"talk-2"}
-{"action":"send","project":"app","request_id":"check-1","text":"进度怎么样？"}
+{"action":"work.submit","requires":"conversation.actions.v2","project":"app","expected_instance":"项目实例编号","expected_policy_version":5,"request_id":"check-1","operation":{"kind":"query"}}
 {"action":"track","project":"app","request_id":"item-1","text":"核对重试证据"}
 {"action":"matters","project":"app","offset":0}
 {"action":"cancel","project":"app","request_id":"item-2","matter_id":"替换为事项编号","revision":1}
@@ -179,9 +179,30 @@ mpa_project conversation '{"action":"pair","project":"app","label":"phone","perm
 
 以上每行是单独请求。模型追问另需给设备授权 `model`，中断另需 `interrupt`。用同一项目的真实消息编号替换 15。追问按编号加载原话摘录，即使它已经离开近期对话窗口。共享上下文排除本机私人聊天和 `remember` 笔记。项目交办、报告、跟踪与项目内共享聊天对获准阅读的设备可见。中断保留原话和已有工单。撤销跟踪会停止该事项的后续提醒和未执行步骤，已完成操作仍有回执。
 
+### 无模型操作
+
+从 `capabilities` 读取并固定项目实例和策略版本，按以下结构提交。操作体拒绝额外字段和重复的项目引用。旧 `send`、`preview` 仅能重取原设备匹配的已存回执，新请求返回 `structured_action_required`。
+
+```json
+{"action":"work.preview","requires":"conversation.actions.v2","project":"app","expected_instance":"项目实例编号","expected_policy_version":5,"request_id":"a-1","operation":{"kind":"create","work_kind":"read_only","outcome":"目标正文","dispatch":"register"}}
+```
+
+| `operation.kind` | 字段 |
+|---|---|
+| `query` | 无参数。返回看板版本、自动领取状态和工单的状态及版本 |
+| `create` | `outcome`、`work_kind`（`read_only` 或 `change`），可附创建限制。用 `dispatch` 选择 `execute`、`register`、`hold` |
+| `answer` | `note` 和一组引用，选择 `order_id + order_version` 或 `question_id + revision` |
+| `move` | `order_id`、`order_version`、`position`（从 1 开始）、`board_version` |
+| `rework` | 根单的 `order_id`、`submission_version` 和 `note` |
+| `automatic` | `expected_version` 为看板版本，`on` 为目标开关 |
+
+预览仅保留短期核对凭据，不创建业务记录。按 `expires_ms` 在有效期内将动作改成 `work.submit`，原样保留请求号、实例、策略和操作，附上 `review_id`、`operation_id`、`revision`。当 `requires_confirm` 为真时必须提供以上凭据和布尔决定 `approve`，另核 `confirm` 权限。自动领取和指定 `review: before_dispatch` 的创建始终需要核准。决定须由原设备提交。重启会使未提交的预览失效，已提交的操作可按原号补读或原样重放。
+
+仅有设备动作权限时不调用对话模型。需要在任经理转交或缺少独立项目执行授权时，回执显示 `waiting` 和 `blocked`，可持操作号核对。Rust 客户端提供 `ProjectAction::from_capabilities`、`work_preview` 和 `work_submit`。
+
 ### 跨端确认
 
-终端发出 `{"action":"send","project":"app","request_id":"auto-1","text":"开启 app 自动执行"}` 后可断开。网页补读 `kind=confirmation`，显示服务端的 `body.summary`。用户选择后只传原消息的 `operation_id`、`body.version` 和决定。以下为拒绝示例。
+升级前已有、允许跨端决定的待确认方案继续使用原协议。网页补读 `kind=confirmation`，显示服务端的 `body.summary`。用户选择后只传原消息的 `operation_id`、`body.version` 和决定。以下为拒绝示例。
 
 ```json
 {"action":"confirm","project":"app","operation_id":"替换为服务端操作编号","version":1,"approve":false}

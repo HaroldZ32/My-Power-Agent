@@ -275,9 +275,7 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
         contacts.into_iter().map(|c| c.address.id).collect(),
     ));
     if let Some(key) = reply {
-        if director::coordination::respond(db, key, &body, &outcome.value)? {
-            ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
-        } else if personal::inquiry::respond(db, key, &body, &outcome.value)? {
+        if personal::inquiry::respond(db, key, &body, &outcome.value)? {
             ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
             outcome.events.push(StoreEvent {
                 kind: "personal_changed".into(),

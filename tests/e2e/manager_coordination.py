@@ -106,29 +106,25 @@ def exercise(lab):
         assert not manager.calls
         with Terminal(lab).open("zh", 122, 45) as tty:
             tty.desk()
-            tty.type("跨项目协调")
+            tty.type("/coordinate")
             tty.keys("Enter")
             tty.wait("跨项目争用", also=["等待", "调序", "补员", "正常等待", alternate,
-                                    "已授权总经理向争用成员发送排期询问"],
+                                    "排期依据看板和领取记录"],
                      absent=["可能消耗额度"])
             tty.keys("Enter")
             tty.wait("协调选项", also=["等待", "调序", "补员", "请总经理核对"])
-            tty.keys("Escape")
-            lab.until(lambda: dict(frame=tty.run("capture-pane", "-p")),
-                      lambda v: "跨项目争用" not in v["frame"] and "本机工作台" in v["frame"], timeout=5)
-            tty.paste("请总经理核对第1项")
-            tty.wait("请总经理核对第1项")
             assert not manager.calls
+            tty.type("请总经理核对")
             tty.keys("Enter")
-            tty.wait("已询问成员", absent=["可能消耗额度"], timeout=45)
+            tty.wait("本人意愿未知", absent=["可能消耗额度"], timeout=45)
         assert manager.checked == 1
         reviewed = conflict(lab)["review"]
-        assert reviewed["choice"] == "move" and reviewed["contact"]["status"] == "delivered"
+        assert reviewed["choice"] == "move" and reviewed["contact"]["status"] == "unknown"
         assert lab.api("direct", action="inbox")["pending"] == 0
         appoint(lab, 1, watch=True)
         assert not view(lab)["contact"]
         watched = lab.until(lambda: conflict(lab), lambda r: (r["review"] or {}).get("choice"), timeout=40)
-        assert watched["review"].get("contact") is None
+        assert watched["review"]["contact"]["status"] == "unknown"
         assert manager.checked == 2
         task(lab, "b", "Unrelated hold", hold=True)
         time.sleep(1)
@@ -139,7 +135,7 @@ def exercise(lab):
         resume.set()
         lab.until(lab.board, lambda b: b["orders"][0]["state"] == "SUBMITTED")
         assert view(lab)["next"] == "user_or_leader"
-        print("Real Pi on loopback. Scoped two-project load, consented inquiry, term change and two reviews.")
+        print("Real Pi on loopback. Scoped two-project load, private inbox isolation, term change and two reviews.")
 
 
 if __name__ == "__main__":

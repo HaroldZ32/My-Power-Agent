@@ -76,6 +76,11 @@ enum Op {
     Intake,
     Drafts,
     Preview,
+    Actions,
+    Availability,
+    Form(conversation::Form),
+    ReviewAction,
+    SubmitAction,
     Proposal,
     ApplyProposal,
     Interpret(bool),
@@ -169,6 +174,11 @@ impl Op {
             Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
             Self::Interpret(true) => tr("Allow here this session", "本工程本次会话允许"),
             Self::ApplyProposal => tr("Review this step", "核对本步"),
+            Self::Availability => tr("People availability", "人员负载"),
+            Self::Actions => tr("Project actions", "项目操作"),
+            Self::Form(mode) => mode.label(),
+            Self::ReviewAction => tr("Preview project action", "预览项目操作"),
+            Self::SubmitAction => tr("Submit project action", "提交项目操作"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
@@ -275,6 +285,7 @@ enum Dialog {
     Write(Op, Editor),
     Targets(conversation::TargetForm),
     Meeting(conversation::MeetingForm),
+    Action(conversation::ActionForm),
     Confirm(Op, String),
     Notice(String),
     Receipt(String),
@@ -492,6 +503,10 @@ impl App {
             Op::Staffing => {
                 return self.start_staffing(self.linked_intake().cloned().unwrap_or_default())
             }
+            Op::Availability => return Some((op, String::new())),
+            Op::Actions => return self.begin_action(None),
+            Op::Form(mode) => return self.begin_action(Some(mode)),
+            Op::Preview => return self.begin_action(Some(conversation::Form::Query)),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
@@ -679,6 +694,11 @@ impl App {
                     }
                 }
                 (Dialog::Write(_, editor), code) => editor.edit(code),
+                (Dialog::Action(form), code) => {
+                    if let Some(value) = form.key(code) {
+                        return Some((Op::ReviewAction, value.to_string()));
+                    }
+                }
                 (Dialog::Meeting(form), code) => {
                     if let Some((action, proposal)) = form.key(code) {
                         return self.review_meeting_form(action, proposal);
@@ -690,11 +710,10 @@ impl App {
                         return Some((Op::Talk(Action::CheckTargets), String::new()));
                     }
                 }
-                (
-                    Dialog::Confirm(op @ (Op::New | Op::Talk(Action::Write)), value),
-                    Char('w' | 'W'),
-                ) if self.staffing_supported() && self.data["board"]["enabled"] == true => {
-                    if let Some(next) = self.edit_goal_scope(*op, value) {
+                (Dialog::Confirm(Op::New, value), Char('w' | 'W'))
+                    if self.staffing_supported() && self.data["board"]["enabled"] == true =>
+                {
+                    if let Some(next) = self.edit_goal_scope(value) {
                         return Some(next);
                     }
                 }
@@ -910,6 +929,9 @@ impl App {
                 let raw = self.approve_dialogue(&value)?;
                 return self.dialogue_turn(&client, raw, terminal).await;
             }
+            Op::Availability => return self.availability(&client).await,
+            Op::ReviewAction => return self.review_action(&client, &value).await,
+            Op::SubmitAction => return self.submit_action(&client, value).await,
             Op::Preview => return self.preview_message(&client, value, terminal).await,
             Op::Talk(action) => {
                 return self

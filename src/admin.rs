@@ -110,7 +110,7 @@ impl IntoResponse for ApiError {
             ),
             Self::BadRequest(code, msg) => (StatusCode::BAD_REQUEST, code, msg),
         };
-        let body = json!({
+        let mut body = json!({
             "ok": false,
             "error": code,
             "message": message,
@@ -129,6 +129,10 @@ impl IntoResponse for ApiError {
                 Json(body),
             )
                 .into_response();
+        }
+        if code == "structured_action_required" {
+            body["requires"] = json!(crate::store::action::api::CAPABILITY);
+            body["actions"] = json!(["work.preview", "work.submit"]);
         }
         (status, Json(body)).into_response()
     }

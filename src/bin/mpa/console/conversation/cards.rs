@@ -128,126 +128,6 @@ fn progress_with_owner(v: &Value, owner: &str) -> String {
     out
 }
 
-pub(super) fn detail(v: &Value) -> String {
-    let c = &v["card"];
-    let action = label(text(&c["action"]));
-    let scope = if c["action"] == "automatic" {
-        if c["on"] == true {
-            tr(
-                "Resume new claims. Drafts and orders on hold stay locked.",
-                "恢复新领取。草稿和暂缓的工单继续保持锁定。",
-            )
-        } else {
-            tr(
-                "Stop new claims. Active work continues.",
-                "暂停新领取。已经开始的工作继续。",
-            )
-        }
-    } else if c["mode"] == "resident" && c["may_start"] == true {
-        tr(
-            "Resident team. Confirmation can notify the owner and start work immediately.",
-            "常驻团队。确认后可能立即通知负责人并开始工作。",
-        )
-    } else if c["may_start"] == true {
-        tr(
-            "After confirmation, this order can be claimed.",
-            "确认后这张工单可被领取。",
-        )
-    } else {
-        tr("No new claims for this order.", "暂不领取这张工单。")
-    };
-    let mut lines = vec![
-        format!(
-            "{} · {} · v{} · {}",
-            text(&v["project"]),
-            action,
-            v["version"],
-            text(&c["id"])
-        ),
-        format!("{} · {} {}", scope, c["queued"], tr("ready", "张就绪")),
-    ];
-    if c["executor"] == false {
-        lines.push(label("executor_off").into());
-    }
-    for (k, name) in [
-        ("outcome", tr("Goal", "目标")),
-        ("scope", tr("Scope", "范围")),
-        ("acceptance", tr("Acceptance", "验收")),
-        ("note", tr("Message", "答复或说明")),
-        ("question_id", tr("Question", "问题")),
-        ("owner", tr("Owner", "负责人")),
-    ] {
-        if let Some(value) = c[k].as_str() {
-            lines.push(format!("{name}  {value}"))
-        }
-    }
-    if c["action"] == "create" {
-        lines.push(scope::description(&c["write_paths"], text(&c["outcome"])));
-        if c["mode"] != "resident" {
-            lines.push(scope::hint().into());
-        }
-    }
-    for member in items(&c["members"]) {
-        let role = if member["leader"] == true {
-            tr("Leader", "负责人")
-        } else {
-            tr("Member", "成员")
-        };
-        lines.push(format!(
-            "{role}  {} #{} · {} {}",
-            text(&member["display_name"]),
-            text(&member["id"]),
-            text(&member["harness"]),
-            member["model"]
-                .as_str()
-                .unwrap_or(tr("host default", "宿主默认"))
-        ));
-    }
-    if !c["follow_up"].is_null() {
-        lines.push(format!(
-            "{}  {}",
-            tr(
-                "Follow-ups · delivery requires separate approval",
-                "后续事项 · 交付另行批准"
-            ),
-            c["follow_up"]
-        ));
-    }
-    lines.push(format!(
-        "{}  {} · {}  {}",
-        tr("Instance", "项目实例"),
-        text(&v["instance"]),
-        tr("Policy", "策略"),
-        v["policy_version"]
-    ));
-    lines.push(format!(
-        "{}  {}",
-        tr(
-            "Share these words with project readers",
-            "确认后向项目读者共享原话"
-        ),
-        text(&v["text"])
-    ));
-    lines.join("\n")
-}
-
-fn summary(view: &Value) -> String {
-    let mut rows = vec![];
-    if let Some(note) = view["summary"].as_str() {
-        rows.push(note.to_owned());
-    }
-    for item in items(&view["choices"]) {
-        rows.push(format!("{}  {}", text(&item["id"]), text(&item["outcome"])));
-    }
-    for item in items(&view["cards"]) {
-        rows.push(format!("{}\n{}", text(&item["outcome"]), progress(item)));
-    }
-    if rows.is_empty() {
-        rows.push(tr("No matching tasks", "暂无匹配工单").into());
-    }
-    rows.join("\n\n")
-}
-
 impl App {
     pub(in crate::console) async fn preview_message(
         &mut self,
@@ -255,60 +135,51 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        // The editor cannot infer a destination or issue a local operation.
-        // Resolve an outstanding request before any new authority is used.
-        if self.pending_dialogue().is_some() || self.dialogue_permitted() {
+        if self.pending_dialogue().is_some() {
+            return self.dialogue_turn(client, value, terminal).await;
+        }
+        // Free text is never projected into an operation. Existing
+        // project dialogue requires its own independent consent.
+        if self.dialogue_permitted() {
             return self.dialogue_turn(client, value, terminal).await;
         }
         self.offer_interpretation(client, &value).await
     }
 
-    pub(super) async fn changed_review(
-        &mut self,
-        client: &AdminClient,
-        mut req: Value,
-    ) -> Result<()> {
-        let old = self
-            .room
-            .action_card
-            .take()
-            .ok_or("missing_action_review")?;
-        req["action"] = json!("preview");
-        req.as_object_mut().unwrap().remove("review_id");
-        let new = client.conversation(req).await?;
+    pub(in crate::console) async fn availability(&mut self, client: &AdminClient) -> Result<()> {
+        let people = client.people(json!({"action":"availability"})).await?;
         let mut lines = vec![tr(
-            "action_review_changed · Nothing submitted. Review again.",
-            "action_review_changed · 尚未提交，请重新核对。",
+            "People · local only · observed workload",
+            "人员 · 仅本机可见 · 当前负载",
         )
-        .to_owned()];
-        if new["status"] == "review" {
+        .to_string()];
+        for person in items(&people["people"]) {
+            let state = match text(&person["availability"]) {
+                "idle" => tr("Idle", "空闲"),
+                "shareable" => tr("Can share", "可兼任"),
+                "scheduled" => tr("Scheduled", "已有排期"),
+                "running" => tr("Working", "执行中"),
+                _ => tr("Unavailable", "不可安排"),
+            };
             lines.push(format!(
-                "{}  v{} → v{}",
-                tr("Board", "任务板"),
-                old["version"],
-                new["version"]
+                "{} #{}  {state} · {}\n{} {}  {} {}  {} {}  {} {}",
+                text(&person["display_name"]),
+                text(&person["id"]),
+                text(&person["reason"]),
+                tr("Active", "活动"),
+                person["active"],
+                tr("Queued", "排队"),
+                person["queued"],
+                tr("Waiting", "等待"),
+                person["waiting"],
+                tr("Blocked", "阻塞"),
+                person["blocked"]
             ));
-            for k in [
-                "queued",
-                "leader",
-                "members",
-                "automatic",
-                "executor",
-                "order_version",
-                "scope",
-                "acceptance",
-                "may_start",
-            ] {
-                let before = &old["card"][k];
-                let after = &new["card"][k];
-                if before != after {
-                    lines.push(format!("{k}  {before} → {after}"));
-                }
-            }
-        } else {
-            lines.push(summary(&new));
         }
-        self.dialog = Some(Dialog::Notice(lines.join("\n")));
+        if let Some(observed) = people["observed_ms"].as_i64() {
+            lines.insert(1, time_label(observed));
+        }
+        self.dialog = Some(Dialog::Notice(lines.join("\n\n")));
         Ok(())
     }
 }

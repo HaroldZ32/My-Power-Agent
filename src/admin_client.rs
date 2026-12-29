@@ -44,6 +44,47 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tower::ServiceExt;
 
+/// One immutable form selection. Keep the same value (including its client
+/// key) for preview, submission and any retry of a lost acknowledgment.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectAction {
+    pub project: String,
+    pub expected_instance: String,
+    pub expected_policy_version: u64,
+    pub request_id: String,
+    pub operation: crate::store::action::api::Operation,
+}
+
+impl ProjectAction {
+    pub fn from_capabilities(
+        caps: &Value,
+        request_id: String,
+        operation: crate::store::action::api::Operation,
+    ) -> Result<Self, String> {
+        let unsupported = || "conversation.actions.v2 unavailable".to_owned();
+        if !caps["capabilities"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == crate::store::action::api::CAPABILITY))
+        {
+            return Err(unsupported());
+        }
+        Ok(Self {
+            project: caps["project"].as_str().ok_or_else(unsupported)?.into(),
+            expected_instance: caps["instance"].as_str().ok_or_else(unsupported)?.into(),
+            expected_policy_version: caps["policy_version"].as_u64().ok_or_else(unsupported)?,
+            request_id,
+            operation,
+        })
+    }
+
+    fn envelope(&self, action: &str) -> Value {
+        let mut req = json!(self);
+        req["action"] = json!(action);
+        req["requires"] = json!(crate::store::action::api::CAPABILITY);
+        req
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthInfo {
     pub ok: bool,
@@ -1220,8 +1261,36 @@ impl AdminClient {
             .await
     }
 
+    pub async fn work_preview(&self, action: &ProjectAction) -> Result<Value, String> {
+        self.conversation(action.envelope("work.preview")).await
+    }
+
+    pub async fn work_submit(
+        &self,
+        action: &ProjectAction,
+        review: Option<&Value>,
+        approve: Option<bool>,
+    ) -> Result<Value, String> {
+        let mut req = action.envelope("work.submit");
+        if let Some(review) = review {
+            if review["project"] != action.project
+                || review["instance"] != action.expected_instance
+                || review["request_id"] != action.request_id
+                || review["policy_version"] != action.expected_policy_version
+            {
+                return Err("action_review_changed".into());
+            }
+            for key in ["operation_id", "revision", "review_id"] {
+                req[key] = review[key].clone();
+            }
+        }
+        if let Some(value) = approve {
+            req["approve"] = json!(value);
+        }
+        self.conversation(req).await
+    }
+
     pub async fn conversation(&self, request: Value) -> Result<Value, String> {
-        let request = crate::secretary::intent::require_support(request);
         self.request_json(Method::POST, "/api/v1/conversation", Some(request))
             .await
     }

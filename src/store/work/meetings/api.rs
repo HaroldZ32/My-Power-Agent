@@ -272,6 +272,11 @@ impl Meeting {
         if self.stopped.is_some() {
             if db.query_row("SELECT EXISTS(SELECT 1 FROM meeting_runs WHERE uid=? AND meeting=? AND receipt IS NULL)",
                 [&self.instance,&self.id],|r|r.get::<_,bool>(0))?{return conflict("meeting_run_closing")}
+            // A resident review may have stopped after consuming its notice.
+            // An explicit retry needs a fresh reference, never reuse its vote.
+            if self.resident {
+                self.material += 1;
+            }
             self.stopped = None;
         }
         self.event(
@@ -363,9 +368,6 @@ pub(in crate::store::work) fn request(
     r: &Value,
     installed: Option<&[&str]>,
 ) -> Result<ControlOutcome> {
-    if !b.enabled {
-        return invalid("requires_work_project");
-    }
     let uid = knowledge::uid(tx, &p.name)?;
     if r["expected_instance"] != uid {
         return conflict("stale_project_instance");
@@ -455,6 +457,7 @@ pub(in crate::store::work) fn request(
     if matches!(op, "meeting.open" | "meeting.policy") && r["version"] != b.version {
         return conflict("stale_work_version");
     }
+    let before = b.resident_targets(p);
     let mut update = true;
     let result = match op {
         "meeting.open" => {
@@ -499,7 +502,7 @@ pub(in crate::store::work) fn request(
         params![uid, actor, key, digest, result.to_string()],
     )?;
     Ok(if update {
-        notify(&p.name, result)
+        b.notify(p, before, result)
     } else {
         ControlOutcome::plain(result)
     })

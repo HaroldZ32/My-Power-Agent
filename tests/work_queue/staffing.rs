@@ -291,7 +291,7 @@ fn approved_intake_caps_goal_scope_and_rolls_back_both_step_and_order_on_a_recei
     .unwrap();
     let query = json!({"action":"staffing","project":"fresh","expected_instance":board["instance"],
         "draft_id":"local","revision":4,"step":"list"});
-    let plan = json!({"kind":"goal","outcome":"Meet first then test","acceptance":"Check two devices",
+    let plan = json!({"kind":"goal","outcome":"r1","meeting_first":true,"acceptance":"Check two devices",
         "draft":false,"write_paths":["tests/subdir"]});
     let mut invalid = query.clone();
     invalid["step"] = json!("preview");

@@ -292,7 +292,7 @@ impl App {
             }
             if self.data["cards_supported"] == true || self.personal_home() {
                 add("private", Op::Talk(Action::Private));
-                add("status", Op::Refresh);
+                add("status", Op::Preview);
             } else {
                 add("status", Op::Refresh);
             }
@@ -304,6 +304,9 @@ impl App {
             add("coordinate", Op::Coordination);
             add("scope", Op::ScopeMenu);
             add("dm", Op::Direct(direct::Operation::Contacts));
+            if self.data["action_caps"].is_object() {
+                add("actions", Op::Actions);
+            }
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
@@ -332,6 +335,7 @@ impl App {
                     add("delegate", Op::Delegations);
                 }
             }
+            add("availability", Op::Availability);
             add("model", Op::Models);
             add("theme", Op::Theme);
             if !self.personal_home() {
@@ -647,6 +651,7 @@ impl App {
                     *index = 0;
                 }
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
+                Some(Dialog::Action(form)) => form.paste(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
                 None if self.conference.is_some() => self.conference_paste(value),
