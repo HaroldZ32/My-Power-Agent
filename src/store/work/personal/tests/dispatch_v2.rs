@@ -1,5 +1,6 @@
 //! Protocol fixtures use opaque values. No prompt or host is simulated.
 use super::*;
+mod managed;
 
 fn setup() -> (Store, Value, Value) {
     let mut s = store();

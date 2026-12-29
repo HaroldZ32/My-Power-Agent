@@ -22,6 +22,37 @@ pub(in crate::store) use requests::plans::project::{
 pub(super) use requests::plans::{inquiry, manager::brief as dispatch_brief, message, perform};
 pub(super) use requests::v2::{approve_tx, dependencies::advance_dependencies, tool_tx};
 
+// Dependency and manager callbacks can run after the personal turn ends.
+// Only notify its original audience and only for a new operation receipt.
+fn record_dispatch_update(
+    db: &Connection,
+    source: &str,
+    parent: &str,
+    operation: &str,
+    change: &Value,
+) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE personal_turns SET seen_ms=NULL,updated_ms=?1,
+            body=json_insert(json_set(body,'$.dispatch_updates',
+                json(coalesce(body->'dispatch_updates','[]'))),'$.dispatch_updates[#]',json(?2))
+         WHERE request_id=?3 AND EXISTS(SELECT 1 FROM dispatch_sources s
+            WHERE s.id=?5 AND s.request=personal_turns.request_id AND s.audience=personal_turns.identity
+                AND s.session=personal_turns.body->>'session')
+         AND (SELECT value FROM json_each(body,'$.dispatch_updates')
+            WHERE value->>'operation_id'=?4 ORDER BY key DESC LIMIT 1) IS NOT ?2",
+        params![now_ms(), change.to_string(), parent, operation, source],
+    )? != 0)
+}
+
+fn dispatch_update_event(parent: &str, operation: &str) -> StoreEvent {
+    StoreEvent {
+        project_name: String::new(),
+        kind: "personal_dispatch_update".into(),
+        agent_id: None,
+        payload: json!({"request_id":parent,"operation_id":operation}),
+    }
+}
+
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
         profile::initialize(db)?;

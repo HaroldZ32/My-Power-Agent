@@ -156,18 +156,14 @@ impl Job {
     ) -> Result<Value> {
         let change =
             json!({"operation_id":self.operation,"state":state,"goal":goal,"reason":reason});
-        let changed = db.execute(
-            "UPDATE personal_turns SET seen_ms=NULL,updated_ms=?1,
-                body=json_insert(json_set(body,'$.dispatch_updates',
-                    json(coalesce(body->'dispatch_updates','[]'))),'$.dispatch_updates[#]',json(?2))
-             WHERE request_id=?3 AND EXISTS(SELECT 1 FROM dispatch_sources s
-                WHERE s.id=?5 AND s.request=personal_turns.request_id AND s.audience=personal_turns.identity
-                    AND s.session=personal_turns.body->>'session')
-             AND (SELECT value FROM json_each(body,'$.dispatch_updates')
-                WHERE value->>'operation_id'=?4 ORDER BY key DESC LIMIT 1) IS NOT ?2",
-            params![now_ms(), change.to_string(), self.parent, self.operation,self.binding.source],
+        let changed = record_dispatch_update(
+            db,
+            &self.binding.source,
+            &self.parent,
+            &self.operation,
+            &change,
         )?;
-        Ok(json!({"update":change,"changed":changed>0,"request_id":self.parent}))
+        Ok(json!({"update":change,"changed":changed,"request_id":self.parent}))
     }
 
     // A paused or offline service can re-use this unsent reservation. A
@@ -537,20 +533,10 @@ pub(super) fn approved_update(
             .or_else(|| value["blocked"].as_str()),
     )?;
     if updated["changed"] == true {
-        out.events.push(job.event());
+        out.events
+            .push(dispatch_update_event(&job.parent, &job.operation));
     }
     Ok(())
-}
-
-impl Job {
-    fn event(&self) -> StoreEvent {
-        StoreEvent {
-            project_name: String::new(),
-            kind: "personal_dispatch_update".into(),
-            agent_id: None,
-            payload: json!({"request_id":self.parent,"operation_id":self.operation}),
-        }
-    }
 }
 
 pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
@@ -585,7 +571,8 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
         _ => return conflict("stale_dispatch_attempt"),
     };
     if out.value["changed"] == true {
-        out.events.push(job.event());
+        out.events
+            .push(dispatch_update_event(&job.parent, &job.operation));
     }
     Ok(out)
 }

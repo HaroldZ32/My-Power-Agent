@@ -12,19 +12,28 @@ pub(super) fn ready(db: &Connection, source: &str, after: &[After]) -> Result<bo
                 receipt,
             } => (receipt, None, Some(operation_id)),
         };
-        let Some((op,name,goal))=db.query_row("SELECT m.operation_id,i.constraints_json->>'project',d.order_id
-            FROM dispatch_call_items m LEFT JOIN dispatch_items i ON i.evidence=m.operation_id AND i.source=m.source_id AND i.slot=m.item-1
-            LEFT JOIN order_dispatch d ON d.source=i.source AND d.slot=i.slot AND d.uid=i.uid
-            JOIN dispatch_sources s ON s.id=m.source_id
-            WHERE m.source_id=?1 AND m.op_kind='root' AND (m.item=?2 OR m.operation_id=?3) AND m.call_id IS NOT NULL AND s.sealed=1",
-            params![source,item,operation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()? else{return Ok(false)};
+        // A deleted project's ledger survives recreation. The same name
+        // and local order number in its replacement are unrelated evidence.
+        let Some((op, name, goal)) = db.query_row(
+            "SELECT m.operation_id,p.project,d.order_id FROM dispatch_call_items m
+             JOIN dispatch_items i ON i.evidence=m.operation_id AND i.source=m.source_id AND i.slot=m.item-1
+             JOIN project_instances p ON p.uid=i.uid AND p.project=i.constraints_json->>'project'
+             LEFT JOIN order_dispatch d ON d.source=i.source AND d.slot=i.slot AND d.uid=i.uid
+             JOIN dispatch_sources s ON s.id=m.source_id
+             WHERE m.source_id=?1 AND m.protocol=2 AND m.op_kind='root' AND (m.item=?2 OR m.operation_id=?3)
+                AND m.call_id IS NOT NULL AND s.sealed=1",
+            params![source,item,operation],
+            |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))
+        ).optional()? else {
+            return Ok(false);
+        };
         if *kind == Receipt::Approved {
             if !db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests q JOIN dispatch_sources s ON s.request=q.turn AND s.audience=q.identity AND s.session=q.session
                 WHERE s.id=? AND q.body->>'operation_id'=? AND q.kind='plan' AND q.state='done' AND q.decision->>'decision'='approve'
                   AND q.decision->>'review_id'=q.body->>'review_id' AND q.receipt->>'operation_id'=?)",params![source,op,op],|r|r.get::<_,bool>(0))?{return Ok(false);}
             continue;
         }
-        let (Some(name), Some(goal)) = (name, goal) else {
+        let Some(goal) = goal else {
             return Ok(false);
         };
         let Some(p) = Store::query_project(db, &name)? else {
@@ -129,9 +138,9 @@ pub(in crate::store::work) fn advance_dependencies(
                 result.value
             }
         };
-        tx.execute("UPDATE personal_turns SET body=json_insert(json_insert(body,'$.dispatch_updates',json('[]')),'$.dispatch_updates[#]',json(?1)),
-           updated_ms=?2,seen_ms=NULL WHERE request_id=?3 AND (SELECT value FROM json_each(body,'$.dispatch_updates')
-           WHERE value->>'operation_id'=?4 ORDER BY key DESC LIMIT 1) IS NOT ?1",params![update.to_string(),now_ms(),parent,op])?;
+        if record_dispatch_update(tx, &source, &parent, &op, &update)? {
+            out.events.push(dispatch_update_event(&parent, &op));
+        }
     }
     Ok(())
 }
