@@ -572,7 +572,7 @@ impl Store {
                 let (board, view) = if device.is_some() {
                     (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
                 } else {
-                    (b.user_view(&tx, &p)?, HistoryView::Admin)
+                    (b.user_view(&tx, &p, true)?, HistoryView::Admin)
                 };
                 ControlOutcome::plain(
                     json!({"board":board,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req,view)?,
