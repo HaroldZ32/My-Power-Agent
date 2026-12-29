@@ -483,11 +483,14 @@ impl App {
                             .foldable(format!("#{seq} {}", tr("Tool log", "工具日志"))),
                     );
                 }
-                if turn["business"].is_object() {
+                for receipt in items(&turn["earlier_dispatches"])
+                    .iter()
+                    .chain(turn.get("business").filter(|r| r.is_object()))
+                {
                     sections.push(
                         Section::new(
-                            format!("{id}/receipt"),
-                            requests::receipt(&turn["business"]),
+                            format!("{id}/receipt/{}", text(&receipt["id"])),
+                            requests::receipt(receipt),
                             Style::new(),
                         )
                         .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),

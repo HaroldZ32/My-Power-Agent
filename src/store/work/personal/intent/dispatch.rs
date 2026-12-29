@@ -184,6 +184,100 @@ fn draft_instruction(clause: &str, project: &str) -> bool {
             .any(|suffix| what.ends_with(suffix))
 }
 
+// A ban on code changes can coexist with an expressly requested document.
+// This exception needs the exact path in the user's own item, not a path
+// suggested by the model or mentioned only in the other project's brief.
+pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
+    if turn["source"] != "local_human_composer"
+        || args["action"] != "create"
+        || args["work_kind"] == "read_only"
+        || turn["continuation"]["change"].is_string()
+        || turn["continuation"]["text"].is_string()
+        || turn_holds_execution(turn)
+        || asks_for_explanation(turn)
+    {
+        return false;
+    }
+    let Some([value]) = args["write_paths"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let Some(path) = value.as_str() else {
+        return false;
+    };
+    let (Some((_, ext)), Some(prompt)) = (path.rsplit_once('.'), turn["prompt"].as_str()) else {
+        return false;
+    };
+    if !matches!(ext.to_lowercase().as_str(), "md" | "rst" | "txt")
+        || path.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+        || path.contains(['\\', ':', '*', '?'])
+    {
+        return false;
+    }
+    let item = turn["dispatch_evidence"].as_str().unwrap_or(prompt);
+    let (plain, quoted) = split_quoted_spans(prompt);
+    if !quoted.is_empty() || reserved(&plain.to_lowercase()) {
+        return false;
+    }
+    let mut code_only = false;
+    let mut request = Vec::new();
+    let mut documents_only = false;
+    for clause in split_clauses(&plain) {
+        if investigation::code_restriction(&clause) {
+            code_only = true;
+            continue;
+        }
+        if clause_has_target_negation(&clause)
+            || investigation::no_edits(&clause)
+            || clause_has_meta_discussion(&clause)
+            || reads(&clause)
+            || has_any(
+                &clause,
+                &[
+                    "只看",
+                    "仅看",
+                    "查看",
+                    "只查",
+                    "检查",
+                    "只审",
+                    "阅读",
+                    "参考",
+                    "查阅",
+                    "仅供",
+                    "引用",
+                    "read ",
+                    "inspect ",
+                    "look at ",
+                    "reference ",
+                    "review ",
+                    "wait ",
+                    "not yet",
+                ],
+            )
+        {
+            return false;
+        }
+        documents_only |= (has_any(&clause, &["只", "仅"]) && clause.contains("文档"))
+            || has_any(
+                &clause,
+                &["documentation only", "only documentation", "docs only"],
+            );
+        request.push(clause);
+    }
+    let mut documents = item
+        .split(|c: char| c.is_whitespace() || "，。；,:：;!！、".contains(c))
+        .filter(|token| {
+            token
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| matches!(ext.to_lowercase().as_str(), "md" | "rst" | "txt"))
+        });
+    code_only
+        && documents_only
+        && request.iter().any(|clause| directive(clause))
+        && classify_utterance(&request.join("，")).disposition == TurnDisposition::ActionOrOpen
+        && documents.next() == Some(path)
+        && documents.all(|candidate| candidate == path)
+}
+
 pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     permitted_for(turn, kind, None)
 }
@@ -219,6 +313,37 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, draft_project: Option<&str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn document_grant_cannot_turn_a_reference_or_a_hold_into_a_write() {
+        let args = json!({"action":"create","work_kind":"change","write_paths":["GUIDE.md"]});
+        let local = |prompt: &str| json!({"source":"local_human_composer","prompt":prompt});
+        let clear = local("请给 alpha 项目准备一份 GUIDE.md，只交付文档，别改代码。");
+        assert!(named_document(&clear, &args));
+        for text in [
+            "请查看 alpha 项目的 GUIDE.md，只看文档，别改代码。",
+            "请让 alpha 项目准备一份 GUIDE.md，只交付文档，先别派工，别改代码。",
+            "请给 alpha 项目准备一份 GUIDE.md，先别办，只交付文档，别改代码。",
+            "请给 alpha 项目准备一份 GUIDE.md，只交付文档，别改文件。",
+            "只讨论，给 alpha 项目准备一份 GUIDE.md，只交付文档，别改代码。",
+            "同事说『请给 alpha 准备一份 GUIDE.md』，只交付文档，别改代码。",
+            "请给 alpha 和 beta 各写一份 GUIDE.md 和 NOTES.md，只交付文档，别改代码。",
+            "请只读调查 alpha 的 GUIDE.md，只总结文档，别改代码。",
+            "Please read GUIDE.md, documentation only, do not edit code.",
+        ] {
+            assert!(!named_document(&local(text), &args), "{text}");
+        }
+        for paths in [
+            json!([]),
+            json!(["GUIDE.md", "lib.py"]),
+            json!(["../GUIDE.md"]),
+            json!(["guide.md"]),
+        ] {
+            let mut other = args.clone();
+            other["write_paths"] = paths;
+            assert!(!named_document(&clear, &other));
+        }
+    }
 
     #[test]
     fn an_addressed_registration_cannot_start_work_or_bypass_reserved_review() {

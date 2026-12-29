@@ -539,7 +539,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     let mut context = json!({"author":m["agent"],"epoch":m["epoch"],"project":name,
         "leader":b.leader,"user":user,"task":kind,"operation":args["action"]});
     if kind == "goal" {
-        let readonly = intent::investigation::read_only(c.turn) || args["work_kind"] == "read_only";
+        let readonly = intent::goal_read_only(c.turn, &args) || args["work_kind"] == "read_only";
         context["constraints"] =
             brief::constraints(&args, readonly, intent::turn_holds_execution(c.turn));
     } else {

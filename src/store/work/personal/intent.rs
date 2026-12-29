@@ -1430,7 +1430,11 @@ pub(super) fn delegated_plan(turn: &Value, plan: &Value) -> bool {
         && plan["input"]["draft"] == true)
         .then(|| plan["target"]["project"].as_str())
         .flatten();
-    !asks_for_explanation(turn) && dispatch::permitted_for(turn, kind, draft)
+    !asks_for_explanation(turn)
+        && (dispatch::permitted_for(turn, kind, draft)
+            || (kind == "goal"
+                && plan["action"] == "create"
+                && dispatch::named_document(turn, &plan["input"])))
 }
 
 pub(in crate::store::work) fn workbench_instruction(raw: &str) -> String {
@@ -1582,6 +1586,10 @@ pub(in crate::store::work::personal) fn turn_holds_execution(turn: &Value) -> bo
         || cont_lower.as_deref().is_some_and(text_holds_run)
 }
 
+pub(super) fn goal_read_only(turn: &Value, args: &Value) -> bool {
+    investigation::read_only(turn) && !dispatch::named_document(turn, args)
+}
+
 /// Evaluate whether the current turn (`personal_turns` receipt) forbids creating
 /// persistent pending plan/clarification cards or open matters for `(tool, args)`.
 pub(super) fn check_turn_allows_tool_proposal(
@@ -1599,7 +1607,9 @@ pub(super) fn check_turn_allows_tool_proposal(
     }
     // Positive verbs such as "create" cannot override a file restriction.
     // Evaluate it independently of the general discussion/hold classification.
-    let restricted = matches!(tool, "chat_goal" | "chat_order") && investigation::read_only(turn);
+    let document = tool == "chat_goal" && dispatch::named_document(turn, args);
+    let restricted =
+        matches!(tool, "chat_goal" | "chat_order") && !document && investigation::read_only(turn);
     if restricted
         && (args
             .get("write_paths")
@@ -1611,11 +1621,11 @@ pub(super) fn check_turn_allows_tool_proposal(
     if let Some(disp) = check_turn_allows_write_proposal(turn) {
         if disp != TurnDisposition::ExplicitHold
             || tool != "chat_goal"
-            || !restricted
+            || !(restricted || document)
             || args["action"] != "create"
             || args["dispatch"] == "register"
             || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "verified")
-            || !investigation::permits_review(raw)
+            || !(document || investigation::permits_review(raw))
         {
             return Some(disp);
         }

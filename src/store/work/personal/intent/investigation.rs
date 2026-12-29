@@ -24,7 +24,7 @@ const FILE_HOLDS: &[&str] = &[
     "do not modify",
 ];
 
-fn no_edits(clause: &str) -> bool {
+pub(super) fn no_edits(clause: &str) -> bool {
     // A reference to an earlier report is not a restriction on the current goal.
     let request = clause.replace("只读报告", "").replace("只读调查报告", "");
     has_any(&request, &["只读", "read-only", "read only"])
@@ -142,6 +142,12 @@ fn restriction_only(clause: &str) -> bool {
     .iter()
     .fold(compact, |s, word| s.replace(word, ""));
     no_edits(clause) && (rest == "只读" || FILE_HOLDS.contains(&rest.as_str()))
+}
+
+pub(super) fn code_restriction(clause: &str) -> bool {
+    restriction_only(clause)
+        && has_any(clause, &["代码", "源码", "code"])
+        && !has_any(clause, &["只读", "文件", "files", "read only", "read-only"])
 }
 
 pub(in crate::store::work::personal) fn permits_review(text: &str) -> bool {

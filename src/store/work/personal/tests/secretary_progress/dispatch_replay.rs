@@ -659,6 +659,14 @@ fn v02_executable_items_resume_only_until_the_last_independent_dispatch() {
     );
     let b = current(&s, "delta");
     assert!(b.orders.iter().all(|o| o.state == "READY"));
+    for _ in 0..2 {
+        let page = list(&s.db, &json!({})).unwrap();
+        let turn = &page["items"][0];
+        assert_eq!(turn["business"]["result"]["goal"], last["result"]["goal"]);
+        let earlier = &turn["earlier_dispatches"];
+        assert_eq!(earlier.as_array().map(Vec::len), Some(1), "{earlier}");
+        assert_eq!(earlier[0]["result"]["goal"], first["result"]["goal"]);
+    }
 }
 
 #[test]
@@ -821,8 +829,12 @@ fn editing_a_goal_never_reactivates_an_expired_or_revoked_manager() {
 }
 
 fn second_team(s: &mut Store, both: bool) {
+    another_team(s, both, "omega");
+}
+
+fn another_team(s: &mut Store, both: bool, name: &str) {
     s.execute_control(ControlCommand::CreateProject {
-        name: "omega".into(),
+        name: name.into(),
         location: "/omega".into(),
         hub_git_path: "/omega".into(),
     })
@@ -833,15 +845,15 @@ fn second_team(s: &mut Store, both: bool) {
         json!({"action":"join","agent":"8381","harness":"codex"}),
         json!({"action":"leader","agent":"8381"}),
     ] {
-        let p = Store::query_project(&tx, "omega").unwrap().unwrap();
+        let p = Store::query_project(&tx, name).unwrap().unwrap();
         r["version"] = json!(Board::load(&tx, &p).unwrap().version);
         r["request_id"] = json!(mint_random_hex(8).unwrap());
-        Store::work_tx(&tx, "omega", "0", &r, None).unwrap();
+        Store::work_tx(&tx, name, "0", &r, None).unwrap();
     }
     tx.commit().unwrap();
     if both {
         let mut policy = director::appointment(&s.db).unwrap()["policy"].clone();
-        policy["projects"]["omega"] = json!(knowledge::uid(&s.db, "omega").unwrap());
+        policy["projects"][name] = json!(knowledge::uid(&s.db, name).unwrap());
         director::replace_appointment(&s.db, Some("8921"), &policy).unwrap();
     }
 }
@@ -926,6 +938,41 @@ fn a_project_investigation_does_not_limit_a_different_project() {
         ),
         1
     );
+}
+
+#[test]
+fn a_code_restriction_keeps_named_documentation_in_its_own_project() {
+    let mut s = store();
+    manager(&mut s, "Orchid-b254");
+    another_team(&mut s, true, "Kestrel-4266");
+    let user = "明天新人要同时接手两个项目，麻烦让两个团队各写一张中文速查卡。Orchid-b254 在项目根目录放一份 SPAWN.md，展示默认调用和同时指定 runner、model 的用法，提醒只能用关键字传这两项。Kestrel-4266 在自己的根目录放一份 TIME.md，演示 36 小时换成天和负半天换回小时。两边都要给出运行结果，实际试过例子再交给我，各自只加自己的文档，别改代码。";
+    ask(&s.db, "long", user);
+    for (i, (project, file, other)) in [
+        ("Orchid-b254", "SPAWN.md", "TIME.md"),
+        ("Kestrel-4266", "TIME.md", "SPAWN.md"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let args = |path: &str| {
+            json!({"action":"create","project":project,
+            "work_kind":"change","write_paths":[path]})
+        };
+        if i > 0 {
+            launch(&s.db, "long").unwrap();
+        }
+        for forbidden in [other, "src", "factory.py", "EXTRA.md"] {
+            let blocked = propose(&s.db, "long", args(forbidden));
+            assert_eq!(blocked["state"], "blocked_by_turn_intent", "{blocked}");
+        }
+        let done = next(&mut s, "long", args(file));
+        assert_eq!(done["result"]["item"], i + 1, "{done}");
+        let b = current(&s, project);
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].write_paths, [file]);
+        assert_eq!(b.orders[0].state, "READY");
+    }
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
 }
 
 #[test]

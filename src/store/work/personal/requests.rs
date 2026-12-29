@@ -455,7 +455,29 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         }
     }
     if let Some(turns) = view["items"].as_array_mut() {
+        // The recovery protocol needs the latest business result. In the local
+        // timeline also retain the preceding assignments of that same turn.
+        // Read the durable receipts, never the (bounded) model call history.
+        let mut earlier = db.prepare_cached(
+            "SELECT receipt FROM chat_requests
+             WHERE turn=? AND identity=? AND session=? AND kind='plan' AND state='done'
+               AND id!=? AND receipt->>'$.result.kind'='goal' AND receipt->>'$.result.action'='create'
+               AND receipt->>'$.result.goal' IS NOT NULL ORDER BY seq",
+        )?;
         for turn in turns {
+            if let (Some(last), Some(session)) =
+                (turn["business"]["id"].as_str(), turn["session"].as_str())
+            {
+                let previous = earlier
+                    .query_map(
+                        params![turn["request_id"].as_str(), &identity, session, last],
+                        |r| stored_json(r.get(0)?),
+                    )?
+                    .collect::<rusqlite::Result<Vec<Value>>>()?;
+                if !previous.is_empty() {
+                    turn["earlier_dispatches"] = json!(previous);
+                }
+            }
             if pending.iter().any(|r| {
                 r["turn"] == turn["request_id"]
                     && r["state"] == "executing"

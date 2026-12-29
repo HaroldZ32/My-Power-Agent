@@ -236,7 +236,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut input;
     let mut result;
     if op == "create" {
-        input = create(a, dispatch, intent::investigation::read_only(call.turn))?;
+        input = create(a, dispatch, intent::goal_read_only(call.turn, a))?;
         b.apply(&p, "0", &input)?;
         // A disposable ID makes the preview stable. The actual
         // work order ID is allocated only in the final write transaction.
@@ -277,7 +277,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
         }
     }
     if op == "create"
-        && intent::investigation::read_only(call.turn)
+        && intent::goal_read_only(call.turn, a)
         && (a["work_kind"] == "change"
             || !input["write_paths"].as_array().is_some_and(Vec::is_empty))
     {
