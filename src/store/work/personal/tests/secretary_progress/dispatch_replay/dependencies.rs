@@ -53,7 +53,7 @@ fn ordered_in(mut s: Store, args: Value) -> (Store, Value) {
     (s, first)
 }
 
-fn write(s: &mut Store, project: &str, mut op: Value) -> Result<()> {
+pub(super) fn write(s: &mut Store, project: &str, mut op: Value) -> Result<()> {
     op["version"] = json!(current(s, project).version);
     op["request_id"] = json!(mint_random_hex(16)?);
     let tx = s.db.transaction()?;
@@ -62,7 +62,7 @@ fn write(s: &mut Store, project: &str, mut op: Value) -> Result<()> {
     Ok(())
 }
 
-fn submit(s: &mut Store) {
+pub(super) fn submit(s: &mut Store) {
     let job = s.next_work(None).unwrap().value;
     assert_eq!(job["project"], "delta", "{job}");
     let run = field(&job, "run").unwrap().to_owned();
