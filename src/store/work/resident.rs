@@ -213,6 +213,19 @@ pub(super) fn claim(
     }
     .begin(db)?;
     dispatch::observe(db, &run, dispatch::Observation::Connected)?;
+    if o.dispatch_scope.is_some() {
+        let member = current_member(p, actor)?;
+        if member.workspace_path.is_empty() || member.branch_name.is_empty() {
+            return conflict("missing_resident_workspace");
+        }
+        db.execute(
+            "UPDATE order_attempts SET checkpoint=? WHERE run=?",
+            params![
+                json!({"appointment":member.hired_ms,"branch":member.branch_name}).to_string(),
+                run
+            ],
+        )?;
+    }
     Ok(run)
 }
 
@@ -273,9 +286,87 @@ pub(super) fn scope(db: &Connection, project: &str, agent: &str) -> Result<Value
         .filter(|d| o.depends_on.contains(&d.id) && d.state == "ACCEPTED")
         .map(|d| json!({"state":"ACCEPTED","commit":d.commit}))
         .collect::<Vec<_>>();
-    Ok(
-        json!({"order_id":id,"instance":uid,"owner":agent,"run":run,"order":{"write_paths":writes},"dependencies":inputs}),
-    )
+    let mut job = json!({"order_id":id,"instance":uid,"owner":agent,"run":run,"order":{"write_paths":writes},"dependencies":inputs});
+    if let Some(bound) = &o.dispatch_scope {
+        if b.dispatch.reason(o).is_some() || !b.blockers(o, &p).is_empty() {
+            return conflict("work_order_locked");
+        }
+        let proof = checkpoint(db, &p, agent, &run)?;
+        job["branch"] = proof["branch"].clone();
+        job["appointment"] = proof["appointment"].clone();
+        job["order"]["dispatch_scope"] = json!(bound);
+        job["order"]["version"] = json!(o.version);
+    }
+    Ok(job)
+}
+
+fn current_member<'a>(p: &'a ProjectRecord, actor: &str) -> Result<&'a ProjectMemberRecord> {
+    p.members
+        .iter()
+        .find(|m| m.agent_id == actor)
+        .ok_or_else(|| Error::Conflict("stale_order_attempt".into()))
+}
+
+fn checkpoint(db: &Connection, p: &ProjectRecord, actor: &str, run: &str) -> Result<Value> {
+    let member = current_member(p, actor)?;
+    let record = db
+        .query_row(
+            "SELECT checkpoint FROM order_attempts WHERE run=? AND owner=? AND ended_ms IS NULL",
+            params![run, actor],
+            |r| r.get::<_, Option<String>>(0),
+        )?
+        .ok_or_else(|| Error::Conflict("stale_order_attempt".into()))?;
+    let proof: Value = decode(record)?;
+    if proof["appointment"] != member.hired_ms || proof["branch"] != member.branch_name {
+        return conflict("stale_order_attempt");
+    }
+    Ok(proof)
+}
+
+// The Git gateway checkpoints its verified candidate before updating the
+// hub. A crash after the update can therefore retry the same object. Only
+// the second, confirmed checkpoint authorizes submitting the order.
+pub(super) fn publication(
+    db: &Connection,
+    project: &str,
+    job: &Value,
+    base: &str,
+    commit: &str,
+    published: bool,
+) -> Result<()> {
+    let owner = field(job, "owner")?;
+    let run = field(job, "run")?;
+    if job["order"]["dispatch_scope"].is_null() || scope(db, project, owner)? != *job {
+        return conflict("stale_order_attempt");
+    }
+    let p = Store::query_project(db, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let mut proof = checkpoint(db, &p, owner, run)?;
+    let digest = sha256_hex(&job.to_string());
+    if published {
+        if proof["candidate"] != commit || proof["grant"] != digest {
+            return conflict("stale_order_attempt");
+        }
+        proof["commit"] = json!(commit);
+    } else {
+        if base == commit && (proof["candidate"] != commit || proof["grant"] != digest) {
+            return conflict("no_resident_changes");
+        }
+        proof["candidate"] = json!(commit);
+        proof["grant"] = json!(digest);
+        proof["commit"] = Value::Null;
+        if proof.get("baseline").is_none() {
+            proof["baseline"] = json!(base);
+        }
+    }
+    if db.execute(
+        "UPDATE order_attempts SET checkpoint=? WHERE run=? AND ended_ms IS NULL",
+        params![proof.to_string(), run],
+    )? != 1
+    {
+        return conflict("stale_order_attempt");
+    }
+    Ok(())
 }
 
 pub(super) fn verify(
@@ -289,11 +380,24 @@ pub(super) fn verify(
         WHERE uid=? AND order_id=? AND owner=? AND identity=? AND ended_ms IS NULL AND run GLOB 'resident-*'",
         params![knowledge::uid(db,&p.name)?,o.id,actor,identity(db,actor)?],|r|r.get(0)).optional()?;
     if attempt.is_none()
+        || o.dispatch_scope.is_some() && req.get("attempt").is_none()
         || req
             .get("attempt")
             .is_some_and(|value| value.as_str() != attempt.as_deref())
     {
         return conflict("stale_order_attempt");
+    }
+    if o.dispatch_scope.is_some() {
+        let proof = checkpoint(db, p, actor, field(req, "attempt")?)?;
+        if req["action"] == "submit" && o.parent.is_some() && !o.write_paths.is_empty() {
+            let current = scope(db, &p.name, actor)?;
+            if !req["commit"].is_string()
+                || proof["commit"] != req["commit"]
+                || proof["grant"] != sha256_hex(&current.to_string())
+            {
+                return conflict("unverified_resident_commit");
+            }
+        }
     }
     Ok(())
 }

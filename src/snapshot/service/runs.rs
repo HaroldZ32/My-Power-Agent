@@ -101,6 +101,10 @@ impl<'a> SnapshotStore<'a> {
             self.read(text(&claim["base"])?).await?
         };
         let writes: Vec<String> = parse(claim["write_paths"].clone())?;
+        let exclude: Vec<String> = match claim.get("dispatch_scope") {
+            Some(bound) => parse(bound["exclude"].clone())?,
+            None => vec![],
+        };
         let path = self.workspace(text(&row["run"])?)?;
         let dir = self.dir.clone();
         let id = text(&row["identity"])?.to_owned();
@@ -116,7 +120,7 @@ impl<'a> SnapshotStore<'a> {
                         w.strip_prefix(path)
                             .is_some_and(|rest| rest.starts_with('/'))
                     });
-                if !parent && !includes(&writes, path) {
+                if includes(&exclude, path) || (!parent && !includes(&writes, path)) {
                     return Err(io::Error::other("run_path_not_authorized"));
                 }
             }

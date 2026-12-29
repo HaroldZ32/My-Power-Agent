@@ -56,6 +56,9 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         claim["write_paths"] = job["order"]["write_paths"].clone();
         claim["bound_to_policy"] = json!(job["order"]["bound_to_policy"] == true);
     }
+    if let Some(bound) = job["order"].get("dispatch_scope") {
+        claim["dispatch_scope"] = bound.clone();
+    }
     if let Some(seen) = job.get("reviews") {
         claim["reviews"] = seen.clone();
     }

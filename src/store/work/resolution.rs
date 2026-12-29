@@ -126,6 +126,8 @@ pub(super) fn open(
     let req = json!({"action":"create","parent":parent,"owner":owner,"scope":format!("resolve-{id}-{step}"),
         "outcome":"Resolve the conflicting paths in this draft and retain all unrelated changes.",
         "acceptance":"Inspect base, left and right. Explain the choices and report checks on the resolved files."});
+    execution_scope::check_plan(&b.orders[b.index(&parent)?], &paths)?;
+    execution_scope::check_owner(&b.orders[b.index(&parent)?], owner)?;
     let order = b.create(leader, &req)?;
     let i = b.index(&order)?;
     b.orders[i].write_paths = paths;

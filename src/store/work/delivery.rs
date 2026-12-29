@@ -195,6 +195,7 @@ fn current(db: &Connection, p: &ProjectRecord, b: &Board, o: &Value) -> Result<(
     }
     ledger::prior_push(db, o)?;
     let a = promotion::approved(db, uid, &o["source"])?;
+    execution_scope::check_version(db, uid, &a)?;
     if a["root"] != o["source"]["root"]
         || a["order_id"] != o["source"]["order_id"]
         || a["verification"]["run"] != o["source"]["verification_run"]
@@ -214,6 +215,7 @@ fn create(
 ) -> Result<Value> {
     let uid = knowledge::uid(db, &p.name)?;
     let approved = promotion::approved(db, &uid, r)?;
+    execution_scope::check_version(db, &uid, &approved)?;
     let leader = b
         .leader
         .as_deref()
