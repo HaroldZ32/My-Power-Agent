@@ -3094,6 +3094,12 @@ impl Call<'_> {
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            // A pre-v2, explicitly granted read includes the title the
+            // operator authorized. Direct reads and v2 pages stay metadata
+            // only. record_disclosure classifies legacy titles as bodies.
+            if self.turn["dispatch_protocol"] != 2 && !self.direct_read(topic) {
+                row["title"] = json!(clean_text(&o.outcome, 96));
+            }
             if self.secretary() && act.phase == "failed" {
                 row["failure_receipt"] = failure(self.db, project, uid, o)?;
             }

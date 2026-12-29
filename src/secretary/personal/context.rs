@@ -173,7 +173,7 @@ pub(super) fn answers(earlier: &Value) -> Value {
             .into_iter()
             .flatten()
             .map(|answer| {
-                fields(
+                let mut projected = fields(
                     answer,
                     &[
                         "request_id",
@@ -183,7 +183,12 @@ pub(super) fn answers(earlier: &Value) -> Value {
                         "instance",
                         "selection",
                     ],
-                )
+                );
+                if answer["origin"] == "chat_question" {
+                    projected["question"] = answer["question"].clone();
+                    projected["choices"] = answer["choices"].clone();
+                }
+                projected
             })
             .collect(),
     )
@@ -216,6 +221,15 @@ mod tests {
         assert_eq!(dialogue[0], json!({"user":"u","reply":"a"}));
         assert_eq!(dialogue[1]["evidence"][0]["source"]["instance"], "i");
         assert!(!dialogue.to_string().contains(private));
+        let clarified = answers(
+            &json!([{"origin":"chat_question","question":"q","choices":["picked"],
+            "request_id":"r","revision":1,"selection":[1],"input":{"choices":[private]}}]),
+        );
+        assert_eq!(
+            clarified[0],
+            json!({"request_id":"r","revision":1,"question":"q",
+            "choices":["picked"],"selection":[1]})
+        );
         assert_eq!(
             answers(
                 &json!([{"request_id":"r","revision":1,"question":private,"choices":[private]}])

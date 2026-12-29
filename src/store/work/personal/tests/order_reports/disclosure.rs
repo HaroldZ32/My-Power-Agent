@@ -166,3 +166,35 @@ fn disclosure_parent_and_queued_siblings_share_the_authentication_boundary() {
     .unwrap();
     assert!(receipt(&s.db, "child-b").is_err());
 }
+
+#[test]
+fn disclosure_v2_permission_does_not_include_legacy_queue_titles() {
+    let mut s = store();
+    dispatch(&mut s, 1);
+    let mut req = message(&s.db, "queue-only");
+    req["text"] = json!(mint_random_hex(16).unwrap());
+    begin_with_read_policy(&s.db, &req, false).unwrap();
+    s.db.execute(
+        "UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2)
+        WHERE request_id='queue-only'",
+        [],
+    )
+    .unwrap();
+    let turn = launch(&s.db, "queue-only").unwrap();
+    let page = lookup(&mut s, &turn, json!({"view":"progress","project":"delta"})).unwrap();
+    assert_eq!(page["state"], "waiting");
+    finish(
+        &s.db,
+        &json!({"request_id":"queue-only","reason":"service_interrupted"}),
+    )
+    .unwrap();
+    let grant = requests::decide(
+        &s.db,
+        &json!({"id":page["request"],"revision":1,"decision":"once"}),
+    )
+    .unwrap();
+    let data = &grant["resume"]["continuation"];
+    assert!(data["orders"][0]["order_id"].is_string());
+    assert!(data["orders"][0]["title"].is_null());
+    assert!(receipt(&s.db, "queue-only").unwrap()["review_required"].is_null());
+}

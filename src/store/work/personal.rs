@@ -1494,6 +1494,7 @@ mod tests {
         assert_eq!(proof["request"]["state"], "allowed_once");
         assert_eq!(proof["result"]["state"], "verified");
         assert!(proof["result"].to_string().contains("ReceiptFixtureTask"));
+        assert_eq!(receipt(&s.db, "proof").unwrap()["review_required"], true);
         assert!(proof["request"].get("host_session").is_none());
         assert!(proof["request"].get("scope").is_none());
         let mut wrong = query.clone();
@@ -2619,7 +2620,7 @@ mod tests {
         assert_eq!(
             turn["earlier_answers"],
             json!([{"question":"Timezone?","choices":["UTC"],"text":null,
-                "request_id":first["request"],"revision":1,"selection":[1]}])
+                "request_id":first["request"],"revision":1,"selection":[1],"origin":"chat_question"}])
         );
         assert_eq!(turn["continuation"]["text"], "07:45");
         finish(db, &json!({"request_id":key,"answer":"scheduled"})).unwrap();

@@ -732,6 +732,15 @@ impl Call<'_> {
         details["resource"] = resource.clone();
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
+        // Preserve the meaning of conversation-only clarifications across
+        // fresh hosts. Project-generated picks and questions following a
+        // body read retain only their references in default context.
+        if self.tool == "chat_question"
+            && resource["kind"] == "clarification"
+            && self.turn["review_required"] != true
+        {
+            details["conversation_clarification"] = json!(true);
+        }
         // Only a new human-facing question advances the visible revision.
         let version = self.db.query_row(
             "SELECT count(*)+1 FROM chat_requests WHERE turn=?
@@ -1590,10 +1599,15 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
         return Ok(vec![]);
     };
     let mut stmt = db.prepare(
-        "SELECT c.result,r.id,r.revision,r.decision->'choices' FROM chat_requests r
+        "SELECT c.result,r.id,r.revision,r.decision->'choices',
+            coalesce(c.tool='chat_question' AND r.body->>'conversation_clarification'=1
+                AND r.body->>'$.resource.kind'='clarification' AND r.body->>'local_choices' IS NOT 1,0)
+        FROM chat_requests r
         JOIN chat_calls c ON c.id=r.call_id AND c.turn=r.turn AND c.session=r.session
-        WHERE r.turn=? AND r.session=? AND r.kind='question' AND r.state='answered'
-        AND r.id!=? AND r.expires_ms>? AND json_type(c.result,'$.question')='text'
+        WHERE r.turn=?1 AND r.session=?2 AND r.kind='question' AND r.state='answered'
+        AND r.id!=?3 AND r.expires_ms>?4 AND json_type(c.result,'$.question')='text'
+        AND r.identity=?5 AND r.body->>'$.requester.identity'=?5 AND r.body->>'audience'='human:0'
+        AND c.result->>'state'='answered' AND r.decision->>'decision'='answer'
         ORDER BY r.seq DESC",
     )?;
     let rows = stmt.query_map(
@@ -1601,7 +1615,8 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
             field(turn, "request_id")?,
             field(turn, "session")?,
             latest,
-            now_ms()
+            now_ms(),
+            field(&turn["to"], "identity")?
         ],
         |r| {
             let value = stored_json(r.get(0)?)?;
@@ -1609,10 +1624,25 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
                 .get::<_, Option<String>>(3)?
                 .map(stored_json)
                 .transpose()?;
-            Ok(
-                json!({"question":value["question"],"choices":value["choices"],"text":value["text"],
-            "request_id":r.get::<_,String>(1)?,"revision":r.get::<_,i64>(2)?,"selection":selected}),
-            )
+            let mut answer = json!({"text":value["text"],"request_id":r.get::<_,String>(1)?,
+                "revision":r.get::<_,i64>(2)?,"selection":selected});
+            if r.get::<_, bool>(4)? {
+                // answer() saved only the chosen labels. Never copy the
+                // original list of choices, the tool input or local paths.
+                let question = value["question"].as_str().and_then(|s| prompt_text(s).ok());
+                let choices = value["choices"].as_array().and_then(|labels| {
+                    labels
+                        .iter()
+                        .map(|label| label.as_str().and_then(|s| prompt_text(s).ok()))
+                        .collect::<Option<Vec<_>>>()
+                });
+                if let (Some(question), Some(choices)) = (question, choices) {
+                    answer["question"] = json!(question);
+                    answer["choices"] = json!(choices);
+                    answer["origin"] = json!("chat_question");
+                }
+            }
+            Ok(answer)
         },
     )?;
     let mut answers = rows.collect::<rusqlite::Result<Vec<_>>>()?;
