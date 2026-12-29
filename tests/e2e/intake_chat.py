@@ -43,7 +43,7 @@ def revise_source(lab, api, tty, req):
         tty.keys("2", "Enter")
         tty.paste(text)
         tty.keys("Enter")
-        tty.wait("旧版已失效", also=(name, f"v{revision}"), timeout=35)
+        tty.wait("旧版已失效", also=(name, f"· v{revision} "), timeout=35)
         assert lab.api("secretary", action="personal.request", id=req["id"])["state"] == "superseded"
         req = pending(lab, tty)
         assert req["revision"] == revision and req["effect"]["project"] == name
@@ -53,8 +53,12 @@ def revise_source(lab, api, tty, req):
     # A concurrent change forces a fresh review and clears decision_id.
     (replacement / "TRACKED.md").write_text("Changed before approval\n")
     tty.keys("1", "Enter")
-    tty.wait("旧版已失效", also=(str(replacement), "gateway", "v4"), timeout=20)
+    # A path may contain "v4" while the terminal still shows revision 3.
+    # Wait for the new review header and verify replacement in the store.
+    tty.wait("旧版已失效", also=(str(replacement), "gateway", "· v4 "), timeout=20)
+    assert lab.api("secretary", action="personal.request", id=req["id"])["state"] == "replaced"
     fresh = pending(lab, tty)
+    assert fresh["id"] != req["id"]
     assert fresh["revision"] == 4 and fresh["effect"]["location"] == str(replacement)
     assert fresh["effect"]["source"]["digest"] != req["effect"]["source"]["digest"]
     receipt = approve(lab, api, tty, fresh)
@@ -151,5 +155,6 @@ def exercise(lab, case):
 
 if __name__ == "__main__":
     for scenario in ("directory", "drift", "new", "choose", "edit", "git"):
-        with tempfile.TemporaryDirectory(prefix="mpa-intake-") as root:
+        prefix = "mpa-intake-v4-" if scenario == "edit" else "mpa-intake-"
+        with tempfile.TemporaryDirectory(prefix=prefix) as root:
             exercise(Lab(Path(root)), scenario)
