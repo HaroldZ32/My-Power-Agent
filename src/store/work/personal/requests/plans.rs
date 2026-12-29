@@ -1099,10 +1099,12 @@ fn check_scope_against_live_project(
 }
 
 pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
+    if call.args.get("wait_for_change").is_some() {
+        return invalid("upgrade_client_order_results_automatic");
+    }
     models::check_fields(
         call.args,
         &[
-            "wait_for_change",
             "request",
             "action",
             "matter_id",
@@ -1179,12 +1181,6 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
         return invalid("invalid_follow_filter");
     }
 
-    if flag(call.args, "wait_for_change")? {
-        models::check_fields(call.args, &["action", "request", "wait_for_change"])?;
-        if action != "status" || req_id.is_none() {
-            return invalid("requires_order_receipt");
-        }
-    }
     if action == "matters" {
         let out = matters::list_for_follow(
             call.db,
@@ -1443,14 +1439,6 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     }
 
     if let Some(r) = explicit_request {
-        if call.args["wait_for_change"] == true {
-            let out = orders::prepare(call.db, call.turn, &r)?;
-            return call.record(
-                &json!({"kind":"order_receipt","project":out["order"]["project"],
-                 "instance":out["order"]["instance"]}),
-                out,
-            );
-        }
         if action == "status" {
             let out = format_request_status(call.db, identity, &r)?;
             return call.record(&json!({"kind":"plan_status"}), out);
@@ -2966,6 +2954,7 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
 fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bool) -> Result<()> {
     let turn = field(r, "turn")?;
     delegation::finish_root(db, r, &mut outcome.value)?;
+    let resume = resume && !orders::handed_off(db, r, &outcome.value)?;
     let report = json!({"state":"done","result":outcome.value});
     let mut result = publish(db, r, report)?;
     matters::sync_decision(db, r, "done", &result)?;

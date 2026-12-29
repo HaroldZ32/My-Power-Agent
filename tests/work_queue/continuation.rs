@@ -128,7 +128,7 @@ fn work_context_survives_disabled_memory_questions_and_rework() {
 
 #[test]
 fn v08_read_only_assistants_bind_each_source_and_replay_without_a_second_turn() {
-    let (_f, mut s) = setup();
+    let (f, mut s) = setup();
     write(&mut s, "a", goal());
     let job = internal(&mut s, W::Next);
     assert!(job["continuation"]["goal"].get("assistant_limit").is_none());
@@ -156,18 +156,31 @@ fn v08_read_only_assistants_bind_each_source_and_replay_without_a_second_turn() 
         assert!(call(&mut s, changed).is_err());
         let mut done = request.clone();
         done["action"] = json!("assistant.finish");
-        done["answer"] = json!("limited finding");
+        done["answer"] = json!(if n == 2 {
+            "verified another fact"
+        } else {
+            "limited finding"
+        });
         done["ticket"] = turn["ticket"].clone();
         let receipt = call(&mut s, done).unwrap();
         assert_eq!(receipt["status"], "completed");
         assert_eq!(call(&mut s, request).unwrap(), receipt);
         assert!(receipt.get("seat").is_none());
+        let found: i64 = f
+            .db()
+            .query_row(
+                "SELECT count(*) FROM order_checkpoints WHERE run=?",
+                [job["run"].as_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, if n == 2 { 2 } else { 1 });
     }
 }
 
 #[test]
 fn v08_a_pause_between_reservation_and_return_withholds_the_answer() {
-    let (_f, mut s) = setup();
+    let (f, mut s) = setup();
     write(&mut s, "a", goal());
     let job = internal(&mut s, W::Next);
     let mut request = json!({"action":"assistant.reserve","role":"reviewer","request_id":"read","digest":"scope"});
@@ -179,6 +192,15 @@ fn v08_a_pause_between_reservation_and_return_withholds_the_answer() {
     let reply = interact(&mut s, &job, request.clone()).unwrap();
     assert_eq!(reply["status"], "interrupted");
     assert!(reply["answer"].is_null());
+    let found: i64 = f
+        .db()
+        .query_row(
+            "SELECT count(*) FROM order_checkpoints WHERE run=?",
+            [job["run"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 0);
     request["action"] = json!("assistant.reserve");
     request["request_id"] = json!("read-next");
     assert!(interact(&mut s, &job, request).is_err());

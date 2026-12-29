@@ -137,6 +137,7 @@ pub(super) fn recall(
 
 pub(super) fn observe(db: &Connection, run: &str, update: RunUpdate) -> Result<ControlOutcome> {
     let (column, value) = match update {
+        RunUpdate::Attempt(signal) => return liveness::observe(db, run, signal),
         RunUpdate::MeetingSending(group) => {
             if group<=1 || meetings::active(db,run)?!=Some(true)
                 || db.execute(
@@ -144,6 +145,18 @@ pub(super) fn observe(db: &Connection, run: &str, update: RunUpdate) -> Result<C
                     WHERE run=? AND host IS NOT NULL AND host->>'sent_ms' IS NULL
                     AND EXISTS(SELECT 1 FROM work_runs WHERE id=run_environments.run AND result IS NULL AND ended_ms IS NULL)",
                     params![group,now_ms(),run])?!=1{
+                return conflict("stale_meeting_attempt");
+            }
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
+        RunUpdate::MeetingProbe(identified) => {
+            if meetings::active(db,run)?!=Some(true) ||
+                db.execute(
+                    "UPDATE run_environments SET host=json_set(host,'$.heartbeat_ms',?1,
+                        '$.progress_ms',coalesce(host->>'progress_ms',CASE WHEN ?2 THEN ?1 END))
+                    WHERE run=?3 AND host->>'sent_ms' IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM work_runs WHERE id=run_environments.run AND result IS NULL AND ended_ms IS NULL)",
+                    params![now_ms(),identified,run])?!=1{
                 return conflict("stale_meeting_attempt");
             }
             return Ok(ControlOutcome::plain(Value::Null));
@@ -187,14 +200,25 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
     };
     let filter = |key| req.get(key).map(|_| field(req, key)).transpose();
     let mut st=db.prepare(
-        "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,json_remove(e.host,'$._group'),e.session,e.mcp_protocol
+        "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,json_remove(e.host,'$._group'),e.session,e.mcp_protocol,
+            (SELECT json_object('state',a.state,'started_ms',a.started_ms,
+              'heartbeat_ms',a.heartbeat_ms,'progress_ms',a.progress_ms,'waiting_for',a.waiting_for,
+              'diagnostic',CASE WHEN a.ended_ms IS NULL AND a.waiting_for='active_command'
+                AND a.heartbeat_ms-coalesce(a.progress_ms,a.started_ms)>=?5 THEN 'active_command_without_checkpoint' END,
+              'ended_ms',a.ended_ms,'retry_ms',a.retry_ms) FROM order_attempts a WHERE a.run=w.id)
          FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
          WHERE w.project=?1 AND w.rowid>?2 AND (?3 IS NULL OR w.id=?3)
            AND (?4 IS NULL OR w.order_id=?4) ORDER BY w.rowid LIMIT 8"
     )?;
     let items = st
         .query_map(
-            params![p.name, after, filter("run")?, filter("order_id")?],
+            params![
+                p.name,
+                after,
+                filter("run")?,
+                filter("order_id")?,
+                crate::secretary::STALL_AFTER.as_millis() as i64
+            ],
             |row| {
                 let record = |i| {
                     row.get::<_, Option<String>>(i)?
@@ -206,7 +230,7 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
             "owner":row.get::<_,String>(2)?,"order_id":row.get::<_,String>(3)?,
             "started_ms":row.get::<_,i64>(4)?,"ended_ms":row.get::<_,Option<i64>>(5)?,
             "claim":record(6)?,"host":record(7)?,"session":record(8)?,
-            "mcp_protocol":row.get::<_,Option<String>>(9)?}),
+            "mcp_protocol":row.get::<_,Option<String>>(9)?,"attempt":record(10)?}),
                 )
             },
         )?

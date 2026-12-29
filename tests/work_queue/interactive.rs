@@ -109,6 +109,43 @@ fn interactive_preview_rolls_back_batches_then_accepts_one_request_and_commits_o
 }
 
 #[test]
+fn v22_confirmed_non_git_delivery_replays_locally_after_a_connected_host_dies() {
+    use agent_channel::orchestrator::environment::{AttemptUpdate, RunUpdate};
+    let (f, mut s, job) = setup();
+    liveness::sent(&mut s, &job);
+    let run = job["run"].as_str().unwrap().to_owned();
+    internal(
+        &mut s,
+        W::ObserveRun {
+            run: run.clone(),
+            update: RunUpdate::Attempt(AttemptUpdate::Connected(Some(23456))),
+        },
+    );
+    let mut ask = json!({"action":"preview","result":{"action":"submit","evidence":"first"}});
+    ask["review_id"] = tool(&mut s, &job, ask.clone()).unwrap()["review_id"].clone();
+    ask["request_id"] = json!("original");
+    ask["action"] = json!("confirm");
+    let ticket = tool(&mut s, &job, ask).unwrap();
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(
+        internal(&mut s, W::Recover)[0]["reply"]["evidence"],
+        "first"
+    );
+    assert_eq!(internal(&mut s, W::Finish { run })["state"], "SUBMITTED");
+    assert!(internal(&mut s, W::Recover).as_array().unwrap().is_empty());
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(
+        user(
+            &mut s,
+            "a",
+            json!({"action":"run.receipt","ticket":ticket["ticket"]})
+        )["status"],
+        "completed"
+    );
+}
+
+#[test]
 fn interactive_accepted_request_survives_daemon_failure_without_inventing_a_delivery() {
     let (f, mut s, job) = setup();
     let mut ask = json!({"action":"preview","result":{"action":"submit","evidence":"first"}});

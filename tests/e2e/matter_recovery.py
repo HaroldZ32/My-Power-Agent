@@ -1,4 +1,4 @@
-"""M71 fault injection. Real Pi transports, private daemon and loopback providers.
+"""M76/M77 fault injection. Real Pi transports, private daemon and loopback providers.
 
 Only the manager-result inbox write simulates a provider receipt. No admin
 client or model can supply a manager result or launch recovery jobs.
@@ -16,6 +16,7 @@ from manager_handoff import initial, MANAGER
 from personal_tools import model_input, setup, turns
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
+from workbench_upgrade import readonly
 
 
 DATE = dict(outcome="Show the current date", scope="Clock", acceptance="Correct local day",
@@ -83,11 +84,11 @@ def loop(lab):
         with Terminal(lab).open("zh", 58, 22) as tty:
             tty.wait("已停止循环", absent=("Esc 中断",))
         assert before == api.posts
-        print("V3 changing empty queries, one rebuild per turn, recovery then escalation, no replay",
+        print("V21 changing empty queries, one rebuild per turn, recovery then escalation, no replay",
               dict(starts=[first["starts"], stopped["starts"]], provider_posts=before), flush=True)
 
 
-def read_before_goal(lab, api):
+def read_before_goal(lab, api, instruction=USER):
     """Drive both crash cases through 100 real cursor calls in the first Pi host."""
     identity = turns(lab)["peer"]["address"]["identity"]
     path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=rw"
@@ -108,7 +109,7 @@ def read_before_goal(lab, api):
         last = next((m for m in reversed(messages) if m["role"] == "tool"), None)
         if not last:
             data = model_input(messages)
-            assert not api.seen and data["user"] == USER
+            assert not api.seen and data["user"] == instruction
             assert "authorized business views directly" in data["read_guidance"]
             return "chat_lookup", dict(view="history")
         page = json.loads(last["content"])
@@ -152,7 +153,18 @@ def unknown(lab):
                 tty.wait(label, also=(turn["request_id"],), absent=("REPLY-LOST",))
         assert wait(lab, "interrupted")["request_id"] == turn["request_id"]
         assert api.posts == 1 and not turns(lab)["pending"]
-        print("V6 original provider prompt accepted, no receipt, two restarts, posts=1, replays=0")
+        print("V22 original provider prompt accepted, no receipt, two restarts, posts=1, replays=0")
+
+
+def manager_dispatch(lab, request, expected):
+    """Inspect the original attempt, including attempts retired by recovery."""
+    with readonly(lab.root / "state/mailbox.sqlite3") as db:
+        records = db.execute("""SELECT a.operation,a.attempt,p.attempt,p.state
+                              FROM dispatch_actions a JOIN dispatch_attempts p USING(action,operation)
+                              WHERE a.action='manager'""").fetchall()
+        assert records == [(request, request, request, expected)], records
+        assert db.execute("SELECT count(*) FROM order_events WHERE kind GLOB 'root_*'").fetchone() == (0,)
+    assert not any(t.get("source") == "order_result" for t in turns(lab)["items"])
 
 
 def missing(lab):
@@ -187,13 +199,15 @@ def consult(lab, missing_reply=False):
             send(lab, USER)
             assert accepted.wait(150) and len(api.seen) == 1000
             pending, = turns(lab)["pending"]
-            assert pending["decision"]["call"] == 1 and manager.checked == 1
+            assert manager.checked == 1
+            manager_dispatch(lab, pending["id"], "sent")
             assert not lab.board()["orders"]
             posts = api.posts
             restart(lab, stack, api, crash=True)
         finally:
             release.set()
         active = wait(lab, "waiting")
+        manager_dispatch(lab, pending["id"], "unknown")
         assert active["progress"]["stage"] == "reconcile" and active["progress"]["wait"]["id"] == pending["id"]
         assert manager.checked == 1 and api.posts == posts and not lab.board()["orders"]
         for lang, labels in (
@@ -209,10 +223,10 @@ def consult(lab, missing_reply=False):
             stopped = wait(lab, "interrupted", timeout=90)
             assert stopped["reason"] == "manager_result_unknown"
             assert not lab.board()["orders"] and manager.checked == 1 and api.posts == posts
-            assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
+            manager_dispatch(lab, pending["id"], "unknown")
             with Terminal(lab).open("zh", 58, 22) as tty:
                 tty.wait("待核对", also=("总经理答复未知", pending["id"]))
-            print("V5/V6 missing manager reply, original deadline retained, charges=1, replays=0, goals=0")
+            print("V22 missing manager reply, original deadline retained, attempts=1, replays=0, goals=0")
             return
         # Simulate a verified provider receipt reaching the original durable
         # inbox after startup, without its notification. The existing deadline
@@ -230,15 +244,16 @@ def consult(lab, missing_reply=False):
         done = wait(lab, "done", timeout=100)
         assert done["business"]["confirmed"] and done["starts"] == 2
         assert not turns(lab)["pending"] and manager.checked == 1
-        assert lab.api("director", action="manager")["policy"]["advice_used"] == 1
+        manager_dispatch(lab, pending["id"], "completed")
         order, = lab.board()["orders"]
         assert order["state"] == "DRAFT" and order["outcome"] == DATE["outcome"]
         assert done["business"]["result"]["goal"] == order["id"]
         before = api.posts
         restart(lab, stack, api)
         assert len(lab.board()["orders"]) == 1 and api.posts == before and manager.checked == 1
-        print("V1/V5/V6 100 pages, manager accepted, daemon killed, dropped notification, reconciled original receipt",
-              dict(approvals=0, manager_calls=1, charges=1, drafts=1, starts=done["starts"],
+        manager_dispatch(lab, pending["id"], "completed")
+        print("V22 100 pages, manager accepted, daemon killed, dropped notification, reconciled original receipt",
+              dict(approvals=0, manager_calls=1, attempts=1, drafts=1, starts=done["starts"],
                    secretary_posts=api.posts), flush=True)
 
 
@@ -255,8 +270,9 @@ def direct(lab):
             return "UNDELIVERED"
 
         api.script = hold
-        read_before_goal(lab, api)
-        send(lab, USER)
+        instruction = USER + " 先给我审核，批准后再办。"
+        read_before_goal(lab, api, instruction)
+        send(lab, instruction)
         waiting = wait(lab, "waiting", timeout=150)
         assert waiting["starts"] == 1 and len(api.seen) == 1000
         request, = turns(lab)["pending"]
@@ -292,7 +308,7 @@ def direct(lab):
         with Terminal(lab).open("en", 58, 22) as tty:
             tty.wait("Original receipt recovered")
         assert done["starts"] == 2
-        print("V1/V5/V6 100 pages, restart before approval and lost final reply, original local receipt",
+        print("V22 100 pages, restart before approval and lost final reply, original local receipt",
               dict(approvals=1, manager_calls=0, drafts=1, starts=done["starts"],
                    secretary_posts=api.posts), flush=True)
 
@@ -310,83 +326,53 @@ def disabled(lab):
 
 
 def order(lab, hold=False, stop=False, disable=False):
+    """A status request returns immediately. Draft changes never arm a follow-up."""
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         lab.api("director", action="dismiss", epoch=1)
+        instruction = USER + " 先给我审核，批准后再办。" + (" 仅投递，不要回复。" if hold else "")
 
         def script(api, messages, names):
             data = model_input(messages)
-            if data["user"] == USER:
+            if data["user"] == instruction:
                 if (data.get("continuation") or {}).get("confirmed"):
                     return "REGISTERED"
                 return "chat_goal", dict(project="a", action="create", dispatch="register", **DATE)
-            if data.get("order_receipt"):
-                result = data["order_receipt"]
-                assert result["request"] == api.source and result["order_id"] == api.goal
-                assert result["status"] != "DRAFT"
-                return "ORDER-CHANGED"
-            return "chat_follow", dict(action="status", request=api.source, wait_for_change=True)
+            results = [m["content"] for m in messages if m["role"] == "tool"]
+            if results:
+                assert api.source in str(results[-1]) and "verified" in str(results[-1])
+                return "CHECKED-ONCE"
+            return "chat_follow", dict(action="status", request=api.source)
 
         api.script = script
-        send(lab, USER)
+        send(lab, instruction)
         wait(lab, "waiting")
         request, = turns(lab)["pending"]
         api.source = request["id"]
         lab.api("secretary", action="personal.decide", id=api.source, revision=request["revision"],
                 review_id=request["review_id"], decision="approve")
         done = wait(lab, "done")
-        api.goal = done["business"]["result"]["goal"]
-        send(lab, "等 a 工单有新状态了就通知我。" + ("仅投递，不要回复。" if hold else ""))
-        parked = wait(lab, "waiting")
-        assert parked["progress"]["wait"]["order"]["order_id"] == api.goal
-        assert parked["starts"] == 1 and not turns(lab)["pending"]
+        goal = done["business"]["result"]["goal"]
+        if hold:
+            assert done["starts"] == 1
+        send(lab, "现在核对一下 a 工程上次的登记回执。")
+        checked = wait(lab, "done")
+        assert checked["answer"] == "CHECKED-ONCE" and checked["starts"] == 1
+        assert not checked["progress"].get("wake") and not turns(lab)["pending"]
         before = api.posts
         if disable:
             lab.env["MPA_CHAT_RECOVERY"] = "off"
-            restart(lab, stack, api)
-            assert wait(lab, "interrupted")["reason"] == "order_wait_disabled"
-            lab.write(action="publish", id=api.goal)
-            lab.env.pop("MPA_CHAT_RECOVERY")
-            restart(lab, stack, api)
-            assert wait(lab, "interrupted")["starts"] == 1 and api.posts == before
-            print("V5 recovery switched off, no stale order wake after re-enabling")
-            return
         restart(lab, stack, api)
-        for lang, label in (("zh", "有变化后自动接续"), ("en", "Resume on change")):
-            with Terminal(lab).open(lang, 58, 22) as tty:
-                tty.wait(label, also=(api.goal, "Esc", "DRAFT"))
-        lab.write(action="create", scope="other", acceptance="other", outcome="Unrelated work")
-        assert wait(lab, "waiting")["starts"] == 1 and api.posts == before
         if stop:
-            with Terminal(lab).open("zh", 58, 22) as tty:
-                tty.wait("Esc 停止等待", also=(api.goal,))
-                tty.keys("Escape")
-                tty.wait("已停止", absent=("停止等待",))
-            stopped = wait(lab, "interrupted")
-            assert stopped["reason"] == "cancelled"
-            lab.write(action="publish", id=api.goal)
-            restart(lab, stack, api)
-            assert wait(lab, "interrupted")["starts"] == 1 and api.posts == before
-            print("V4/V9 Esc stopped order wait across publication and restart, no new calls")
-            return
-        lab.write(action="publish", id=api.goal)
-        done = wait(lab, "done", timeout=25)
-        if hold:
-            assert done["order_receipt"]["resume_skipped"] == "reply_held"
-            assert done["starts"] == 1 and api.posts == before
-            for lang, label in (("en", "Order update"), ("zh", "工单有变化")):
-                with Terminal(lab).open(lang, 58, 22) as tty:
-                    tty.wait(label, also=(api.goal, done["order_receipt"]["status"]))
-            assert api.posts == before
-            print("V5/V8 order receipt visible after an explicit reply refusal, no continuation")
-            return
-        assert done["answer"] == "ORDER-CHANGED" and done["starts"] == 2
-        assert api.posts == before + 1 and not manager.checked
-        assert not lab.board()["automatic"]
-        with Terminal(lab).open("zh", 58, 22) as tty:
-            tty.wait("工单有变化", also=(api.goal, "ORDER-CHANGED"))
-        print("V5 order wait, restart, unrelated work ignored, one event-driven continuation",
-              dict(parked_posts=0, resumed_posts=1, starts=done["starts"]), flush=True)
+            lab.write(action="cancel", id=goal, note="Withdraw draft")
+        lab.env.pop("MPA_CHAT_RECOVERY", None)
+        restart(lab, stack, api)
+        assert wait(lab, "done")["request_id"] == checked["request_id"]
+        assert api.posts == before and not manager.checked
+        assert len(lab.board()["orders"]) == 1
+        assert not any(t.get("source") == "order_result" for t in turns(lab)["items"])
+        print("V16 draft receipt verified immediately and retained across two restarts",
+              dict(additional_posts=api.posts - before, starts=checked["starts"]), flush=True)
 
 
 if __name__ == "__main__":
@@ -396,5 +382,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     for case in cases:
         if args.case in ("all", case.__name__):
-            with tempfile.TemporaryDirectory(prefix="mpa-m71-") as root:
+            with tempfile.TemporaryDirectory(prefix="mpa-recovery-") as root:
                 case(Lab(Path(root)))

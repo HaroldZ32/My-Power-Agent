@@ -144,23 +144,10 @@ fn new_facts(db: &Connection, key: &str, result: &Value) -> Result<usize> {
     Ok(n)
 }
 
-// A restart and the one-second recovery delay consume the same queue
-// window. Waiting for a human decision does not use this deadline.
-pub(super) fn queue_expired(wait: &Value, now: i64) -> bool {
-    let deadline = match wait["kind"].as_str() {
-        Some("queue") => wait["check_ms"].as_i64(),
-        Some("backoff") => wait["since_ms"]
-            .as_i64()
-            .map(|start| start.saturating_add(crate::secretary::QUEUE_LIMIT_MS)),
-        _ => return false,
-    };
-    deadline.is_none_or(|until| now >= until)
-}
-
+// Queue time is backpressure. Only an explicit decision can expire.
 pub(super) fn initial(time: i64) -> Value {
     json!({"protocol":1,"step":0,"attempt":0,"stage":"observing","stalls":0,"facts":0,
-           "version":0,"last_progress_ms":time,"wait":{"kind":"queue","since_ms":time,
-           "check_ms":time.saturating_add(crate::secretary::QUEUE_LIMIT_MS)}})
+           "version":0,"last_progress_ms":time,"wait":{"kind":"queue","since_ms":time}})
 }
 
 pub(super) fn save(db: &Connection, key: &str, p: &Value) -> Result<()> {
@@ -193,6 +180,7 @@ fn advance(p: &mut Value, now: i64, kind: &str, reference: &Value) {
     p["stage"] = json!("observing");
     for key in [
         "rebuilt",
+        "recovered_causes",
         "failed",
         "wake",
         "retry_plan",
@@ -221,11 +209,7 @@ pub(super) fn observe(db: &Connection, key: &str, result: &Value) -> Result<Valu
     let now = now_ms();
     p["last_activity_ms"] = json!(now);
     let n = new_facts(db, key, result)?;
-    if result["state"] == "waiting_for_order" {
-        advance(&mut p, now, "order", &result["call_id"]);
-        p["wait"] = json!({"kind":"order","since_ms":now,"id":result["request"],"revision":result["revision"],
-            "order":result["order"],"check_ms":now+orders::CHECK_MS,"expires_ms":now+orders::EXPIRY_MS});
-    } else if result["state"] == "waiting" {
+    if result["state"] == "waiting" {
         let request = requests::get(db, field(result, "request")?)?;
         advance(&mut p, now, "submitted", &result["call_id"]);
         p["wait"] = json!({"kind":request["kind"],"id":request["id"],"revision":request["revision"],

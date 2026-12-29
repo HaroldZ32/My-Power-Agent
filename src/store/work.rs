@@ -344,6 +344,10 @@ struct Order {
     pending: bool,
     #[serde(default)]
     delivery_run: Option<String>,
+    // Handover changes the order version without a new submission,
+    // failure or unknown receipt. A new execution clears this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_version: Option<u64>,
     #[serde(default)]
     handover: Option<Value>,
     #[serde(default)]
@@ -361,6 +365,16 @@ struct Order {
 impl Order {
     pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
+    }
+
+    fn capture_report_version(&mut self) {
+        if matches!(self.state.as_str(), "SUBMITTED" | "FAILED")
+            || (self.state == "WAITING" && self.reconciliation.is_some())
+        {
+            self.report_version.get_or_insert(self.version);
+        } else {
+            self.report_version = None;
+        }
     }
 
     fn owned_by(&self, actor: &str) -> bool {
@@ -453,6 +467,8 @@ impl Board {
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
         for o in &mut self.orders {
+            // Bind results from older boards before the first mutation.
+            o.capture_report_version();
             o.reconcile_question(true);
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
@@ -497,9 +513,10 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         self.dispatch.save(db, project)?;
-        for order in &mut self.orders {
-            order.reconcile_question(false);
+        for o in &mut self.orders {
+            o.capture_report_version();
         }
+        self.reconcile_questions(db, project)?;
         self.record_assignments(db)?;
         resident::sync(db, project, self)?;
         secretary::board_changes(db, project, self)?;
@@ -996,6 +1013,7 @@ impl Board {
             run: None,
             pending: false,
             delivery_run: None,
+            report_version: None,
             handover: None,
             issues: BTreeSet::new(),
             issue_wait: false,
@@ -1028,11 +1046,17 @@ impl Board {
                 return conflict("inactive_parent");
             }
         }
-        if self.orders.iter().any(|o| {
-            (affected.contains(&o.id) || o.parent.as_ref().is_some_and(|p| affected.contains(p)))
-                && o.state == "RUNNING"
+        for order in self.orders.iter().filter(|o| {
+            affected.contains(&o.id) || o.parent.as_ref().is_some_and(|p| affected.contains(p))
         }) {
-            return conflict("active_work_run");
+            if order.state == "RUNNING" {
+                return conflict("active_work_run");
+            }
+            // Reopening an upstream delivery must not turn an unanswered
+            // receipt back into READY or change the work it refers to.
+            if order.state != "CANCELLED" && order.reconciliation.is_some() {
+                return conflict("work_receipt_requires_reconciliation");
+            }
         }
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
@@ -2078,6 +2102,8 @@ impl Store {
             scope::decide(tx, &p, &mut b, actor, req)?
         } else if action == "integration.retry" && actor == "0" {
             composition::retry(tx, &p, &mut b, field(req, "id")?)?
+        } else if action == "run.reconcile" && actor == "0" {
+            liveness::reconcile(tx, &p, &mut b, req)?
         } else if action.starts_with("knowledge.") {
             knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
@@ -2494,7 +2520,10 @@ impl Store {
         };
         liveness::finish(&tx, run, &reply, &mut b.orders[i])?;
         res["state"] = json!(b.orders[i].state);
-        if res["error"].is_string() && res["state"] != "READY" {
+        if res["error"].is_string()
+            && res["state"] != "READY"
+            && b.orders[i].reconciliation.is_none()
+        {
             if let Some(parent) = b.orders[i].parent.clone() {
                 b.wake_parent(&parent);
             }

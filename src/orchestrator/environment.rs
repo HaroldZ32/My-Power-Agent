@@ -12,7 +12,47 @@ pub enum RunUpdate {
     Host(HostReport),
     Session(SessionReport),
     Mcp(String),
+    Attempt(AttemptUpdate),
     MeetingSending(u32),
+    MeetingProbe(bool),
+}
+
+/// Private scheduler observations. The tool protocol cannot supply these.
+#[derive(Clone, Debug)]
+pub enum AttemptUpdate {
+    Authorize,
+    Tool,
+    Prepared(u32),
+    Sending(Option<u32>),
+    Connected(Option<u32>),
+    Probe(bool),
+    Evidence(String),
+    Fault(AttemptFault),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AttemptFault {
+    Startup,
+    Shutdown,
+    Lost,
+    Silent,
+    RateLimit,
+    Account,
+    Probe,
+}
+
+impl AttemptFault {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Shutdown => "daemon_stopped",
+            Self::Startup => "host_start_failed",
+            Self::Lost => "host_lost",
+            Self::Silent => "no_verified_progress",
+            Self::RateLimit => "provider_rate_limited",
+            Self::Account => "provider_access_denied",
+            Self::Probe => "host_probe_failed",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,6 +106,7 @@ struct Sample {
     package: Option<String>,
     protocol_version: Option<u64>,
     incompatible: bool,
+    configuration_rejected: bool,
     resume_reported: Option<bool>,
     session: SessionReport,
 }
@@ -174,7 +215,19 @@ impl RunProbe {
     }
 
     pub(super) fn begin_session(&self) {
-        self.0.lock().unwrap().session = SessionReport::default();
+        let mut sample = self.0.lock().unwrap();
+        sample.session = SessionReport::default();
+        sample.configuration_rejected = false;
+    }
+
+    // Only the adapter which has not yet submitted a prompt may mark
+    // this boundary. Neither a model's text nor a transport error proves it.
+    pub(super) fn reject_configuration(&self) {
+        self.0.lock().unwrap().configuration_rejected = true;
+    }
+
+    pub(super) fn configuration_rejected(&self) -> bool {
+        self.0.lock().unwrap().configuration_rejected
     }
 
     pub(super) fn sent_effort(&self, kind: HarnessKind, sent: Option<&str>) {
@@ -199,6 +252,7 @@ impl RunProbe {
         report.effort = actual.filter(|v| valid_effort(kind, v)).map(str::to_owned);
         if requested.is_some() && actual.is_some() && requested != actual {
             report.effort_status = EffortStatus::Mismatch;
+            sample.configuration_rejected = true;
             return Err(super::host::HostError::Protocol(
                 "host_effort_mismatch".into(),
             ));
@@ -228,6 +282,7 @@ impl RunProbe {
         self.session(actual, revision);
         if let (Some(expected), Some(observed)) = (requested, actual) {
             if !expected.trim().is_empty() && expected.trim() != observed {
+                self.reject_configuration();
                 return Err(super::host::HostError::Protocol(
                     "host_model_mismatch".into(),
                 ));

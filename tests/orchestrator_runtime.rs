@@ -108,6 +108,7 @@ fn init_git_repo(dir: &Path) {
 struct MockBehavior {
     fail_start_session: bool,
     fail_resume_session: bool,
+    indeterminate_resume: bool,
     fail_cold_after_cancel: bool,
     fail_start_host: bool,
     fail_next_send_prompt: bool,
@@ -263,14 +264,12 @@ impl HarnessHost for MockHarnessHost {
             let (delay_ms, complete_during, no_sleep) = {
                 let b = self.ctrl.behavior.lock().unwrap();
                 if b.fail_start_session {
-                    return Err(HostError::ExecutionFailed(
+                    return Err(HostError::SpawnFailed(
                         "injected start_session failure".into(),
                     ));
                 }
                 if b.fail_cold_after_cancel && spec.resume_from.is_some() {
-                    return Err(HostError::ExecutionFailed(
-                        "injected cold start failure".into(),
-                    ));
+                    return Err(HostError::SpawnFailed("injected cold start failure".into()));
                 }
                 (
                     if spec.role == HostRole::Subagent {
@@ -343,8 +342,13 @@ impl HarnessHost for MockHarnessHost {
             if let Some(hook) = resume_hook {
                 hook();
             }
+            if self.ctrl.behavior.lock().unwrap().indeterminate_resume {
+                return Err(HostError::ExecutionFailed("response lost".into()));
+            }
             if fail_resume {
-                return Err(HostError::ExecutionFailed("injected resume failure".into()));
+                return Err(HostError::SessionNotFound(
+                    "injected missing session".into(),
+                ));
             }
             Ok(SessionStartInfo {
                 session_id: session_id.to_owned(),
@@ -1184,6 +1188,66 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
         "active exec output must prevent false stall recovery"
     );
     let _ = h.exec.bash_kill(&job.job_id).await;
+}
+
+#[tokio::test]
+async fn v22_indeterminate_resume_never_falls_back_to_a_second_prompt() {
+    let cfg = WatchdogConfig::default()
+        .with_tick_interval(Duration::from_millis(25))
+        .with_stale_timeout(Duration::from_millis(600))
+        .with_base_backoff(Duration::from_millis(20));
+    let h = RuntimeTestHarness::start("ambiguous", cfg, false).await;
+    let ctrl = MockHostController::new();
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("unconfirmed", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Test").await.unwrap();
+    let hired =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "unconfirmed".into(),
+            harness: HarnessKind::Pi,
+            is_leader: false,
+            role: "member".into(),
+            model: Some("m1".into()),
+            sub_model: Some("m2".into()),
+        })
+        .await
+        .unwrap();
+    ctrl.behavior.lock().unwrap().indeterminate_resume = true;
+    let original = ctrl.started_sessions.lock().unwrap().len();
+    ctrl.latest_host(HostRole::Captain)
+        .unwrap()
+        .emit(HostEvent::Failed {
+            session_id: hired.agent.host_session_id.unwrap(),
+            error: "wedged".into(),
+            recoverable: true,
+        });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while h.cp.get_agent("1").await.unwrap().lifecycle_status != "degraded" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("uncertain delivery requires reconciliation");
+    assert_eq!(ctrl.resumed_calls.lock().unwrap().len(), 1);
+    assert_eq!(ctrl.started_sessions.lock().unwrap().len(), original);
+    let stopped = h.cp.get_agent("1").await.unwrap();
+    assert_eq!(stopped.recovery_attempts, 1);
+    assert_eq!(
+        stopped.last_error.as_deref(),
+        Some("session_recovery_requires_reconciliation")
+    );
+    let snapshot: Value =
+        serde_json::from_str(stopped.recovery_snapshot_json.as_deref().unwrap()).unwrap();
+    assert_eq!(snapshot["attempt"], 1);
+    assert_eq!(
+        snapshot["reason"],
+        "session_recovery_requires_reconciliation"
+    );
 }
 
 #[tokio::test]
@@ -2945,8 +3009,11 @@ async fn watchdog_l1_sleeping_aborts_cleanly_on_l2_host_respawn() {
     let cap_host1 = ctrl.latest_host(HostRole::Captain).unwrap();
     let cap_sid = hired.agent.host_session_id.clone().unwrap();
 
-    // Wait for Level-1 recovery to begin (it calls cancel_session on cap_host1, then sleeps 250ms)
+    // Probe first. Only sustained absence of progress may cancel the session.
     tokio::time::sleep(stale * 2).await;
+    h.hooks.watchdog().check_tick().await;
+    assert!(cap_host1.cancelled_sessions.lock().unwrap().is_empty());
+    tokio::time::sleep(stale * 3).await;
     h.hooks.watchdog().check_tick().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -3780,6 +3847,83 @@ async fn watchdog_mark_degraded_clears_runtime_and_switch_rescues_without_overri
         !h.hooks.is_host_running("2"),
         "switch_agent must NOT auto-launch hosts for an intentionally stopped agent"
     );
+}
+
+#[tokio::test]
+async fn v20_repeated_crashes_reset_only_after_new_verified_evidence() {
+    let cfg = WatchdogConfig::default()
+        .with_tick_interval(Duration::from_millis(25))
+        .with_base_backoff(Duration::from_millis(15))
+        .with_max_retries(1);
+    let h = RuntimeTestHarness::start("crash-progress", cfg, false).await;
+    let ctrl = MockHostController::new();
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("recover", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Member").await.unwrap();
+    let hired =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "recover".into(),
+            harness: HarnessKind::Pi,
+            is_leader: false,
+            role: "member".into(),
+            model: Some("m1".into()),
+            sub_model: Some("m2".into()),
+        })
+        .await
+        .unwrap();
+    let sid = hired.agent.host_session_id.unwrap();
+    let mut events = h.cp.subscribe_events();
+    for (n, output) in ["first", "second", "third", "fourth", "first"]
+        .iter()
+        .enumerate()
+    {
+        let repeated = n == 4;
+        h.hooks
+            .watchdog()
+            .record_host_event(
+                "1",
+                HostRole::Captain,
+                &HostEvent::ToolUpdate {
+                    session_id: sid.clone(),
+                    call_id: Some(format!("operation-{n}")),
+                    tool_name: "read".into(),
+                    status: "completed".into(),
+                    observation: (*output).into(),
+                },
+            )
+            .await;
+        let current = ctrl.latest_host(HostRole::Captain).unwrap();
+        current.simulate_crash(Some(137), Some("injected exit"));
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.agent_id.as_deref() == Some("1")
+                    && (event.kind == "agent_degraded"
+                        || event.kind == "host_resumed" && event.payload["role"] == "captain")
+                {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("missing host recovery result");
+        if repeated {
+            assert_eq!(event.kind, "agent_degraded");
+        } else {
+            assert_eq!(event.kind, "host_resumed");
+            assert_eq!(event.payload["attempt"], 1);
+            assert_eq!(
+                h.cp.get_agent("1").await.unwrap().host_session_id.as_ref(),
+                Some(&sid)
+            );
+        }
+    }
+    assert_eq!(ctrl.resumed_calls.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]

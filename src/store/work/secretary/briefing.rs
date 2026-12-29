@@ -73,7 +73,10 @@ pub(super) fn collect(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn order(db: &Connection, uid: &str, o: &Order, board: u64) -> Result<()> {
-    let source = json!({"board":board,"order_id":o.id,"delivery":o.delivery_run});
+    let mut source = json!({"board":board,"order_id":o.id,"delivery":o.delivery_run});
+    if let Some(reference) = personal::reports::result_ref(o) {
+        source["result_ref"] = reference;
+    }
     db.execute(
         "INSERT INTO briefing_sources(uid,kind,object,version,source_ref,created_ms)
         VALUES(?,'order',?,?,?,?)",

@@ -266,7 +266,13 @@ pub(super) fn assistant(
             return conflict("assistant_scope_changed");
         }
         let allowed = admission::Gate::load(db, &p.name, b)?.order(b, o);
-        if allowed && r["answer"].is_string() {
+        if let Some(answer) = r["answer"]
+            .as_str()
+            .filter(|s| allowed && !s.trim().is_empty())
+        {
+            // Only a verified newly returned finding is useful to the parent.
+            // A fresh ticket, a request replay or an interrupted answer is not.
+            liveness::checkpoint(db, run, answer)?;
             receipt["status"] = json!("completed");
             scope["answer"] = r["answer"].clone();
         } else {

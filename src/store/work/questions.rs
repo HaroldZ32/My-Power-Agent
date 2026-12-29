@@ -112,6 +112,8 @@ pub(super) struct Question {
     asked_by: String,
     asked_ms: Option<i64>,
     question: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    internal: bool,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     options: Value,
     answer: Option<String>,
@@ -132,11 +134,71 @@ impl Question {
     }
 }
 
+impl Board {
+    // A Leader can use a plain wait note both for a user decision and
+    // to yield to a child, meeting, or resource dependency. Capture the
+    // distinction in the same write. Removing a blocker must never turn
+    // yesterday's internal note into a new question for the user.
+    pub(super) fn reconcile_questions(&mut self, db: &Connection, project: &str) -> Result<()> {
+        let mut inferred = Vec::new();
+        for (i, o) in self.orders.iter_mut().enumerate() {
+            // Explicit questions, even free text with options=[], already
+            // have an ID from attach_options and remain user decisions.
+            let new = o.question_id.is_none();
+            o.reconcile_question(false);
+            if new && o.parent.is_none() && o.question_id.is_some() {
+                inferred.push(i);
+            }
+        }
+        if inferred.is_empty() {
+            return Ok(());
+        }
+        let p = Store::query_project(db, project)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let parents = self
+            .orders
+            .iter()
+            .filter(|o| !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED"))
+            .filter_map(|o| o.parent.clone())
+            .collect::<BTreeSet<_>>();
+        for i in inferred {
+            let o = &self.orders[i];
+            let internal = parents.contains(&o.id)
+                || self.dispatch.paused()
+                || !self.dispatch.permits(o)
+                || o.issue_wait
+                || !self.blockers(o, &p).is_empty()
+                || o.integration.as_ref().is_some_and(|g| {
+                    matches!(
+                        g["state"].as_str(),
+                        Some("queued" | "building" | "conflict")
+                    )
+                });
+            if let Some(q) = self.orders[i].questions.last_mut() {
+                q.internal = internal;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Order {
-    pub(in crate::store::work) fn open_question_summary(&self) -> Option<Value> {
+    fn open_question(&self) -> Option<&Question> {
         let qid = self.question_id.as_deref()?;
-        let q = self.questions.iter().rev().find(|q| q.id == qid)?;
-        q.answer.is_none().then(|| q.summary_value())
+        self.questions
+            .iter()
+            .rev()
+            .find(|q| q.id == qid && q.answer.is_none())
+    }
+
+    pub(in crate::store::work) fn open_question_summary(&self) -> Option<Value> {
+        self.open_question().map(Question::summary_value)
+    }
+
+    pub(in crate::store::work) fn reportable_question(&self) -> Option<Value> {
+        self.open_question()
+            .filter(|q| !q.internal && q.asked_ms.is_some())
+            .map(Question::summary_value)
     }
 
     // The order and version make this reference stable even when upgrading
@@ -147,7 +209,8 @@ impl Order {
             self.meeting_review = None;
             self.meeting_proposal = None;
         }
-        if self.state != "WAITING" || self.meeting_review.is_some() {
+        if self.state != "WAITING" || self.meeting_review.is_some() || self.reconciliation.is_some()
+        {
             self.question_id = None;
             return;
         }
@@ -164,6 +227,7 @@ impl Order {
             asked_by: self.owner.clone(),
             asked_ms: (!legacy).then(now_ms),
             question: self.note.clone(),
+            internal: false,
             options: Value::Null,
             answer: None,
             answered_by: None,
