@@ -49,7 +49,11 @@ pub(super) fn report(db: &Connection, key: &str, reason: &str) -> Result<Value> 
         WHERE request_id=?4 AND status IN ('queued','generating','waiting')",
         params![now_ms(), reason, stage, key],
     )?;
-    receipt(db, key)
+    let result = receipt(db, key)?;
+    if result["status"] == "interrupted" {
+        requests::items::project(db, &result)?;
+    }
+    Ok(result)
 }
 
 fn confirmed(db: &Connection, turn: &Value) -> Result<bool> {
@@ -140,7 +144,7 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     }
     let restricted:bool=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND
-          (state IN ('pending','executing','deferred','denied','cancelled','revoked','expired','allowed_once')
+          (state IN ('pending','executing','deferred','item_pending','item_deferred','denied','cancelled','revoked','expired','allowed_once')
            OR (kind='permission' AND decision->>'decision'='once')))",[key],|r|r.get(0))?;
     if restricted {
         return stop(reason);
@@ -321,8 +325,9 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
     requests::recover(db, true)?;
+    requests::items::recover(db, true)?;
     let mut stmt = db.prepare(&format!(
-        "{SELECT} WHERE status IN ('queued','generating','waiting') ORDER BY seq"
+        "{SELECT} WHERE status IN ('queued','generating','waiting') AND body->>'resume_id' IS NULL ORDER BY seq"
     ))?;
     let turns = stmt
         .query_map([], row)?
@@ -395,7 +400,8 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut changed = false;
     let mut next = None::<i64>;
     let mut projects = std::collections::BTreeSet::new();
-    for t in turns {
+    for mut t in turns {
+        requests::items::hydrate(db, &mut t)?;
         let p = &t["progress"];
         let key = field(&t, "request_id")?;
         let wait = &p["wait"];

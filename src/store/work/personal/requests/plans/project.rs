@@ -969,7 +969,7 @@ pub(in crate::store) fn invalidate_deleted_project_records(
     let now = now_ms();
     let mut stmt = tx.prepare(
         "SELECT id, turn FROM chat_requests
-         WHERE id != ?1 AND state IN ('pending','deferred')
+         WHERE id != ?1 AND state IN ('pending','deferred','item_pending','item_deferred')
            AND (body->>'$.effect.target.instance' = ?2
                 OR body->>'$.resource.instance' = ?2
                 OR body->>'$.resource.topic_instance' = ?2)",
@@ -981,7 +981,7 @@ pub(in crate::store) fn invalidate_deleted_project_records(
         .collect::<rusqlite::Result<_>>()?;
     for (rid, turn_opt) in stale_reqs {
         tx.execute(
-            "UPDATE chat_requests SET state='obsolete' WHERE id=?1 AND state IN ('pending','deferred')",
+            "UPDATE chat_requests SET state='obsolete' WHERE id=?1 AND state IN ('pending','deferred','item_pending','item_deferred')",
             [&rid],
         )?;
         if let Some(tid) = turn_opt {

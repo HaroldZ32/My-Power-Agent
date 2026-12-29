@@ -569,6 +569,20 @@ impl App {
                             .message(format!("#{seq} {}", tr("Reply", "答复"))),
                     );
                 }
+                for followup in items(&turn["followups"]) {
+                    let reply = followup["answer"]
+                        .as_str()
+                        .or_else(|| followup["reason"].as_str().map(matter_progress::reason))
+                        .unwrap_or_default();
+                    sections.push(
+                        Section::new(
+                            format!("{id}/followup/{}", text(&followup["request"])),
+                            visible(reply),
+                            Style::new(),
+                        )
+                        .message(format!("#{seq} {}", tr("Follow-up", "续答"))),
+                    );
+                }
             }
             if sections.is_empty() {
                 let welcome = if self.personal.model.is_object() {

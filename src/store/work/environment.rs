@@ -304,6 +304,10 @@ impl Seat {
     }
 
     pub(super) fn available(&self, db: &Connection) -> Result<()> {
+        self.available_in(db, mailbox_state(db))
+    }
+
+    fn available_in(&self, db: &Connection, state: Option<&Path>) -> Result<()> {
         models::check_effort_login(
             &self.harness,
             self.effort.as_deref(),
@@ -313,7 +317,7 @@ impl Seat {
             return conflict("profile_binding_mismatch");
         }
         if let Some(binding) = &self.profile {
-            if binding.resolve(db)? != *self {
+            if binding.resolve_in(db, state)? != *self {
                 return conflict("profile_binding_mismatch");
             }
         }
@@ -397,7 +401,12 @@ pub(super) fn observe_installed(db: &Connection, installed: &[&str]) -> Result<(
 }
 
 impl Board {
-    pub(super) fn hydrate_runtimes(&mut self, db: &Connection, project: &str) -> Result<()> {
+    pub(super) fn hydrate_runtimes(
+        &mut self,
+        db: &Connection,
+        project: &str,
+        state: Option<&Path>,
+    ) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
@@ -421,11 +430,11 @@ impl Board {
                 if !hosts.contains(&seat.harness) {
                     self.runtime_errors
                         .insert(agent.clone(), "host_unavailable".into());
-                } else if seat.source_ref.as_ref().is_some_and(|source| {
-                    db.path()
-                        .and_then(|p| Path::new(p).parent())
-                        .is_none_or(|path| !source.installed(path))
-                }) {
+                } else if seat
+                    .source_ref
+                    .as_ref()
+                    .is_some_and(|source| state.is_none_or(|path| !source.installed(path)))
+                {
                     self.runtime_errors
                         .insert(agent.clone(), "model_source_unavailable".into());
                 }
@@ -434,7 +443,7 @@ impl Board {
                 .entry(agent.clone())
                 .or_default()
                 .insert(seat.harness.clone(), seat.clone());
-            if let Err(e) = seat.available(db) {
+            if let Err(e) = seat.available_in(db, state) {
                 if matches!(e, Error::Storage(_)) {
                     return Err(e);
                 }

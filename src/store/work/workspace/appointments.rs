@@ -28,7 +28,7 @@ pub(super) fn projects(db: &Connection, q: &Query) -> Result<Vec<Project>> {
             board.seats.clear();
         }
         if !board.orders.is_empty() {
-            board.hydrate_runtimes(db, &project)?;
+            board.hydrate_runtimes(db, &project, mailbox_state(db))?;
             board.hydrate_orders(db, &project, r.get::<_, Option<String>>(5)?.as_deref())?;
         }
         data.push(Project {

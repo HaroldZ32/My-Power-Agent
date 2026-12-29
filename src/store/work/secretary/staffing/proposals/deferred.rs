@@ -180,6 +180,10 @@ mod tests {
             })
             .unwrap();
         // Recreate the v0.7 writer-54 schema in this disposable database.
+        store
+            .db
+            .execute("DROP TABLE dispatch_call_items", [])
+            .unwrap();
         for table in database::dispatch::TABLES.iter().rev() {
             store
                 .db
