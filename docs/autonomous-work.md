@@ -8,6 +8,10 @@ Connect a trusted project, assign a Leader and configure the team’s hosts and 
 
 The Manager dispatches tasks within their authority. Otherwise the Secretary contacts the Leader directly. A temporarily offline dispatcher retains the assignment. You can address the Leader or specify an existing member. Assigning work leaves appointments intact. For personnel or permission changes, check who proposed the change, who forwarded it and exactly what would change.
 
+To restrict edits, name the allowed project-relative paths explicitly, for example “Only edit `src/export.rs`.” Quote paths containing spaces. Project permissions, your instructions and the parent order all constrain a delegated task. Review any proposed scope change before allowing edits elsewhere. Mentioning a file as a clue for the investigation leaves the rest of the scope intact.
+
+If two projects need the same person, try “Please move the next independent task in project b ahead so another member can start.” A ready alternative can move within b without a separate approval. Running work, priority and membership stay the same. Ask to see options or review the move first if you prefer. “Keep the current queue in project b unchanged” preserves that project’s schedule.
+
 When one team depends on another, include the checkpoint in the request. For example, “Please assign export to project delta. After acceptance, please assign import to project omega.” Submission leaves the second item waiting. Acceptance releases it if both projects are active and the original authority still applies. You can close Home in the meantime. If an item needs attention, check its receipt before resending the request.
 
 To review work before dispatch, include “Send it to me for my approval first.” To save a draft, ask to register the goal without starting work. While the Manager is working, use `Ctrl+O` to inspect progress, keep the consultation running in the background or stop it. On a review card, check the proposed effects before approving the current revision. Changes require a fresh review.
