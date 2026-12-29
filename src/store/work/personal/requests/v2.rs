@@ -5,6 +5,7 @@ pub(in crate::store::work) mod dependencies;
 pub(super) mod direct;
 mod existing;
 mod manager;
+mod operations;
 mod order;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
@@ -616,8 +617,12 @@ pub(in crate::store::work) fn tool_tx(
             req["tool"].as_str(),
             Some("chat_staffing" | "chat_meeting" | "chat_coordination")
         );
+    let office_action = t["model"]["origin"] == "secretary"
+        && req["tool"].as_str().is_some_and(operations::handles);
     if t["dispatch_protocol"] != 2
-        || (!matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order")) && !manager_action)
+        || (!office_action
+            && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
+            && !manager_action)
     {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
@@ -659,6 +664,9 @@ pub(in crate::store::work) fn tool_tx(
     };
     if !call.secretary() && !plans::manager::routing::direct_tool(&origin, call.tool, args) {
         return conflict("office_dispatch_not_authorized");
+    }
+    if office_action {
+        return operations::propose(&call, &origin, &req["platform"], capacity);
     }
     if manager_action {
         return direct::propose(tx, &call, &origin);
@@ -735,7 +743,7 @@ pub(in crate::store::work) fn approve_tx(
     req: &Value,
 ) -> Result<ControlOutcome> {
     let q = get(tx, field(req, "id")?)?;
-    if q["dispatch_protocol"] != 2 || q["kind"] != "plan" {
+    if q["dispatch_protocol"] != 2 || q["kind"] != "plan" || q["reviewed_operation"] == true {
         return decide(tx, req).map(ControlOutcome::plain);
     }
     models::check_fields(req, &["action", "id", "revision", "decision", "review_id"])?;

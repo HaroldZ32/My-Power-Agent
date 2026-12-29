@@ -687,6 +687,7 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         choices.push("Separate plan · 先不办理，另选负责人".into());
         let question = if input.position.is_none()
             && input.positions.is_empty()
+            && call.turn["dispatch_protocol"] != 2
             && mentions_manager(call.turn)
             && director::appointment(db)?["agent"].is_null()
         {

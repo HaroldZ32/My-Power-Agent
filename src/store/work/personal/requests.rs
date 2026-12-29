@@ -227,7 +227,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
         rows
     };
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
-        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?1)",[now])?;
+        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE coalesce(body->>'reviewed_operation',0)=0 AND state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?1)",[now])?;
     db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",[now])?;
     if !expired.is_empty() {
         manager_queue::cancel_declined(db)?;
@@ -453,7 +453,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
     let mut stmt = db.prepare(&format!(
         "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','item_pending','item_deferred','executing','native_live','native_held')
           AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn
-          AND (chat_requests.state IN ('item_pending','item_deferred') OR t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END))
+          AND (chat_requests.state IN ('item_pending','item_deferred') OR (chat_requests.state='executing' AND chat_requests.body->>'reviewed_operation'=1) OR t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END))
           ORDER BY seq LIMIT 50"
     ))?;
     let mut pending = stmt
@@ -484,7 +484,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         "SELECT t.body->'to',COUNT(*),max(q.seq) FROM chat_requests q
         JOIN personal_turns t ON t.request_id=q.turn
         JOIN person_profiles p ON p.identity=q.identity
-        WHERE q.identity<>? AND (q.state IN ('item_pending','item_deferred') OR (q.state IN ('pending','deferred','executing') AND t.status='waiting')
+        WHERE q.identity<>? AND (q.state IN ('item_pending','item_deferred') OR (q.state='executing' AND q.body->>'reviewed_operation'=1) OR (q.state IN ('pending','deferred','executing') AND t.status='waiting')
         OR (q.state IN ('native_live','native_held') AND t.status='generating'))
         GROUP BY q.identity ORDER BY max(q.seq) DESC LIMIT 32",
     )?;
@@ -641,6 +641,10 @@ impl Call<'_> {
         {
             details["conversation_clarification"] = json!(true);
         }
+        if let Some(op) = self.turn["review_operation"].as_str() {
+            details["operation_id"] = json!(op);
+            details["reviewed_operation"] = json!(true);
+        }
         if self.turn["dispatch_protocol"] == 2
             && (kind == "question" || details["operation_id"].is_string())
         {
@@ -772,6 +776,9 @@ impl Call<'_> {
                 let purpose = args.as_object_mut().unwrap().remove("after_failure");
                 let reading = self.tool == "chat_follow"
                     && matches!(args["action"].as_str(), Some("status" | "matters"));
+                if reading && self.turn["dispatch_protocol"] == 2 {
+                    return plans::follow(self);
+                }
                 if !reading && !plans::manager::remaining::permitted(self)? {
                     return self.record(
                         &json!({"kind":"plan_guard"}),
@@ -864,6 +871,9 @@ pub(in crate::store::work) fn tool_with_capacity(
     }
     if (turn["resume_id"].is_string() || turn["dispatch_protocol"] == 2)
         && !matches!(tool, "chat_lookup" | "chat_question")
+        && !(tool == "chat_follow"
+            && turn["model"]["origin"] == "secretary"
+            && matches!(args["action"].as_str(), Some("status" | "matters")))
     {
         return conflict("resume_requires_bound_item");
     }
@@ -1148,8 +1158,10 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             "UPDATE chat_requests SET state='cancelled',receipt=? WHERE id=?",
             params![result.to_string(), id],
         )?;
-        db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','cancelled','$.business',json(?)) WHERE request_id=?",
+        if !item {
+            db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','cancelled','$.business',json(?)) WHERE request_id=?",
             params![now_ms(),result.to_string(),field(&request,"turn")?])?;
+        }
         if request["effect"]["workspace_mode"] == "managed_snapshot" {
             release_empty_reservations(db)?;
         }
@@ -1201,6 +1213,12 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ if expired => json!({"state":"expired"}),
         (_, "cancel") => json!({"state":"cancelled"}),
         ("permission" | "plan", "deny") => json!({"state":"denied"}),
+        ("plan", "approve") if item && request["reviewed_operation"] == true => {
+            if review != Some(&request["review_id"]) {
+                return conflict("stale_review");
+            }
+            return plans::authorize(db, &request, req);
+        }
         ("plan", "approve" | "edit") if item => return conflict("item_review_required"),
         ("plan", "approve") => return plans::authorize(db, &request, req),
         (kind, choice) => {
@@ -1301,6 +1319,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "input",
                                     "local_choices",
                                     "root_question_id",
+                                    "reviewed_operation",
                                     "operation_id",
                                     "create",
                                     "selected_instance",

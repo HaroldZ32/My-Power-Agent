@@ -695,6 +695,65 @@ fn resident_meeting_tools() -> [Value; 2] {
     ]
 }
 
+fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str) {
+    use agent_channel::store::action::{create_schema, goal_schema, Entry};
+    available.retain(|x| {
+        role == "personal_secretary"
+            || (role == "direct_manager"
+                && matches!(
+                    x["name"].as_str(),
+                    Some("chat_staffing" | "chat_meeting" | "chat_coordination")
+                ))
+            || matches!(
+                x["name"].as_str(),
+                Some("whoami" | "chat_question" | "chat_lookup" | "chat_goal" | "chat_order")
+            )
+    });
+    if role == "personal_secretary" {
+        for tool in available.iter_mut() {
+            let name = tool["name"].as_str().unwrap_or_default();
+            if name == "chat_follow" {
+                tool["description"]=json!("Inspect matters or verified receipts by request id. Use the original decision for changes.");
+                let props = &mut tool["inputSchema"]["properties"];
+                props.as_object_mut().unwrap().remove("after_failure");
+                props["action"]["enum"] = json!(["status", "matters"]);
+            } else if agent_channel::store::is_personal_plan_tool(name)
+                && !matches!(name, "chat_order" | "chat_goal" | "chat_follow")
+            {
+                let props = &mut tool["inputSchema"]["properties"];
+                props.as_object_mut().unwrap().remove("after_failure");
+                props["item"] = json!({"type":"integer","minimum":1,"description":"Stable number for this action in this turn. Omit when answering a clarification."});
+            }
+        }
+    }
+    if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
+        order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
+        order["inputSchema"] =
+            agent_channel::store::action::order_schema(if protocol == "2-bound" {
+                Entry::Bound("")
+            } else {
+                Entry::Directory
+            });
+    }
+    if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
+        let bound = protocol == "2-bound";
+        goal["description"]=json!("Register independent work items using authenticated project references. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
+        let schema = if role == "personal_secretary" {
+            goal_schema
+        } else {
+            create_schema
+        };
+        goal["inputSchema"] = schema(
+            if bound {
+                Entry::Bound("")
+            } else {
+                Entry::Directory
+            },
+            bound,
+        );
+    }
+}
+
 fn tools_for_env(
     role: Option<&str>,
     chat_tools_enabled: bool,
@@ -730,50 +789,7 @@ fn tools_for_env(
             ));
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
                 if role != "delegated_manager" && matches!(protocol.as_str(), "2" | "2-bound") {
-                    use agent_channel::store::action::{create_schema, goal_schema, Entry};
-                    available.retain(|x| {
-                        (role == "direct_manager"
-                            && matches!(
-                                x["name"].as_str(),
-                                Some("chat_staffing" | "chat_meeting" | "chat_coordination")
-                            ))
-                            || matches!(
-                                x["name"].as_str(),
-                                Some(
-                                    "whoami"
-                                        | "chat_question"
-                                        | "chat_lookup"
-                                        | "chat_goal"
-                                        | "chat_order"
-                                )
-                            )
-                    });
-                    if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
-                        order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
-                        order["inputSchema"] =
-                            agent_channel::store::action::order_schema(if protocol == "2-bound" {
-                                Entry::Bound("")
-                            } else {
-                                Entry::Directory
-                            });
-                    }
-                    if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
-                        let bound = protocol == "2-bound";
-                        goal["description"]=json!("Register independent work items using authenticated project references. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
-                        let schema = if role == "personal_secretary" {
-                            goal_schema
-                        } else {
-                            create_schema
-                        };
-                        goal["inputSchema"] = schema(
-                            if bound {
-                                Entry::Bound("")
-                            } else {
-                                Entry::Directory
-                            },
-                            bound,
-                        );
-                    }
+                    configure_personal_v2(&mut available, role, &protocol);
                 }
             }
             return available;
@@ -1785,6 +1801,53 @@ mod tests {
 
     fn names(list: &[Value]) -> Vec<&str> {
         list.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    #[test]
+    fn v2_secretary_keeps_plan_tools_and_the_authenticated_role_boundary() {
+        for role in [
+            "personal",
+            "personal_secretary",
+            "personal_dispatch",
+            "direct_manager",
+        ] {
+            for enabled in [true, false] {
+                let mut list = tools_for_env(Some(role), true, enabled, true, false, false, false);
+                let before = names(&list)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                configure_personal_v2(&mut list, role, "2");
+                let offered = names(&list);
+                assert!(offered.iter().all(|name| before.iter().any(|n| n == name)));
+                if role == "personal_secretary" {
+                    assert_eq!(offered, before);
+                    if enabled {
+                        assert_eq!(
+                            list.iter()
+                                .filter(|t| agent_channel::store::is_personal_plan_tool(
+                                    t["name"].as_str().unwrap()
+                                ))
+                                .count(),
+                            16
+                        );
+                        for tool in &list {
+                            let name = tool["name"].as_str().unwrap();
+                            if agent_channel::store::is_personal_plan_tool(name)
+                                && !matches!(name, "chat_order" | "chat_goal")
+                            {
+                                assert_eq!(
+                                    tool["inputSchema"]["properties"]["item"]["minimum"], 1,
+                                    "{name}"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    assert!(!offered.contains(&"chat_project"));
+                }
+            }
+        }
     }
 
     #[test]

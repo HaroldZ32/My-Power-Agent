@@ -218,9 +218,7 @@ pub(in super::super) fn resume(
     let turn = receipt(tx, field(r, "turn")?)?;
     if active {
         current(tx, &turn)?;
-        if turn["session"] != r["session"] || turn["waiting"] != id || turn["status"] != "waiting" {
-            return conflict("stale_review");
-        }
+        check_plan_turn(tx, &turn, r)?;
     }
     if active && op == "inspect" && saved["serial"] == o["serial"] {
         let inspected = &req["platform"]["inspection"];
