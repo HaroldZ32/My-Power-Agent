@@ -4,17 +4,27 @@ import tempfile
 
 from first_project import PROJECT
 from goal_chat import integrated
-from personal_tools import turns
+from order_results import cards, current
+from personal_tools import model_input, turns
 from roadmap_lab import Lab
 from terminal_lab import Terminal
 
 
 def handoff(lab, api, tty):
-    calls = api.posts
     draft = "leave this unsent"
     tty.paste(draft)
     tty.wait("待你验收 1", also=("F6", PROJECT, draft), timeout=90)
-    assert lab.board(PROJECT)["orders"][0]["state"] == "SUBMITTED"
+    goal = lab.board(PROJECT)["orders"][0]
+    assert goal["state"] == "SUBMITTED"
+    # F6 can appear before the M76 report finishes. Count the dispatch
+    # and the one verified report before checking that review stays local.
+    report = current(lab, 1)
+    assert report["starts"] == 1 and report["answer"] == "REPORT-root_submitted"
+    assert api.posts == len(api.requests) == 2
+    submitted = model_input(api.requests[-1])["order_report"]
+    assert submitted["kind"] == "root_submitted" and submitted["status"] == "current"
+    assert submitted["order_id"] == goal["id"] and submitted["evidence"] == goal["result"]
+    calls = api.posts
     dest = lab.home / (PROJECT + "-v2")
     tty.keys("F6")
     tty.wait("仅验收", also=("待批目录交付单", dest.name, "验证人", "Verified login module"))
@@ -52,7 +62,10 @@ def handoff(lab, api, tty):
     assert done["id"] == pending["id"] and done["state"] == "SUCCEEDED" and done["attempt"] == 1
     assert done["source"]["revision"] == 2 and (dest / "login.py").is_file()
     assert api.posts == calls and not turns(lab)["pending"]
-    print("Home review, deferred delivery and one directory receipt without another chat turn")
+    accepted, = cards(lab)
+    assert accepted["request_id"] == report["request_id"] and not accepted.get("answer")
+    assert accepted["order_receipt"]["status"] == "accepted"
+    print("One submission report, local home review and separately approved directory delivery")
 
 
 if __name__ == "__main__":
