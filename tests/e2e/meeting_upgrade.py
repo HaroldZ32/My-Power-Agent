@@ -189,5 +189,6 @@ def exercise(old):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=["V25"], default="V25")
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
     exercise(parser.parse_args().legacy_bin_dir.resolve())

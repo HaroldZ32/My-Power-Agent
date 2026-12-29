@@ -128,8 +128,11 @@ def exercise(lab, old):
                 if not restart:
                     first = card["request_id"]
                 assert card["request_id"] == first
-        print("AUTONOMY " + json.dumps(dict(user_actions=3 + approvals, model_requests=requests,
-                                               approvals=approvals, roots=1, runs=1, notifications=1)))
+        # Count the single historical assignment with its manual start,
+        # status follow-up and optional approval. Neither restart adds work.
+        print("AUTONOMY " + json.dumps(dict(
+            user_actions=3 + approvals, model_requests=requests, dispatches=1,
+            approvals=approvals, roots=1, runs=1, notifications=1, intervals=[])))
 
 
 if __name__ == "__main__":
