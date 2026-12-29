@@ -587,13 +587,22 @@ fn team_member(tx: &Connection, id: &str) -> Result<String> {
 }
 
 fn lookup(db: &Connection, request_id: &str) -> Result<Option<(Value, Value)>> {
-    Ok(db
+    let existing = db
         .query_row(
             "SELECT input,body FROM secretary_requests WHERE request_id=?",
             [request_id],
             |r| Ok((stored_json(r.get(0)?)?, stored_json(r.get(1)?)?)),
         )
-        .optional()?)
+        .optional()?;
+    // Assistant receipts are scoped to one device, instance and grant.
+    // Legacy lookup, replay and workbench code must never return them.
+    if existing
+        .as_ref()
+        .is_some_and(|(input, _)| input["action"] == "assist.submit")
+    {
+        return conflict("request_id_conflict");
+    }
+    Ok(existing)
 }
 
 fn public(mut plan: Value) -> Value {
@@ -620,7 +629,7 @@ fn save_plan(tx: &Transaction<'_>, plan: &Value) -> Result<()> {
 
 fn read_plan(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     tx.query_row(
-        "SELECT body FROM secretary_requests WHERE op=?",
+        "SELECT body FROM secretary_requests WHERE op=? AND input->>'action' IS NOT 'assist.submit'",
         [field(req, "operation_id")?],
         |r| stored_json(r.get(0)?),
     )
@@ -1007,6 +1016,7 @@ impl Store {
                 }
                 director::coordination::interrupted(tx)?;
                 routing::interrupted(tx)?;
+                conversation::recover_assist(tx)?;
                 continuity::recover_turns(tx)?
             }
             "context" => continuity::context(tx, req)?,
