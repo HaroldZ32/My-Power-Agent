@@ -18,7 +18,7 @@ pub(in crate::store::work) use overview::{
 };
 mod staffing;
 pub(in crate::store::work) use staffing::delegate::{
-    admit as admit_delegation, reconcile_delegation, retire_delegations,
+    admit as admit_delegation, nomination_pool, reconcile_delegation, retire_delegations,
 };
 pub(in crate::store::work) use staffing::preview_or_query_conn as staffing_preview_conn;
 pub(in crate::store) use staffing::{
@@ -119,6 +119,14 @@ pub(in crate::store::work) fn report_access(
 ) -> Result<bool> {
     let service = Service::load(db)?;
     Ok(service.policy.roots.contains_key(project) && service.bindings["instances"][project] == uid)
+}
+
+pub(super) fn dispatch_access(db: &Connection, project: &str, uid: &str) -> Result<Option<i64>> {
+    let s = Service::load(db)?;
+    Ok((s.policy.allow.contains("create")
+        && s.policy.roots.contains_key(project)
+        && s.bindings["instances"][project] == uid)
+        .then_some(s.version))
 }
 
 struct Service {
@@ -587,13 +595,22 @@ fn team_member(tx: &Connection, id: &str) -> Result<String> {
 }
 
 fn lookup(db: &Connection, request_id: &str) -> Result<Option<(Value, Value)>> {
-    Ok(db
+    let existing = db
         .query_row(
             "SELECT input,body FROM secretary_requests WHERE request_id=?",
             [request_id],
             |r| Ok((stored_json(r.get(0)?)?, stored_json(r.get(1)?)?)),
         )
-        .optional()?)
+        .optional()?;
+    // Assistant receipts are scoped to one device, instance and grant.
+    // Legacy lookup, replay and workbench code must never return them.
+    if existing
+        .as_ref()
+        .is_some_and(|(input, _)| input["action"] == "assist.submit")
+    {
+        return conflict("request_id_conflict");
+    }
+    Ok(existing)
 }
 
 fn public(mut plan: Value) -> Value {
@@ -620,7 +637,7 @@ fn save_plan(tx: &Transaction<'_>, plan: &Value) -> Result<()> {
 
 fn read_plan(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     tx.query_row(
-        "SELECT body FROM secretary_requests WHERE op=?",
+        "SELECT body FROM secretary_requests WHERE op=? AND input->>'action' IS NOT 'assist.submit'",
         [field(req, "operation_id")?],
         |r| stored_json(r.get(0)?),
     )
@@ -892,18 +909,28 @@ impl Service {
 impl Store {
     pub(super) fn secretary(&mut self, req: &Value) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let outcome = if matches!(
+        let mut outcome = if matches!(
             req["action"].as_str(),
             Some("inquiry.preview" | "inquiry.send")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "manager.queue" {
+            personal::manager_queue::handle(&tx, req)?
         } else if req["action"] == "personal.tool" {
-            ControlOutcome::plain(personal::tool_with_capacity(&tx, req, self.capacity)?)
+            personal::tool_tx(&tx, req, self.capacity)?
+        } else if req["action"] == "personal.decide" && req["decision"] == "approve" {
+            personal::approve_tx(&tx, req)?
         } else if req["action"] == "personal.perform" {
             personal::perform(&tx, req, self.capacity)?
         } else {
             Self::secretary_tx(&tx, req)?
         };
+        if matches!(
+            req["action"].as_str(),
+            Some("personal.decide" | "personal.perform" | "personal.reconcile")
+        ) {
+            personal::advance_dependencies(&tx, &mut outcome)?;
+        }
         tx.commit()?;
         if matches!(
             req["action"].as_str(),
@@ -1000,6 +1027,7 @@ impl Store {
             }
             "finish_turn" => continuity::finish_turn(tx, req)?,
             "recover_turns" => {
+                personal::manager_queue::recover(tx)?;
                 if req["recovery"] == true {
                     personal::recover_pending(tx)?;
                 } else {
@@ -1007,6 +1035,7 @@ impl Store {
                 }
                 director::coordination::interrupted(tx)?;
                 routing::interrupted(tx)?;
+                conversation::recover_assist(tx)?;
                 continuity::recover_turns(tx)?
             }
             "context" => continuity::context(tx, req)?,

@@ -22,7 +22,14 @@ impl ControlPlaneHandle {
         let prompt =
             json!({"instructions":proposal::interpret::INSTRUCTIONS,"utterance":input["text"]});
         let answer = self
-            .guarded_turn(ServiceRole::Secretary, &status, prompt, None, Some(input))
+            .guarded_turn(
+                ServiceRole::Secretary,
+                &status,
+                prompt,
+                None,
+                Some(input),
+                None,
+            )
             .await
             .ok();
         req["answer"] = json!(answer);

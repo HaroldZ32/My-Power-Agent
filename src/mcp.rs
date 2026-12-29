@@ -1,3 +1,4 @@
+mod assistant;
 use crate::{failure, MainResult, FRAME};
 use agent_channel::orchestrator::exec::{
     estimate_mcp_tools_call_frame_bytes, BashStartRequest, ExecClient, ExecError, ExecManager,
@@ -703,6 +704,9 @@ fn tools_for_env(
     snapshot_run: bool,
     verification_run: bool,
 ) -> Vec<Value> {
+    if role == Some("project_assistant") {
+        return assistant::maximum();
+    }
     let mut available = tools();
     if matches!(role, Some("leader" | "member")) && !work_run {
         if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
@@ -712,7 +716,11 @@ fn tools_for_env(
     if let Some(role) = role {
         if matches!(
             role,
-            "personal" | "personal_secretary" | "personal_dispatch"
+            "personal"
+                | "personal_secretary"
+                | "personal_dispatch"
+                | "delegated_manager"
+                | "direct_manager"
         ) {
             available.retain(|t| t["name"] == "whoami");
             available.extend(agent_channel::store::personal_chat_tools(
@@ -720,6 +728,54 @@ fn tools_for_env(
                 chat_tools_enabled,
                 chat_plans_enabled,
             ));
+            if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
+                if role != "delegated_manager" && matches!(protocol.as_str(), "2" | "2-bound") {
+                    use agent_channel::store::action::{create_schema, goal_schema, Entry};
+                    available.retain(|x| {
+                        (role == "direct_manager"
+                            && matches!(
+                                x["name"].as_str(),
+                                Some("chat_staffing" | "chat_meeting" | "chat_coordination")
+                            ))
+                            || matches!(
+                                x["name"].as_str(),
+                                Some(
+                                    "whoami"
+                                        | "chat_question"
+                                        | "chat_lookup"
+                                        | "chat_goal"
+                                        | "chat_order"
+                                )
+                            )
+                    });
+                    if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
+                        order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
+                        order["inputSchema"] =
+                            agent_channel::store::action::order_schema(if protocol == "2-bound" {
+                                Entry::Bound("")
+                            } else {
+                                Entry::Directory
+                            });
+                    }
+                    if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
+                        let bound = protocol == "2-bound";
+                        goal["description"]=json!("Register independent work items using authenticated project references. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
+                        let schema = if role == "personal_secretary" {
+                            goal_schema
+                        } else {
+                            create_schema
+                        };
+                        goal["inputSchema"] = schema(
+                            if bound {
+                                Entry::Bound("")
+                            } else {
+                                Entry::Directory
+                            },
+                            bound,
+                        );
+                    }
+                }
+            }
             return available;
         }
         if role == "meeting" {
@@ -1597,6 +1653,19 @@ async fn serve_rpc_stdio(
                         .await;
                     }
                 }
+                if tools.iter().any(|t| t["name"] == "project_lookup") {
+                    let listed = match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        backend.call("project_assistant_capabilities", json!({})),
+                    )
+                    .await
+                    {
+                        Ok(limits) => assistant::directory(&limits),
+                        Err(_) => Vec::new(),
+                    };
+                    reply(&output, rpc_result(id, json!({"tools":listed}))).await?;
+                    continue;
+                }
                 let mut listed = tools.clone();
                 if tools.iter().any(|t| t["name"] == "requirement_meeting_get") {
                     let allowed = matches!(tokio::time::timeout(Duration::from_secs(2),
@@ -1783,6 +1852,48 @@ mod tests {
 
         let manager = tools_for_env(Some("manager"), true, true, true, false, false, false);
         assert_eq!(names(&manager), vec!["whoami", "secretary_context"]);
+        let direct = tools_for_env(
+            Some("direct_manager"),
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(!names(&direct).contains(&"manager_submit"));
+        assert!(!names(&direct).contains(&"chat_assignment"));
+        for (name, permitted) in [
+            ("chat_staffing", json!(["recommend"])),
+            ("chat_coordination", json!(["wait", "move"])),
+            ("chat_meeting", json!(["open"])),
+        ] {
+            let t = direct.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(t["inputSchema"]["properties"]["action"]["enum"], permitted);
+        }
+        let delegated = tools_for_env(
+            Some("delegated_manager"),
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            names(&delegated),
+            vec!["whoami", "chat_lookup", "manager_submit"]
+        );
+        let off = tools_for_env(
+            Some("delegated_manager"),
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(names(&off), vec!["whoami"]);
 
         let legacy_sec = tools_for_env(Some("secretary"), true, true, true, false, false, false);
         assert_eq!(

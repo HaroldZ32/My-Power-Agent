@@ -1,0 +1,140 @@
+//! Reviewed actions on a specific existing goal. No title, ordinal or
+//! conversation text is a selector. Only the operator receives the preview.
+use super::*;
+use action::ExistingGoal;
+
+fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value> {
+    if tool == "chat_order" {
+        return order::preview(db, t, spec);
+    }
+    let spec: ExistingGoal = decode(spec.to_string())?;
+    if t["model"]["origin"] != "secretary" {
+        return conflict("office_dispatch_not_authorized");
+    }
+    let (target, _) = project_grant(db, t, &spec.project_ref, None)?;
+    let name = field(&target, "project")?;
+    let p = Store::query_project(db, name)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    if p.status != "active" || migration_pending(db, name)? {
+        return conflict("inactive_project");
+    }
+    let mut b = Board::load(db, &p)?;
+    let i = b.index(&spec.order_id)?;
+    let order = &b.orders[i];
+    if order.parent.is_some()
+        || !order.owner_verified
+        || target["leader"] != order.owner
+        || json!(order.version) != spec.revision
+    {
+        return conflict("stale_goal_revision");
+    }
+    // Snapshot promotion needs a separate version proof. Never turn it
+    // into a bare acceptance of the order.
+    if spec.action == action::ExistingAction::Accept
+        && order
+            .integration
+            .as_ref()
+            .is_some_and(|x| x["kind"] == "goal")
+    {
+        return conflict("version_approval_required");
+    }
+    let mut input = json!({"action":spec.action,"id":order.id});
+    if let Some(note) = &spec.note {
+        input["note"] = json!(note);
+    }
+    let mut review = plans::goal::review_order(order);
+    let mut context = json!({"project":name,"instance":spec.project_ref,"version":b.version,
+        "leader":target["leader"],"appointment":target["appointment"]});
+    context["grant"] = target["manager_version"].clone();
+    b.apply(&p, "0", &input)?;
+    review["next_state"] = json!(b.orders[i].state);
+    Ok(json!({"kind":"goal","target":context,"action":spec.action,"order":review,"input":input}))
+}
+
+pub(super) fn propose(
+    call: &Call<'_>,
+    source: &str,
+    spec: &Value,
+    mut item: i64,
+) -> Result<ControlOutcome> {
+    // A pending create already owns its operation. Its answer cannot be
+    // redirected to a different action.
+    if call.turn["operation_id"].is_string() {
+        return conflict("resume_requires_bound_item");
+    }
+    let root = call.turn["root_question_id"].as_str();
+    let db = call.db;
+    let name = field(spec, "action")?;
+    let kind = if call.tool == "chat_order" && name == "create" {
+        "child"
+    } else {
+        name
+    };
+    if let Some((op,prior,id))=db.query_row(
+        "SELECT m.operation_id,m.op_kind,q.id FROM dispatch_call_items m LEFT JOIN chat_requests q ON q.call_id=m.call_id
+         AND q.body->>'operation_id'=m.operation_id AND q.kind='plan'
+         WHERE m.source_id=?1 AND (m.question_id=?2 OR (?2 IS NULL AND m.question_id IS NULL AND m.op_kind=?3 AND m.item=?4))",
+        params![source,root,kind,item],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()? {
+        if prior!=kind {return conflict("resume_already_consumed");}
+        let id=id.ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
+        let q=get(db,&id)?;
+        let mut result=if &q["input"]!=spec {
+            json!({"state":"conflict","reason":"dispatch_item_changed"})
+        } else if q["receipt"].is_object() {
+            q["receipt"].clone()
+        } else if matches!(q["state"].as_str(),Some("pending"|"deferred")){
+            json!({"state":"needs_review","request":id,"revision":q["revision"],"root_question_id":q["root_question_id"]})
+        } else {json!({"state":q["state"]})};
+        result["operation_id"]=json!(op);
+        result["replay"]=json!(true);
+        return Ok(ControlOutcome::plain(call.record(&json!({"kind":"goal"}),result)?));
+    }
+    if let Some(root) = root {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE body->>'call_turn'=? AND body->>'root_question_id'=? AND kind='question')",
+            params![call.key(),root],|r|r.get::<_,bool>(0))? {return conflict("resume_already_consumed");}
+        item=db.query_row("SELECT coalesce(max(item),0)+1 FROM dispatch_call_items WHERE source_id=? AND op_kind=?",params![source,kind],|r|r.get(0))?;
+    }
+    let effect = preview(db, call.turn, call.tool, spec)?;
+    let op = mint_random_hex(16)?;
+    let mut envelope = json!({"identity":call.turn["to"]["identity"],"session":call.session(),"source_turn":items::parent(call.turn)?});
+    if call.turn["review_required"] == true {
+        envelope["review"] = json!("before_dispatch");
+        envelope["review_sources"] = call.turn["review_sources"].clone();
+    }
+    let digest = sha256_hex(&json!([op, effect, envelope]).to_string());
+    let mut reply = call.ask(
+        "plan",
+        &json!({"kind":"goal_review"}),
+        json!({"operation_id":op,"existing_goal":true,"effect":effect,"envelope":envelope,
+        "review_id":digest,"input":spec,"original":call.turn["prompt"]}),
+    )?;
+    map_call(call, source, kind, item, &op)?;
+    reply["operation_id"] = json!(op);
+    Ok(ControlOutcome::plain(reply))
+}
+
+pub(super) fn apply(
+    tx: &Transaction<'_>,
+    parent: &Value,
+    q: &Value,
+    req: &Value,
+) -> Result<ControlOutcome> {
+    provenance::check_review(tx, parent, q, req)?;
+    let op = field(q, "operation_id")?;
+    let effect = preview(tx, parent, field(q, "tool")?, &q["input"])?;
+    if effect!=q["effect"] || q["review_id"]!=sha256_hex(&json!([op,effect,q["envelope"]]).to_string())
+        || !tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_call_items m JOIN dispatch_sources s ON m.source_id=s.id
+           WHERE m.operation_id=? AND m.call_id=? AND s.request=? AND s.session=? AND s.audience=? AND s.sealed=1)",
+           params![op,field(q,"call_id")?,field(q,"turn")?,field(q,"session")?,field(&parent["to"],"identity")?],|r|r.get::<_,bool>(0))? {
+        return conflict("stale_review");
+    }
+    let project = field(&effect["target"], "project")?;
+    let mut input = effect["input"].clone();
+    input["request_id"] = json!(format!("dispatch-{op}"));
+    input["version"] = effect["target"]["version"].clone();
+    input["expected_instance"] = effect["target"]["instance"].clone();
+    let mut out = Store::work_tx(tx, project, "0", &input, None)?;
+    out.value = json!({"state":"done","operation_id":op,"order_id":out.value.get("id").unwrap_or(&q["input"]["order_id"]),
+        "order_state":effect["order"]["next_state"],"result":out.value});
+    Ok(out)
+}

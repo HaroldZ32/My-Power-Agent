@@ -7,7 +7,7 @@ use crate::store::action::{
 };
 use crate::store::dispatch::Source;
 
-mod review;
+pub(super) mod review;
 
 fn validate_fields(req: &Value) -> Result<()> {
     models::check_fields(
@@ -99,11 +99,6 @@ fn constraints(
         "execution_authorized":b.enabled && b.automatic && !b.dispatch.paused()});
     match op {
         Operation::Create(create) => {
-            if create.meeting_when == MeetingWhen::AfterWork
-                || create.reserve_decision && create.meeting_when != MeetingWhen::BeforeWork
-            {
-                return invalid("meeting_schedule_unavailable");
-            }
             let inbound = b
                 .dispatch
                 .allowed
@@ -200,7 +195,7 @@ fn constraints(
     Ok(data)
 }
 
-fn progress(b: &Board, req: &Value) -> Value {
+pub(super) fn progress(b: &Board, req: &Value) -> Value {
     // Do not reuse the administrator's full board or expose raw documents,
     // private meeting/issue data, local paths or runtime configuration.
     let orders=b.orders.iter().enumerate().map(|(n,o)|json!({"order_id":o.id,"order_version":o.version,

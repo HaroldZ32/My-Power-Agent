@@ -659,3 +659,22 @@ fn v26_execution_scope_blocks_preview_and_receipt_before_first_claim() {
     assert!(internal(&mut s, W::Next).is_null());
     assert_eq!(issued, internal(&mut s, conversation(sent)));
 }
+
+#[test]
+fn v26_reviewed_timing_and_reserved_decision_are_persisted_on_the_actual_root() {
+    let (_f, mut s, mut r) = setup();
+    allow(&mut s, &mut r);
+    r["operation"]["meeting_when"] = json!("after_work");
+    r["operation"]["reserve_decision"] = json!(true);
+    let view = internal(&mut s, conversation(r.clone()));
+    let mut changed = approved(&r, &view);
+    changed["operation"]["reserve_decision"] = json!(false);
+    denied(&mut s, changed);
+    let sent = approved(&r, &view);
+    let receipt = internal(&mut s, conversation(sent));
+    let b = board(&mut s);
+    let order = &b["orders"][0];
+    assert_eq!(order["id"], receipt["order_id"]);
+    assert_eq!(order["meeting_after"], true);
+    assert_eq!(order["meeting_decision"], true);
+}

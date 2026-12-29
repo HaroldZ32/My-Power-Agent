@@ -1,0 +1,458 @@
+//! Real mailbox transitions with opaque test data. No host is started.
+use super::*;
+
+fn open(s: &mut Store) -> Value {
+    let addr = address::role(&s.db, "0", "manager", None).unwrap().address;
+    let page = list(&s.db, &json!({"to":addr})).unwrap();
+    s.secretary(&json!({"action":"personal.send","request_id":"direct-v2",
+        "text":mint_random_hex(16).unwrap(),"dispatch_protocol":2,
+        "to":page["peer"]["address"],"fingerprint":page["model"]["fingerprint"]}))
+        .unwrap();
+    launch(&s.db, "direct-v2").unwrap()
+}
+
+fn invoke(s: &mut Store, t: &Value, tool: &str, args: Value) -> Result<Value> {
+    Ok(s.secretary(
+        &json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
+          "actor":t["to"]["id"],"tool":tool,"args":args}),
+    )?
+    .value)
+}
+
+#[test]
+fn direct_manager_directory_only_includes_in_term_instances_and_members() {
+    let mut s = officer(2);
+    s.execute_control(ControlCommand::CreateProject {
+        name: "private".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    let hidden = knowledge::uid(&s.db, "private").unwrap();
+    let t = open(&mut s);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    assert_eq!(t["dispatch_role"], "manager");
+    let refs = invoke(&mut s, &t, "chat_lookup", json!({"view":"projects"})).unwrap();
+    assert_eq!(refs["total"], 1, "{refs}");
+    assert!(refs.get("board_version").is_none());
+    assert_eq!(refs["items"][0]["project_ref"], uid);
+    assert!(!refs.to_string().contains(&hidden));
+    let people = invoke(
+        &mut s,
+        &t,
+        "chat_lookup",
+        json!({"view":"people","project_ref":uid}),
+    )
+    .unwrap();
+    assert_eq!(people["total"], 2);
+    assert!(people["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "8382" && m["assignee_ref"].is_string()));
+    for view in [
+        "people",
+        "coordination",
+        "reports",
+        "progress",
+        "meetings",
+        "candidates",
+    ] {
+        assert!(invoke(
+            &mut s,
+            &t,
+            "chat_lookup",
+            json!({"view":view,"project_ref":hidden})
+        )
+        .is_err());
+        let result = invoke(
+            &mut s,
+            &t,
+            "chat_lookup",
+            json!({"view":view,"project_ref":uid}),
+        )
+        .unwrap();
+        assert_eq!(result["state"], "verified");
+        assert_eq!(result["board_version"], board(&s.db).version, "{view}");
+        assert!(!result.to_string().contains(&hidden));
+    }
+    assert!(receipt(&s.db, "direct-v2").unwrap()["review_required"].is_null());
+    appoint(&s, 2);
+    assert!(invoke(&mut s, &t, "chat_lookup", json!({"view":"projects"})).is_err());
+}
+
+#[test]
+fn direct_manager_catalog_and_store_exclude_appointments_and_arbitrary_candidates() {
+    let mut s = officer(2);
+    let t = open(&mut s);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let tools = catalog::personal_chat_tools("direct_manager", true, true);
+    for name in [
+        "chat_goal",
+        "chat_question",
+        "chat_lookup",
+        "chat_meeting",
+        "chat_staffing",
+        "chat_coordination",
+    ] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    assert!(!tools
+        .iter()
+        .any(|tool| tool["name"] == "manager_submit" || tool["name"] == "chat_assignment"));
+    for (tool, args) in [
+        (
+            "chat_assignment",
+            json!({"action":"leader","project_ref":uid}),
+        ),
+        ("chat_staffing", json!({"action":"hire","project_ref":uid})),
+        (
+            "chat_staffing",
+            json!({"action":"recommend","project_ref":uid,"candidate_ref":"8382"}),
+        ),
+        ("chat_meeting", json!({"action":"decide","project_ref":uid})),
+        (
+            "chat_coordination",
+            json!({"action":"move","conflict_ref":"fake","project_ref":uid}),
+        ),
+        (
+            "chat_coordination",
+            json!({"action":"wait","conflict_ref":"fake","project_ref":uid,"priority":10}),
+        ),
+        ("chat_lookup", json!({"view":"history"})),
+        ("manager_submit", json!({"operation_id":"fake"})),
+    ] {
+        assert!(invoke(&mut s, &t, tool, args).is_err(), "{tool}");
+    }
+    assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_sources"), 0);
+    assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    let tools = catalog::personal_chat_tools("direct_manager", true, false);
+    assert!(tools
+        .iter()
+        .all(|t| matches!(t["name"].as_str(), Some("chat_lookup" | "chat_question"))));
+}
+
+#[test]
+fn direct_manager_goal_goes_to_the_leader_and_never_reserves_its_own_office() {
+    for level in [0, 1, 2] {
+        let mut s = officer(level);
+        let t = open(&mut s);
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let args = json!({"action":"create","project_ref":uid,"outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only"});
+        let result = invoke(&mut s, &t, "chat_goal", args);
+        if level == 2 {
+            let data = result.unwrap();
+            assert!(data["goal"].is_string(), "{data}");
+            assert_eq!(board(&s.db).orders[0].owner, "8381");
+        } else {
+            assert!(!result.is_ok_and(|r| r["goal"].is_string()));
+            assert!(invoke(
+                &mut s,
+                &t,
+                "chat_staffing",
+                json!({"action":"recommend","project_ref":uid,"candidate_ref":"unknown"})
+            )
+            .is_err());
+        }
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn direct_manager_meeting_revalidates_the_appointment_and_replays_one_decision() {
+    for expire in [false, true] {
+        let mut s = configured_manager();
+        appoint(&s, 2);
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let version = board(&s.db).version;
+        let tx = s.db.transaction().unwrap();
+        let goal=Store::work_tx(&tx,"delta","0",&json!({"action":"create","request_id":mint_random_hex(16).unwrap(),"version":version,
+          "expected_instance":uid,"scope":"P","acceptance":"A","outcome":mint_random_hex(8).unwrap()}),None).unwrap().value;
+        tx.commit().unwrap();
+        let t = open(&mut s);
+        let args = json!({"action":"open","project_ref":uid,"goal":goal["id"],"topic":"T","impact":"I","question":"Q","options":["A","B"]});
+        let a = invoke(&mut s, &t, "chat_meeting", args.clone()).unwrap();
+        assert_eq!(a["state"], "needs_review", "{a}");
+        assert_eq!(
+            invoke(&mut s, &t, "chat_meeting", args).unwrap()["request"],
+            a["request"]
+        );
+        assert_eq!(count(&s.db, "SELECT count(*) FROM requirement_meetings"), 0);
+        let q = requests::get(&s.db, field(&a, "request").unwrap()).unwrap();
+        let approve = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],"decision":"approve","review_id":q["review_id"]});
+        if expire {
+            appoint(&s, 2);
+            assert!(s.secretary(&approve).is_err());
+            assert_eq!(count(&s.db, "SELECT count(*) FROM requirement_meetings"), 0);
+        } else {
+            let response = s.secretary(&approve).unwrap().value;
+            assert!(response["meeting_id"].is_string(), "{response}");
+            assert_eq!(
+                s.secretary(&approve).unwrap().value["meeting_id"],
+                response["meeting_id"]
+            );
+            assert_eq!(count(&s.db, "SELECT count(*) FROM requirement_meetings"), 1);
+            let meetings = invoke(
+                &mut s,
+                &t,
+                "chat_lookup",
+                json!({"view":"meetings","project_ref":uid}),
+            )
+            .unwrap();
+            assert_eq!(meetings["items"][0]["meeting_id"], response["meeting_id"]);
+            assert!(meetings["items"][0]["question"].is_null());
+        }
+    }
+}
+
+fn configured_manager() -> Store {
+    let mut s = appointment_store();
+    s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
+    bind_chat(&s.db);
+    s
+}
+
+#[test]
+fn direct_manager_can_only_nominate_a_currently_delegated_idle_candidate() {
+    for withdraw in [true, false] {
+        let mut s = configured_manager();
+        appoint(&s, 2);
+        for id in ["8922", "8923"] {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: id.into(),
+                token_hash: sha256_hex(id),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+        }
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let manager = director::appointment(&s.db).unwrap();
+        let staffing = |s: &mut Store, plan: Value| {
+            let mut req = json!({"action":"staffing","installed":["pi","codex"],"input":{
+                "action":"staffing","step":"preview","project":"delta","expected_instance":uid,"plan":plan}});
+            let v = s.secretary(&req).unwrap().value;
+            req["input"]["step"] = json!("apply");
+            req["input"]["review_id"] = v["review_id"].clone();
+            req["input"]["request_id"] = json!(mint_random_hex(16).unwrap());
+            s.secretary(&req).unwrap().value
+        };
+        let mandate = staffing(
+            &mut s,
+            json!({"kind":"delegate","agent":"8921","epoch":manager["epoch"],
+            "roles":["tester"],"pool":[{"agent":"8922","harness":"pi"}]}),
+        );
+        let t = open(&mut s);
+        let candidates = invoke(
+            &mut s,
+            &t,
+            "chat_lookup",
+            json!({"view":"candidates","project_ref":uid}),
+        )
+        .unwrap();
+        assert_eq!(candidates["total"], 1, "{candidates}");
+        assert_eq!(candidates["items"][0]["id"], "8922");
+        assert!(!candidates.to_string().contains("\"8923\""));
+        let query = invoke(
+            &mut s,
+            &t,
+            "chat_question",
+            json!({"question":"Q","choices":["A","B"]}),
+        )
+        .unwrap();
+        let answer=s.secretary(&json!({"action":"personal.decide","id":query["request"],"revision":query["revision"],
+            "decision":"answer","choices":[1]})).unwrap().value;
+        finish(
+            &s.db,
+            &json!({"request_id":t["request_id"],"attempt":t["starts"],"answer":"R"}),
+        )
+        .unwrap();
+        let child = launch(&s.db, field(&answer, "resume_id").unwrap()).unwrap();
+        let args = json!({"action":"recommend","project_ref":uid,"candidate_ref":candidates["items"][0]["candidate_ref"]});
+        let r = invoke(&mut s, &child, "chat_staffing", args.clone()).unwrap();
+        assert_eq!(r["state"], "needs_review");
+        assert_eq!(r["root_question_id"], query["request"]);
+        assert_eq!(
+            invoke(&mut s, &child, "chat_staffing", args).unwrap()["request"],
+            r["request"]
+        );
+        database::dispatch::verify(&s.db, 59).unwrap();
+        let q = requests::get(&s.db, field(&r, "request").unwrap()).unwrap();
+        let approve = json!({"action":"personal.decide","decision":"approve","id":q["id"],"revision":q["revision"],"review_id":q["review_id"]});
+        if withdraw {
+            staffing(
+                &mut s,
+                json!({"kind":"delegate.stop","delegation_id":mandate["delegation_id"]}),
+            );
+            assert!(s.secretary(&approve).is_err());
+        } else {
+            let result = s.secretary(&approve).unwrap().value;
+            assert_eq!(result["state"], "recommendation_recorded");
+            assert_eq!(result["roster_changed"], false);
+        }
+        assert_eq!(board(&s.db).seats.len(), 2);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_call_items"), 1);
+    }
+}
+
+fn change(s: &mut Store, project: &str, mut req: Value) -> Value {
+    let tx = s.db.transaction().unwrap();
+    let p = Store::query_project(&tx, project).unwrap().unwrap();
+    req["version"] = json!(Board::load(&tx, &p).unwrap().version);
+    req["request_id"] = json!(mint_random_hex(8).unwrap());
+    let value = Store::work_tx(&tx, project, "0", &req, None).unwrap().value;
+    tx.commit().unwrap();
+    value
+}
+
+#[test]
+fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchanged_boards() {
+    let mut s = configured_manager();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "omega".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    for op in [
+        json!({"action":"enable"}),
+        json!({"action":"join","agent":"8381","harness":"codex"}),
+        json!({"action":"join","agent":"8382","harness":"codex"}),
+        json!({"action":"leader","agent":"8381"}),
+    ] {
+        change(&mut s, "omega", op);
+    }
+    let text = mint_random_hex(16).unwrap();
+    for name in ["delta", "omega"] {
+        change(&mut s, name, json!({"action":"automatic","on":true}));
+        let root = change(
+            &mut s,
+            name,
+            json!({"action":"create","outcome":text,"scope":"S","acceptance":"A"}),
+        );
+        if name == "delta" {
+            change(
+                &mut s,
+                name,
+                json!({"action":"create","outcome":text,"scope":"S","acceptance":"A","parent":root["id"],"owner":"8382"}),
+            );
+        }
+    }
+    let old = director::appointment(&s.db).unwrap();
+    let (id,policy)=Store::manager_policy(&s.db,&json!({"action":"appoint","agent":"8921","epoch":old["epoch"],"level":2,"projects":["delta","omega"]}),&old).unwrap();
+    director::replace_appointment(&s.db, id.as_deref(), &policy).unwrap();
+    let t = open(&mut s);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let view = |s: &mut Store| {
+        invoke(
+            s,
+            &t,
+            "chat_lookup",
+            json!({"view":"coordination","project_ref":uid}),
+        )
+        .unwrap()
+    };
+    let unseen = view(&mut s);
+    assert_eq!(unseen["items"][0]["blocked"], true, "{unseen}");
+    assert!(!unseen.to_string().contains("omega"));
+    let grant = |s: &mut Store| {
+        change(
+            s,
+            "delta",
+            json!({"action":"relation.grant","module":"M","applies_to":"V",
+        "provider":"omega","permissions":["report","receipt"],"expires_ms":now_ms()+60_000}),
+        )
+    };
+    let first = grant(&mut s);
+    let related = view(&mut s);
+    assert_eq!(related["items"][0]["runnable"], true, "{related}");
+    assert!(!related.to_string().contains(&text));
+    let op = |row: &Value| json!({"action":"move","project_ref":uid,"conflict_ref":row["items"][0]["conflict_ref"]});
+    change(
+        &mut s,
+        "delta",
+        json!({"action":"relation.revoke","id":first["id"]}),
+    );
+    assert!(invoke(&mut s, &t, "chat_coordination", op(&related)).is_err());
+    grant(&mut s);
+    let again = view(&mut s);
+    assert_ne!(
+        again["items"][0]["conflict_ref"],
+        related["items"][0]["conflict_ref"]
+    );
+    change(&mut s, "omega", json!({"action":"priority","priority":5}));
+    assert!(invoke(&mut s, &t, "chat_coordination", op(&again)).is_err());
+    let live = view(&mut s);
+    let before = board(&s.db);
+    let mut wait = op(&live);
+    wait["action"] = json!("wait");
+    wait["item"] = json!(2);
+    let waiting = invoke(&mut s, &t, "chat_coordination", wait).unwrap();
+    assert_eq!(waiting["decision"], "wait");
+    assert_eq!(board(&s.db).version, before.version);
+    let receipt = invoke(&mut s, &t, "chat_coordination", op(&live)).unwrap();
+    assert_eq!(receipt["state"], "applied", "{receipt}");
+    assert_eq!(
+        invoke(&mut s, &t, "chat_coordination", op(&live)).unwrap()["operation_id"],
+        receipt["operation_id"]
+    );
+    let after = board(&s.db);
+    assert_eq!(after.version, before.version + 1);
+    assert_eq!(after.priority, before.priority);
+    assert_eq!(after.orders[0].id, before.orders[1].id);
+    assert_eq!(after.orders[0].owner, before.orders[1].owner);
+}
+
+#[test]
+fn direct_manager_order_changes_use_the_revision_observed_without_a_conflict() {
+    let mut s = officer(2);
+    for i in 0..2 {
+        s.work_request("delta","0",&json!({"action":"create","request_id":mint_random_hex(8).unwrap(),
+            "version":board(&s.db).version,"outcome":mint_random_hex(8).unwrap(),"scope":format!("s{i}"),"acceptance":"a"})).unwrap();
+    }
+    let t = open(&mut s);
+    let refs = invoke(&mut s, &t, "chat_lookup", json!({"view":"projects"})).unwrap();
+    let uid = &refs["items"][0]["project_ref"];
+    let lookup = |s: &mut Store, view: &str| {
+        invoke(s, &t, "chat_lookup", json!({"view":view,"project_ref":uid})).unwrap()
+    };
+    assert_eq!(lookup(&mut s, "coordination")["total"], 0);
+    let progress = lookup(&mut s, "progress");
+    assert_eq!(progress["total"], 2);
+    let item = &progress["items"][1];
+    let moved=invoke(&mut s,&t,"chat_order",json!({"action":"move","project_ref":uid,
+        "order_id":item["order_id"],"revision":item["revision"],"position":1,"board_version":progress["board_version"]})).unwrap();
+    let approve = |s: &mut Store, q: &Value| {
+        assert_eq!(q["state"], "needs_review");
+        let card = requests::get(&s.db, field(q, "request").unwrap()).unwrap();
+        s.secretary(
+            &json!({"action":"personal.decide","decision":"approve","id":card["id"],
+            "revision":card["revision"],"review_id":card["review_id"]}),
+        )
+        .unwrap();
+    };
+    approve(&mut s, &moved);
+    assert_eq!(board(&s.db).orders[0].id, item["order_id"]);
+    let mut priority = json!({"action":"priority","project_ref":uid,"priority":77,"board_version":progress["board_version"]});
+    let before = board(&s.db);
+    assert_eq!(
+        invoke(&mut s, &t, "chat_order", priority.clone())
+            .unwrap_err()
+            .code(),
+        "stale_work_version"
+    );
+    assert_eq!(board(&s.db).version, before.version);
+    let current = lookup(&mut s, "people");
+    assert_eq!(current["board_version"], before.version);
+    priority["board_version"] = current["board_version"].clone();
+    let proposed = invoke(&mut s, &t, "chat_order", priority).unwrap();
+    assert_eq!(board(&s.db).priority, before.priority);
+    approve(&mut s, &proposed);
+    assert_eq!(board(&s.db).priority, 77);
+}

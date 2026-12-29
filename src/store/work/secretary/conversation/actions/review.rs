@@ -2,14 +2,59 @@
 //! connection. Restart invalidates outstanding previews, never receipts.
 use super::*;
 
-pub(super) fn check(
+// Scope assistant consent to the authenticated client and this project,
+// independently of any business action the model might later suggest.
+fn assist_prefix(req: &Value, device: Option<&Device>) -> String {
+    format!(
+        "assist-{}-",
+        sha256_hex(
+            &json!([
+                device.map(|d| &d.id),
+                req["request_id"],
+                req["project"],
+                req["expected_instance"],
+                req["expected_policy_version"]
+            ])
+            .to_string()
+        )
+    )
+}
+
+pub(in crate::store::work::secretary::conversation) fn cancel_assist(
+    tx: &Transaction<'_>,
+    req: &Value,
+    device: Option<&Device>,
+) -> Result<Option<String>> {
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='work_previews')",
+        [], |row|row.get::<_,bool>(0),
+    )? {
+        return Ok(None);
+    }
+    Ok(tx
+        .query_row(
+            "DELETE FROM temp.work_previews WHERE digest GLOB ? RETURNING operation_id",
+            [format!("{}*", assist_prefix(req, device))],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(in crate::store::work::secretary::conversation) fn check(
     tx: &Transaction<'_>,
     req: &Value,
     binding: &Value,
     device: Option<&Device>,
     confirm: bool,
 ) -> Result<Value> {
-    let preview = req["action"] == "work.preview";
+    let preview = matches!(
+        req["action"].as_str(),
+        Some("work.preview" | "assist.preview")
+    );
+    let assist = matches!(
+        req["action"].as_str(),
+        Some("assist.preview" | "assist.submit")
+    );
     let has_ticket = req.get("review_id").is_some();
     let decision = req.get("approve").is_some();
     let identity = req.get("operation_id").is_some() || req.get("revision").is_some();
@@ -28,7 +73,17 @@ pub(super) fn check(
          expires_ms INTEGER NOT NULL)",
     )?;
     let now = now_ms();
-    let digest = sha256_hex(&binding.to_string());
+    let mut digest = sha256_hex(&binding.to_string());
+    if assist {
+        let prefix = assist_prefix(req, device);
+        digest.insert_str(0, &prefix);
+        if preview {
+            tx.execute(
+                "DELETE FROM temp.work_previews WHERE digest GLOB ? AND digest<>?",
+                params![format!("{prefix}*"), digest],
+            )?;
+        }
+    }
     if preview {
         let expires = (now + 600_000).min(device.map_or(i64::MAX, |d| d.expires));
         tx.execute("DELETE FROM temp.work_previews WHERE expires_ms<=?", [now])?;
@@ -53,6 +108,15 @@ pub(super) fn check(
             || (identity || decision)
                 && (ticket["operation_id"] != req["operation_id"]
                     || ticket["revision"] != req["revision"]))
+    {
+        return conflict("action_review_changed");
+    }
+    if assist
+        && !preview
+        && tx.execute(
+            "DELETE FROM temp.work_previews WHERE digest=? AND expires_ms>?",
+            params![digest, now_ms()],
+        )? != 1
     {
         return conflict("action_review_changed");
     }

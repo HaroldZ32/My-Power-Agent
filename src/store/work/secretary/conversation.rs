@@ -2,6 +2,8 @@
 //! device secrets are returned once, never stored in a message or receipt.
 use super::*;
 mod actions;
+mod assist;
+pub(super) use assist::recover as recover_assist;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "conversation_devices")? {
@@ -421,6 +423,14 @@ impl Store {
             .map(|d| Device::load(&tx, d, project.as_deref()))
             .transpose()?;
         match req["action"].as_str() {
+            Some(
+                "assist.preview" | "assist.submit" | "assist.receipt" | "assist.cancel"
+                | "assist.check" | "assist.lookup" | "assist.propose" | "assist.finish",
+            ) => {
+                let value = assist::request(&tx, &req, device.as_ref())?;
+                tx.commit()?;
+                return Ok(ControlOutcome::plain(value));
+            }
             Some("work.preview" | "work.submit") => {
                 let out = actions::request(&tx, req, device.as_ref())?;
                 tx.commit()?;
@@ -564,6 +574,9 @@ impl Store {
                     "secretary.continuity.v1",
                     "secretary.followups.v1",
                 ];
+                if assist::available(&tx, project.as_deref(), device.as_ref())? {
+                    names.push(assist::CAPABILITY);
+                }
                 if device
                     .as_ref()
                     .is_some_and(|d| d.permissions.contains("briefing_read"))

@@ -50,7 +50,7 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
     }
 }
 
-fn review_order(o: &Order) -> Value {
+pub(in crate::store::work::personal::requests) fn review_order(o: &Order) -> Value {
     let mut review = json!({"id":o.id,"version":o.version,"state":o.state,"outcome":o.outcome,"acceptance":o.acceptance,
         "scope":o.scope,"owner":o.owner,"require_independent":o.require_independent,"write_paths":o.write_paths,"delivery_run":o.delivery_run,
         "snapshot_id":o.snapshot_id,"commit":o.commit,"artifact_id":o.artifact_id,"result":o.result,

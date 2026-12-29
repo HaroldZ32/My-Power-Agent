@@ -251,7 +251,12 @@ impl Store {
             return Ok(out);
         }
         if let Op::Version { request, proof } = op {
-            let out = promotion::execute(&tx, &project, &uid, &request, proof.as_deref())?;
+            let mut out = promotion::execute(&tx, &project, &uid, &request, proof.as_deref())?;
+            // Snapshot goals become ACCEPTED on promotion. Preflight and
+            // receipt replay have no work change event.
+            if request["action"] == "version.promote" && !out.events.is_empty() {
+                personal::advance_dependencies(&tx, &mut out)?;
+            }
             tx.commit()?;
             return Ok(out);
         }
