@@ -190,6 +190,164 @@ fn check_is_read_only_and_offline_upgrade_never_recovers_runs() {
     );
 }
 
+mod v25_memory_initialization {
+    use super::*;
+    use std::path::Path;
+
+    fn rolled_back_store(path: &Path) {
+        assert!(!path.exists());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path.parent().unwrap())
+            .unwrap();
+        let db = Connection::open(path).unwrap();
+        // Switching to WAL persists the first page even when no DDL commits.
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             BEGIN IMMEDIATE;
+             CREATE TABLE first_table(id INTEGER PRIMARY KEY);
+             ROLLBACK;",
+        )
+        .unwrap();
+        assert_empty(&db, true);
+    }
+
+    fn assert_empty(db: &Connection, pristine: bool) {
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let pragma = |name| {
+            db.pragma_query_value(None, name, |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(pragma("user_version"), 0);
+        assert_eq!(pragma("application_id"), 0);
+        assert_eq!(pragma("page_count"), 1);
+        assert_eq!(pragma("schema_version") == 0, pristine);
+    }
+
+    fn check_recovery(f: &Fixture, paths: &[PathBuf], kind: &str, writer: i64) {
+        for path in paths {
+            rolled_back_store(path);
+        }
+        let before = f.snapshot();
+        let preview = f.report("storage-check");
+        assert!(
+            before == f.snapshot(),
+            "preflight changed the interrupted store"
+        );
+        assert_eq!(preview["writable"], true);
+        let migrated = f.report("storage-migrate");
+        assert_eq!(
+            migrated["databases"],
+            f.report("storage-migrate")["databases"]
+        );
+        assert_eq!(
+            migrated["databases"],
+            f.report("storage-check")["databases"]
+        );
+        for path in paths {
+            let path = path.canonicalize().unwrap();
+            for (report, format, expected) in [(&preview, 0, 0), (&migrated, 1, writer)] {
+                let entry = report["databases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|d| d["path"] == path.to_str().unwrap())
+                    .unwrap_or_else(|| panic!("missing database {}", path.display()));
+                assert_eq!(entry["kind"], kind);
+                assert_eq!(entry["format"], format);
+                assert_eq!(entry["min_writer"], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn agent_and_work_stores_retry_after_rollback() {
+        let f = Fixture::new();
+        let key = agent_channel::store::mint_random_hex(16).unwrap();
+        Connection::open(&f.mailbox)
+            .unwrap()
+            .execute(
+                "UPDATE project_instances SET memory_key=? WHERE project='app'",
+                [&key],
+            )
+            .unwrap();
+        let agent = f.memory.join("agents/802/memory.sqlite3");
+        let work = f
+            .memory
+            .join("work/app")
+            .join(key)
+            .join("802/memory.sqlite3");
+        check_recovery(&f, &[agent, work], "memory", 3);
+    }
+
+    #[test]
+    fn shared_knowledge_retries_after_rollback() {
+        let f = Fixture::new();
+        fs::rename(f.memory.join("shared"), f.root.join("old-shared")).unwrap();
+        check_recovery(&f, &[f.memory.join("shared/kb.sqlite3")], "knowledge", 2);
+    }
+
+    fn rejected(f: &Fixture, reason: &str) {
+        let before = f.snapshot();
+        for mode in ["storage-check", "storage-migrate"] {
+            let out = f.run(mode);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && error.contains(reason),
+                "{mode} {error}"
+            );
+            assert!(before == f.snapshot(), "{mode} changed a rejected store");
+        }
+    }
+
+    #[test]
+    fn partial_legacy_memory_is_rejected_even_without_rows() {
+        let f = Fixture::new();
+        let db = Connection::open(f.memory.join("agents/801/memory.sqlite3")).unwrap();
+        db.execute("DROP TABLE skills", []).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(db);
+        rejected(&f, "invalid skills in memory");
+    }
+
+    #[test]
+    fn dropped_schema_is_not_an_interrupted_first_open() {
+        for relative in ["agents/802/memory.sqlite3", "shared/kb.sqlite3"] {
+            let f = Fixture::new();
+            let path = f.memory.join(relative);
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
+            }
+            rolled_back_store(&path);
+            let db = Connection::open(&path).unwrap();
+            // VACUUM leaves a single page, just like the rolled-back case.
+            db.execute_batch("CREATE TABLE prior(id); DROP TABLE prior; VACUUM;")
+                .unwrap();
+            assert_empty(&db, false);
+            drop(db);
+            rejected(&f, "unsupported_storage_format");
+        }
+    }
+
+    #[test]
+    fn an_empty_mailbox_still_requires_its_own_schema() {
+        let f = Fixture::new();
+        fs::remove_file(&f.mailbox).unwrap();
+        rolled_back_store(&f.mailbox);
+        rejected(&f, "unsupported_storage_format");
+    }
+}
+
 #[test]
 fn future_memory_format_prevents_any_mailbox_migration() {
     let f = Fixture::new();
