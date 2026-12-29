@@ -49,7 +49,7 @@ def check(lab, case):
         if case == "confirmed":
             with Terminal(lab).open("zh", 120, 41) as tty:
                 tty.desk()
-                tty.paste("跨项目协调")
+                tty.type("/coordinate")
                 tty.keys("Enter")
                 tty.wait("等待你确认", also=[alternate])
                 tty.keys("Enter")

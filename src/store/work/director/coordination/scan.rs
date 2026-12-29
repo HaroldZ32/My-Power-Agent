@@ -127,7 +127,11 @@ impl Scan {
                 .push(Demand { facts, alternative });
         }
         for id in b.seats.keys() {
+            let queued = ready.iter().filter(|(_, o)| &o.owner == id).count();
+            let claimed = b.orders.iter().any(|o| &o.owner == id && o.run.is_some());
             self.loads.entry(id.clone()).or_default().push(json!({"project":p.name,
+                "ready":queued,"claimed":claimed,"runtime":"unknown","willingness":"unknown",
+                "schedule":if p.status=="paused" || gate.paused(){"paused"}else if claimed{"running"}else if queued>0{"ready"}else{"no_ready_work"},
                 "role":if b.leader(id){"leader"}else{"member"},"counts":loads.remove(id.as_str()).unwrap_or_default()}));
         }
         self.projects.push(json!({"project":p.name,"instance":uid,"version":b.version,"leader":b.leader,

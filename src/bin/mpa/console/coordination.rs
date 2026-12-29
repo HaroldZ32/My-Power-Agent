@@ -8,38 +8,6 @@ pub(super) struct Panel {
     pending: Option<(String, Value)>,
 }
 
-fn index(raw: &str) -> Option<usize> {
-    let n = raw
-        .strip_prefix("请总经理核对第")
-        .and_then(|v| v.strip_suffix('项'))
-        .or_else(|| raw.strip_prefix("review conflict "))?;
-    n.parse::<usize>().ok()?.checked_sub(1)
-}
-
-fn decision(raw: &str) -> Option<(usize, bool)> {
-    for (zh, en, approve) in [
-        ("确认调序第", "apply reorder ", true),
-        ("撤回调序第", "withdraw reorder ", false),
-    ] {
-        if let Some(n) = raw
-            .strip_prefix(zh)
-            .and_then(|s| s.strip_suffix('项'))
-            .or_else(|| raw.strip_prefix(en))
-        {
-            return Some((n.parse::<usize>().ok()?.checked_sub(1)?, approve));
-        }
-    }
-    None
-}
-
-pub(super) fn command(raw: &str) -> bool {
-    matches!(
-        raw.trim_end_matches(['?', '？', '。']),
-        "跨项目协调" | "谁在争用" | "看看跨项目排期" | "coordination" | "/coordinate"
-    ) || index(raw).is_some()
-        || decision(raw).is_some()
-}
-
 fn count(v: &Value) -> u64 {
     v.as_u64().unwrap_or_default()
 }
@@ -132,6 +100,9 @@ fn describe(row: &Value) -> String {
                 match text(&review["contact"]["availability"]) {
                     "available" => tr("Member reported available", "成员回复空闲"),
                     "busy" => tr("Member reported busy", "成员回复忙碌"),
+                    _ if review["contact"]["status"] == "unknown" => {
+                        tr("Willingness unknown", "本人意愿未知")
+                    }
                     _ if review["contact"]["status"] == "mailbox_full" => {
                         tr("Member inbox full", "成员收件箱已满")
                     }
@@ -165,22 +136,13 @@ fn render(v: &Value) -> String {
             v["level"]
         )]
     };
-    if v["status"] == "active" && v["level"] != 0 {
-        lines.push(
-            if v["contact"] == true {
-                tr(
-                    "The manager can ask the shared member about availability.",
-                    "已授权总经理向争用成员发送排期询问。",
-                )
-            } else {
-                tr(
-                    "The manager cannot contact members about availability.",
-                    "未授权总经理向成员发送排期询问。",
-                )
-            }
-            .into(),
-        );
-    }
+    lines.push(
+        tr(
+            "Scheduling uses board and claim records. Private messages stay private.",
+            "排期依据看板和领取记录，私信内容不会转达。",
+        )
+        .into(),
+    );
     let conflicts = items(&v["conflicts"]);
     if conflicts.is_empty() {
         lines.push(tr("No competing demand.", "暂无跨项目争用。").into())
@@ -225,7 +187,13 @@ fn render(v: &Value) -> String {
                     .flat_map(|m| m.values())
                     .map(count)
                     .sum();
-                format!("{} × {n}", view::visible(text(&a["project"])))
+                let state = match text(&a["schedule"]) {
+                    "paused" => tr("paused", "已暂停"),
+                    "running" => tr("claimed", "已领取"),
+                    "ready" => tr("ready", "可排队"),
+                    _ => tr("no ready work", "无就绪工单"),
+                };
+                format!("{} × {n} · {state}", view::visible(text(&a["project"])))
             })
             .collect::<Vec<_>>()
             .join(" · ");
@@ -547,11 +515,11 @@ impl App {
         let mut status = String::new();
         let approve = match op {
             Op::Conflict(Pick::Decide(i, approved)) => Some((i, approved)),
-            _ => decision(value),
+            _ => None,
         };
         let ask = match op {
             Op::Conflict(Pick::Ask(i)) => Some(i),
-            _ => index(value),
+            _ => None,
         };
         if let Op::Conflict(pick @ (Pick::Wait(_) | Pick::Add(..) | Pick::Move(_))) = op {
             return self.conflict_pick(client, pick).await;
@@ -601,9 +569,6 @@ impl App {
                 "proposal_id":plan["proposal_id"],"approve":approve});
             self.coordination.pending = Some((preview.clone(), req));
             self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
-            if !value.is_empty() {
-                self.composer.draft.sent(Action::Write, value);
-            }
             return Ok(());
         } else if let Some(index) = ask {
             let v = &self.coordination.view;
@@ -627,9 +592,6 @@ impl App {
             Dialog::Coordination(page)
         });
         self.coordination.view = v;
-        if op == Op::Coordination && !value.is_empty() {
-            self.composer.draft.sent(Action::Write, value)
-        }
         Ok(())
     }
 }
