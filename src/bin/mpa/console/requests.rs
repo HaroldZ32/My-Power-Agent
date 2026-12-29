@@ -609,7 +609,12 @@ impl Panel {
                 text(&r["requester"]["id"])
             )
         };
-        let title = format!(" {caption} · {proposer} · v{} ", r["revision"]);
+        let mut title = format!(" {caption} · {proposer} · v{} ", r["revision"]);
+        // Keep the reviewed revision visible even when the full proposer
+        // needs to wrap in the scrollable attribution below.
+        if Line::from(title.as_str()).width() > usize::from(width - 2) {
+            title = format!(" {caption} v{} · {proposer} ", r["revision"]);
+        }
         let border = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(title.bold())

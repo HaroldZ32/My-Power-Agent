@@ -49,7 +49,30 @@ class Reviews(Dispatch):
             with Terminal(self.lab).open(lang, 134, 42) as tty:
                 save(tty, self.frames, f"review-{self.sent}", markers,
                      absent=["跨项目协调" if zh else "Cross-project scheduling"])
+            if hiring and not getattr(self, "checked_narrow", False):
+                self.narrow_hiring(request, lang)
+        if hiring:
+            self.checked_narrow = True
         return super().decide(request, decision)
+
+    def narrow_hiring(self, request, lang):
+        zh = lang == "zh"
+        # The approval sheet covers the navigation label at this width.
+        title = "方案核对" if zh else "Review plan"
+        revision = f"v{request['revision']}"
+        manager = ("总经理" if zh else "Manager") + f" #{MANAGER}"
+        via = ("秘书" if zh else "Secretary") + f" #{self.api.owner}"
+        count = len(request["effect"]["personnel_changes"])
+        change = ("涉及任职  " if zh else "Appointments affected  ") + str(count)
+        with Terminal(self.lab).open(lang, 36, 14, ready=title) as tty:
+            save(tty, self.frames, "narrow-author", [title, revision, manager,
+                 ("提案人  " if zh else "Proposed by  ") + manager])
+            tty.keys("PageDown")
+            save(tty, self.frames, "narrow-via", [title, revision, via, "调度人" if zh else "Dispatcher"])
+            if not zh:
+                tty.keys("PageDown", "PageDown")
+            save(tty, self.frames, "narrow-effect", [title, revision, change])
+        assert self.inspect(request)["state"] == "pending"
 
 
 def holds(d):
