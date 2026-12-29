@@ -2204,9 +2204,29 @@ impl Store {
     }
 
     fn next_work(&mut self, schedule: Option<(&[String], Option<&str>)>) -> Result<ControlOutcome> {
+        let job = self.select_work(schedule)?;
+        // Rotate only on a real claim. Probing the resident dispatch gate
+        // must not lose our turn when the daemon returns with its guard.
+        if job.value.is_object() && job.value["idle_candidate"].is_null() {
+            self.prefer_dialogue = !job.value["dialogue"].is_object();
+        }
+        Ok(job)
+    }
+
+    fn select_work(
+        &mut self,
+        schedule: Option<(&[String], Option<&str>)>,
+    ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if crate::storage::maintenance::blocked(&tx)? {
             return Ok(ControlOutcome::plain(Value::Null));
+        }
+        if self.prefer_dialogue {
+            let reply = direct::dialogue::next(&tx, schedule)?;
+            if !reply.is_null() {
+                tx.commit()?;
+                return Ok(ControlOutcome::plain(reply));
+            }
         }
         if let Some(job) = delivery::next(&tx)? {
             tx.commit()?;
@@ -2297,7 +2317,11 @@ impl Store {
             return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
-            let next = direct::dialogue::next(&tx, schedule)?;
+            let next = if self.prefer_dialogue {
+                Value::Null
+            } else {
+                direct::dialogue::next(&tx, schedule)?
+            };
             tx.commit()?;
             return Ok(ControlOutcome::plain(next));
         };

@@ -731,6 +731,8 @@ pub enum ControlCommand {
 
 pub struct Store {
     db: Connection,
+    // A scheduling hint, not an authorization. Do not persist across sessions.
+    prefer_dialogue: bool,
     capacity: i64,
     roster: BTreeSet<String>,
 }
@@ -1124,6 +1126,7 @@ impl Store {
         work::initialize_resident_inbox(&mut db)?;
         Ok(Self {
             db,
+            prefer_dialogue: false,
             capacity,
             roster,
         })
