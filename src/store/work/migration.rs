@@ -187,6 +187,9 @@ impl Store {
         let mut projects = Vec::new();
         for (name, uid, status, mut board) in boards(db)? {
             let plan = Inventory::read(db, &name, &uid, &board)?;
+            // The serialized board omits the live gate. A changed ceiling
+            // blocks this preview without rewriting the root's intent.
+            board.dispatch.allowed = planning::project_paths(db, &name)?;
             Board::verify_stored_owners(db, std::iter::once(&mut board))?;
             let mut report = json!({"project":name,"instance":uid,"status":status,
                 "project_stopped":plan.stopped,"continue":[],"held":[],"reconcile":[],"closed":[],
@@ -228,6 +231,8 @@ impl Store {
                     ("held", order.state.as_str())
                 } else if let Some(blocker) = blockers.first() {
                     ("held", blocker.as_str())
+                } else if !board.dispatch.permits(order) {
+                    ("held", "write_permission_changed")
                 } else {
                     ("continue", decision.reason.as_str())
                 };
