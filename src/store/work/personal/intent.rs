@@ -6,7 +6,7 @@
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
 mod dispatch;
-pub(super) use dispatch::conversation_only;
+pub(super) use dispatch::{conversation_only, report_instruction};
 pub(super) mod investigation;
 pub(super) mod scoped;
 

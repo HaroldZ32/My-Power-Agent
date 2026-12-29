@@ -6,6 +6,7 @@ use crate::store::work::director::authority::{self, Route};
 pub(in crate::store::work) mod brief;
 mod personnel;
 pub(in crate::store::work::personal) mod remaining;
+mod report;
 pub(in crate::store::work::personal) mod routing;
 pub(in crate::store::work::personal) mod service;
 pub(super) use routing::annotate;
@@ -186,9 +187,15 @@ pub(in crate::store::work::personal) fn reserve(
     // of a conversation. Require the user to identify this project or a
     // verified same-turn result to anchor it, and review mixed briefs.
     let uid = field(&e["target"], "instance")?;
-    // Only a live grant or this turn's single-use read identifies a scope.
-    // Its payload never becomes part of the manager prompt.
-    let anchored = named_project(db, turn, name)?
+    // A single-use read can identify an ordinary consultation scope. It
+    // cannot substitute for the accepted report in a contextual assignment.
+    let by_report = match report::authority(db, turn, e)? {
+        Some(false) => return Ok(false),
+        Some(true) => true,
+        None => false,
+    };
+    let anchored = by_report
+        || named_project(db, turn, name)?
         || e["kind"] == "goal" && only_investigation(db, turn, name)?
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_calls c WHERE c.turn=?1 AND c.session=?2
@@ -228,8 +235,11 @@ pub(in crate::store::work::personal) fn reserve(
             return Ok(false);
         }
     }
-    let decision = json!({"decision":"manager_advice","agent":m["agent"],"epoch":m["epoch"],
+    let mut decision = json!({"decision":"manager_advice","agent":m["agent"],"epoch":m["epoch"],
         "instance":e["target"]["instance"]});
+    if by_report {
+        decision["report_followup"] = json!(true);
+    }
     Ok(authorize(db, &r, &decision)?["state"] == "executing")
 }
 
@@ -721,7 +731,7 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
 // manager's reply. Never accept this decision from a chat tool or an API caller.
 fn delegated(db: &Connection, call: &Call<'_>, r: &Value, plan: &Value) -> Result<bool> {
     let decision = &r["decision"];
-    if decision["decision"] != "manager_advice" || !routing::routine(call.turn, plan) {
+    if decision["decision"] != "manager_advice" || !routing::routine(db, call.turn, plan)? {
         return Ok(false);
     }
     let m = director::appointment(db)?;
@@ -730,9 +740,7 @@ fn delegated(db: &Connection, call: &Call<'_>, r: &Value, plan: &Value) -> Resul
     Ok(m["agent"] == decision["agent"]
         && m["epoch"] == decision["epoch"]
         && decision["instance"] == uid
-        && authority::permits_dispatch(&m["policy"], name, uid, now_ms())
-        && (named_project(db, call.turn, name)?
-            || plan["kind"] == "goal" && only_investigation(db, call.turn, name)?))
+        && authority::permits_dispatch(&m["policy"], name, uid, now_ms()))
 }
 
 // The internal service supplies the reply before host cleanup. Recording a
@@ -789,6 +797,12 @@ pub(super) fn advance(
         let reserved = reservation.is_some();
         let sent = step(tx, id, "manager_sent")?;
         let result = step(tx, id, "manager_result")?;
+        if r["decision"]["report_followup"] == true
+            && sent.is_none()
+            && report::authority(tx, call.turn, e)? != Some(true)
+        {
+            return conflict("manager_context_changed");
+        }
         if req["phase"] == "manager_check" {
             if sent.is_some() || result.is_some() {
                 return conflict("manager_already_started");

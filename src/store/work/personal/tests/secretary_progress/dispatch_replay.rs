@@ -2,6 +2,7 @@ use super::*;
 mod dependencies;
 
 mod recovery_between_items;
+mod report_followup;
 mod scoped_requests;
 
 fn count(db: &Connection, query: &str) -> i64 {
