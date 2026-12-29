@@ -1,4 +1,4 @@
-//! Compare the live release workflow with offline inspection of a v55 copy.
+//! Compare live scheduling with offline inspection of a writer 55 copy.
 use super::*;
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -6,7 +6,7 @@ use std::process::Command;
 
 include!("../fixtures/previous_writer.rs");
 
-fn offline_inventory(f: &Fixture) -> Value {
+pub(crate) fn offline_inventory(f: &Fixture, project: &str) -> Value {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
     let data = temp.path().join("data");
@@ -19,15 +19,23 @@ fn offline_inventory(f: &Fixture) -> Value {
             .unwrap();
     }
     agent_channel::memory::store::SharedKbStore::open(&memory.join("shared/kb.sqlite3")).unwrap();
-    // Copy the committed board, issue, and relationship together, including WAL.
-    // Only the queue fixture's placeholder Hub paths need real Git workspaces.
+    // Copy the committed board and its ledgers together, including WAL.
+    // Replace fixture paths only on the copy, preserving each project's mode.
     let mailbox = state.join("mailbox.sqlite3");
     f.db()
         .execute("VACUUM INTO ?", [mailbox.to_str().unwrap()])
         .unwrap();
     let db = Connection::open(&mailbox).unwrap();
-    for project in ["demo", "a", "b"] {
-        let hub = data.join("workspaces").join(project).join("hub.git");
+    let paths = |sql| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    for name in paths("SELECT name FROM projects WHERE hub_git_path!=''") {
+        let hub = data.join("workspaces").join(&name).join("hub.git");
         assert!(Command::new("git")
             .args(["init", "--bare", "-q"])
             .arg(&hub)
@@ -36,7 +44,17 @@ fn offline_inventory(f: &Fixture) -> Value {
             .success());
         db.execute(
             "UPDATE projects SET hub_git_path=? WHERE name=?",
-            params![hub.to_str().unwrap(), project],
+            params![hub.to_str().unwrap(), name],
+        )
+        .unwrap();
+    }
+    for uid in paths("SELECT uid FROM snapshot_projects") {
+        let dir = data.join("snapshots").join(format!("{uid}.git"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mpa-uid"), &uid).unwrap();
+        db.execute(
+            "UPDATE snapshot_projects SET data=? WHERE uid=?",
+            params![data.canonicalize().unwrap().to_str().unwrap(), uid],
         )
         .unwrap();
     }
@@ -90,9 +108,93 @@ fn offline_inventory(f: &Fixture) -> Value {
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["project"] == "a")
+        .find(|p| p["project"] == project)
         .unwrap()
         .clone()
+}
+
+#[test]
+fn v25_dispatch_inventory_snapshot_migration_fences_work_until_cancelled() {
+    let (f, mut store) = setup();
+    let id = write(&mut store, "a", goal())["id"].clone();
+    let db = f.db();
+    db.execute(
+        "INSERT INTO snapshot_migrations(id,uid,request_id,state,enabled,automatic,created_ms)
+         SELECT 'm',uid,'pause','paused',1,1,1 FROM project_instances WHERE project='a'",
+        [],
+    )
+    .unwrap();
+    for phase in ["paused", "prepared"] {
+        db.execute("UPDATE snapshot_migrations SET state=?", [phase])
+            .unwrap();
+        assert!(internal(&mut store, W::Next).is_null());
+        let inventory = offline_inventory(&f, "a");
+        assert_eq!(inventory["project_stopped"], false);
+        assert_eq!(inventory["continue"], json!([]), "{phase} {inventory}");
+        assert_eq!(inventory["held"][0]["id"], id);
+        assert_eq!(inventory["held"][0]["reason"], "migration_paused");
+    }
+    db.execute("UPDATE snapshot_migrations SET state='cancelled'", [])
+        .unwrap();
+    assert_eq!(offline_inventory(&f, "a")["continue"][0]["id"], id);
+    assert_eq!(internal(&mut store, W::Next)["order_id"], id);
+}
+
+#[test]
+fn v25_dispatch_inventory_snapshot_composition_requires_all_inputs() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut store = f.open();
+    let baseline = snapshot_project(&f, &mut store, "a");
+    let first = write(&mut store, "a", goal());
+    let second = write(&mut store, "a", goal());
+    let mut combined = goal();
+    combined["depends_on"] = json!([first["id"], second["id"]]);
+    let target = write(&mut store, "a", combined);
+
+    // Cutover can map distinct commits to the same tree. With one mapping
+    // missing the target needs both composition and a dependency snapshot.
+    let left = "a".repeat(40);
+    let right = "b".repeat(40);
+    db.execute(
+        "UPDATE work_boards SET body=json_set(body,
+         '$.orders[0].state','ACCEPTED','$.orders[0].commit',?,
+         '$.orders[1].state','ACCEPTED','$.orders[1].commit',?) WHERE project='a'",
+        [&left, &right],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshot_migrations(id,uid,request_id,state,enabled,automatic,created_ms,prepared)
+         SELECT 'm',uid,'switch','active',1,1,1,json_object('mapping',json_object(?,?))
+         FROM project_instances WHERE project='a'",
+        [&left, &baseline],
+    )
+    .unwrap();
+    let missing = format!("missing_snapshot:{}", second["id"].as_str().unwrap());
+    assert_eq!(
+        list(&mut store, "a")["orders"][2]["blockers"],
+        json!(["requires_integration", missing])
+    );
+    assert!(internal(&mut store, W::Next).is_null());
+    let blocked = offline_inventory(&f, "a");
+    assert_eq!(blocked["continue"], json!([]), "{blocked}");
+    assert_eq!(blocked["held"][0]["id"], target["id"]);
+
+    db.execute(
+        "UPDATE snapshot_migrations SET prepared=json_object('mapping',json_object(?,?,?,?))",
+        [&left, &baseline, &right, &baseline],
+    )
+    .unwrap();
+    assert_eq!(
+        list(&mut store, "a")["orders"][2]["blockers"],
+        json!(["requires_integration"])
+    );
+    let ready = offline_inventory(&f, "a");
+    let job = internal(&mut store, W::Next);
+    assert_eq!(job["composition"]["plan"]["target"], target["id"], "{job}");
+    assert_eq!(ready["continue"][0]["id"], target["id"], "{ready}");
+    assert_eq!(ready["held"], json!([]));
 }
 
 #[test]
@@ -122,7 +224,7 @@ fn v25_dispatch_inventory_rechecks_release_verification() {
                 order["blockers"],
                 if revoked { json!([reason]) } else { json!([]) }
             );
-            let inventory = offline_inventory(&f);
+            let inventory = offline_inventory(&f, "a");
             let ready = inventory["continue"].as_array().unwrap();
             let continues = |id: &Value| ready.iter().any(|o| o["id"] == *id);
             assert!(continues(&normal["id"]), "{inventory}");

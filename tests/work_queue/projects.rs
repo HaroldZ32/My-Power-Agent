@@ -478,7 +478,7 @@ fn revocation_prevents_pending_verification_from_reusing_release() {
 }
 
 #[path = "verification_inventory.rs"]
-mod verification_inventory;
+pub(super) mod verification_inventory;
 
 fn release_workflow(on_pending: Option<fn(Fixture, Store, Value)>) {
     let (f, mut s) = setup();
