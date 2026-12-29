@@ -168,6 +168,20 @@ def observe(home):
                     stream.close()
 
 
+def observed_orders(db):
+    # A single-order hold does not add a project pause or change the
+    # original dispatch intent. A READY order may still be on hold.
+    rows = db.execute("""SELECT project,o.value->>'id' AS id,o.value->>'parent' AS parent,
+        o.value->>'owner' AS owner,o.value->>'version' AS version,
+        coalesce(o.value->>'hold',0) AS hold,
+        coalesce(o.value->>'planning',0) AS planning,
+        o.value->>'state' AS state,o.value->>'snapshot_id' AS snapshot,
+        o.value->>'commit' AS git_commit,
+        o.value->>'$.integration.verification.passed' AS passed
+        FROM work_boards b,json_each(b.body,'$.orders') o""")
+    return [dict(row) for row in rows]
+
+
 def snapshot(home, provider):
     path = home / "state/mailbox.sqlite3"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -190,12 +204,7 @@ def snapshot(home, provider):
                             ORDER BY created_ms"""),
             roots=rows("""SELECT uid,order_id,slot,intent,created_ms,updated_ms FROM order_dispatch
                          ORDER BY created_ms"""),
-            orders=rows("""SELECT project,o.value->>'id' AS id,o.value->>'parent' AS parent,
-                          o.value->>'owner' AS owner,o.value->>'version' AS version,
-                          o.value->>'state' AS state,o.value->>'snapshot_id' AS snapshot,
-                          o.value->>'commit' AS git_commit,
-                          o.value->>'$.integration.verification.passed' AS passed
-                          FROM work_boards b,json_each(b.body,'$.orders') o"""),
+            orders=observed_orders(db),
             runs=rows("""SELECT project,owner,order_id,started_ms,ended_ms,
                         CASE WHEN json_valid(result) THEN result ELSE '{}' END->>'action' AS result FROM work_runs ORDER BY started_ms"""),
             reports=rows("""SELECT seq,uid,order_id,kind,object,version,state,created_ms,ack_ms,

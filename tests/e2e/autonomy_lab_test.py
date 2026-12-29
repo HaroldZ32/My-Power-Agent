@@ -15,10 +15,24 @@ from action_matrix import compare_operations, distinct_checks
 from autonomy_lab import Gate, HostTrace, abort_write
 from autonomy_matrix import COUNTS, main, metrics
 from harness_profiles import endpoint
-from live_home import observe
+from live_home import observe, observed_orders
 
 
 class AutonomyFixtures(unittest.TestCase):
+    def test_ready_order_can_be_held_without_a_project_pause(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE work_boards(project TEXT, body TEXT)")
+            orders = [
+                dict(id="first", state="READY", hold=True, note="private fixture data"),
+                dict(id="other", state="READY", planning=True),
+            ]
+            db.execute("INSERT INTO work_boards VALUES('example', ?)", (json.dumps(dict(orders=orders)),))
+            facts = {r["id"]: r for r in observed_orders(db)}
+            self.assertEqual((facts["first"]["hold"], facts["first"]["planning"]), (1, 0))
+            self.assertEqual((facts["other"]["hold"], facts["other"]["planning"]), (0, 1))
+            self.assertNotIn("private fixture data", json.dumps(facts))
+
     def test_post_discovery_authenticated_callback_and_lost_reply(self):
         with endpoint("pi", 0) as api:
             api.workflow = lambda *_: {"answer": "private fixture data"}
