@@ -1512,17 +1512,7 @@ pub(super) fn names_project(turn: &Value, name: &str) -> bool {
         .any(|clause| !clause_has_target_negation(clause) && contains_target_token(clause, name))
 }
 
-/// Polite forms introduce both tasks and requests for information. A
-/// verbal explanation of an existing subject is a conversation, even when
-/// the model chooses a creation tool. An explicit deliverable may itself
-/// contain these words, so inspect the governing phrase, not substrings.
-fn asks_for_explanation(turn: &Value) -> bool {
-    let raw = turn["dispatch_evidence"]
-        .as_str()
-        .or_else(|| turn["prompt"].as_str())
-        .unwrap_or_default();
-    let text = split_quoted_spans(raw).0.to_lowercase();
-    let mut body = text.trim_start();
+fn request_body(mut body: &str) -> &str {
     while let Some(rest) = [
         "秘书",
         "总经理",
@@ -1545,6 +1535,26 @@ fn asks_for_explanation(turn: &Value) -> bool {
     .find_map(|prefix| body.strip_prefix(prefix))
     {
         body = rest.trim_start_matches([' ', '，', ',', '：', ':']);
+    }
+    body
+}
+
+/// Polite forms introduce both tasks and requests for information. A
+/// verbal explanation of an existing subject is a conversation, even when
+/// the model chooses a creation tool. An explicit deliverable may itself
+/// contain these words, so inspect the governing phrase, not substrings.
+fn asks_for_explanation(turn: &Value) -> bool {
+    let raw = turn["dispatch_evidence"]
+        .as_str()
+        .or_else(|| turn["prompt"].as_str())
+        .unwrap_or_default();
+    let text = split_quoted_spans(raw).0.to_lowercase();
+    let mut body = request_body(text.trim_start());
+    if let Some(rest) = dispatch::after_report_reference(body) {
+        body = request_body(rest.trim_start_matches([' ', '，', ',', '：', ':']));
+        if dispatch::report_inquiry(body) {
+            return true;
+        }
     }
     [
         "介绍",

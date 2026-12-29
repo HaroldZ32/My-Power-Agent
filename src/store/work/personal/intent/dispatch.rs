@@ -516,7 +516,7 @@ pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     permitted_for(turn, kind, None)
 }
 
-fn after_report_reference(lower: &str) -> Option<&str> {
+pub(super) fn after_report_reference(lower: &str) -> Option<&str> {
     let instruction = lower.trim();
     let instruction = ["请你", "请", "麻烦", "帮我"]
         .iter()
@@ -545,6 +545,85 @@ fn after_report_reference(lower: &str) -> Option<&str> {
             .iter()
             .find_map(|p| instruction.strip_prefix(p))
         })
+}
+
+/// Requests for a summary, enumeration or estimate ask about existing
+/// information. Check the lead phrase so a task about an overview page or
+/// an estimation algorithm can still be dispatched.
+pub(super) fn report_inquiry(mut body: &str) -> bool {
+    while let Some(rest) = [
+        "先", "再", "简单", "简要", "大致", "快速", "给我", "briefly ", "quickly ", "just ",
+    ]
+    .iter()
+    .find_map(|p| body.strip_prefix(p))
+    {
+        body = rest.trim_start();
+    }
+    let summary = [
+        "概括", "归纳", "梳理", "整理", "总结", "复述", "解读", "汇总", "提炼", "列出", "列举",
+    ];
+    let assessment = [
+        "分析",
+        "评估",
+        "估算",
+        "估计",
+        "测算",
+        "算一下",
+        "审阅",
+        "确认",
+        "对比",
+        "判断",
+    ];
+    if summary
+        .iter()
+        .chain(&assessment)
+        .any(|p| body.starts_with(p))
+    {
+        return true;
+    }
+    let mut words = body.split_ascii_whitespace();
+    let Some(verb) = words.next() else {
+        return false;
+    };
+    let summary = [
+        "read",
+        "review",
+        "check",
+        "tell",
+        "recap",
+        "list",
+        "enumerate",
+        "outline",
+        "explain",
+        "describe",
+        "summarize",
+        "summarise",
+    ];
+    let assessment = [
+        "advise", "estimate", "assess", "evaluate", "compare", "analyse", "analyze",
+    ];
+    if summary.contains(&verb) || assessment.contains(&verb) {
+        return true;
+    }
+    let information = [
+        "overview",
+        "summary",
+        "breakdown",
+        "estimate",
+        "assessment",
+        "advice",
+        "explanation",
+        "list",
+        "status",
+        "recap",
+        "digest",
+        "description",
+        "analysis",
+        "details",
+        "insights",
+    ];
+    matches!(verb, "give" | "share" | "provide" | "show" | "send")
+        && words.any(|word| information.contains(&word.trim_end_matches(['.', ',', '?', '!'])))
 }
 
 /// Recognize an instruction referring back to a specific recent report.
@@ -591,7 +670,7 @@ pub(in crate::store::work::personal) fn report_instruction(turn: &Value) -> bool
     let Some(first) = split_clauses(what).into_iter().next() else {
         return false;
     };
-    if asks_for_explanation(&json!({"prompt":what}))
+    if asks_for_explanation(turn)
         || classify_utterance(what).disposition != TurnDisposition::ActionOrOpen
         || has_any(
             what,
@@ -611,19 +690,15 @@ pub(in crate::store::work::personal) fn report_instruction(turn: &Value) -> bool
     // marker alone, or the report's own text, is never a command.
     if let Some(action) = first.strip_prefix("please ") {
         let mut words = action.split_ascii_whitespace();
-        return words.next().is_some_and(|verb| {
-            verb.bytes().all(|c| c.is_ascii_alphabetic())
-                && !matches!(
-                    verb,
-                    "read" | "review" | "check" | "describe" | "advise" | "summarize"
-                )
-        }) && words.next().is_some();
+        return words
+            .next()
+            .is_some_and(|verb| verb.bytes().all(|c| c.is_ascii_alphabetic()))
+            && words.next().is_some();
     }
     let verb = first.strip_prefix('请').unwrap_or(&first);
     verb.strip_suffix("一下").is_some_and(|verb| {
         subjectless_verb(verb)
             && !verb.contains(['问', '查', '看', '读', '聊', '说', '听', '勿', '需', '应'])
-            && !has_any(verb, &["解释", "总结", "分析", "评估", "审阅", "确认"])
     })
 }
 
