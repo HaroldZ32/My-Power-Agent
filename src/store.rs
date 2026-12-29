@@ -6,6 +6,7 @@ pub mod dispatch;
 mod people;
 mod plan;
 mod work;
+pub use work::action;
 pub(crate) use work::active_manager_term;
 pub(crate) use work::snapshot_record;
 pub use work::{

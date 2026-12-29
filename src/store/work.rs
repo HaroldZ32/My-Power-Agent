@@ -1,6 +1,7 @@
 //! Durable work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub mod action;
 pub(super) mod address;
 mod admission;
 pub(super) mod availability;
