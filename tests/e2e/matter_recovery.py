@@ -175,7 +175,7 @@ def consult(lab, missing_reply=False):
     with ExitStack() as stack:
         manager, api = initial(lab, stack)
         lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=["a"],
-                level=2, expires_ms=4102444800000, advice_per_matter=True)
+                level=2, expires_ms=4102444800000)
         accepted, release = threading.Event(), threading.Event()
 
         def hold(*_):

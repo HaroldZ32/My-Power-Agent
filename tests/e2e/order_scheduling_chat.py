@@ -445,7 +445,10 @@ def registration_and_cancellation(truth, home):
                 o["id"] == ids["r1"] and o["state"] == "WAITING" for o in b["orders"]))
 
         compare("initial")
+        # The change has no write paths yet. The independent control must
+        # preserve the same read-only planning phase after publication.
         create = dict(action="create", outcome="Check login", scope="form", draft=True, dispatch_intent="draft",
+                      planning=True, work_kind="change",
                       acceptance="list failures\nVerification · 验证  empty user", write_paths=[])
         if home:
             step, result = reviewed(
@@ -683,8 +686,14 @@ def exercise(truth, home):
 
                     if tty:
                         if direct:
-                            say(tty, prompt)
-                            plan = dispatched(lab, prompt, "chat_order", args["action"])
+                            # The model's project argument cannot substitute for
+                            # the user's selection when two projects are present.
+                            addressed = prompt
+                            if mode in ("move_sub1", "reassign_sub1", "create_sub2"):
+                                check_rejections(lab, stack, api, tty, propose, before)
+                                addressed = f"在 {project} 工程，{prompt}"
+                            say(tty, addressed)
+                            plan = dispatched(lab, addressed, "chat_order", args["action"])
                             assert plan["effect"]["target"]["version"] == before[project]["version"]
                             assert not plan["effect"].get("personnel_changes")
                         else:
@@ -778,7 +787,7 @@ def exercise(truth, home):
                 )
                 assert s1_appr["approval"] is False and s1_appr["hold"] is False
 
-                # 5. O05 move with concurrent queue-order drift before approval -> replaced -> approve replacement!
+                # 5. O05 move after concurrent queue-order drift, with and without a named project.
                 approve_plan(
                     "move_sub1",
                     "把 SUB-LIVE-01 调到队列第 1 位",
@@ -789,7 +798,7 @@ def exercise(truth, home):
                 assert lab.board("alpha")["orders"][0]["id"] == obs["s1"]
                 lab.write("alpha", action="move", id=obs["r2"], position=3)
 
-                # 6. O18 revise + reassign (first refuse reassign -> owner stays 8602, then approve -> 8603)
+                # 6. O18 revise + reassign. Only the addressed dispatch moves 8602 to 8603.
                 approve_plan(
                     "revise_sub1",
                     "修改 SUB-LIVE-01 的验收条件为 unit+e2e",
