@@ -1041,6 +1041,71 @@ mod promotion {
     }
 
     #[test]
+    fn v15_submitted_integration_survives_post_work_reopen_and_close() {
+        let p = TestProject::new();
+        // Stop new claims at the final review so the test controller can
+        // reopen the meeting without an outstanding participant Run.
+        let script = VERIFY.replace(
+            r#"            return dict(action="submit",actions=actions,integration_id=g["id"],"#,
+            r#"            import time
+            marker=Path(__file__).with_name("in-review")
+            marker.touch()
+            deadline=time.monotonic()+15
+            while marker.exists():
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            return dict(action="submit",actions=actions,integration_id=g["id"],
+                meeting=dict(topic="t",question="q",options=["a","b"],impact="i"),"#,
+        );
+        p.assignment(&script);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        let id = p.board()["orders"][0]["id"].clone();
+        p.write(json!({"action":"revise","id":id,"outcome":"a","acceptance":"verified","meeting_when":"after_work"}));
+        p.write(json!({"action":"automatic","on":true}));
+        let marker = p.ws.root.join("stub-bin/in-review");
+        p.until(|_| marker.exists());
+        p.write(json!({"action":"automatic","on":false}));
+        fs::remove_file(marker).unwrap();
+        let start = submitted(&p, 0);
+        let order = &start["orders"][0];
+        let proof = &order["integration"]["verification"];
+        assert!(order["delivery_run"].is_string());
+        assert_eq!(order["handover"]["progress"], "tested");
+        assert_eq!(proof["passed"], true);
+        assert_eq!(order["integration"]["submission_version"], order["version"]);
+        reject(&p, &approve(&start, 0));
+        let old = p.work(
+            json!({"action":"meeting.get","expected_instance":start["instance"],
+            "meeting_id":order["meeting_waits"][0]}),
+        );
+        let opened = p.work(json!({"action":"meeting.reopen","expected_instance":start["instance"],
+            "meeting_id":old["meeting_id"],"meeting_revision":old["revision"],"request_id":"reopen"}));
+        assert_ne!(opened["meeting_id"], old["meeting_id"]);
+        let middle = p.board();
+        let held = &middle["orders"][0];
+        assert_eq!(held["integration"]["submission_version"], held["version"]);
+        assert_eq!(held["meeting_waits"], json!([opened["meeting_id"]]));
+        let closed = p.work(json!({"action":"meeting.takeover","expected_instance":start["instance"],
+            "meeting_id":opened["meeting_id"],"meeting_revision":opened["revision"],"request_id":"close",
+            "basis":"b","conclusion":"c","conditions":"d"}));
+        assert_eq!(closed["phase"], "CLOSED");
+        p.write(json!({"action":"automatic","on":true}));
+        let ready = p.board();
+        let final_order = &ready["orders"][0];
+        assert_eq!(
+            final_order["integration"]["submission_version"],
+            final_order["version"]
+        );
+        assert_eq!(final_order["integration"]["verification"], *proof);
+        let receipt = p.work(approve(&ready, 0));
+        assert_eq!(receipt["delivery_run"], order["delivery_run"]);
+        assert_eq!(receipt["verification"], *proof);
+        assert_eq!(receipt["revision"], 2);
+    }
+
+    #[test]
     fn status_guides_snapshot_goals_to_integration_review() {
         let p = TestProject::new();
         p.assignment(VERIFY);

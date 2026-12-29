@@ -161,13 +161,7 @@ fn validate(
     db.execute_batch("SAVEPOINT interactive_preview")?;
     let checked = preview
         .complete(db, p, &o.owner, &o.id, Completion::Preflight(run), reply)
-        .and_then(|()| {
-            if preview.orders[idx].meeting_waits.is_empty() {
-                knowledge::capture(db, p, &mut preview.orders[idx], run, reply)
-            } else {
-                Ok(())
-            }
-        });
+        .and_then(|()| knowledge::capture(db, p, &mut preview.orders[idx], run, reply));
     db.execute_batch("ROLLBACK TO interactive_preview; RELEASE interactive_preview")?;
     checked
 }

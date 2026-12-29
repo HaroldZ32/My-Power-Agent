@@ -45,6 +45,11 @@ fn recipient(db: &Connection, b: &Board) -> Result<Value> {
 fn validate(db: &Connection, service: &Service, plan: &Value, b: &Board) -> Result<()> {
     service.authorize(plan)?;
     conversation::check_origin(db, plan)?;
+    // Device send never granted the dispatcher a model turn. Preserve
+    // previous receipts but never start an old handoff on recovery.
+    if conversation::device_origin(db, field(plan, "operation_id")?)?.is_some() {
+        return invalid("conversation_action_denied");
+    }
     let project = field(plan, "project")?;
     let uid = field(plan, "instance")?;
     let m = director::appointment(db)?;
@@ -290,7 +295,7 @@ pub(super) fn interrupted(tx: &Transaction<'_>) -> Result<()> {
 pub(super) fn resume(tx: &Transaction<'_>, service: &Service) -> Result<Value> {
     let mut jobs = vec![];
     if service.policy.manager.is_some() {
-        for mut plan in plans(tx,"SELECT body FROM secretary_requests WHERE body->>'$.status'='waiting' AND body->>'$.reason'='manager_service' AND body->>'$._manager.wake'=1 ORDER BY rowid")? {
+        for mut plan in plans(tx,"SELECT body FROM secretary_requests WHERE body->>'$.status'='waiting' AND body->>'$.reason'='manager_service' AND body->>'$._manager.wake'=1 AND input->>'$._device' IS NULL ORDER BY rowid")? {
             plan["_manager"].as_object_mut().unwrap().remove("wake");
             plan["status"]=json!("running");
             plan.as_object_mut().unwrap().remove("reason");

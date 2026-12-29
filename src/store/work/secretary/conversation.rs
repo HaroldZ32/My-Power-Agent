@@ -1,6 +1,7 @@
 //! Authentication and projection for the shared conversation. Plaintext
 //! device secrets are returned once, never stored in a message or receipt.
 use super::*;
+mod actions;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "conversation_devices")? {
@@ -206,7 +207,7 @@ impl Device {
     }
 
     fn authorize(&self, tx: &Transaction<'_>, req: &mut Value) -> Result<()> {
-        let project = field(req, "project")?;
+        field(req, "project")?;
         match field(req, "action")? {
             "capabilities" | "messages" | "matters" | "receipt" | "subscriptions" | "context"
             | "stream_delta" => {}
@@ -232,33 +233,13 @@ impl Device {
                     self.require("model")?;
                 }
             }
-            "send" => {
-                if req["use_host"] == true {
-                    return deny();
-                }
-                let names = Store::query_all_projects(tx)?
-                    .into_iter()
-                    .map(|p| p.name)
-                    .chain(Service::load(tx)?.policy.roots.into_keys())
-                    .collect();
-                let intent = intent::parse(req, &names);
-                if intent.takeover || intent.project.as_deref() != Some(project) {
-                    return deny();
-                }
-                if intent.follow_up.is_some() {
-                    self.require("track")?;
-                }
-                let verb = intent.operation["action"].as_str().unwrap_or("");
-                match verb {
-                    "query" => {}
-                    "" => self.require("chat")?,
-                    _ => self.require(verb)?,
-                }
-            }
             "confirm" | "advance" => {
                 let plan = read_plan(tx, req)
                     .map_err(|_| Error::Request("conversation_action_denied".into()))?;
-                if plan["instance"] != self.instance || plan["personnel_changes"].is_array() {
+                if plan["instance"] != self.instance
+                    || plan["personnel_changes"].is_array()
+                    || plan["dispatch_protocol"] == 2
+                {
                     return deny();
                 }
                 let next = &plan["pending"][0]["action"];
@@ -298,17 +279,65 @@ impl Device {
         }
         if let Some(id) = req["request_id"].as_str() {
             validate_request_id(id)?;
-            req["request_id"] = json!(format!(
-                "device-{}",
-                sha256_hex(&json!([self.id, id]).to_string())
-            ));
+            req["request_id"] = json!(request_key(Some(self), id));
         }
         req["_device"] = json!(self.id);
         Ok(())
     }
 }
 
-fn device_origin(db: &Connection, op: &str) -> Result<Option<String>> {
+fn request_key(device: Option<&Device>, id: &str) -> String {
+    match device {
+        Some(d) => format!("device-{}", sha256_hex(&json!([d.id, id]).to_string())),
+        None => id.to_owned(),
+    }
+}
+
+/// Older clients may still be waiting for the acknowledgment of a send.
+/// A receipt lookup must never reactivate its saved steps or a hosted turn.
+fn legacy_receipt(
+    tx: &Transaction<'_>,
+    mut req: Value,
+    device: Option<&Device>,
+) -> Result<ControlOutcome> {
+    let key = field(&req, "request_id")?.to_owned();
+    validate_request_id(&key)?;
+    let internal = request_key(device, &key);
+    let Some((mut input, body)) = lookup(tx, &internal)? else {
+        return invalid("structured_action_required");
+    };
+    if input["action"] != "send"
+        || input["_device"].as_str() != device.map(|d| d.id.as_str())
+        || device.is_some_and(|d| body["instance"] != d.instance)
+        || req
+            .get("expected_instance")
+            .is_some_and(|uid| *uid != body["instance"])
+    {
+        return deny();
+    }
+    if req["action"] == "preview" {
+        req["action"] = json!("send");
+        req["use_host"] = json!(false);
+        input.as_object_mut().unwrap().remove("review_id");
+    }
+    req.as_object_mut().unwrap().remove("expected_instance");
+    req.as_object_mut()
+        .unwrap()
+        .remove("expected_policy_version");
+    req["request_id"] = json!(internal);
+    if let Some(d) = device {
+        req["_device"] = json!(d.id);
+    }
+    check_request_match(&input, &req)?;
+    let mut result = public(body);
+    if device.is_some() {
+        project_result(&mut result);
+    }
+    result["request_id"] = json!(key);
+    Ok(ControlOutcome::plain(result))
+}
+
+pub(super) fn device_origin(db: &Connection, op: &str) -> Result<Option<String>> {
     Ok(db.query_row(
         "SELECT json_extract(input,'$._device') FROM secretary_requests WHERE op=?",
         [op],
@@ -391,20 +420,22 @@ impl Store {
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
             .transpose()?;
-        if matches!(
-            req["action"].as_str(),
-            Some("preview" | "progress" | "private")
-        ) || req.get("review_id").is_some() && req["action"] == "send"
-        {
-            if device.is_some() {
-                return deny();
+        match req["action"].as_str() {
+            Some("work.preview" | "work.submit") => {
+                let out = actions::request(&tx, req, device.as_ref())?;
+                tx.commit()?;
+                return Ok(out);
             }
-            if !req["expected_instance"].is_string()
-                || (matches!(req["action"].as_str(), Some("preview" | "send"))
-                    && !req["expected_policy_version"].is_u64())
-            {
-                return invalid("missing_action_scope");
+            Some("send" | "preview") => return legacy_receipt(&tx, req, device.as_ref()),
+            Some("progress" | "private") => {
+                if device.is_some() {
+                    return deny();
+                }
+                if !req["expected_instance"].is_string() {
+                    return invalid("missing_action_scope");
+                }
             }
+            _ => {}
         }
         if req["action"]
             .as_str()
@@ -454,7 +485,6 @@ impl Store {
             return Ok(out);
         }
         let uid = match &project {
-            Some(_) if action == "send" && device.is_none() && req["reply_to"].is_null() => None,
             Some(p) => Some(resolve(&tx, p)?),
             None => None,
         };
@@ -529,6 +559,7 @@ impl Store {
                 };
                 let mut names = vec![
                     "conversation.v1",
+                    crate::store::action::api::CAPABILITY,
                     "conversation.sse.v1",
                     "secretary.continuity.v1",
                     "secretary.followups.v1",
@@ -573,7 +604,7 @@ impl Store {
                 }
                 ControlOutcome::plain(
                     json!({"capabilities":names,"project":project,"instance":uid,
-                    "permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":confirm}),
+                    "policy_version":Service::load(&tx)?.version,"permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":confirm}),
                 )
             }
             "private" => {
@@ -583,25 +614,6 @@ impl Store {
                 Self::secretary_tx(&tx, &req)?
             }
             "progress" => ControlOutcome::plain(cards::progress(&tx, field(&req, "project")?, "")?),
-            "preview" => {
-                let service = Service::load(&tx)?;
-                let result = match service.prepare(&tx, &req) {
-                    Ok(mut plan) if plan["pending"].is_array() => {
-                        cards::review(&tx, &req, &mut plan)?
-                    }
-                    Ok(view) => view,
-                    Err(err)
-                        if matches!(
-                            err.code(),
-                            "secretary_authority_changed" | "secretary_action_not_granted"
-                        ) =>
-                    {
-                        json!({"project":req["project"],"status":"needs_access","reason":err.code(),"summary":"请先核对本项目的秘书权限。原任务保留在输入框。"})
-                    }
-                    Err(err) => return Err(err),
-                };
-                ControlOutcome::plain(result)
-            }
             "messages" => {
                 req["_delivery_read"] = json!(device
                     .as_ref()
@@ -629,6 +641,15 @@ impl Store {
                     tx.commit()?;
                     return Ok(ControlOutcome::plain(plan));
                 };
+                if plan["dispatch_protocol"] == 2 {
+                    if action != "receipt"
+                        || plan["instance"].as_str() != uid.as_deref()
+                        || input["_device"].as_str() != device.as_ref().map(|d| d.id.as_str())
+                    {
+                        return deny();
+                    }
+                    return Ok(ControlOutcome::plain(plan["receipt"].clone()));
+                }
                 if action == "recover_dialogue"
                     && (input["action"] != "chat" || input["_device"].is_string())
                 {
@@ -667,7 +688,7 @@ impl Store {
                 visible &= plan["authority_version"] == Service::load(&tx)?.version;
                 ControlOutcome::plain(json!({"visible":visible}))
             }
-            "send" | "chat" | "confirm" | "advance" | "matters" | "track" | "revise" | "cancel"
+            "chat" | "confirm" | "advance" | "matters" | "track" | "revise" | "cancel"
             | "finish" | "subscribe" | "subscriptions" | "context" => {
                 let origin = device
                     .as_ref()
@@ -680,7 +701,7 @@ impl Store {
         if let Some(d) = &device {
             if matches!(
                 action.as_str(),
-                "send" | "chat" | "confirm" | "track" | "revise" | "finish" | "cancel" | "advance"
+                "chat" | "confirm" | "track" | "revise" | "finish" | "cancel" | "advance"
             ) && out.value["instance"] != d.instance
             {
                 return deny();

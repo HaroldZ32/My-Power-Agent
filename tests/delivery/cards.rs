@@ -28,6 +28,25 @@ pub(super) async fn pair(
     )
 }
 
+pub(super) async fn progress(p: &TestProject, c: &AdminClient) -> Value {
+    use agent_channel::{admin_client::ProjectAction, store::action::api::Operation};
+    let cap = json!({"action":"capabilities","project":"snap"});
+    let previous = c.conversation(cap.clone()).await.unwrap();
+    admin(p)
+        .secretary(
+            json!({"action":"access","version":previous["policy_version"],
+        "project":"snap","instance":previous["instance"],"enabled":true}),
+        )
+        .await
+        .unwrap();
+    let current = c.conversation(cap).await.unwrap();
+    let query = ProjectAction::from_capabilities(&current, "probe".to_owned(), Operation::Query {})
+        .unwrap();
+    let result = c.work_submit(&query, None, None).await.unwrap();
+    assert_eq!(result, c.work_submit(&query, None, None).await.unwrap());
+    result
+}
+
 pub(super) async fn messages(c: &AdminClient) -> Value {
     c.conversation(json!({"action":"messages","project":"snap","after":0}))
         .await
@@ -172,13 +191,10 @@ async fn delivery_cards_require_fresh_and_separate_device_permissions() {
         .as_array()
         .unwrap()
         .is_empty());
-    let probe = ordinary
-        .conversation(
-            json!({"action":"send","project":"snap","request_id":"probe","text":"进度怎么样？"}),
-        )
-        .await
-        .unwrap();
-    assert!(probe["board"].get("deliveries").is_none());
+    let probe = progress(&p, &ordinary).await;
+    assert!(probe["orders"].is_array());
+    assert!(probe.get("deliveries").is_none());
+    assert!(!probe.to_string().contains("private-target"));
     denied(&ordinary, preview(&order), "403").await;
     let card = messages(&local).await["messages"][0].clone();
     let cursor = &card["message_id"];

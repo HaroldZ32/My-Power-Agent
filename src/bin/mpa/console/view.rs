@@ -944,7 +944,7 @@ impl App {
             Dialog::Pick(ops, _) if related => (ops.len().min(5) as u16 * 2 + 4).max(7),
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 4).max(7),
             Dialog::Write(..) => 8,
-            Dialog::Targets(_) | Dialog::Meeting(_) => 10,
+            Dialog::Action(_) | Dialog::Targets(_) | Dialog::Meeting(_) => 10,
             Dialog::Receipt(_)
             | Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), _) => 42,
             _ if extended => 30,
@@ -965,6 +965,7 @@ impl App {
         );
         let title = match dialog {
             Dialog::Write(op, _) | Dialog::Confirm(op, _) => op.label(),
+            Dialog::Action(_) => tr("Project action", "项目操作"),
             Dialog::Meeting(_) => tr("Requirement meeting", "需求会议"),
             Dialog::Targets(_) => tr("Set destinations", "补充交付目标"),
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
@@ -1044,8 +1045,14 @@ impl App {
                     "↑↓ 选择   Enter 下一步   Esc 取消",
                 )
             }
-            Dialog::Write(..) | Dialog::Targets(_) | Dialog::Meeting(_) => {
+            Dialog::Write(..) | Dialog::Action(_) | Dialog::Targets(_) | Dialog::Meeting(_) => {
                 let (label, editor, lines, hint) = match dialog {
+                    Dialog::Action(form) => (
+                        form.prompt(),
+                        form.editor(),
+                        5,
+                        tr("Enter Next ↑ Back Esc Quit", "Enter 继续 ↑ 返回 Esc 取消"),
+                    ),
                     Dialog::Meeting(form) => (
                         form.prompt(),
                         form.editor(),
@@ -1138,7 +1145,8 @@ impl App {
                     )
                 } else if matches!(
                     op,
-                    Op::ApplyProposal
+                    Op::SubmitAction
+                        | Op::ApplyProposal
                         | Op::Coordinate
                         | Op::BriefingApply
                         | Op::Interpret(_)
@@ -1218,7 +1226,7 @@ impl App {
             match dialog {
                 Dialog::Confirm(..) => tr("↑↓ Read  Y Yes  Esc No", "↑↓ 阅读 Y 确认 Esc 取消"),
                 Dialog::Pick(..) => tr("↑↓ Pick  Enter  Esc Back", "↑↓ 选择 Enter Esc 取消"),
-                Dialog::Meeting(..) | Dialog::Targets(..) => {
+                Dialog::Action(..) | Dialog::Meeting(..) | Dialog::Targets(..) => {
                     tr("Enter Next ↑ Back Esc", "Enter 继续 ↑ 返回 Esc")
                 }
                 Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),

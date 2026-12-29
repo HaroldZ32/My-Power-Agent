@@ -39,19 +39,20 @@ def review_devices():
             second = pair("second", "create")
             for source, other in [(None, reviewer), (first, second)]:
                 before = lab.board()
-                request = dict(action="send", project="a", text="给 a 下单，修复导出，先给我审核，批准后再办。",
-                               request_id=nonce())
+                request = dict(action="work.preview", project="a", requires="conversation.actions.v2",
+                               expected_instance=before["instance"], expected_policy_version=1,
+                               operation=dict(kind="create", work_kind="read_only", dispatch="hold",
+                                              review="before_dispatch", outcome=nonce()), request_id=nonce())
                 pending = lab.request("conversation", request, token=source)
-                assert pending["status"] == "confirm"
-                confirm = dict(action="confirm", project="a", operation_id=pending["operation_id"],
-                               version=pending["version"], approve=True)
-                lab.request("conversation", confirm, token=other, code=403)
-                assert records(lab, """SELECT body->>'status',body->>'decision'
-                               FROM secretary_requests WHERE op=?""", pending["operation_id"]) == [("confirm", None)]
+                assert pending["status"] == "review" and pending["requires_confirm"]
+                confirm = dict(request, action="work.submit", operation_id=pending["operation_id"],
+                               revision=pending["revision"], review_id=pending["review_id"], approve=True)
+                lab.request("conversation", confirm, token=other, code=403 if source is None else 409)
+                assert not records(lab, "SELECT op FROM secretary_requests WHERE op=?", pending["operation_id"])
                 assert lab.request("conversation", request, token=source) == pending and lab.board() == before
                 receipt = lab.request("conversation", confirm, token=source)
                 assert receipt["status"] == "done" and lab.request("conversation", confirm, token=source) == receipt
-                lab.request("conversation", confirm, token=other, code=403)
+                lab.request("conversation", confirm, token=other, code=403 if source is None else 409)
                 orders = lab.board()["orders"]
                 assert orders[-1]["id"] == receipt["order_id"] and len(orders) == len(before["orders"]) + 1
             print("V03 device denial kept both reviews pending for the original caller", flush=True)
@@ -96,19 +97,21 @@ def requested_review():
         assert done["status"] == "done" and lab.api("secretary", **decision) == done
         assert d.trace.accepted == calls + 1 and len(lab.board()["orders"]) == 1
 
-        # The local operator confirms the exact preview by its digest.
-        # Replaying that decision must not require another confirmation.
-        draft = dict(action="preview", project="a", request_id=nonce(), text=text,
+        # The no-model path cannot launch an appointed dispatcher.
+        draft = dict(action="work.preview", project="a", request_id=nonce(), requires="conversation.actions.v2",
+                     operation=dict(kind="create", review="before_dispatch", work_kind="read_only", outcome=nonce()),
                      expected_instance=before["instance"], expected_policy_version=policy["version"])
         view = lab.api("conversation", **draft)
         assert view["status"] == "review" and d.trace.accepted == calls + 1
-        send = dict(draft, action="send", review_id=view["review_id"])
+        send = dict(draft, action="work.submit", operation_id=view["operation_id"], revision=view["revision"],
+                    review_id=view["review_id"], approve=True)
         receipt = lab.api("conversation", **send)
-        assert receipt["status"] == "done" and lab.api("conversation", **send)["order_id"] == receipt["order_id"]
-        assert [o["id"] for o in lab.board()["orders"]] == [done["order_id"], receipt["order_id"]]
-        assert d.trace.accepted == calls + 2
+        assert receipt["status"] == "waiting" and lab.api("conversation", **send) == receipt
+        assert receipt["blocked"] == "manager_authorization_required"
+        assert [o["id"] for o in lab.board()["orders"]] == [done["order_id"]]
+        assert d.trace.accepted == calls + 1
         print("AUTONOMY " + json.dumps(dict(user_actions=10, model_requests=d.trace.posts + d.api.posts,
-              dispatches=d.trace.accepted, approvals=2, roots=2, runs=0)), flush=True)
+              dispatches=d.trace.accepted, approvals=2, roots=1, runs=0)), flush=True)
 
 
 def intake_reuse():

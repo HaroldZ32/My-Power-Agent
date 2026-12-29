@@ -166,8 +166,9 @@ impl Meeting {
         db: &Connection,
         b: &mut Board,
         r: &Value,
-        run: &str,
+        mut source: Value,
     ) -> Result<()> {
+        source["review"] = r.clone();
         if self.draft.is_none() || self.phase != Review {
             return conflict("meeting_not_reviewable");
         }
@@ -187,7 +188,7 @@ impl Meeting {
                 let text = label(r, "question", 2048)?;
                 label(r, "impact", 1536)?;
                 let target = field(r, "agent")?.to_owned();
-                self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
+                self.event(db, self.chair(), "review", &source)?;
                 self.next_round(db, text, Some(target), sources)
             }
             "ask" => {
@@ -200,7 +201,7 @@ impl Meeting {
                 }
 
                 self.review = Some(r.clone());
-                self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
+                self.event(db, self.chair(), "review", &source)?;
                 // One current question per meeting. The Leader may refine an
                 // unanswered question, never undo a decision already issued.
                 if self.question.decision.is_some() {
@@ -254,7 +255,7 @@ impl Meeting {
                         return invalid("meeting_alternatives_required");
                     }
                     self.review = Some(r.clone());
-                    self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
+                    self.event(db, self.chair(), "review", &source)?;
                     if r["kind"] == "goal_change" {
                         self.question.legacy_review = false;
                     }
@@ -271,7 +272,7 @@ impl Meeting {
                         return invalid("meeting_decision_not_cited");
                     }
                 }
-                self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
+                self.event(db, self.chair(), "review", &source)?;
                 self.review = Some(r.clone());
                 self.close(db, b, self.chair_role(), r)
             }
@@ -360,7 +361,7 @@ impl Meeting {
             shared["requirement_revision"] = input["revision"].clone();
             o.decisions.push(shared);
             o.meeting_first = false;
-            o.version += 1;
+            self.advance_target(db, b, index)?;
         }
         self.phase = Closed;
         self.stopped = None;

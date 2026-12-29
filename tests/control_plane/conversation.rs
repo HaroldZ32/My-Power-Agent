@@ -70,6 +70,36 @@ async fn record(
         .unwrap()
 }
 
+// Simulate pre-upgrade decisions without asking the current server to
+// derive a business operation from prose.
+fn legacy_pending(ws: &TempWorkspace, project: &str, key: &str, agent: Option<&str>) -> Value {
+    use rusqlite::{params, Connection};
+    let db = Connection::open(ws.state_dir().join("mailbox.sqlite3")).unwrap();
+    let (uid,version,board)=db.query_row("SELECT uid,version,coalesce((SELECT body->>'version' FROM work_boards WHERE project=?1),0) FROM project_instances,secretary_service WHERE project=?1",[project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap();
+    let mut plan = json!({"project":project,"instance":uid,"version":version,"expected_version":board,"status":"confirm",
+        "operation_id":key,"request_id":key,"steps":[],"pending":[{"action":"automatic","on":true,"idempotency_key":key}]});
+    if let Some(id) = agent {
+        let identity: String = db
+            .query_row(
+                "SELECT identity FROM person_profiles WHERE agent=?",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        plan["pending"][0] = json!({"action":"team","idempotency_key":key});
+        plan["personnel_changes"] = json!([{"project":project,"id":id,"agent":id,"from":null,"to":"leader","before":null,
+            "after":{"id":id,"identity":identity,"role":"leader"}}]);
+    }
+    let input =
+        json!({"action":"send","request_id":key,"project":project,"use_host":false,"text":key});
+    db.execute(
+        "INSERT INTO secretary_requests VALUES(?1,?1,?2,?3,0)",
+        params![key, input.to_string(), plan.to_string()],
+    )
+    .unwrap();
+    plan
+}
+
 fn appointment_confirmation(project: &str, pending: &Value) -> Value {
     assert_eq!(pending["status"], "confirm");
     assert_eq!(pending["personnel_changes"][0]["to"], "leader");
@@ -140,8 +170,6 @@ async fn two_transports_share_history_decisions_and_revocation() {
     for req in [
         json!({"action":"messages"}),
         json!({"action":"messages","project":"other"}),
-        json!({"action":"send","project":"app","text":"other 进度","request_id":"impersonate"}),
-        json!({"action":"send","project":"app","text":"接管 app","request_id":"take"}),
         json!({"action":"devices","project":"app"}),
         json!({"action":"chat","project":"app","text":"run","use_host":true,"request_id":"ask"}),
     ] {
@@ -166,22 +194,40 @@ async fn two_transports_share_history_decisions_and_revocation() {
         .await
         .unwrap();
     assert!(!cx.to_string().contains("local-only"));
-    let team = local
+    for action in ["send", "preview"] {
+        let err = phone
+            .conversation(
+                json!({"action":action,"project":"app","request_id":"take","text":"opaque"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("structured_action_required"), "{err}");
+    }
+    let message = local
         .conversation(
-            json!({"action":"send","project":"app","text":"接管 app","request_id":"take"}),
+            json!({"action":"chat","project":"app","request_id":"message","text":"opaque"}),
         )
         .await
         .unwrap();
+    let team = legacy_pending(&ws, "app", "take", Some("11"));
     let appointment = appointment_confirmation("app", &team);
     assert!(phone.conversation(appointment.clone()).await.is_err());
     let hired = approve_appointment(&local, "app", &team).await;
     assert_eq!(hired["operation_id"], team["operation_id"]);
     assert!(phone.conversation(appointment).await.is_err());
-    assert_eq!(team["message_id"], team["cursor"]);
+    assert_eq!(message["message_id"], message["cursor"]);
     let one = record(&mut stream).await.unwrap();
     assert_eq!(one.kind, "user");
-    assert_eq!(one.seq, team["message_id"].as_u64().unwrap());
-    assert_eq!(record(&mut terminal).await.unwrap().payload, one.payload);
+    assert_eq!(one.seq, message["message_id"].as_u64().unwrap());
+    let mut local_message = record(&mut terminal).await.unwrap().payload;
+    assert_eq!(
+        local_message["body"]
+            .as_object_mut()
+            .unwrap()
+            .remove("_shared"),
+        Some(json!(true))
+    );
+    assert_eq!(local_message, one.payload);
     drop(stream);
     drop(terminal);
     let replay = json!({"action":"messages","project":"app","after":one.seq});
@@ -209,7 +255,7 @@ async fn two_transports_share_history_decisions_and_revocation() {
         .await
         .unwrap();
     assert_eq!(quote["quoted"]["message_id"], one.seq);
-    assert_eq!(quote["quoted"]["text"], "接管 app");
+    assert_eq!(quote["quoted"]["text"], "opaque");
     assert!(quote.to_string().len() <= 2048);
     assert!(phone
         .conversation(json!({"action":"context","project":"app",
@@ -222,7 +268,7 @@ async fn two_transports_share_history_decisions_and_revocation() {
         .await
         .unwrap_err();
     assert!(bad.contains("409"));
-    let ask=local.conversation(json!({"action":"send","request_id":"schedule","project":"app","text":"开启 app 自动执行"})).await.unwrap();
+    let ask = legacy_pending(&ws, "app", "schedule", None);
     let mut confirm = json!({"action":"confirm","project":"app","approve":true,"operation_id":ask["operation_id"],"version":ask["version"]});
     assert!(guest.conversation(confirm.clone()).await.is_err());
     let wrong = json!({"action":"confirm","project":"other","approve":true,"operation_id":ask["operation_id"],"version":ask["version"]});
@@ -262,9 +308,7 @@ async fn two_transports_share_history_decisions_and_revocation() {
         .await
         .unwrap();
     let q = local
-        .conversation(
-            json!({"action":"send","request_id":"same","project":"app","text":"app 进度"}),
-        )
+        .conversation(json!({"action":"chat","request_id":"same","project":"app","text":"opaque"}))
         .await
         .unwrap();
     assert_ne!(q["operation_id"], confirmed["operation_id"]);
@@ -272,7 +316,7 @@ async fn two_transports_share_history_decisions_and_revocation() {
         record(&mut stream).await.unwrap().seq,
         q["message_id"].as_u64().unwrap()
     );
-    assert_eq!(record(&mut stream).await.unwrap().kind, "receipt");
+    assert_eq!(record(&mut stream).await.unwrap().kind, "reply");
     local
         .conversation(json!({"action":"unpair","project":"app","device_id":pair["device_id"]}))
         .await
@@ -339,17 +383,15 @@ async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
         .secretary(json!({"action":"configure","version":0,"policy":policy}))
         .await
         .unwrap();
-    let proposed = local
-        .conversation(json!({"action":"send","project":"p","text":"接管 p","request_id":"setup"}))
-        .await
-        .unwrap();
+    let proposed = legacy_pending(&ws, "p", "setup", Some("15"));
     approve_appointment(&local, "p", &proposed).await;
     let pair = |label: &str| {
         local.conversation(json!({"action":"pair","project":"p","label":label,"permissions":["read","create","automatic"]}))
     };
     let first = device(&daemon, &pair("first").await.unwrap());
     let second = device(&daemon, &pair("second").await.unwrap());
-    let write = json!({"action":"send","project":"p","request_id":"write","text":"交办 回归测试"});
+    let write = json!({"action":"work.submit","requires":"conversation.actions.v2","project":"p","expected_instance":proposed["instance"],
+        "expected_policy_version":proposed["version"],"request_id":"write","operation":{"kind":"create","work_kind":"read_only","dispatch":"hold","outcome":"a"}});
     let result = first.conversation(write.clone()).await.unwrap();
     assert_eq!(result["status"], "done");
     assert_eq!(first.conversation(write.clone()).await.unwrap(), result);
@@ -357,7 +399,7 @@ async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
     assert_eq!(first.conversation(receipt.clone()).await.unwrap(), result);
     assert!(second.conversation(receipt).await.is_err());
     let mut changed = write.clone();
-    changed["text"] = json!("交办 补文档");
+    changed["operation"]["outcome"] = json!("b");
     assert!(first
         .conversation(changed.clone())
         .await
@@ -367,7 +409,7 @@ async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
     assert_ne!(result["operation_id"], other["operation_id"]);
     assert!(first
         .conversation(
-            json!({"action":"send","project":"p","text":"开启自动执行","request_id":"auto"})
+            json!({"action":"work.preview","requires":"conversation.actions.v2","project":"p","expected_instance":proposed["instance"],"expected_policy_version":proposed["version"],"operation":{"kind":"automatic","expected_version":3,"on":true},"request_id":"auto"})
         )
         .await
         .is_err());
@@ -460,7 +502,7 @@ async fn console_settings_are_versioned_local_and_bound_to_the_reviewed_project(
 }
 
 #[tokio::test]
-async fn secretary_followup_device_needs_both_create_and_track() {
+async fn v26_create_and_track_use_independent_grants() {
     let ws = TempWorkspace::new("sf-device");
     let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
     let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
@@ -475,14 +517,11 @@ async fn secretary_followup_device_needs_both_create_and_track() {
         .secretary(json!({"action":"configure","version":0,"policy":policy}))
         .await
         .unwrap();
-    let proposed = local
-        .conversation(
-            json!({"action":"send","project":"app","request_id":"setup","text":"接管 app"}),
-        )
-        .await
-        .unwrap();
+    let proposed = legacy_pending(&ws, "app", "setup", Some("73121"));
     approve_appointment(&local, "app", &proposed).await;
-    let req = json!({"action":"send","project":"app","request_id":"remote","text":"交办 补回归测试。明天早上告诉我进度。"});
+    let req = json!({"action":"work.submit","project":"app","expected_instance":proposed["instance"],
+        "expected_policy_version":proposed["version"],"requires":"conversation.actions.v2","operation":{"kind":"create",
+            "dispatch":"register","work_kind":"read_only","outcome":"a"},"request_id":"remote"});
     for (name, permissions) in [
         ("create", vec!["read", "create"]),
         ("track", vec!["read", "track"]),
@@ -495,14 +534,23 @@ async fn secretary_followup_device_needs_both_create_and_track() {
             .await
             .unwrap();
         let remote = device(&daemon, &pair);
+        let mut attached = req.clone();
+        attached["operation"]["follow_up"] = json!({"due_ms":1});
+        assert!(remote.conversation(attached).await.is_err());
+        let tracked = remote
+            .conversation(
+                json!({"action":"track","project":"app","request_id":"separate","text":"opaque"}),
+            )
+            .await;
+        assert_eq!(tracked.is_ok(), name != "create");
         let result = remote.conversation(req.clone()).await;
-        if name != "both" {
-            assert!(result.is_err(), "{name}");
+        if name == "track" {
+            assert!(result.is_err());
             continue;
         }
         let done = result.unwrap();
         assert_eq!(done["status"], "done");
-        assert!(done["follow_up"]["due_ms"].is_number());
+        assert!(done["follow_up"].is_null());
         assert_eq!(remote.conversation(req.clone()).await.unwrap(), done);
         let caps = remote
             .conversation(json!({"action":"capabilities","project":"app"}))
@@ -520,7 +568,7 @@ async fn secretary_followup_device_needs_both_create_and_track() {
         assert!(remote.conversation(req.clone()).await.is_err());
     }
     let b = local.work("app", json!({"action":"list"})).await.unwrap();
-    assert_eq!(b["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(b["orders"].as_array().unwrap().len(), 2);
     assert_eq!(b["automatic"], false);
 }
 
@@ -744,7 +792,7 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
 }
 
 #[tokio::test]
-async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_writers() {
+async fn v26_reviewed_actions_bind_the_original_operation_and_device() {
     let ws = TempWorkspace::new("reviewed");
     let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
     let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
@@ -780,7 +828,7 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
             .unwrap();
     }
     let grant=local.secretary(json!({"action":"access","project":"app","version":0,"instance":caps["instance"],"enabled":true})).await.unwrap();
-    let mut req = json!({"action":"preview","project":"app","request_id":"review","text":"补上登录测试",
+    let mut req = json!({"action":"work.preview","requires":"conversation.actions.v2","project":"app","request_id":"review","operation":{"kind":"create","work_kind":"read_only","outcome":"opaque","review":"before_dispatch"},
         "expected_instance":caps["instance"],"expected_policy_version":grant["version"]});
     let before = local
         .conversation(json!({"action":"messages","project":"app"}))
@@ -794,7 +842,7 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
         .as_array()
         .unwrap()
         .contains(&json!("secretary.cards.v1")));
-    assert!(remote.conversation(req.clone()).await.is_err());
+    assert!(remote.conversation(req.clone()).await.is_ok());
     let view = local.conversation(req.clone()).await.unwrap();
     assert_eq!(view["status"], "review", "{view}");
     assert_eq!(view["card"]["may_start"], false);
@@ -807,24 +855,43 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
     );
     let pair=local.conversation(json!({"action":"pair","project":"app","label":"tablet","permissions":["read","chat","create","confirm"]})).await.unwrap();
     let mobile = device(&daemon, &pair);
-    assert!(mobile.conversation(req.clone()).await.is_err());
-    req["action"] = json!("send");
-    req["review_id"] = view["review_id"].clone();
+    let paired = mobile.conversation(req.clone()).await.unwrap();
+    assert_ne!(paired["review_id"], view["review_id"]);
+    req["action"] = json!("work.submit");
+    req["approve"] = json!(true);
+    for key in ["review_id", "operation_id", "revision"] {
+        req[key] = view[key].clone();
+    }
     assert!(mobile.conversation(req.clone()).await.is_err());
     let receipt = local.conversation(req.clone()).await.unwrap();
-    assert_eq!(receipt["status"], "done", "{receipt}");
+    assert_eq!(receipt["status"], "waiting", "{receipt}");
     assert_eq!(receipt["review_id"], view["review_id"]);
     assert_eq!(local.conversation(req.clone()).await.unwrap(), receipt);
     let progress =
         json!({"action":"progress","project":"app","expected_instance":caps["instance"]});
     assert!(mobile.conversation(progress.clone()).await.is_err());
     let current = local.conversation(progress).await.unwrap();
-    assert_eq!(current["cards"][0]["id"], receipt["order_id"]);
-    assert_eq!(current["cards"][0]["phase"], "queued");
-    assert!(current["cards"][0]["blockers"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("queued")));
+    assert_eq!(current["cards"], json!([]));
+    assert_eq!(
+        receipt["blocked"],
+        "project_execution_authorization_required"
+    );
+    let caps = mobile
+        .conversation(json!({"action":"capabilities","project":"app"}))
+        .await
+        .unwrap();
+    let selection = agent_channel::admin_client::ProjectAction::from_capabilities(
+        &caps,
+        "typed".into(),
+        agent_channel::store::action::api::Operation::Query {},
+    )
+    .unwrap();
+    let read = mobile.work_preview(&selection).await.unwrap();
+    let result = mobile
+        .work_submit(&selection, Some(&read), None)
+        .await
+        .unwrap();
+    assert_eq!(result["orders"], json!([]));
     let note = json!({"action":"private","text":"private-only","request_id":"private-once","project":"app","expected_instance":caps["instance"]});
     assert!(mobile.conversation(note.clone()).await.is_err());
     assert!(remote.conversation(note.clone()).await.is_err());
