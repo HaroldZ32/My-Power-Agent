@@ -1,5 +1,15 @@
 # My-Power-Agent repository manual
 
+## User–Agent conversations
+
+**全工具硬性规则。用户与 Agent 交流时，禁止任何文字匹配，禁止任何形式的“风味敲指令”。** 用户可以用自己的话表达需求，不必记住口令、动词、句式、语序、标点、工具名或参数格式。此规则适用于所有入口、角色、语言和多轮对话。
+
+- Apply this rule to every user–Agent exchange across the product, including the home screen, direct chat, workbench, meetings, connected clients, handoffs and follow-ups.
+- Never match conversation text to infer intent, select a route, split tasks, fill tool arguments, authorize, veto or trigger an action. This includes matching raw or normalized text, keywords, phrase lists, regular expressions, sentence patterns, punctuation and similarity thresholds. The same prohibition applies to fallbacks and checks after a model selects a tool.
+- Give the Agent the conversation context and the tools for its role. The Agent interprets the request and invokes structured tools. The platform validates the tool schema, authenticated identity, permissions, scope, approvals, current state and replay safety. A tool call alone cannot confer authority.
+- When a necessary detail is genuinely ambiguous, ask for that detail in ordinary language. Never require a special phrasing, slash command, prompt template or retry with different wording. Keep explicit UI controls and CLI commands separate from conversational input.
+- Test equivalent requests expressed in different ways and different requests that share the same words. Verify the tool calls, decisions and actual effects. Fix failures in the Agent context, tool contract or state handling. Never add another phrase to recognize a test case.
+
 ## Repository boundaries
 
 - `src/main.rs` owns daemon startup, Unix socket request handling, fixed identity checks, event dispatch, and admin API server wiring.
