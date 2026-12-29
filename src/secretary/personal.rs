@@ -165,6 +165,13 @@ impl ControlPlaneHandle {
                 Ok(reply)
             }
             Some("personal.send") => {
+                // Missing protocol identifies an old queue-only client. Its
+                // request can only retrieve the original, exact receipt.
+                if req.get("dispatch_protocol").is_none() {
+                    let mut replay = req;
+                    replay["action"] = json!("personal.legacy_receipt");
+                    return self.secretary_store(replay).await;
+                }
                 if is_host_mode_off_env() || !enabled("MPA_PERSONAL_CHAT") {
                     return Err(invalid("host_mode_off"));
                 }

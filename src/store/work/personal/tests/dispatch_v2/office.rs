@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn dispatch_v2_legacy_send_only_returns_a_matching_old_receipt() {
+    let mut s = store();
+    let mut msg = message(&s.db, "legacy");
+    msg["text"] = json!(mint_random_hex(16).unwrap());
+    let mut prior = msg.clone();
+    prior["action"] = json!("personal.legacy_receipt");
+    assert_eq!(
+        s.secretary(&prior).err().unwrap().code(),
+        "upgrade_required_dispatch_v2"
+    );
+    assert_eq!(count(&s.db, "personal_turns"), 0);
+    // Recreate an old reservation through the private storage fixture.
+    begin(&s.db, &msg).unwrap();
+    let replay = s.secretary(&prior).unwrap().value;
+    assert_eq!(replay["replay"], true);
+    prior["text"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(
+        s.secretary(&prior).err().unwrap().code(),
+        "request_id_conflict"
+    );
+    assert_eq!(count(&s.db, "personal_turns"), 1);
+}
+
+#[test]
 fn dispatch_v2_secretary_reviews_are_independent_and_idempotent() {
     let (mut s, t, spec) = setup();
     let mut settings = tool(

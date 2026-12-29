@@ -941,18 +941,15 @@ async fn private_turns_require_a_local_client_and_internal_transitions_are_not_p
         "personal.launch",
         "personal.live",
         "personal.ready",
+        "personal.legacy_receipt",
     ] {
         assert!(local
             .secretary(json!({"action":action,"request_id":"forged","answer":"yes"}))
             .await
             .is_err());
     }
-    assert!(local
-        .secretary(
-            json!({"action":"personal.send","request_id":"unknown","to":view["peer"]["address"],
-        "text":"private","fingerprint":"none"})
-        )
-        .await
-        .is_err());
+    let error=local.secretary(json!({"action":"personal.send","request_id":"unknown","to":view["peer"]["address"],"text":"x","fingerprint":"none"})).await.unwrap_err();
+    assert!(error.contains("upgrade_required_dispatch_v2"), "{error}");
+    assert!(local.secretary(json!({"action":"personal.send","dispatch_protocol":2,"request_id":"unknown","to":view["peer"]["address"],"text":"x","fingerprint":"none"})).await.is_err());
     assert_eq!(view, local.secretary(list).await.unwrap());
 }

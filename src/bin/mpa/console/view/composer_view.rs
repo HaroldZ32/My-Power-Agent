@@ -85,12 +85,10 @@ impl App {
         } else if self.personal_home() && draft.action() == Action::Write {
             let m = &self.personal.model;
             Some(if m.is_object() {
-                let scope = if personal::dispatch_v2() {
+                let scope = if self.capability("personal.dispatch.v2") {
                     tr(" · Dispatch v2", " · 派单 v2")
-                } else if self.personal.secretary() {
-                    tr(" · Business reads", " · 业务直查")
                 } else {
-                    ""
+                    tr(" · Upgrade daemon to send", " · 请升级守护进程后发送")
                 };
                 format!(
                     "{} · {} · {}{scope}",

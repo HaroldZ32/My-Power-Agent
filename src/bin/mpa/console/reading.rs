@@ -297,7 +297,7 @@ mod tests {
             tab: Tab::Conversation,
             ..Default::default()
         };
-        app.room.status = json!({"capabilities":["personal.chat.v1","personal.contacts.v1"]});
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2","personal.contacts.v1"]});
         app.personal.model = json!({"model":"test"});
         app.paste("draft-保留");
         app
