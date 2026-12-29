@@ -29,6 +29,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 
+#[path = "support/watchdog.rs"]
+mod watchdog;
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 struct TempWorkspace {
@@ -1810,53 +1813,8 @@ async fn leader_retry_exhaustion_sse_alert_peer_blocking_and_all_four_rescues() 
     let http = h.http_client.as_ref().unwrap();
     let mut sse = http.subscribe_project_events("proj-rescue4").await.unwrap();
 
-    // Helper closure-style crash loop to exhaust max_retries=2 on Leader "1".
-    async fn exhaust_leader_retries(
-        h: &RuntimeTestHarness,
-        ctrl: &MockHostController,
-        kind: HarnessKind,
-    ) {
-        for crash_num in 1..=3 {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-            let target = loop {
-                let found = ctrl
-                    .hosts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .rev()
-                    .find(|mh| {
-                        mh.kind == kind
-                            && mh.last_role() == Some(HostRole::Captain)
-                            && mh.is_alive()
-                    })
-                    .cloned();
-                if let Some(mh) = found {
-                    break mh;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for live Captain on crash {crash_num}"
-                );
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            };
-            target.simulate_crash(Some(137), Some("simulated SIGKILL"));
-            if crash_num < 3 {
-                let d2 = tokio::time::Instant::now() + Duration::from_secs(4);
-                while tokio::time::Instant::now() < d2 {
-                    let cur = h.hooks.registry().captain_host("1");
-                    if cur.is_some_and(|c| c.host.is_alive())
-                        && h.cp.get_agent("1").await.unwrap().recovery_attempts >= crash_num
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                }
-            }
-        }
-    }
-
-    exhaust_leader_retries(&h, &ctrl, HarnessKind::Codex).await;
+    watchdog::exhaust_leader_retries(&h, &ctrl, "1", HarnessKind::Codex, Duration::from_secs(4))
+        .await;
 
     // Wait for `leader_degraded` SSE event with critical/high/leader_blocked metadata & no auto-switch.
     let mut saw_crit = false;
@@ -1929,18 +1887,8 @@ async fn leader_retry_exhaustion_sse_alert_peer_blocking_and_all_four_rescues() 
     assert_eq!(ok_lead_send["ok"], true, "{ok_lead_send}");
 
     // Rescue 2: Exhaust Leader "1" (now Dsh) -> `restart` Leader "1".
-    exhaust_leader_retries(&h, &ctrl, HarnessKind::Dsh).await;
-    let d_deg2 = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d_deg2 {
-        if h.cp.get_agent("1").await.unwrap().lifecycle_status == "degraded" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert_eq!(
-        h.cp.get_agent("1").await.unwrap().lifecycle_status,
-        "degraded"
-    );
+    watchdog::exhaust_leader_retries(&h, &ctrl, "1", HarnessKind::Dsh, Duration::from_secs(4))
+        .await;
     let res_rst = h.cp.restart_agent("1").await.unwrap();
     assert!(matches!(
         res_rst.lifecycle_status.as_str(),
@@ -1949,14 +1897,8 @@ async fn leader_retry_exhaustion_sse_alert_peer_blocking_and_all_four_rescues() 
     assert!(h.hooks.is_host_running("1"));
 
     // Rescue 3: Exhaust Leader "1" again -> `set-leader` to healthy Peer "2", verify slot/watchdog sync & unblocking.
-    exhaust_leader_retries(&h, &ctrl, HarnessKind::Dsh).await;
-    let d_deg3 = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d_deg3 {
-        if h.cp.get_agent("1").await.unwrap().lifecycle_status == "degraded" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    watchdog::exhaust_leader_retries(&h, &ctrl, "1", HarnessKind::Dsh, Duration::from_secs(4))
+        .await;
     let proj_sl = h.cp.set_leader("proj-rescue4", "2").await.unwrap();
     assert_eq!(proj_sl.leader_id.as_deref(), Some("2"));
     assert!(h.hooks.registry().slot_state("2").unwrap().is_leader);
@@ -2414,31 +2356,8 @@ async fn watchdog_set_leader_race_preserves_promoted_is_leader() {
     assert!(h.hooks.registry().slot_state("2").unwrap().is_leader);
     assert!(h.cp.get_agent("2").await.unwrap().is_leader);
 
-    // A fresh session receives a fresh watchdog retry budget.
-    for _ in 1..=3 {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-        let target = loop {
-            if let Some(mh) = ctrl.latest_alive_host(HarnessKind::Agy, HostRole::Captain) {
-                break mh;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        };
-        target.simulate_crash(Some(137), Some("exhaust promoted leader"));
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-
-    let d_deg = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d_deg {
-        if h.cp.get_agent("2").await.unwrap().lifecycle_status == "degraded" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert_eq!(
-        h.cp.get_agent("2").await.unwrap().lifecycle_status,
-        "degraded"
-    );
+    watchdog::exhaust_leader_retries(&h, &ctrl, "2", HarnessKind::Agy, Duration::from_secs(4))
+        .await;
 
     let logs2 = h.hooks.read_agent_logs("2", 200).unwrap().join("\n");
     assert!(
