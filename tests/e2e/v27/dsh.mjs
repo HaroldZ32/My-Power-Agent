@@ -26,7 +26,7 @@ async function check(ctx) {
         const result = batch.results[0].result;
         if (result.isError) throw new Error("call failed");
         const reply = JSON.parse(result.content.find((x) => x.type === "text").text);
-        return { count: tools.length, name, ok: reply.ok, agent_id: reply.agent_id };
+        return { tools: tools.map((t) => t.name), name, ok: reply.ok, agent_id: reply.agent_id };
       });
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
