@@ -6,13 +6,19 @@ fn input() -> Value {
 }
 
 fn configured(online: bool) -> (Fixture, Store, Value) {
+    configured_project(online, false)
+}
+
+fn configured_project(online: bool, running: bool) -> (Fixture, Store, Value) {
     let f = Fixture::new();
     f.db()
         .execute_batch("DELETE FROM project_members; UPDATE projects SET leader_id=NULL")
         .unwrap();
     let mut s = f.open();
     automatic(&mut s, "app");
-    write(&mut s, "app", json!({"action":"automatic","on":false}));
+    if !running {
+        write(&mut s, "app", json!({"action":"automatic","on":false}));
+    }
     let mut policy = json!({"roots":{"app":"/tmp"},"allow":["create"]});
     if online {
         policy["manager"] = json!({"harness":"pi","model":"fixture/manager"});
@@ -53,6 +59,229 @@ fn answer(ticket: &Value) -> W {
 
 fn board(s: &mut Store) -> Value {
     user(s, "app", json!({"action":"list"}))
+}
+
+fn manager_progress(phase: &str) {
+    let (f, mut s, plan) = configured(true);
+    if phase == "planned" {
+        write(&mut s, "app", goal());
+    }
+    let ticket = dispatch(&mut s, &plan);
+    if phase == "reserved" {
+        write(&mut s, "app", goal());
+    }
+    assert_eq!(internal(&mut s, check(&ticket))["valid"], true);
+    if phase == "sent" {
+        write(&mut s, "app", goal());
+    }
+    assert_eq!(internal(&mut s, answer(&ticket))["recorded"], true);
+    if phase == "recorded" {
+        write(&mut s, "app", goal());
+    }
+    let before = board(&mut s);
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, delegation(json!({"action":"recover_turns"})));
+    let jobs = internal(&mut s, delegation(json!({"action":"dispatch.resume"})));
+    assert_eq!(jobs[0]["operation_id"], plan["operation_id"]);
+    let done = internal(&mut s, step(&jobs[0]));
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["dispatcher"], "3");
+    assert_eq!(done["recipient"], "1");
+    assert_eq!(done["schedule"], "Today");
+    assert_eq!(done["steps"][0]["version"], before["version"]);
+    assert_eq!(internal(&mut s, delegation(input())), done);
+    assert_eq!(internal(&mut s, step(&plan)), done);
+    let after = board(&mut s);
+    assert_eq!(after["stopped"], true);
+    assert_eq!(after["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(after["orders"][0], before["orders"][0]);
+    assert_eq!(after["orders"][1]["id"], done["order_id"]);
+    let attempts: i64 = f
+        .db()
+        .query_row(
+            "SELECT count(*) FROM dispatch_attempts WHERE action='manager'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn v11_workbench_progress_before_send() {
+    manager_progress("planned");
+    manager_progress("reserved");
+}
+
+#[test]
+fn v11_workbench_progress_during_send() {
+    manager_progress("sent");
+}
+
+#[test]
+fn v11_workbench_progress_after_reply() {
+    manager_progress("recorded");
+}
+
+#[test]
+fn v11_workbench_progress_during_another_run() {
+    let (_f, mut s, plan) = configured_project(true, true);
+    write(&mut s, "app", goal());
+    let ticket = dispatch(&mut s, &plan);
+    internal(&mut s, check(&ticket));
+    let run = internal(&mut s, W::Next);
+    assert!(run["run"].is_string(), "{run}");
+    assert_eq!(internal(&mut s, answer(&ticket))["recorded"], true);
+    complete(&mut s, &run, json!({"action":"wait","note":"review"}));
+    let done = internal(&mut s, step(&plan));
+    assert_eq!(done["status"], "done");
+    assert_eq!(board(&mut s)["orders"][0]["state"], "WAITING");
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn v11_workbench_progress_after_confirmed_appointments() {
+    let f = Fixture::new();
+    f.db()
+        .execute_batch("DELETE FROM project_members; UPDATE projects SET leader_id=NULL")
+        .unwrap();
+    let mut s = f.open();
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,"policy":{
+            "roots":{"demo":"/unused"},"team":[{"agent":"1","harness":"pi"}],
+            "allow":["team","create"],"manager":{"harness":"pi","model":"fixture/manager"}}})),
+    );
+    internal(
+        &mut s,
+        direct(json!({"action":"appoint","agent":"3","epoch":0,"projects":["demo"]})),
+    );
+    let send = delegation(
+        json!({"action":"send","request_id":"take","text":"接管 demo，让团队补登录测试"}),
+    );
+    let approval = internal(&mut s, send.clone());
+    let approved = accept_team(&mut s, &approval);
+    let next = internal(&mut s, step(&approved));
+    assert_eq!(next["next"]["action"], "create");
+    let sibling = write(&mut s, "demo", goal());
+    let job = internal(&mut s, step(&next));
+    let ticket = &job["manager_job"]["ticket"];
+    assert_eq!(internal(&mut s, check(ticket))["valid"], true);
+    assert_eq!(internal(&mut s, answer(ticket))["recorded"], true);
+    let done = internal(&mut s, step(&next));
+    assert_eq!(done["dispatcher"], "3");
+    assert_eq!(done["steps"][1]["version"], sibling["version"]);
+    assert_eq!(internal(&mut s, send), done);
+}
+
+#[test]
+fn v04_workbench_older_tickets_require_the_original_board_version() {
+    for progressed in [true, false] {
+        let (f, mut s, plan) = configured(true);
+        let ticket = dispatch(&mut s, &plan);
+        internal(&mut s, check(&ticket));
+        f.db().execute(
+            "UPDATE secretary_requests SET body=json_remove(body,'$._manager.goal_binding') WHERE op=?",
+            [plan["operation_id"].as_str().unwrap()],
+        ).unwrap();
+        if progressed {
+            write(&mut s, "app", goal());
+        }
+        assert_eq!(internal(&mut s, answer(&ticket))["recorded"], !progressed);
+        if progressed {
+            assert!(s
+                .execute_control(ControlCommand::Work(step(&plan)))
+                .is_err());
+        } else {
+            assert_eq!(internal(&mut s, step(&plan))["status"], "done");
+        }
+        assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn v04_workbench_rechecks_scope_even_for_a_recorded_reply() {
+    for phase in ["sent", "recorded"] {
+        for change in [
+            "stop",
+            "leader",
+            "manager",
+            "runtime",
+            "workspace",
+            "instance",
+            "revoke",
+            "rollback",
+        ] {
+            let (f, mut s, plan) = configured_project(true, true);
+            let ticket = dispatch(&mut s, &plan);
+            internal(&mut s, check(&ticket));
+            if phase == "recorded" {
+                assert_eq!(internal(&mut s, answer(&ticket))["recorded"], true);
+            }
+            match change {
+                "stop" => {
+                    write(&mut s, "app", json!({"action":"automatic","on":false}));
+                }
+                "leader" => {
+                    write(&mut s, "app", json!({"action":"leader","agent":"2"}));
+                }
+                "manager" => {
+                    internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+                }
+                "runtime" => {
+                    write(
+                        &mut s,
+                        "app",
+                        json!({"action":"runtime.set","agent":"1",
+                        "expected_instance":plan["instance"],"harness":"pi","model":"local/next"}),
+                    );
+                }
+                "workspace" => {
+                    f.db()
+                        .execute(
+                            "UPDATE projects SET hub_git_path='/another' WHERE name='app'",
+                            [],
+                        )
+                        .unwrap();
+                }
+                "instance" => {
+                    f.db()
+                        .execute(
+                            "UPDATE project_instances SET uid='replacement' WHERE project='app'",
+                            [],
+                        )
+                        .unwrap();
+                }
+                "revoke" => {
+                    internal(
+                        &mut s,
+                        delegation(json!({"action":"configure","version":1,"policy":{}})),
+                    );
+                }
+                "rollback" => {
+                    f.db().execute(
+                        "UPDATE work_boards SET body=json_set(body,'$.version',0) WHERE project='app'",
+                        [],
+                    ).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            if phase == "sent" {
+                assert_eq!(
+                    internal(&mut s, answer(&ticket))["recorded"],
+                    false,
+                    "{change}"
+                );
+            }
+            assert!(
+                s.execute_control(ControlCommand::Work(step(&plan)))
+                    .is_err(),
+                "{phase} {change}"
+            );
+            assert_eq!(board(&mut s)["orders"], json!([]), "{phase} {change}");
+        }
+    }
 }
 
 #[test]
@@ -166,6 +395,7 @@ fn v04_legacy_outage_holds_original_term_until_the_manager_returns() {
     let waiting = internal(&mut s, step(&plan));
     assert_eq!(waiting["reason"], "manager_service");
     assert_eq!(internal(&mut s, delegation(input())), waiting);
+    let other = write(&mut s, "app", goal());
     drop(s);
     let mut s = f.open();
     internal(&mut s, delegation(json!({"action":"recover_turns"})));
@@ -186,7 +416,10 @@ fn v04_legacy_outage_holds_original_term_until_the_manager_returns() {
     let result = internal(&mut s, step(&jobs[0]));
     assert_eq!(result["status"], "done");
     assert_eq!(result["dispatcher"], "3");
-    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+    let after = board(&mut s);
+    assert_eq!(after["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(after["orders"][0]["id"], other["id"]);
+    assert_eq!(after["orders"][1]["id"], result["order_id"]);
 }
 
 #[test]
