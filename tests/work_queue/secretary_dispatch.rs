@@ -1,5 +1,7 @@
 //! Exercise the compatibility transport at each committed operation boundary.
 use super::*;
+#[path = "secretary_dispatch/scheduling.rs"]
+mod scheduling;
 
 fn input() -> Value {
     json!({"action":"send","project":"app","text":"给 app 下单，修好导出","request_id":"one"})
@@ -19,7 +21,7 @@ fn configured_project(online: bool, running: bool) -> (Fixture, Store, Value) {
     if !running {
         write(&mut s, "app", json!({"action":"automatic","on":false}));
     }
-    let mut policy = json!({"roots":{"app":"/tmp"},"allow":["create"]});
+    let mut policy = json!({"roots":{"app":"/tmp"},"allow":["create","move"]});
     if online {
         policy["manager"] = json!({"harness":"pi","model":"fixture/manager"});
     }

@@ -10,10 +10,11 @@ pub(super) fn begin(
     plan: &mut Value,
     origin: Option<(&str, &str)>,
 ) -> Result<()> {
-    if !plan["pending"]
-        .as_array()
-        .is_some_and(|steps| steps.iter().any(|s| s["action"] == "create"))
-    {
+    if !plan["pending"].as_array().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|s| matches!(s["action"].as_str(), Some("create" | "move")))
+    }) {
         return Ok(());
     }
     let (device, key) = origin.unwrap_or(("local", field(req, "request_id")?));
@@ -29,6 +30,10 @@ pub(super) fn begin(
     .record(tx)?;
     plan["_dispatch_source"] = json!(id);
     routing::pin(tx, plan, field(req, "text")?)?;
+    if plan["pending"][0]["action"] == "move" {
+        // The existing order and its queue position are already concrete.
+        frozen(tx, plan)?;
+    }
     Ok(())
 }
 

@@ -149,6 +149,16 @@ pub(crate) enum Route {
 }
 
 pub(crate) fn direct_to_leader(text: &str) -> bool {
+    leader_instruction(text, false)
+}
+
+/// A separate address after a work-order reference must be the entire
+/// clause. A longer title or additional instructions are not an address.
+pub(crate) fn direct_leader_clause(text: &str) -> bool {
+    leader_instruction(text, true)
+}
+
+fn leader_instruction(text: &str, exact: bool) -> bool {
     let normalized = text.to_lowercase();
     let compact = normalized.split_whitespace().collect::<String>();
     if [
@@ -202,7 +212,13 @@ pub(crate) fn direct_to_leader(text: &str) -> bool {
         "bypassthemanager",
     ]
     .iter()
-    .any(|v| compact.contains(v))
+    .any(|v| {
+        if exact {
+            compact == *v
+        } else {
+            compact.contains(v)
+        }
+    })
 }
 
 pub(crate) fn route(
