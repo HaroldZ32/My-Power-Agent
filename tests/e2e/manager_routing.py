@@ -289,6 +289,8 @@ def language(d):
                  "Could you get the team on project a to take care of export and test it?",
                  "修复 a 项目的导出问题并补齐测试。",
                  "Repair the export in a.",
+                 "修复 a 的导出问题。",
+                 "Fix export in a.",
                  "请在 a 工程实现导出并测试功能。"):
         d.task(task, route="manager")
     for question in ("请不要给 a 下单。", "只讨论一下 a 的技术方案可行吗？",
@@ -345,7 +347,7 @@ def language(d):
     assert [len(d.lab.board(p)["orders"]) for p in projects] == [1, 1]
     assert records(d.lab, """SELECT body->>'$.effect.coordination.source' FROM chat_requests
                  WHERE turn=? AND body->>'$.effect.action'='create'""", d.key) == [("manager_chat",)]
-    d.report(expected_roots=9)
+    d.report(expected_roots=11)
 
 
 def personnel(d):

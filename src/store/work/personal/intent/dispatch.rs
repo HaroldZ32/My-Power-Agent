@@ -140,6 +140,8 @@ fn directive(clause: &str, project: Option<&str>) -> bool {
         "was",
         "if",
         "whether",
+        "which",
+        "whose",
         "any",
         "anything",
         "are",
@@ -176,12 +178,31 @@ fn directive(clause: &str, project: Option<&str>) -> bool {
             let Some(rest) = project.and_then(|name| target.strip_prefix(name)) else {
                 return false;
             };
-            let mut object = clause[..at].split_whitespace().skip(1);
-            (rest.is_empty() || rest.starts_with([' ', '.', '!', '?']))
-                && !first.ends_with("ed")
-                && !first.ends_with("ing")
-                && matches!(object.next(), Some("the" | "a" | "an" | "all" | "its"))
-                && object.next().is_some()
+            let mut words = clause[..at].split_whitespace().skip(1);
+            let Some(object) = words.next() else {
+                return false;
+            };
+            if !(rest.is_empty() || rest.starts_with([' ', '.', '!', '?']))
+                || first.ends_with("ed")
+                || first.ends_with("ing")
+            {
+                return false;
+            }
+            // A mass noun or feature name need not take an article ("Fix
+            // login in alpha"). Exclude subject-predicate reports, including
+            // auxiliaries and participles, before authorizing a bare object.
+            if matches!(object, "the" | "a" | "an" | "all" | "its") {
+                return words.next().is_some();
+            }
+            !subjects.contains(&object)
+                && !object.ends_with("ed")
+                && !object.ends_with("ing")
+                && !matches!(
+                    object,
+                    "found" | "broke" | "broken" | "went" | "ran" | "still" | "now"
+                )
+                && (!first.ends_with('s') || first.ends_with("ss"))
+                && !object.ends_with('s')
         })
     })
 }
@@ -197,6 +218,7 @@ fn possessive_task(clause: &str, project: &str) -> bool {
     let Some(object) = suffix
         .strip_prefix("项目的")
         .or_else(|| suffix.strip_prefix("工程的"))
+        .or_else(|| suffix.strip_prefix('的'))
     else {
         return false;
     };
@@ -444,6 +466,8 @@ mod tests {
             "修复 alpha 项目的登录问题并补齐测试。",
             "重构 alpha 工程的依赖解析器。",
             "Fix the login bug in alpha.",
+            "修复 alpha 的登录问题。",
+            "Fix login in alpha.",
             "Fix the sign-in countdown in the alpha project. Keep the existing format working and add regression tests.",
             "Stabilize the flaky tests for alpha.",
             "Port the export module to alpha and run its tests.",
@@ -476,6 +500,14 @@ mod tests {
             "I saw a login bug in alpha.",
             "Login is broken in alpha.",
             "Tests failed in alpha.",
+            "Tests are failing in alpha.",
+            "Regression found in alpha.",
+            "Updated login for alpha.",
+            "Export works in alpha.",
+            "Which test runs in alpha?",
+            "关于 alpha 的登录问题。",
+            "发现 alpha 的登录问题。",
+            "修复了 alpha 的登录问题。",
             "Any suggestions for alpha?",
             "Have we fixed the bug in alpha?",
             "We could fix a bug in alpha.",
