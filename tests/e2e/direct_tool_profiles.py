@@ -16,11 +16,11 @@ from terminal_lab import Terminal
 
 def reply(api, request, result):
     assert "dialogue" in str(result)
-    assert "private-question" in str(request)
-    assert "unshared-history" not in str(request)
+    assert api.questions[api.checked - 1] in str(request)
+    assert api.unshared not in str(request)
     assert not any(tool in str(request["tools"]) for tool in
                    ("project_plan", "project_info", "project_snapshot", "secretary_context", "mpa_git_sync"))
-    return dict(action="reply", text="private-answer")
+    return dict(action="reply", text=api.answer)
 
 
 def exercise(home, kind, queued=False):
@@ -35,6 +35,8 @@ def exercise(home, kind, queued=False):
     with contextlib.ExitStack() as stack:
         api = lab.apis["reader"] = stack.enter_context(endpoint(kind, 0))
         api.owner, api.barrier, api.workflow = "8161", threading.Barrier(1), reply
+        api.questions = [nonce() for _ in range(12 if queued else 1)]
+        api.unshared, api.answer = nonce(), nonce()
         if queued:
             # Discovery may take more than one POST per short-lived host.
             api.max_calls = 12 * 14
@@ -53,7 +55,7 @@ def exercise(home, kind, queued=False):
         board = lab.board()
         contact = lab.api("contacts", id=api.owner)
         address = contact["contacts"][0]["address"]
-        lab.api("direct", action="send", to=[address], text="unshared-history", request_id=nonce())
+        lab.api("direct", action="send", to=[address], text=api.unshared, request_id=nonce())
         def human_actions():
             path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
             with contextlib.closing(sqlite3.connect(path, uri=True)) as db:
@@ -69,17 +71,17 @@ def exercise(home, kind, queued=False):
                 tty.wait("联系人")
                 tty.type("8161")
                 tty.keys("Enter")
-                tty.wait("unshared-history", also=["仅此人"])
+                tty.wait(api.unshared, also=["仅此人"])
                 assert not api.calls
                 tty.keys("C-w")
                 tty.wait("允许回复你新发的单人私信", also=["直至撤销"])
                 tty.keys("y")
                 tty.wait("已允许")
-                tty.type("private-question")
+                tty.type(api.questions[0])
                 tty.keys("Enter")
                 tty.wait("不会派单")
                 tty.keys("y")
-                tty.wait("private-answer", timeout=55)
+                tty.wait(api.answer, timeout=55)
                 tty.keys("C-a")
                 tty.wait("已读")
                 tty.keys("C-x")
@@ -94,14 +96,14 @@ def exercise(home, kind, queued=False):
             assert not api.calls
             lab.api("direct", action="policy.set", version=grant["version"], scope=grant["scope"],
                     seconds=180, request_id=nonce(), **params)
-            lab.api("direct", action="send", to=[address], text="private-question", request_id=nonce())
+            lab.api("direct", action="send", to=[address], text=api.questions[0], request_id=nonce())
             lab.until(lambda: lab.api("direct", action="inbox"), lambda r: api.error or r["pending"] == 1)
         assert not api.error, api.error
         assert api.checked == 1, api.checked
         mail = lab.api("direct", action="list")["items"]
         assert len(mail) == 3
         assert mail[-1]["reply_to"] == mail[1]["message_id"]
-        assert mail[-1]["text"] == "private-answer"
+        assert mail[-1]["text"] == api.answer
         assert mail[0]["to"][0]["read_ms"] is None
         assert mail[1]["to"][0]["read_ms"] is not None
         if queued:
@@ -114,8 +116,8 @@ def exercise(home, kind, queued=False):
             policy = lab.api("direct", **change)
             assert policy.get("deadline_ms") is None and "remaining" not in policy
             ids = []
-            for index in range(11):
-                request = dict(action="send", to=[address], text=f"private-question-{index}", request_id=nonce())
+            for marker in api.questions[1:]:
+                request = dict(action="send", to=[address], text=marker, request_id=nonce())
                 sent = lab.api("direct", **request)
                 assert lab.api("direct", **request) == sent
                 ids.append(sent["message_id"])
@@ -128,7 +130,7 @@ def exercise(home, kind, queued=False):
                 lambda values: api.error or len(values) >= len(ids), timeout=180)
             assert not api.error and replies == ids and api.checked == 12, (api.error, replies, api.checked)
             lab.api("direct", action="policy.revoke", to=address, version=policy["version"], request_id=nonce())
-            lab.api("direct", action="send", to=[address], text="unshared-history", request_id=nonce())
+            lab.api("direct", action="send", to=[address], text=api.unshared, request_id=nonce())
             items = later()
             assert len(items) == 23 and items[-1]["to"][0]["read_ms"] is None
             assert api.checked == 12 and not api.error
