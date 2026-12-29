@@ -1425,13 +1425,17 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
 
 pub(super) fn delegated_plan(turn: &Value, plan: &Value) -> bool {
     let kind = plan["kind"].as_str().unwrap_or_default();
-    let draft = (plan["action"] == "create"
-        && plan["dispatch"] == "register"
-        && plan["input"]["draft"] == true)
-        .then(|| plan["target"]["project"].as_str())
-        .flatten();
+    let creation = plan["target"]["project"]
+        .as_str()
+        .filter(|_| plan["action"] == "create")
+        .map(|name| {
+            (
+                name,
+                plan["dispatch"] == "register" && plan["input"]["draft"] == true,
+            )
+        });
     !asks_for_explanation(turn)
-        && (dispatch::permitted_for(turn, kind, draft)
+        && (dispatch::permitted_for(turn, kind, creation)
             || (kind == "goal"
                 && plan["action"] == "create"
                 && dispatch::named_document(turn, &plan["input"])))

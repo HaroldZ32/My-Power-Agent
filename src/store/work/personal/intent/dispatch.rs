@@ -72,7 +72,7 @@ fn reads(clause: &str) -> bool {
 
 /// Grammatical request markers are independent of the task's vocabulary.
 /// The resolved project and object are authenticated separately by the caller.
-fn directive(clause: &str) -> bool {
+fn directive(clause: &str, project: Option<&str>) -> bool {
     if clause_has_target_negation(clause)
         || clause_has_explicit_hold(clause)
         || clause_has_meta_discussion(clause)
@@ -108,50 +108,118 @@ fn directive(clause: &str) -> bool {
     }
     // A short imperative, e.g. “Repair export for project delta”, can omit
     // the speaker and subject. A statement, report or conditional cannot.
-    let mut words = clause.split_whitespace();
-    if let Some(first) = words.next().filter(|first| first.is_ascii()) {
-        let addressed = has_any(
-            clause,
-            &[
-                " for project ",
-                " in project ",
-                " on project ",
-                " to project ",
-            ],
-        );
-        return addressed
-            && words.next().is_some()
-            && !matches!(
-                first,
-                "i" | "you"
-                    | "he"
-                    | "she"
-                    | "we"
-                    | "they"
-                    | "it"
-                    | "the"
-                    | "there"
-                    | "this"
-                    | "that"
-                    | "a"
-                    | "an"
-                    | "what"
-                    | "where"
-                    | "when"
-                    | "why"
-                    | "how"
-                    | "who"
-                    | "does"
-                    | "did"
-                    | "is"
-                    | "was"
-                    | "if"
-                    | "whether"
-                    | "any"
-                    | "anything"
-            );
+    let Some(first) = clause.split_whitespace().next() else {
+        return false;
+    };
+    if !first.is_ascii() {
+        return project.is_some_and(|name| possessive_task(clause, name));
     }
-    false
+    let subjects = [
+        "i",
+        "you",
+        "he",
+        "she",
+        "we",
+        "they",
+        "it",
+        "the",
+        "there",
+        "this",
+        "that",
+        "a",
+        "an",
+        "what",
+        "where",
+        "when",
+        "why",
+        "how",
+        "who",
+        "does",
+        "did",
+        "is",
+        "was",
+        "if",
+        "whether",
+        "any",
+        "anything",
+        "are",
+        "do",
+        "were",
+        "has",
+        "have",
+        "can",
+        "could",
+        "would",
+        "will",
+        "should",
+        "about",
+        "regarding",
+    ];
+    if !first.bytes().all(|b| b.is_ascii_alphabetic())
+        || subjects.contains(&first)
+        || has_any(
+            clause,
+            &[" not ", "never ", "already ", "suggest ", "discuss "],
+        )
+    {
+        return false;
+    }
+    [" for ", " in ", " on ", " to "].iter().any(|prep| {
+        clause.match_indices(prep).any(|(at, _)| {
+            let target = &clause[at + prep.len()..];
+            if target.starts_with("project ") {
+                return true;
+            }
+            // Without the word "project", require an object and the exact
+            // resolved name after the preposition, including one-letter names.
+            let Some(rest) = project.and_then(|name| target.strip_prefix(name)) else {
+                return false;
+            };
+            let mut object = clause[..at].split_whitespace().skip(1);
+            (rest.is_empty() || rest.starts_with([' ', '.', '!', '?']))
+                && !first.ends_with("ed")
+                && !first.ends_with("ing")
+                && matches!(object.next(), Some("the" | "a" | "an" | "all" | "its"))
+                && object.next().is_some()
+        })
+    })
+}
+
+fn possessive_task(clause: &str, project: &str) -> bool {
+    let Some((prefix, suffix)) = clause.split_once(project) else {
+        return false;
+    };
+    let prefix = prefix.trim();
+    // In Chinese the verb precedes the possessive project phrase. Exclude
+    // reports, observations, conditionals, negation and indirect questions.
+    let suffix = suffix.trim_start();
+    let Some(object) = suffix
+        .strip_prefix("项目的")
+        .or_else(|| suffix.strip_prefix("工程的"))
+    else {
+        return false;
+    };
+    !object.trim().is_empty()
+        && (1..=3).contains(&prefix.chars().count())
+        && prefix
+            .chars()
+            .all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && !prefix.contains([
+            '我', '你', '他', '她', '谁', '不', '别', '未', '无', '没', '若', '已', '正', '了',
+            '过', '能', '想', '的', '是',
+        ])
+        && !has_any(
+            prefix,
+            &[
+                "昨天", "今天", "刚才", "关于", "对于", "发现", "看到", "有关", "听说", "来自",
+                "有人", "目前", "最近", "讨论", "假如", "如果", "是否", "建议", "查看", "看看",
+                "了解", "咨询", "担心", "报告", "听到", "记录", "说明",
+            ],
+        )
+        && !has_any(
+            object,
+            &["吗", "呢", "有何", "怎样", "什么", "为什么", "如何"],
+        )
 }
 
 // With a project in subject position a short registration instruction
@@ -272,7 +340,7 @@ pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
         });
     code_only
         && documents_only
-        && request.iter().any(|clause| directive(clause))
+        && request.iter().any(|clause| directive(clause, None))
         && classify_utterance(&request.join("，")).disposition == TurnDisposition::ActionOrOpen
         && documents.next() == Some(path)
         && documents.all(|candidate| candidate == path)
@@ -282,7 +350,7 @@ pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     permitted_for(turn, kind, None)
 }
 
-pub(super) fn permitted_for(turn: &Value, kind: &str, draft_project: Option<&str>) -> bool {
+pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bool)>) -> bool {
     if turn["source"] != "local_human_composer" || !matches!(kind, "goal" | "order") {
         return false;
     }
@@ -297,15 +365,15 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, draft_project: Option<&str
     if check_turn_allows_write_proposal(turn).is_some() && !investigation {
         return false;
     }
-    let draft = draft_project
-        .filter(|name| kind == "goal" && !name.is_empty())
-        .map(str::to_lowercase);
+    let project = creation
+        .filter(|(name, _)| kind == "goal" && !name.is_empty())
+        .map(|(name, draft)| (name.to_lowercase(), draft));
     investigation
         || split_clauses(&lower).iter().any(|c| {
-            directive(c)
-                || draft
-                    .as_deref()
-                    .is_some_and(|project| draft_instruction(c, project))
+            directive(c, project.as_ref().map(|(name, _)| name.as_str()))
+                || project
+                    .as_ref()
+                    .is_some_and(|(name, draft)| *draft && draft_instruction(c, name))
         })
 }
 
@@ -353,10 +421,10 @@ mod tests {
             ("在 alpha 登记登录排查草稿，先别开工", "alpha"),
         ] {
             let turn = local(prompt);
-            assert!(permitted_for(&turn, "goal", Some(name)), "{prompt}");
+            assert!(permitted_for(&turn, "goal", Some((name, true))), "{prompt}");
             assert!(!permitted(&turn, "goal"));
-            assert!(!permitted_for(&turn, "goal", Some("other")));
-            assert!(!permitted_for(&turn, "order", Some(name)));
+            assert!(!permitted_for(&turn, "goal", Some(("other", true))));
+            assert!(!permitted_for(&turn, "order", Some((name, true))));
         }
         for prompt in [
             "给 a 工程登记一个目标，让 Agent 能看到当前日期，以后好做计划任务。先给我审核，批准后再办。",
@@ -364,7 +432,58 @@ mod tests {
             "仅讨论：在 a 登记登录排查草稿", "不要在 a 登记登录目标。",
             "同事写了“a 登记登录排查目标”。", "Please create a draft for my approval.",
         ] {
-            assert!(!permitted_for(&local(prompt), "goal", Some("a")), "{prompt}");
+            assert!(!permitted_for(&local(prompt), "goal", Some(("a", true))), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn an_addressed_task_may_omit_the_polite_prefix() {
+        let plan = json!({"kind":"goal","action":"create","target":{"project":"alpha"}});
+        for text in [
+            "修复 alpha 项目的登录问题并补齐测试。",
+            "重构 alpha 工程的依赖解析器。",
+            "Fix the login bug in alpha.",
+            "Stabilize the flaky tests for alpha.",
+            "Port the export module to alpha and run its tests.",
+        ] {
+            let turn = json!({"source":"local_human_composer","prompt":text});
+            assert!(delegated_plan(&turn, &plan), "{text}");
+            let mut other = plan.clone();
+            other["target"]["project"] = json!("beta");
+            assert!(!delegated_plan(&turn, &other), "{text}");
+            let remote = json!({"source":"order_result","prompt":text});
+            assert!(!delegated_plan(&remote, &plan), "{text}");
+        }
+    }
+
+    #[test]
+    fn project_mentions_and_reports_do_not_delegate_a_task() {
+        let plan = json!({"kind":"goal","action":"create","target":{"project":"alpha"}});
+        for text in [
+            "我看到 alpha 项目的登录问题。",
+            "昨天 alpha 项目的状态很好。",
+            "昨天修复了 alpha 项目的登录问题。",
+            "请问你怎么看 alpha 项目的登录问题？",
+            "关于 alpha 项目的登录问题。",
+            "正在修复 alpha 工程的登录问题。",
+            "修复了 alpha 项目的登录问题。",
+            "同事说，‘修复 alpha 工程的登录问题。’",
+            "讨论 alpha 项目的登录方案，先别派工。",
+            "修复 alpha 项目的问题可行吗？",
+            "有没有人能修复 alpha 项目的登录问题？",
+            "I saw a login bug in alpha.",
+            "Login is broken in alpha.",
+            "Tests failed in alpha.",
+            "Any suggestions for alpha?",
+            "Have we fixed the bug in alpha?",
+            "We could fix a bug in alpha.",
+            "Do not fix export for alpha.",
+            "Fix the login bug in alpha-old.",
+            "They wrote: ‘Fix the login bug in alpha.’",
+            "Only discuss how to fix export for alpha.",
+        ] {
+            let turn = json!({"source":"local_human_composer","prompt":text});
+            assert!(!delegated_plan(&turn, &plan), "{text}");
         }
     }
 

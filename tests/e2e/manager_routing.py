@@ -13,6 +13,7 @@ import tempfile
 from autonomy_lab import HostTrace
 from autonomy_legacy import LegacyLab
 from manager_handoff import initial, pause_claims, LEADER, MANAGER, MEMBER, SPEC
+from order_results import script as report_order
 from personal_tools import model_input
 from roadmap_lab import BINS, nonce
 
@@ -281,6 +282,8 @@ def language(d):
     d.appoint()
     for task in ("秘书，请给 a 工程捎个话，把导出问题处理好，行吗？",
                  "Could you get the team on project a to take care of export and test it?",
+                 "修复 a 项目的导出问题并补齐测试。",
+                 "Repair the export in a.",
                  "请在 a 工程实现导出并测试功能。"):
         d.task(task, route="manager")
     for question in ("请不要给 a 下单。", "只讨论一下 a 的技术方案可行吗？",
@@ -411,7 +414,7 @@ def personnel(d):
     d.report()
 
 
-def term(d, stack):
+def term(d, stack, execute=False):
     assert d.legacy
     d.appoint(expires_ms=4102444800000, advice_calls=1)
     d.manager.advice = SPEC
@@ -433,6 +436,17 @@ def term(d, stack):
     for key in ("advice_used", "advice_calls", "advice_per_matter"):
         assert key not in original["policy"]
     d.manager.advice = dict(outcome="Verify export")
+    if execute:
+        lab = d.lab
+        assert not lab.board()["stopped"]
+        pause_claims(lab)
+        leader = lab.account(stack, "worker", LEADER, "pi")
+        leader.max_calls = 2 * 66
+        leader.workflow = lambda api, *_: dict(action="submit", evidence=f"README-CHECKED-{api.checked}")
+        work = stack.enter_context(HostTrace(leader))
+        lab.profile("worker")
+        lab.batch([dict(agent=LEADER, profile_id="worker", revision=1)])
+        d.api.script = report_or_propose
     # Loopback assertions bound unexpected host traffic independently from
     # business authorization. The desk also receives tool results.
     d.manager.max_calls = 2 * 66 + 1
@@ -440,15 +454,66 @@ def term(d, stack):
     before, calls = d.lab.board(), d.trace.accepted
     d.before = d.trace.posts + d.api.posts, calls
     d.sent, d.decisions, d.approved, d.legacy = 0, 0, 0, False
+    dispatched = set()
     for n in range(1, 66):
+        if execute:
+            order = d.task(f"请给 a 工程安排第 {n} 次独立的只读检查，核查导出说明后提交报告。",
+                           route="manager", args=dict(project="a", action="create", work_kind="read_only",
+                           outcome="Verify export", scope="README.md", acceptance="Report findings",
+                           verification="Check the export instructions"))
+            assert order["id"] not in dispatched and not order.get("write_paths")
+            dispatched.add(order["id"])
+            continue
         d.task(f"请给 a 工程登记第 {n} 个独立的导出验证目标。", route="manager",
                args=dict(project="a", action="create", dispatch="register", outcome="Verify export"))
     assert d.decisions == 0 and d.trace.accepted == calls + 65
     assert len(d.lab.board()["orders"]) == len(before["orders"]) + 65
     assert d.lab.api("director", action="manager") == original
-    print("V07 Current term after M71 migration", dict(new_dispatches=65, new_approvals=0))
-    d.report()
+    print("V07 Current term after M71 migration", dict(new_dispatches=d.trace.accepted-calls, new_approvals=d.approved))
+    if execute:
+        finish_term(d, dispatched, work)
+        assert lab.api("director", action="manager") == original
+    else:
+        d.report()
 
+
+def report_or_propose(api, messages, names):
+    if "order_report" not in model_input(messages):
+        return propose(api, messages, names)
+    return report_order(api, messages, names)
+
+
+def finish_term(d, dispatched, work):
+    lab = d.lab
+    assert len(dispatched) == 65 and not work.posts
+    assert records(lab, "SELECT count(*) FROM work_runs") == [(0,)]
+    routes = records(lab, "SELECT order_id,intent FROM order_dispatch WHERE source IS NOT NULL")
+    assert sorted(routes) == sorted((key, "execute") for key in dispatched), routes[:3]
+    lab.write("a", action="automatic", on=True)
+
+    def submitted():
+        return records(lab, """SELECT e.order_id,e.visible_ref FROM order_events e JOIN personal_turns t
+                         ON t.request_id=e.visible_ref WHERE e.kind='root_submitted' AND e.state='acked'
+                         AND t.body->>'source'='order_result' AND t.status='done'""")
+
+    receipts = lab.until(submitted, lambda seen: len(seen) >= len(dispatched), timeout=650)
+    assert sorted(key for key, _ in receipts) == sorted(dispatched)
+    assert len(set(ref for _, ref in receipts)) == len(receipts)
+    board = lab.board()
+    assert not board["active_runs"]
+    assert {o["id"] for o in board["orders"] if o["state"] == "SUBMITTED"} == dispatched
+    runs = records(lab, "SELECT order_id,owner,started_ms,ended_ms FROM work_runs ORDER BY started_ms")
+    assert sorted(key for key, *_ in runs) == sorted(dispatched)
+    assert all(owner == LEADER and start < end for _, owner, start, end in runs)
+    assert all(a[3] <= b[2] for a, b in zip(runs, runs[1:]))
+    assert work.accepted == len(dispatched) and not d.page()["pending"]
+    prior_posts, prior_dispatches = d.before
+    assert d.trace.accepted - prior_dispatches == len(dispatched)
+    print("AUTONOMY " + json.dumps(dict(
+        user_actions=d.sent + 2, approvals=0, roots=len(dispatched), runs=len(runs),
+        dispatches=d.trace.accepted - prior_dispatches, notifications=len(receipts),
+        model_requests=d.trace.posts + d.api.posts - prior_posts + work.posts,
+        intervals=[[s * 1_000_000, e * 1_000_000] for _, _, s, e in runs])))
 
 
 def shortages(lab, stack):
@@ -538,6 +603,7 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=("V04", "V05", "V06", "V07", "V08"), required=True)
     parser.add_argument("--legacy-bin-dir", type=Path)
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--execute", action="store_true", help="V07 dispatch and run all 65 checks")
     opts = parser.parse_args()
     if (opts.case == "V07" or opts.baseline) and not opts.legacy_bin_dir:
         parser.error("A local M71 release is needed for this case")
@@ -553,4 +619,4 @@ if __name__ == "__main__":
         elif opts.case == "V06":
             personnel(test)
         else:
-            term(test, env)
+            term(test, env, opts.execute)
