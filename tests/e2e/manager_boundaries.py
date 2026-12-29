@@ -10,7 +10,7 @@ from autonomy_lab import HostTrace
 from autonomy_legacy import LegacyLab
 from manager_handoff import LEADER, MANAGER, pause_claims
 from manager_routing import Dispatch, records
-from order_dispatch import LEAD, project, sandbox, session
+from order_dispatch import AUTHOR, LEAD, PEER, project, sandbox, session
 from personal_tools import model_input, setup, turns
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
@@ -147,7 +147,18 @@ def intake_reuse():
                   approvals=0, roots=0, runs=0)), flush=True)
 
 
-def local_constraints():
+def home_turn(lab, tty, text):
+    tty.say(text)
+    page = lab.until(lambda: turns(lab), lambda p: any(
+        t.get("text") == text and t["status"] in ("done", "interrupted") for t in p["items"]
+    ) or any(r["state"] == "pending" for r in p["pending"]), timeout=60)
+    turn, = [t for t in page["items"] if t.get("text") == text]
+    assert not page["pending"] and turn["status"] == "done", (
+        turn["status"], turn.get("reason"), [(r["kind"], r["state"], r.get("tool")) for r in page["pending"]])
+    return turn
+
+
+def shared_constraints():
     """A preservation clause about one API is not a hold on either project."""
     with tempfile.TemporaryDirectory(prefix="manager-local-") as home, ExitStack() as stack:
         lab = LegacyLab(Path(home))
@@ -181,14 +192,7 @@ def local_constraints():
         lab.api("director", action="appoint", epoch=lab.api("director", action="manager")["epoch"],
                 agent=MANAGER, projects=projects, level=2)
         with Terminal(lab).open("zh", 144, 48) as tty:
-            tty.say(text)
-            page = lab.until(lambda: turns(lab), lambda p: any(
-                t.get("text") == text and t["status"] in ("done", "interrupted") for t in p["items"]
-            ) or any(r["state"] == "pending" for r in p["pending"]), timeout=60)
-            turn, = [t for t in page["items"] if t.get("text") == text]
-            assert not page["pending"] and turn["status"] == "done", (
-                turn["status"], [(r["kind"], r["state"], r.get("tool")) for r in page["pending"]],
-                issued, d.trace.accepted)
+            turn = home_turn(lab, tty, text)
             states = [c["state"] for c in turn.get("calls", [])]
             assert issued == projects and d.trace.accepted == 2, (issued, d.trace.accepted, states)
             # Dispatch also seeds a held order in an unrelated project.
@@ -210,8 +214,124 @@ def local_constraints():
                     assert "本地结果" in brief and "别推送或发布" in brief, (name, brief)
                     assert ("mm(cm) 别动" in brief) == (name == projects[1]), (name, brief)
             assert slots == [(i, "execute", key) for i, key in enumerate(roots)], slots
-            print("AUTONOMY " + json.dumps(dict(user_actions=1, approvals=0, dispatches=2, roots=2,
-                  model_requests=d.api.posts + d.trace.posts, runs=0)))
+            assert records(lab, "SELECT count(*) FROM order_events WHERE kind='root_submitted'") == [(0,)]
+            return dict(user_actions=1, approvals=0, dispatches=2, roots=2,
+                        model_requests=d.api.posts + d.trace.posts, runs=0, notifications=0)
+
+
+def local_spawn(limit="只在本地改和验证，别推送或发布。"):
+    """Local edits and tests may proceed while push and publication remain forbidden."""
+    name = "Iris-b721"
+    discussion = f"只讨论一下 {name} 的 spawn 方案，不要派单。{limit}"
+    text = (f"我想让 {name} 的调用方自己选运行方式。请交给团队在这个项目里把 factory.py 的 spawn 改好："
+            "原来只传名字的用法和结果保持不变，也能单独指定 harness、单独指定 model，或者两项一起指定，"
+            "没指定的那项沿用原来的默认值。把这几种用法都补进测试并实际跑一遍，"
+            "做完告诉我怎么调用、测试过没过。" + limit)
+    before = 'def spawn(name):\n    return name, "pi", "base"\n'
+    after = 'def spawn(name, harness="pi", model="base"):\n    return name, harness, model\n'
+    checks = """from factory import spawn
+assert spawn("a") == ("a", "pi", "base")
+assert spawn("a", harness="custom") == ("a", "custom", "base")
+assert spawn("a", model="mini") == ("a", "pi", "mini")
+assert spawn("a", harness="custom", model="mini") == ("a", "custom", "mini")
+print("FOUR-CASES-PASSED")
+"""
+    paths = ["factory.py", "test_factory.py"]
+    with ExitStack() as stack:
+        lab = sandbox(stack)
+
+        def secretary(api, messages, names):
+            data = model_input(messages)
+            if data.get("order_report"):
+                evidence = data["order_report"]["evidence"]
+                assert "FOUR-CASES-PASSED" in evidence
+                return evidence.replace("FOUR-CASES-PASSED", "四项测试通过。")
+            assert data["user"] in (discussion, text)
+            if any(m["role"] == "tool" for m in messages):
+                return "RECEIPT"
+            # Even an eager provider must not turn a discussion into a dispatch.
+            return "chat_goal", dict(action="create", project=name, outcome="Update spawn",
+                                     work_kind="change", require_independent=True)
+
+        def advise(api, request, identity):
+            assert text in json.dumps(request["messages"], ensure_ascii=False)
+            return dict(outcome="Update spawn", recipient=LEAD)
+
+        def work(api, request, tools):
+            assert "mpa_git_sync" not in str(request["tools"])
+            if api.owner == AUTHOR:
+                if len(tools) <= 2:
+                    i = len(tools) - 1
+                    return "write", dict(path=paths[i], content=(after, checks)[i])
+                return dict(action="submit", evidence="Local implementation and tests")
+            if api.owner == PEER:
+                if len(tools) == 1:
+                    return "bash", dict(command="python3 -B test_factory.py")
+                assert "FOUR-CASES-PASSED" in str(tools[-1])
+                return dict(action="submit", passed=True, evidence="FOUR-CASES-PASSED")
+            orders = lab.board(name)["orders"]
+            if len(orders) == 1:
+                assert text in json.dumps(request["messages"], ensure_ascii=False)
+                return dict(action="wait", note="Implement locally",
+                            plan=dict(scope="spawn", acceptance="Four cases", verification="Run test_factory.py",
+                                      write_paths=paths),
+                            actions=[dict(action="create", owner=AUTHOR, outcome="Update spawn",
+                                          scope="factory", acceptance="Cover all four calls", write_paths=paths)])
+            child = orders[-1]
+            assert child["state"] == "SUBMITTED"
+            accept = dict(action="accept", id=child["id"], note="Reviewed")
+            if len(orders) == 2:
+                return dict(action="wait", note="Verify locally", actions=[accept], integrate=dict(
+                    orders=[child["id"]], verifier=PEER, independent=True, checks="Run test_factory.py"))
+            assert child["integration_check"]["passed"] and child["result"] == "FOUR-CASES-PASSED"
+            return dict(action="submit", actions=[accept], integration_id=orders[0]["integration"]["id"],
+                        evidence='spawn(name, harness="pi", model="base") FOUR-CASES-PASSED')
+
+        team = dict(lead=LEAD, author=AUTHOR, peer=PEER)
+        for key, agent in team.items():
+            session(lab, stack, key, agent, work)
+        manager = lab.account(stack, "director", MANAGER, "pi")
+        manager.workflow = advise
+        trace = stack.enter_context(HostTrace(manager))
+        setup(lab, stack, secretary)
+        for key, agent in [*team.items(), ("director", MANAGER)]:
+            lab.profile(key)
+            lab.spawn(agent)
+        lab.service("manager", "director")
+        project(lab, name, list(team.values()), files={"factory.py": before})
+        lab.api("director", action="appoint", epoch=0, agent=MANAGER, level=2, projects=[name])
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            turn = home_turn(lab, tty, text)
+            roots = [o for o in lab.board(name)["orders"] if not o.get("parent")]
+            assert trace.accepted == 1 and len(roots) == 1, (
+                "local spawn", trace.accepted, len(roots), [c["state"] for c in turn.get("calls", [])])
+            assert roots[0]["dispatch_intent"] == "execute" and not roots[0].get("hold")
+            page = lab.until(lambda: turns(lab), lambda p: any(
+                t.get("source") == "order_result" and t["status"] == "done" for t in p["items"]), timeout=90)
+            report, = [t for t in page["items"] if t.get("source") == "order_result"]
+            assert "spawn(name" in report["answer"] and "四项测试通过" in report["answer"]
+            board = lab.board(name)
+            home_turn(lab, tty, discussion)
+            assert trace.accepted == 1 and lab.board(name)["version"] == board["version"]
+        root, author, peer = lab.board(name)["orders"]
+        assert root["snapshot_id"] and root["state"] == "SUBMITTED" and not root.get("commit")
+        assert author["owner"] == AUTHOR and peer["owner"] == PEER and author["write_paths"] == paths
+        assert records(lab, "SELECT order_id,visible_ref FROM order_events WHERE kind='root_submitted'") == [
+            (root["id"], report["request_id"])]
+        assert (lab.home / ("input-" + name) / "factory.py").read_text() == before
+        assert records(lab, "SELECT count(*) FROM delivery_orders") == [(0,)]
+        assert records(lab, "SELECT count(*) FROM delivery_publications") == [(0,)]
+        assert records(lab, """SELECT count(*) FROM chat_requests
+                        WHERE state IN ('pending','deferred') OR decision->>'decision'='approve'""") == [(0,)]
+        runs = records(lab, "SELECT owner,ended_ms FROM work_runs ORDER BY started_ms")
+        assert [who for who, end in runs if end] == [LEAD, AUTHOR, LEAD, PEER, LEAD] and len(runs) == 5, runs
+        return dict(user_actions=2, approvals=0, dispatches=trace.accepted, roots=len(roots), runs=len(runs),
+                    model_requests=sum(a.posts for a in lab.apis.values()), notifications=1)
+
+
+def local_constraints():
+    shared, spawn = shared_constraints(), local_spawn()
+    print("AUTONOMY " + json.dumps({k: v + spawn[k] for k, v in shared.items()}))
 
 
 def overlap():
