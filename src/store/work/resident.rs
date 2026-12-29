@@ -278,6 +278,43 @@ pub(super) fn scope(db: &Connection, project: &str, agent: &str) -> Result<Value
     )
 }
 
+// A start receipt is replayable. Its private context is available only
+// while the same verified captain still owns that live execution.
+pub(super) fn attach_brief(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    actor: &str,
+    request: &Value,
+    response: &mut Value,
+) -> Result<()> {
+    if request["action"] != "start"
+        || b.enabled
+        || !b.leader(actor)
+        || !response["attempt"].is_string()
+    {
+        return Ok(());
+    }
+    let id = field(request, "id")?;
+    let Some(order) = b
+        .orders
+        .iter()
+        .find(|o| o.id == id && o.parent.is_none() && o.owned_by(actor) && o.state == "RUNNING")
+    else {
+        return Ok(());
+    };
+    match verify(db, p, actor, order, response) {
+        Ok(()) => {
+            if let Some(brief) = personal::leader_brief(db, &p.name, id)? {
+                response["handoff"] = brief;
+            }
+        }
+        Err(Error::Conflict(reason)) if reason == "stale_order_attempt" => (),
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
 pub(super) fn verify(
     db: &Connection,
     p: &ProjectRecord,

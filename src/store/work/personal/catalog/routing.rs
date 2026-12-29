@@ -17,7 +17,7 @@ pub(super) fn tools() -> [Value; 2] {
             &["project","action","outcome"],
             json!({"project":target,"action":{"type":"string","enum":["create"]},"item":item,
                 "outcome":outcome,"work_kind":{"type":"string","enum":["change","read_only"]},
-                "dispatch":{"type":"string","enum":["queue","register","execute","hold"]},
+                "dispatch":{"type":"string","enum":["register","execute","hold"]},
                 "require_independent":{"type":"boolean"},"write_paths":paths}),false),
         mcp_tool("chat_order",
             "Schedule work within this team's existing membership. Keep a named owner. Use an existing parent for a subtask. Never change appointments, scope or publication settings.",
@@ -39,6 +39,10 @@ mod tests {
         assert_eq!(
             names,
             ["chat_goal", "chat_order", "chat_lookup", "chat_question"]
+        );
+        assert_eq!(
+            active[0]["inputSchema"]["properties"]["dispatch"]["enum"],
+            json!(["register", "execute", "hold"])
         );
         for tool in active.iter().take(2) {
             let props = &tool["inputSchema"]["properties"];

@@ -139,6 +139,79 @@ pub(super) fn constrain(db: &Connection, turn: &mut Value, effect: &Value) -> Re
     Ok(())
 }
 
+fn details(item: &FrozenItem) -> Result<String> {
+    let mut brief = prompt_text(&item.evidence)?;
+    for clause in entries(&item.constraints["shared_clauses"])
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        brief.push('\n');
+        brief.push_str(&prompt_text(clause)?);
+    }
+    Ok(brief)
+}
+
+// A user can clarify a previously blocked proposal by referring to the
+// immediately preceding message. Carry over only their matching project
+// details. The current turn alone supplies authorization, timing and paths.
+fn project_brief(call: &Call<'_>, selected: &FrozenItem, name: &str) -> Result<String> {
+    let mut brief = details(selected)?;
+    let prompt = intent::split_quoted_spans(field(call.turn, "prompt")?)
+        .0
+        .to_lowercase();
+    if ![
+        "按上一条",
+        "沿用上一条",
+        "同上一条",
+        "as in my previous message",
+        "as in the previous message",
+    ]
+    .iter()
+    .any(|phrase| prompt.contains(phrase))
+        || !manager::named_project(call.db, call.turn, name)?
+    {
+        return Ok(brief);
+    }
+    let previous: Option<String> = call.db.query_row(
+        "SELECT t.request_id FROM personal_turns t
+         WHERE t.seq=(SELECT max(p.seq) FROM personal_turns p WHERE
+           p.seq < (SELECT seq FROM personal_turns WHERE request_id=?1)
+           AND p.identity=?2 AND p.body->>'source'='local_human_composer')
+         AND t.status='done' AND t.body->>'session'=?3
+         AND EXISTS (SELECT 1 FROM chat_calls c WHERE c.session=?3 AND c.turn=t.request_id
+           AND c.tool='chat_goal' AND c.args->>'action'='create'
+           AND c.result->>'state'='blocked_by_turn_intent'
+           AND c.result->>'$.source.topic_instance'=?4 AND c.result->>'$.source.topic_project'=?5)
+         AND NOT EXISTS (SELECT 1 FROM chat_requests q WHERE q.turn=t.request_id AND q.kind='plan')",
+        params![call.key(), field(&call.turn["to"],"identity")?, call.session(), selected.uid, name],
+        |r| r.get(0)
+    ).optional()?;
+    let Some(key) = previous else {
+        return Ok(brief);
+    };
+    let old = receipt(call.db, &key)?;
+    if old["to"] != call.turn["to"]
+        || old["model"]["fingerprint"] != call.turn["model"]["fingerprint"]
+        || !manager::named_project(call.db, &old, name)?
+    {
+        return Ok(brief);
+    }
+    let prior_call = Call {
+        turn: &old,
+        id: call.id.clone(),
+        ..*call
+    };
+    let mut candidates = items::identify(&prior_call, name, &selected.uid)?
+        .into_iter()
+        .filter(|item| item.uid == selected.uid);
+    if let Some(part) = candidates.next().filter(|_| candidates.next().is_none()) {
+        let context = details(&part)?;
+        brief.push_str("\nPrevious user requirements · 上一条要求\n");
+        brief.push_str(&context);
+    }
+    Ok(brief)
+}
+
 /// Recompute the binding at approval too. A new board version, a new host or
 /// a different plan id cannot create another item or change its incarnation.
 pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
@@ -154,6 +227,7 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
     let Some(selected) = select(&list, uid, call.args)? else {
         return Ok(Preview::Unavailable("outside_dispatch_items"));
     };
+    let brief = project_brief(call, selected, name)?;
     let mut binding = json!({"source":origin,"slot":selected.slot});
     if let Some(prev) = selected.constraints["after"].as_u64() {
         let dependency = list
@@ -194,10 +268,13 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
             }
         }
     }
-    if effect["action"] == "consult_manager" && list.len() > 1 {
-        effect["context"]["user"] = json!(prompt_text(&selected.evidence)?);
-        effect["context"]["item"] = json!(selected.slot + 1);
+    if effect["action"] == "consult_manager" {
+        effect["context"]["user"] = json!(brief);
+        if list.len() > 1 {
+            effect["context"]["item"] = json!(selected.slot + 1);
+        }
     }
+    binding["brief"] = json!(brief);
     effect["dispatch_item"] = binding;
     Ok(preview)
 }

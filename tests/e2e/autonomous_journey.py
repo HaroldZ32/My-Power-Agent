@@ -36,8 +36,10 @@ SEATS = dict(lead=LEAD, implement=AUTHOR, verify=PEER)
 RESIDENT = "请给 My-Power-Agent 项目派一个只读任务，核对负责人的工程名和工作分支并提交结果。"
 
 
-def engineer(lab, gate, git):
+def engineer(lab, gate, git, managed):
     def reply(api, req, tools):
+        if api.owner != LEAD:
+            assert SPAWN not in json.dumps(req["messages"], ensure_ascii=False), "private Leader brief leaked"
         if api.owner == AUTHOR:
             if len(tools) == 1:
                 return "write", dict(path="spawn.py", content=AFTER)
@@ -56,6 +58,10 @@ def engineer(lab, gate, git):
             assert "SPAWN-CHECK-PASSED" in str(tools[-1])
             return dict(action="submit", passed=True, evidence="SPAWN-CHECK-PASSED")
         assert api.owner == LEAD
+        if not tools or len(tools) == 1:
+            prompt = json.dumps(req["messages"], ensure_ascii=False)
+            assert SPAWN in prompt, "the original user requirements did not reach the Leader"
+            assert ("At next availability" in prompt) == managed, "Leader scheduling advice"
         orders = lab.board(PROJECT)["orders"]
         if len(orders) == 1:
             assert orders[0]["owner"] == LEAD and not orders[0].get("write_paths")
@@ -123,6 +129,7 @@ def resident(lab, request, tools):
         (run,), = dbrows(lab, "SELECT run FROM order_attempts WHERE ended_ms IS NULL")
         if "branch_name" not in str(tools[-1]):
             assert run in str(tools[-1])
+            assert RESIDENT in str(tools[-1]) and "At next availability" in str(tools[-1])
             return "project_info", {}
         assert PROJECT in str(tools[-1]) and LEAD in str(tools[-1])
         branch = re.search(r'"branch_name"\s*:\s*"([^"]+)"', str(tools[-1]))
@@ -173,7 +180,8 @@ def team(lab, stack, mode, gate, legacy):
     def advice(api, request, identity):
         prompt = json.dumps(request["messages"], ensure_ascii=False)
         assert assignment in prompt
-        outcome = "Check project name and branch" if mode == "resident" else GOAL
+        # A dispatch summary is deliberately less specific than the human request.
+        outcome = "Check project name and branch" if mode == "resident" else "Update the agent factory"
         return dict(outcome="Inspect " + items[-1] if items else outcome, recipient=LEAD,
                     schedule="On hold" if mode == "hold" else "At next availability")
 
@@ -185,7 +193,7 @@ def team(lab, stack, mode, gate, legacy):
         assert "spawn" in str(tools[-1])
         return dict(action="submit", evidence=f"CHECK-PASSED-{api.checked}")
 
-    script = inspect if mode in ("hold", "multi") else engineer(lab, gate, mode == "git")
+    script = inspect if mode in ("hold", "multi") else engineer(lab, gate, mode == "git", mode != "leader")
     if mode == "resident":
         session(lab, stack, "captain", LEAD, lambda api, req, turns: resident(lab, req, turns), "project_plan")
         lab.env["MPA_PI_SOURCE_AGENT_DIR"] = str(lab.home / "private-captain")

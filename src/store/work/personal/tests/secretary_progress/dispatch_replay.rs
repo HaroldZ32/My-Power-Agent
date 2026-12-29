@@ -971,8 +971,76 @@ fn a_code_restriction_keeps_named_documentation_in_its_own_project() {
         assert_eq!(b.orders.len(), 1);
         assert_eq!(b.orders[0].write_paths, [file]);
         assert_eq!(b.orders[0].state, "READY");
+        assert_document_details(&s, project, file, other, i);
     }
     assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+}
+
+fn assert_document_details(s: &Store, project: &str, file: &str, other: &str, i: usize) {
+    let message:String=s.db.query_row("SELECT body->>'$.effect.context.user' FROM chat_requests WHERE decision->>'decision'='manager_advice' AND body->>'$.effect.target.project'=? ORDER BY seq DESC LIMIT 1", [project], |r| r.get(0)).unwrap();
+    let b = current(s, project);
+    let root = &b.orders[0];
+    let work = orders::leader_brief(&s.db, project, &root.id)
+        .unwrap()
+        .unwrap()["user"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        orders::leader_brief(&s.db, ["Kestrel-4266", "Orchid-b254"][i], &root.id)
+            .unwrap()
+            .is_none()
+    );
+    for details in [message, work] {
+        for phrase in [file, "中文速查卡", "运行结果", ["关键字", "36 小时"][i]] {
+            assert!(
+                details.contains(phrase),
+                "missing {phrase} for {project}: {details}"
+            );
+        }
+        assert!(!details.contains(other), "mixed projects: {details}");
+        assert!(
+            !details.contains(["负半天", "runner"][i]),
+            "mixed projects: {details}"
+        );
+    }
+}
+
+#[test]
+fn explicit_reference_preserves_only_the_previous_project_brief() {
+    let mut s = store();
+    manager(&mut s, "Orchid-b254");
+    another_team(&mut s, true, "Kestrel-4266");
+    let prior = "明天新人要同时接手两个项目，麻烦让两个团队各写一张中文速查卡。Orchid-b254 在项目根目录放一份 SPAWN.md，展示默认调用和同时指定 runner、model 的用法，提醒只能用关键字传这两项。Kestrel-4266 在自己的根目录放一份 TIME.md，演示 36 小时换成天和负半天换回小时。两边都要给出运行结果，实际试过例子再交给我，各自只加自己的文档，别改代码。";
+    ask(&s.db, "earlier", prior);
+    let pairs = [
+        ("Orchid-b254", "SPAWN.md", "TIME.md"),
+        ("Kestrel-4266", "TIME.md", "SPAWN.md"),
+    ];
+    let args = |project: &str, path: &str| json!({"action":"create","project":project,"work_kind":"change","write_paths":[path]});
+    // Replay a previous client that withheld both assignments under a code hold.
+    for (project, file, _) in pairs {
+        let mut prev = args(project, file);
+        prev["write_paths"] = json!([file, "src"]);
+        assert_eq!(
+            propose(&s.db, "earlier", prev)["state"],
+            "blocked_by_turn_intent"
+        );
+    }
+    finish(
+        &s.db,
+        &json!({"action":"personal.finish","request_id":"earlier","answer":"No orders created."}),
+    )
+    .unwrap();
+    ask(&s.db,"long","明天是新人使用的时间，今天就要交付。请现在同时把上面两张速查卡安排给各自团队，Orchid-b254 做 SPAWN.md，Kestrel-4266 做 TIME.md，示例和范围都按上一条来。");
+    for (i, (project, file, other)) in pairs.into_iter().enumerate() {
+        if i > 0 {
+            launch(&s.db, "long").unwrap();
+        }
+        let done = next(&mut s, "long", args(project, file));
+        assert_eq!(done["result"]["item"], i + 1);
+        assert_document_details(&s, project, file, other, i);
+    }
 }
 
 #[test]

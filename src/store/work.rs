@@ -2029,7 +2029,8 @@ impl Store {
         if key.starts_with("internal:") {
             return invalid("reserved_request_id");
         }
-        if let Some(response) = replay(tx, project, actor, key, req)? {
+        if let Some(mut response) = replay(tx, project, actor, key, req)? {
+            resident::attach_brief(tx, &p, &b, actor, req, &mut response)?;
             return Ok(ControlOutcome::plain(response));
         }
         if matches!(action, "resume" | "merge_history")
@@ -2198,6 +2199,7 @@ impl Store {
                 return conflict("unverified_work_actor");
             }
         }
+        resident::attach_brief(tx, &p, &b, actor, req, &mut result)?;
         Ok(b.notify(&p, before, result))
     }
 
@@ -2396,6 +2398,11 @@ impl Store {
             }
         }
         if o.parent.is_none() {
+            if b.leader(&o.owner) {
+                if let Some(brief) = personal::leader_brief(&tx, &p.name, &o.id)? {
+                    result["order"]["handoff"] = brief;
+                }
+            }
             result["questions"] = questions::claim(&b, o);
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()

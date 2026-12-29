@@ -403,28 +403,71 @@ fn listed(evidence: &str) -> Option<Listing<'_>> {
 
 fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let mut list = Vec::new();
-    let unquoted = intent::split_quoted_spans(original).0.to_lowercase();
-    let mut global_read_only = false;
-    let mut global_hold = false;
-    let mut global_direct = false;
-    for clause in unquoted.split(['，', ',', '；', ';', '。', '！', '!', '\n']) {
-        if any(
-            clause,
+    // A qualifier following a named item belongs to that item, including
+    // after a comma. Only a preamble or an explicitly shared instruction
+    // applies to the other projects. Do not copy named clauses into a peer's
+    // brief, even when they happen to contain words such as “all”.
+    let mut preamble = true;
+    let mut universal = false;
+    let mut common = Vec::new();
+    let mut limits = Vec::new();
+    for segment in original.split_inclusive(['，', ',', '；', ';', '。', '！', '!', '\n']) {
+        let clause = segment
+            .trim_matches(['，', ',', '；', ';', '。', '！', '!', '\n'])
+            .trim();
+        let (outer, quoted) = intent::split_quoted_spans(clause);
+        let plain = outer.to_lowercase();
+        let refers_to_project = named.iter().any(|part| {
+            intent::contains_target_token(&plain, &part.project)
+                || manager::initials(&part.project)
+                    .is_some_and(|abbr| intent::contains_target_token(&plain, &abbr))
+        });
+        if refers_to_project {
+            preamble = false;
+            universal = false;
+        }
+        let shared = any(
+            &plain,
             &[
-                "所有", "都", "两项", "全部", "全程", "一律", "均", "both ", "all ", "neither ",
-                "every ",
+                "两边",
+                "两项都",
+                "两项均",
+                "每一项",
+                "每个项目",
+                "两个团队",
+                "所有项目",
+                "所有工程",
+                "全部",
+                "一律",
+                "各自",
+                "双方",
+                "两个项目都",
+                "所有任务",
+                "both ",
+                "all projects",
+                "all tasks",
+                "each team",
+                "each project",
+                "neither ",
             ],
-        ) || !named
-            .iter()
-            .any(|part| intent::contains_target_token(clause, &part.project))
-            && !any(clause, &["项目", "工程", "project "])
-        {
-            let part = json!({"prompt":clause});
-            global_read_only |= intent::investigation::read_only(&part);
-            global_hold |= intent::turn_holds_execution(&part);
-            global_direct |= direct_to_leader(clause);
+        );
+        if shared && !refers_to_project {
+            universal = true;
+        }
+        if preamble || universal {
+            limits.push(plain);
+            if universal && quoted.is_empty() && !clause.is_empty() {
+                common.push(clause);
+            }
+        }
+        if segment.ends_with(['；', ';', '。', '！', '!', '\n']) {
+            universal = false;
         }
     }
+    let global = json!({"prompt":limits.join("，")});
+    let global_hold = intent::turn_holds_execution(&global);
+    let global_read_only = intent::investigation::read_only(&global);
+    let global_direct = limits.iter().any(|c| direct_to_leader(c));
     for (index, current) in named.iter().enumerate() {
         let end = named[index + 1..]
             .iter()
@@ -432,7 +475,6 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             .map(|p| p.start)
             .unwrap_or(original.len());
         let evidence = original[current.start..end].trim();
-        let part = json!({"prompt":evidence});
         let previous =
             original[..current.start].trim_end_matches(['，', ',', '；', ';', '。', '\n', ' ']);
         let instruction = intent::split_quoted_spans(evidence).0.to_lowercase();
@@ -448,6 +490,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             .as_ref()
             .map(|v| intent::meeting_limits(v.heading))
             .unwrap_or_default();
+        let heading = listing.as_ref().map(|v| v.heading).unwrap_or_default();
         let entries = listing.map(|v| v.items);
         let count = if shared {
             1
@@ -460,10 +503,16 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             .map_err(|_| Error::Request("dispatch_items_too_large".into()))?;
         for n in 0..count {
             let evidence = entries.as_ref().map_or(evidence, |v| v[n]);
+            let local = if heading.is_empty() {
+                evidence.to_string()
+            } else {
+                format!("{heading}：{evidence}")
+            };
+            let part = json!({"prompt":local});
             let slot = list.len() as u64;
             let mut constraints = json!({"project":current.project, "clause":current.start,
                 "hold":intent::turn_holds_execution(&part) || global_hold,
-                "direct_to_leader":global_direct || direct_to_leader(&instruction),
+                "direct_to_leader":global_direct || direct_to_leader(&intent::split_quoted_spans(&local).0.to_lowercase()),
                 "read_only":intent::investigation::read_only(&part) || global_read_only});
             let (first, decision) = intent::meeting_limits(evidence);
             let decision = decision || decision_all;
@@ -476,6 +525,17 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             }
             if count > 1 {
                 constraints["variant"] = json!(n + 1);
+            }
+            let mut extra: Vec<_> = common
+                .iter()
+                .copied()
+                .filter(|s| !local.contains(s))
+                .collect();
+            if !heading.is_empty() {
+                extra.insert(0, heading);
+            }
+            if !extra.is_empty() {
+                constraints["shared_clauses"] = json!(extra);
             }
             list.push(FrozenItem {
                 uid: current.uid.clone(),
@@ -590,6 +650,76 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_and_file_restrictions_follow_the_addressed_item() {
+        for (text, hold, readonly) in [
+            (
+                "请给 delta 做登录修复，先别开工；另给 omega 直接安排导出修复。",
+                [true, false],
+                [false, false],
+            ),
+            (
+                "请给 delta 直接安排导出修复。另给 omega 做登录修复，先别开工。",
+                [false, true],
+                [false, false],
+            ),
+            (
+                "请给 delta 调查问题，别改代码。另给 omega 修复导出。",
+                [false, false],
+                [true, false],
+            ),
+            (
+                "请给 delta 修复导出。另给 omega 调查问题，别改代码。",
+                [false, false],
+                [false, true],
+            ),
+            (
+                "先别开工，请给 delta 调查导出。另给 omega 调查导入。",
+                [true, true],
+                [false, false],
+            ),
+            (
+                "请给 delta 调查导出。另给 omega 调查导入。两项都先别开工，全程只读。",
+                [true, true],
+                [true, true],
+            ),
+        ] {
+            let named = [
+                Named {
+                    project: "delta".into(),
+                    uid: "a".into(),
+                    start: 0,
+                },
+                Named {
+                    project: "omega".into(),
+                    uid: "b".into(),
+                    start: text.find("另给").unwrap(),
+                },
+            ];
+            let list = parts(text, &named).unwrap();
+            assert_eq!(list.len(), 2);
+            for (i, item) in list.iter().enumerate() {
+                assert_eq!(item.constraints["hold"], hold[i], "{text} {i}");
+                assert_eq!(item.constraints["read_only"], readonly[i], "{text} {i}");
+            }
+        }
+        let text = "请给 delta 分别完成两项任务：调查登录，全程只读；修复导出，先别开工。";
+        let list = parts(
+            text,
+            &[Named {
+                project: "delta".into(),
+                uid: "a".into(),
+                start: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(list.len(), 2);
+        for (i, item) in list.iter().enumerate() {
+            assert_eq!(item.constraints["read_only"], i == 0, "{text} {i}");
+            assert_eq!(item.constraints["hold"], i == 1, "{text} {i}");
+        }
+    }
 
     #[test]
     fn only_the_selected_project_bypasses_the_manager_unless_directed_globally() {
