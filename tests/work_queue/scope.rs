@@ -1,9 +1,16 @@
 use super::*;
 fn setup() -> (Fixture, Store, Value) {
+    setup_with_policy(false)
+}
+
+fn setup_with_policy(bound: bool) -> (Fixture, Store, Value) {
     let f = Fixture::new();
     f.db().execute("DELETE FROM project_members", []).unwrap();
     let mut s = f.open();
     automatic(&mut s, "a");
+    if bound {
+        grant_project_scope(&f);
+    }
     let mut g = goal();
     g["write_paths"] = json!(["src"]);
     let root = write(&mut s, "a", g);
@@ -43,6 +50,33 @@ fn decide(s: &mut Store, request: Value) -> Result<Value, String> {
     }))
     .map(|o| o.value)
     .map_err(|e| e.code().into())
+}
+
+#[test]
+fn meeting_hold_keeps_an_inflight_members_scope_request_pending() {
+    let (_f, mut s, root) = setup();
+    let run = internal(&mut s, W::Next);
+    assert_eq!(run["owner"], "2");
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let mut spec = json!({"action":"meeting.preview","expected_instance":board["instance"],
+        "goal":root,"affected":[run["order_id"]],"topic":"Parser","question":"Which format?",
+        "impact":"Changes validation","options":["JSON","CSV"]});
+    let preview = user(&mut s, "a", spec.clone());
+    spec["action"] = json!("meeting.open");
+    spec["preview"] = preview["preview"].clone();
+    let meeting = write(&mut s, "a", spec);
+    let result = complete(
+        &mut s,
+        &run,
+        json!({"action":"scope.request","write_paths":["src/parser"],"reason":"fix needs code"}),
+    );
+    assert_eq!(result["state"], "WAITING", "{result}");
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let child = &board["orders"][1];
+    assert_eq!(child["meeting_waits"], json!([meeting["meeting_id"]]));
+    assert_eq!(child["scope_request"]["status"], "pending");
+    assert_eq!(child["scope_request"]["run"], run["run"]);
+    assert!(child["write_paths"].is_null());
 }
 
 #[test]
@@ -124,4 +158,61 @@ fn v10_releasing_a_project_pause_does_not_expand_the_requested_scope() {
     write(&mut s, "a", json!({"action":"automatic","on":true}));
     let job = internal(&mut s, W::Next);
     assert_eq!(job["order"]["write_paths"], json!(["tests"]));
+}
+
+fn grant_project_scope(f: &Fixture) {
+    f.db()
+        .execute(
+            "UPDATE secretary_service SET policy=json_set(policy,'$.snapshots.a',json(?))",
+            [json!({"digest":"scope","write_paths":["src"]}).to_string()],
+        )
+        .unwrap();
+}
+
+#[test]
+fn v10_revoking_project_scope_fences_a_child_granted_writes_after_inspection() {
+    let (f, mut s, _) = setup_with_policy(true);
+    let (_, mut approval) = ask(&mut s, json!(["src/parser"]));
+    let review = internal(&mut s, W::Next);
+    assert_eq!(review["owner"], "1");
+    approval.as_object_mut().unwrap().remove("request_id");
+    let result = complete(
+        &mut s,
+        &review,
+        json!({"action":"wait","note":"continue","actions":[approval]}),
+    );
+    assert_eq!(result["state"], "WAITING");
+    let revoke = || {
+        f.db()
+            .execute(
+                "UPDATE secretary_service SET policy=json_remove(policy,'$.snapshots.a')",
+                [],
+            )
+            .unwrap();
+    };
+    revoke();
+    assert!(internal(&mut s, W::Next).is_null());
+    let blocked = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(
+        blocked["orders"][1]["dispatch_blocker"],
+        "write_permission_changed"
+    );
+
+    grant_project_scope(&f);
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order_id"], approval["id"]);
+    assert_eq!(job["order"]["write_paths"], json!(["src/parser"]));
+    let active = || W::Active {
+        run: job["run"].as_str().unwrap().into(),
+    };
+    assert_eq!(internal(&mut s, active()), true);
+    revoke();
+    assert_eq!(internal(&mut s, active()), false);
+    let late = complete(
+        &mut s,
+        &job,
+        json!({"action":"submit","evidence":"old scope"}),
+    );
+    assert_eq!(late["state"], "FAILED");
+    assert_eq!(late["error"], "write_permission_changed");
 }
