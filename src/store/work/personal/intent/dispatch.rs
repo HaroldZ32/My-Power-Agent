@@ -939,7 +939,7 @@ fn assignment_with_limits(turn: &Value, project: Option<&str>) -> bool {
                     .filter_map(Value::as_str)
                     .map(str::to_lowercase),
             );
-            let independent = !context.iter().any(|c| delivery_limit(c))
+            let independent = !context.iter().any(|c| publication_limit(c))
                 && context.iter().any(|c| directive(c, project));
             if !independent && !paired_delivery(&context) {
                 return false;

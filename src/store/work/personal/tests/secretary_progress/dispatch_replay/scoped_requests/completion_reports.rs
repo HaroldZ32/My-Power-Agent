@@ -416,8 +416,60 @@ fn local_delivery_never_cancels_a_retraction() {
 }
 
 #[test]
+fn local_work_still_obeys_explicit_start_restrictions() {
+    for hold in [
+        "请勿开工",
+        "先别开始",
+        "请先不要启动",
+        "暂不执行",
+        "Please don’t start",
+        "Do not begin work",
+    ] {
+        for order in [true, false] {
+            let (s, [project, _]) = projects();
+            let local = "只在本地改和验证，别推送或发布。";
+            let request = format!("请给 {project} 修复导出。");
+            let text = if order {
+                format!("{request}{hold}。{local}")
+            } else {
+                format!("{request}{local}{hold}。")
+            };
+            let sent = secretary_input(&s, &text);
+            let forced = propose(&s.db, "long", goal(&project));
+            assert_eq!(
+                forced["state"], "blocked_by_turn_intent",
+                "{text}: {forced}"
+            );
+            assert!(intent::turn_holds_execution(&sent), "{text}");
+            assert_ne!(sent["turn_intent"]["may_propose_local_goal"], true);
+            assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+            assert!(current(&s, &project).orders.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_prohibition_on_starting_does_not_authorize_an_order() {
+    for text in [
+        "请勿开工。",
+        "先别开始。",
+        "暂不执行。",
+        "Please don’t start.",
+        "Do not begin work.",
+    ] {
+        let (s, [project, _]) = projects();
+        ask(&s.db, "long", text);
+        let prompt = json!({"project":project,"action":"create","work_kind":"change"});
+        let reply = propose(&s.db, "long", prompt);
+        assert_ne!(reply["state"], "waiting", "{text}: {reply}");
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+        assert!(current(&s, &project).orders.is_empty());
+    }
+}
+
+#[test]
 fn local_delivery_limits_belong_to_the_team_they_follow() {
-    for tail in ["", "只在本地修改，别推送或发布。"] {
+    for tail in ["", "只在本地修改。", "只在本地修改，别推送或发布。"] {
         let (mut s, names) = projects();
         let [first, second] = &names;
         let text =
@@ -436,7 +488,7 @@ fn local_delivery_limits_belong_to_the_team_they_follow() {
                 for clause in ["只在本地修改", "别推送或发布"] {
                     assert_eq!(
                         brief.contains(clause),
-                        i == 1 && !tail.is_empty(),
+                        i == 1 && tail.contains(clause),
                         "{brief}"
                     );
                 }

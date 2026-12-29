@@ -1362,15 +1362,42 @@ fn record_only(clause: &str) -> bool {
     })
 }
 
-// An explicit delay applies to starting the order, not to its due date.
-// Keep this separate from dependencies on acceptance of an earlier item.
-fn deferred_start(clause: &str) -> bool {
+fn timing_clause(clause: &str) -> &str {
     let clause = clause.trim_end_matches(['.', '。']).trim();
-    let clause = clause
+    clause
         .strip_prefix('请')
         .or_else(|| clause.strip_prefix("please "))
         .unwrap_or(clause)
-        .trim();
+        .trim()
+}
+
+// A prohibition on starting can defer an assignment but cannot supply one.
+// Match a complete command so “请勿开始新的会议” keeps its own object.
+fn prohibits_start(clause: &str) -> bool {
+    let command = timing_clause(clause);
+    let timing = command
+        .strip_prefix("暂时")
+        .or_else(|| command.strip_prefix(['先', '暂']))
+        .unwrap_or(command);
+    ["勿", "别", "不要", "不", "禁止"].iter().any(|neg| {
+        timing
+            .strip_prefix(neg)
+            .is_some_and(|action| matches!(action.trim(), "开工" | "开始" | "执行" | "启动"))
+    }) || ["do not ", "don't ", "don’t "].iter().any(|neg| {
+        matches!(
+            command.strip_prefix(neg),
+            Some("start" | "start work" | "begin" | "begin work" | "execute" | "run")
+        )
+    })
+}
+
+// An explicit delay applies to starting the order, not to its due date.
+// Keep this separate from dependencies on acceptance of an earlier item.
+fn deferred_start(clause: &str) -> bool {
+    if prohibits_start(clause) {
+        return true;
+    }
+    let clause = timing_clause(clause);
     let start = ["开工", "开始", "执行", "启动"];
     if let Some(rest) = clause
         .strip_prefix("暂缓")
@@ -1507,9 +1534,10 @@ fn negative_imperative(clause: &str) -> bool {
         .split_once("please ")
         .filter(|(topic, _)| boundary(topic))
         .map_or(head, |(_, request)| request.trim_start());
-    ["do not ", "don't ", "don’t "]
-        .iter()
-        .any(|prefix| command.starts_with(prefix))
+    prohibits_start(head)
+        || ["do not ", "don't ", "don’t "]
+            .iter()
+            .any(|prefix| command.starts_with(prefix))
         || head.split_once('请').is_some_and(|(topic, request)| {
             (boundary(topic) || topic.ends_with("项目") || topic.ends_with("工程"))
                 && ["勿", "不要", "别"]
