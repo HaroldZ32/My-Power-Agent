@@ -18,13 +18,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         let name = field(a, "project")?;
         let options = call.targets()?;
         if options.len() > 1 {
-            return clarify(
-                "Which project? · 请选择项目",
-                options
-                    .iter()
-                    .map(|v| field(v, "project").map(str::to_owned))
-                    .collect::<Result<_>>()?,
-            );
+            return choices::project(&options);
         }
         let Some(item) = options.first() else {
             return Ok(Preview::Unavailable("project_not_found"));
@@ -72,13 +66,20 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             [] => return Ok(Preview::Unavailable("no_competing_demand")),
             [row] => *row,
             _ => {
-                return clarify(
+                let mut options = Vec::with_capacity(conflicts.len());
+                for row in &conflicts {
+                    let id = field(row, "agent")?;
+                    let identity = address::person(call.db, id)?.address.identity;
+                    options.push(json!({"field":"person","value":id,"identity":identity}));
+                }
+                return choices::pick(
                     "Which shared person? · 请选择争用成员",
                     conflicts
                         .iter()
                         .map(|r| Ok(format!("{} #{}", field(r, "name")?, field(r, "agent")?)))
                         .collect::<Result<_>>()?,
-                )
+                    options,
+                );
             }
         }
     };
@@ -100,14 +101,12 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
     if op == "staff" {
         let Some(name) = project else {
-            return clarify(
-                "Where to add one member? · 请选择增援项目",
-                entries(&row["options"]["staff"]["projects"])
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect(),
-            );
+            let projects = entries(&row["options"]["staff"]["projects"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|name| json!({"project":name,"instance":review["boards"][name]["instance"]}))
+                .collect::<Vec<_>>();
+            return choices::project(&projects);
         };
         let mut args = json!({"project":name,"mode":"fill","count":1});
         if a.get("profile").is_some() {

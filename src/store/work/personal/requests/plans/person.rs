@@ -173,11 +173,7 @@ fn collect_person_appointments(db: &Connection, agent_id: &str) -> Result<Value>
 fn resolve_target_project(call: &Call<'_>) -> Result<std::result::Result<Value, Preview>> {
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
-        let names = refs
-            .iter()
-            .map(|r| field(r, "project").map(str::to_owned))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(Err(clarify("Which project? · 请选择项目", names)?));
+        return Ok(Err(choices::project(&refs)?));
     }
     let Some(target) = refs.pop() else {
         return Ok(Err(Preview::Unavailable("project_not_found")));

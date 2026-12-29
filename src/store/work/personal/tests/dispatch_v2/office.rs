@@ -1,5 +1,7 @@
 use super::*;
 
+mod choices;
+
 #[test]
 fn dispatch_v2_legacy_send_only_returns_a_matching_old_receipt() {
     let mut s = store();

@@ -35,7 +35,7 @@ fn resolve_item(
                         )
                     })
                     .collect();
-                Ok(Err(clarify(prompt_label, choices)?))
+                Ok(Err(choices::pick(prompt_label, choices, many.iter().map(|m|json!({"field":if title_key=="topic" {"meeting"} else {"goal"},"value":m["id"]})).collect())?))
             }
         };
     };
@@ -238,13 +238,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     } else {
         let mut targets = call.targets()?;
         if lookup::needs_project_clarification(&targets) {
-            return clarify(
-                "Which project? · 请选择项目",
-                targets
-                    .iter()
-                    .map(|t| field(t, "project").map(str::to_owned))
-                    .collect::<Result<_>>()?,
-            );
+            return choices::project(&targets);
         }
         let Some(t) = targets.pop() else {
             return Ok(Preview::Unavailable("project_not_found"));
@@ -494,9 +488,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             format!("{nm} #{aid} · {}", f["run"].as_str().unwrap_or_default())
                         })
                         .collect();
-                    return clarify(
+                    return choices::pick(
                         "Which failed participant run to retry? · 请选择要重试的参会运行",
                         choices,
+                        failed_runs
+                            .iter()
+                            .map(|f| json!({"field":"run","value":f["run"]}))
+                            .collect(),
                     );
                 }
             }

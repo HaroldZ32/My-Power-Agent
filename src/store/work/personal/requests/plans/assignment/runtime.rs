@@ -132,7 +132,7 @@ fn available_account_choices_for_harness(
     env: &Value,
     harness: &str,
     snapshot: bool,
-) -> Vec<String> {
+) -> Vec<(String, Value)> {
     let mut choices = Vec::new();
     let mut seen = BTreeSet::new();
     for v in entries(&catalog["profiles"]) {
@@ -153,7 +153,7 @@ fn available_account_choices_for_harness(
             acc
         );
         if seen.insert(people::fold(&label)) {
-            choices.push(label);
+            choices.push((label, choices::profile(v)));
         }
     }
     for s in platform_sources(env) {
@@ -164,18 +164,29 @@ fn available_account_choices_for_harness(
             continue;
         }
         let acc = s["alias"].as_str().unwrap_or("source");
-        let label = format!("{acc} · {harness}");
+        let label = format!("{acc} · {harness} · {}", &choices::account_ref(s)[8..16]);
         if seen.insert(people::fold(&label)) {
-            choices.push(label);
+            choices.push((label, choices::account(s)));
         }
     }
     if is_installed(env, harness) && !(snapshot && harness == "agy") {
         let label = format!("host login · {harness}");
         if seen.insert(people::fold(&label)) {
-            choices.push(label);
+            choices.push((label, json!({"field":"account","value":"host login"})));
         }
     }
     choices
+}
+
+fn choose_login(question: &str, choices: Vec<(String, Value)>) -> Result<Preview> {
+    let (labels, options) = choices
+        .into_iter()
+        .map(|(label, mut opt)| {
+            opt["replace_login"] = json!(true);
+            (label, opt)
+        })
+        .unzip();
+    choices::pick(question, labels, options)
 }
 
 struct DiscoveredRuntimeModel {
@@ -331,12 +342,13 @@ fn resolve_model_on_source(
     }
     if distinct_sels.len() > 1 || (best_tier == Some(4) && tier4_raw.len() > 1) {
         let choices: Vec<String> = distinct_sels
-            .into_iter()
+            .iter()
             .map(|sel| format!("{sel} · {harness} · {account}"))
             .collect();
-        return Ok(Err(clarify(
+        return Ok(Err(choices::pick(
             "Multiple models matched; please choose the exact model · 匹配到多个型号，请选择具体型号",
             choices,
+                distinct_sels.iter().map(|sel|json!({"field":"model","value":sel})).collect(),
         )?));
     }
     let (_, sel, cap) = matched.remove(0);
@@ -589,13 +601,13 @@ pub(super) fn preview(
                 if choices.is_empty() {
                     return Ok(Preview::Unavailable("account_unavailable"));
                 }
-                return clarify(
+                return choose_login(
                     "Requested profile login unavailable; choose an available account or profile · 指定实例的账号不可用，请选择可用账号或实例",
                     choices,
                 );
             }
             if matching_avail.len() > 1 {
-                return clarify(
+                return choices::pick(
                     "Which account and profile? · 请选择账号和模型实例",
                     matching_avail
                         .iter()
@@ -609,6 +621,7 @@ pub(super) fn preview(
                             )
                         })
                         .collect(),
+                    matching_avail.iter().map(|p| choices::profile(p)).collect(),
                 );
             }
             let prof = matching_avail[0];
@@ -654,9 +667,7 @@ pub(super) fn preview(
                         .iter()
                         .filter(|s| {
                             s["harness"].as_str() == Some(target_harness.as_str())
-                                && s["alias"]
-                                    .as_str()
-                                    .is_some_and(|a| people::fold(a) == people::fold(want_acc))
+                                && choices::account_matches(s, want_acc)
                                 && s["available"] == true
                         })
                         .collect();
@@ -670,7 +681,7 @@ pub(super) fn preview(
                         if choices.is_empty() {
                             return Ok(Preview::Unavailable("account_unavailable"));
                         }
-                        return clarify(
+                        return choose_login(
                             "Requested account unavailable; choose an available account or profile · 指定账号不可用，请选择可用账号或实例",
                             choices,
                         );
@@ -687,7 +698,7 @@ pub(super) fn preview(
                             .filter_map(|s| s["source_ref"]["source_id"].as_str())
                             .collect();
                         if distinct_ids.len() > 1 {
-                            return clarify(
+                            return choose_login(
                                 "Multiple accounts share that alias; choose a specific profile · 存在同名账号来源，请选择具体模型实例",
                                 available_account_choices_for_harness(
                                     &catalog,
@@ -733,7 +744,7 @@ pub(super) fn preview(
                 if choices.is_empty() {
                     return Ok(Preview::Unavailable("account_unavailable"));
                 }
-                return clarify(
+                return choose_login(
                     "Migrating host harness; choose target account or profile · 迁移宿主需明确选择目标账号或实例",
                     choices,
                 );
@@ -753,7 +764,7 @@ pub(super) fn preview(
                     if choices.is_empty() {
                         return Ok(Preview::Unavailable("scene_unsupported"));
                     }
-                    return clarify(
+                    return choose_login(
                         "Current account is incompatible with snapshot work; choose a compatible source · 当前账号不兼容快照工程，请选择兼容来源",
                         choices,
                     );
@@ -769,7 +780,7 @@ pub(super) fn preview(
                     if choices.is_empty() {
                         return Ok(Preview::Unavailable("account_unavailable"));
                     }
-                    return clarify(
+                    return choose_login(
                         "Original account unavailable; choose a replacement account or profile · 原账号已失效，请选择替换账号或实例",
                         choices,
                     );
@@ -948,18 +959,21 @@ pub(super) fn preview(
                         Some(old_eff.clone())
                     } else {
                         let mut choices = Vec::new();
+                        let mut options = Vec::new();
                         if let Some(levels) = discovered_effort_cap
                             .as_ref()
                             .and_then(|c| c["levels"].as_array())
                         {
                             for l in levels.iter().filter_map(Value::as_str) {
                                 choices.push(format!("{l} · 切换为该档位"));
+                                options.push(json!({"field":"effort","value":l}));
                             }
                         }
                         choices.push("default · 恢复默认档位".into());
-                        return clarify(
+                        options.push(json!({"field":"effort","value":"default"}));
+                        return choices::pick(
                             "Existing effort level is incompatible with the new model; choose effort · 原强度档位与新型号不兼容，请选择档位（不静默降级）",
-                            choices,
+                            choices,options,
                         );
                     }
                 } else {

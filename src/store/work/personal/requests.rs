@@ -462,6 +462,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
     for item in &mut pending {
         if let Some(obj) = item.as_object_mut() {
             obj.remove("paged_all_choices");
+            obj.remove("office_options");
             obj.remove("paged_all_objects");
             obj.remove("paged_all_choice_options");
         }
@@ -1317,6 +1318,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "model",
                                     "tool",
                                     "input",
+                                    "office_options",
                                     "local_choices",
                                     "root_question_id",
                                     "reviewed_operation",
@@ -1378,6 +1380,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                 }
                                 if let Some(obj) = next_req.as_object_mut() {
                                     obj.remove("paged_all_choices");
+                                    obj.remove("office_options");
                                     obj.remove("paged_all_objects");
                                     obj.remove("paged_all_choice_options");
                                 }
@@ -1418,6 +1421,17 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     }
                     if request["input"].is_object() {
                         reply["prior_input"] = request["input"].clone()
+                    }
+                    if item {
+                        if let Some(option) = plans::choices::selected(&request, req)? {
+                            if option["stop"] == true {
+                                reply["state"] = json!("denied");
+                            } else {
+                                let mut resolved = request["input"].clone();
+                                plans::choices::resolve(&request["input"], option, &mut resolved)?;
+                                reply["prior_input"] = resolved;
+                            }
+                        }
                     }
                     if let Some(opts) = request["choice_options"].as_array() {
                         if let Some(idx) = req["choices"]
