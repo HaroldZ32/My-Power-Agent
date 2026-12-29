@@ -16,8 +16,8 @@ function panel(){
   const controls=[]
   const node=(tag,text)=>{const item={tag,text};controls.push(item);return item}
   const api=async(_,req)=>{requests.push(req);return {...response}}
-  const code=section+'\n;({assistStart,assistCall})'
-  const ui=runInNewContext(code,{el,active,api,node,pretty:JSON.stringify,fail(){},window:{addEventListener(){}},uuid:()=> 'r'})
+  const code=section+'\n;({assistStart,assistCall,leaveAssistant})'
+  const ui=runInNewContext(code,{el,active,api,node,fetch:async(_,opts)=>{requests.push(JSON.parse(opts.body))},pretty:JSON.stringify,fail(){},window:{addEventListener(){}},uuid:()=> 'r'})
   const info={capabilities:['conversation.assist.v2'],project:'p',instance:'i',policy_version:2}
   return {ui,el,active,response,requests,info,controls}
 }
@@ -107,4 +107,30 @@ test('only a structured proposal with matching card can start a reviewed work re
   assert.equal(work.operation_id,'work-op')
   assert.equal(work.approve,undefined)
   assert.deepEqual(work.operation,operation)
+})
+
+test('generating receipts can be refreshed, cancelled or closed without resubmission',async()=>{
+  for(const close of [false,true]){
+    const {ui,el,active,response,requests,info}=panel()
+    ui.assistStart(active,info)
+    response.status='generating'
+    el('assistKey').value='r'
+    await ui.assistCall('assist.receipt')
+    assert.equal(el('assistCancel').hidden,false)
+    assert.equal(el('assistRead').disabled,false)
+    assert.equal(el('assistCheck').disabled,true)
+    el('assistKey').value='other'
+    await ui.assistCall('assist.receipt')
+    const refresh=ui.assistCall('assist.receipt')
+    assert.equal(el('assistCancel').hidden,false)
+    assert.equal(el('assistRead').disabled,true)
+    response.status='cancelled'
+    if(close)ui.leaveAssistant(active)
+    else await ui.assistCall('assist.cancel')
+    await refresh
+    assert.deepEqual(requests.map(r=>r.action),['assist.receipt','assist.receipt','assist.receipt','assist.cancel'])
+    assert.ok(requests.every(r=>r.request_id==='r'&&r.text===undefined))
+    if(close)assert.equal(active.assistant,null)
+    else assert.equal(active.assistant.state,'recorded')
+  }
 })

@@ -8,6 +8,7 @@ pub(super) enum Step {
     Preview(Share),
     Submit,
     Cancel,
+    Close,
     Receipt,
     Proposals,
     Work,
@@ -28,7 +29,7 @@ impl Step {
                 "另含本设备本项目的助手摘要",
             ),
             Step::Submit => tr("Allow one model call", "同意本次模型调用"),
-            Step::Cancel => tr("Cancel assistant request", "取消本次助手请求"),
+            Step::Close | Step::Cancel => tr("Cancel assistant request", "取消本次助手请求"),
             Step::Receipt => tr("Assistant receipt", "项目助手回执"),
             Step::Proposals | Step::Work => {
                 tr("Review suggested project actions", "核对助手建议的项目操作")
@@ -179,13 +180,46 @@ impl App {
         Some((Op::Assist(Step::Cancel), String::new()))
     }
 
-    pub(super) async fn end_assist(&mut self) {
+    pub(super) fn close_assist(&mut self) -> Option<(Op, String)> {
         if let Some(review) = self.composer.assistant.review.take() {
+            self.track_assist(review.ticket());
+        }
+        (!self.composer.assist_active.is_empty())
+            .then_some((Op::Assist(Step::Close), String::new()))
+    }
+
+    fn track_assist(&mut self, ticket: &Ticket) {
+        if !self.composer.assist_active.contains(ticket) {
+            self.composer.assist_active.push(ticket.clone());
+        }
+    }
+
+    async fn cancel_active(&mut self, client: &AdminClient) -> Result<()> {
+        let mut failure = None;
+        for ticket in self.composer.assist_active.clone() {
+            match client.assist_cancel(&ticket).await {
+                Ok(reply) if reply["status"] != "generating" => {
+                    self.composer.assist_active.retain(|t| *t != ticket)
+                }
+                _ => {
+                    failure = Some(format!(
+                        "{} · {}",
+                        tr(
+                            "Cancellation unconfirmed. Check the receipt",
+                            "取消尚未确认，请核对回执"
+                        ),
+                        ticket.request_id()
+                    ))
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(super) async fn end_assist(&mut self) {
+        if self.close_assist().is_some() {
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                options()?
-                    .connect_client()
-                    .await?
-                    .assist_cancel(review.ticket())
+                self.cancel_active(&options()?.connect_client().await?)
                     .await
             })
             .await;
@@ -193,6 +227,15 @@ impl App {
         self.composer.assistant = Session::default();
     }
     fn assist_reply(&mut self, reply: Value) {
+        if reply["status"] == "generating" {
+            let prompt=tr("Still generating. Cancel this request? Press N to keep it running and check the same receipt later.",
+                "仍在生成。要取消这次请求吗？按 N 保留运行，稍后可按原号查询。");
+            self.dialog = Some(Dialog::Confirm(
+                Op::Assist(Step::Cancel),
+                format!("{} · {}", prompt, text(&reply["request_id"])),
+            ));
+            return;
+        }
         self.composer.assistant.proposals = if reply["status"] == "done" {
             items(&reply["proposals"]).to_vec()
         } else {
@@ -228,6 +271,7 @@ impl App {
         value: String,
     ) -> Result<()> {
         match step {
+            Step::Close => return self.cancel_active(client).await,
             Step::Preview(share) => {
                 let ticket = Ticket::new(
                     self.assist_caps()?,
@@ -299,6 +343,7 @@ impl App {
                     .take()
                     .ok_or("missing_assistant_review")?;
                 self.pointer.check_interrupt()?;
+                self.track_assist(&ticket);
                 let mut interrupt = self.pointer.interrupt.clone();
                 tokio::select! {
                     result=client.assist_submit(&review)=>result,
@@ -309,7 +354,14 @@ impl App {
             _ => client.assist_receipt(&ticket).await,
         };
         match result {
-            Ok(reply) => self.assist_reply(reply),
+            Ok(reply) => {
+                if reply["status"] == "generating" {
+                    self.track_assist(&ticket);
+                } else {
+                    self.composer.assist_active.retain(|t| *t != ticket);
+                }
+                self.assist_reply(reply);
+            }
             Err(error) => {
                 self.dialog = Some(Dialog::Notice(
                     format!("{}\n{}\n{}",error,ticket.request_id(),tr(
@@ -361,6 +413,7 @@ mod tests {
             tx.send(req.clone()).unwrap();
             async move{
                 let status=match text(&req["action"]){
+                    "assist.receipt" if req["request_id"]=="active"=>"generating",
                     "assist.preview"=>"review","assist.cancel"=>"cancelled","assist.submit"|"assist.receipt"=>"done",_=>"error"
                 };
                 Json(json!({"ok":true,"request_id":req["request_id"],"policy_version":4,"instance":"i",
@@ -407,6 +460,30 @@ mod tests {
             let read = seen.try_recv().unwrap();
             assert_eq!(read["action"], "assist.receipt");
             assert!(read.get("text").is_none() && read.get("approve").is_none());
+        }
+        for local in [false, true] {
+            app.assist_action(&client, Step::Receipt, "active".into())
+                .await
+                .unwrap();
+            assert_eq!(seen.try_recv().unwrap()["action"], "assist.receipt");
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Confirm(Op::Assist(Step::Cancel), _))
+            ));
+            let action = if local {
+                app.key(KeyEvent::from(KeyCode::Char('n')));
+                app.begin(Op::Local)
+            } else {
+                app.key(KeyEvent::from(KeyCode::Char('y')))
+            };
+            let Some((Op::Assist(step), value)) = action else {
+                panic!("missing cancellation")
+            };
+            app.assist_action(&client, step, value).await.unwrap();
+            let req = seen.try_recv().unwrap();
+            assert_eq!(req["action"], "assist.cancel");
+            assert_eq!(req["request_id"], "active");
+            assert!(req.get("text").is_none() && app.composer.assist_active.is_empty());
         }
         task.abort();
     }

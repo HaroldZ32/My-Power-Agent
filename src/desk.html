@@ -410,9 +410,10 @@ function assistEnvelope(ticket,action){
   return {action,requires:assistantCapability,expected_instance:ticket.instance,
     expected_policy_version:ticket.policy,request_id:ticket.key}
 }
+const assistCancellable=phase=>['review','generating','pending','refreshing'].includes(phase)
 function leaveAssistant(s){
   const ticket=s?.assistant
-  if(ticket&&['review','generating'].includes(ticket.state)){
+  if(ticket&&assistCancellable(ticket.state)){
     const body={...assistEnvelope(ticket,'assist.cancel'),project:s.project}
     fetch('/api/v1/conversation',{method:'POST',keepalive:true,headers:{
       'Content-Type':'application/json',Authorization:'Bearer '+s.token
@@ -427,10 +428,11 @@ function leaveAssistant(s){
   el('assistProposals').replaceChildren()
 }
 function assistControls(s){
-  const phase=s.assistant?.state,locked=['checking','review','generating','lookup','cancelling'].includes(phase)
+  const phase=s.assistant?.state,locked=assistCancellable(phase)||['checking','lookup','cancelling'].includes(phase)
   for(const id of ['assistText','assistShare','assistCheck','assistKey','assistRead'])el(id).disabled=!s.canAssist||locked
+  if(phase==='pending')el('assistRead').disabled=!s.canAssist
   el('assistAllow').hidden=phase!=='review'
-  el('assistCancel').hidden=!['review','generating'].includes(phase)
+  el('assistCancel').hidden=!assistCancellable(phase)
 }
 function assistStart(s,info){
   s.canAssist=info.capabilities.includes(assistantCapability)&&['read','chat','model'].every(s.can)&&
@@ -496,8 +498,11 @@ async function assistCall(action){
   if(!s?.canAssist)return
   let ticket=s.assistant
   const out=el('assistResult')
-  if(action==='assist.preview'||action==='assist.receipt'){
-    if(ticket&&['checking','review','generating','lookup','cancelling'].includes(ticket.state))return
+  if(ticket?.state==='pending'&&action==='assist.receipt'){
+    // Keep this key cancellable even while refreshing the receipt.
+    ticket.state='refreshing'
+  }else if(action==='assist.preview'||action==='assist.receipt'){
+    if(ticket&&(assistCancellable(ticket.state)||['checking','lookup','cancelling'].includes(ticket.state)))return
     const checking=action==='assist.preview'
     const key=checking?uuid():el('assistKey').value.trim()
     if(!key)return
@@ -522,7 +527,8 @@ async function assistCall(action){
     Object.assign(body,{share:ticket.share,text:ticket.text,use_host:true})
   }
   if(action==='assist.cancel'){
-    if(!['review','generating'].includes(ticket.state))return
+    if(!assistCancellable(ticket.state))return
+    ticket.cancelFrom=ticket.state
     ticket.state='cancelling'
   }
   assistControls(s)
@@ -537,14 +543,15 @@ async function assistCall(action){
     }else{
       if(!assistMatch(s,ticket,reply)||!['done','cancelled','interrupted','generating'].includes(reply.status)||
         ticket.review&&['operation_id','revision'].some(k=>reply[k]!==ticket.review[k]))throw Error('回执不匹配，请按原请求号查询。')
-      ticket.state='recorded'
+      ticket.state=reply.status==='generating'?'pending':'recorded'
       const titles={done:'本次咨询已完成',cancelled:'已取消',interrupted:'已中断',generating:'尚在生成，请按原请求号再查回执'}
       out.textContent=[titles[reply.status],reply.summary||reply.reason||'',ticket.key].join('\n')
       if(reply.status==='done'&&Array.isArray(reply.proposals))assistOffers(s,ticket,reply.proposals)
     }
   }catch(err){
     if(!current())return
-    ticket.state='uncertain'
+    const previous=stage==='cancelling'?ticket.cancelFrom:stage
+    ticket.state=['generating','pending','refreshing'].includes(previous)?'pending':'uncertain'
     out.textContent='未收到有效回执，不会重发。请求号 '+ticket.key
     fail(s,err)
   }finally{
