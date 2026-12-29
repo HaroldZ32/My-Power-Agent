@@ -32,6 +32,36 @@ pub(super) fn profile(row: &Value) -> Value {
     json!({"field":"profile","value":row["profile_id"],"revision":row["revision"]})
 }
 
+pub(super) fn staffing_profile(row: &Value) -> Value {
+    let mut option = profile(row);
+    option["staffing_binding"] = json!(true);
+    option
+}
+
+pub(super) fn staffing_pin(
+    db: &Connection,
+    turn: &Value,
+    prior: &Value,
+    id: &str,
+) -> Result<Option<Value>> {
+    let Some(operation) = turn["review_operation"]
+        .as_str()
+        .or_else(|| prior["operation_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let mut stmt = db.prepare(&format!("{REQUEST} WHERE turn=? AND body->>'operation_id'=? AND kind='question' AND state='answered' AND body->>'office_options' IS NOT NULL ORDER BY seq DESC"))?;
+    for row in stmt.query_map(params![items::parent(turn)?, operation], read)? {
+        let q = row?;
+        if let Some(option) = selected(&q, &q["decision"])? {
+            if option["staffing_binding"] == true && option["value"] == id {
+                return Ok(Some(json!({"profile_id":id,"revision":option["revision"]})));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn account(row: &Value) -> Value {
     json!({"field":"account","value":account_ref(row)})
 }
@@ -227,7 +257,10 @@ pub(in crate::store::work::personal::requests) fn check(
             }
         }
     }
-    if option["field"] == "profile" {
+    if option["staffing_binding"] == true {
+        let b = json!({"profile_id":option["value"],"revision":option["revision"]});
+        models::Binding::from_request(&b)?.resolve(db)?;
+    } else if option["field"] == "profile" {
         let cat = models::list(db, models::version(db)?)?;
         if !entries(&cat["profiles"])
             .iter()
