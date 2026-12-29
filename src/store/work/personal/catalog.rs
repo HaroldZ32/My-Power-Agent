@@ -2,6 +2,7 @@
 //! personal-chat tool schema/dispatch contract verification.
 use serde_json::{json, Value};
 pub(super) mod governance;
+mod routing;
 
 fn mcp_tool(
     name: &str,
@@ -43,10 +44,17 @@ pub fn personal_chat_tools(
     chat_tools_enabled: bool,
     chat_plans_enabled: bool,
 ) -> Vec<Value> {
-    if !matches!(role, "personal" | "personal_secretary") || !chat_tools_enabled {
+    if !matches!(
+        role,
+        "personal" | "personal_secretary" | "personal_dispatch"
+    ) || !chat_tools_enabled
+    {
         return Vec::new();
     }
     let mut available = Vec::new();
+    if role == "personal_dispatch" && chat_plans_enabled {
+        available.extend(routing::tools());
+    }
     let mut views = vec![
         "team_names",
         "team_leader",
@@ -85,14 +93,14 @@ pub fn personal_chat_tools(
             available.push(governance::tool());
             available.push(mcp_tool(
                 "chat_staffing",
-                "Propose one reviewable staffing plan for a direct user request. hire creates new people only. transfer adds existing available people only. fill uses available people first, hiring for any remaining gap. mixed transfers exactly the listed people and hires the rest up to count, even if other colleagues are free. For a choice conditional on availability, verify project candidates first and use the evidence to select the appropriate mode and people. Supply the project as mentioned, total count, exact constraints only. Omit project for standalone hiring and set standalone=true to prevent inheritance after a project creation or import. All project additions take seats. A new general manager (总经理) must be hired separately with mode=hire, standalone=true, count=1 and no project, group or leader. After that receipt, propose chat_assignment(action=appoint) separately if requested. Keep the project team and its Leader separate. When no saved profile matches an explicit model (including an empty catalog), the platform automatically probes installed hosts read-only, matches colloquial names like 'GLM5.3 Flash', and prepares a consolidated review that creates the needed profile on approval (zero writes before approval). When the user asks to choose the model themselves (e.g. '我选' / 'let me choose'), set choose_model=true to present a versioned option list without auto-picking. When the user selects an option from a list or discovery result, pass candidate_ref and choice_list_version to produce the consolidated staffing review (selection alone never executes). The platform resolves names, defaults, account, workload, availability, leader and group, then requests human review unless the level 2 manager independently assigns idle members. New hires always require review. Never ask the human for arbitrary names or technical IDs. After a human edit, propose the revised plan here.",
+                "Propose one reviewable staffing plan for a direct user request. hire creates new people only. transfer adds existing available people only. fill uses available people first, hiring for any remaining gap. mixed transfers exactly the listed people and hires the rest up to count, even if other colleagues are free. For a choice conditional on availability, verify project candidates first and use the evidence to select the appropriate mode and people. Supply the project as mentioned, total count, exact constraints only. Omit project for standalone hiring and set standalone=true to prevent inheritance after a project creation or import. All project additions take seats. A new general manager (总经理) must be hired separately with mode=hire, standalone=true, count=1 and no project, group or leader. After that receipt, propose chat_assignment(action=appoint) separately if requested. Keep the project team and its Leader separate. When no saved profile matches an explicit model (including an empty catalog), the platform automatically probes installed hosts read-only, matches colloquial names like 'GLM5.3 Flash', and prepares a consolidated review that creates the needed profile on approval (zero writes before approval). When the user asks to choose the model themselves (e.g. '我选' / 'let me choose'), set choose_model=true to present a versioned option list without auto-picking. When the user selects an option from a list or discovery result, pass candidate_ref and choice_list_version to produce the consolidated staffing review (selection alone never executes). The platform resolves names, defaults, account, workload, availability, leader and group. Every new appointment, including any transfer of an idle candidate, goes to the human for one review of the complete roster change. Assigning a task to somebody already on the team uses chat_order and preserves their appointment. Never ask the human for arbitrary names or technical IDs. After a human edit, propose the revised plan here.",
                 &["mode"],
                 json!({
                     "secretary_selection":{"type":"boolean","description":"Only if the human explicitly asks the secretary to select candidates or directly specifies the assignment, regardless of wording. The human reviews the entire plan once. Otherwise omit so the appointed manager proposes project staffing and work allocation. If manager service is unavailable, report it and offer to configure it, never silently bypass."},
                     "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
                     "standalone":{"type":"boolean","description":"For independent hires including a general manager candidate. Prevents project inheritance immediately after creation or import. Omit project, group and leader. Does not appoint anyone."},
                     "project":{"type":"string"},
-                    "count":{"type":"integer","minimum":1,"maximum":64},
+                    "count":{"type":"integer","minimum":1},
                     "names":{"type":"array","description":"Explicit names for new people only","items":{"type":"string"}},
                     "people":{"type":"array","description":"Selected existing names or IDs","items":{"type":"string"}},
                     "exclude":{"type":"array","items":{"type":"string"}},
@@ -137,7 +145,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_assignment",
-                "Propose a decision for the local user (O25, O26, O31, O48). For action=appoint the general manager must be free of project seats. To hire a new candidate first use chat_staffing(mode=hire, standalone=true, count=1) and wait for the approved receipt. For appointing or renewing the general manager use person, project names in projects, days or inclusive local until YYYY-MM-DD, level 0 (observe), 1 (advise, default), 2 (ready queue), 3 (explicit limited delegation). Dismiss only the general manager. For a project leader (action=leader) specify project and person, plus optional transfers ([{order, owner}]) to reassign open non-SUBMITTED child subtasks owned by the incoming leader in the same handover transaction (SUBMITTED subtasks go to user review and never self-review; also supports resident project leader handover). For standing project staffing delegation under an active general manager (O48), use action=staffing_delegate (with project, idle candidate pool in people, optional roles, max_people, max_calls, and minutes/days/until), action=staffing_delegate_stop (with project and optional delegation_id), or action=shortage_decline (with project and optional need_id). For runtime changes (action=runtime) specify project and either people or role and optional exclude; only set requested model, effort, harness, base profile or new_profile name and preserve all unspecified settings. Return the review to the human.",
+                "Propose a decision for the local user (O25, O26, O31, O48). For action=appoint the general manager must be free of project seats. To hire a new candidate first use chat_staffing(mode=hire, standalone=true, count=1) and wait for the approved receipt. For appointing or renewing the general manager use person, project names in projects, optional days or inclusive local until YYYY-MM-DD when the user sets a term, level 0 (observe), 1 (advise), 2 (daily project dispatch, default for new appointments), 3 (specified cross-project issues only). Preserve existing levels and terms when renewing. Dismiss only the general manager. For a project leader (action=leader) specify project and person, plus optional transfers ([{order, owner}]) to reassign open non-SUBMITTED child subtasks owned by the incoming leader in the same handover transaction (SUBMITTED subtasks go to user review and never self-review; also supports resident project leader handover). For ongoing staffing recommendations under an active general manager (O48), use action=staffing_delegate (with project, idle candidate pool in people and optional roles, no hiring authority), action=staffing_delegate_stop (with project and optional delegation_id), or action=shortage_decline (with project and optional need_id). For runtime changes (action=runtime) specify project and either people or role and optional exclude; only set requested model, effort, harness, base profile or new_profile name and preserve all unspecified settings. Return the review to the human.",
                 &["action"],
                 json!({
                     "action":{
@@ -155,18 +163,14 @@ pub fn personal_chat_tools(
                     "person":{"type":"string"},
                     "project":{"type":"string"},
                     "projects":{"type":"array","items":{"type":"string"}},
-                    "days":{"type":"integer","minimum":1,"maximum":3650},
+                    "days":{"type":"integer","minimum":1},
                     "until":{"type":"string"},
-                    "minutes":{"type":"integer","minimum":1,"maximum":525600,"description":"Optional mandate duration in minutes for action=staffing_delegate (clamped/validated against manager term)."},
-                    "level":{"type":"integer","minimum":0,"maximum":3,"description":"0 observes, 1 advises, 2 manages project scheduling, task allocation and idle transfers, 3 delegates specified cross-project issues."},
+                    "level":{"type":"integer","minimum":0,"maximum":3,"description":"0 observes, 1 advises, 2 manages project scheduling and task allocation within the appointed team, 3 delegates specified cross-project issues."},
                     "contact":{"type":"boolean"},
                     "watch":{"type":"boolean"},
-                    "advice_per_matter":{"type":"boolean","description":"Appoint only. Propose at most one automatic consultation for each authorized user instruction during this term. No fixed term count. Subject to explicit human review. Never combine with advice_calls."},
-                    "advice_calls":{"type":"integer","minimum":0,"maximum":64,"description":"For appoint only. Total automatic manager consultations for staffing, goals and order allocation across this term. Mutually exclusive with advice_per_matter. Use zero for manual calls or when asked not to consult automatically. Level 2 separately permits in-scope work allocation and transfers of idle members. New hires and removals require human review."},
-                    "delegation":{"type":"object","properties":{"relation":{"type":"string"},"provider":{"type":"string"},"category":{"type":"string"},"quota":{"type":"integer","minimum":1,"maximum":100}},"required":["relation","provider","category","quota"],"additionalProperties":false},
+                    "delegation":{"type":"object","properties":{"relation":{"type":"string"},"provider":{"type":"string"},"category":{"type":"string"}},"required":["relation","provider","category"],"additionalProperties":false},
                     "transfers":{
                         "type":"array",
-                        "maxItems":64,
                         "description":"Optional child subtask transfers for action=leader when the incoming leader currently owns open non-SUBMITTED subtasks.",
                         "items":{
                             "type":"object",
@@ -184,8 +188,6 @@ pub fn personal_chat_tools(
                         "description":"Allowed staffing roles for action=staffing_delegate (member, developer, reviewer, tester, documentation).",
                         "items":{"type":"string","enum":["member","developer","reviewer","tester","documentation"]}
                     },
-                    "max_people":{"type":"integer","minimum":1,"maximum":64,"description":"Maximum workers the manager may add under action=staffing_delegate."},
-                    "max_calls":{"type":"integer","minimum":1,"maximum":1024,"description":"Maximum manager evaluation calls under action=staffing_delegate."},
                     "delegation_id":{"type":"string","maxLength":128,"description":"Optional active SD-... delegation ID for action=staffing_delegate_stop."},
                     "need_id":{"type":"string","maxLength":128,"description":"Optional open staffing shortage need_id for action=shortage_decline."},
                     "people":{"type":"array","items":{"type":"string"}},
@@ -320,7 +322,7 @@ pub fn personal_chat_tools(
                         "additionalProperties":false,
                         "properties":{
                             "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
-                            "count":{"type":"integer","minimum":1,"maximum":64},
+                            "count":{"type":"integer","minimum":1},
                             "names":{"type":"array","items":{"type":"string"}},
                             "people":{"type":"array","items":{"type":"string"}},
                             "exclude":{"type":"array","items":{"type":"string"}},
@@ -373,7 +375,7 @@ pub fn personal_chat_tools(
                         "additionalProperties":false,
                         "properties":{
                             "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
-                            "count":{"type":"integer","minimum":1,"maximum":64},
+                            "count":{"type":"integer","minimum":1},
                             "names":{"type":"array","items":{"type":"string"}},
                             "people":{"type":"array","items":{"type":"string"}},
                             "exclude":{"type":"array","items":{"type":"string"}},
@@ -393,15 +395,14 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_goal",
-                "Dispatch one project goal or review a submitted version. Preserve the user's outcome, scope restrictions, timing and read-only intent. The Leader supplies missing technical details. Choose register for a draft and hold only when the user asks to defer. Publishing a draft is internal. External delivery requires a separate decision.",
+                "Forward a new human goal with project and outcome. Preserve explicit constraints, work_kind and write_paths. Unknown scope and verification details belong to the project leader. Use item for a distinct deliverable named in the original message. Use a separate action to publish, review or rework an existing goal.",
                 &["action"],
                 json!({
-                    "secretary_selection":{"type":"boolean","description":"Only if the human explicitly asks the secretary to select candidates or directly specifies the assignment, regardless of wording. The human reviews the entire plan once. Otherwise omit so the appointed manager proposes project staffing and work allocation. If manager service is unavailable, report it and offer to configure it, never silently bypass."},
                     "action":{"type":"string","enum":["create","publish","accept","rework"]},
                     "project":{"type":"string"},
                     "goal":{"type":"string","description":"Selector for an existing goal. Omit on create and put the deliverable in outcome."},
                     "item":{"type":"integer","minimum":1,"description":"For create only. If the human requests distinct deliverables in a single message, select the 1-based item in their original order. Implementation and testing of one deliverable share one item. Never increment on a retry."},
-                    "work_kind":{"type":"string","enum":["change","read_only"],"description":"Use read_only for investigations. Preserve any explicit path restrictions. The Leader can plan the paths for an implementation request."},
+                    "work_kind":{"type":"string","enum":["change","read_only"],"description":"On create infer whether the requested deliverable needs file changes. For change include only paths specified by the human. Omit unknown paths. A read-only investigation cannot implement changes."},
                     "outcome":{"type":"string"},
                     "scope":{"type":"string"},
                     "acceptance":{"type":"string"},
@@ -418,7 +419,7 @@ pub fn personal_chat_tools(
                 "Propose a reviewable work-order, queue, scheduling, scope, or integration operation on a single project board. Order lifecycle actions: create (child subtask under parent root goal assigned to seated non-leader owner), publish (internal DRAFT -> READY, distinct from external delivery), accept / rework (review SUBMITTED order or integrated goal version), move (reorder open order to 1-based position), hold / release (toggle READY manual hold without clearing approval or enabling automatic), answer (answer WAITING order question_id), answer_question (answer pending project human_question), approve (clear READY awaiting-release flag), retry (requeue FAILED order preserving failure log), revise (edit outcome/acceptance reopening downstream dependents), reassign (hand over subtask to non-leader owner; explains bound verifier restriction), cancel (single open order), clear_queue (atomic per-project batch clear <= 64). Scheduling & adjudication actions: enable (enable work queue on idle project without residents), priority (0..=100), automatic (toggle project automatic scheduling), scope_decide (approve/deny pending subtask scope_request), integration_retry (retry failed snapshot composition). Never modifies state before local human approval.",
                 &["action"],
                 json!({
-                    "secretary_selection":{"type":"boolean","description":"Only to confirm a human's explicit assignment or direct request to have the secretary propose a candidate. Otherwise omit. Creating or reassigning project work goes to the appointed manager by default."},
+
                     "action":{
                         "type":"string",
                         "enum":[
@@ -450,7 +451,7 @@ pub fn personal_chat_tools(
                     "include_held":{"type":"boolean"},
                     "include_awaiting_approval":{"type":"boolean"},
                     "parent":{"type":"string","maxLength":256},
-                    "owner":{"type":"string","maxLength":256,"description":"Supply the specified owner for direct human review. Omit to let the appointed manager select a team member."},
+                    "owner":{"type":"string","maxLength":256,"description":"Preserve a member named by the user. Omit to let the appointed manager select a current team member."},
                     "outcome":{"type":"string","maxLength":2048},
                     "scope":{"type":"string","maxLength":2048},
                     "acceptance":{"type":"string","maxLength":4096},
@@ -2055,9 +2056,9 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
             "chat_assignment action=staffing_delegate|staffing_delegate_stop|shortage_decline",
         ],
         object: "staffing_delegation(SD-...)",
-        queryable_fields: &["delegation_id", "project", "instance", "manager", "pool", "max_people", "used_people", "deadline_ms", "state"],
-        parameters: &["action", "project", "people", "roles", "max_people", "max_calls", "minutes", "delegation_id", "need_id"],
-        constraints: "requires active General Manager covering project; bounded pool, headcount, calls, and deadline",
+        queryable_fields: &["delegation_id", "project", "instance", "manager", "pool", "review_required", "state"],
+        parameters: &["action", "project", "people", "roles", "delegation_id", "need_id"],
+        constraints: "active manager covering project may recommend from a closed pool. Every new membership needs a separate decision",
         permission: "local user delegation approval",
         preview_fn: "plans::assignment::preview(staffing_delegate | staffing_delegate_stop | shortage_decline)",
         execute_fn: "Store::secretary_tx(staffing delegate | delegate.stop | decline)",
@@ -2072,7 +2073,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
             ],
         },
         positive_case: "tests/e2e/delegated_staffing.py & tests/e2e/people_residents_chat.py",
-        negative_case: "tests/e2e/people_residents_chat.py (rejects delegation without active General Manager or over term)",
+        negative_case: "tests/e2e/people_residents_chat.py (rejects delegation without active General Manager or after expiry)",
     },
     UserActionSpec {
         code: "O49.direct_mail_ boundary",

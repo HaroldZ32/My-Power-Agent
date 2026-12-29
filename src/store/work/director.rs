@@ -1,6 +1,7 @@
 //! Human inbox and proposal ledger. Model output never enters the user command
 //! path directly. Check the appointment and the order version again at commit.
 use super::*;
+pub(crate) mod authority;
 
 pub(in crate::store::work) const DIRECTOR_PROPOSAL_ACTIONS: &[&str] = &[
     "create",
@@ -39,12 +40,12 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
 
 pub(super) fn appointment(db: &Connection) -> Result<Value> {
     Ok(db.query_row("SELECT epoch,agent,policy FROM director_manager WHERE slot=1",[],|r|
-        Ok(json!({"epoch":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<String>>(1)?,"policy":stored_json(r.get(2)?)?})))?)
+        Ok(json!({"epoch":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<String>>(1)?,"policy":authority::active_policy(stored_json(r.get(2)?)?)})))?)
 }
 
 pub(super) fn check_scope(db: &Connection, policy: &Value, project: &ProjectRecord) -> Result<()> {
     if policy["projects"][&project.name] != knowledge::uid(db, &project.name)?
-        || policy["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+        || !authority::in_term(policy, now_ms())
     {
         return conflict("manager_not_authorized");
     }
@@ -333,6 +334,9 @@ impl Store {
         if req["epoch"] != m["epoch"] {
             return conflict("appointment_changed");
         }
+        if authority::retired_parameters(req) {
+            return invalid("retired_manager_limits_upgrade_client");
+        }
         let mut policy = json!({});
         let mut id = None;
         if action == "appoint" {
@@ -342,7 +346,8 @@ impl Store {
             if record.project_name.is_some() || has_seat(tx, agent)? && m["agent"] != agent {
                 return conflict("manager_requires_free_agent");
             }
-            let level = integer(req.get("level").or(Some(&json!(1))), 0, 3, "invalid_level")?;
+            let level = authority::proposed_level(req, m, agent)
+                .map_err(|reason| Error::Request(reason.into()))?;
             let mut projects = json!({});
             for item in req["projects"]
                 .as_array()
@@ -353,51 +358,14 @@ impl Store {
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 projects[&p.name] = json!(knowledge::uid(tx, &p.name)?);
             }
-            let until = integer(
-                req.get("expires_ms"),
-                now_ms() + 1,
-                i64::MAX,
-                "invalid_expiry",
-            )?;
-            policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
-            // A level-only edit starts a new epoch, but it neither revokes
-            // nor refills the allowance for the same person, term and scope.
-            let previous = &m["policy"];
-            let same_term = m["agent"] == agent
-                && previous["expires_ms"] == until
-                && previous["projects"] == projects;
-            let explicit_mode = req.get("advice_per_matter");
-            let count = req.get("advice_calls");
-            if count.is_some() && explicit_mode.is_some() {
-                return invalid("ambiguous_advice_limit");
+            policy = json!({"level":level,"projects":projects,"watch":flag(req,"watch")?});
+            if let Some(expiry) = authority::proposed_expiry(req, m, agent, now_ms())
+                .map_err(|reason| Error::Request(reason.into()))?
+            {
+                policy["expires_ms"] = json!(expiry);
             }
-            let per_matter = if explicit_mode.is_some() {
-                flag(req, "advice_per_matter")?
-            } else {
-                count.is_none() && same_term && level > 0 && previous["advice_per_matter"] == true
-            };
-            if per_matter {
-                if level == 0 {
-                    return invalid("advice_requires_adviser");
-                }
-                policy["advice_per_matter"] = json!(true);
-            } else if let Some(n) = count.or_else(|| {
-                previous
-                    .get("advice_calls")
-                    .filter(|_| same_term && level > 0 && explicit_mode.is_none())
-            }) {
-                let limit = integer(Some(n), 0, 64, "invalid_advice_limit")?;
-                if limit > 0 {
-                    if level == 0 {
-                        return invalid("advice_requires_adviser");
-                    }
-                    policy["advice_calls"] = json!(limit);
-                }
-            }
-            // Temporarily disabling advice or changing payment mode must
-            // never refund the same appointment's historical calls.
-            if same_term && previous["advice_used"].is_number() {
-                policy["advice_used"] = previous["advice_used"].clone();
+            if level != 3 && req.get("delegation").is_some() {
+                return invalid("unexpected_delegation");
             }
             if flag(req, "contact")? {
                 if level == 0 {
@@ -421,8 +389,7 @@ impl Store {
                 {
                     return conflict("outside_delegation");
                 }
-                policy["delegation"] = json!({"relation":link["id"],"provider":provider,"category":field(grant,"category")?,
-                        "remaining":integer(grant.get("quota"),1,100,"invalid_quota")?});
+                policy["delegation"] = json!({"relation":link["id"],"provider":provider,"category":field(grant,"category")?});
             }
         }
         Ok((id.map(str::to_owned), policy))

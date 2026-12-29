@@ -258,12 +258,20 @@ impl Device {
             "confirm" | "advance" => {
                 let plan = read_plan(tx, req)
                     .map_err(|_| Error::Request("conversation_action_denied".into()))?;
-                if plan["instance"] != self.instance {
+                if plan["instance"] != self.instance || plan["personnel_changes"].is_array() {
                     return deny();
                 }
-                if req["action"] == "confirm" || plan["pending"][0]["action"] == "automatic" {
+                let next = &plan["pending"][0]["action"];
+                let action = if req["action"] == "confirm" || next == "automatic" {
                     self.require("confirm")?;
-                } else if let Some(action) = plan["pending"][0]["action"].as_str() {
+                    // Goal approval and advance commit separately. Check the
+                    // same device and work permissions before recording a
+                    // decision, including replays after the steps are gone.
+                    (plan["_constraints"]["review"] == true).then_some("create")
+                } else {
+                    next.as_str()
+                };
+                if let Some(action) = action {
                     self.require(action)?;
                     if plan["follow_up"].is_object() {
                         self.require("track")?;

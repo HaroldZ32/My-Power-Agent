@@ -1,6 +1,7 @@
 //! Selectors refer to the human's order of deliverables, including equal
 //! titles. A test, implementation step or additional path is not a new item.
 use super::*;
+use crate::store::work::director::authority::direct_to_leader;
 
 fn any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|s| text.contains(s))
@@ -55,7 +56,9 @@ pub(in crate::store::work::personal::requests::plans) fn shadowed(
 pub(in crate::store::work::personal::requests::plans) fn clarify_alias(
     call: &Call<'_>,
 ) -> Result<Option<Preview>> {
-    if !create(call) || !call.secretary() {
+    if !create(call)
+        || (!call.secretary() && !manager::routing::direct_tool(call.turn, call.tool, call.args))
+    {
         return Ok(None);
     }
     let mut stmt = call
@@ -85,14 +88,28 @@ pub(in crate::store::work::personal::requests::plans) fn clarify_alias(
             .collect::<Vec<_>>();
         if candidates.len() < 2
             || (intent::names_project(call.turn, requested)
+                && live.iter().any(|(name, _)| requested == name)
                 && !candidates.iter().any(|(name, _)| requested == name))
         {
             continue;
         }
+        if !call.secretary() {
+            let office = director::appointment(call.db)?;
+            // Never guess the only *visible* match. Ask for a full name
+            // without disclosing any project outside the current office.
+            if candidates
+                .iter()
+                .any(|(name, uid)| manager::routing::decide(call.turn, &office, name, uid).is_err())
+            {
+                return Ok(Some(Preview::Unavailable("narrow_project_reference")));
+            }
+        }
         for (name, _) in &candidates {
             if chosen(call.db, call.turn, name)? {
-                return Ok((!requested.is_empty() && requested != name)
-                    .then_some(Preview::Unavailable("outside_dispatch_items")));
+                return Ok((!requested.is_empty()
+                    && requested != name
+                    && !requested.eq_ignore_ascii_case(&alias))
+                .then_some(Preview::Unavailable("outside_dispatch_items")));
             }
         }
         let choices = candidates.iter().map(|(name, _)| name.clone()).collect();
@@ -389,6 +406,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let unquoted = intent::split_quoted_spans(original).0.to_lowercase();
     let mut global_read_only = false;
     let mut global_hold = false;
+    let mut global_direct = false;
     for clause in unquoted.split(['，', ',', '；', ';', '。', '！', '!', '\n']) {
         if any(
             clause,
@@ -404,6 +422,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             let part = json!({"prompt":clause});
             global_read_only |= intent::investigation::read_only(&part);
             global_hold |= intent::turn_holds_execution(&part);
+            global_direct |= direct_to_leader(clause);
         }
     }
     for (index, current) in named.iter().enumerate() {
@@ -416,7 +435,8 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
         let part = json!({"prompt":evidence});
         let previous =
             original[..current.start].trim_end_matches(['，', ',', '；', ';', '。', '\n', ' ']);
-        let linked = dependency(&intent::split_quoted_spans(evidence).0.to_lowercase())
+        let instruction = intent::split_quoted_spans(evidence).0.to_lowercase();
+        let linked = dependency(&instruction)
             || ["完成后", "做完后", "验收后"]
                 .iter()
                 .any(|ending| previous.ends_with(ending));
@@ -443,6 +463,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             let slot = list.len() as u64;
             let mut constraints = json!({"project":current.project, "clause":current.start,
                 "hold":intent::turn_holds_execution(&part) || global_hold,
+                "direct_to_leader":global_direct || direct_to_leader(&instruction),
                 "read_only":intent::investigation::read_only(&part) || global_read_only});
             let (first, decision) = intent::meeting_limits(evidence);
             let decision = decision || decision_all;
@@ -483,7 +504,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let project: String = row.get(0)?;
-        if !manager::named_project(call.db, call.turn, &project, &json!({"level":2}))? {
+        if !manager::named_project(call.db, call.turn, &project)? {
             continue;
         }
         let picked = chosen(call.db, call.turn, &project)?
@@ -519,8 +540,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
                 .filter(|abbr| manager::qualified(&fragment, abbr));
             if (!seen || repeated)
                 && !reference(part)
-                && (alias.is_some()
-                    || manager::named_project(call.db, &fragment, &project, &json!({"level":2}))?)
+                && (alias.is_some() || manager::named_project(call.db, &fragment, &project)?)
             {
                 let offset = visible
                     .find(&project.to_lowercase())
@@ -570,6 +590,46 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_selected_project_bypasses_the_manager_unless_directed_globally() {
+        for (text, expected) in [
+            (
+                "请把 delta 项目直接交给负责人。另给 omega 项目登记导出任务。",
+                [true, false],
+            ),
+            (
+                "请把 delta 项目交给总经理。另给 omega 项目直接交给负责人。",
+                [false, true],
+            ),
+            (
+                "全部直接交给负责人，请给 delta 项目登记任务。另给 omega 项目登记导出任务。",
+                [true, true],
+            ),
+            (
+                "示例“直接交给负责人”，请给 delta 项目登记任务。另给 omega 项目登记导出任务。",
+                [false, false],
+            ),
+        ] {
+            let named = [
+                Named {
+                    project: "delta".into(),
+                    uid: "a".into(),
+                    start: 0,
+                },
+                Named {
+                    project: "omega".into(),
+                    uid: "b".into(),
+                    start: text.find("另给").unwrap(),
+                },
+            ];
+            let list = parts(text, &named).unwrap();
+            assert_eq!(list.len(), expected.len());
+            for (item, direct) in list.iter().zip(expected) {
+                assert_eq!(item.constraints["direct_to_leader"], direct, "{text}");
+            }
+        }
+    }
 
     #[test]
     fn v13_meeting_constraints_stay_on_the_original_dispatch_item() {

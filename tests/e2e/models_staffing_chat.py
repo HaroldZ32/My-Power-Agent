@@ -1,6 +1,6 @@
 """M67 D1-D6 (V7, V8, V9, O20, O24, O31-O34): Live home-screen TUI + real Pi host verification
 for runtime field isolation, 4-tier conservative model matching, choice-card integrity & paging,
->32-seat appointments_in_use & observation truth, 16/20-person batch splitting & import-to-team
+>32-seat appointments_in_use & observation truth, 20/65-person review pages & import-to-team
 continuation, and independent model configuration maintenance via chat_model_config."""
 import contextlib
 import json
@@ -547,7 +547,7 @@ def verify_v9_seats_and_observations():
 
 # ---------------------------------------------------------------------------
 # 4. D5 + D6 (O20, O24, O32-O34): >6 leader candidates, candidates exclusions paging,
-#    20-person -> 16+4 batch split, import-to-team continuation across project rename,
+#    one review for all 20/65 appointments, import-to-team continuation across project rename,
 #    and chat_model_config full lifecycle
 # ---------------------------------------------------------------------------
 def verify_d5_staffing_boundaries():
@@ -608,12 +608,20 @@ def verify_d5_staffing_boundaries():
                             project="leaderless", view="candidates", cursor=cur
                         )
                     return "D5-CANDIDATES-PAGED"
-                if api.step == "split_20":
+                if api.step == "impossible_review":
+                    if not tmsgs:
+                        return "chat_staffing", dict(mode="hire", project="leaderless", count=1_000_000,
+                                                     harness="pi", model="fixture/glm-5.3")
+                    assert tmsgs[-1]["state"] == "unavailable"
+                    assert tmsgs[-1]["reason"] == "staffing_review_too_large"
+                    return "D5-NO-PARTIAL-REVIEW"
+                if api.step in ("deny_333", "deny_65", "hire_20", "hire_65"):
+                    count = int(api.step.split("_")[1])
                     return "chat_staffing", dict(
                         mode="hire",
                         project="leaderless",
-                        count=20,
-                        positions=[f"岗位{i:02d}" for i in range(1, 21)],
+                        count=count,
+                        positions=[f"岗位{i:02d}" for i in range(1, count + 1)],
                         harness="pi",
                         model="fixture/glm-5.3",
                     )
@@ -639,33 +647,85 @@ def verify_d5_staffing_boundaries():
                 tty.keys("8", "Enter")
                 tty.wait("9007", also=("上一页",), timeout=20)
                 tty.keys("3", "Enter")
+                tty.wait("任命负责人", also=("9007", "成员 → 负责人", "未任职 → 成员"), timeout=35)
+                review, = turns(lab)["pending"]
+                diffs = {d["id"]: d for d in review["effect"]["personnel_changes"]}
+                assert len(diffs) == 2
+                assert diffs["9007"]["before"]["role"] == "member"
+                assert diffs["9007"]["after"]["role"] == "leader"
+                assert diffs["9007"]["before"]["identity"] == diffs["9007"]["after"]["identity"]
                 approve_modal(lab, tty, "任命负责人", "DONE-leader_paging")
                 assert lab.board("leaderless")["leader"] == "9007"
                 assert len(lab.board("leaderless")["seats"]) == 10
 
-                # D5.2: 20-person request -> explicit 16+4 batch split, 0 dropped people!
-                api.step = "split_20"
-                say(tty, "给 leaderless 一次性招 20 个人，按岗位分配")
-                tty.wait("拆批办理 1/2", also=("本批审批 16 / 20", "剩余已保留待下批审批 4", "不丢人"), timeout=35)
-                sp_eff = turns(lab)["pending"][0]["effect"]["batch_split"]
-                assert sp_eff["current_batch"] == 16 and sp_eff["remaining_count"] == 4
-                assert len(sp_eff["remaining_plan"]["positions"]) == 4
-                rec_sp = approve_modal(lab, tty, "拆批办理 1/2", "DONE-split_20")
-                assert rec_sp["receipt"]["result"]["created"] == 16
-                assert len(lab.board("leaderless")["seats"]) == 26
+                # An impossible model count cannot trigger an allocation
+                # from the count alone or open a replacement partial plan.
+                api.step = "impossible_review"
+                before = lab.board("leaderless")
+                say(tty, "给 leaderless 一次性招 1000000 人。")
+                tty.wait("D5-NO-PARTIAL-REVIEW", absent=("正在回复",), timeout=30)
+                assert not turns(lab)["pending"] and lab.board("leaderless") == before
 
-                # D5.3: candidates `already_on_team` cursor pagination across all 26 seated members!
+                # D5.2: One decision per concrete roster. Verify the first and last
+                # people in the actual terminal before acting on a long proposal.
+                total = 10
+                for step in ("deny_333", "deny_65", "hire_20", "hire_65"):
+                    api.step = step
+                    count = int(step.split("_")[1])
+                    say(tty, f"给 leaderless 一次性招 {count} 个人，按岗位分配")
+                    title = f"一次审批全部 {count} 人"
+                    tty.wait(title, also=("人员 1–16", "未任职 → 成员", "岗位01"), timeout=35)
+                    pending = turns(lab)["pending"]
+                    assert len(pending) == 1
+                    req = pending[0]
+                    effect = req["effect"]
+                    assert not effect.get("batch_split")
+                    assert effect["review_pages"] == [
+                        {"first": start + 1, "last": min(count, start + 16)}
+                        for start in range(0, count, 16)
+                    ]
+                    rows = effect["people"]
+                    assert [p["position"] for p in rows] == [
+                        f"岗位{i:02d}" for i in range(1, count + 1)
+                    ]
+                    reviewed = {p["id"]: p["reference"] for p in rows}
+                    assert len(reviewed) == count == len(set(reviewed.values()))
+                    assert all(reviewed.values())
+                    assert {d["id"]: d["after"]["identity"]
+                            for d in effect["personnel_changes"]} == reviewed
+                    # The large list exceeds a tool reply even with empty
+                    # records. Its last row must be in this same review.
+                    tty.keys(*(["End"] if count == 333 else ["PageDown"] * (count * 3)))
+                    tty.wait(f"岗位{count:02d}", also=(f"#{rows[-1]['id']}",), timeout=25)
+                    tty.keys(*(["Home"] if count == 333 else ["PageUp"] * (count * 3)))
+                    tty.wait(title, also=(f"#{rows[0]['id']}",), timeout=25)
+                    if step.startswith("deny_"):
+                        denied = deny_modal(lab, tty, title)
+                        assert denied["id"] == req["id"]
+                        assert len(lab.board("leaderless")["seats"]) == total
+                        assert not denied["receipt"].get("completed")
+                        continue
+                    rec = approve_modal(lab, tty, title, f"DONE-{step}")
+                    assert rec["id"] == req["id"]
+                    result = rec["receipt"]["result"]
+                    assert result["created"] == result["joined"] == count
+                    assert {p["id"] for p in result["people"]} == set(reviewed)
+                    total += count
+                    assert len(lab.board("leaderless")["seats"]) == total
+                    assert not turns(lab)["pending"]
+
+                # D5.3: candidates cursor must cover every appointment across pages.
                 api.step = "candidates_paging"
                 say(tty, "分页查看 leaderless 已在团队内的全部排除人选")
                 tty.wait("D5-CANDIDATES-PAGED", absent=("正在回复",), timeout=30)
                 assert len(obs["cand_pages"]) >= 2
-                assert obs["cand_pages"][0]["already_on_team_total"] == 26
+                assert obs["cand_pages"][0]["already_on_team_total"] == total
                 team_ids = [
                     p["id"]
                     for pg in obs["cand_pages"]
                     for p in pg["already_on_team"]
                 ]
-                assert len(team_ids) == 26 and len(set(team_ids)) == 26
+                assert len(team_ids) == len(set(team_ids)) == total
 
                 # D5.4: chat_import -> continues staffing with count=2 & positions!
                 src_dir = lab.home / "import-src"

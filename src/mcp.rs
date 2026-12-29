@@ -683,7 +683,10 @@ fn tools_for_env(
 ) -> Vec<Value> {
     let mut available = tools();
     if let Some(role) = role {
-        if matches!(role, "personal" | "personal_secretary") {
+        if matches!(
+            role,
+            "personal" | "personal_secretary" | "personal_dispatch"
+        ) {
             available.retain(|t| t["name"] == "whoami");
             available.extend(agent_channel::store::personal_chat_tools(
                 role,

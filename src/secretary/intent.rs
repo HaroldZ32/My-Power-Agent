@@ -24,6 +24,39 @@ fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
 }
 
+/// Both the personal and compatibility routes pass only the unquoted,
+/// lowercased words of the authenticated user. Reviewing a task after it
+/// finishes is distinct from reserving a decision before dispatch.
+pub(crate) fn requests_review(lower: &str) -> bool {
+    [
+        "审批后",
+        "审批通过",
+        "批准后",
+        "批准再",
+        "确认后",
+        "确认再",
+        "先给我审",
+        "先让我审",
+        "先给我确认",
+        "先让我确认",
+        "先给我看",
+        "先让我看",
+        "等我确认",
+        "等我批准",
+        "等我审批",
+        "等我审核",
+        "经我同意",
+        "review first",
+        "after approval",
+        "after i approve",
+        "after i review",
+        "for my approval",
+        "once confirmed",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+}
+
 pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
     let text = input["text"]
         .as_str()
@@ -196,19 +229,23 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
             starts(&body, &["下单", "新建目标", "让团队", "交办"]).map(normalize)
         };
         if let Some(goal) = goal {
-            // Delivery, authority and scheduling need their own bound actions.
-            if [
-                "批准",
-                "授权",
-                "删除项目",
-                "自动执行",
-                "合并分支",
-                "发布到",
-                "推送到",
-                "部署到",
-            ]
-            .iter()
-            .any(|s| goal.contains(s))
+            // A condition on a future approval is not an instruction to
+            // approve something. Never bundle an actual approval or release.
+            if goal
+                .split("批准")
+                .skip(1)
+                .any(|tail| !tail.starts_with(['后', '再']))
+                || [
+                    "授权",
+                    "删除项目",
+                    "自动执行",
+                    "合并分支",
+                    "发布到",
+                    "推送到",
+                    "部署到",
+                ]
+                .iter()
+                .any(|s| goal.contains(s))
             {
                 return result;
             }

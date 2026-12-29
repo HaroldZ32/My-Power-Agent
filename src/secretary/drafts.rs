@@ -146,7 +146,7 @@ impl ControlPlaneHandle {
         view["commit"] = json!(commit);
         view["location"] = json!(path);
         view["creates_commit"] = json!(false);
-        if view.to_string().len() > 512 * 1024 {
+        if view.to_string().len() > super::MAX_DRAFT_BYTES {
             return Err(invalid("intake_preview_too_large"));
         }
         Ok(view)

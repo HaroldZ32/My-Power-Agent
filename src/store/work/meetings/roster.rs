@@ -5,7 +5,7 @@ fn manager(db: &Connection, uid: &str, project: &str) -> Result<Option<Appointme
     let policy = &m["policy"];
     let until = policy["expires_ms"].as_i64();
     let Some(agent) = m["agent"].as_str().filter(|_| {
-        (policy["expires_ms"].is_null() || until.is_some_and(|end| end > now_ms()))
+        director::authority::in_term(policy, now_ms())
             && policy["projects"][project] == uid
             && policy["level"].as_i64().is_some_and(|level| level > 0)
     }) else {

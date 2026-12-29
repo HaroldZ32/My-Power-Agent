@@ -1,18 +1,12 @@
 //! Local user authority is kept separate from ordinary team edits.
 use super::*;
-use std::{
-    collections::BTreeSet,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeSet;
 
 const ROLES: [&str; 5] = ["member", "developer", "tester", "reviewer", "documentation"];
 
 #[derive(Default)]
-pub(super) struct Limits {
+pub(super) struct Recommendations {
     roles: BTreeSet<&'static str>,
-    people: u64,
-    calls: u64,
-    minutes: u64,
 }
 
 impl App {
@@ -84,20 +78,10 @@ fn term(d: &Value) -> String {
     ];
     if d["kind"] != "delegate.stop" {
         lines.push(models::display(&d["manager_runtime"]));
-        lines.push(format!(
-            "{} · {}",
-            roles(items(&d["roles"]).iter().filter_map(Value::as_str)),
-            conversation::time_label(d["deadline_ms"].as_i64().unwrap_or_default())
-        ));
-        lines.push(format!(
-            "{} {}/{} · {} {}/{}",
-            tr("People", "已补"),
-            d["people_used"],
-            d["max_people"],
-            tr("Manager calls", "总经理调用"),
-            d["calls_used"],
-            d["max_calls"]
-        ));
+        lines.push(roles(items(&d["roles"]).iter().filter_map(Value::as_str)));
+        if let Some(end) = d["deadline_ms"].as_i64() {
+            lines.push(conversation::time_label(end));
+        }
         for p in items(&d["pool"]) {
             lines.push(format!(
                 "{} @{} · {}",
@@ -126,7 +110,7 @@ impl Panel {
         let current = &self.view["active"];
         match key {
             Char('n') if current.is_null() => {
-                self.limits = Limits::default();
+                self.nomination = Recommendations::default();
                 self.send(self.request("list"))
             }
             Char('x') if current.is_object() => self
@@ -144,38 +128,15 @@ impl Panel {
         }
     }
 
-    pub(super) fn limit(&mut self, k: &str, s: &str) -> Dispatch {
-        let max = match k {
-            "people" => 64,
-            "calls" => 1024,
-            _ => 525600,
-        };
-        let Ok(n) = s.parse::<u64>() else {
-            return self.error(tr("Enter a positive integer", "请填写正整数"));
-        };
-        if !(1..=max).contains(&n) {
-            return self.error(format!("1–{max}"));
-        }
-        match k {
-            "people" => self.limits.people = n,
-            "calls" => self.limits.calls = n,
-            _ => self.limits.minutes = n,
-        }
-        None
-    }
-
     pub(super) fn delegation_key(&mut self, key: KeyCode) -> Dispatch {
         use KeyCode::*;
         match key {
             Char(c @ '1'..='5') => {
                 let r = ROLES[c as usize - '1' as usize];
-                if !self.limits.roles.remove(r) {
-                    self.limits.roles.insert(r);
+                if !self.nomination.roles.remove(r) {
+                    self.nomination.roles.insert(r);
                 }
             }
-            Char('p') => self.edit("people", String::new()),
-            Char('c') => self.edit("calls", String::new()),
-            Char('t') => self.edit("minutes", String::new()),
             Char('m' | '/') | Delete | Backspace => return self.team_key(key),
             Enter => {
                 let manager = &self.list["manager"];
@@ -188,26 +149,15 @@ impl Panel {
                         "请核对 Leader、总经理任期、项目和模型。",
                     ));
                 }
-                let l = &self.limits;
-                if l.roles.is_empty()
-                    || l.people == 0
-                    || l.people > self.add.len() as u64
-                    || l.calls == 0
-                    || l.minutes == 0
-                {
+                if self.nomination.roles.is_empty() || self.add.is_empty() {
                     return self.error(tr(
-                        "m Pool · 1–5 Roles · p People · c Calls · t Minutes",
-                        "m 选人 · 1–5 职位 · p 人数 · c 次数 · t 分钟",
+                        "m Choose candidates · 1–5 Roles",
+                        "m 选候选人 · 1–5 选择岗位",
                     ));
                 }
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
                 return self.preview(
                     json!({"kind":"delegate","epoch":manager["epoch"],"agent":manager["agent"],
-                    "pool":self.add,"roles":l.roles,"max_people":l.people,"max_calls":l.calls,
-                    "deadline_ms":now+l.minutes*60000}),
+                    "pool":self.add,"roles":self.nomination.roles}),
                 );
             }
             _ => {}
@@ -217,22 +167,19 @@ impl Panel {
 
     pub(super) fn pool_detail(&self) -> String {
         let m = &self.list["manager"];
-        let l = &self.limits;
+        let l = &self.nomination;
         let mut v = vec![format!(
             "{} @{} · {} {} · {}",
             tr("Manager", "总经理"),
             text(&m["agent"]),
             tr("term", "任期"),
             m["epoch"],
-            conversation::time_label(m["expires_ms"].as_i64().unwrap_or_default())
+            m["expires_ms"]
+                .as_i64()
+                .map(conversation::time_label)
+                .unwrap_or_else(|| tr("Ongoing", "长期").to_owned())
         )];
-        v.push(format!(
-            "p {} · c {} · t {} · {}",
-            l.people,
-            l.calls,
-            l.minutes,
-            roles(l.roles.iter().copied())
-        ));
+        v.push(roles(l.roles.iter().copied()));
         v.push(
             ROLES
                 .iter()
@@ -254,8 +201,8 @@ impl Panel {
         }
         v.push(
             tr(
-                "Choose idle workers only. Only new requests may use this budget.",
-                "仅可选择空闲人员。仅新申请可使用此额度。",
+                "The manager may recommend available candidates for new requests. You decide who joins.",
+                "总经理可为新申请推荐空闲候选人。由你决定谁加入项目。",
             )
             .into(),
         );
@@ -283,11 +230,12 @@ impl Panel {
                 text(&d["delegation_id"]),
                 text(&d["reason"])
             ));
-            if d["charged_ms"].is_number() {
+            if d["state"] == "proposed" {
                 lines.push(format!(
-                    "{} #{}",
-                    tr("Manager call", "总经理调用"),
-                    d["call_number"]
+                    "{} {} · @{}",
+                    tr("Recommended", "推荐人选"),
+                    d["members"],
+                    text(&d["agent"])
                 ));
             }
             if !items(&d["added"]).is_empty() {
@@ -317,22 +265,16 @@ impl Panel {
         );
         lines.push(term(v));
         if stop {
-            lines.push(tr("No new additions. In-flight advice cannot change seats. Existing members keep their seats.",
-                "停止增补，在途建议不能改变席位。已加入的成员继续留任。").into());
-        } else {
-            lines.push(tr("Each eligible new request may charge one manager turn. Only listed idle people can be added as members, with these exact model bindings. No moves, model changes, write grants or delivery rights.",
-                "每项合格的新申请可能产生一次总经理调用费用。仅可按所列模型增补清单中的空闲成员。不能调走人员、改模型、扩大写入或交付授权。").into());
             lines.push(
-                if v["automatic"] == true || v["active_dispatch"].is_object() {
-                    tr(
-                        "Filling this request may resume a dispatched goal.",
-                        "补齐后可能恢复已派发的目标。",
-                    )
-                } else {
-                    tr("Scheduling stays off.", "项目调度保持关闭。")
-                }
+                tr(
+                    "Pending recommendations end. Current members keep their seats.",
+                    "停止推荐，现有成员继续留任。",
+                )
                 .into(),
             );
+        } else {
+            lines.push(tr("The manager may only recommend people from this pool. Review the people and roles before anyone joins.",
+                "总经理只能从这些候选人中推荐人选。每次加入项目前都需要你核对人员和职务。").into());
         }
         if v["request_id"].is_string() {
             lines.push(text(&v["request_id"]).into());

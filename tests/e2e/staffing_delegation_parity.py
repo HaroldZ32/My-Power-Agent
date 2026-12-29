@@ -82,9 +82,8 @@ def snapshot(lab):
     for item in audit["history"]:
         assert item["instance"] == board["instance"] and item["approved_by"] == "0"
         assert item["agent"] == MANAGER and item["epoch"] == 1 and item["leader"] == LEAD
-        assert item["roles"] == ["tester"] and item["deadline_ms"] == DEADLINE
-        assert item["max_people"] == 1 and item["max_calls"] == 2
-        assert item["calls_used"] == item["people_used"] == 0 and not item["added"]
+        assert item["roles"] == ["tester"] and item["review_required"]
+        assert not set(item).intersection(("max_people","max_calls","calls_used","people_used","deadline_ms"))
         candidate, = item["pool"]
         assert candidate["agent"] == RESERVE and candidate["identity"] == lab.expected_people[RESERVE]["identity"]
         assert candidate["runtime"]["profile_id"] == "lead" and candidate["runtime"]["revision"] == 1
@@ -115,16 +114,14 @@ def home_assignment(manual, home, api, prompt, action, **params):
 def mandate(manual, home, api):
     effect, granted = home_assignment(
         manual, home, api,
-        "给 atlas 授予增员委托，到 2098-01-01，候选 Seat9014 用 lead，仅限测试，最多一人两次调用",
-        "staffing_delegate", people=[RESERVE], roles=["tester"], profile="lead",
-        max_people=1, max_calls=2, until="2098-01-01")
+        "给 atlas 授予补员推荐权，候选 Seat9014 用 lead，仅限测试",
+        "staffing_delegate", people=[RESERVE], roles=["tester"], profile="lead")
     ref = staffing(manual, kind="delegate", agent=MANAGER, epoch=1, roles=["tester"],
-                   pool=[dict(agent=RESERVE, harness="pi", profile_id="lead", revision=1)],
-                   max_people=1, max_calls=2, deadline_ms=DEADLINE)
-    assert effect["execution_impact"]["may_start_work"]
+                   pool=[dict(agent=RESERVE, harness="pi", profile_id="lead", revision=1)])
+    assert effect["execution_impact"] == dict(may_recommend_members=True, may_start_work=False)
     assert granted["agent"] == MANAGER and granted["delegation_state"] == ref["state"] == "active"
-    assert granted["expires_ms"] == ref["deadline_ms"] == DEADLINE and granted["count"] == 1
-    for key in ("max_people", "max_calls", "version", "epoch"):
+    assert granted["review_required"] and granted["count"] == 1
+    for key in ("version", "epoch"):
         assert granted[key] == ref[key]
     for lab, grant in ((manual, ref), (home, granted)):
         assert ledger(lab)["active"]["delegation_id"] == grant["delegation_id"]
@@ -133,7 +130,7 @@ def mandate(manual, home, api):
 
     effect, stopped = home_assignment(manual, home, api, "停止 atlas 当前的增员委托", "staffing_delegate_stop")
     end = staffing(manual, kind="delegate.stop", delegation_id=ref["delegation_id"])
-    assert not effect["execution_impact"]["may_start_work"]
+    assert effect["execution_impact"] == dict(may_recommend_members=False, may_start_work=False)
     assert stopped["delegation_id"] == granted["delegation_id"]
     assert stopped["delegation_state"] == end["state"] == "revoked" and stopped["version"] == end["version"]
     for lab, grant in ((manual, ref), (home, granted)):

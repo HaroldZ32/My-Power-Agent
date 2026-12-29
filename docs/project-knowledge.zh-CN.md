@@ -68,17 +68,17 @@ A Leader 可直接用 `issue.report` 报告本目标的子单。可选 `referenc
 
 ## 有限委托
 
-不任命总经理也能走完以上流程。L1 可以提议 `issue.authorize`，需本机管理权限确认。单项目设备不能批准跨项目目标。L3 默认关闭，启用时需给出两个项目、有效关系、类别、任期、到期毫秒和目标额度。一次任期只委托一条定向关系。仅允许为已报告或重开的对应问题创建修复目标，记录实际操作者和委托人。没有 Git 合并权限。
+不任命总经理也能走完以上流程。L1 可以提议 `issue.authorize`，需本机管理权限确认。单项目设备不能批准跨项目目标。L3 默认关闭，启用时需给出两个项目、有效关系、类别及当前任期。可以按需要指定截止时间。一次任期只委托一条定向关系。仅允许为已报告或重开的对应问题创建修复目标，记录实际操作者和委托人。没有 Git 合并权限。
 
 ```bash
-mpa_project director '{"action":"appoint","agent":"73","epoch":0,"level":3,"projects":["A","B"],"expires_ms":1893456000000,"delegation":{"provider":"B","relation":"R-替换","category":"schema","quota":1}}'
+mpa_project director '{"action":"appoint","agent":"73","epoch":0,"level":3,"projects":["A","B"],"expires_ms":1893456000000,"delegation":{"provider":"B","relation":"R-替换","category":"schema"}}'
 ```
 
-用 `mpa_project director '{"action":"manager"}'`查看剩余额度。撤权使用 `dismiss` 带当前 `epoch`。过期、撤权、任期变化、关系或轮次不符时不能继续执行。
+用 `mpa_project director '{"action":"manager"}'` 查看当前任期、获授权的工程与关系。撤权使用 `dismiss` 带当前 `epoch`。过期、撤权、任期变化、关系或轮次不符时不能继续执行。
 
 ## 复跑两轮修复联调
 
-在仓库根目录使用已登录的 Codex 和 DSH。此测试会调用真实模型并消耗额度，需允许本机回环 HTTP、Unix 套接字和临时 Git 仓库。它只在显式传入 `--live` 时运行。
+在仓库根目录使用已登录的 Codex 和 DSH。此测试会向已配置的宿主发送真实模型请求，需允许本机回环 HTTP、Unix 套接字和临时 Git 仓库。它只在显式传入 `--live` 时运行。
 
 ```bash
 cargo build --locked --release --bins

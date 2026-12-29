@@ -1157,7 +1157,7 @@ export function createMpaExtensionFactory(options = {}) {
       const channel = options.channelEnv ?? env;
       // Pi includes its working directory even with a custom system prompt.
       // Private chat only needs the opaque source references in the turn.
-      if (["personal", "personal_secretary"].includes(channel.MPA_PROJECT_ROLE)
+      if (["personal", "personal_secretary", "personal_dispatch"].includes(channel.MPA_PROJECT_ROLE)
           && typeof pi?.on === "function" && options.defaultCwd) {
         pi.on("before_agent_start", async (event) => {
           if (typeof event.systemPrompt === "string") {

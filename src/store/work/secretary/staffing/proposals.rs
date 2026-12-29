@@ -122,7 +122,7 @@ fn active(d: &Value) -> bool {
 }
 
 fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
-    if next.count.is_some_and(|n| n > 16) {
+    if next.count.is_some_and(|n| i64::try_from(n).is_err()) {
         return invalid("invalid_member_count");
     }
     let mut current: Intent = serde_json::from_value(d["intent"].clone()).unwrap_or_default();

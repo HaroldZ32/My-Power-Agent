@@ -169,6 +169,141 @@ fn registration_continuation_cannot_expand_scope_or_change_route_after_commit() 
 }
 
 #[test]
+fn manager_receipt_keeps_an_independent_claim_and_uses_the_live_board_to_create() {
+    for before_receipt in [true, false] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        ask(
+            &s.db,
+            "long",
+            "请给 delta 项目安排两项独立成果，分别交给甲乙两组各做一版。",
+        );
+        let mut args = json!({"action":"create","project":"delta","dispatch":"execute"});
+        let first = next(&mut s, "long", args.clone());
+        launch(&s.db, "long").unwrap();
+        args["item"] = json!(2);
+        let second = propose(&s.db, "long", args);
+        assert_eq!(
+            stop(&s.db, "long")["manager_consultation"],
+            second["request"]
+        );
+        let run = json!({"action":"personal.perform","id":second["request"],
+            "resume":true,"platform":{"installed":["pi","codex"]}});
+        send_manager(&mut s, &run);
+        let id = field(&run, "id").unwrap();
+        let original = requests::get(&s.db, id).unwrap();
+        let reply = advice_receipt(&run);
+        if !before_receipt {
+            s.secretary(&reply).unwrap();
+        }
+        // The first independent root is really claimed between dispatch and
+        // commit, on either side of the second authenticated reply.
+        let job = s.work_control(WorkCommand::Next).unwrap().value;
+        assert_eq!(job["order_id"], first["result"]["goal"], "{job}");
+        let live = current(&s, "delta").version;
+        assert!(live > original["effect"]["target"]["version"].as_u64().unwrap());
+        if before_receipt {
+            s.secretary(&reply).unwrap();
+        }
+        let done = s.secretary(&run).unwrap().value;
+        assert_eq!(done["result"]["item"], 2, "{done}");
+        assert_eq!(s.secretary(&reply).unwrap().value["replay"], true);
+        assert_eq!(s.secretary(&run).unwrap().value["result"], done["result"]);
+        let stored = requests::get(&s.db, id).unwrap();
+        assert_eq!(stored["effect"], original["effect"]);
+        assert_eq!(stored["envelope"], original["envelope"]);
+        let issued: Value = s.db.query_row(
+            "SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute' ORDER BY seq DESC LIMIT 1",
+            [], |r| stored_json(r.get(0)?),
+        ).unwrap();
+        assert_eq!(issued["target"]["version"], live);
+        assert_eq!(issued["coordination"]["binding"]["target"]["version"], live);
+        let board = current(&s, "delta");
+        assert_eq!(board.orders.len(), 2);
+        assert_eq!(board.orders[0].run.as_deref(), job["run"].as_str());
+        assert_eq!(board.orders[1].id, done["result"]["goal"]);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            2
+        );
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests WHERE state='pending' OR decision->>'decision'='approve'"), 0);
+    }
+}
+
+#[test]
+fn manager_receipt_cannot_outrun_a_pause_or_a_change_of_office() {
+    for change in ["stop", "leader", "revoked"] {
+        let mut s = store();
+        let run = pending_manager(&mut s);
+        send_manager(&mut s, &run);
+        s.secretary(&advice_receipt(&run)).unwrap();
+        match change {
+            "stop" => change_order(&mut s, json!({"action":"automatic","on":false})),
+            "leader" => change_order(&mut s, json!({"action":"leader","agent":"8382"})),
+            _ => {
+                director::replace_appointment(&s.db, None, &json!({})).unwrap();
+            }
+        }
+        assert!(s.secretary(&run).is_err(), "{change}");
+        assert!(current(&s, "delta").orders.is_empty());
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 0);
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            1
+        );
+    }
+}
+
+#[test]
+fn manager_receipt_does_not_relax_a_users_review_of_the_resulting_goal() {
+    let mut s = store();
+    manager(&mut s, "delta");
+    ask(&s.db, "long", "请给 delta 项目登记目标，先给我看方案。");
+    let ask = propose(
+        &s.db,
+        "long",
+        json!({"action":"create","project":"delta","dispatch":"register"}),
+    );
+    assert_eq!(stop(&s.db, "long")["manager_consultation"], ask["request"]);
+    let run = json!({"action":"personal.perform","id":ask["request"],"platform":{"installed":["pi","codex"]}});
+    send_manager(&mut s, &run);
+    let unrelated =
+        json!({"action":"create","outcome":"Other","scope":"Other","acceptance":"Other"});
+    change_order(&mut s, unrelated.clone());
+    s.secretary(&advice_receipt(&run)).unwrap();
+    let pending = s.secretary(&run).unwrap().value;
+    let review = field(&pending, "next_review").unwrap();
+    let child = requests::get(&s.db, review).unwrap();
+    assert_eq!(
+        child["effect"]["coordination"]["binding"]["target"]["version"],
+        current(&s, "delta").version
+    );
+    assert_eq!(late(&mut s, review)["state"], "executing");
+    change_order(&mut s, unrelated);
+    let perform =
+        json!({"action":"personal.perform","id":review,"platform":{"installed":["pi","codex"]}});
+    assert_eq!(
+        s.secretary(&perform).unwrap_err().code(),
+        "manager_context_changed"
+    );
+    assert_eq!(current(&s, "delta").orders.len(), 2);
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM dispatch_actions WHERE action='root'"
+        ),
+        0
+    );
+}
+
+#[test]
 fn explicit_items_share_titles_but_never_reuse_an_order() {
     let mut s = store();
     manager(&mut s, "delta");
@@ -238,7 +373,7 @@ fn denied_item_and_project_without_leader_do_not_block_independent_work() {
         })
         .unwrap();
         let text = if denied {
-            "请给 delta 项目登记两项同名独立成果"
+            "请给 delta 项目登记两项同名独立成果，先给我看方案。"
         } else {
             "请给 omega 项目下单开发搜索。另给 delta 项目下单开发导出"
         };
@@ -269,7 +404,19 @@ fn denied_item_and_project_without_leader_do_not_block_independent_work() {
         assert_eq!(p["state"], "waiting", "{p}");
         stop(&s.db, "long");
         let id = p["request"].as_str().unwrap();
-        late(&mut s, id);
+        let item = requests::get(&s.db, id).unwrap();
+        if denied {
+            // The user asked to see both plans. Declining the first must
+            // preserve the second review as a separate decision.
+            assert_eq!(item["state"], "pending", "{item}");
+            late(&mut s, id);
+        } else {
+            // Missing leadership on omega cannot turn ordinary delegation
+            // on delta into a request for human approval.
+            assert_eq!(item["state"], "executing", "{item}");
+            assert_eq!(item["decision"]["decision"], "dispatch");
+            assert_eq!(item["decision"]["source"], "leader");
+        }
         let done = s
             .secretary(&json!({"action":"personal.perform","id":id}))
             .unwrap()

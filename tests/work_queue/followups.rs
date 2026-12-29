@@ -149,9 +149,7 @@ fn secretary_followup_reports_an_already_accepted_goal_once_after_restart() {
     let due = done["follow_up"]["due_ms"].as_i64().unwrap();
     assert_eq!(done["follow_up"]["timezone"], "UTC");
     assert_eq!(due % DAY, 9 * 3600000);
-    for (action, v) in [("start", 1), ("submit", 2)] {
-        s.execute("1",&json!({"op":"project_plan","action":"work","request":{"action":action,"request_id":format!("member-{v}"),"id":id,"version":v,"evidence":"verified"}})).unwrap();
-    }
+    plan_and_submit(&mut s, id, 1, "verified");
     write(
         &mut s,
         "demo",

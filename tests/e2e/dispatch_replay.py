@@ -57,7 +57,7 @@ def independent_goals(lab):
         lab.write(PROJECT, action="join", agent=LEADER, harness="pi", profile_id="eng", revision=1)
         lab.write(PROJECT, action="leader", agent=LEADER)
         lab.api("director", action="appoint", epoch=1, agent=MANAGER, projects=[PROJECT],
-                level=2, expires_ms=4102444800000, advice_calls=4)
+                level=2, expires_ms=4102444800000)
         api.script = script
         trace = stack.enter_context(HostTrace(manager))
         with Terminal(lab).open("zh", 144, 48) as tty:

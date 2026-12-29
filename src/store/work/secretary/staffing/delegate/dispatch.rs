@@ -5,11 +5,8 @@ fn in_scope(d: &Value, need: &Value) -> Result<()> {
     if !rows(&d["roles"]).contains(&need["role"]) {
         return conflict("role_outside_delegation");
     }
-    let count = need["remaining"].as_u64().unwrap_or_default();
-    if count == 0
-        || count + d["people_used"].as_u64().unwrap_or(0) > d["max_people"].as_u64().unwrap_or(0)
-    {
-        return conflict("delegation_people_limit");
+    if need["remaining"].as_u64().unwrap_or_default() == 0 {
+        return conflict("staffing_need_changed");
     }
     Ok(())
 }
@@ -53,7 +50,7 @@ fn candidates(
         }
         // A saved seat can keep an older revision, but changing the
         // approved catalog entry requires a new delegation before adding
-        // anyone. Check again after a paid turn as well as at admission.
+        // anyone. Check at admission and again on reply.
         if let Some(binding) = &seat.profile {
             let approved_rev = approved["catalog_revision"]
                 .as_i64()
@@ -84,9 +81,6 @@ pub(in crate::store::work) fn admit(
          "count":need["remaining"],"need_version":need["version"],"state":"pending","created_ms":now_ms()});
     let permitted = (|| {
         in_scope(&d, need)?;
-        if d["calls_used"].as_i64() >= d["max_calls"].as_i64() {
-            return conflict("delegation_call_limit");
-        }
         let report =
             availability::snapshot(db, &json!({"project":p.name,"expected_instance":uid}), None)?;
         let people = candidates(db, &d, None, &report)?;
@@ -226,7 +220,7 @@ fn manual(db: &Connection, entry: &mut Value, reason: &str) -> Result<()> {
 
 fn claim(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlOutcome> {
     let hosts = installed(r);
-    // Do not charge the manager while the project is draining a Run.
+    // Wait until the outstanding Run has released its project state.
     // Finish publishes work_changed, which will wake the manager again.
     loop {
         let raw:Option<String>=tx.query_row(
@@ -238,17 +232,12 @@ fn claim(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlOu
         };
         let mut entry: Value = decode(raw)?;
         let (p, b, d) = load(tx, &entry)?;
-        let Some(mut d) = d else {
+        let Some(d) = d else {
             // active() may have closed the request along with the mandate.
             tx.execute("UPDATE staffing_decisions SET state='manual',body=json_set(body,'$.state','manual','$.reason','delegation_not_active') WHERE uid=? AND need_id=? AND state='pending'",
                 params![field(&entry,"instance")?,field(&entry,"need_id")?])?;
             continue;
         };
-        let calls = d["calls_used"].as_i64().unwrap_or_default();
-        if calls >= d["max_calls"].as_i64().unwrap_or_default() {
-            manual(tx, &mut entry, "delegation_call_limit")?;
-            continue;
-        }
         let review = Review::load(tx, &p, field(&entry, "instance")?, service, &hosts)?;
         let context = match validate(&review, &b, &d, &entry) {
             Err(e @ Error::Storage(_)) => return Err(e),
@@ -258,11 +247,8 @@ fn claim(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlOu
             }
             Ok(v) => v,
         };
-        d["calls_used"] = json!(calls + 1);
-        save(tx, &d)?;
         entry["state"] = json!("unknown");
-        entry["charged_ms"] = json!(now_ms());
-        entry["call_number"] = json!(calls + 1);
+        entry["sent_ms"] = json!(now_ms());
         entry["context"] = context.clone();
         persist(tx, &entry)?;
         return Ok(ControlOutcome::plain(json!({"context":context})));
@@ -336,48 +322,34 @@ fn finish(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlO
     if entry["state"] != "unknown" || entry["context"] != *ctx {
         return conflict("invalid_staffing_ticket");
     }
-    let (p, mut b, d) = load(tx, &entry)?;
-    let Some(mut d) = d else {
+    let (p, b, d) = load(tx, &entry)?;
+    let Some(d) = d else {
         return Ok(ControlOutcome::plain(public(read(tx, ctx)?)));
     };
     let hosts = installed(r);
     let review = Review::load(tx, &p, field(&entry, "instance")?, service, &hosts)?;
-    let before = b.resident_targets(&p);
-    let outcome = match choose(&review, &mut b, &d, &entry, &r["answer"]) {
+    // Preview the exact identities and runtime on a disposable board. A
+    // proposal never changes a membership, consumes a shortage or wakes
+    // the Leader. Only a fresh, reviewed team plan does that.
+    match choose(&review, &mut b.clone(), &d, &entry, &r["answer"]) {
         Err(e @ Error::Storage(_)) => return Err(e),
-        Err(e) => {
-            manual(tx, &mut entry, e.code())?;
-            ControlOutcome::plain(public(entry))
-        }
-        Ok(mut effect) => {
-            shortages::settle(tx, &p.name, &mut b, &mut effect)?;
-            b.version += 1;
-            b.save(tx, &p.name)?;
-            let added = rows(&effect["added"]);
-            d["people_used"] =
-                json!(d["people_used"].as_u64().unwrap_or_default() + added.len() as u64);
-            d["added"].as_array_mut().unwrap().extend_from_slice(added);
-            entry["state"] = json!("added");
-            entry["added"] = effect["added"].clone();
+        Err(e) => manual(tx, &mut entry, e.code())?,
+        Ok(effect) => {
+            entry["state"] = json!("proposed");
+            entry["members"] = effect["added"].clone();
+            entry["review_required"] = json!(true);
             entry["closed_ms"] = json!(now_ms());
             entry["version"] = json!(b.version);
             persist(tx, &entry)?;
-            log(
-                tx,
-                &p.name,
-                field(&d, "agent")?,
-                &format!("internal:staffing:{}", field(&entry, "need_id")?),
-                &json!({"action":"staffing.delegated","delegation_id":d["delegation_id"],"epoch":d["epoch"]}),
-                &json!({"added":added,"version":b.version,"need_id":entry["need_id"]}),
-            )?;
-            b.notify(&p, before, public(entry))
         }
-    };
-    if d["calls_used"] == d["max_calls"] || d["people_used"] == d["max_people"] {
-        close(tx, &mut d, "exhausted")?;
-    } else {
-        save(tx, &d)?;
     }
+    let mut outcome = ControlOutcome::plain(public(entry));
+    outcome.events.push(StoreEvent {
+        kind: "secretary_changed".into(),
+        project_name: p.name,
+        agent_id: None,
+        payload: json!({}),
+    });
     Ok(outcome)
 }
 

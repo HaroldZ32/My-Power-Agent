@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import tempfile
 import threading
-import time
 
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
@@ -73,16 +72,11 @@ def exercise(lab, revoke):
 
             assert staff("delegations")["active"] is None
             lab.write(action="create", outcome="Unrelated", scope="audit", acceptance="No work yet")
-            selected = lab.write(action="create", outcome="Coverage", scope="test", acceptance="Both platforms")
-            deadline = int(time.time() * 1000) + 3600000
             permission = approve(dict(kind="delegate", agent=MANAGER, epoch=1, roles=["tester"],
-                                      pool=[dict(agent=RESERVE, harness="pi")], max_people=1,
-                                      max_calls=1, deadline_ms=deadline))
+                                      pool=[dict(agent=RESERVE, harness="pi")]))
             assert not manager.calls and not leader.calls
-            g = dict(expected_instance=params["expected_instance"], goal=selected["id"], children="scope",
-                     meetings=False, deadline_ms=deadline, max_calls=4)
-            review = lab.work(action="grant.preview", **g)
-            lab.work(action="grant.apply", request_id=nonce(), review_id=review["review_id"], **g)
+            selected = lab.write(action="create", outcome="Coverage", scope="test",
+                                 acceptance="Both platforms", dispatch_intent="execute")
             try:
                 def pending():
                     data = staff("delegations")
@@ -92,7 +86,7 @@ def exercise(lab, revoke):
                                   d["ledger"]["decisions"] and d["ledger"]["decisions"][0]["state"] == "manual", 50)
                 assert first["done"], first["ledger"]["decisions"]
                 audit = first["ledger"]
-                assert audit["active"]["calls_used"] == 1 and audit["decisions"][0]["state"] == "unknown"
+                assert audit["active"]["review_required"] and audit["decisions"][0]["state"] == "unknown"
                 assert RESERVE not in lab.board()["seats"]
                 if revoke:
                     stop = approve(dict(kind="delegate.stop", delegation_id=permission["delegation_id"]))
@@ -105,18 +99,23 @@ def exercise(lab, revoke):
                 b = lab.board()
                 assert RESERVE not in b["seats"] and b["staffing_needs"] and leader.checked == 1
             else:
-                assert receipt["decisions"][0]["state"] == "added", receipt["decisions"]
-                assert receipt["history"][0]["state"] == "exhausted"
+                proposed = receipt["decisions"][0]
+                assert proposed["state"] == "proposed" and receipt["active"]["review_required"]
+                assert proposed["members"] == [RESERVE]
+                assert RESERVE not in lab.board()["seats"] and leader.checked == 1
+                joined = approve(dict(kind="team", need_id=proposed["need_id"],
+                                      add=[dict(agent=RESERVE, harness="pi")]))
+                assert joined["need"]["state"] == "filled" and joined["added"] == [RESERVE]
                 b = lab.until(lab.board, lambda b: b["orders"][1]["state"] == "SUBMITTED")
                 assert RESERVE in b["seats"] and not b["staffing_needs"] and leader.checked == 2
-                assert receipt["decisions"][0]["added"] == [RESERVE]
+            assert b["orders"][1]["id"] == selected["id"]
             assert b["orders"][0]["state"] == "READY" and b["leader"] == LEADER and not b["automatic"]
             assert manager.checked == 1 and not manager.error and not leader.error
         with lab.serve():
             assert staff("delegations")["decisions"] == receipt["decisions"]
             assert lab.board()["seats"] == b["seats"]
             assert manager.checked == 1 and not lab.board()["automatic"]
-        print("Pi Leader + manager ·", "revoked in flight" if revoke else "automatic fill", "one charge, restart OK")
+        print("Pi Leader + manager ·", "revoked in flight" if revoke else "reviewed nomination", "one recommendation, restart OK")
 
 
 def terminal(lab):
@@ -140,19 +139,13 @@ def terminal(lab):
                 tty.keys("Enter")
                 tty.wait("+ @" + RESERVE)
                 tty.keys("3")
-                for key, label, count in [("p", "People limit", "1"), ("c", "Manager calls", "2"),
-                                          ("t", "Minutes within", "30")]:
-                    tty.keys(key)
-                    tty.wait(label)
-                    tty.type(count)
-                    tty.keys("Enter")
                 tty.keys("Enter")
                 view = tty.wait("Approve staffing delegation")
-                assert "Test" in view and "Manager calls 0/2" in view and RESERVE in view, view
+                assert "Test" in view and "Manager calls" not in view and RESERVE in view, view
                 assert not current()
                 tty.keys("Y")
                 tty.wait("Delegation approved")
-                assert current()["roles"] == ["tester"] and current()["max_people"] == 1
+                assert current()["roles"] == ["tester"] and current()["review_required"] and "max_people" not in current()
                 tty.keys("Enter")
                 tty.wait("Active · x")
             assert RESERVE not in lab.board()["seats"] and not manager.calls and not leader.calls
@@ -176,7 +169,7 @@ def terminal(lab):
                 tty.wait("未启用")
             assert RESERVE not in lab.board()["seats"] and not lab.board()["automatic"]
             assert not manager.calls and not leader.calls
-        print("EN + 中文 32x12 · explicit pool, roles, budgets, restart and reviewed revocation OK")
+        print("EN + 中文 32x12 · pool, roles, recommendation scope, restart and reviewed revocation OK")
 
 
 if __name__ == "__main__":

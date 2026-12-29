@@ -32,8 +32,7 @@ fn configure() -> (Fixture, Store, Value, Value) {
     );
     write(&mut s, "demo", json!({"action":"automatic","on":true}));
     let plan = json!({"kind":"delegate","agent":"3","epoch":1,"roles":["tester","reviewer"],
-        "pool":[{"agent":"4","harness":"pi"},{"agent":"5","harness":"codex"}],
-        "max_people":1,"max_calls":1,"deadline_ms":4102444700000i64});
+        "pool":[{"agent":"4","harness":"pi"},{"agent":"5","harness":"codex"}]});
     (f, s, q, plan)
 }
 fn enable(s: &mut Store, q: &Value, plan: Value) -> Value {
@@ -113,24 +112,39 @@ fn explicit_delegation_only_covers_new_requests_and_preserves_the_existing_queue
     );
     assert_eq!(check["eligible"], true);
     let done = finish(&mut s, &ticket, answer());
-    assert_eq!(done["state"], "added", "{done}");
-    assert_eq!(done["added"], json!(["4"]));
+    assert_eq!(done["state"], "proposed", "{done}");
+    assert_eq!(done["members"], json!(["4"]));
     assert_eq!(done, finish(&mut s, &ticket, answer()));
     let b = user(&mut s, "demo", json!({"action":"list"}));
     assert_eq!(b["automatic"], true);
     assert_eq!(b["leader"], "1");
+    assert!(b["seats"]["4"].is_null());
+    assert_eq!(b["staffing_needs"].as_array().unwrap().len(), 2);
+    let audit = ledger(&mut s, &q);
+    assert_eq!(audit["decisions"][0]["state"], "proposed");
+    assert_eq!(audit["active"]["review_required"], true);
+    assert!(audit["active"].get("deadline_ms").is_none());
+    assert!(audit["active"].get("calls_used").is_none());
+    let accepted = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","need_id":need["id"],
+        "add":[{"agent":"4","harness":"pi"}]}),
+        "accept-nomination",
+    );
+    let receipt = staff(&mut s, accepted.clone()).unwrap();
+    assert_eq!(receipt["added"], json!(["4"]));
+    assert_eq!(staff(&mut s, accepted).unwrap(), receipt);
+    let b = user(&mut s, "demo", json!({"action":"list"}));
     assert_eq!(b["seats"]["4"]["harness"], "pi");
     assert_eq!(b["staffing_needs"][0]["id"], first["id"]);
-    let audit = ledger(&mut s, &q);
-    assert_eq!(audit["decisions"][0]["state"], "added");
-    assert_eq!(audit["history"][0]["calls_used"], 1);
-    assert_eq!(audit["history"][0]["people_used"], 1);
-    assert_eq!(audit["history"][0]["state"], "exhausted");
     let run = internal(&mut s, W::Next);
     assert_eq!(run["order_id"], need["goal"]);
     complete(&mut s, &run, json!({"action":"submit","evidence":"OK"}));
-    request(&mut s, &q, "tester", 1);
-    assert!(take(&mut s).is_null());
+    let second = request(&mut s, &q, "tester", 1);
+    let next = take(&mut s);
+    assert_eq!(next["context"]["need"]["id"], second["id"]);
+    assert_eq!(next["context"]["candidates"][0]["id"], "5");
 }
 
 #[test]
@@ -168,8 +182,15 @@ fn a_missing_term_changed_runtime_or_overbroad_review_never_grants_authority() {
 }
 
 #[test]
-fn a_denied_role_excess_count_or_cross_project_assignment_is_returned_without_a_manager_call() {
-    for mode in ["role", "count", "cross_project", "expiry", "revoked"] {
+fn an_unauthorized_role_or_insufficient_idle_candidates_is_returned_without_a_manager_call() {
+    for mode in [
+        "role",
+        "count",
+        "large_shortage",
+        "cross_project",
+        "expiry",
+        "revoked",
+    ] {
         let (f, mut s, q, plan) = configure();
         enable(&mut s, &q, plan);
         if mode == "cross_project" {
@@ -191,7 +212,11 @@ fn a_denied_role_excess_count_or_cross_project_assignment_is_returned_without_a_
             } else {
                 "tester"
             },
-            if mode == "count" { 2 } else { 1 },
+            match mode {
+                "count" => 3,
+                "large_shortage" => 65,
+                _ => 1,
+            },
         );
         if mode == "expiry" {
             f.db()
@@ -204,7 +229,7 @@ fn a_denied_role_excess_count_or_cross_project_assignment_is_returned_without_a_
         assert!(take(&mut s).is_null(), "{mode}");
         let audit = ledger(&mut s, &q);
         assert_eq!(audit["decisions"][0]["state"], "manual", "{mode} {audit}");
-        assert_eq!(audit["history"][0]["calls_used"], 0);
+        assert!(audit["decisions"][0]["sent_ms"].is_null());
         assert_eq!(staff(&mut s, q).unwrap()["needs"][0]["id"], need["id"]);
         if mode == "cross_project" {
             let b = user(&mut s, "b", json!({"action":"list"}));
@@ -282,7 +307,7 @@ fn withdrawal_expiry_or_an_untrusted_reply_cannot_apply_out_of_scope_changes() {
         assert_eq!(b["leader"], "1");
         assert_eq!(b["seats"].as_object().unwrap().len(), 2);
         assert_eq!(b["staffing_needs"].as_array().unwrap().len(), 1);
-        assert_eq!(ledger(&mut s, &q)["history"][0]["calls_used"], 1);
+        assert!(ledger(&mut s, &q)["decisions"][0]["sent_ms"].is_number());
         assert!(take(&mut s).is_null());
     }
 }
@@ -317,7 +342,7 @@ fn revised_effort_in_an_approved_pool_fences_a_manager_reply() {
 }
 
 #[test]
-fn dispatch_is_durable_before_inference_and_a_receipt_failure_rolls_back_the_seat() {
+fn dispatch_is_durable_and_a_failed_receipt_cannot_change_the_team() {
     let (f, mut s, q, plan) = configure();
     enable(&mut s, &q, plan);
     request(&mut s, &q, "tester", 1);
@@ -326,7 +351,7 @@ fn dispatch_is_durable_before_inference_and_a_receipt_failure_rolls_back_the_sea
     let mut s = f.open();
     assert!(take(&mut s).is_null());
     assert_eq!(ledger(&mut s, &q)["decisions"][0]["state"], "unknown");
-    f.db().execute_batch("CREATE TRIGGER broken_assignment BEFORE UPDATE OF state ON staffing_decisions WHEN NEW.state='added' BEGIN SELECT RAISE(ABORT,'audit failed'); END").unwrap();
+    f.db().execute_batch("CREATE TRIGGER broken_assignment BEFORE UPDATE OF state ON staffing_decisions WHEN NEW.state='proposed' BEGIN SELECT RAISE(ABORT,'audit failed'); END").unwrap();
     let cmd = delegation(
         json!({"action":"staffing_finish","ticket":ticket,"answer":answer(),"installed":["pi","codex"]}),
     );
@@ -334,12 +359,12 @@ fn dispatch_is_durable_before_inference_and_a_receipt_failure_rolls_back_the_sea
     let b = user(&mut s, "demo", json!({"action":"list"}));
     assert_eq!(b["seats"].as_object().unwrap().len(), 2);
     assert_eq!(b["staffing_needs"].as_array().unwrap().len(), 1);
-    assert_eq!(ledger(&mut s, &q)["history"][0]["calls_used"], 1);
+    assert!(ledger(&mut s, &q)["decisions"][0]["sent_ms"].is_number());
     assert!(take(&mut s).is_null());
 }
 
 #[test]
-fn revoking_on_a_paused_project_and_replacing_a_term_close_pending_requests_without_charging() {
+fn revoking_on_a_paused_project_and_replacing_a_term_close_unsent_requests() {
     for revoke in [true, false] {
         let (f, mut s, q, plan) = configure();
         let d = enable(&mut s, &q, plan);
@@ -389,15 +414,13 @@ fn revoking_on_a_paused_project_and_replacing_a_term_close_pending_requests_with
         assert!(take(&mut s).is_null());
         let report = ledger(&mut s, &q);
         assert!(report["active"].is_null());
-        assert_eq!(report["history"][0]["calls_used"], 0);
+        assert!(report["decisions"][0]["sent_ms"].is_null());
     }
 }
 
 #[test]
-fn manual_fulfillment_invalidates_a_late_response_without_refunding_its_call() {
-    let (_f, mut s, q, mut plan) = configure();
-    plan["max_calls"] = json!(2);
-    plan["max_people"] = json!(2);
+fn manual_fulfillment_invalidates_a_late_response_but_permits_a_new_shortage() {
+    let (_f, mut s, q, plan) = configure();
     enable(&mut s, &q, plan);
     let need = request(&mut s, &q, "tester", 1);
     let first = take(&mut s);
@@ -416,11 +439,12 @@ fn manual_fulfillment_invalidates_a_late_response_without_refunding_its_call() {
     request(&mut s, &q, "reviewer", 1);
     let last = take(&mut s);
     let done = finish(&mut s, &last, answer());
-    assert_eq!(done["state"], "added");
+    assert_eq!(done["state"], "proposed");
+    assert_eq!(done["members"], json!(["4"]));
     let audit = ledger(&mut s, &q);
-    assert_eq!(audit["history"][0]["people_used"], 1);
-    assert_eq!(audit["history"][0]["calls_used"], 2);
-    assert_eq!(audit["history"][0]["state"], "exhausted");
+    assert_eq!(audit["decisions"].as_array().unwrap().len(), 2);
+    assert_eq!(audit["active"]["state"], "active");
+    assert!(user(&mut s, "demo", json!({"action":"list"}))["seats"]["4"].is_null());
     assert!(take(&mut s).is_null());
 }
 
@@ -432,7 +456,7 @@ fn a_leader_transfer_closes_the_approved_term_even_if_the_original_leader_return
         if stage != "new" {
             request(&mut s, &q, "tester", 1);
         }
-        let charged = (stage == "claimed").then(|| take(&mut s));
+        let in_flight = (stage == "claimed").then(|| take(&mut s));
         // No ledger read, dispatch or other request between transfers.
         write(&mut s, "demo", json!({"action":"leader","agent":"2"}));
         write(&mut s, "demo", json!({"action":"leader","agent":"1"}));
@@ -440,10 +464,10 @@ fn a_leader_transfer_closes_the_approved_term_even_if_the_original_leader_return
         assert!(audit["active"].is_null());
         assert_eq!(audit["history"][0]["state"], "leader_changed");
         assert_eq!(
-            audit["history"][0]["calls_used"],
-            usize::from(charged.is_some())
+            audit["decisions"][0]["sent_ms"].is_number(),
+            in_flight.is_some()
         );
-        if let Some(ticket) = charged {
+        if let Some(ticket) = in_flight {
             assert_eq!(finish(&mut s, &ticket, answer())["state"], "manual");
         }
         if stage != "new" {
@@ -458,4 +482,59 @@ fn a_leader_transfer_closes_the_approved_term_even_if_the_original_leader_return
             2
         );
     }
+}
+
+#[test]
+fn large_nominations_keep_all_reviewed_identities_including_the_last_seat() {
+    let (f, mut s, q, mut plan) = configure();
+    let mut pool = Vec::new();
+    let mut ids = Vec::new();
+    for index in 100..165 {
+        let id = index.to_string();
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: id.clone(),
+            name: format!("Reviewer {id}"),
+            token_hash: sha256_hex(&id),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+        pool.push(json!({"agent":id,"harness":"pi"}));
+        ids.push(id);
+    }
+    plan["pool"] = json!(pool);
+    let delegation = enable(&mut s, &q, plan);
+    assert_eq!(delegation["pool"].as_array().unwrap().len(), ids.len());
+    let need = request(&mut s, &q, "tester", ids.len());
+    let ticket = take(&mut s);
+    assert_eq!(
+        ticket["context"]["candidates"].as_array().unwrap().len(),
+        ids.len()
+    );
+    let answer = json!({"members":ids});
+    let nomination = finish(&mut s, &ticket, answer.clone());
+    assert_eq!(nomination["state"], "proposed", "{nomination}");
+    assert_eq!(nomination["members"], json!(ids));
+    assert_eq!(finish(&mut s, &ticket, answer), nomination);
+    let before = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(before["seats"].as_object().unwrap().len(), 2);
+    let request = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","need_id":need["id"],"add":pool}),
+        "accept-all",
+    );
+    let mut switched = request.clone();
+    switched["plan"]["add"][64]["agent"] = json!("6");
+    assert!(staff(&mut s, switched).is_err());
+    assert_eq!(before, user(&mut s, "demo", json!({"action":"list"})));
+    let receipt = staff(&mut s, request.clone()).unwrap();
+    let added = receipt["added"].as_array().unwrap();
+    assert_eq!(added.len(), ids.len());
+    assert!(ids.iter().all(|id| added.contains(&json!(id))));
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(staff(&mut s, request).unwrap(), receipt);
+    let current = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(current["seats"].as_object().unwrap().len(), 67);
+    assert!(ids.iter().all(|id| current["seats"][id]["harness"] == "pi"));
 }

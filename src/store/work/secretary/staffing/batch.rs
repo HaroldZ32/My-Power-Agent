@@ -19,7 +19,19 @@ pub(super) fn preview(db: &Connection, uid: &str, plan: &Value) -> Result<Value>
     fields(plan, &["kind", "agent", "name", "count"])?;
     let first = field(plan, "agent")?;
     validate_ai_agent_id(first)?;
-    let n = integer(plan.get("count"), 1, 17, "invalid_team_size")? as usize;
+    let n = usize::try_from(integer(
+        plan.get("count"),
+        1,
+        i64::MAX,
+        "invalid_team_size",
+    )?)
+    .map_err(|_| Error::Request("invalid_team_size".into()))?;
+    // Drafts travel as a single bounded message. Reject impossible messages
+    // before generating names or allocating from an untrusted number.
+    let empty_row = r#"{"id":"","name":"","generated":true}"#;
+    if n > crate::secretary::MAX_DRAFT_BYTES / empty_row.len() {
+        return invalid("draft_too_large");
+    }
     let custom = plan.get("name").map(|_| field(plan, "name")).transpose()?;
     let issued = completed(db, uid, plan)?;
     let mut used = people::matches(db, "")?
@@ -27,7 +39,7 @@ pub(super) fn preview(db: &Connection, uid: &str, plan: &Value) -> Result<Value>
         .filter(|p| !issued.contains_key(p["id"].as_str().unwrap_or_default()))
         .filter_map(|p| p["display_name"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
-    let mut members = Vec::with_capacity(n);
+    let mut members = Vec::new();
     for index in 0..n {
         let seed =
             u64::from_str_radix(&sha256_hex(&format!("{uid}:{first}:{index}"))[..12], 16).unwrap();

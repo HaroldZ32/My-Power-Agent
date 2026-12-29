@@ -5,6 +5,7 @@
 //! from actionable user delegations. Operates strictly on the authenticated
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
+mod dispatch;
 pub(super) mod investigation;
 pub(super) mod scoped;
 
@@ -230,7 +231,11 @@ mod meeting_limit_tests {
 }
 
 fn split_clauses(s: &str) -> Vec<String> {
-    s.split(['，', ',', '。', '；', ';', '！', '!', '\n'])
+    // Preserve dots inside project names and paths. An English sentence
+    // such as “Do not edit files.” limits its own target, not the project
+    // named by the preceding investigation request.
+    s.replace(". ", "\n")
+        .split(['，', ',', '。', '；', ';', '！', '!', '\n'])
         .map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_lowercase)
@@ -424,6 +429,7 @@ fn clause_has_turn_retraction(clause: &str) -> bool {
 fn clause_has_strict_readonly_meta(clause: &str) -> bool {
     const STRICT_ZH: &[&str] = &[
         "只是讨论",
+        "只讨论",
         "只想讨论",
         "只想聊聊",
         "只想了解",
@@ -442,7 +448,8 @@ fn clause_has_strict_readonly_meta(clause: &str) -> bool {
         "只是评估",
     ];
     const STRICT_EN: &[&str] = &[
-        "just discussing",
+        "just discuss",
+        "only discuss",
         "for discussion",
         "discussion only",
         "only asking",
@@ -1381,148 +1388,31 @@ fn asks_for_explanation(turn: &Value) -> bool {
 /// A business lookup, a quote or a draft offered for review does not
 /// delegate a write. Look only at the authenticated human's own words.
 pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
-    if turn["source"] != "local_human_composer"
-        || asks_for_explanation(turn)
-        || turn_holds_execution(turn)
-        || turn_holds_reply(turn)
-        || check_turn_allows_write_proposal(turn).is_some()
+    !asks_for_explanation(turn) && dispatch::permitted(turn, kind)
+}
+
+pub(in crate::store::work) fn workbench_instruction(raw: &str) -> String {
+    split_quoted_spans(raw).0
+}
+
+/// The compatibility parser has already recognized an imperative. Keep
+/// the same restrictions as a personal handoff, including a held order.
+pub(in crate::store::work) fn workbench_constraints(raw: &str, args: &Value) -> Option<Value> {
+    let turn = json!({"source":"local_human_composer","prompt":raw});
+    let readonly = investigation::read_only(&turn);
+    if asks_for_explanation(&turn)
+        || (check_turn_allows_write_proposal(&turn).is_some()
+            && !(readonly && investigation::permits_review(raw)))
     {
-        return false;
+        return None;
     }
-    let (outer, _) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
-    let lower = outer.to_lowercase();
-    if kind == "goal" {
-        // The goal tool expresses the interpretation. Authority still
-        // requires a human directive anchored to this project by the caller.
-        // A quoted request, a request for advice, or a conditional question
-        // does not become a delegation by naming a project.
-        if has_evaluation(&lower)
-            || asks_for_opinion(&lower)
-            || has_deliberative_terms(&lower)
-            || has_any(
-                &lower,
-                &[
-                    "审批后",
-                    "确认后",
-                    "先给我",
-                    "先让我",
-                    "等我",
-                    "可行性",
-                    "只看",
-                    "只是问",
-                    "review first",
-                    "after approval",
-                    "once confirmed",
-                    "just asking",
-                ],
-            )
-        {
-            return false;
-        }
-        return split_clauses(&lower).iter().any(|c| {
-            !clause_has_target_negation(c)
-                && !clause_has_explicit_hold(c)
-                && !clause_has_meta_discussion(c)
-                && !has_any(
-                    c,
-                    &[
-                        "进度如何",
-                        "进展如何",
-                        "查一下",
-                        "告诉我",
-                        "汇报一下",
-                        "说一下",
-                        "谁负责",
-                        "有哪些",
-                        "什么情况",
-                        "什么时候",
-                        "tell me",
-                        "show me",
-                        "what is",
-                        "what's",
-                        "how is",
-                        "who is",
-                        "status of",
-                    ],
-                )
-                && (clause_has_positive_delegation(c)
-                    || has_any(
-                        c,
-                        &[
-                            "给",
-                            "把",
-                            "让",
-                            "请",
-                            "帮我",
-                            "麻烦",
-                            "please ",
-                            "could you ",
-                            "can you ",
-                            "i want ",
-                        ],
-                    ))
-        });
+    let mut constraints =
+        super::dispatch_brief::constraints(args, readonly, turn_holds_execution(&turn));
+    if crate::secretary::intent::requests_review(&workbench_instruction(raw).to_lowercase()) {
+        constraints["review"] = json!(true);
     }
-    if lower.contains(['?', '？'])
-        || has_any(
-            &lower,
-            &[
-                "秘书",
-                "先给我",
-                "先让我",
-                "等我",
-                "审批",
-                "确认后",
-                "只看",
-                "建议",
-                "方案",
-                "看看",
-                "查一下",
-                "secretary",
-                "approval",
-                "confirm",
-                "suggest",
-                "propose",
-                "show me",
-                "review first",
-            ],
-        )
-    {
-        return false;
-    }
-    let verbs: &[&str] = match kind {
-        "staffing" => &[
-            "调入",
-            "调配",
-            "调一",
-            "调两",
-            "调个",
-            "调人",
-            "调来",
-            "派一",
-            "派个",
-            "派两",
-            "增派",
-            "补一",
-            "补个",
-            "补充人手",
-            "调派",
-            "transfer ",
-            "assign an idle",
-            "assign a free",
-            "staff ",
-        ],
-        "order" => &[
-            "拆分", "拆出", "拆一", "改派", "转派", "指派", "分配", "安排", "派给", "assign ",
-            "create ", "split ",
-        ],
-        _ => return false,
-    };
-    split_clauses(&lower).iter().any(|clause| {
-        !clause_has_target_negation(clause)
-            && !clause_has_explicit_hold(clause)
-            && has_any(clause, verbs)
-    })
+    constraints["no_reply"] = json!(turn_holds_reply(&turn));
+    Some(constraints)
 }
 
 pub(super) fn requests_leadership(turn: &Value) -> bool {
@@ -2273,6 +2163,15 @@ mod tests {
                 TurnDisposition::DiscussionOnly,
             ),
             ("只是讨论开会的成本。", TurnDisposition::DiscussionOnly),
+            ("只讨论项目安排。", TurnDisposition::DiscussionOnly),
+            (
+                "Can we just discuss export for project a?",
+                TurnDisposition::DiscussionOnly,
+            ),
+            (
+                "Please only discuss export for project a.",
+                TurnDisposition::DiscussionOnly,
+            ),
             (
                 "我只想讨论再加一个目标的利弊",
                 TurnDisposition::DiscussionOnly,

@@ -33,9 +33,14 @@ fn setup() -> (TestProject, DaemonGuard, Value, Value) {
             .to_string(),
         ],
     );
+    assert_eq!(receipt["status"], "confirm", "{receipt}");
+    let receipt=p.cli(MPA_PROJECT_BIN,&["secretary",&json!({"action":"confirm","operation_id":receipt["operation_id"],"version":receipt["version"],"approve":true}).to_string()]);
     assert_eq!(receipt["status"], "done", "{receipt}");
     p.write(json!({"action":"automatic","on":true}));
-    submitted(&p, 0);
+    let b = submitted(&p, 0);
+    assert_eq!(b["orders"][0]["owner"], "61");
+    assert_ne!(b["orders"][0]["planning"], true);
+    assert_eq!(b["orders"][0]["write_paths"], json!(["src/a"]));
     p.write(json!({"action":"automatic","on":false}));
     let v = p.work(approve(&p.board(), 0));
     let initial = p.work(json!({"action":"version.get","revision":1}));

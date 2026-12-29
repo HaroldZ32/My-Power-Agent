@@ -1,5 +1,5 @@
 //! The organisation view is deliberately local. Only the selected conflict
-//! goes to an appointed adviser after a separate cost and contact preview.
+//! asks the appointed adviser within the reviewed project relationship.
 use super::*;
 
 #[derive(Default)]
@@ -97,8 +97,8 @@ fn describe(row: &Value) -> String {
     });
     lines.push(
         tr(
-            "Staff · Review a new seat and cost. No automatic reassignment.",
-            "补员 · 核对增援人选与费用，不自动转交任务。",
+            "Staff · Review a new appointment. No automatic reassignment.",
+            "补员 · 核对新增任职，不自动转交任务。",
         )
         .into(),
     );
@@ -165,6 +165,22 @@ fn render(v: &Value) -> String {
             v["level"]
         )]
     };
+    if v["status"] == "active" && v["level"] != 0 {
+        lines.push(
+            if v["contact"] == true {
+                tr(
+                    "The manager can ask the shared member about availability.",
+                    "已授权总经理向争用成员发送排期询问。",
+                )
+            } else {
+                tr(
+                    "The manager cannot contact members about availability.",
+                    "未授权总经理向成员发送排期询问。",
+                )
+            }
+            .into(),
+        );
+    }
     let conflicts = items(&v["conflicts"]);
     if conflicts.is_empty() {
         lines.push(tr("No competing demand.", "暂无跨项目争用。").into())
@@ -232,7 +248,7 @@ fn change_label(code: &str) -> &str {
         "instance" => tr("project instance", "项目实例"),
         "leaders" => tr("leadership", "负责人"),
         "people" => tr("people or workload", "人员或负载"),
-        "budgets" => tr("budget or staffing pool", "额度或委托池"),
+        "mandates" => tr("authority or staffing pool", "职责范围或补员候选池"),
         "candidate" => tr("alternative", "候选工单"),
         "expired" => tr("expired", "提案过期"),
         "demand" => tr("competing work", "争用状态"),
@@ -357,13 +373,18 @@ pub(super) fn impact(summary: &Value, action: &str) -> Vec<String> {
                     .map(view::visible)
                     .unwrap_or_else(|| tr("current account", "当前账号").into())
             ));
-            lines.push(tr("Keep priority and active runs. Existing authorization may incur charges. Price unknown.",
-                "项目优先级和在途任务不变。已有授权可能触发付费运行，金额未知。").into());
+            lines.push(
+                tr(
+                    "Project priority and active runs stay unchanged.",
+                    "项目优先级和在途任务不变。",
+                )
+                .into(),
+            );
         }
         "wait" => lines.push(
             tr(
-                "Wait by priority and last turn. Leaves all queues and run limits unchanged.",
-                "等待 · 按优先级与上次轮转排队，不更改队列或运行额度。",
+                "Wait by priority and last turn. Existing queues stay unchanged.",
+                "等待 · 按优先级与上次轮转排队，不更改现有队列。",
             )
             .into(),
         ),
@@ -457,10 +478,7 @@ impl App {
                 );
             }
             if row["manager_in_scope"] == true && row["review"].is_null() {
-                add(
-                    tr("Ask manager · may cost credits", "请总经理核对 · 可能计费").into(),
-                    Pick::Ask(i),
-                );
+                add(tr("Ask manager", "请总经理核对").into(), Pick::Ask(i));
             }
         }
         self.composer.menu = Some(composer::Search {
@@ -560,10 +578,7 @@ impl App {
             let preview = format!(
                 "{}\n{} v{} · {} #{}\n{} → {} {}\n{} {} · {} #{}",
                 if approve {
-                    tr(
-                        "Move one ready order forward? The existing run grant may incur charges.",
-                        "确认提前一项就绪工单？已有运行授权可能产生费用。",
-                    )
+                    tr("Move this ready order forward?", "确认提前这项就绪工单？")
                 } else {
                     tr(
                         "Withdraw the proposal without changing the queue?",
@@ -599,39 +614,8 @@ impl App {
             {
                 return Err(stale());
             }
-            let contact = if v["contact"] == true {
-                tr(
-                    "May send one availability question.",
-                    "可能向该成员发送一次排期询问。",
-                )
-            } else {
-                ""
-            };
-            let preview = format!(
-                "{} {} {}\n{}",
-                tr(
-                    "Run the appointed manager once? This may cost credits.",
-                    "调用一次已任命的总经理核对？可能消耗额度。"
-                ),
-                contact,
-                if v["level"] == 2 {
-                    tr(
-                        "One verified reorder may run automatically.",
-                        "二级授权可能自动执行一次已核对的调序。",
-                    )
-                } else {
-                    ""
-                },
-                describe(row)
-            );
-            let req =
-                json!({"action":"coordination.review","problem":row["problem"],"epoch":v["epoch"]});
-            self.coordination.pending = Some((preview.clone(), req));
-            self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
-            if !value.is_empty() {
-                self.composer.draft.sent(Action::Write, value);
-            }
-            return Ok(());
+            let response=client.director(json!({"action":"coordination.review","problem":row["problem"],"epoch":v["epoch"]})).await?;
+            status = receipt(&response);
         }
         let v = client
             .director(json!({"action":"coordination.owner"}))

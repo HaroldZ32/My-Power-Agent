@@ -309,21 +309,20 @@ impl ControlPlaneHandle {
                     .await
                     .map_err(|_| invalid("secretary_turn_interrupted"))??;
             } else {
-                for _ in 0..3 {
-                    if result["status"] != "running" {
+                let mut completed = std::collections::BTreeSet::new();
+                while result["status"] == "running" {
+                    if !completed.insert(
+                        result["next"]["id"]
+                            .as_str()
+                            .ok_or_else(|| invalid("invalid_secretary_step"))?
+                            .to_owned(),
+                    ) {
+                        result = self
+                            .secretary_wait(&result, "secretary_step_unchanged")
+                            .await?;
                         break;
                     }
-                    let next = if scoped.is_some() {
-                        let _guard = self.lifecycle_lock.lock().await;
-                        self.conversation_store(
-                            json!({"action":"advance","project":req["project"],
-                            "operation_id":result["operation_id"],"step":result["next"]["id"]}),
-                            scoped,
-                        )
-                        .await
-                    } else {
-                        self.secretary_advance_for(&result, None).await
-                    };
+                    let next = self.advance_workbench(&result, None, scoped).await;
                     match next {
                         Ok(after) => result = after,
                         Err(e)

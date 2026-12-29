@@ -256,7 +256,7 @@ fn service_appointment(db: &Connection, role: &str) -> Result<Option<Value>> {
             let Some(agent) = m["agent"].as_str() else {
                 return Ok(None);
             };
-            if m["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+            if !director::authority::in_term(&m["policy"], now_ms()) {
                 return Ok(None);
             }
             (agent.to_owned(), m["epoch"].as_i64())

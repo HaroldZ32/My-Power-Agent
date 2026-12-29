@@ -4872,6 +4872,10 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
     );
     let first = first.unwrap();
     assert_eq!(first, second.unwrap());
+    assert_eq!(first["status"], "confirm");
+    assert_eq!(first["personnel_changes"][0]["agent"], "1");
+    assert_eq!(first["personnel_changes"][1]["agent"], "2");
+    let first=client.secretary(json!({"action":"confirm","approve":true,"operation_id":first["operation_id"],"version":first["version"]})).await.unwrap();
     assert_eq!(first["status"], "done", "{first}");
     assert_eq!(first["steps"].as_array().unwrap().len(), 3);
     assert!(first["order_id"].as_str().unwrap().starts_with("WO-"));
@@ -4917,7 +4921,15 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
         .await
         .unwrap();
     assert_eq!(auto["status"], "confirm");
-    assert!(auto["summary"].as_str().unwrap().contains("费用"));
+    let summary = auto["summary"].as_str().unwrap();
+    for scope in [
+        "只恢复 app 的自动执行",
+        "保留单项暂缓",
+        "不授予额外的外部写入权限",
+    ] {
+        assert!(summary.contains(scope), "{auto}");
+    }
+    assert!(!summary.contains("费用"));
     assert_eq!(
         client.work("app", json!({"action":"list"})).await.unwrap()["automatic"],
         false

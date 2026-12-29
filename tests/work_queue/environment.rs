@@ -438,6 +438,7 @@ fn secretary_template_reuses_pinned_profiles_without_granting_more_actions() {
             json!({"action":"send","request_id":"teams","text":"接管 app，让团队补登录测试"}),
         ),
     );
+    let first = accept_team(&mut s, &first);
     let done = internal(&mut s, step(&first));
     assert_eq!(done["steps"][0]["receipt"]["leader"], "1");
     let board = user(&mut s, "app", json!({"action":"list"}));

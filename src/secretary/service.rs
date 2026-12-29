@@ -300,7 +300,10 @@ impl ControlPlaneHandle {
             let planning = req["op"]
                 .as_str()
                 .is_some_and(|op| crate::store::is_personal_plan_tool(op) || op == "chat_follow")
-                && scope.role == ServiceRole::Secretary
+                && (scope.role == ServiceRole::Secretary
+                    || (scope.role == ServiceRole::Personal
+                        && scope.context["dispatch_role"].is_string()
+                        && matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))))
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
@@ -445,8 +448,10 @@ impl ControlPlaneHandle {
                 .ok()?;
             if current["agent"] != agent
                 || current["epoch"] != scope.context["context"]["epoch"]
-                || current["policy"]["expires_ms"].as_i64().unwrap_or(0)
-                    <= crate::orchestrator::now_ms()
+                || !crate::store::active_manager_term(
+                    &current["policy"],
+                    crate::orchestrator::now_ms(),
+                )
             {
                 return Some(denied());
             }
@@ -643,6 +648,11 @@ impl ControlPlaneHandle {
                     "MPA_PROJECT_ROLE".into(),
                     if turn_key.is_string() && role == ServiceRole::Secretary {
                         "personal_secretary"
+                    } else if turn_key.is_string()
+                        && role == ServiceRole::Personal
+                        && context["dispatch_role"].is_string()
+                    {
+                        "personal_dispatch"
                     } else {
                         name
                     }
@@ -679,6 +689,7 @@ impl ControlPlaneHandle {
         if let Some(obj) = wire_context.as_object_mut() {
             obj.remove("personal_attempt");
             obj.remove("manager_attempt");
+            obj.remove("workbench_dispatch");
             obj.remove("preserve_original_turn_seat");
         }
         let spec=SessionSpec{
@@ -704,6 +715,7 @@ impl ControlPlaneHandle {
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
         let manager_review = context["reviewed_manager_request"].clone();
+        let workbench = context["workbench_dispatch"].clone();
         let manager_attempt = context["manager_attempt"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
@@ -800,6 +812,10 @@ impl ControlPlaneHandle {
                 self.event_bus()
                     .personal_event(json!({"request_id":checked["turn"]}));
             }
+            if role == ServiceRole::Manager && workbench.is_object() {
+                self.secretary_store(json!({"action":"dispatch.check","ticket":workbench}))
+                    .await?;
+            }
             if personal.is_string() {
                 self.secretary_store(json!({"action":"personal.dispatch","request_id":personal,"attempt":turn_attempt})).await?;
                 self.event_bus()
@@ -881,6 +897,14 @@ impl ControlPlaneHandle {
                                 self.event_bus().personal_event(json!({"request_id":saved["turn"],"manager_receipt":manager_review}));
                             }
                         }
+                        if role == ServiceRole::Manager && workbench.is_object() {
+                            let reply: Value = serde_json::from_str(&output)
+                                .map_err(|_| invalid("invalid_manager_advice"))?;
+                            let saved=self.secretary_store(json!({"action":"dispatch.reply","ticket":workbench,"reply":reply})).await?;
+                            if saved["recorded"] != true {
+                                return Err(invalid("manager_request_expired"));
+                            }
+                        }
                         return Ok(output);
                     }
                     HostEvent::Failed {
@@ -913,6 +937,10 @@ impl ControlPlaneHandle {
                 if current["appointment"] != *appointment {
                     return Err(invalid("appointment_changed"));
                 }
+                if workbench.is_object() {
+                    self.secretary_store(json!({"action":"dispatch.live","ticket":workbench}))
+                        .await?;
+                }
                 if !manager_review.is_string() {
                     return Ok(());
                 }
@@ -920,7 +948,10 @@ impl ControlPlaneHandle {
                     .secretary_store(json!({"action":"personal.request","id":manager_review}))
                     .await?;
                 if request["state"] != "executing"
-                    || request["expires_ms"].as_i64().unwrap_or(0) <= crate::orchestrator::now_ms()
+                    || request["decision"]["decision"] != "manager_advice"
+                        && request["expires_ms"]
+                            .as_i64()
+                            .is_some_and(|end| end <= crate::orchestrator::now_ms())
                 {
                     return Err(invalid("manager_request_expired"));
                 }

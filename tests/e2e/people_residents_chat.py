@@ -250,9 +250,6 @@ def verify_people_appointments_handover_and_delegations():
                     project="alpha",
                     people=["孙候补"],
                     roles=["tester"],
-                    max_people=1,
-                    max_calls=2,
-                    minutes=30,
                 )
                 ask_done(lab, api, tty, "给 alpha 设常设增员委托，候选孙候补。", "E2-DELEGATE-CHECKED")
                 assert obs["delegate_resp"]["state"] == "unavailable"
@@ -304,7 +301,7 @@ def verify_people_appointments_handover_and_delegations():
                 tty.paste("给 alpha 授予增员委托，候选孙候补。")
                 tty.keys("Enter")
                 req_del_ref = pending(lab, tty)
-                tty.wait("授予项目常设增员委托", also=("孙候补",), timeout=30)
+                tty.wait("允许项目补员推荐", also=("孙候补",), timeout=30)
                 refuse_plan(lab, tty, req_del_ref)
 
                 tty.paste("再次给 alpha 授予增员委托，候选孙候补。")
@@ -337,7 +334,7 @@ def verify_people_appointments_handover_and_delegations():
                     and d["pending"][0]["kind"] == "permission",
                     timeout=30,
                 )
-                tty.wait("读取许可", also=("增员委托",), timeout=30)
+                tty.wait("读取许可", also=("补员建议",), timeout=30)
                 tty.keys("1", "Enter")
                 tty.wait(mk_read, absent=("正在回复",), timeout=35)
                 assert obs["delegations_view"]["active"]["delegation_id"] == sd_id
@@ -348,7 +345,7 @@ def verify_people_appointments_handover_and_delegations():
                 tty.paste("停止 alpha 的常设增员委托。")
                 tty.keys("Enter")
                 req_dstop = pending(lab, tty)
-                tty.wait("停止项目常设增员委托", also=(sd_id,), timeout=30)
+                tty.wait("停止项目补员推荐", also=(sd_id,), timeout=30)
                 approve_plan(lab, api, tty, req_dstop, "E2-DELEGATE-STOPPED")
 
                 api.step = "recheck_receipt"

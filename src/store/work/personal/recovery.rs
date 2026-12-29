@@ -173,7 +173,10 @@ pub(super) fn plan_failed(db: &Connection, req: &Value) -> Result<Value> {
     let why = req["reason"].as_str().unwrap_or_default();
     let transient = matches!(
         why,
-        "manager_busy" | "service_timeout" | "service_probe_failed" | "empty_service_reply"
+        "manager_service_changed"
+            | "service_timeout"
+            | "service_probe_failed"
+            | "empty_service_reply"
     ) || why.ends_with("_host_unavailable");
     if req["recovery"] == true && transient {
         let r = requests::get(db, field(req, "id")?)?;
@@ -210,14 +213,23 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
     let mut p = t["progress"].clone();
     let now = now_ms();
     let manager = r["effect"]["action"] == "consult_manager";
-    let local = r["decision"]["decision"] == "approve"
-        && r["effect"]["grant"].is_null()
+    let local = matches!(
+        r["decision"]["decision"].as_str(),
+        Some("approve" | "dispatch")
+    ) && r["effect"]["grant"].is_null()
         && matches!(
             (r["effect"]["kind"].as_str(), r["effect"]["action"].as_str()),
-            (Some("goal"), Some("create")) | (Some("order"), Some("create" | "reassign"))
+            (Some("goal"), Some("create"))
+                | (
+                    Some("order"),
+                    Some("create" | "reassign" | "move" | "priority")
+                )
         )
         && (r["effect"]["kind"] != "goal"
-            || matches!(r["effect"]["dispatch"].as_str(), Some("register" | "queue")));
+            || matches!(
+                r["effect"]["dispatch"].as_str(),
+                Some("register" | "queue" | "hold" | "execute")
+            ));
     if !manager && !local {
         return Ok(());
     }
@@ -256,7 +268,13 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
             p["wait"]["check_ms"] = json!(until.min(r["expires_ms"].as_i64().unwrap_or(now)));
             return progress::save(db, key, &p);
         }
-        if r["decision"]["call"].is_number() || result.is_some() {
+        if p["wake"] == "manager_service" {
+            // A restart may restore the host without changing its profile.
+            // Recheck once. If it is still absent, park on the new facts.
+            p["wait"]["service_version"] = Value::Null;
+            return progress::save(db, key, &p);
+        }
+        if result.is_some() {
             return pause(db, r, "manager_result_unknown");
         }
         if let Some(d) = step("manager_dispatch")? {
@@ -376,12 +394,21 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut jobs = Vec::new();
     let mut changed = false;
     let mut next = None::<i64>;
+    let mut projects = std::collections::BTreeSet::new();
     for t in turns {
         let p = &t["progress"];
         let key = field(&t, "request_id")?;
         let wait = &p["wait"];
         let wake = field(p, "wake")?;
-        let due = if wait["kind"] == "queue" {
+        if wake == "manager_service" && !requests::plans::manager::service::changed(db, wait, now)?
+        {
+            projects.insert(field(wait, "project")?.to_owned());
+            if let Some(due) = wait["check_ms"].as_i64() {
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
+            continue;
+        }
+        let due = if wait["kind"] == "queue" || wake == "manager_service" {
             now
         } else {
             wait["check_ms"].as_i64().unwrap_or(now)
@@ -400,7 +427,8 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
                 continue;
             }
             json!({"turn":key})
-        } else if matches!(wake, "manager" | "plan") && t["status"] == "waiting" {
+        } else if matches!(wake, "manager" | "manager_service" | "plan") && t["status"] == "waiting"
+        {
             let id = field(wait, "id")?;
             let r = requests::get(db, id)?;
             if r["state"] != "executing"
@@ -449,5 +477,5 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"jobs":jobs,"changed":changed,"next_ms":next}))
+    Ok(json!({"jobs":jobs,"changed":changed,"projects":projects,"next_ms":next}))
 }

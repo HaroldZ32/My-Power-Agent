@@ -170,7 +170,13 @@ pub(super) fn request(
     }
     let role = field(r, "role")?;
     let priority = field(r, "priority")?;
-    let count = integer(r.get("count"), 1, 16, "invalid_staffing_count")? as usize;
+    let count = usize::try_from(integer(
+        r.get("count"),
+        1,
+        i64::MAX,
+        "invalid_staffing_count",
+    )?)
+    .map_err(|_| Error::Request("invalid_staffing_count".into()))?;
     let reason = field(r, "reason")?;
     if !matches!(
         role,

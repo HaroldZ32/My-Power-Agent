@@ -260,7 +260,7 @@ mpa_project director '{"action":"inbox","project":"demo","after":0,"after_entry"
 mpa_project director '{"action":"decide","project":"demo","seq":2,"approve":true}'
 ```
 
-总经理使用单独的空闲 Agent。先查询当前任期 `epoch`，任免时必须匹配。授权到期时间为 Unix 毫秒。下面的示例使用一天有效期，任期从 0 开始。
+总经理使用单独的空闲 Agent。先查询当前任期 `epoch`，任免时必须匹配。新任默认提议授予所选项目的日常调度权。指定期限时使用 Unix 毫秒。下面的示例使用一天有效期，任期从 0 开始。
 
 ```bash
 mpa_agent spawn --id 73 --name manager
@@ -271,7 +271,7 @@ mpa_project director '{"action":"advise","project":"demo","request_id":"review-w
 mpa_project director '{"action":"dismiss","epoch":1}'
 ```
 
-L0 只记录判断，L1 默认等待确认。L2 在授权项目内可调整就绪工单顺序、暂挂就绪工单、要求已提交的子工单返工。一对一对话中的[项目委托](secretary.zh-CN.md#让总经理安排项目)还可由总经理安排目标、工单和空闲人员。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 可单独委托限定范围的跨项目修复目标，默认关闭。
+L0 只观察，L1 可以提供建议，均不能代为派单。L2 在授权项目内可调整就绪工单顺序、暂挂就绪工单、要求已提交的子工单返工。一对一对话中的[项目委托](secretary.zh-CN.md#让总经理安排项目)还可由总经理安排目标和工单，给现有成员分工。新增任职由用户决定。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 可单独委托限定范围的跨项目修复目标，默认关闭。
 
 总经理生成或用户确认提案时若看板已变化，会返回 `status=stale`，保留原提案、观察版本和当前版本，未执行任何调整。管理员可在返回的 `refresh` 对象中补入新 `request_id` 后调用 `mpa_project director`，让同一任期的总经理按当前看板重新核实。新建议使用独立编号，即使原委托允许自动调序，也要先核对再批准。撤任、过期或实例变化后不能沿用这次复核。
 

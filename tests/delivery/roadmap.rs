@@ -52,13 +52,21 @@ fn intake(p: &TestProject, commit: Option<&str>, text: &str) -> Value {
         }}),
     );
     let req = json!({"action":"send","request_id":"intake","text":text});
-    let receipt = secretary(p, req.clone());
+    let pending = secretary(p, req.clone());
+    assert_eq!(pending["status"], "confirm");
+    assert_eq!(pending["personnel_changes"].as_array().unwrap().len(), 3);
+    let receipt = secretary(
+        p,
+        json!({"action":"confirm","operation_id":pending["operation_id"],"version":pending["version"],"approve":true}),
+    );
     assert_eq!(receipt["status"], "done", "{receipt}");
     assert_eq!(secretary(p, req), receipt);
     let b = p.board();
     assert_eq!(b["orders"].as_array().unwrap().len(), 1);
     assert_eq!(b["seats"].as_object().unwrap().len(), 3);
     assert_eq!(b["orders"][0]["id"], receipt["order_id"]);
+    assert_eq!(b["orders"][0]["owner"], "61");
+    assert_eq!(b["orders"][0]["planning"], true);
     assert_eq!(b["automatic"], false);
     receipt
 }
@@ -531,10 +539,11 @@ const LOGIN: &str = r##"    path = Path("src/test_login.py")
             return dict(action="submit", evidence="two destinations", actions=[dict(action="delivery.propose")])
         children = [o for o in call("project_plan", action="queue")["orders"] if o["parent"] == job["id"]]
         if not children:
-            if job["outcome"] == "补齐登录回归测试":
-                return wait(create("both", write_paths=[str(path)]))
-            assert job["outcome"] == "补齐登录测试"
-            return wait(create("member", write_paths=[str(path)]))
+            assert job["planning"] and not snap["write_paths"]
+            scope = {"补齐登录回归测试": "both", "补齐登录测试": "member"}[job["outcome"]]
+            plan = dict(scope="login tests", acceptance="accept members and reject visitors",
+                        verification="python3 -B -m unittest discover -s src", write_paths=[str(path)])
+            return dict(wait(create(scope, write_paths=[str(path)])), plan=plan)
         reviews = [dict(action="accept", id=o["id"], note="reviewed") for o in children if o["state"] == "SUBMITTED"]
         if len(children) == 1 and reviews:
             child = children[0]

@@ -175,7 +175,10 @@ def exercise(root, api):
                       allow=["import", "team", "create"])
         secretary(action="configure", policy=policy, version=0)
         take = dict(action="send", text="接管这个项目，让团队补文档。", request_id="take", use_host=True)
-        intake = secretary(**take)
+        pending = secretary(**take)
+        assert pending["status"] == "confirm" and len(pending["personnel_changes"]) == 2
+        intake = secretary(action="confirm",operation_id=pending["operation_id"],
+                           version=pending["version"],approve=True)
         assert intake["status"] == "done", intake.get("reason")
         steps = intake["steps"]
         assert [s["action"] for s in steps] == ["import", "team", "create"]

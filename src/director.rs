@@ -241,7 +241,7 @@ impl ControlPlaneHandle {
             self.coordinate(req, true).await?;
         }
         // Existing inbound issue delegation keeps its independent policy,
-        // serial and quota. A waiting parent never triggers the issue path.
+        // issue identity and relation. Waiting on a parent never authorizes a repair.
         for issue in view["issues"].as_array().into_iter().flatten() {
             let key = format!(
                 "watch-{epoch}-{}",
