@@ -686,8 +686,12 @@ mod dialogue_tests {
         assert_eq!(app.composer.draft.editor.text, "交办 面板回归");
         assert!(app.composer.consent.suggestions.is_none());
         app.remember_suggestions(&reply);
-        app.dialogue_control("刚才说的是另一个项目");
-        assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
+        assert!(matches!(
+            app.dialogue_control("刚才说的是另一个项目"),
+            Some(Some((Op::Talk(Action::Projects), query))) if query.is_empty()
+        ));
+        // The picker opens only after the server returns the current list.
+        assert!(!matches!(app.dialog, Some(Dialog::Pick(..))));
         assert!(app.composer.consent.suggestions.is_none());
         app.remember_suggestions(&reply);
         app.local_only();
