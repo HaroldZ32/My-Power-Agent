@@ -2289,8 +2289,7 @@ fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
     assert!(!f.run("storage-migrate").status.success());
 }
 
-#[test]
-fn v25_dispatch_inventory_rechecks_current_project_write_permissions() {
+fn v25_executable_orders() -> Fixture {
     let f = Fixture::new();
     Connection::open(&f.mailbox)
         .unwrap()
@@ -2333,6 +2332,12 @@ fn v25_dispatch_inventory_rechecks_current_project_write_permissions() {
         .unwrap();
     }
     drop(db);
+    f
+}
+
+#[test]
+fn v25_dispatch_inventory_rechecks_current_project_write_permissions() {
+    let f = v25_executable_orders();
     let check = |report: &Value, blocked: &str, allowed: &str| {
         let project = &report["dispatch_inventory"][0];
         assert_eq!(project["held"][0]["id"], blocked, "{project}");
@@ -2356,6 +2361,31 @@ fn v25_dispatch_inventory_rechecks_current_project_write_permissions() {
         .execute("UPDATE secretary_service SET policy='{}'", [])
         .unwrap();
     check(&f.report("storage-check"), "WO-3", "WO-2");
+}
+
+#[test]
+fn v25_dispatch_inventory_holds_orders_with_a_missing_model_profile() {
+    let f = v25_executable_orders();
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute(
+            r#"UPDATE work_boards SET body=json_set(body,'$.seats.801.profile',
+               json('{"profile_id":"retired","revision":1}'))"#,
+            [],
+        )
+        .unwrap();
+    let before = f.snapshot();
+    let preview = f.report("storage-check");
+    assert!(before == f.snapshot(), "preflight changed stored files");
+    let inventory = &preview["dispatch_inventory"][0];
+    assert_eq!(inventory["continue"], serde_json::json!([]), "{inventory}");
+    let held = inventory["held"].as_array().unwrap();
+    assert_eq!(held.len(), 3);
+    assert!(held.iter().all(|o| o["reason"] == "profile_not_found"));
+    assert_eq!(
+        preview["dispatch_inventory"],
+        f.report("storage-migrate")["dispatch_inventory"]
+    );
 }
 
 #[test]
