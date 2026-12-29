@@ -677,6 +677,7 @@ impl App {
                     let value = editor.text.trim().to_owned();
                     if *op == Op::Talk(Action::Write) {
                         self.composer.draft.review_transfer = true;
+                        self.composer.draft.expire_mention();
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
                     }

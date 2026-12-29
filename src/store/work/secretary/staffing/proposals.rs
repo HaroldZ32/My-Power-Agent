@@ -426,6 +426,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "text",
             "expected_policy_version",
             "permit",
+            "mention",
         ]),
         "edit" | "new" => allowed.extend(["request_id", "draft_id", "revision", "text", "intent"]),
         "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
@@ -468,15 +469,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     let mut interpreted = None;
     if matches!(step, "interpret" | "interrupt") {
-        match interpret::process(
-            tx,
-            service,
-            &uid,
-            &d,
-            r,
-            cached,
-            p.status == "active" && p.members.is_empty(),
-        )? {
+        match interpret::process(tx, service, &uid, &d, r, cached, &p)? {
             interpret::Next::Return(value) => return Ok(ControlOutcome::plain(value)),
             interpret::Next::Extract(turn) => interpreted = Some(turn),
         }
