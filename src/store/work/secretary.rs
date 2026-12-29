@@ -767,7 +767,7 @@ impl Service {
         }
         let key = field(&original_step, "idempotency_key")?;
         let project = field(&plan, "project")?.to_owned();
-        let before = plan["expected_version"].clone();
+        let mut before = plan["expected_version"].clone();
         let mut result = ControlOutcome::plain(Value::Null);
         let receipt = if action == "import" {
             let Some(receipt) = req["receipt"].as_str() else {
@@ -793,7 +793,8 @@ impl Service {
                 return conflict("secretary_project_changed");
             }
             let mut board = Board::load(tx, &p)?;
-            if before != board.version {
+            let manager_goal = action == "create" && plan["_manager"].is_object();
+            if !manager_goal && before != board.version {
                 return conflict("stale_work_version");
             }
             if let Some(id) = step["id"].as_str() {
@@ -801,10 +802,14 @@ impl Service {
                     return conflict("stale_work_order");
                 }
             }
-            if action == "create" {
-                if let Some(reply) = routing::before_root(tx, self, &mut plan, &board)? {
+            if manager_goal {
+                if let Some(reply) = routing::before_root(tx, self, &mut plan, &p, &board)? {
                     return Ok(ControlOutcome::plain(reply));
                 }
+                // The receipt and audit describe the actual pre-write board.
+                before = json!(board.version);
+            }
+            if action == "create" {
                 routing::constrain(&plan, &mut step);
             }
             let targets = board.resident_targets(&p);
@@ -849,6 +854,10 @@ impl Service {
                     "goal":outcome["id"], "project":project, "operation_id":plan["operation_id"],
                     "result":outcome
                 }))?;
+            }
+            if action == "team" && plan["_manager"].is_object() {
+                // The approved appointment has only just supplied the recipient.
+                routing::bind_goal(tx, &mut plan, &p, &board)?;
             }
             let mut audit = step.clone();
             audit["delegation"] = plan["operation_id"].clone();

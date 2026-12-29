@@ -28,6 +28,11 @@ pub(super) fn pin(tx: &Transaction<'_>, plan: &mut Value, text: &str) -> Result<
         let agent = field(&m, "agent")?;
         let identity = address::person(tx, agent)?.address.identity;
         plan["_manager"] = json!({"agent":agent,"identity":identity,"epoch":m["epoch"]});
+        if plan["pending"][0]["action"] == "create" {
+            let p = Store::query_project(tx, field(plan, "project")?)?
+                .ok_or_else(|| Error::Conflict("secretary_project_changed".into()))?;
+            bind_goal(tx, plan, &p, &Board::load(tx, &p)?)?;
+        }
     }
     Ok(())
 }
@@ -42,13 +47,59 @@ fn recipient(db: &Connection, b: &Board) -> Result<Value> {
     )
 }
 
-fn validate(db: &Connection, service: &Service, plan: &Value, b: &Board) -> Result<()> {
+// Other orders can advance while the Manager is away. Only the assignment
+// and execution conditions of this new goal belong to its dispatch.
+fn goal_binding(p: &ProjectRecord, b: &Board) -> Value {
+    let leader = b.leader.as_ref();
+    let guard = json!([
+        b.enabled,
+        b.automatic,
+        b.dispatch.paused(),
+        leader.and_then(|id| b.seats.get(id)),
+        leader.and_then(|id| b.pending_runtimes.get(id)),
+        b.dispatch.allowed,
+        p.location,
+        p.hub_git_path,
+        p.snapshot_id
+    ]);
+    json!(sha256_hex(&guard.to_string()))
+}
+
+pub(super) fn bind_goal(
+    db: &Connection,
+    plan: &mut Value,
+    p: &ProjectRecord,
+    b: &Board,
+) -> Result<()> {
+    plan["_manager"]["recipient"] = recipient(db, b)?;
+    plan["_manager"]["goal_binding"] = goal_binding(p, b);
+    Ok(())
+}
+
+fn validate(
+    db: &Connection,
+    service: &Service,
+    plan: &Value,
+    p: &ProjectRecord,
+    b: &Board,
+) -> Result<()> {
     service.authorize(plan)?;
     conversation::check_origin(db, plan)?;
     let project = field(plan, "project")?;
     let uid = field(plan, "instance")?;
     let m = director::appointment(db)?;
     let bound = &plan["_manager"];
+    let compatible_board = match bound.get("goal_binding") {
+        Some(guard) => {
+            plan["expected_version"]
+                .as_u64()
+                .is_some_and(|v| v <= b.version)
+                && bound.get("recipient").is_some()
+                && guard == &goal_binding(p, b)
+        }
+        // Older plans without a saved context still require an exact match.
+        None => plan["expected_version"] == b.version,
+    };
     if plan["status"] != "running"
         || plan["pending"][0]["action"] != "create"
         || m["agent"] != bound["agent"]
@@ -56,7 +107,7 @@ fn validate(db: &Connection, service: &Service, plan: &Value, b: &Board) -> Resu
         || bound["identity"] != address::person(db, field(&m, "agent")?)?.address.identity
         || !authority::permits_dispatch(&m["policy"], project, uid, now_ms())
         || knowledge::uid(db, project)? != uid
-        || plan["expected_version"] != b.version
+        || !compatible_board
         || (bound.get("recipient").is_some() && bound["recipient"] != recipient(db, b)?)
     {
         return conflict("dispatch_context_changed");
@@ -98,12 +149,13 @@ pub(super) fn before_root(
     tx: &Transaction<'_>,
     service: &Service,
     plan: &mut Value,
+    p: &ProjectRecord,
     b: &Board,
 ) -> Result<Option<Value>> {
-    if !plan["_manager"].is_object() {
-        return Ok(None);
+    validate(tx, service, plan, p, b)?;
+    if plan["_manager"].get("goal_binding").is_none() {
+        bind_goal(tx, plan, p, b)?;
     }
-    validate(tx, service, plan, b)?;
     let leader = json!(b.leader);
     if leader.is_null() && !b.enabled {
         return conflict("missing_leader");
@@ -156,7 +208,6 @@ pub(super) fn before_root(
     let job = json!({"context":context,"version":service.version,"ticket":{"operation_id":op,"attempt":attempt}});
     plan["_manager"]["attempt"] = json!(attempt);
     plan["_manager"]["leader"] = leader;
-    plan["_manager"]["recipient"] = recipient(tx, b)?;
     save_plan(tx, plan)?;
     Ok(Some(json!({"instance":plan["instance"],"manager_job":job})))
 }
@@ -199,7 +250,7 @@ pub(super) fn ticket(tx: &Transaction<'_>, service: &Service, req: &Value) -> Re
         let p = Store::query_project(tx, field(&plan, "project")?)?
             .filter(|p| p.status == "active")
             .ok_or_else(|| Error::Conflict("secretary_project_changed".into()))?;
-        validate(tx, service, &plan, &Board::load(tx, &p)?)?;
+        validate(tx, service, &plan, &p, &Board::load(tx, &p)?)?;
         Ok(delegation::frozen(tx, &plan)?.1)
     };
     if req["action"] == "dispatch.reply" {
