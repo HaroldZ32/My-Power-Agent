@@ -181,3 +181,68 @@ pub fn order_schema(entry: Entry<'_>) -> Value {
     schema["oneOf"] = json!(variants);
     schema
 }
+
+// The secretary can prepare additional, human-reviewed board controls.
+// Direct offices keep the narrower assignment schema.
+pub const ORDER_CONTROLS: &[(&str, &[&str])] = &[
+    ("hold", &["order"]),
+    ("release", &["order"]),
+    ("approve", &["order"]),
+    ("retry", &["order"]),
+    ("cancel", &["order"]),
+    (
+        "clear_queue",
+        &["orders", "include_held", "include_awaiting_approval"],
+    ),
+    ("answer", &["order", "question_id", "answer", "choices"]),
+    (
+        "answer_question",
+        &[
+            "question_id",
+            "answer",
+            "choices",
+            "grant_git_once",
+            "grant_git_branch",
+        ],
+    ),
+    (
+        "revise",
+        &["order", "outcome", "acceptance", "input_baseline"],
+    ),
+    ("enable", &[]),
+    ("automatic", &["automatic"]),
+    (
+        "scope_decide",
+        &["order", "scope_id", "approve", "extend_goal"],
+    ),
+    ("integration_retry", &["order", "integration_id"]),
+];
+
+pub fn reviewed_order_schema(native: &Value) -> Value {
+    let mut schema = order_schema(Entry::Directory);
+    for (action, fields) in ORDER_CONTROLS {
+        let mut keys = json!({"project_ref":{},"board_version":{},"item":{},"note":{}});
+        let mut required = vec!["project_ref", "board_version"];
+        for &field in fields.iter().chain(std::iter::once(&"note")) {
+            keys[field] = json!({});
+            if schema["properties"][field].is_null() {
+                schema["properties"][field] = native["properties"][field].clone();
+            }
+            if matches!(
+                field,
+                "order" | "question_id" | "integration_id" | "scope_id" | "automatic" | "approve"
+            ) {
+                required.push(field);
+            }
+        }
+        schema["properties"]["action"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(action));
+        schema["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .push(branch(&keys, &[action], &required));
+    }
+    schema
+}

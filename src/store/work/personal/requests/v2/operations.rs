@@ -121,3 +121,82 @@ pub(super) fn propose(
     }
     Ok(ControlOutcome::plain(result))
 }
+
+// Reapply exactly the same conversion during approval. The signed review
+// keeps the original arguments, including the routing choice and versions.
+pub(in crate::store::work::personal::requests) fn native_args(call: &Call<'_>) -> Result<Value> {
+    let mut args = call.args.clone();
+    let input = args
+        .as_object_mut()
+        .ok_or_else(|| Error::Request("invalid_tool_arguments".into()))?;
+    if call.tool == "chat_staffing"
+        && input
+            .remove("secretary_selection")
+            .is_some_and(|v| !v.is_boolean())
+    {
+        return invalid("invalid_selection_source");
+    }
+    if call.tool != "chat_order" {
+        return Ok(args);
+    }
+    let action = field(call.args, "action")?;
+    let Some((_, fields)) = action::ORDER_CONTROLS
+        .iter()
+        .find(|(name, _)| *name == action)
+    else {
+        return invalid("invalid_order_action");
+    };
+    for &key in *fields {
+        if matches!(key, "order" | "question_id" | "integration_id" | "scope_id") {
+            field(call.args, key)?;
+        }
+    }
+    let uid = field(call.args, "project_ref")?;
+    let frozen = call.turn["project_refs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["project_ref"] == uid)
+        .ok_or_else(|| Error::Conflict("outside_appointment".into()))?;
+    let live = snapshot(call.db, call.turn)?;
+    if !live.as_array().into_iter().flatten().any(|p| {
+        p["project_ref"] == uid
+            && [
+                "project",
+                "manager_version",
+                "leader",
+                "appointment",
+                "manager",
+                "manager_epoch",
+            ]
+            .iter()
+            .all(|k| p[*k] == frozen[*k])
+    }) {
+        return conflict("appointment_changed");
+    }
+    let name = field(frozen, "project")?;
+    let project = Store::query_project(call.db, name)?
+        .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
+    let board = Board::load(call.db, &project)?;
+    if input.remove("board_version") != Some(json!(board.version)) {
+        return conflict("board_version_changed");
+    }
+    input.remove("project_ref");
+    if input.insert("project".to_owned(), json!(name)).is_some() {
+        return invalid("unexpected_project");
+    }
+    if fields.contains(&"order") && !board.orders.iter().any(|o| call.args["order"] == o.id) {
+        return conflict("unknown_order");
+    }
+    if let Some(ids) = call.args.get("orders").filter(|_| action == "clear_queue") {
+        if !ids.as_array().is_some_and(|ids| {
+            !ids.is_empty()
+                && ids
+                    .iter()
+                    .all(|id| board.orders.iter().any(|o| *id == o.id))
+        }) {
+            return conflict("unknown_order");
+        }
+    }
+    Ok(args)
+}

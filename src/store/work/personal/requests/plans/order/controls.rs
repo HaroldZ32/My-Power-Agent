@@ -616,6 +616,7 @@ pub(super) fn preview(
                 .clone()
                 .ok_or_else(|| Error::Request("missing_review_note".into()))?;
             let holds_exec = op == "accept"
+                && call.turn["dispatch_protocol"] != 2
                 && crate::store::work::personal::intent::turn_holds_execution(call.turn);
             if holds_exec
                 && call
