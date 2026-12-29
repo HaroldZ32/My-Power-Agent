@@ -7,9 +7,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub mod api;
+mod order;
+pub use order::{decode_order, OrderAction};
 mod schema;
 mod scope;
-pub use schema::{create_schema, goal_schema};
+pub use schema::{create_schema, goal_schema, order_schema};
 pub use scope::{EffectiveScope, Mode, WriteLimits, WriteScope};
 
 #[cfg(test)]

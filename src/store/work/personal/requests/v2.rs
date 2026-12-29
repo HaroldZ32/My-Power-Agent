@@ -5,6 +5,7 @@ pub(in crate::store::work) mod dependencies;
 pub(super) mod direct;
 mod existing;
 mod manager;
+mod order;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
 pub(in crate::store::work::personal) use manager::manager_review;
@@ -460,6 +461,28 @@ fn strengthen(mut prior: Create, mut next: Create) -> Result<Create> {
     Ok(next)
 }
 
+// Every v2 writer has the same proof of origin. A resumed call belongs to
+// the answered leaf, but uniqueness is always on its first question.
+fn map_call(call: &Call<'_>, source: &str, kind: &str, item: i64, op: &str) -> Result<()> {
+    let t = call.turn;
+    if call.db.execute("INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id,question_id)
+       SELECT s.id,2,?1,?2,?3,c.id,?4 FROM dispatch_sources s
+       JOIN chat_calls c ON c.session=s.session AND c.id=?5 AND c.tool=?6
+       JOIN personal_turns u ON u.request_id=c.turn AND u.identity=s.audience AND u.status='generating'
+       WHERE s.id=?7 AND s.sealed=1 AND s.request=?8 AND u.body->>'starts'=?9 AND u.body->>'dispatch_protocol'=2
+       AND u.body->>'session'=s.session AND u.request_id=?10
+       AND ((u.request_id=s.request AND ?4 IS NULL AND u.body->>'resume_id' IS NULL)
+        OR (u.body->>'parent_turn'=s.request AND u.body->>'resume_id'=u.request_id AND u.body->>'root_question_id'=?4
+         AND EXISTS(SELECT 1 FROM chat_requests q JOIN chat_requests r ON r.id=q.body->>'root_question_id' AND r.turn=q.turn
+           WHERE q.id=u.body->>'resume_decision_id' AND q.state='answered' AND r.id=?4 AND r.body->>'root_question_id'=r.id
+           AND r.session=q.session AND r.identity=q.identity AND q.decision->>'decision'='answer'
+           AND q.turn=s.request AND q.identity=s.audience AND q.session=s.session AND q.receipt->>'resume_id'=u.request_id)))",
+       params![kind,item,op,t["root_question_id"].as_str(),call.id,call.tool,source,items::parent(t)?,t["starts"].as_i64(),call.key()])?!=1{
+        return conflict("unbound_dispatch_item");
+    }
+    Ok(())
+}
+
 fn decode_goal_for_turn(
     db: &Connection,
     t: &Value,
@@ -548,6 +571,8 @@ fn register(
             }
             return Ok(Ok(op.into()))
         }
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_call_items WHERE source_id=? AND op_kind!='root' AND question_id=?)",
+            params![source,q],|r|r.get::<_,bool>(0))? { return conflict("resume_already_consumed"); }
         if let Some((item,op))=db.query_row("SELECT item,operation_id FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND question_id=?",
            params![source,q],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).optional()?{
             spec.item=item;
@@ -558,17 +583,7 @@ fn register(
         return Ok(Err(replay(db,t,spec,&op)?))
     }
     let operation = mint_random_hex(16)?;
-    if db.execute("INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id,question_id)
-       SELECT s.id,2,'root',?1,?2,c.id,?3 FROM dispatch_sources s
-       JOIN chat_calls c ON c.session=s.session AND c.id=?4 AND c.tool='chat_goal'
-       JOIN personal_turns u ON u.request_id=c.turn AND u.identity=s.audience AND u.status='generating'
-       WHERE s.id=?5 AND s.sealed=1 AND u.body->>'starts'=?6 AND u.body->>'dispatch_protocol'=2
-       AND ((u.request_id=s.request AND ?3 IS NULL AND u.body->>'resume_id' IS NULL)
-        OR (u.body->>'parent_turn'=s.request AND u.body->>'resume_id'=u.request_id
-         AND EXISTS(SELECT 1 FROM chat_requests q JOIN chat_requests r ON r.id=q.body->>'root_question_id' AND r.turn=q.turn
-           WHERE q.id=u.body->>'resume_decision_id' AND q.state='answered' AND r.id=?3 AND r.body->>'root_question_id'=r.id
-           AND q.turn=s.request AND q.identity=s.audience AND q.session=s.session AND q.receipt->>'resume_id'=u.request_id)))",
-       params![spec.item,operation,root,call.id,source,t["starts"].as_i64()])?!=1{return conflict("unbound_dispatch_item");}
+    map_call(call, source, "root", spec.item, &operation)?;
     Ok(Ok(operation))
 }
 
@@ -583,7 +598,9 @@ pub(in crate::store::work) fn tool_tx(
             req["tool"].as_str(),
             Some("chat_staffing" | "chat_meeting" | "chat_coordination")
         );
-    if t["dispatch_protocol"] != 2 || (req["tool"] != "chat_goal" && !manager_action) {
+    if t["dispatch_protocol"] != 2
+        || (!matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order")) && !manager_action)
+    {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
     current(tx, &t)?;
@@ -615,31 +632,28 @@ pub(in crate::store::work) fn tool_tx(
     if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
         return conflict("resume_requires_bound_item");
     }
-    if manager_action {
-        let call = Call {
-            db: tx,
-            turn: &t,
-            args,
-            tool: field(req, "tool")?,
-            id: mint_random_hex(16)?,
-        };
-        if !plans::manager::routing::direct_tool(&t, call.tool, args) {
-            return conflict("office_dispatch_not_authorized");
-        }
-        return direct::propose(tx, &call, &origin);
-    }
     let call = Call {
         db: tx,
         turn: &t,
         args,
-        tool: "chat_goal",
+        tool: field(req, "tool")?,
         id: mint_random_hex(16)?,
     };
+    if !call.secretary() && !plans::manager::routing::direct_tool(&origin, call.tool, args) {
+        return conflict("office_dispatch_not_authorized");
+    }
+    if manager_action {
+        return direct::propose(tx, &call, &origin);
+    }
     let source = source(tx, &origin)?;
+    if call.tool == "chat_order" {
+        let (item, op) = action::decode_order(args, entry(&t)?)?;
+        return existing::propose(&call, &source, &json!(op), item);
+    }
     let goal = decode_goal_for_turn(tx, &t, &source, args)?;
     let specs = match goal {
         action::Goal::Create(items) => items,
-        action::Goal::Existing(spec) => return existing::propose(&call, &source, &spec),
+        action::Goal::Existing(spec) => return existing::propose(&call, &source, &json!(spec), 1),
     };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;

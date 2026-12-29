@@ -27,12 +27,14 @@ pub(super) fn validate_create(
         return invalid("read_only_goal_has_writes");
     }
     if let Some(parent) = root {
-        if planning || r.get("work_kind").is_some() {
+        // A child may explicitly narrow an inherited grant to read-only.
+        if planning || (!read_only && r.get("work_kind").is_some()) {
             return invalid("child_inherits_work_kind");
         }
         if !paths.is_empty() && (parent.planning || parent.read_only) {
             return conflict("technical_plan_required");
         }
+        return Ok((false, read_only || parent.read_only));
     }
     Ok((planning, read_only))
 }

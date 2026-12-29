@@ -3,7 +3,11 @@
 use super::*;
 use action::ExistingGoal;
 
-fn preview(db: &Connection, t: &Value, spec: &ExistingGoal) -> Result<Value> {
+fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value> {
+    if tool == "chat_order" {
+        return order::preview(db, t, spec);
+    }
+    let spec: ExistingGoal = decode(spec.to_string())?;
     if t["model"]["origin"] != "secretary" {
         return conflict("office_dispatch_not_authorized");
     }
@@ -50,33 +54,49 @@ fn preview(db: &Connection, t: &Value, spec: &ExistingGoal) -> Result<Value> {
 pub(super) fn propose(
     call: &Call<'_>,
     source: &str,
-    spec: &ExistingGoal,
+    spec: &Value,
+    mut item: i64,
 ) -> Result<ControlOutcome> {
-    if call.turn["resume_id"].is_string() || call.turn["model"]["origin"] != "secretary" {
-        return conflict("office_dispatch_not_authorized");
+    // A pending create already owns its operation. Its answer cannot be
+    // redirected to a different action.
+    if call.turn["operation_id"].is_string() {
+        return conflict("resume_requires_bound_item");
     }
+    let root = call.turn["root_question_id"].as_str();
     let db = call.db;
-    let action = json!(spec.action);
-    let kind = action.as_str().unwrap();
-    if let Some((op,id))=db.query_row(
-        "SELECT m.operation_id,q.id FROM dispatch_call_items m JOIN chat_requests q ON q.call_id=m.call_id
-         AND q.body->>'operation_id'=m.operation_id WHERE m.source_id=? AND m.op_kind=? AND m.item=1",
-        params![source,kind],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()? {
+    let name = field(spec, "action")?;
+    let kind = if call.tool == "chat_order" && name == "create" {
+        "child"
+    } else {
+        name
+    };
+    if let Some((op,prior,id))=db.query_row(
+        "SELECT m.operation_id,m.op_kind,q.id FROM dispatch_call_items m LEFT JOIN chat_requests q ON q.call_id=m.call_id
+         AND q.body->>'operation_id'=m.operation_id AND q.kind='plan'
+         WHERE m.source_id=?1 AND (m.question_id=?2 OR (?2 IS NULL AND m.question_id IS NULL AND m.op_kind=?3 AND m.item=?4))",
+        params![source,root,kind,item],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()? {
+        if prior!=kind {return conflict("resume_already_consumed");}
+        let id=id.ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
         let q=get(db,&id)?;
-        let mut result=if q["input"]!=json!(spec) {
+        let mut result=if &q["input"]!=spec {
             json!({"state":"conflict","reason":"dispatch_item_changed"})
         } else if q["receipt"].is_object() {
             q["receipt"].clone()
         } else if matches!(q["state"].as_str(),Some("pending"|"deferred")){
-            json!({"state":"needs_review","request":id,"revision":q["revision"]})
+            json!({"state":"needs_review","request":id,"revision":q["revision"],"root_question_id":q["root_question_id"]})
         } else {json!({"state":q["state"]})};
         result["operation_id"]=json!(op);
         result["replay"]=json!(true);
         return Ok(ControlOutcome::plain(call.record(&json!({"kind":"goal"}),result)?));
     }
-    let effect = preview(db, call.turn, spec)?;
+    if let Some(root) = root {
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE body->>'call_turn'=? AND body->>'root_question_id'=? AND kind='question')",
+            params![call.key(),root],|r|r.get::<_,bool>(0))? {return conflict("resume_already_consumed");}
+        item=db.query_row("SELECT coalesce(max(item),0)+1 FROM dispatch_call_items WHERE source_id=? AND op_kind=?",params![source,kind],|r|r.get(0))?;
+    }
+    let effect = preview(db, call.turn, call.tool, spec)?;
     let op = mint_random_hex(16)?;
-    let mut envelope = json!({"identity":call.turn["to"]["identity"],"session":call.session(),"source_turn":call.key()});
+    let mut envelope = json!({"identity":call.turn["to"]["identity"],"session":call.session(),"source_turn":items::parent(call.turn)?});
     if call.turn["review_required"] == true {
         envelope["review"] = json!("before_dispatch");
         envelope["review_sources"] = call.turn["review_sources"].clone();
@@ -88,15 +108,7 @@ pub(super) fn propose(
         json!({"operation_id":op,"existing_goal":true,"effect":effect,"envelope":envelope,
         "review_id":digest,"input":spec,"original":call.turn["prompt"]}),
     )?;
-    if db.execute(
-        "INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id)
-        SELECT s.id,2,?,1,?,c.id FROM dispatch_sources s JOIN chat_calls c ON c.session=s.session
-        AND c.turn=s.request AND c.tool='chat_goal' WHERE s.id=? AND s.sealed=1 AND c.id=?",
-        params![kind, op, source, call.id],
-    )? != 1
-    {
-        return conflict("unbound_dispatch_item");
-    }
+    map_call(call, source, kind, item, &op)?;
     reply["operation_id"] = json!(op);
     Ok(ControlOutcome::plain(reply))
 }
@@ -109,8 +121,7 @@ pub(super) fn apply(
 ) -> Result<ControlOutcome> {
     provenance::check_review(tx, parent, q, req)?;
     let op = field(q, "operation_id")?;
-    let spec: ExistingGoal = decode(q["input"].to_string())?;
-    let effect = preview(tx, parent, &spec)?;
+    let effect = preview(tx, parent, field(q, "tool")?, &q["input"])?;
     if effect!=q["effect"] || q["review_id"]!=sha256_hex(&json!([op,effect,q["envelope"]]).to_string())
         || !tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_call_items m JOIN dispatch_sources s ON m.source_id=s.id
            WHERE m.operation_id=? AND m.call_id=? AND s.request=? AND s.session=? AND s.audience=? AND s.sealed=1)",
@@ -121,9 +132,9 @@ pub(super) fn apply(
     let mut input = effect["input"].clone();
     input["request_id"] = json!(format!("dispatch-{op}"));
     input["version"] = effect["target"]["version"].clone();
-    input["expected_instance"] = json!(spec.project_ref);
+    input["expected_instance"] = effect["target"]["instance"].clone();
     let mut out = Store::work_tx(tx, project, "0", &input, None)?;
-    out.value = json!({"state":"done","operation_id":op,"order_id":spec.order_id,
+    out.value = json!({"state":"done","operation_id":op,"order_id":out.value.get("id").unwrap_or(&q["input"]["order_id"]),
         "order_state":effect["order"]["next_state"],"result":out.value});
     Ok(out)
 }

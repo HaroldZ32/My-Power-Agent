@@ -735,9 +735,24 @@ fn tools_for_env(
                             ))
                             || matches!(
                                 x["name"].as_str(),
-                                Some("whoami" | "chat_question" | "chat_lookup" | "chat_goal")
+                                Some(
+                                    "whoami"
+                                        | "chat_question"
+                                        | "chat_lookup"
+                                        | "chat_goal"
+                                        | "chat_order"
+                                )
                             )
                     });
+                    if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
+                        order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
+                        order["inputSchema"] =
+                            agent_channel::store::action::order_schema(if protocol == "2-bound" {
+                                Entry::Bound("")
+                            } else {
+                                Entry::Directory
+                            });
+                    }
                     if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
                         let bound = protocol == "2-bound";
                         goal["description"]=json!("Register independent work items using authenticated project references. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
