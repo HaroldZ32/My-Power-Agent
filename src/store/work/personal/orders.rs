@@ -34,18 +34,30 @@ pub(in crate::store::work) fn leader_brief(
     let Ok(user) = prompt_text(&user) else {
         return Ok(None);
     };
-    // A joint Manager may coordinate both teams. That does not entitle
-    // either project to see an undivided brief about the other one.
-    let text = format!("{} {}", user, schedule.as_deref().unwrap_or_default()).to_lowercase();
+    // The manager's schedule can mention a different assignment even
+    // when the human brief is already scoped to this team. Suppress each
+    // private field independently, never the entire legitimate handoff.
+    let instruction = user.to_lowercase();
+    let timing = schedule.as_deref().map(str::to_lowercase);
     let mut projects = db.prepare("SELECT name FROM projects WHERE name!=?")?;
+    let mut schedule = schedule;
     for other in projects.query_map([project], |r| r.get::<_, String>(0))? {
-        let other = other?;
-        if intent::contains_target_token(&text, &other)
+        let other = other?.to_lowercase();
+        if intent::contains_target_token(&instruction, &other)
             && (other.len() > 1
-                || text.contains(&format!("project {}", other.to_lowercase()))
-                || text.contains(&format!("{} 项目", other.to_lowercase())))
+                || instruction.contains(&format!("project {other}"))
+                || ["项目", "工程", "project"].iter().any(|term| {
+                    instruction.contains(&format!("{other} {term}"))
+                        || instruction.contains(&format!("{other}{term}"))
+                }))
         {
             return Ok(None);
+        }
+        if timing
+            .as_deref()
+            .is_some_and(|s| intent::contains_target_token(s, &other))
+        {
+            schedule = None;
         }
     }
     Ok(Some(json!({"user":user, "schedule":schedule})))

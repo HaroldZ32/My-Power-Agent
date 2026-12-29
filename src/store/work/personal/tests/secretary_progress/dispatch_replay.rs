@@ -1010,6 +1010,53 @@ fn assert_document_details(s: &Store, project: &str, file: &str, other: &str, i:
 }
 
 #[test]
+fn a_private_schedule_does_not_erase_the_leaders_own_instruction() {
+    for (schedule, allowed) in [
+        ("After the smoke tests", true),
+        ("After OMEGA is accepted", false),
+        ("先等 omega 的导出结果", false),
+        ("After omega-next is ready", true),
+    ] {
+        let mut s = store();
+        manager(&mut s, "delta");
+        another_team(&mut s, true, "omega");
+        let text = "请给 delta 项目做导入，保留 UTF-8 编码。";
+        ask(&s.db, "long", text);
+        let request = propose(&s.db, "long", json!({"project":"delta","action":"create"}));
+        let waiting = stop(&s.db, "long");
+        assert_eq!(
+            waiting["manager_consultation"], request["request"],
+            "{waiting}"
+        );
+        let run = json!({"action":"personal.perform","id":request["request"],"resume":true,
+                         "platform":{"installed":["pi","codex"]}});
+        send_manager(&mut s, &run);
+        let mut advice = advice_receipt(&run);
+        advice["reply"]["schedule"] = json!(schedule);
+        s.secretary(&advice).unwrap();
+        s.secretary(&run).unwrap();
+        let order = &current(&s, "delta").orders[0];
+        let brief = orders::leader_brief(&s.db, "delta", &order.id)
+            .unwrap()
+            .expect(schedule);
+        assert!(
+            brief["user"]
+                .as_str()
+                .is_some_and(|user| user.contains("保留 UTF-8")),
+            "{brief}"
+        );
+        assert_eq!(
+            brief["schedule"].as_str(),
+            allowed.then_some(schedule),
+            "{brief}"
+        );
+        assert!(orders::leader_brief(&s.db, "omega", &order.id)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
 fn explicit_reference_preserves_only_the_previous_project_brief() {
     let mut s = store();
     manager(&mut s, "Orchid-b254");
