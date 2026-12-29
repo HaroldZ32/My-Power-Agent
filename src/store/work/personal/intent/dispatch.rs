@@ -384,6 +384,99 @@ fn subjectless_verb(prefix: &str) -> bool {
         )
 }
 
+// A project name can also be the subject of a description of the software
+// (“app 先加载缓存，再连接网络”). Infer an address to people only when the
+// user names the team or tells them to convene, and gives them a separate
+// sequenced task. A meeting or a topic on its own grants no write authority.
+fn addressed_sequence(clauses: &[String], project: &str) -> bool {
+    let Some((opening, following)) = clauses.split_first() else {
+        return false;
+    };
+    let Some(rest) = opening.strip_prefix(project) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest
+        .strip_prefix("项目")
+        .or_else(|| rest.strip_prefix("工程"))
+        .unwrap_or(rest)
+        .trim_start();
+    let team = rest
+        .strip_prefix("团队")
+        .or_else(|| rest.strip_prefix("小组"));
+    let instruction = team.unwrap_or(rest).trim_start();
+    let Some(first) = instruction.strip_prefix('先') else {
+        return false;
+    };
+    if meeting_question(instruction) {
+        return false;
+    }
+    if team.is_none() {
+        let Some(topic) = MEETING_FIRST
+            .iter()
+            .find_map(|m| instruction.strip_prefix(m))
+        else {
+            return false;
+        };
+        // A second action in the opening clause must also be coordinated.
+        // An account of what was discussed does not address the team.
+        if !topic.is_empty() && !topic.starts_with('再') {
+            return false;
+        }
+    }
+    if !sequence_step(first, false) || following.is_empty() {
+        return false;
+    }
+    following.iter().enumerate().all(|(i, clause)| {
+        clause
+            .strip_prefix("然后")
+            .or_else(|| clause.strip_prefix("接着"))
+            .or_else(|| clause.strip_prefix('再'))
+            .is_some_and(|step| sequence_step(step.trim_start(), i + 1 == following.len()))
+    })
+}
+
+// Only the governing phrase has to look like a subjectless imperative.
+// Its object may include an identifier, a path or a description of a fault.
+fn sequence_step(body: &str, final_step: bool) -> bool {
+    let stem = body.char_indices().nth(2).map_or(body.len(), |(i, _)| i);
+    let (verb, object) = body.split_at(stem);
+    if !subjectless_verb(verb)
+        || clause_has_target_negation(body)
+        || clause_has_meta_discussion(body)
+        || conditional(body)
+        || reads(body)
+        || body.ends_with(['吗', '呢', '么', '了', '？', '?'])
+        || object.starts_with('了')
+        || matches!(
+            verb,
+            "出现"
+                | "发生"
+                | "变成"
+                | "大家"
+                | "只看"
+                | "大概"
+                | "考虑"
+                | "可能"
+                | "似乎"
+                | "曾经"
+        )
+    {
+        return false;
+    }
+    // A bare predicate, indirect question or reported state supplies
+    // no separate task to perform after the preparation.
+    !final_step
+        || (!object.trim().is_empty()
+            && !body.contains("是否")
+            && !report_inquiry(body)
+            && body != "就这样"
+            && !matches!(
+                object.trim(),
+                "成功" | "失败" | "正常" | "良好" | "报错" | "异常" | "崩溃"
+            ))
+}
+
 // With a project in subject position a short registration instruction
 // need not use a polite request marker. It authorizes a draft only, never
 // publication, execution or a change to an existing assignment.
@@ -810,7 +903,7 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
         return false;
     }
     let raw = turn["prompt"].as_str().unwrap_or_default();
-    let (outside, _) = split_quoted_spans(raw);
+    let (outside, quoted) = split_quoted_spans(raw);
     let lower = outside.to_lowercase();
     let mut requests = split_clauses(&lower);
     let creating_goal = kind == "goal" && creation.is_some();
@@ -837,6 +930,19 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
                 || project
                     .as_ref()
                     .is_some_and(|(name, draft)| *draft && draft_instruction(c, name))
+        })
+        || project.as_ref().is_some_and(|(name, draft)| {
+            let end = ['。', '！', '!', '；', ';'];
+            !draft
+                && quoted.is_empty()
+                && turn["dispatch_evidence"].as_str().is_none_or(|item| {
+                    item.trim().trim_end_matches(end) == raw.trim().trim_end_matches(end)
+                })
+                && !turn["continuation"]["change"].is_string()
+                && !turn["continuation"]["text"].is_string()
+                && !turn_holds_execution(turn)
+                && !investigation::read_only(turn)
+                && addressed_sequence(&requests, name)
         })
 }
 
@@ -953,6 +1059,77 @@ mod tests {
             assert!(!delegated_plan(&turn, &other), "{text}");
             let remote = json!({"source":"order_result","prompt":text});
             assert!(!delegated_plan(&remote, &plan), "{text}");
+        }
+    }
+
+    #[test]
+    fn v05_a_named_team_can_receive_a_sequence_without_a_polite_prefix() {
+        let local = |prompt: &str| json!({"source":"local_human_composer","prompt":prompt});
+        let plan = json!({"kind":"goal","action":"create","target":{"project":"app"}});
+        for prompt in [
+            "app 先开会再决定是否切换存储方案，然后实现导出。",
+            "APP 项目先开个会，接着统一校验规则。",
+            "app 工程先开会，再梳理依赖，然后压缩日志。",
+            "app 团队先核对缓存条目，再合并重复记录。",
+            "app 先开会，再更新 CSV 导出。",
+            "app 先开会，再修复过滤器。",
+            "app 先开会，再修复导出失败。",
+            "app 先开会，再更新未完成任务列表。",
+        ] {
+            let turn = local(prompt);
+            assert!(delegated_plan(&turn, &plan), "{prompt}");
+            assert!(!permitted(&turn, "goal"));
+            assert!(!permitted_for(&turn, "order", Some(("app", false))));
+            assert!(!permitted_for(&turn, "goal", Some(("app-old", false))));
+            assert!(!permitted_for(&turn, "goal", Some(("ap", false))));
+            assert!(!permitted_for(&turn, "goal", Some(("app", true))));
+            let mut different = turn.clone();
+            different["dispatch_evidence"] = json!("app 的另一项工作");
+            assert!(!delegated_plan(&different, &plan));
+            let mut item = turn.clone();
+            item["dispatch_evidence"] = json!(prompt.trim_end_matches('。'));
+            assert!(delegated_plan(&item, &plan));
+            let mut remote = turn.clone();
+            remote["source"] = json!("order_result");
+            assert!(!delegated_plan(&remote, &plan));
+        }
+        for prompt in [
+            "app 先开会再决定是否切换存储方案，然后实现导出了吗？",
+            "app 已经先开会再决定是否切换存储方案，然后实现导出。",
+            "app 是否先开会再决定是否切换存储方案，然后实现导出？",
+            "app 先开会再决定是否切换存储方案，然后实现导出吗",
+            "app 先开会，再实现了导出。",
+            "app 先开会讨论过方案，然后实现导出。",
+            "昨天 app 先开会，然后实现导出。",
+            "同事说，app 先开会，然后实现导出。",
+            "“app 先开会，然后实现导出。”",
+            "app 先开会，然后“实现导出”。",
+            "只讨论 app 先开会，然后实现导出。",
+            "不要给 app 先开会，然后实现导出。",
+            "app 先开会，然后不要实现导出。",
+            "app 先开会，然后只看进度。",
+            "app 先开会，然后看看进度。",
+            "app 先开会，然后讨论一下。",
+            "app 先开会，然后就这样。",
+            "app 先开会，然后出现错误。",
+            "app 先开会，然后导出失败。",
+            "app 先开会，然后 beta 实现导出。",
+            "app 或 beta 先开会，然后实现导出。",
+            "app-old 先开会，然后实现导出。",
+            "app 先开会。",
+            "app 先开会，再决定是否切换存储方案。",
+            "先开会再决定是否切换存储方案，然后实现导出。",
+            "app 先读取配置，然后显示首页。",
+            "app 先加载缓存，再连接网络。",
+            "app 先显示开会通知，然后弹出对话框。",
+            "app 先开会，然后结果正常。",
+            "app 先开会，然后进度正常。",
+            "app 先开会，然后状态良好。",
+            "app 先开会，然后大概实现导出。",
+            "app 先开会，然后考虑实现导出。",
+            "app 先开会，然后是否实现导出。",
+        ] {
+            assert!(!delegated_plan(&local(prompt), &plan), "{prompt}");
         }
     }
 
