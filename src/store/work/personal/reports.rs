@@ -8,6 +8,8 @@ mod audience;
 mod delivery;
 mod references;
 pub(super) use references::{by_reference, references};
+mod parked;
+pub(super) use parked::recover_waits;
 
 use audience::Route;
 pub(in crate::store::work) use delivery::consume;
@@ -192,17 +194,24 @@ pub(in crate::store::work) fn changes(
         )?;
     }
     for next in current.difference(&old) {
+        next.enqueue(db, uid)?;
+    }
+    Ok(())
+}
+
+impl Fact {
+    fn enqueue(&self, db: &Connection, uid: &str) -> Result<()> {
         OrderEvent {
             uid,
-            order_id: &next.root,
-            kind: &next.kind,
-            object: &next.object,
-            version: next.version,
+            order_id: &self.root,
+            kind: &self.kind,
+            object: &self.object,
+            version: self.version,
             audience: USER,
         }
         .enqueue(db)?;
+        Ok(())
     }
-    Ok(())
 }
 
 struct Event {
@@ -388,6 +397,40 @@ pub(super) fn validate(db: &Connection, turn: &Value) -> Result<Value> {
     let mut facts = report.view;
     facts.as_object_mut().unwrap().remove("outcome");
     Ok(facts)
+}
+
+/// The permission that made a report visible can be revoked while the user
+/// is typing, without changing the board version. Check it in the write.
+pub(in crate::store::work) fn check_answer(
+    db: &Connection,
+    project: &str,
+    actor: &str,
+    req: &Value,
+) -> Result<()> {
+    if actor != "0" || req.get("_device").is_some() {
+        return invalid("requires_local_admin");
+    }
+    let turn = receipt(db, field(req, "order_report")?)?;
+    peer(db, &turn)?;
+    let Some(event) = Event::load(db, &turn)? else {
+        return conflict("report_unavailable");
+    };
+    let Some(report) = event.resolve(db)? else {
+        return conflict("report_unavailable");
+    };
+    let q = report.view;
+    if turn["source"] != "order_result"
+        || q["kind"] != QUESTION
+        || q["status"] != "current"
+        || q["project"] != project
+        || q["instance"] != req["expected_instance"]
+        || q["order_id"] != req["id"]
+        || q["object"] != req["question_id"]
+        || q["revision"] != req["question_revision"]
+    {
+        return conflict("stale_child_question");
+    }
+    Ok(())
 }
 
 pub(super) fn display(db: &Connection, t: &mut Value) -> Result<()> {
