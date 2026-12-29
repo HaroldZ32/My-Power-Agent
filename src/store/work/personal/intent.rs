@@ -1437,6 +1437,12 @@ pub(super) fn delegated_change(turn: &Value, kind: &str) -> bool {
     !asks_for_explanation(turn) && dispatch::permitted(turn, kind)
 }
 
+/// A short imperative may name the exact project without saying "project".
+/// Apply the same target check before freezing its sentence as a new item.
+pub(super) fn addressed_goal(turn: &Value, project: &str) -> bool {
+    !asks_for_explanation(turn) && dispatch::permitted_for(turn, "goal", Some((project, false)))
+}
+
 pub(super) fn delegated_plan(turn: &Value, plan: &Value) -> bool {
     let kind = plan["kind"].as_str().unwrap_or_default();
     let creation = plan["target"]["project"]
