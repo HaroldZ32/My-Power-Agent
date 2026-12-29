@@ -62,8 +62,6 @@ pub(super) fn allowed_fields_for(op: &str) -> Option<&'static [&'static str]> {
 
 fn select_filtered_order(
     call: &Call<'_>,
-    project: &str,
-    uid: &str,
     b: &Board,
     eligible_predicate: impl Fn(usize, &Order) -> bool,
     empty_reason: &'static str,
@@ -86,7 +84,7 @@ fn select_filtered_order(
         .collect();
 
     if let Some(sel) = raw_sel {
-        return resolve_selector(call, project, uid, b, &open_indices, sel);
+        return resolve_selector(b, &open_indices, sel);
     }
 
     let eligible: Vec<usize> = b
@@ -104,7 +102,6 @@ fn select_filtered_order(
 }
 
 fn resolve_non_leader_member(
-    call: &Call<'_>,
     b: &Board,
     profiles: &BTreeMap<String, (String, String)>,
     raw_owner: Option<&str>,
@@ -150,24 +147,7 @@ fn resolve_non_leader_member(
         };
     };
 
-    // Strip `#<id>` suffix from choice labels (`"Alice #8603"` or `"#8603"`).
-    let tail_id = sel
-        .rsplit('#')
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
-    if let Some(tid) = tail_id {
-        if tid == leader {
-            return Ok(Err(Preview::Unavailable("subtask_owner_cannot_be_leader")));
-        }
-        if b.seats.contains_key(tid) {
-            if exclude_current == Some(tid) {
-                return Ok(Err(Preview::Unavailable("already_assigned_to_owner")));
-            }
-            return Ok(Ok(tid.to_owned()));
-        }
-    }
-
+    let sel = sel.strip_prefix('#').unwrap_or(sel);
     if sel == leader {
         return Ok(Err(Preview::Unavailable("subtask_owner_cannot_be_leader")));
     }
@@ -178,27 +158,6 @@ fn resolve_non_leader_member(
         return Ok(Ok(sel.to_owned()));
     }
 
-    // Check displayed person ordinal ("第一个", "第二个人") against recent_references.people.
-    if let Some(ord) = crate::store::work::personal::parse_display_ordinal(sel) {
-        if let Some(ref_person) = call.turn["recent_references"]["people"]
-            .as_array()
-            .and_then(|arr| arr.get(ord.saturating_sub(1)))
-        {
-            if let Some(pid) = ref_person["id"].as_str() {
-                if pid == leader {
-                    return Ok(Err(Preview::Unavailable("subtask_owner_cannot_be_leader")));
-                }
-                if b.seats.contains_key(pid) {
-                    if exclude_current == Some(pid) {
-                        return Ok(Err(Preview::Unavailable("already_assigned_to_owner")));
-                    }
-                    return Ok(Ok(pid.to_owned()));
-                }
-                return Ok(Err(Preview::Unavailable("member_not_in_project")));
-            }
-        }
-    }
-
     let folded = people::fold(sel);
     if !folded.is_empty() {
         let matched: Vec<String> = all_non_leader
@@ -206,7 +165,7 @@ fn resolve_non_leader_member(
             .filter(|id| {
                 profiles
                     .get(*id)
-                    .is_some_and(|(name, _)| people::fold(name).contains(&folded))
+                    .is_some_and(|(name, _)| people::fold(name) == folded)
             })
             .cloned()
             .collect();
@@ -233,7 +192,7 @@ fn resolve_non_leader_member(
             _ => {
                 if profiles
                     .get(leader)
-                    .is_some_and(|(name, _)| people::fold(name).contains(&folded))
+                    .is_some_and(|(name, _)| people::fold(name) == folded)
                 {
                     return Ok(Err(Preview::Unavailable("subtask_owner_cannot_be_leader")));
                 }
@@ -302,8 +261,6 @@ fn order_brief(
 // Resolve the same order for the consultation and the final approval.
 pub(in crate::store::work::personal::requests::plans) fn select_assignment_target(
     call: &Call<'_>,
-    project: &str,
-    uid: &str,
     b: &Board,
     p: &ProjectRecord,
     live_runs: &BTreeSet<String>,
@@ -327,7 +284,7 @@ pub(in crate::store::work::personal::requests::plans) fn select_assignment_targe
                     (!matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")).then_some(i)
                 })
                 .collect();
-            match resolve_selector(call, project, uid, b, &open_indices, sel)? {
+            match resolve_selector(b, &open_indices, sel)? {
                 Ok(i) => i,
                 Err(pr) => return Ok(Err(pr)),
             }
@@ -376,8 +333,6 @@ pub(in crate::store::work::personal::requests::plans) fn select_assignment_targe
     } else {
         let idx = match select_filtered_order(
             call,
-            project,
-            uid,
             b,
             |_, o| {
                 o.parent.is_some()
@@ -447,18 +402,17 @@ pub(super) fn preview(
             let scope = field(a, "scope")?;
             let acceptance = field(a, "acceptance")?;
 
-            let parent_idx =
-                match select_assignment_target(call, &project, &uid, &b, &p, &live_runs)? {
-                    Ok(idx) => idx,
-                    Err(need) => return Ok(need),
-                };
+            let parent_idx = match select_assignment_target(call, &b, &p, &live_runs)? {
+                Ok(idx) => idx,
+                Err(need) => return Ok(need),
+            };
             let parent_order = &b.orders[parent_idx];
             let raw_owner = a
                 .get("owner")
                 .filter(|v| !v.is_null())
                 .map(|_| field(a, "owner"))
                 .transpose()?;
-            let owner_id = match resolve_non_leader_member(call, &b, &profiles, raw_owner, None)? {
+            let owner_id = match resolve_non_leader_member(&b, &profiles, raw_owner, None)? {
                 Ok(id) => id,
                 Err(pr) => return Ok(pr),
             };
@@ -486,11 +440,10 @@ pub(super) fn preview(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| Error::Request("invalid_dependencies".into()))?;
-                    let didx =
-                        match resolve_selector(call, &project, &uid, &b, &sibling_indices, s)? {
-                            Ok(i) => i,
-                            Err(pr) => return Ok(pr),
-                        };
+                    let didx = match resolve_selector(&b, &sibling_indices, s)? {
+                        Ok(i) => i,
+                        Err(pr) => return Ok(pr),
+                    };
                     let dep_o = &b.orders[didx];
                     if dep_o.parent.as_deref() != Some(parent_order.id.as_str()) {
                         return invalid("invalid_dependencies");
@@ -567,8 +520,6 @@ pub(super) fn preview(
         "publish" => {
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| o.state == "DRAFT" && o.run.is_none() && !live_runs.contains(&o.id),
                 "no_draft_orders",
@@ -647,8 +598,6 @@ pub(super) fn preview(
             }
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| {
                     o.state == "SUBMITTED"
@@ -789,8 +738,6 @@ pub(super) fn preview(
             let pos = integer(a.get("position"), 1, max_pos, "invalid_position")? as usize;
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| {
                     !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "RUNNING")
@@ -872,8 +819,6 @@ pub(super) fn preview(
             let want_hold = op == "hold";
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| {
                     o.state == "READY"
@@ -976,8 +921,6 @@ pub(super) fn preview(
         "approve" => {
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| {
                     o.state == "READY"
@@ -1033,8 +976,6 @@ pub(super) fn preview(
         "retry" => {
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| o.state == "FAILED" && o.run.is_none() && !live_runs.contains(&o.id),
                 "no_failed_orders",
@@ -1086,8 +1027,6 @@ pub(super) fn preview(
         "answer" => {
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| {
                     o.state == "WAITING"
@@ -1207,10 +1146,7 @@ pub(super) fn preview(
                 .filter(|s| !s.is_empty());
 
             let q = if let Some(sel) = raw_qid {
-                let tail_id = sel.rsplit(" · ").next().map(str::trim).unwrap_or(sel);
-                if let Some(exact) = Store::query_question(db, &project, sel)?
-                    .or(Store::query_question(db, &project, tail_id)?)
-                {
+                if let Some(exact) = Store::query_question(db, &project, sel)? {
                     if exact.kind == "alert" {
                         return Ok(Preview::Unavailable("question_is_alert_only"));
                     }
@@ -1390,8 +1326,6 @@ pub(super) fn preview(
         "revise" => {
             let idx = match select_filtered_order(
                 call,
-                &project,
-                &uid,
                 &b,
                 |_, o| {
                     o.state != "CANCELLED"
@@ -1524,7 +1458,7 @@ pub(super) fn preview(
         }
 
         "reassign" => {
-            let idx = match select_assignment_target(call, &project, &uid, &b, &p, &live_runs)? {
+            let idx = match select_assignment_target(call, &b, &p, &live_runs)? {
                 Ok(idx) => idx,
                 Err(need) => return Ok(need),
             };
@@ -1535,16 +1469,11 @@ pub(super) fn preview(
                 .map(|_| field(a, "owner"))
                 .transpose()?;
             let cur_verified_owner = o.owner_verified.then_some(o.owner.as_str());
-            let new_owner = match resolve_non_leader_member(
-                call,
-                &b,
-                &profiles,
-                raw_owner,
-                cur_verified_owner,
-            )? {
-                Ok(id) => id,
-                Err(pr) => return Ok(pr),
-            };
+            let new_owner =
+                match resolve_non_leader_member(&b, &profiles, raw_owner, cur_verified_owner)? {
+                    Ok(id) => id,
+                    Err(pr) => return Ok(pr),
+                };
 
             let input = json!({
                 "action": "reassign",

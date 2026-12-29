@@ -345,6 +345,62 @@ fn dispatch_v2_named_assignee_binds_the_member_not_the_leader() {
 }
 
 #[test]
+fn dispatch_v2_progress_search_cannot_probe_hidden_outcomes_or_bind_partial_projects() {
+    let (mut s, t, spec) = setup();
+    let goal = s.secretary(&tool(&t, &spec)).unwrap().value["goal"].clone();
+    let mut read = tool(
+        &t,
+        &json!({"view":"progress","project":"delt","query":goal}),
+    );
+    read["tool"] = json!("chat_lookup");
+    let absent = s.secretary(&read).unwrap().value;
+    assert_eq!(absent["state"], "unavailable");
+    read["args"]["project"] = json!("delta");
+    read["args"]["query"] = spec["outcome"].clone();
+    let hidden = s.secretary(&read).unwrap().value;
+    assert_eq!(hidden["total"], 0);
+    read["args"]["query"] = goal.clone();
+    let visible = s.secretary(&read).unwrap().value;
+    assert_eq!(visible["orders"][0]["order_id"], goal);
+    assert!(!visible
+        .to_string()
+        .contains(field(&spec, "outcome").unwrap()));
+    assert!(receipt(&s.db, "p-root").unwrap()["review_required"].is_null());
+}
+
+#[test]
+fn local_directory_is_only_hydrated_for_the_same_human_turn() {
+    let mut s = store();
+    let mut input = message(&s.db, "source-root");
+    input["dispatch_protocol"] = json!(2);
+    input["local_sources"] = json!(["/private/source"]);
+    input["text"] = json!(mint_random_hex(16).unwrap());
+    s.secretary(&input).unwrap();
+    let t = launch(&s.db, "source-root").unwrap();
+    let q = ask(&mut s, &t);
+    let job = resume(&mut s, &t, &q);
+    assert_eq!(job["local_sources"], input["local_sources"]);
+    assert_eq!(job["prompt"], input["text"]);
+    let body: String =
+        s.db.query_row(
+            "SELECT body FROM personal_turns WHERE request_id=?",
+            [job["request_id"].as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!body.contains("/private/source"));
+    for k in [
+        "continuation",
+        "history",
+        "turn_evidence",
+        "checked_scopes",
+        "earlier_answers",
+    ] {
+        assert!(!job[k].to_string().contains("/private/source"));
+    }
+}
+
+#[test]
 fn dispatch_v2_order_body_disclosed_in_resume_requires_one_bound_review() {
     let (mut s, t, mut spec) = setup();
     let first = s.secretary(&tool(&t, &spec)).unwrap().value;

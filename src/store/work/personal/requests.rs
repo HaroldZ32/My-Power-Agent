@@ -561,7 +561,7 @@ impl Call<'_> {
         let event = json!({"tool":self.tool,"call_id":self.id,"observed_ms":now,"source":resource,"state":result["state"],"request":result["request"],"input_version":result["input_version"]});
         self.db.execute("UPDATE personal_turns SET body=json_insert(json_set(body,'$.restricted',json('true'),'$.calls',coalesce(body->'calls',json('[]'))->'$'),'$.calls[#]',json(?)) WHERE request_id=?",
             params![event.to_string(),self.key()])?;
-        if self.secretary() && self.tool == "chat_lookup" && result["state"] == "verified" {
+        if self.tool == "chat_lookup" && result["state"] == "verified" {
             let people = lookup::observed_people(self.db, resource, &result, &self.id)?;
             if !people.is_empty() {
                 let mut existing: Vec<Value> = self
@@ -588,144 +588,28 @@ impl Call<'_> {
                     params![json!(existing).to_string(), self.key()],
                 )?;
             }
-            let is_progress_orders =
-                matches!(resource["view"].as_str(), Some("progress" | "attention"))
-                    && result["orders"].is_array();
-            let is_group_detail_orders = resource["view"].as_str() == Some("groups")
-                && result["found"] == true
-                && (result["orders_total"].as_u64().unwrap_or(0) > 0
-                    || result["collaborating_total"].as_u64().unwrap_or(0) > 0
-                    || result["orders"].as_array().is_some_and(|a| !a.is_empty())
-                    || result["collaborating"]
-                        .as_array()
-                        .is_some_and(|a| !a.is_empty()));
-            if is_progress_orders || is_group_detail_orders {
-                if let (Some(proj), Some(inst)) =
-                    (result["project"].as_str(), result["instance"].as_str())
-                {
-                    let view_topic = resource["view"].as_str().unwrap_or("progress");
-                    let (filt, offset, query_digest, raw_rows, section_ambiguous) =
-                        if is_group_detail_orders {
-                            let o_arr = result["orders"]
-                                .as_array()
-                                .map(Vec::as_slice)
-                                .unwrap_or_default();
-                            let c_arr = result["collaborating"]
-                                .as_array()
-                                .map(Vec::as_slice)
-                                .unwrap_or_default();
-                            let o_tot = result["orders_total"]
-                                .as_u64()
-                                .unwrap_or(o_arr.len() as u64);
-                            let c_tot = result["collaborating_total"]
-                                .as_u64()
-                                .unwrap_or(c_arr.len() as u64);
-                            let o_off = result["orders_offset"].as_u64().unwrap_or(0);
-                            let c_off = result["collaborating_offset"].as_u64().unwrap_or(0);
-                            let multi_or_paged = (o_tot > 0 && c_tot > 0)
-                                || o_off > 0
-                                || c_off > 0
-                                || result["orders_truncated"] == true
-                                || result["collaborating_truncated"] == true
-                                || result["truncated"] == true;
-                            let single_rows = if o_tot > 0 && c_tot == 0 {
-                                o_arr
-                            } else if o_tot == 0 && c_tot > 0 {
-                                c_arr
-                            } else {
-                                o_arr
-                            };
-                            (
-                                result["group_id"].as_str().unwrap_or("group"),
-                                o_off.max(c_off),
-                                None,
-                                single_rows,
-                                multi_or_paged,
-                            )
-                        } else {
-                            (
-                                result["filter"].as_str().unwrap_or("all"),
-                                result["offset"].as_u64().unwrap_or(0),
-                                self.args
-                                    .get("query")
-                                    .and_then(Value::as_str)
-                                    .map(|q| sha256_hex(&people::fold(q))),
-                                result["orders"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or_default(),
-                                false,
-                            )
-                        };
-                    let mut existing: Vec<Value> = self
-                        .db
-                        .query_row(
-                            "SELECT body->'observed_orders' FROM personal_turns WHERE request_id=?",
-                            [self.key()],
-                            |r| r.get::<_, Option<String>>(0),
-                        )?
-                        .and_then(|raw| serde_json::from_str(&raw).ok())
-                        .unwrap_or_default();
-                    let prior = existing
-                        .iter()
-                        .find(|e| e["project"] == proj && e["instance"] == inst)
-                        .cloned();
-                    let items: Vec<Value> = raw_rows
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, row)| {
-                            json!({
-                                "ordinal": idx + 1,
-                                "order_id": row["order_id"],
-                                "title": row["outcome"].as_str().or_else(|| row["title"].as_str())
-                                    .map(|s| s.chars().take(80).collect::<String>()),
-                                "version": row["version"],
-                                "state": row["state"],
-                                "phase": row["phase"],
-                                "queue_position": row["queue_position"],
-                            })
-                        })
-                        .collect();
-                    let curr_ids: Vec<&str> = items
-                        .iter()
-                        .filter_map(|i| i["order_id"].as_str())
-                        .collect();
-                    let ambiguous = section_ambiguous
-                        || offset > 0
-                        || prior.as_ref().is_some_and(|prev| {
-                            let prev_ids: Vec<&str> = prev["items"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|i| i["order_id"].as_str())
-                                .collect();
-                            prev["ordinal_ambiguous"] == true
-                                || prev["topic"].as_str().unwrap_or("progress") != view_topic
-                                || prev["offset"].as_u64().unwrap_or(0) != offset
-                                || prev["filter"].as_str().unwrap_or("all") != filt
-                                || prev["query_digest"].as_str() != query_digest.as_deref()
-                                || prev_ids != curr_ids
-                        });
-                    existing.retain(|e| !(e["project"] == proj && e["instance"] == inst));
-                    existing.push(json!({
-                        "project": proj,
-                        "instance": inst,
-                        "topic": view_topic,
-                        "board_version": result["version"],
-                        "filter": filt,
-                        "query_digest": query_digest,
-                        "offset": offset,
-                        "sort_order": result["sort_order"],
-                        "ordinal_ambiguous": ambiguous,
-                        "items": items,
-                    }));
-                    if existing.len() > 16 {
-                        let drop = existing.len() - 16;
-                        existing.drain(0..drop);
-                    }
+            // Keep IDs for the user's local order links. The displayed row
+            // position, page and title are never inputs to a write selector.
+            if matches!(
+                resource["view"].as_str(),
+                Some("progress" | "attention" | "groups")
+            ) && resource["project"].is_string()
+                && resource["instance"].is_string()
+            {
+                let ids = ["orders", "collaborating"]
+                    .into_iter()
+                    .flat_map(|field| result[field].as_array().into_iter().flatten())
+                    .filter_map(|row| row["order_id"].as_str().or_else(|| row["id"].as_str()))
+                    .map(|id| json!({"order_id":id}))
+                    .take(48)
+                    .collect::<Vec<_>>();
+                if !ids.is_empty() {
+                    let links = json!({"project":resource["project"],"instance":resource["instance"],"items":ids});
                     self.db.execute(
-                        "UPDATE personal_turns SET body=json_set(body,'$.observed_orders',json(?)) WHERE request_id=?",
-                        params![json!(existing).to_string(), self.key()],
+                        "UPDATE personal_turns SET body=json_insert(json_set(body,'$.observed_orders',
+                            json(coalesce(body->'observed_orders','[]'))),'$.observed_orders[#]',json(?1))
+                            WHERE request_id=?2 AND coalesce(json_array_length(body,'$.observed_orders'),0)<16",
+                        params![links.to_string(), self.key()],
                     )?;
                 }
             }
@@ -1149,7 +1033,7 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
         if v.len() > 2048 {
             return invalid("invalid_question_text");
         }
-        Some(prompt_text(v)?)
+        Some(v.to_owned())
     } else {
         None
     };
@@ -1178,7 +1062,17 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let id = field(req, "id")?;
     let action = field(req, "decision")?;
     if action == "edit" {
-        models::check_fields(req, &["action", "id", "revision", "decision", "text"])?;
+        models::check_fields(
+            req,
+            &[
+                "action",
+                "id",
+                "revision",
+                "decision",
+                "text",
+                "local_sources",
+            ],
+        )?;
     } else if action == "approve" {
         models::check_fields(
             req,
@@ -1193,6 +1087,18 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         models::check_fields(req, &["action", "id", "revision", "decision"])?;
     }
     let request = get(db, id)?;
+    if req.get("local_sources").is_some() {
+        if action != "edit"
+            || request["kind"] != "plan"
+            || !matches!(
+                request["tool"].as_str(),
+                Some("chat_import" | "chat_project")
+            )
+        {
+            return invalid("local_sources_not_supported");
+        }
+        selected_sources(req)?;
+    }
     if action == "approve"
         && request["effect"]["share_project"] == true
         && req["share_project"] != true
@@ -1338,7 +1244,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     }
                     call.record(
                         &edit_source,
-                        json!({"state":"answered","change":prompt_text(text)?,"prior_input":request["input"]}),
+                        json!({"state":"answered","change":text,"prior_input":request["input"]}),
                     )?
                 }
                 ("question", "answer") => {
@@ -1639,6 +1545,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         }
         for key in [
             "prompt",
+            "local_sources",
             "source",
             "project_refs",
             "model",
@@ -2046,6 +1953,9 @@ pub(super) fn scope_denied(db: &Connection, turn: &Value, source: &Value) -> Res
 }
 
 pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> Result<bool> {
+    if result["source"]["kind"] == "manager_metadata" {
+        return Ok(v2::direct::is_direct(turn) && v2::direct::reusable(db, turn, result));
+    }
     let call = Call {
         db,
         turn,

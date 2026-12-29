@@ -39,138 +39,6 @@ pub(in crate::store::work::personal) fn order_cancel_blocker(
     None
 }
 
-pub(super) fn parse_order_ordinal(raw: &str) -> Option<usize> {
-    let trimmed = raw.trim();
-    if let Some(ord) = crate::store::work::personal::parse_display_ordinal(trimmed) {
-        return Some(ord);
-    }
-    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
-    digits
-        .parse::<usize>()
-        .ok()
-        .filter(|&n| (1..=MAX_CLEAR_BATCH_SIZE).contains(&n))
-}
-
-fn superseded_clear_queue_observed(
-    db: &Connection,
-    turn: &Value,
-    project: &str,
-    instance: &str,
-) -> Result<Option<Value>> {
-    if !turn["continuation"]["change"].is_string() {
-        return Ok(None);
-    }
-    let Some(raw) = db
-        .query_row(
-            "SELECT body FROM chat_requests
-             WHERE turn=?1 AND kind='plan' AND state='superseded'
-             ORDER BY seq DESC LIMIT 1",
-            [field(turn, "request_id")?],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let details = stored_json(raw)?;
-    let eff = &details["effect"];
-    if eff["kind"] != "order"
-        || eff["action"] != "clear_queue"
-        || eff["target"]["project"] != project
-        || eff["target"]["instance"] != instance
-    {
-        return Ok(None);
-    }
-    let cands = entries(&eff["candidates"]);
-    if cands.is_empty() {
-        return Ok(None);
-    }
-    let items: Vec<Value> = cands
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            json!({
-                "ordinal": i + 1,
-                "order_id": c["id"],
-            })
-        })
-        .collect();
-    Ok(Some(json!({
-        "project": project,
-        "instance": instance,
-        "ordinal_ambiguous": false,
-        "items": items,
-    })))
-}
-
-pub(super) fn load_recent_observed_orders(
-    db: &Connection,
-    turn: &Value,
-    project: &str,
-    instance: &str,
-) -> Result<Option<Value>> {
-    // 1. Check current turn's `observed_orders` first; honor `ordinal_ambiguous == true` unconditionally.
-    let cur_entry = db
-        .query_row(
-            "SELECT body->'observed_orders' FROM personal_turns WHERE request_id=?1",
-            [field(turn, "request_id")?],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|cur| {
-            cur.as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .find(|e| e["project"] == project && e["instance"] == instance)
-                .cloned()
-        });
-    if cur_entry
-        .as_ref()
-        .is_some_and(|e| e["ordinal_ambiguous"] == true)
-    {
-        return Ok(cur_entry);
-    }
-    // 2. If the user is revising a superseded `clear_queue` plan card in this turn,
-    // resolve ordinals against the candidate order just presented on that card.
-    if let Some(from_plan) = superseded_clear_queue_observed(db, turn, project, instance)? {
-        return Ok(Some(from_plan));
-    }
-    if cur_entry.is_some() {
-        return Ok(cur_entry);
-    }
-    // 3. Fall back to the most recent completed turn in the same session for this identity.
-    let identity = field(&turn["to"], "identity")?;
-    let session = field(turn, "session")?;
-    let current_seq = turn["seq"].as_i64().unwrap_or(i64::MAX);
-    let mut stmt = db.prepare(
-        "SELECT body FROM personal_turns
-         WHERE identity=?1 AND seq<?2 AND status='done' AND body->>'result_event' IS NULL AND body->>'resume_id' IS NULL
-         ORDER BY seq DESC LIMIT 6",
-    )?;
-    let mut rows = stmt.query(params![identity, current_seq])?;
-    while let Some(r) = rows.next()? {
-        let body = stored_json(r.get(0)?)?;
-        if body["session"] != session
-            || body["model"]["fingerprint"] != turn["model"]["fingerprint"]
-        {
-            break;
-        }
-        if let Some(entry) = body["observed_orders"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .rev()
-            .find(|e| e["project"] == project && e["instance"] == instance)
-        {
-            return Ok(Some(entry.clone()));
-        }
-    }
-    Ok(None)
-}
-
 fn format_order_choice(board: &Board, idx: usize) -> String {
     let o = &board.orders[idx];
     let tag = if o.parent.is_some() {
@@ -195,107 +63,23 @@ fn clarify_open_orders(board: &Board, indices: &[usize], question: &str) -> Resu
     clarify(question, choices)
 }
 
-fn resolve_selector(
-    call: &Call<'_>,
-    project: &str,
-    uid: &str,
-    board: &Board,
-    open_indices: &[usize],
-    sel: &str,
-) -> PlanCheck<usize> {
-    // 1. Exact order ID match.
+fn resolve_selector(board: &Board, open_indices: &[usize], sel: &str) -> PlanCheck<usize> {
+    // Approval binds the exact order ID. A display label or row position
+    // is not stable across review, paging, or a refreshed board.
     if let Some(exact) = board.orders.iter().position(|o| o.id == sel) {
         return Ok(Ok(exact));
     }
-
-    // A free-form title can end in another order's ID. Only accept the
-    // complete current clarification label as an explicit selection.
-    if let Some((_, id)) = sel.rsplit_once(" · ") {
-        if let Some(index) = board.orders.iter().position(|o| o.id == id) {
-            if format_order_choice(board, index) == sel {
-                return Ok(Ok(index));
-            }
-        }
+    if open_indices.len() > 1 {
+        return Ok(Err(clarify_open_orders(
+            board,
+            open_indices,
+            "Which work order? · 请选择工单",
+        )?));
     }
-
-    // 2. Displayed 1-based ordinal ("2", "#2", "第二张", "second") against the last verified
-    // single-page order projection or superseded clear_queue card for (project, uid).
-    // Never guess after paging or filter switch.
-    if let Some(ord) = parse_order_ordinal(sel) {
-        if let Some(obs) = load_recent_observed_orders(call.db, call.turn, project, uid)? {
-            if obs["ordinal_ambiguous"] == true {
-                return match open_indices {
-                    [] => Ok(Err(Preview::Unavailable("no_open_orders"))),
-                    many => Ok(Err(clarify_open_orders(
-                        board,
-                        many,
-                        "Order list was paged or re-filtered; please confirm the exact work order · 列表曾翻页或切换筛选，请确认具体工单",
-                    )?)),
-                };
-            }
-            let items = entries(&obs["items"]);
-            let Some(item) = items
-                .iter()
-                .find(|row| row["ordinal"].as_u64() == Some(ord as u64))
-            else {
-                return Ok(Err(Preview::Unavailable("order_ordinal_out_of_range")));
-            };
-            let Some(oid) = item["order_id"].as_str() else {
-                return Ok(Err(Preview::Unavailable("no_matching_order")));
-            };
-            if let Ok(live_idx) = board.index(oid) {
-                return Ok(Ok(live_idx));
-            }
-            return Ok(Err(Preview::Unavailable("no_matching_order")));
-        }
-        return match open_indices {
-            [] => Ok(Err(Preview::Unavailable("no_open_orders"))),
-            many => Ok(Err(clarify_open_orders(
-                board,
-                many,
-                "Order list has not been shown yet; please confirm the exact work order · 尚未展示工单列表，请确认要办理的具体工单",
-            )?)),
-        };
-    }
-
-    // 3. Folded title / outcome substring match (prefer open orders before closed orders).
-    let folded = people::fold(sel);
-    if !folded.is_empty() {
-        let matching_open: Vec<usize> = open_indices
-            .iter()
-            .copied()
-            .filter(|&i| people::fold(&board.orders[i].outcome).contains(&folded))
-            .collect();
-        match matching_open.as_slice() {
-            [only] => return Ok(Ok(*only)),
-            many if many.len() > 1 => {
-                return Ok(Err(clarify_open_orders(
-                    board,
-                    many,
-                    "Multiple open work orders match; please choose one · 多张未结工单匹配，请选择要办理的工单",
-                )?));
-            }
-            _ => {}
-        }
-        let matching_closed: Vec<usize> = board
-            .orders
-            .iter()
-            .enumerate()
-            .filter_map(|(i, o)| {
-                (matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                    && people::fold(&o.outcome).contains(&folded))
-                .then_some(i)
-            })
-            .collect();
-        if let [closed_only] = matching_closed.as_slice() {
-            return Ok(Ok(*closed_only));
-        }
-    }
-
     Ok(Err(Preview::Unavailable("no_matching_order")))
 }
 
-fn select_order(call: &Call<'_>, project: &str, uid: &str, board: &Board) -> PlanCheck<usize> {
+fn select_order(call: &Call<'_>, board: &Board) -> PlanCheck<usize> {
     let raw_sel = call
         .args
         .get("order")
@@ -324,7 +108,7 @@ fn select_order(call: &Call<'_>, project: &str, uid: &str, board: &Board) -> Pla
         };
     };
 
-    resolve_selector(call, project, uid, board, &open_indices, sel)
+    resolve_selector(board, &open_indices, sel)
 }
 
 fn parse_optional_note(a: &Value) -> Result<Option<String>> {
@@ -346,12 +130,12 @@ fn parse_optional_note(a: &Value) -> Result<Option<String>> {
 pub(super) fn assignment_target(
     call: &Call<'_>,
     project: &str,
-    uid: &str,
+    _uid: &str,
     board: &Board,
     p: &ProjectRecord,
 ) -> PlanCheck<usize> {
     let live = load_live_run_orders(call.db, project)?;
-    controls::select_assignment_target(call, project, uid, board, p, &live)
+    controls::select_assignment_target(call, board, p, &live)
 }
 
 fn load_live_run_orders(db: &Connection, project: &str) -> Result<BTreeSet<String>> {
@@ -486,12 +270,11 @@ fn preview_single_cancel(
     note: Option<String>,
     mut target: Value,
     project: String,
-    uid: String,
     p: ProjectRecord,
     b: Board,
 ) -> Result<Preview> {
     let db = call.db;
-    let idx = match select_order(call, &project, &uid, &b)? {
+    let idx = match select_order(call, &b)? {
         Ok(i) => i,
         Err(preview_or_reason) => return Ok(preview_or_reason),
     };
@@ -787,7 +570,7 @@ fn preview_clear_queue(
             .unwrap_or(true);
         let mut chosen_set = BTreeSet::new();
         for sel in &selectors {
-            let idx = match resolve_selector(call, &project, &uid, &b, &open_indices, sel)? {
+            let idx = match resolve_selector(&b, &open_indices, sel)? {
                 Ok(i) => i,
                 Err(preview_or_reason) => return Ok(preview_or_reason),
             };
@@ -1229,7 +1012,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, previous: &Value) -> Result
     let b = Board::load(db, &p)?;
 
     match op {
-        "cancel" => preview_single_cancel(call, note, target, project, uid, p, b),
+        "cancel" => preview_single_cancel(call, note, target, project, p, b),
         "clear_queue" => preview_clear_queue(call, previous, note, target, project, uid, p, b),
         _ if controls::allowed_fields_for(op).is_some() => {
             controls::preview(call, op, note, target, project, uid, p, b)

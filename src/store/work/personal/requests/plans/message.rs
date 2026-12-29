@@ -81,13 +81,7 @@ fn resolve_explicit_project(call: &Call<'_>) -> PlanCheck<Value> {
     Ok(Ok(target))
 }
 
-fn resolve_order_for_reference<'a>(
-    call: &Call<'_>,
-    project: &str,
-    uid: &str,
-    b: &'a Board,
-    raw_sel: &str,
-) -> PlanCheck<&'a Order> {
+fn resolve_order_for_reference<'a>(b: &'a Board, raw_sel: &str) -> PlanCheck<&'a Order> {
     let trimmed = raw_sel.trim();
     if trimmed.is_empty() {
         return invalid("invalid_order_reference");
@@ -96,133 +90,7 @@ fn resolve_order_for_reference<'a>(
     if let Ok(idx) = b.index(trimmed).or_else(|_| b.index(bare)) {
         return Ok(Ok(&b.orders[idx]));
     }
-    if let Some(ord) = order::parse_order_ordinal(trimmed) {
-        let open_orders: Vec<&Order> = b
-            .orders
-            .iter()
-            .filter(|o| !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED"))
-            .collect();
-        if let Some(obs) = order::load_recent_observed_orders(call.db, call.turn, project, uid)? {
-            if obs["ordinal_ambiguous"] == true {
-                if open_orders.is_empty() {
-                    return Ok(Err(Preview::Unavailable("order_not_found")));
-                }
-                let choices = open_orders
-                    .iter()
-                    .map(|o| {
-                        format!(
-                            "{} · {} ({})",
-                            o.id,
-                            sanitize_short(&o.outcome, 96),
-                            o.state
-                        )
-                    })
-                    .collect();
-                return Ok(Err(clarify(
-                    "Order list was paged or multi-section; please confirm the exact work order · 工单列表曾翻页或含多个分段，请确认要引用的工单",
-                    choices,
-                )?));
-            }
-            let items = entries(&obs["items"]);
-            let Some(item) = items
-                .iter()
-                .find(|row| row["ordinal"].as_u64() == Some(ord as u64))
-            else {
-                return Ok(Err(Preview::Unavailable("order_ordinal_out_of_range")));
-            };
-            if let Some(oid) = item["order_id"].as_str() {
-                if let Ok(idx) = b.index(oid) {
-                    return Ok(Ok(&b.orders[idx]));
-                }
-            }
-            return Ok(Err(Preview::Unavailable("order_not_found")));
-        }
-        if open_orders.is_empty() {
-            return Ok(Err(Preview::Unavailable("order_not_found")));
-        }
-        let choices = open_orders
-            .iter()
-            .map(|o| {
-                format!(
-                    "{} · {} ({})",
-                    o.id,
-                    sanitize_short(&o.outcome, 96),
-                    o.state
-                )
-            })
-            .collect();
-        return Ok(Err(clarify(
-            "Order list has not been shown yet; please confirm the exact work order · 尚未展示工单列表，请确认要引用的工单",
-            choices,
-        )?));
-    }
-    let needle = people::fold(trimmed);
-    let exact: Vec<&Order> = b
-        .orders
-        .iter()
-        .filter(|o| people::fold(&o.outcome) == needle)
-        .collect();
-    match exact.as_slice() {
-        [one] => return Ok(Ok(*one)),
-        many if many.len() > 1 => {
-            let choices = many
-                .iter()
-                .map(|o| {
-                    format!(
-                        "{} · {} ({})",
-                        o.id,
-                        sanitize_short(&o.outcome, 96),
-                        o.state
-                    )
-                })
-                .collect();
-            return Ok(Err(clarify(
-                "Which work order to reference? · 多张工单标题相同，请选择要引用的工单",
-                choices,
-            )?));
-        }
-        _ => {}
-    }
-    for tok in trimmed.split(|c: char| {
-        c.is_whitespace() || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
-    }) {
-        let t = tok.trim().trim_start_matches('#');
-        if !t.is_empty() {
-            if let Ok(idx) = b.index(t) {
-                return Ok(Ok(&b.orders[idx]));
-            }
-        }
-    }
-    let matches: Vec<&Order> = b
-        .orders
-        .iter()
-        .filter(|o| {
-            !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                && (people::fold(&o.outcome).contains(&needle)
-                    || people::fold(&o.id).contains(&needle))
-        })
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok(Ok(*one)),
-        [] => Ok(Err(Preview::Unavailable("order_not_found"))),
-        many => {
-            let choices = many
-                .iter()
-                .map(|o| {
-                    format!(
-                        "{} · {} ({})",
-                        o.id,
-                        sanitize_short(&o.outcome, 96),
-                        o.state
-                    )
-                })
-                .collect();
-            Ok(Err(clarify(
-                "Which work order to reference? · 请选择要引用的工单",
-                choices,
-            )?))
-        }
-    }
+    Ok(Err(Preview::Unavailable("order_not_found")))
 }
 
 pub(super) fn preview(
@@ -610,7 +478,7 @@ pub(super) fn preview(
             .filter(|_| same_arg("order") && same_arg("project"))
             .and_then(|pe| pe["order_reference"]["order_id"].as_str())
             .unwrap_or(ord_sel);
-        let ord = match resolve_order_for_reference(call, p_name, p_uid, b, eff_ord_sel)? {
+        let ord = match resolve_order_for_reference(b, eff_ord_sel)? {
             Ok(o) => o,
             Err(stop) => return Ok(stop),
         };

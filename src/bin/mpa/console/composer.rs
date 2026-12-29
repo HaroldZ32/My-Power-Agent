@@ -34,6 +34,8 @@ pub(super) struct Draft {
     // Clipboard, history, and model suggestions require a fresh preview
     // before transfer, regardless of the words in the draft.
     pub(super) review_transfer: bool,
+    // Attachments stay with this draft when changing contacts or workspace.
+    pub(super) local_sources: Vec<String>,
     // A request follows this instance's draft, including after a project switch.
     // User text, which may be edited or repeated, is never its receipt key.
     pub(super) receipt_id: Option<Value>,
@@ -131,6 +133,7 @@ impl Draft {
             self.mention = None;
             self.mode = None;
             self.review_transfer = false;
+            self.local_sources.clear();
             self.recalled = None;
         }
     }
@@ -331,6 +334,10 @@ impl App {
                     add("suggest", Op::Personal(personal::Operation::Suggest));
                 }
                 use personal::Operation::*;
+                if self.personal.secretary() {
+                    add("source", Op::Personal(Source));
+                    add("clear-sources", Op::Personal(ClearSources));
+                }
                 for (alias, op) in [
                     ("pending", Pending),
                     ("revoke", Revoke),
@@ -845,7 +852,8 @@ mod tests {
         press(&mut app, Enter);
         assert!(!app.quit && app.composer.draft.editor.text == "/exit\n");
         app.paste("explain this command");
-        assert!(matches!(app.key(KeyEvent::from(Enter)),
+        press(&mut app, Enter);
+        assert!(matches!(app.key(KeyEvent::from(Char('y'))),
             Some((Op::Personal(personal::Operation::Send), v)) if v == "/exit\nexplain this command"));
 
         let mut app = home();
@@ -1081,8 +1089,9 @@ mod tests {
             assert_eq!(app.composer.draft.editor.text, value);
             assert!(app.dialog.is_none() && !app.notice.is_empty());
             app.personal.model = json!({"harness":"pi","model":"fixture"});
+            press(&mut app, Enter);
             assert!(
-                matches!(app.key(KeyEvent::from(Enter)), Some((Op::Personal(personal::Operation::Send),raw)) if raw==value)
+                matches!(app.key(KeyEvent::from(Char('y'))), Some((Op::Personal(personal::Operation::Send),raw)) if raw==value)
             );
             assert!(app.dialog.is_none());
             assert!(app
@@ -1090,6 +1099,35 @@ mod tests {
                 .is_none());
             assert!(app.dialog.is_none());
         }
+    }
+
+    #[test]
+    fn private_preview_pins_the_recipient_and_keeps_local_paths_separate() {
+        let mut app = home();
+        let op = Op::Personal(personal::Operation::Source);
+        assert!(app.begin(op).is_none());
+        app.paste("/tmp/local source");
+        press(&mut app, Enter);
+        assert!(app.composer.draft.editor.text.is_empty());
+        assert_eq!(app.composer.draft.local_sources, ["/tmp/local source"]);
+        let input = mint_random_hex(12).unwrap();
+        app.paste(&input);
+        press(&mut app, Enter);
+        assert!(
+            matches!(&app.dialog,Some(Dialog::Confirm(_,value)) if value.contains(&input) && value.contains("fixture"))
+        );
+        press(&mut app, Esc);
+        assert_eq!(app.composer.draft.editor.text, input);
+        press(&mut app, Enter);
+        app.personal.model["fingerprint"] = json!("changed");
+        press(&mut app, Char('y'));
+        assert_eq!(app.composer.draft.editor.text, input);
+        press(&mut app, Enter);
+        assert!(
+            matches!(app.key(KeyEvent::from(Char('y'))), Some((Op::Personal(personal::Operation::Send),raw)) if raw==input)
+        );
+        app.composer.draft.sent(Action::Write, &input);
+        assert!(app.composer.draft.local_sources.is_empty());
     }
 
     #[test]

@@ -223,11 +223,10 @@ pub(super) fn preview(
                                 (!matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")).then_some(i)
                             })
                             .collect();
-                        let sel_idx =
-                            match resolve_selector(call, &project, &uid, &b, &open_indices, sel)? {
-                                Ok(i) => i,
-                                Err(pr) => return Ok(pr),
-                            };
+                        let sel_idx = match resolve_selector(&b, &open_indices, sel)? {
+                            Ok(i) => i,
+                            Err(pr) => return Ok(pr),
+                        };
                         if sel_idx != found {
                             return Ok(Preview::Unavailable("stale_scope_request"));
                         }
@@ -245,7 +244,7 @@ pub(super) fn preview(
                         (!matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")).then_some(i)
                     })
                     .collect();
-                match resolve_selector(call, &project, &uid, &b, &open_indices, sel)? {
+                match resolve_selector(&b, &open_indices, sel)? {
                     Ok(i) => i,
                     Err(pr) => return Ok(pr),
                 }
@@ -366,11 +365,7 @@ pub(super) fn preview(
                 .filter(|s| !s.is_empty());
 
             let int_id = if let Some(iid) = raw_int_id {
-                iid.rsplit(" · ")
-                    .next()
-                    .map(str::trim)
-                    .unwrap_or(iid)
-                    .to_owned()
+                iid.to_owned()
             } else if let Some(sel) = raw_order {
                 let open_indices: Vec<usize> = b
                     .orders
@@ -380,7 +375,7 @@ pub(super) fn preview(
                         (!matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")).then_some(i)
                     })
                     .collect();
-                let oidx = match resolve_selector(call, &project, &uid, &b, &open_indices, sel)? {
+                let oidx = match resolve_selector(&b, &open_indices, sel)? {
                     Ok(i) => i,
                     Err(pr) => return Ok(pr),
                 };

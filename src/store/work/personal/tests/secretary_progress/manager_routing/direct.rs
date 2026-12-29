@@ -2,13 +2,17 @@
 use super::*;
 
 fn open(s: &mut Store) -> Value {
-    let addr = address::role(&s.db, "0", "manager", None).unwrap().address;
+    open_direct(s, "direct-v2", "manager", None)
+}
+
+fn open_direct(s: &mut Store, key: &str, role: &str, project: Option<&str>) -> Value {
+    let addr = address::role(&s.db, "0", role, project).unwrap().address;
     let page = list(&s.db, &json!({"to":addr})).unwrap();
-    s.secretary(&json!({"action":"personal.send","request_id":"direct-v2",
+    s.secretary(&json!({"action":"personal.send","request_id":key,
         "text":mint_random_hex(16).unwrap(),"dispatch_protocol":2,
         "to":page["peer"]["address"],"fingerprint":page["model"]["fingerprint"]}))
         .unwrap();
-    launch(&s.db, "direct-v2").unwrap()
+    launch(&s.db, key).unwrap()
 }
 
 fn invoke(s: &mut Store, t: &Value, tool: &str, args: Value) -> Result<Value> {
@@ -455,4 +459,93 @@ fn direct_manager_order_changes_use_the_revision_observed_without_a_conflict() {
     assert_eq!(board(&s.db).priority, before.priority);
     approve(&mut s, &proposed);
     assert_eq!(board(&s.db).priority, 77);
+}
+
+#[test]
+fn manager_history_rechecks_metadata_and_ends_at_reappointment() {
+    let mut s = officer(2);
+    let t = open(&mut s);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let people = invoke(
+        &mut s,
+        &t,
+        "chat_lookup",
+        json!({"view":"people","project_ref":uid}),
+    )
+    .unwrap();
+    let answer = mint_random_hex(16).unwrap();
+    finish(
+        &s.db,
+        &json!({"request_id":t["request_id"],"attempt":1,"answer":answer}),
+    )
+    .unwrap();
+    let next = open_direct(&mut s, "direct-next", "manager", None);
+    assert_eq!(next["history"][0]["user"], t["prompt"]);
+    assert_eq!(next["history"][0]["reply"], answer);
+    assert_eq!(next["history"][0]["evidence"][0]["source"]["instance"], uid);
+    assert_eq!(
+        next["history"][0]["evidence"][0]["call_id"],
+        people["call_id"]
+    );
+    let refs = next["recent_references"]["people"].as_array().unwrap();
+    assert_eq!(refs.len(), 2);
+    assert!(refs
+        .iter()
+        .any(|p| p["id"] == "8382" && p["assignee_ref"].is_string()));
+    finish(
+        &s.db,
+        &json!({"request_id":next["request_id"],"attempt":1,"answer":mint_random_hex(16).unwrap()}),
+    )
+    .unwrap();
+    appoint(&s, 2);
+    let replaced = open_direct(&mut s, "direct-replaced", "manager", None);
+    assert_eq!(replaced["history"], json!([]));
+    assert_eq!(replaced["recent_references"], json!({}));
+}
+
+#[test]
+fn leader_history_keeps_call_ids_without_reusing_a_one_time_read() {
+    for permission in ["once", "session"] {
+        let mut s = officer(2);
+        let t = open_direct(&mut s, "leader-read", "leader", Some("delta"));
+        let read = invoke(
+            &mut s,
+            &t,
+            "chat_lookup",
+            json!({"view":"team_names","project":"delta"}),
+        )
+        .unwrap();
+        assert_eq!(read["state"], "waiting");
+        end_chat(&s.db, "leader-read");
+        requests::decide(
+            &s.db,
+            &json!({"id":read["request"],"revision":read["revision"],"decision":permission}),
+        )
+        .unwrap();
+        launch(&s.db, "leader-read").unwrap();
+        let answer = mint_random_hex(16).unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id":"leader-read","attempt":2,"answer":answer}),
+        )
+        .unwrap();
+        let next = open_direct(&mut s, "leader-next", "leader", Some("delta"));
+        let old = &next["history"][0];
+        assert_eq!(old["user"], t["prompt"]);
+        assert_eq!(old["evidence"][0]["call_id"], read["call_id"]);
+        if permission == "once" {
+            assert_eq!(old["reply_withheld"], "verifiable_references_only");
+            assert!(!old.to_string().contains(&answer));
+            assert_eq!(next["recent_references"], json!({}));
+        } else {
+            assert_eq!(old["reply"], answer, "{old}");
+            assert_eq!(
+                next["recent_references"]["people"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
 }
