@@ -56,6 +56,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
     requests::recover(db, false)?;
+    requests::items::recover(db, false)?;
     orders::retire_legacy(db)?;
     // With recovery disabled, manual review must remain reachable.
     db.execute(
@@ -68,7 +69,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE personal_turns SET status='interrupted', updated_ms=?,
             body=json_set(body,'$.reason','service_restarted')
-         WHERE status IN ('queued','generating')",
+         WHERE status IN ('queued','generating') AND body->>'resume_id' IS NULL",
         [now_ms()],
     )?;
     Ok(())
@@ -117,13 +118,15 @@ fn contacts(db: &Connection, req: &Value) -> Result<Value> {
         .filter(|c| c["address"]["id"] != "0" && c["address"]["id"] != secretary.address.id);
     contacts.extend(people.cloned());
     let mut counts=db.prepare("SELECT count(*) FILTER (WHERE seen_ms IS NULL AND status IN ('done','interrupted')),
-         count(*) FILTER (WHERE status='waiting'),count(*) FILTER (WHERE status IN ('queued','generating'))
-         FROM personal_turns WHERE identity=?")?;
+         count(*) FILTER (WHERE status='waiting') + (SELECT count(*) FROM chat_requests WHERE identity=?1
+             AND state IN ('item_pending','item_deferred') AND expires_ms>?2),
+         count(*) FILTER (WHERE status IN ('queued','generating'))
+         FROM personal_turns WHERE identity=?1 AND body->>'resume_id' IS NULL")?;
     let mut active =
         db.prepare("SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)")?;
     for c in &mut contacts {
         let (unread, pending, talking) =
-            counts.query_row([field(&c["address"], "identity")?], |r| {
+            counts.query_row(params![field(&c["address"], "identity")?, now_ms()], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
@@ -148,7 +151,7 @@ fn seen(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "to", "through"])?;
     let who = peer(db, req)?;
     let through = integer(req.get("through"), 1, i64::MAX, "invalid_cursor")?;
-    let n=db.execute("UPDATE personal_turns SET seen_ms=? WHERE identity=? AND seq<=? AND seen_ms IS NULL AND status IN ('done','interrupted')",
+    let n=db.execute("UPDATE personal_turns SET seen_ms=? WHERE identity=? AND seq<=? AND body->>'resume_id' IS NULL AND seen_ms IS NULL AND status IN ('done','interrupted')",
         params![now_ms(),who.address.identity,through])?;
     Ok(json!({"seen":n}))
 }
@@ -173,9 +176,12 @@ const SELECT: &str =
     "SELECT seq,request_id,status,body,created_ms,updated_ms,seen_ms,digest FROM personal_turns";
 
 fn receipt(db: &Connection, key: &str) -> Result<Value> {
-    db.query_row(&format!("{SELECT} WHERE request_id=?"), [key], row)
+    let mut t = db
+        .query_row(&format!("{SELECT} WHERE request_id=?"), [key], row)
         .optional()?
-        .ok_or_else(|| Error::NotFound("unknown_personal_turn".into()))
+        .ok_or_else(|| Error::NotFound("unknown_personal_turn".into()))?;
+    requests::items::hydrate(db, &mut t)?;
+    Ok(t)
 }
 
 fn list(db: &Connection, req: &Value) -> Result<Value> {
@@ -187,7 +193,7 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         None => i64::MAX,
     };
     let mut stmt = db.prepare(&format!(
-        "{SELECT} WHERE identity=? AND seq<? ORDER BY seq DESC LIMIT 26"
+        "{SELECT} WHERE identity=? AND seq<? AND body->>'resume_id' IS NULL ORDER BY seq DESC LIMIT 26"
     ))?;
     let mut turns = stmt
         .query_map(params![&contact.address.identity, before], row)?
@@ -318,7 +324,8 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         }
         // A result is a system receipt. An empty composer submission with
         // its public ID cannot serve as a replay of an old private answer.
-        if reply["result_event"].is_number()
+        if reply["resume_id"].is_string()
+            || reply["result_event"].is_number()
             || reply["text"] != req["text"]
             || reply["to"] != json!(current.address)
         {
@@ -950,7 +957,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
     let mut stmt = db.prepare(
         "SELECT request_id,status,body FROM personal_turns
          WHERE identity=? AND seq<? AND status IN ('done','interrupted')
-           AND body->>'result_event' IS NULL ORDER BY seq DESC LIMIT 24",
+           AND body->>'result_event' IS NULL AND body->>'resume_id' IS NULL ORDER BY seq DESC LIMIT 24",
     )?;
     let mut rows = stmt.query(params![
         turn["to"]["identity"].as_str(),
@@ -1150,7 +1157,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
         // thread. Explicit local notes and unsubmitted drafts cannot enter it.
-        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' AND body->>'result_event' IS NULL ORDER BY seq DESC LIMIT 12")?;
+        let mut stmt = db.prepare("SELECT body FROM personal_turns WHERE identity=? AND seq<? AND status='done' AND body->>'result_event' IS NULL AND body->>'resume_id' IS NULL ORDER BY seq DESC LIMIT 12")?;
         let mut rows = stmt.query(params![
             turn["to"]["identity"].as_str(),
             turn["seq"].as_i64()
@@ -1191,6 +1198,9 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
 fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
+    if req["action"] == "personal.interrupt" && turn["resume_id"].is_string() {
+        return invalid("unknown_personal_turn");
+    }
     if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {
         let id = field(&turn, "waiting")?;
         let request = requests::get(db, id)?;
@@ -1232,7 +1242,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         return reports::finish(db, &turn, req);
     }
     if let Some(id) = turn["waiting"].as_str() {
-        let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred'))",[id],|r|r.get(0))?;
+        let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred'))",[id],|r|r.get(0))?;
         if pending && turn["cancelling"] != true && current(db, &turn).is_ok() {
             db.execute(
                 "UPDATE personal_turns SET status='waiting',updated_ms=? WHERE request_id=?",
@@ -1249,7 +1259,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             }
             return Ok(waiting);
         }
-        db.execute("UPDATE chat_requests SET state='cancelled' WHERE id=? AND state IN ('pending','deferred')",[id])?;
+        db.execute("UPDATE chat_requests SET state='cancelled' WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred')",[id])?;
         reason = json!("inactive_chat_request");
     }
     if req["action"] == "personal.interrupt" || turn["cancelling"] == true {
@@ -1270,6 +1280,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         }
     }
     if req["recovery"] == true
+        && turn["resume_id"].is_null()
         && req["action"] == "personal.finish"
         && turn["status"] == "generating"
         && turn["progress"]["protocol"] == 1
@@ -1312,6 +1323,13 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             "UPDATE personal_turns SET status=?,body=json_remove(json_set(body,'$.answer',?,'$.reason',?),'$.observed_people','$.recent_references','$.reference_name_digests'),updated_ms=? WHERE request_id=?",
             params![status, answer, reason.as_str(), now_ms(), key],
         )?;
+    }
+    if let Some(parent) = turn["parent_turn"].as_str() {
+        let decision = field(&turn, "decision_id")?;
+        let result = json!({"request":decision,"answer":answer,"reason":reason});
+        db.execute("UPDATE personal_turns SET body=json_insert(json_insert(body,'$.followups',json('[]')),'$.followups[#]',json(?)),
+            updated_ms=?,seen_ms=NULL WHERE request_id=? AND identity=? AND body->>'session'=?",
+            params![result.to_string(),now_ms(),parent,field(&turn["to"],"identity")?,field(&turn,"session")?])?;
     }
     receipt(db, key)
 }
@@ -1395,11 +1413,15 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         }
         "personal.activity" => progress::activity(tx, req),
         "personal.dispatch" => recovery::dispatch(tx, req),
+        "personal.unsent" => requests::items::unsent(tx),
         "personal.reconcile" => recovery::tick(tx, now_ms()),
         "personal.finish" => finish(tx, req),
         "personal.receipt" => {
             models::check_fields(req, &["action", "request_id"])?;
             let mut item = receipt(tx, field(req, "request_id")?)?;
+            if item["resume_id"].is_string() {
+                return invalid("unknown_personal_turn");
+            }
             peer(tx, &item)?;
             reports::display(tx, &mut item)?;
             Ok(item)
@@ -1411,6 +1433,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     mod governance;
+    mod item_queue;
     use super::*;
     mod action_matrix;
     mod briefing_tests;

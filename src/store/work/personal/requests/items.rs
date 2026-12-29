@@ -1,0 +1,226 @@
+//! An item card belongs to the original human turn. A continuation is a
+//! queue entry for one decided leaf, never another authenticated instruction.
+use super::*;
+
+pub(super) fn parent(turn: &Value) -> Result<&str> {
+    field(
+        turn,
+        if turn["resume_id"].is_string() {
+            "parent_turn"
+        } else {
+            "request_id"
+        },
+    )
+}
+
+pub(super) fn ask(
+    call: &Call<'_>,
+    id: &str,
+    kind: &str,
+    resource: &Value,
+    mut details: Value,
+) -> Result<Value> {
+    let key = parent(call.turn)?;
+    let identity = field(&call.turn["to"], "identity")?;
+    // Take SQLite's writer lock before reading the active set. The old
+    // chat_one_request index deliberately only covers whole-turn waits.
+    if call.db.is_autocommit()
+        || call.db.execute(
+            "UPDATE personal_turns SET updated_ms=updated_ms WHERE request_id=? AND identity=?
+          AND body->>'session'=? AND status='generating' AND body->>'dispatch_protocol'=2
+          AND coalesce(body->>'cancelling',0)=0",
+            params![call.key(), identity, call.session()],
+        )? != 1
+    {
+        return conflict("personal_turn_inactive");
+    }
+    let root = call.turn["root_question_id"].as_str().unwrap_or(id);
+    let operation = details["operation_id"]
+        .as_str()
+        .or_else(|| call.turn["operation_id"].as_str());
+    if call.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=?1
+           AND state IN ('item_pending','item_deferred')
+           AND (body->>'root_question_id'=?2 OR body->>'operation_id'=?3))",
+        params![key, root, operation],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return conflict("item_request_pending");
+    }
+    if call.turn["resume_id"].is_string() && call.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND body->>'call_turn'=? AND body->>'root_question_id'=?)",
+        params![key,call.key(),root],|r|r.get::<_,bool>(0))? {
+        return conflict("resume_already_consumed");
+    }
+    details["operation_id"] = json!(operation);
+    details["root_question_id"] = json!(root);
+    details["dispatch_protocol"] = json!(2);
+    details["call_turn"] = json!(call.key());
+    let revision:i64=call.db.query_row(
+        "SELECT coalesce(max(revision),0)+1 FROM chat_requests WHERE turn=? AND body->>'root_question_id'=?",
+        params![key, root], |r|r.get(0))?;
+    let now = now_ms();
+    call.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+        VALUES(?,?,?,?,?,?,?,?,'item_pending',?,?,?)",
+        params![id,identity,call.session(),key,call.id,kind,revision,call.scope(resource),now,now+WAIT_MS,details.to_string()])?;
+    call.record(
+        &json!({"kind":kind}),
+        json!({"state":if kind=="question" {"needs_input"}else{"needs_review"},
+        "request":id,"revision":revision,"root_question_id":root}),
+    )
+}
+
+pub(super) fn check(db: &Connection, request: &Value, turn: &Value) -> Result<()> {
+    if turn["dispatch_protocol"] != 2
+        || !turn["resume_id"].is_null()
+        || turn["session"] != request["session"]
+        || turn["to"] != request["requester"]
+        || turn["cancelling"] == true
+        || request["audience"] != "human:0"
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_requests q JOIN chat_requests root
+            ON root.id=q.body->>'root_question_id' AND root.turn=q.turn
+            AND root.session=q.session AND root.identity=q.identity
+            WHERE q.id=? AND q.identity=? AND root.body->>'root_question_id'=root.id)",
+            params![field(request, "id")?, field(&turn["to"], "identity")?],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return conflict("chat_request_not_ready");
+    }
+    check_session(db, turn)
+}
+
+// Store only links and scheduling data. Read the original prompt and the
+// exact answer at consumption time. Never copy a sibling's decision.
+pub(super) fn enqueue(
+    db: &Connection,
+    request: &Value,
+    turn: &Value,
+    decision: &Value,
+    reply: &Value,
+    mut result: Value,
+) -> Result<Value> {
+    let key = field(request, "turn")?;
+    let id = field(request, "id")?;
+    let now = now_ms();
+    let resume_id = mint_random_hex(16)?;
+    let body = json!({"resume_id":resume_id,"decision_id":id,"parent_turn":key,
+        "root_question_id":request["root_question_id"],"operation_id":request["operation_id"],
+        "dispatch_protocol":2,"reply_protocol":1,"round":request["revision"],
+        "to":turn["to"],"session":turn["session"],"progress":progress::initial(now)});
+    result["resume_id"] = json!(resume_id);
+    if db.is_autocommit()
+        || db.execute(
+            "UPDATE chat_requests SET state='answered',decision=?,receipt=?
+          WHERE id=? AND turn=? AND revision=? AND expires_ms>? AND decision IS NULL
+          AND state IN ('item_pending','item_deferred')",
+            params![
+                decision.to_string(),
+                result.to_string(),
+                id,
+                key,
+                request["revision"].as_i64(),
+                now
+            ],
+        )? != 1
+    {
+        return conflict("inactive_chat_request");
+    }
+    let mut recorded = reply.clone();
+    recorded["call_id"] = request["call_id"].clone();
+    recorded["tool"] = request["tool"].clone();
+    if db.execute("UPDATE chat_calls SET result=? WHERE id=? AND session=? AND turn=? AND result->>'state'='needs_input'",
+        params![recorded.to_string(),field(request,"call_id")?,field(request,"session")?,field(request,"call_turn")?])?!=1{
+        return conflict("stale_chat_decision");
+    }
+    db.execute(
+        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
+        VALUES(?,?,?,'queued',?,?,?)",
+        params![
+            field(&turn["to"], "identity")?,
+            resume_id,
+            sha256_hex(&json!([key, id]).to_string()),
+            body.to_string(),
+            now,
+            now
+        ],
+    )?;
+    matters::sync_decision(db, request, "answer", reply)?;
+    result["resume"] = receipt(db, &resume_id)?;
+    Ok(result)
+}
+
+pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) -> Result<()> {
+    let Some(id) = t["resume_id"].as_str() else {
+        return Ok(());
+    };
+    if t["request_id"] != id {
+        return conflict("invalid_resume");
+    }
+    let (parent,answer)=db.query_row(
+        "SELECT p.body,c.result FROM personal_turns p
+         JOIN chat_requests q ON q.turn=p.request_id AND q.identity=p.identity AND q.session=p.body->>'session'
+         JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
+         WHERE p.request_id=? AND p.identity=? AND q.session=? AND q.id=? AND q.receipt->>'resume_id'=?
+           AND q.body->>'root_question_id'=? AND q.state='answered' AND q.decision->>'decision'='answer'
+           AND p.body->>'resume_id' IS NULL AND p.body->>'dispatch_protocol'=2
+           AND c.result->>'state'='answered'",
+         params![field(t,"parent_turn")?,field(&t["to"],"identity")?,field(t,"session")?,
+             field(t,"decision_id")?,id,field(t,"root_question_id")?],
+         |r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?))).optional()?
+         .ok_or_else(|| Error::Conflict("invalid_resume".into()))?;
+    for k in [
+        "model",
+        "manager",
+        "name",
+        "manager_epoch",
+        "leader_appointment",
+        "dispatch_role",
+        "business_reads",
+        "prompt",
+        "review_required",
+        "review_sources",
+        "project_refs",
+    ] {
+        if let Some(v) = parent.get(k) {
+            t[k] = v.clone();
+        }
+    }
+    t["continuation"] = answer;
+    t["source"] = json!("decision_resume");
+    Ok(())
+}
+
+pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> Result<()> {
+    // The persisted sent marker is written before the host can see a
+    // prompt. A reservation that never reached it can safely rejoin FIFO.
+    db.execute("UPDATE personal_turns SET status='queued',body=json_set(body,'$.progress.wake',?1)
+        WHERE body->>'resume_id'=request_id AND status IN ('queued','generating')
+          AND coalesce(body->>'cancelling',0)=0
+          AND ((status='queued' AND coalesce(body->>'starts',0)=0 AND body->>'$.progress.dispatch.phase' IS NULL)
+             OR (body->>'$.progress.dispatch.phase'='reserved' AND body->>'$.progress.dispatch.attempt'=body->>'starts'))
+          AND EXISTS(SELECT 1 FROM chat_requests q WHERE q.id=personal_turns.body->>'decision_id'
+           AND q.turn=personal_turns.body->>'parent_turn' AND q.identity=personal_turns.identity
+           AND q.state='answered' AND q.receipt->>'resume_id'=personal_turns.request_id)",[if arm {"turn"}else{"unsent"}])?;
+    db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
+        WHERE body->>'resume_id' IS NOT NULL AND status IN ('queued','generating')
+          AND (status='generating' OR body->>'$.progress.wake' IS NOT ?)",params![now_ms(),if arm {"turn"}else{"unsent"}])?;
+    Ok(())
+}
+
+pub(in crate::store::work::personal) fn unsent(db: &Connection) -> Result<Value> {
+    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY seq")?;
+    let keys = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut jobs = Vec::new();
+    for key in keys {
+        db.execute(
+            "UPDATE personal_turns SET body=json_remove(body,'$.progress.wake') WHERE request_id=?",
+            [&key],
+        )?;
+        jobs.push(receipt(db, &key)?);
+    }
+    Ok(json!(jobs))
+}

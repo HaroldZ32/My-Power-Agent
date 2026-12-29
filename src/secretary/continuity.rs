@@ -9,6 +9,20 @@ impl ControlPlaneHandle {
             json!({"action":"recover_turns","recovery":personal::recovery_enabled()}),
         )
         .await?;
+        // These are first sends committed by a human decision, even when
+        // automatic retries are disabled. A disabled host still cannot run.
+        if !personal::recovery_enabled()
+            && personal::enabled("MPA_PERSONAL_CHAT")
+            && personal::enabled("MPA_CHAT_TOOLS")
+            && !crate::orchestrator::is_host_mode_off_env()
+        {
+            let mut unsent = self
+                .secretary_store(json!({"action":"personal.unsent"}))
+                .await?;
+            for turn in unsent.as_array_mut().into_iter().flatten() {
+                self.start_personal(turn.take());
+            }
+        }
         Ok(())
     }
 
