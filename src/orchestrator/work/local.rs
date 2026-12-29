@@ -547,6 +547,11 @@ impl ControlPlaneHandle {
         } else {
             format!("{role} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
         };
+        let role = if job["order"]["dispatch_scope"].is_object() {
+            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation. With local_only use only local verification and the assigned local hub. Never create a delivery or export.")
+        } else {
+            role
+        };
         let spec = SessionSpec {
             session_id: run.into(),
             role: HostRole::Captain,

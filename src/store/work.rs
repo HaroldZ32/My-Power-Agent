@@ -1,6 +1,7 @@
 //! Durable work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub mod action;
 pub(super) mod address;
 mod admission;
 pub(super) mod availability;
@@ -9,11 +10,13 @@ pub(super) mod continuation;
 mod delivery;
 pub(super) mod direct;
 mod environment;
+mod execution_scope;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
 pub(super) mod interaction;
 mod liveness;
 mod meetings;
+pub(in crate::store) mod migration;
 mod models;
 pub(super) mod personal;
 mod planning;
@@ -141,6 +144,13 @@ pub enum WorkCommand {
     CheckResident {
         agent: String,
         project: String,
+    },
+    ResidentPublication {
+        published: bool,
+        project: String,
+        job: Box<Value>,
+        base: String,
+        commit: String,
     },
     ResidentScope {
         agent: String,
@@ -328,6 +338,8 @@ struct Order {
     commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_scope: Option<execution_scope::Bound>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     scope_request: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +383,10 @@ struct Order {
 impl Order {
     pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
+    }
+
+    fn resuming_scope(&self) -> bool {
+        self.scope_request["status"] == "approved" && self.scope_request["resumed"].is_null()
     }
 
     fn capture_report_version(&mut self) {
@@ -443,6 +459,10 @@ fn decode<T: serde::de::DeserializeOwned>(text: String) -> Result<T> {
     serde_json::from_str(&text).map_err(|_| Error::Request("invalid_work_record".into()))
 }
 
+fn mailbox_state(db: &Connection) -> Option<&Path> {
+    db.path().and_then(|p| Path::new(p).parent())
+}
+
 impl Board {
     pub(super) fn load(db: &Connection, project: &ProjectRecord) -> Result<Self> {
         let mut board: Self = db
@@ -455,9 +475,23 @@ impl Board {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if !board.enabled {
-            board.leader = project.leader_id.clone();
-            board.seats = project
+        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
+        board.hydrate_blockers(db, project, mailbox_state(db))?;
+        execution_scope::hydrate(db, project, &mut board)?;
+        Ok(board)
+    }
+
+    // The live board and the read-only upgrade preview share these checks.
+    // Their dispatch gates differ until the legacy intents have been migrated.
+    fn hydrate_blockers(
+        &mut self,
+        db: &Connection,
+        project: &ProjectRecord,
+        state: Option<&Path>,
+    ) -> Result<()> {
+        if !self.enabled {
+            self.leader = project.leader_id.clone();
+            self.seats = project
                 .members
                 .iter()
                 .map(|m| {
@@ -468,11 +502,9 @@ impl Board {
                 })
                 .collect();
         }
-        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
-        board.hydrate_runtimes(db, &project.name)?;
-        board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
-        Self::verify_stored_owners(db, std::iter::once(&mut board))?;
-        Ok(board)
+        self.hydrate_runtimes(db, &project.name, state)?;
+        self.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Self::verify_stored_owners(db, std::iter::once(self))
     }
 
     // Derived blockers are deliberately absent from the serialized board.
@@ -567,6 +599,13 @@ impl Board {
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
         self.blockers_for_status(o, &project.status)
+    }
+    // The on-demand scheduler can compose dependencies itself. A resident
+    // inbox still requires a ready snapshot, and every other lock still wins.
+    fn dispatch_blocker(&self, o: &Order, project: &ProjectRecord) -> Option<String> {
+        self.blockers(o, project)
+            .into_iter()
+            .find(|reason| !self.enabled || reason != "requires_integration")
     }
     fn blockers_for_status(&self, o: &Order, status: &str) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
@@ -948,7 +987,14 @@ impl Board {
         let root = parent
             .as_deref()
             .and_then(|id| self.orders.iter().find(|o| o.id == id));
+        if r.get("write_scope").is_some() || r.get("dispatch_scope").is_some() {
+            return invalid("invalid_work_scope_fields");
+        }
         let mut write_paths = runs::grants(r, root)?;
+        if let Some(parent) = root {
+            execution_scope::check_plan(parent, &write_paths)?;
+        }
+        let dispatch_scope = root.and_then(|parent| parent.dispatch_scope.clone());
         let (planning, read_only) = planning::validate_create(r, root, &write_paths)?;
         let bound_to_policy = root.map_or_else(
             || {
@@ -1036,6 +1082,7 @@ impl Board {
             result: None,
             commit: None,
             write_paths,
+            dispatch_scope,
             scope_request: Value::Null,
             snapshot_id: None,
             snapshot_base: None,
@@ -1300,6 +1347,14 @@ impl Board {
         if op == "create" {
             if let Some(pid) = r["parent"].as_str() {
                 let parent = &self.orders[self.index(pid)?];
+                if parent.dispatch_scope.is_some() {
+                    if r["parent_version"] != parent.version {
+                        return conflict("stale_parent_version");
+                    }
+                    if r.get("verify_order").is_none() {
+                        execution_scope::check_owner(parent, field(r, "owner")?)?;
+                    }
+                }
                 if !self.blockers(parent, p).is_empty() {
                     return conflict("work_order_locked");
                 }
@@ -1386,6 +1441,18 @@ impl Board {
         if op == "start" && owner && o.state == "READY" && !self.blockers(o, p).is_empty() {
             return conflict("work_order_locked");
         }
+        if op == "submit"
+            && o.dispatch_scope.is_some()
+            && o.parent.is_none()
+            && !o.read_only
+            && !self.orders.iter().any(|child| {
+                child.parent.as_deref() == Some(id)
+                    && child.state == "ACCEPTED"
+                    && !child.write_paths.is_empty()
+            })
+        {
+            return conflict("implementation_delivery_required");
+        }
         if matches!(op, "submit" | "cancel")
             && self.orders.iter().any(|c| {
                 c.parent.as_deref() == Some(id)
@@ -1396,6 +1463,7 @@ impl Board {
         }
         if op == "reassign" && manager && o.parent.is_some() {
             let new_owner = field(r, "owner")?;
+            execution_scope::check_owner(o, new_owner)?;
             if !self.seats.contains_key(new_owner) || self.leader(new_owner) {
                 return invalid("invalid_member");
             }
@@ -2098,6 +2166,21 @@ impl Store {
         }
         let before = b.resident_targets(&p);
         let mut attempt = None;
+        if action == "create" && !b.enabled && actor != "0" {
+            if let Some(id) = req["parent"].as_str() {
+                let parent = &b.orders[b.index(id)?];
+                if parent.dispatch_scope.is_some() {
+                    if parent.state != "RUNNING"
+                        || !parent.owned_by(actor)
+                        || !b.leader(actor)
+                        || b.dispatch.reason(parent).is_some()
+                    {
+                        return conflict("stale_order_attempt");
+                    }
+                    resident::verify(tx, &p, actor, parent, req)?;
+                }
+            }
+        }
         if action == "start" {
             let o = &b.orders[b.index(field(req, "id")?)?];
             attempt = Some(resident::claim(tx, &p, &b, actor, o)?);
@@ -2105,6 +2188,11 @@ impl Store {
             let id = field(req, "id")?;
             let o = &b.orders[b.index(id)?];
             resident::verify(tx, &p, actor, o, req)?;
+            if o.dispatch_scope.is_some()
+                && (b.dispatch.reason(o).is_some() || !b.blockers(o, &p).is_empty())
+            {
+                return conflict("work_order_locked");
+            }
             if !b.dispatch.permits(o) {
                 return conflict("write_permission_changed");
             }
@@ -2164,6 +2252,16 @@ impl Store {
         } else {
             b.apply(&p, actor, req)?
         };
+        if matches!(action, "plan" | "start") && actor != "0" && !b.enabled {
+            let order = &b.orders[b.index(field(req, "id")?)?];
+            result["order_version"] = json!(order.version);
+            result["write_paths"] = if action == "plan" || order.parent.is_some() {
+                json!(order.write_paths)
+            } else {
+                json!([])
+            };
+            result["dispatch_scope"] = json!(order.dispatch_scope);
+        }
         if let Some(id) = attempt {
             result["attempt"] = json!(id);
         }
@@ -2272,8 +2370,7 @@ impl Store {
                     {
                         continue;
                     }
-                    let blockers = board.blockers(o, &p);
-                    if !blockers.is_empty() && blockers != ["requires_integration"] {
+                    if board.dispatch_blocker(o, &p).is_some() {
                         continue;
                     }
                     if tx.query_row(
@@ -2349,8 +2446,7 @@ impl Store {
             return Ok(changed(&p.name, job));
         }
         let run = mint_random_hex(16)?;
-        let resuming = b.orders[idx].scope_request["status"] == "approved"
-            && b.orders[idx].scope_request["resumed"].is_null();
+        let resuming = b.orders[idx].resuming_scope();
         if resuming && !scope::current(&tx, &p, &b, &b.orders[idx])? {
             let o = &mut b.orders[idx];
             o.state = "WAITING".into();
@@ -2690,6 +2786,18 @@ impl Store {
             }
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
+                Ok(ControlOutcome::plain(json!({})))
+            }
+            WorkCommand::ResidentPublication {
+                project,
+                job,
+                base,
+                commit,
+                published,
+            } => {
+                let tx = self.db.transaction()?;
+                resident::publication(&tx, &project, &job, &base, &commit, published)?;
+                tx.commit()?;
                 Ok(ControlOutcome::plain(json!({})))
             }
             WorkCommand::ResidentScope { agent, project } => Ok(ControlOutcome::plain(
@@ -3035,6 +3143,10 @@ impl Board {
                 }
                 if op == "create" {
                     a["parent"] = json!(id);
+                    // A managed batch is already bound to this running parent.
+                    if a.get("parent_version").is_none() {
+                        a["parent_version"] = json!(self.orders[self.index(id)?].version);
+                    }
                     if let Some(deps) = a.get_mut("depends_on").and_then(Value::as_array_mut) {
                         for dep in deps {
                             if let Some(resolved) = dep.as_str().and_then(|k| refs.get(k)) {

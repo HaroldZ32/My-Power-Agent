@@ -1,7 +1,8 @@
 //! Validate the whole proposed Git history against a pinned input both before
 //! publishing and at delivery. The hub fetch names the exact inspected object.
 use super::*;
-use crate::snapshot::{includes, writable_path};
+use crate::snapshot::writable_path;
+use crate::store::action::EffectiveScope;
 
 // A failed publication can leave local commits behind. The next run
 // must check those commits too, even when its own diff would be empty.
@@ -30,7 +31,7 @@ pub(super) async fn checkpoint(job: &Value, repo: &Path, base: &str) -> Result<S
     Ok(head)
 }
 
-fn grants(job: &Value) -> Result<Vec<String>, String> {
+fn grants(job: &Value) -> Result<EffectiveScope, String> {
     let paths: Vec<String> = serde_json::from_value(
         job["order"]
             .get("write_paths")
@@ -41,11 +42,16 @@ fn grants(job: &Value) -> Result<Vec<String>, String> {
     if paths.is_empty() {
         return Err("read_only_assignment".into());
     }
-    Ok(paths)
-}
-
-fn allowed(paths: &[String], name: &str) -> bool {
-    name != "." && writable_path(name) && includes(paths, name)
+    let exclude: Vec<String> = match job["order"].get("dispatch_scope") {
+        Some(scope) => {
+            serde_json::from_value(scope["exclude"].clone()).map_err(|_| "invalid_write_paths")?
+        }
+        None => vec![],
+    };
+    Ok(EffectiveScope {
+        allow: paths,
+        exclude,
+    })
 }
 
 const LIMIT: usize = 2 * 1024 * 1024;
@@ -70,7 +76,7 @@ fn raw(bytes: &[u8]) -> Result<Vec<Change>, String> {
         };
         let path = std::str::from_utf8(entries.next().ok_or("invalid_work_files")?)
             .map_err(|_| "invalid_work_files")?;
-        if !before.starts_with(':')
+        if !matches!(*before, ":100644" | ":100755" | ":000000")
             || !candidate::oid(object)
             || !matches!(*mode, "100644" | "100755" | "000000")
             || !writable_path(path)
@@ -146,11 +152,11 @@ impl Inputs {
         Ok(inputs)
     }
 
-    fn own(&self, file: &Change, paths: &[String]) -> Result<bool, String> {
+    fn own(&self, file: &Change, paths: &EffectiveScope) -> Result<bool, String> {
         if self.files.contains(file) {
             return Ok(false);
         }
-        if !allowed(paths, &file.path) {
+        if !paths.allows(&file.path) {
             return Err("outside_write_paths".into());
         }
         Ok(true)
@@ -162,7 +168,7 @@ async fn verify(
     repo: &Path,
     base: &str,
     commit: &str,
-    paths: &[String],
+    paths: &EffectiveScope,
 ) -> Result<Value, String> {
     if !candidate::oid(base) || !candidate::oid(commit) {
         return Err("missing_work_baseline".into());
@@ -187,24 +193,17 @@ async fn verify(
         if merges {
             args.extend(["--merges", "--diff-merges=first-parent", "--raw"])
         } else {
-            args.extend(["--no-merges", "--name-only"])
+            args.extend(["--no-merges", "--raw"])
         }
         args.push(&range);
         args.extend(inputs.excluded.iter().map(String::as_str));
         args.push("--");
         let history = candidate::git(repo, &args, LIMIT).await?;
-        if merges {
-            for file in raw(&history)? {
+        for file in raw(&history)? {
+            if merges {
                 inputs.own(&file, paths)?;
-            }
-        } else {
-            for entry in history.split(|b| *b == 0).filter(|v| !v.is_empty()) {
-                if !allowed(
-                    paths,
-                    std::str::from_utf8(entry).map_err(|_| "invalid_work_files")?,
-                ) {
-                    return Err("outside_write_paths".into());
-                }
+            } else if !paths.allows(&file.path) {
+                return Err("outside_write_paths".into());
             }
         }
     }
@@ -222,8 +221,11 @@ pub(super) async fn resident_head(
     workspace: &Path,
     hub: &Path,
     branch: &str,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let paths = grants(job)?;
+    if job.get("branch").is_some_and(|assigned| assigned != branch) {
+        return Err("order_branch_only".into());
+    }
     let base = trusted(hub, branch)?;
     let repo = workspace.join(".git");
     let assigned = format!("refs/heads/{branch}");
@@ -233,7 +235,7 @@ pub(super) async fn resident_head(
     }
     let sha = branch_head(&repo, &assigned).await?;
     verify(job, &repo, &base, &sha, &paths).await?;
-    Ok(sha)
+    Ok((base, sha))
 }
 
 async fn branch_head(repo: &Path, reference: &str) -> Result<String, String> {
@@ -260,7 +262,7 @@ pub(super) async fn push(
     let sha = if let Some(files) = req.get("paths") {
         if files.as_array().is_none_or(|a| {
             a.iter()
-                .any(|f| !f.as_str().is_some_and(|s| allowed(&paths, s)))
+                .any(|f| !f.as_str().is_some_and(|s| paths.allows(s)))
         }) {
             return Err("outside_write_paths".into());
         }

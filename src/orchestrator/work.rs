@@ -75,7 +75,7 @@ impl ControlPlaneHandle {
             .as_str()
             .ok_or("read_only_assignment")?
             .to_owned();
-        let head = scope::resident_head(&job, workspace, hub, branch).await?;
+        let (base, head) = scope::resident_head(&job, workspace, hub, branch).await?;
         let current = self
             .work(W::ResidentScope {
                 agent: owner,
@@ -86,7 +86,28 @@ impl ControlPlaneHandle {
         if current != job {
             return Err("stale_order_attempt".into());
         }
+        let checkpoint = |published| W::ResidentPublication {
+            project: project.into(),
+            job: Box::new(job.clone()),
+            base: base.clone(),
+            commit: head.clone(),
+            published,
+        };
+        let bound = job["order"]["dispatch_scope"].is_object();
+        if bound {
+            self.work(checkpoint(false))
+                .await
+                .map_err(|e| e.code().to_owned())?;
+        }
+        if scope::trusted(hub, branch)? != base {
+            return Err("work_baseline_changed".into());
+        }
         publish_work_branch(workspace, hub, branch, Some(&head)).await?;
+        if bound {
+            self.work(checkpoint(true))
+                .await
+                .map_err(|e| e.code().to_owned())?;
+        }
         Ok(GitSyncResult {
             action: "push".into(),
             branch: Some(branch.into()),

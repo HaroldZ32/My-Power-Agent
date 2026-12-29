@@ -48,6 +48,7 @@ pub(super) fn request(
     if paths.is_empty() || paths.iter().all(|path| includes(&o.write_paths, path)) {
         return invalid("scope_already_available");
     }
+    execution_scope::check_plan(root, &paths)?;
     let needs_user = runs::validate_grants(&paths, Some(root)).is_err();
     let reason = field(reply, "reason")?;
     let uid = knowledge::uid(db, &p.name)?;
@@ -168,6 +169,7 @@ pub(in crate::store::work) fn decide(
             return conflict("scope_baseline_changed");
         }
         let paths = runs::grants(prompt, None)?;
+        execution_scope::check_plan(root, &paths)?;
         if runs::validate_grants(&paths, Some(root)).is_err() {
             if !user || req["extend_goal"] != true {
                 return conflict("scope_requires_goal_approval");

@@ -178,6 +178,9 @@ pub(super) fn claim(
     };
     let mut claim = json!({"uid":uid,"order_id":o.id,"order_version":o.version,"revision":revision,
         "input":input,"base":base,"baseline":baseline,"dependencies":dependencies,"write_paths":writes});
+    if let Some(scope) = &o.dispatch_scope {
+        claim["dispatch_scope"] = json!(scope);
+    }
     if o.parent.is_none() {
         claim["reviews"] = composition::reviews(b, o);
     }
