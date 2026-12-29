@@ -58,8 +58,17 @@ fn frozen(call: &Call<'_>, name: &str, uid: &str) -> Result<(String, Vec<FrozenI
         let id = origin.record(call.db)?;
         let mut list = dependencies::items(call.db, &id)?;
         if list.is_empty() {
-            list = items::identify(call, name, uid)?;
-            dependencies::pin(call.db, call.turn, &mut list)?;
+            // The preview may have removed another project's question
+            // from its working copy. Seal against the full authenticated
+            // source, preserving every boundary for replay and recovery.
+            let original = receipt(call.db, call.key())?;
+            let initial = Call {
+                turn: &original,
+                id: call.id.clone(),
+                ..*call
+            };
+            list = items::identify(&initial, name, uid)?;
+            dependencies::pin(call.db, &original, &mut list)?;
             for i in &list {
                 Item {
                     uid: &i.uid,
@@ -94,31 +103,56 @@ fn recorded(call: &Call<'_>) -> Result<Option<String>> {
         .optional()?)
 }
 
+pub(super) enum Scope {
+    Original,
+    Selected(Value),
+    Conversation,
+}
+
+fn apply_scope(turn: &mut Value, item: &FrozenItem, multiple: bool) -> Result<()> {
+    if let Some(instruction) =
+        items::instruction(turn, item)?.filter(|_| !turn["remaining_scope"].is_array())
+    {
+        turn["turn_intent"] =
+            intent::classify_utterance(&instruction).to_json(&instruction, "local_human_composer");
+        turn["prompt"] = json!(instruction);
+    } else if !multiple {
+        return Ok(());
+    }
+    turn["dispatch_constraints"] = item.constraints.clone();
+    turn["dispatch_evidence"] = json!(prompt_text(&item.evidence)?);
+    Ok(())
+}
+
 /// Check the same per-item restrictions at preview, launch and commit.
 /// Before the first review this is a read-only projection. Only an accepted
 /// plan can seal the source. Never accept the model's copy of a restriction.
-pub(super) fn scoped_turn(
-    call: &Call<'_>,
-    target: Option<&(String, String)>,
-) -> Result<Option<Value>> {
+pub(super) fn scoped_turn(call: &Call<'_>, target: Option<&(String, String)>) -> Result<Scope> {
     let Some((name, uid)) = target.filter(|_| create(call)) else {
-        return Ok(None);
+        return Ok(Scope::Original);
     };
     let items = if let Some(id) = recorded(call)? {
         dispatch::items(call.db, &id)?
     } else {
         items::identify(call, name, uid)?
     };
-    if items.len() < 2 {
-        return Ok(None);
+    if items.is_empty()
+        || (!items.iter().any(|item| item.uid == *uid)
+            && items
+                .iter()
+                .any(|item| item.constraints["conversation_clauses"].is_array()))
+    {
+        return Ok(Scope::Conversation);
+    }
+    if items.len() == 1 && items[0].constraints["conversation_clauses"].is_null() {
+        return Ok(Scope::Original);
     }
     let Some(selected) = select(&items, uid, call.args)? else {
-        return Ok(None);
+        return Ok(Scope::Original);
     };
     let mut turn = call.turn.clone();
-    turn["dispatch_constraints"] = selected.constraints.clone();
-    turn["dispatch_evidence"] = json!(prompt_text(&selected.evidence)?);
-    Ok(Some(turn))
+    apply_scope(&mut turn, selected, items.len() > 1)?;
+    Ok(Scope::Selected(turn))
 }
 
 pub(super) fn constrain(db: &Connection, turn: &mut Value, effect: &Value) -> Result<()> {
@@ -133,11 +167,7 @@ pub(super) fn constrain(db: &Connection, turn: &mut Value, effect: &Value) -> Re
         .iter()
         .find(|part| part.uid == item.uid && part.slot == item.slot)
         .ok_or_else(|| Error::Conflict("invalid_dispatch_item".into()))?;
-    if list.len() > 1 {
-        turn["dispatch_constraints"] = selected.constraints.clone();
-        turn["dispatch_evidence"] = json!(prompt_text(&selected.evidence)?);
-    }
-    Ok(())
+    apply_scope(turn, selected, list.len() > 1)
 }
 
 fn details(item: &FrozenItem) -> Result<String> {

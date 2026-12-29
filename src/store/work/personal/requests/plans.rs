@@ -840,7 +840,17 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
     } else {
         call
     };
-    let scoped = delegation::scoped_turn(call, resolved_topic.as_ref())?;
+    let scoped = match delegation::scoped_turn(call, resolved_topic.as_ref())? {
+        delegation::Scope::Original => None,
+        delegation::Scope::Selected(turn) => Some(turn),
+        delegation::Scope::Conversation => {
+            return record_intent_block(
+                call,
+                resolved_topic,
+                intent::TurnDisposition::DiscussionOnly,
+            )
+        }
+    };
     let with_constraints;
     let call = if let Some(turn) = &scoped {
         with_constraints = Call {

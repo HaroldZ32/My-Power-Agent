@@ -3,6 +3,8 @@
 use super::*;
 use crate::store::work::director::authority::direct_to_leader;
 mod timing;
+mod topics;
+pub(super) use topics::instruction;
 
 fn any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|s| text.contains(s))
@@ -360,7 +362,7 @@ fn clauses(original: &str) -> Vec<(usize, &str)> {
             {
                 continue;
             }
-        } else if !matches!(ch, '；' | ';' | '。' | '！' | '!' | '\n') {
+        } else if !matches!(ch, '；' | ';' | '。' | '！' | '!' | '？' | '?' | '\n') {
             continue;
         }
         result.push((start, &original[start..end]));
@@ -785,13 +787,16 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
     let distributive = separate(&lower);
     let segments = clauses(original);
     let mut named = Vec::new();
+    let mut topics = topics::Topics::default();
+    let full = prompt.to_lowercase();
     let mut stmt = call
         .db
         .prepare("SELECT project,uid FROM project_instances")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let project: String = row.get(0)?;
-        if !manager::named_project(call.db, call.turn, &project)? {
+        let addressed = manager::named_project(call.db, call.turn, &project)?;
+        if !addressed && !intent::contains_target_token(&full, &project) {
             continue;
         }
         let picked = chosen(call.db, call.turn, &project)?
@@ -803,15 +808,25 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
             let fragment = json!({"prompt":plain,"source":call.turn["source"]});
             let visible = intent::split_quoted_spans(&plain).0.to_lowercase();
             let part = visible.trim_start();
+            let alias = picked
+                .as_deref()
+                .filter(|abbr| manager::qualified(&fragment, abbr));
+            let mentioned = alias.is_some()
+                || (addressed && manager::named_project(call.db, &fragment, &project)?);
+            if !mentioned && !intent::contains_target_token(&plain.to_lowercase(), &project) {
+                continue;
+            }
             // A neighboring English sentence can describe another project
             // without asking its team to do anything. Require its own action.
             let sentence = original[..start].ends_with('.')
                 || (clause.ends_with('.') && start + clause.len() < original.trim_end().len());
-            if sentence
-                && !distributive
-                && part.starts_with(|c: char| c.is_ascii_alphabetic())
-                && !intent::addressed_goal(&fragment, &project)
+            if intent::conversation_only(&fragment, &project)
+                || (sentence
+                    && !distributive
+                    && part.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && !intent::addressed_goal(&fragment, &project))
             {
+                topics.note(&project, start, clause);
                 continue;
             }
             // A repeated target is an additional item only under an explicit
@@ -832,13 +847,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
                 ]
                 .iter()
                 .any(|word| part.starts_with(word));
-            let alias = picked
-                .as_deref()
-                .filter(|abbr| manager::qualified(&fragment, abbr));
-            if (!seen || repeated)
-                && !reference(part)
-                && (alias.is_some() || manager::named_project(call.db, &fragment, &project)?)
-            {
+            if mentioned && (!seen || repeated) && !reference(part) {
                 let offset = visible
                     .find(&project.to_lowercase())
                     .or_else(|| alias.and_then(|abbr| visible.find(abbr)))
@@ -867,6 +876,9 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
         named.retain(|(_, n)| n.uid == uid);
     }
     if named.is_empty() {
+        if !topics.is_empty() {
+            return Ok(Vec::new());
+        }
         named.push((
             0,
             Named {
@@ -881,7 +893,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
         item.start = 0;
     }
     let projects = named.into_iter().map(|(_, p)| p).collect::<Vec<_>>();
-    parts(original, &projects)
+    topics.items(original, &projects)
 }
 
 #[cfg(test)]
