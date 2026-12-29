@@ -11,7 +11,7 @@ pub(super) fn preview(db: &Connection, t: &Value, spec: &Value) -> Result<Value>
     }
     let (_, command) = action::decode_order(spec, entry(t)?)?;
     let uid = field(spec, "project_ref")?;
-    let (grant, _) = project_grant(db, t, uid, spec["assignee_ref"].as_str())?;
+    let (grant, live) = project_grant(db, t, uid, spec["assignee_ref"].as_str())?;
     let name = field(&grant, "project")?;
     let p = Store::query_project(db, name)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -50,20 +50,26 @@ pub(super) fn preview(db: &Connection, t: &Value, spec: &Value) -> Result<Value>
             ..
         } => {
             let inbound: Vec<String> = decode(grant["inbound"].to_string())?;
-            if write_scope
-                .allow
-                .iter()
-                .any(|path| !crate::snapshot::includes(&inbound, path))
-            {
+            let current: Vec<String> = decode(live["inbound"].to_string())?;
+            if write_scope.allow.iter().any(|path| {
+                !crate::snapshot::includes(&inbound, path)
+                    || !crate::snapshot::includes(&current, path)
+            }) {
                 return conflict("outside_dispatch_write_scope");
             }
             json!({"action":"create","parent":parent,"parent_version":parent_version,
                 "owner":member["agent"],"scope":scope,"outcome":outcome,"acceptance":acceptance,"write_paths":write_scope.allow})
         }
     };
+    let before_priority = b.priority;
+    let observed_position = order["id"]
+        .as_str()
+        .map(|id| b.index(id))
+        .transpose()?
+        .map(|i| i + 1);
     b.apply(&p, "0", &input)?;
     Ok(
-        json!({"kind":"order","action":spec["action"],"order":order,"input":input,"assignee":member,
+        json!({"kind":"order","dispatch_protocol":2,"prior_priority":before_priority,"prior_position":observed_position,"action":spec["action"],"order":order,"input":input,"assignee":member,
         "target":{"project":name,"instance":uid,"version":b.version,"leader":grant["leader"],
         "appointment":grant["appointment"],"grant":grant["manager_version"]}}),
     )
