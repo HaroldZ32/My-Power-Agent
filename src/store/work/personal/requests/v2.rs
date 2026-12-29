@@ -429,6 +429,7 @@ fn strengthen(mut prior: Create, mut next: Create) -> Result<Create> {
     }
     next.require_independent |= prior.require_independent;
     next.reserve_decision |= prior.reserve_decision;
+    next.no_reply |= prior.no_reply;
     if prior.meeting_when != action::MeetingWhen::None {
         if next.meeting_when != action::MeetingWhen::None && prior.meeting_when != next.meeting_when
         {
@@ -457,6 +458,47 @@ fn strengthen(mut prior: Create, mut next: Create) -> Result<Create> {
         next.write_scope.exclude.dedup();
     }
     Ok(next)
+}
+
+fn decode_goal_for_turn(
+    db: &Connection,
+    t: &Value,
+    source: &str,
+    args: &Value,
+) -> Result<action::Goal> {
+    let technical = t["dispatch_role"] == "leader";
+    let Some(op) = t["operation_id"].as_str() else {
+        return action::decode_goal(args, entry(t)?, technical);
+    };
+    let (item,raw,call) = db.query_row(
+        "SELECT m.item,q.body->'create',m.call_id FROM dispatch_call_items m
+         JOIN chat_requests q ON q.body->>'operation_id'=m.operation_id
+         JOIN dispatch_sources s ON s.id=m.source_id AND s.request=q.turn AND s.session=q.session AND s.audience=q.identity
+         WHERE m.operation_id=?1 AND m.source_id=?2 AND m.op_kind='root' AND m.protocol=2
+           AND q.id=?3 AND q.state='answered' AND q.receipt->>'resume_id'=?4
+           AND q.body->>'root_question_id'=?5 AND q.body->'create' IS NOT NULL",
+        params![op,source,field(t,"resume_decision_id")?,field(t,"resume_id")?,field(t,"root_question_id")?],
+        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?
+        .ok_or_else(||Error::Conflict("missing_dispatch_constraints".into()))?;
+    let saved: Create = decode(raw)?;
+    if saved.item != item {
+        return conflict("dispatch_item_changed");
+    }
+    for dep in &saved.after {
+        if let action::After::Item { item: sibling, .. } = dep {
+            if *sibling == item || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM dispatch_call_items WHERE source_id=? AND protocol=2 AND op_kind='root' AND call_id=? AND item=?)",
+                params![source,call,sibling], |r|r.get::<_,bool>(0))? {
+                return conflict("unknown_dispatch_item");
+            }
+        }
+    }
+    Ok(action::Goal::Create(vec![action::decode_answer(
+        args,
+        entry(t)?,
+        technical,
+        &saved,
+    )?]))
 }
 
 fn register(
@@ -586,7 +628,6 @@ pub(in crate::store::work) fn tool_tx(
         }
         return direct::propose(tx, &call, &origin);
     }
-    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let call = Call {
         db: tx,
         turn: &t,
@@ -595,6 +636,7 @@ pub(in crate::store::work) fn tool_tx(
         id: mint_random_hex(16)?,
     };
     let source = source(tx, &origin)?;
+    let goal = decode_goal_for_turn(tx, &t, &source, args)?;
     let specs = match goal {
         action::Goal::Create(items) => items,
         action::Goal::Existing(spec) => return existing::propose(&call, &source, &spec),
