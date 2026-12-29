@@ -25,7 +25,12 @@ fn rule(before: &str, after: &str) -> Option<Rule> {
             "writ", "touch", "updat", "path", "file",
         ],
     );
+    // A free-standing prohibition differs from the distributive “分别”.
+    let stop = before
+        .match_indices('别')
+        .any(|(pos, _)| !before[..pos].ends_with('分'));
     if any(before, &["排除", "except", "excluding", "exclude "])
+        || stop && writes
         || (writes
             && any(
                 before,
@@ -34,7 +39,6 @@ fn rule(before: &str, after: &str) -> Option<Rule> {
                     "不许",
                     "不得",
                     "禁止",
-                    "别",
                     "勿",
                     "不改",
                     "不动",
@@ -112,11 +116,29 @@ fn connector(raw: &str) -> bool {
     matches!(gap, "" | "和" | "与" | "及" | "以及" | "and" | "&")
 }
 
+fn quoted_name(raw: &str, start: usize) -> Option<&str> {
+    let mut prefix = raw[..start].chars().rev();
+    let closing = match prefix.next()? {
+        '“' => '”',
+        '‘' => '’',
+        '「' => '」',
+        '『' => '』',
+        '\'' if prefix.next().is_some_and(char::is_alphabetic) => return None,
+        mark @ ('\'' | '"' | '\x60') => mark,
+        _ => return None,
+    };
+    Some(raw[start..].split_once(closing)?.0)
+}
+
 // A preamble can limit several projects. Never forward a quoted instruction
 // or an example as a common clause. A literal quoted path can be shared.
 pub(super) fn shared_limit(raw: &str, quoted: &[String]) -> bool {
     quoted.iter().all(|path| {
-        !path.chars().any(char::is_whitespace) && path_like(path, None) && writable_path(path)
+        path.split('/')
+            .next()
+            .is_some_and(|root| !root.chars().any(char::is_whitespace))
+            && path_like(path, None)
+            && writable_path(path)
     }) && !matches!(resolve([raw], None, &[]), Ok(None))
 }
 
@@ -140,8 +162,14 @@ impl Limits {
         for part in raw.split_inclusive(|c| !path_char(c)) {
             let index = offset;
             offset += part.len();
+            if index < end {
+                continue;
+            }
             let token = part.trim_end_matches(|c| !path_char(c));
-            let token = token.strip_suffix('.').unwrap_or(token);
+            // Quotes bind a complete filename. Never authorize the first
+            // word as a directory if the actual path contains whitespace.
+            let token =
+                quoted_name(raw, index).unwrap_or_else(|| token.strip_suffix('.').unwrap_or(token));
             if token.is_empty() {
                 continue;
             }
@@ -165,7 +193,7 @@ impl Limits {
                 }
                 continue;
             }
-            if previous.is_some() && matches!(before.trim(), "or" | "或" | "或者") {
+            if previous.is_some() && matches!(before.trim(), "" | "or" | "或" | "或者") {
                 return Err(UNCLEAR);
             }
             let current = rule(before, after).or_else(|| previous.filter(|_| connector(before)));
