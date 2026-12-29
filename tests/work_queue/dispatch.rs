@@ -1419,6 +1419,43 @@ fn v25_history_requires_checked_receipts_and_never_clears_other_locks() {
 }
 
 #[test]
+fn v03_direct_request_ids_are_scoped_to_the_project_instance() {
+    let (f, mut s) = setup();
+    project(&mut s, "b", "2");
+    let request = |s: &mut Store, p: &str| {
+        let view = user(s, p, json!({"action":"list"}));
+        json!({"action":"create","dispatch_protocol":view["dispatch_protocol"],
+            "expected_instance":view["instance"],"version":view["version"],
+            "request_id":"task-1","outcome":"Check the parser"})
+    };
+    let a = request(&mut s, "a");
+    let b = request(&mut s, "b");
+    let first = user(&mut s, "a", a.clone());
+    let second = user(&mut s, "b", b.clone());
+    assert_eq!(user(&mut s, "a", a.clone()), first);
+    assert_eq!(user(&mut s, "b", b), second);
+    let mut changed = a.clone();
+    changed["outcome"] = json!("Change the parser");
+    assert_eq!(call(&mut s, changed).unwrap_err(), "request_id_conflict");
+    assert_eq!(
+        count(&f, "SELECT count(DISTINCT source) FROM order_dispatch"),
+        2
+    );
+
+    s.execute_control(ControlCommand::DeleteProject {
+        project_name: "a".into(),
+        force: true,
+    })
+    .unwrap();
+    project(&mut s, "a", "1");
+    assert_eq!(call(&mut s, a).unwrap_err(), "stale_project_instance");
+    let fresh = request(&mut s, "a");
+    let created = user(&mut s, "a", fresh.clone());
+    assert_eq!(user(&mut s, "a", fresh), created);
+    assert_eq!(count(&f, "SELECT count(*) FROM dispatch_sources"), 3);
+}
+
+#[test]
 fn v26_negotiated_dispatch_is_atomic_and_older_queue_requests_never_mean_execute() {
     let (f, mut s) = setup();
     let legacy = write(&mut s, "a", goal());
@@ -1436,6 +1473,12 @@ fn v26_negotiated_dispatch_is_atomic_and_older_queue_requests_never_mean_execute
             "unsupported_dispatch_protocol_upgrade_client",
         ),
         ("expected_instance", Value::Null, "stale_project_instance"),
+        (
+            "request_id",
+            json!("internal:direct:fake:1"),
+            "reserved_request_id",
+        ),
+        ("request_id", json!("   "), "invalid_dispatch_source"),
         (
             "dispatch",
             json!("queue"),
@@ -1465,13 +1508,7 @@ fn v26_negotiated_dispatch_is_atomic_and_older_queue_requests_never_mean_execute
         .unwrap();
     assert!(call(&mut s, request.clone()).is_err());
     assert_eq!(board(&mut s)["version"], view["version"]);
-    assert_eq!(
-        count(
-            &f,
-            "SELECT COUNT(*) FROM dispatch_sources WHERE request='operator-1'"
-        ),
-        0
-    );
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM dispatch_sources"), 0);
     assert_eq!(
         count(
             &f,
@@ -1490,7 +1527,13 @@ fn v26_negotiated_dispatch_is_atomic_and_older_queue_requests_never_mean_execute
     assert!(call(&mut s, wider).is_err());
     assert_eq!(count(&f,"SELECT COUNT(*) FROM dispatch_sources s JOIN dispatch_items i ON i.source=s.id
        JOIN order_dispatch d USING(source,slot,uid) JOIN dispatch_actions a USING(source,slot,uid)
-       WHERE s.request='operator-1' AND s.device='local-admin' AND d.intent='execute' AND a.action='root' AND EXISTS(SELECT 1 FROM dispatch_attempts t WHERE t.action=a.action AND t.attempt=a.attempt AND t.state='completed')"),1);
+       WHERE s.request='internal:direct:'||i.uid||':operator-1' AND s.device='local-admin' AND d.intent='execute' AND a.action='root' AND EXISTS(SELECT 1 FROM dispatch_attempts t WHERE t.action=a.action AND t.attempt=a.attempt AND t.state='completed')"),1);
+    // An old unscoped source still replays from its original work log.
+    f.db()
+        .execute("UPDATE dispatch_sources SET request='operator-1'", [])
+        .unwrap();
+    assert_eq!(call(&mut s, request).unwrap(), issued);
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM dispatch_sources"), 1);
     assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 2);
 }
 

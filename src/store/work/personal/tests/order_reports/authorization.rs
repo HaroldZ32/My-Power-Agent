@@ -217,6 +217,34 @@ fn v19_manager_reports_check_the_specific_term_level_and_project() {
 }
 
 #[test]
+fn v19_direct_reports_require_the_issuing_project_instance() {
+    let mut s = store();
+    team(&mut s, "delta");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    s.work_control(WorkCommand::User {
+        project: "delta".into(),
+        request: json!({"action":"create","dispatch_protocol":"order.dispatch.v1",
+            "expected_instance":uid,"version":board(&s.db).version,
+            "request_id":"task:1","outcome":"Fix the parser"}),
+    })
+    .unwrap();
+    change(&mut s, |b| submit(&mut b.orders[0], "direct result")).unwrap();
+    consume(&mut s, true).unwrap();
+    let page = reports(&s);
+    assert_eq!(page[0]["order_receipt"]["evidence"], "direct result");
+    assert!(page[0]["model"].is_null());
+    s.db.execute(
+        "UPDATE dispatch_sources SET request=replace(request,?,'other')",
+        [&uid],
+    )
+    .unwrap();
+    assert_eq!(
+        reports(&s)[0]["order_receipt"],
+        json!({"status":"unavailable"})
+    );
+}
+
+#[test]
 fn v19_local_admin_requires_the_matching_project_receipt_and_never_borrows_a_chat() {
     let mut s = store();
     let roots = dispatch(&mut s, 1);

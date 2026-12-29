@@ -5,6 +5,12 @@ use crate::store::dispatch::{self, Action, Item, Source};
 
 pub(super) const DISPATCH: &str = "order.dispatch.v1";
 
+// Unlike work_log, dispatch_sources is unique across projects. The reserved
+// prefix keeps scoped keys distinct from all legacy local-admin request IDs.
+pub(super) fn direct_prefix(uid: &str) -> String {
+    format!("internal:direct:{uid}:")
+}
+
 pub(super) fn check_create(req: &Value) -> Result<()> {
     if req.get("dispatch").is_some() || req.get("queue_only").is_some() {
         return invalid("legacy_queue_request_upgrade_client_use_hold_or_draft");
@@ -93,10 +99,13 @@ pub(super) fn direct(
     }
     check_create(req)?;
     let outcome = field(req, "outcome")?;
+    if key.trim().is_empty() {
+        return invalid("invalid_dispatch_source");
+    }
     let source = Source {
         issuer: actor,
         device: "local-admin",
-        request: key,
+        request: &(direct_prefix(&uid) + key),
         audience: &uid,
         session: &uid,
         original: outcome,
