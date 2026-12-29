@@ -1,4 +1,4 @@
-"""Public, isolated manager regressions for V02–V04, V06 and V09."""
+"""Public, isolated manager regressions for V02–V06 and V09."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -8,7 +8,7 @@ from threading import Event
 
 from autonomy_lab import HostTrace
 from autonomy_legacy import LegacyLab
-from manager_handoff import MANAGER
+from manager_handoff import LEADER, MANAGER, pause_claims
 from manager_routing import Dispatch, records
 from order_dispatch import LEAD, project, sandbox, session
 from personal_tools import model_input, setup, turns
@@ -147,6 +147,73 @@ def intake_reuse():
                   approvals=0, roots=0, runs=0)), flush=True)
 
 
+def local_constraints():
+    """A preservation clause about one API is not a hold on either project."""
+    with tempfile.TemporaryDirectory(prefix="manager-local-") as home, ExitStack() as stack:
+        lab = LegacyLab(Path(home))
+        d = Dispatch(lab, stack)
+        projects = ["Harbor-X", "Pine-Y"]
+        tasks = ["Add a tag option to render", "Add square millimetre conversion"]
+        text = ("麻烦让两个团队各接一件，同时开工。Harbor-X 的 format.py 给 render 增加可选 tag。"
+                "Pine-Y 的 sizes.py 请补个换算 square_mm(cm)，已有的 mm(cm) 别动。"
+                "两边都要改好代码、补本地测试并跑过，各自做好就报给我。我只需要本地结果，别推送或发布。")
+        issued = []
+
+        def propose(api, messages, names):
+            data = model_input(messages)
+            assert data["user"] == text
+            if len(issued) == len(projects) or any(m["role"] == "tool" for m in messages):
+                return "RECEIPT"
+            i = len(issued)
+            issued.append(projects[i])
+            d.manager.advice = dict(outcome=tasks[i], recipient=LEADER)
+            return "chat_goal", dict(action="create", project=projects[i], item=i + 1,
+                                     outcome=tasks[i], dispatch="execute")
+
+        d.api.script = propose
+        for name in projects:
+            lab.new_project(name)
+            lab.write(name, action="join", agent=LEADER, harness="pi", profile_id="desk", revision=1)
+            lab.write(name, action="leader", agent=LEADER)
+            # Leave these orders queued so the test can inspect both in one
+            # frame without competing with worker claims.
+            pause_claims(lab, name)
+        lab.api("director", action="appoint", epoch=lab.api("director", action="manager")["epoch"],
+                agent=MANAGER, projects=projects, level=2)
+        with Terminal(lab).open("zh", 144, 48) as tty:
+            tty.say(text)
+            page = lab.until(lambda: turns(lab), lambda p: any(
+                t.get("text") == text and t["status"] in ("done", "interrupted") for t in p["items"]
+            ) or any(r["state"] == "pending" for r in p["pending"]), timeout=60)
+            turn, = [t for t in page["items"] if t.get("text") == text]
+            assert not page["pending"] and turn["status"] == "done", (
+                turn["status"], [(r["kind"], r["state"], r.get("tool")) for r in page["pending"]],
+                issued, d.trace.accepted)
+            states = [c["state"] for c in turn.get("calls", [])]
+            assert issued == projects and d.trace.accepted == 2, (issued, d.trace.accepted, states)
+            # Dispatch also seeds a held order in an unrelated project.
+            slots = records(lab, """SELECT d.slot,d.intent,d.order_id FROM order_dispatch d
+                JOIN dispatch_sources s ON s.id=d.source AND s.sealed=1
+                WHERE s.request=? ORDER BY d.slot""", turn["request_id"])
+            assert records(lab, "SELECT count(*) FROM chat_requests WHERE decision->>'decision'='approve'") == [(0,)]
+            roots = []
+            for name in projects:
+                root, = lab.board(name)["orders"]
+                assert not root.get("hold") and root["owner"] == LEADER
+                roots.append(root["id"])
+                manager, = records(lab, """SELECT body->>'$.effect.context.user' FROM chat_requests
+                    WHERE decision->>'decision'='manager_advice' AND body->>'$.effect.target.project'=?""", name)
+                leader, = records(lab, """SELECT q.body->>'$.effect.dispatch_item.brief' FROM order_dispatch d
+                    JOIN dispatch_actions a USING(uid,source,slot)
+                    JOIN chat_requests q ON q.id=a.operation WHERE a.action='root' AND d.order_id=?""", root["id"])
+                for brief, in (manager, leader):
+                    assert "本地结果" in brief and "别推送或发布" in brief, (name, brief)
+                    assert ("mm(cm) 别动" in brief) == (name == projects[1]), (name, brief)
+            assert slots == [(i, "execute", key) for i, key in enumerate(roots)], slots
+            print("AUTONOMY " + json.dumps(dict(user_actions=1, approvals=0, dispatches=2, roots=2,
+                  model_requests=d.api.posts + d.trace.posts, runs=0)))
+
+
 def overlap():
     """The first read-only result commits inside the second manager consultation."""
     with ExitStack() as stack:
@@ -233,6 +300,7 @@ def overlap():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    scenarios = {"V02": overlap, "V03": review_devices, "V04": requested_review, "V06": intake_reuse}
+    scenarios = {"V02": overlap, "V03": review_devices, "V04": requested_review,
+                 "V05": local_constraints, "V06": intake_reuse}
     parser.add_argument("--case", choices=scenarios, required=True)
     scenarios[parser.parse_args().case]()
