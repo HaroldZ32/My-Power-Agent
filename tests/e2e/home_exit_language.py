@@ -8,7 +8,7 @@ import tempfile
 import threading
 
 from personal_tools import setup, turns
-from roadmap_lab import Lab
+from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
@@ -41,9 +41,13 @@ class Trial:
             path = self.report / f"{self.case}-{self.count:03}.txt"
             path.write_text(f"{action}\n{screen}", encoding="utf-8")
 
+    @staticmethod
+    def title(expected, width):
+        return "对话" if expected == "zh" else "Chat" if width < 43 else "Conversation"
+
     @contextmanager
     def open(self, lab, expected, lang=None, width=90, height=26, **kwargs):
-        title = "对话" if expected == "zh" else "Chat" if width < 43 else "Conversation"
+        title = self.title(expected, width)
         with Terminal(lab).open(lang, width, height, ready=title, wrapper=PROBE, **kwargs) as tty:
             self.frame(tty, f"start {width}x{height} --lang={lang}", title)
             yield tty
@@ -59,31 +63,65 @@ class Trial:
 def exit_matrix(trial, lab):
     for lang in ("zh", "en"):
         for width, height in ((32, 12), (100, 28)):
-            params = (lab, lang, lang, width, height)
-            with trial.open(*params) as tty:
-                tty.type("/exi")
-                tty.keys("Enter")
-                trial.frame(tty, "partial match stays open", "/exi  ·  Tab", also=("/exit",))
-                tty.type("t")
-                trial.frame(tty, "typed /exit", "/exit  ·  ↑↓")
-                tty.keys("Enter")
-            with trial.open(*params) as tty:
-                tty.paste("/exit")
-                tty.keys("Enter")
-                trial.frame(tty, "paste stays in draft", "Ctrl+K", also=("/exit",))
-                tty.keys("C-k")
-                tty.paste("exit")
-                tty.keys("Enter")
-                trial.frame(tty, "pasted query stays open", "/exit  ·  Tab")
-                tty.keys("Tab")
-                trial.frame(tty, "explicitly selected command", "/exit  ·  ↑↓")
-                tty.keys("Enter")
-    for lang, key in (("en", "C-c"), ("zh", "Q")):
-        with trial.open(lab, lang, lang) as tty:
+            exit_size(trial, lab, lang, width, height)
+
+
+def exit_size(trial, lab, lang, width, height):
+    params = (lab, lang, lang, width, height)
+    with trial.open(*params) as tty:
+        tty.say('/"exit"')
+        trial.frame(tty, "quoted command has no match", '/"exit"  ·  ↑↓')
+        tty.keys("Escape")
+        trial.frame(tty, "quoted search dismissed", trial.title(lang, width), absent=('/"exit"',))
+        tty.type("/exi")
+        tty.keys("Enter")
+        trial.frame(tty, "partial match stays open", "/exi  ·  Tab", also=("/exit",))
+        tty.type("t")
+        trial.frame(tty, "typed /exit", "/exit  ·  ↑↓")
+        tty.keys("Enter")
+    with trial.open(*params) as tty:
+        tty.paste("/exit")
+        tty.keys("Enter")
+        trial.frame(tty, "paste stays in draft", "Ctrl+K", also=("/exit",))
+        tty.keys("C-k")
+        tty.paste("exit")
+        tty.keys("Enter")
+        trial.frame(tty, "pasted query stays open", "/exit  ·  Tab")
+        tty.keys("Tab")
+        trial.frame(tty, "explicitly selected command", "/exit  ·  ↑↓")
+        tty.keys("Enter")
+    for key in ("C-c", "Q"):
+        with trial.open(*params) as tty:
+            tty.type('Q "/exit"')
+            trial.frame(tty, "Q and quoted text in a draft", 'Q "/exit"')
+            tty.paste(" · /exit")
+            trial.frame(tty, "paste within a draft", '"/exit" · /exit')
             if key == "Q":
                 tty.keys("Escape")
-                trial.frame(tty, "browse before Q", "输入")
+                trial.frame(tty, "browse before Q", "输入" if lang == "zh" else "Write")
             tty.keys(key)
+
+
+def reattach(trial, lab, request_id, prompt):
+    def active():
+        items = turns(lab)["items"]
+        assert len(items) == 1
+        item = items[0]
+        assert item["request_id"] == request_id and item["starts"] == 1
+        assert item["status"] == "generating" and not item.get("cancelling")
+
+    # The same request remains live across terminals, language changes
+    # and exit methods. Do not enter browse mode via Esc during a run,
+    # since that key explicitly asks the console to interrupt it.
+    for lang, key in (("zh", "/exit"), ("en", "C-c")):
+        active()
+        with trial.open(lab, lang, lang) as tty:
+            trial.frame(tty, "reattach to background turn", prompt)
+            if key == "/exit":
+                tty.say(key)
+            else:
+                tty.keys(key)
+    active()
 
 
 def exits(trial, lab, offline):
@@ -92,14 +130,15 @@ def exits(trial, lab, offline):
         print("V23 offline terminals only. Pi and background readback untested.")
         return {}
 
+    prompt, response = nonce()[:12], nonce()[:12]
     accepted = threading.Event()
     release = threading.Event()
 
     def reply(api, messages, names):
-        assert "KEEP-RUNNING" in str(messages) and "/exit" not in str(messages)
+        assert prompt in str(messages) and "/exit" not in str(messages)
         accepted.set()
         assert release.wait(45)
-        return "DONE-AFTER-EXIT"
+        return response
 
     with ExitStack() as stack:
         api = setup(lab, stack, reply)
@@ -107,26 +146,29 @@ def exits(trial, lab, offline):
         exit_matrix(trial, lab)
         assert api.posts == 0 and not accepted.is_set() and not turns(lab)["items"]
         with trial.open(lab, "en", "en") as tty:
-            tty.say("KEEP-RUNNING")
+            tty.say(prompt)
             assert accepted.wait(45)
             before = turns(lab)["items"][-1]
             assert before["status"] == "generating"
             tty.type("/exit")
             trial.frame(tty, "quit while Pi is running", "/exit")
             tty.keys("Enter")
-        assert turns(lab)["items"][-1]["status"] == "generating"
+
+        reattach(trial, lab, before["request_id"], prompt)
         release.set()
         page = lab.until(lambda: turns(lab), lambda p: p["items"][-1]["status"] == "done", timeout=45)
         assert len(page["items"]) == 1 and not page["pending"]
         done = page["items"][0]
         assert done["request_id"] == before["request_id"] and done["starts"] == 1
-        assert done["answer"] == "DONE-AFTER-EXIT"
+        assert done["answer"] == response and not done.get("cancelling")
         with trial.open(lab, "en", clear_language=True) as tty:
-            trial.frame(tty, "read completed reply after reopening", "DONE-AFTER-EXIT")
+            trial.frame(tty, "read completed reply after reopening", response)
             tty.keys("C-c")
         assert api.posts == 1 and len(turns(lab)["items"]) == 1
         print("V23 exit requests 0, background cancellations 0, Pi control prompt 1, replies 1")
-        return dict(user_actions=1, model_requests=api.posts, approvals=len(page["pending"]))
+        return dict(user_actions=1, model_requests=api.posts, approvals=len(page["pending"]),
+                    host_starts=done["starts"], exit_requests=api.posts - 1,
+                    background_cancellations=sum(bool(t.get("cancelling")) for t in page["items"]))
 
 
 def switch(trial, tty, lang):
@@ -134,6 +176,29 @@ def switch(trial, tty, lang):
     trial.frame(tty, "browse", "Write" if lang == "zh" else "输入")
     tty.keys("L")
     trial.frame(tty, "switch language", "对话" if lang == "zh" else "Conversation")
+
+
+def locale_order(trial, lab, shared):
+    # Each precedence case starts from its own saved value, independent of
+    # which language the previous terminal wrote back on exit.
+    for saved, environment, expected in (
+        ("zh", ("MPA_LANG=", "LC_ALL=C", "LC_MESSAGES=en_US.UTF-8"), "zh"),
+        ("en", ("MPA_LANG=zh", "LC_ALL=C"), "zh"),
+        ("invalid", ("LC_ALL=C", "LC_MESSAGES=zh_CN.UTF-8", "LANG=zh_CN.UTF-8"), "en"),
+        ("invalid", ("LC_MESSAGES=zh_CN.UTF-8", "LANG=C.UTF-8"), "zh"),
+        ("invalid", ("LC_ALL=", "LC_MESSAGES=", "LANG=zh_CN.UTF-8"), "zh"),
+    ):
+        original = saved + "\n"
+        shared.write_text(original)
+        environment_for_cli = dict(lab.env)
+        environment_for_cli.pop("MPA_LANG", None)
+        environment_for_cli.update(value.split("=", 1) for value in environment)
+        title = "第一次使用" if expected == "zh" else "First steps"
+        assert title in lab.invoke("mpa", "--help", env=environment_for_cli).decode()
+        assert shared.read_text() == original
+        with trial.open(lab, expected, clear_language=True, pane_env=environment) as tty:
+            tty.keys("C-c")
+        assert shared.read_text() == expected + "\n", environment
 
 
 def language(trial, lab):
@@ -186,6 +251,7 @@ def language(trial, lab):
         assert shared.read_text() == "zh\n"
         assert list(shared.parent.iterdir()) == [shared]
 
+    locale_order(trial, lab, shared)
     shared.write_bytes(b"\xff")
     with trial.open(lab, "en", clear_language=True) as tty:
         switch(trial, tty, "zh")
