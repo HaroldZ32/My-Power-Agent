@@ -713,9 +713,10 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
         for tool in available.iter_mut() {
             let name = tool["name"].as_str().unwrap_or_default();
             if name == "chat_follow" {
-                tool["description"]=json!("Inspect matters or verified receipts by request id. Use the original decision for changes.");
+                tool["description"]=json!("Inspect private matters or verified receipts. To propose closing one unapproved local matter, use dismiss with the exact matter_id and revision from status or matters. Use a stable item number for each dismissal. Active decisions must use their original card. No work order is cancelled.");
                 let props = &mut tool["inputSchema"]["properties"];
-                props["action"]["enum"] = json!(["status", "matters"]);
+                props["action"]["enum"] = json!(["status", "matters", "dismiss"]);
+                props["item"] = json!({"type":"integer","minimum":1,"description":"Dismiss only. Omit when answering a clarification."});
             } else if agent_channel::store::is_personal_plan_tool(name)
                 && !matches!(name, "chat_order" | "chat_goal" | "chat_follow")
             {
@@ -794,6 +795,23 @@ fn tools_for_env(
                     configure_personal_v2(&mut available, role, &protocol);
                 }
             }
+            return available;
+        }
+        if matches!(role, "manager_coordination" | "manager_issue") {
+            available.retain(|t| t["name"] == "whoami");
+            let fields = if role == "manager_issue" {
+                json!({"choice":{"type":"string","enum":["wait","repair"]},
+                    "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}})
+            } else {
+                json!({"choice":{"type":"string","enum":["wait","move","staff"]}})
+            };
+            available.push(tool(
+                "manager_submit",
+                "Recommend one option for the current review. This does not grant authority.",
+                &["choice"],
+                fields,
+                false,
+            ));
             return available;
         }
         if role == "meeting" {
@@ -1822,6 +1840,18 @@ mod tests {
                 configure_personal_v2(&mut list, role, "2");
                 let offered = names(&list);
                 assert!(offered.iter().all(|name| before.iter().any(|n| n == name)));
+                let follow = list.iter().find(|t| t["name"] == "chat_follow");
+                assert_eq!(follow.is_some(), role == "personal_secretary" && enabled);
+                if let Some(tool) = follow {
+                    let fields = &tool["inputSchema"]["properties"];
+                    assert_eq!(
+                        fields["action"]["enum"],
+                        json!(["status", "matters", "dismiss"])
+                    );
+                    assert_eq!(fields["item"]["minimum"], 1);
+                    assert_eq!(fields["revision"]["minimum"], 1);
+                    assert!(fields["matter_id"].is_object());
+                }
                 if let Some(order) = list.iter().find(|t| t["name"] == "chat_order") {
                     let schema = &order["inputSchema"];
                     let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
@@ -1943,6 +1973,13 @@ mod tests {
 
         let manager = tools_for_env(Some("manager"), true, true, true, false, false, false);
         assert_eq!(names(&manager), vec!["whoami", "secretary_context"]);
+        for role in ["manager_issue", "manager_coordination"] {
+            let review = tools_for_env(Some(role), false, false, false, false, false, false);
+            assert_eq!(names(&review), vec!["whoami", "manager_submit"]);
+            let fields = &review[1]["inputSchema"]["properties"];
+            assert_eq!(fields.get("issue_id").is_some(), role == "manager_issue");
+            assert!(fields.get("operation").is_none());
+        }
         let direct = tools_for_env(
             Some("direct_manager"),
             true,

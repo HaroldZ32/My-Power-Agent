@@ -294,14 +294,6 @@ fn completed(request: &Value, read: &Value, reply: Value) -> Option<Value> {
             status,
             "done" | "interrupted" | "confirm" | "waiting" | "clarify"
         ),
-        "draft" => {
-            request["project"].is_string()
-                && request["expected_instance"].is_string()
-                && (matches!(status, "answer" | "interrupted" | "discarded")
-                    || reply["draft_id"].is_string()
-                        && reply["origin"] == "interpreted"
-                        && matches!(status, "choose" | "review" | "cancelled"))
-        }
         "staffing" => {
             request["project"].is_string()
                 && request["expected_instance"].is_string()
@@ -2044,6 +2036,7 @@ mod probe_tests {
         for step in [
             "interrupt",
             "recover_interpretation",
+            "interpret",
             "receipt",
             "current",
             "edit",
@@ -2053,10 +2046,6 @@ mod probe_tests {
                 &json!({"action":"draft","step":step})
             ));
         }
-        assert!(service_request(
-            path,
-            &json!({"action":"draft","step":"interpret"})
-        ));
         for operation in [
             json!({"action":"delegate","operation":{"kind":"create"}}),
             json!({"action":"delegate","use_host":true,"operation":{"kind":"move"}}),
@@ -2189,32 +2178,28 @@ mod probe_tests {
             changed[field] = json!("different");
             assert!(completed(&request, &read, changed).is_none());
         }
-        for (action, step) in [("draft", "interpret"), ("staffing", "apply")] {
-            request["action"] = json!(action);
-            request["step"] = json!(step);
-            request["plan"] = json!({"kind":"advice"});
-            let check = activity::read_for("/api/v1/secretary", &request).unwrap();
-            assert_eq!(
-                check,
-                json!({"action":action,"step":"receipt","project":"demo",
-                "expected_instance":"original","request_id":"one"})
-            );
-            let mut pending = reply.clone();
-            pending["status"] = json!("unknown");
-            assert!(completed(&request, &check, pending.clone()).is_none());
-            if action == "draft" {
-                pending = json!({"status":"review","draft_id":"verified","origin":"interpreted",
-                    "instance":"original","project":"demo"});
-                assert!(completed(&request, &check, pending.clone()).is_none());
-                let anonymous = json!({"action":"draft","request_id":"one"});
-                assert!(completed(&anonymous, &check, json!({"status":"answer"})).is_none());
-                pending["request_id"] = json!("one");
-            } else {
-                pending["kind"] = json!("advice");
-                pending["status"] = json!("done");
-            }
-            assert_eq!(completed(&request, &check, pending.clone()), Some(pending));
-        }
+        request["action"] = json!("staffing");
+        request["step"] = json!("apply");
+        request["plan"] = json!({"kind":"advice"});
+        let check = activity::read_for("/api/v1/secretary", &request).unwrap();
+        assert_eq!(
+            check,
+            json!({"action":"staffing","step":"receipt","project":"demo",
+            "expected_instance":"original","request_id":"one"})
+        );
+        let mut pending = reply.clone();
+        pending["kind"] = json!("advice");
+        pending["status"] = json!("unknown");
+        assert!(completed(&request, &check, pending.clone()).is_none());
+        pending["status"] = json!("done");
+        assert_eq!(completed(&request, &check, pending.clone()), Some(pending));
+        let draft = json!({"action":"draft","step":"interpret","request_id":"one",
+            "project":"demo","expected_instance":"original"});
+        assert!(activity::read_for("/api/v1/secretary", &draft).is_none());
+        // No old proposal can satisfy the probe of a live adviser call.
+        let old = json!({"status":"review","origin":"interpreted","draft_id":"verified",
+            "instance":"original","project":"demo","request_id":"one"});
+        assert!(completed(&request, &check, old).is_none());
         let ask = json!({"action":"ask","request_id":"one","project":"demo",
             "expected_instance":"original","text":"question"});
         let check = activity::read_for("/api/v1/director", &ask).unwrap();

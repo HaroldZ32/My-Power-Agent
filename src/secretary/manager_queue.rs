@@ -81,7 +81,7 @@ impl ControlPlaneHandle {
         }
         let status = self.secretary_store(json!({"action":"status"})).await?;
         if enabled(ticket)
-            && status["version"] == ticket["version"]
+            && status["version"] == inspected["service_version"]
             && status["policy"]["manager"].is_object()
         {
             let prompt = json!({"manager_queue":ticket,"context":inspected["context"],

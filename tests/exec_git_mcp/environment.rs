@@ -12,7 +12,7 @@ async fn role_project() -> (TestProject, DaemonGuard, AdminClient) {
         level="low" if Path(__file__).with_name("mismatch").exists() else "high"
         emit(id=r["id"],result=dict(thread=dict(id="thread"),model="bench",reasoningEffort=level))"#,
     ).replace("try: result=assignment()",r#"with Path(__file__).with_name("prompts").open("a") as f: print("prompt",file=f)
-        try: result=dict(summary="verified",operation=None)"#);
+        try: result=dict(answer="opaque",suggestions=["opaque"]) if os.environ.get("MPA_PROJECT_ROLE")=="secretary" else dict(choice="staff")"#);
     fs::write(p.ws.root.join("stub-bin/codex"), script).unwrap();
     let daemon = p.start();
     let client = AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
@@ -41,10 +41,46 @@ async fn manager_rechecks_appointment_after_handshake_before_sending_project_dat
             gate.connect(str(Path(__file__).with_name("gate")))
             assert gate.recv(1)==b"1"
     elif method=="thread/start":
-        Path(__file__).with_name("opened").touch()"#,
+        Path(__file__).with_name("opened").touch()
+    elif method=="turn/start" and Path(__file__).with_name("recommend").exists():
+        assert os.environ["MPA_PROJECT_ROLE"]=="manager_coordination"
+        assert call("whoami")["agent_id"]=="91"
+        assert call("secretary_context")["error"]=="service_operation_denied"
+        assert call("manager_submit",choice="repair",issue_id="other")["error"]=="service_operation_denied"
+        assert call("manager_submit",choice="wait")["status"]=="recommended"
+        assert call("manager_submit",choice="move")["error"]=="service_operation_denied""#,
     );
     fs::write(bin.join("codex"), script).unwrap();
     c.spawn_orchestrator_agent("91", "advisor").await.unwrap();
+    // Surface a real two-project demand without enabling the worker loop.
+    c.create_project("other", &p.ws.repo_dir("other"), false)
+        .await
+        .unwrap();
+    c.spawn_orchestrator_agent("92", "leader").await.unwrap();
+    for project in ["team", "other"] {
+        for (version, mut command) in [
+            json!({"action":"enable"}),
+            json!({"action":"join","agent":"92","harness":"codex"}),
+            json!({"action":"leader","agent":"92"}),
+            json!({"action":"create","outcome":"fixture","scope":"fixture","acceptance":"fixture"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            command["version"] = json!(version);
+            command["request_id"] = json!(format!("setup-{project}-{version}"));
+            c.work(project, command).await.unwrap();
+        }
+    }
+    // One already-claimed order keeps the worker occupied while the
+    // manager observes its competing demand. No worker shares the gate.
+    p.db().execute_batch("BEGIN;
+        INSERT INTO work_runs(id,project,owner,order_id,started_ms)
+          SELECT 'claimed',project,'92',body->>'$.orders[0].id',0 FROM work_boards WHERE project='team';
+        UPDATE work_boards SET body=json_set(body,'$.orders[0].state','RUNNING','$.orders[0].run','claimed')
+          WHERE project='team';
+        UPDATE order_dispatch SET intent='execute' WHERE intent='queued';
+        COMMIT;").unwrap();
     let configure = || async {
         let status = c.secretary(json!({"action":"status"})).await.unwrap();
         c.secretary(
@@ -62,13 +98,31 @@ async fn manager_rechecks_appointment_after_handshake_before_sending_project_dat
         "identity",
         "policy",
         "current",
+        "recommend",
     ] {
         let manager = c.director(json!({"action":"manager"})).await.unwrap();
-        let mut appoint = json!({"action":"appoint","agent":"91","projects":["team"],
+        let mut appoint = json!({"action":"appoint","agent":"91","projects":["team","other"],
             "epoch":manager["epoch"],"level":1,"expires_ms":4102444800000i64});
         let term = c.director(appoint.clone()).await.unwrap();
-        let advice = c.director(json!({"action":"advise","project":"team",
-            "text":"summarize project reports","request_id":case}));
+        let old = json!({"action":"advise","project":"team","request_id":case,"text":case});
+        assert_eq!(
+            c.director(old).await.unwrap_err(),
+            "HTTP 409: upgrade_required_use_project_assistant"
+        );
+        let refresh = json!({"action":"refresh","project":"team","request_id":case,"seq":1});
+        assert_eq!(
+            c.director(refresh).await.unwrap_err(),
+            "HTTP 409: upgrade_required_use_project_assistant"
+        );
+        let list = c
+            .director(json!({"action":"coordination.list"}))
+            .await
+            .unwrap();
+        let problem = &list["conflicts"][0]["problem"];
+        assert!(problem.is_string(), "{list}");
+        let advice = c.director(
+            json!({"action":"coordination.review","epoch":term["epoch"],"problem":problem}),
+        );
         let during_handshake = async {
             let (mut host, _) = tokio::time::timeout(Duration::from_secs(10), gate.accept())
                 .await
@@ -89,20 +143,35 @@ async fn manager_rechecks_appointment_after_handshake_before_sending_project_dat
                     "UPDATE person_profiles SET identity=lower(hex(randomblob(16))) WHERE agent='91'", []
                 ).unwrap(), 1),
                 "policy" => configure().await,
-                "current" => {}
+                "current" => {},
+                "recommend" => fs::write(bin.join("recommend"),"").unwrap(),
                 _ => unreachable!(),
             }
             host.write_all(b"1").await.unwrap();
         };
         let (reply, ()) = tokio::join!(advice, during_handshake);
-        if case == "current" {
-            assert_eq!(reply.unwrap()["status"], "report");
+        if case == "recommend" {
+            let reply = reply.unwrap();
+            assert_eq!(reply["status"], "suggestion", "{reply}");
+            assert_eq!(reply["choice"], "wait");
+            assert_eq!(
+                fs::read_to_string(bin.join("prompts")).unwrap(),
+                "prompt\nprompt\n"
+            );
+        } else if case == "current" {
+            let reply = reply.unwrap();
+            // A JSON-shaped final answer without an authenticated tool call
+            // does not become a recommendation.
+            assert_eq!(reply["status"], "unavailable", "{reply}");
+            assert_eq!(reply["reason"], "manager_recommendation_required");
             assert!(bin.join("opened").exists());
             assert_eq!(fs::read_to_string(bin.join("prompts")).unwrap(), "prompt\n");
         } else {
             assert!(!bin.join("prompts").exists(), "{case}: stale prompt sent");
             assert!(!bin.join("opened").exists(), "{case}: stale session opened");
-            assert!(reply.is_err(), "{case}: {reply:?}");
+            if let Ok(row) = reply {
+                assert_eq!(row["status"], "unavailable", "{case}: {row}");
+            }
         }
         let sessions = p.ws.state_dir().join("service-hosts/manager");
         assert_eq!(fs::read_dir(sessions).unwrap().count(), 0, "{case}");
@@ -119,6 +188,10 @@ async fn service_effort_failure_supersedes_previous_verification_without_a_promp
     )
     .await
     .unwrap();
+    let caps = c
+        .conversation(json!({"action":"capabilities","project":"team"}))
+        .await
+        .unwrap();
     for expected in ["verified", "mismatch", "rejected"] {
         if expected != "verified" {
             fs::write(
@@ -132,20 +205,28 @@ async fn service_effort_failure_supersedes_previous_verification_without_a_promp
             .unwrap();
         }
         let reply = c
-            .director(
-                json!({"action":"ask","project":"team","text":"report","request_id":expected}),
+            .conversation(
+                json!({"action":"chat","use_host":true,"project":"team","text":expected,"request_id":expected,
+                "expected_instance":caps["instance"],"expected_policy_version":caps["policy_version"],
+                "team_read":true,"project_read":true}),
             )
-            .await;
+            .await.unwrap();
         if expected == "verified" {
-            assert_eq!(reply.unwrap()["status"], "report");
+            assert_eq!(reply["status"], "done", "{reply}");
+            assert!(reply["suggestions"].is_null());
+            // Even a well-formed legacy suggestions envelope is plain text.
+            assert_eq!(
+                serde_json::from_str::<Value>(reply["summary"].as_str().unwrap()).unwrap(),
+                json!({"answer":"opaque","suggestions":["opaque"]})
+            );
         } else {
-            let error = reply.unwrap_err();
+            assert_eq!(reply["status"], "interrupted", "{reply}");
             let reason = if expected == "mismatch" {
                 "host_effort_mismatch"
             } else {
                 "host_effort_not_offered"
             };
-            assert_eq!(error, format!("HTTP 409: {reason}"));
+            assert_eq!(reply["reason"], reason);
         }
         let state = c.models(json!({"action":"service.list"})).await.unwrap();
         let obs = &state["runtime_observations"]["secretary"];

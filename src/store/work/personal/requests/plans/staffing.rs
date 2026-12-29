@@ -37,6 +37,8 @@ struct Input {
     exclude: Vec<String>,
     harness: Option<String>,
     profile: Option<String>,
+    #[serde(skip)]
+    selected_binding: Option<Value>,
     model: Option<String>,
     effort: Option<String>,
     account: Option<String>,
@@ -170,7 +172,11 @@ impl Profiles<'_> {
                 p["disabled"] != true && x.profile.as_deref().is_none_or(|id| p["profile_id"] == id)
             })
             .collect::<Vec<_>>();
-        if x.profile.is_none() {
+        if let Some(pin) = x.selected_binding.as_ref() {
+            // A selection is an exact seat, including historical revisions.
+            // resolve() still rechecks availability and disabled heads.
+            bindings = vec![pin];
+        } else if x.profile.is_none() {
             for b in defaults
                 .iter()
                 .filter(|b| {
@@ -248,7 +254,7 @@ impl Profiles<'_> {
                 return Ok(Err(choices::pick(
                     "Multiple profiles matched; please choose the exact profile · 匹配到多个模型实例，请明确选择",
                     choices,
-                candidates.iter().filter(|(t,_)| *t==4).map(|(_,p)|choices::profile(p)).collect(),
+                candidates.iter().filter(|(t,_)| *t==4).map(|(_,p)|choices::staffing_profile(p)).collect(),
                 )?));
             }
         }
@@ -308,7 +314,10 @@ impl Profiles<'_> {
             return Ok(Err(choices::pick(
                 prompt,
                 choices,
-                options.iter().map(|p| choices::profile(p)).collect(),
+                options
+                    .iter()
+                    .map(|p| choices::staffing_profile(p))
+                    .collect(),
             )?));
         }
         Ok(Ok(
@@ -1178,6 +1187,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     let db = call.db;
     let mut input: Input = serde_json::from_value(call.args.clone())
         .map_err(|_| Error::Request("invalid_staffing_fields".into()))?;
+    if let Some(id) = input.profile.as_deref() {
+        input.selected_binding = choices::staffing_pin(db, call.turn, prior, id)?;
+    }
     if !input.standalone
         && input.project.is_none()
         && (call.turn["continuation"]["tool"] == "chat_import"
@@ -2024,6 +2036,30 @@ mod tests {
             }
             assert!(director::appointment(&s.db).unwrap()["agent"].is_null());
         }
+    }
+
+    #[test]
+    fn pinned_staffing_choice_rechecks_the_selected_revision_not_just_the_head() {
+        let s = revised();
+        let db = &s.db;
+        let pin = json!({"profile_id":"work","revision":1});
+        let option = choices::staffing_profile(&pin);
+        let input = Input {
+            profile: Some("work".to_owned()),
+            selected_binding: Some(pin.clone()),
+            ..Default::default()
+        };
+        choices::check(db, &Value::Null, &option).unwrap();
+        let selected = seat(&profiles(db, &input), &Value::Null);
+        assert_eq!(selected["binding"], pin);
+        assert_eq!(selected["model"], "fixture/original");
+        assert!(choices::check(db, &Value::Null, &choices::profile(&pin)).is_err());
+        models::write_model(db,&json!({"action":"disable","profile_id":"work","revision":2,"request_id":"disable","version":models::version(db).unwrap()})).unwrap();
+        assert!(choices::check(db, &Value::Null, &option).is_err());
+        assert!(profiles(db, &input)
+            .find("member", &Value::Null)
+            .unwrap()
+            .is_err());
     }
 
     #[test]

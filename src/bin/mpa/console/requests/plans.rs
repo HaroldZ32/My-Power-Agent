@@ -435,6 +435,29 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         ));
     }
     match text(&e["kind"]) {
+        "matter_dismiss" => {
+            lines.push(format!(
+                "{} {} · v{}",
+                tr("Close private matter", "关闭私人待办"),
+                label(&e["matter_id"]),
+                e["revision"]
+            ));
+            if e["project"].is_string() {
+                lines.push(format!(
+                    "{} · {}",
+                    label(&e["project"]),
+                    label(&e["instance"])
+                ));
+            }
+            lines.push(label(&e["goal"]));
+            lines.push(
+                tr(
+                    "The local matter will close. Work orders and active decisions stay unchanged.",
+                    "仅关闭这条本地待办，工单和待审批决定保持不变。",
+                )
+                .into(),
+            );
+        }
         "briefing" => briefing::review(e, lines),
         "inquiry" => inquiry::review(e, lines),
         "message" => message::review(e, lines),
@@ -636,6 +659,15 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
         state_display,
         label(&b["state"])
     )];
+    if b["matter_id"].is_string() && b["matter_revision"].is_number() && b["status"] == "cancelled"
+    {
+        lines.push(format!(
+            "{} {} · v{}",
+            tr("Private matter closed", "私人待办已关闭"),
+            label(&b["matter_id"]),
+            b["matter_revision"]
+        ));
+    }
     if let Some(manager) = b["result"]["managed_by"]["agent"].as_str() {
         lines.push(format!(
             "{} #{} · {}",
@@ -730,4 +762,19 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
         ))
     }
     lines.join("\n")
+}
+
+#[test]
+fn v2_matter_dismiss_displays_the_local_effect_and_distinct_versions() {
+    let target = serde_json::json!({"kind":"matter_dismiss","matter_id":"CM-01","revision":7,
+        "project":"scope","instance":"uid-1","goal":"goal-1"});
+    let panel = review(
+        &serde_json::json!({"kind":"plan","revision":1,"review_id":"review-1","effect":target}),
+    );
+    for field in ["CM-01", "v7", "scope", "uid-1", "goal-1", "review-1"] {
+        assert!(panel.contains(field), "{panel}");
+    }
+    let done = receipt(&serde_json::json!({"id":"card","state":"done","revision":1,
+        "matter_id":"CM-01","status":"cancelled","matter_revision":8}));
+    assert!(done.contains("CM-01") && done.contains("v8"), "{done}");
 }

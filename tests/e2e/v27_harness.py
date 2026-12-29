@@ -35,6 +35,8 @@ SECRETARY = DIRECT | {
 CATALOGS = {
     "delegated_manager": {"whoami", "chat_lookup", "manager_submit"},
     "direct_manager": DIRECT,
+    "manager_coordination": {"whoami", "manager_submit"},
+    "manager_issue": {"whoami", "manager_submit"},
     "personal": PERSONAL,
     "personal_dispatch": DISPATCH,
     "personal_secretary": SECRETARY,

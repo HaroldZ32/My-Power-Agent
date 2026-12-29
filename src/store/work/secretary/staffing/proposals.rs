@@ -3,12 +3,94 @@
 //! An edit creates no seat, grant, identity or work order. Business changes
 //! and their draft receipts share the original staffing transaction.
 use super::*;
-use crate::secretary::proposal::{self, Intent, Turn};
 mod deferred;
 mod differences;
-mod interpret;
 mod resolve;
 mod settings;
+
+// Only the explicit form supplies constraints. The stored display copy
+// of a description never selects a person, a step or a review.
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+struct Intent {
+    count: Option<usize>,
+    leader: bool,
+    create: bool,
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    source: Option<String>,
+    change: bool,
+    all_members: bool,
+    shortage: bool,
+}
+
+fn label(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+}
+
+impl Intent {
+    fn valid(&self) -> bool {
+        let selectors = usize::from(self.agent_id.is_some())
+            + usize::from(self.name.is_some())
+            + usize::from(self.names.is_some())
+            + usize::from(self.all_members);
+        selectors <= 1
+            && self
+                .count
+                .is_none_or(|n| (n > 0 || self.leader) && i64::try_from(n).is_ok())
+            && (!self.create
+                || !(self.change
+                    || self.all_members
+                    || self.agent_id.is_some()
+                    || self.names.is_some()))
+            && (!self.change || !self.shortage)
+            && (!self.all_members || self.change)
+            && self
+                .harness
+                .as_deref()
+                .is_none_or(|h| matches!(h, "pi" | "codex" | "dsh" | "agy"))
+            && self.name.as_deref().is_none_or(label)
+            && self
+                .names
+                .as_ref()
+                .is_none_or(|names| !names.is_empty() && names.iter().all(|name| label(name)))
+            && self.agent_id.as_ref().is_none_or(|id| {
+                !id.is_empty() && id.len() <= 32 && id.bytes().all(|x| x.is_ascii_digit())
+            })
+            && [&self.source, &self.effort, &self.model]
+                .into_iter()
+                .flatten()
+                .all(|key| {
+                    label(key)
+                        && !key.starts_with(['-', '/', '.'])
+                        && !key.contains("..")
+                        && key
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "-._/:+ ".contains(c))
+                })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    Inspect,
+    Progress {
+        name: Option<String>,
+        agent_id: Option<String>,
+        attention: bool,
+    },
+    Edit(Intent),
+    Pick(serde_json::Value),
+    Undo,
+    Cancel,
+    Refresh,
+}
 
 pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "secretary_drafts")? {
@@ -112,13 +194,6 @@ fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Val
 }
 
 fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -> Result<()> {
-    if input["step"] == "interpret" {
-        let n=tx.execute("DELETE FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=? AND body->>'kind'='interpret' AND body->>'status'='unknown'",
-            params![uid,field(input,"request_id")?])?;
-        if n != 1 {
-            return conflict("missing_interpretation_reservation");
-        }
-    }
     tx.execute(
         "INSERT INTO secretary_draft_receipts VALUES(?,'0',?,?,?,?)",
         params![
@@ -419,15 +494,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "selected_revision",
         ]),
         "receipt" | "interrupt" | "recover_interpretation" => allowed.push("request_id"),
-        "interpret" => allowed.extend([
-            "request_id",
-            "draft_id",
-            "revision",
-            "text",
-            "expected_policy_version",
-            "permit",
-            "mention",
-        ]),
+        "interpret" => return invalid("use_project_assistant_v2"),
         "edit" | "new" => allowed.extend(["request_id", "draft_id", "revision", "text", "intent"]),
         "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
         _ => return invalid("invalid_draft_step"),
@@ -452,12 +519,33 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let cached:Option<(String,String)>=tx.query_row(
         "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
         params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-    if step == "recover_interpretation" || step == "interrupt" && cached.is_none() {
-        if let Some((_, body)) = cached {
-            return Ok(ControlOutcome::plain(decode(body)?));
+    if let Some((digest, body)) = cached {
+        let receipt: Value = decode(body)?;
+        match step {
+            "receipt" | "recover_interpretation" => {}
+            "interrupt" if receipt["kind"] == "interpret" && receipt["status"] == "unknown" => {
+                let stopped = json!({"kind":"interpret","instance":uid,"request_id":key,
+                    "status":"interrupted"});
+                tx.execute(
+                    "UPDATE secretary_draft_receipts SET body=? WHERE uid=? AND owner='0' AND request_id=?",
+                    params![stopped.to_string(),uid,key],
+                )?;
+                return Ok(ControlOutcome::plain(stopped));
+            }
+            "interrupt" if receipt["kind"] != "interpret" || receipt["status"] != "interrupted" => {
+                return conflict("interpretation_not_pending");
+            }
+            "interrupt" => {}
+            _ => check_request_match(&digest, &sha256_hex(&input.to_string()))?,
         }
-        // Atomically retire a missing key. A delayed original request
-        // cannot reserve it after the client has obtained fresh consent.
+        return Ok(ControlOutcome::plain(receipt));
+    }
+    if step == "receipt" {
+        return not_found("draft_receipt_not_found");
+    }
+    if matches!(step, "recover_interpretation" | "interrupt") {
+        // Older clients rely on a durable tombstone even when their initial
+        // submission never reached this project instance.
         let status = if step == "interrupt" {
             "interrupted"
         } else {
@@ -466,21 +554,6 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         let retired = json!({"kind":"interpret","status":status,"instance":uid,"request_id":key});
         record_reply(tx, &uid, input, &retired)?;
         return Ok(ControlOutcome::plain(retired));
-    }
-    let mut interpreted = None;
-    if matches!(step, "interpret" | "interrupt") {
-        match interpret::process(tx, service, &uid, &d, r, cached, &p)? {
-            interpret::Next::Return(value) => return Ok(ControlOutcome::plain(value)),
-            interpret::Next::Extract(turn) => interpreted = Some(turn),
-        }
-    } else if let Some((digest, reply)) = cached {
-        if step != "receipt" {
-            check_request_match(&digest, &sha256_hex(&input.to_string()))?;
-        }
-        return Ok(ControlOutcome::plain(decode(reply)?));
-    }
-    if step == "receipt" {
-        return not_found("draft_receipt_not_found");
     }
     let continuing = active(&d);
     // These reads target the current project instance, irrespective of
@@ -557,8 +630,6 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
                 .ok_or_else(|| Error::Conflict("stale_draft_candidate".into()))?;
             Turn::Pick(choice.clone())
         }
-        "interpret" => interpreted
-            .ok_or_else(|| Error::Conflict("missing_interpretation_reservation".into()))?,
         "edit" | "new" => {
             // Historical text-only calls may replay the receipt above. A fresh
             // request must supply structured constraints before any mutation.
@@ -603,11 +674,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return conflict("stale_draft_candidate");
     }
     if matches!(turn, Turn::Progress { .. } | Turn::Inspect) {
-        let answer = review.answer(&b, turn)?;
-        if step == "interpret" {
-            record_reply(tx, &uid, input, &answer)?;
-        }
-        return Ok(ControlOutcome::plain(answer));
+        return Ok(ControlOutcome::plain(review.answer(&b, turn)?));
     }
     if !continuing {
         d = json!({"draft_id":mint_random_hex(16)?,"owner":"0","instance":uid,"project":project,
@@ -616,9 +683,6 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
     if !raw.is_empty() {
         d["last"] = json!(raw);
-    }
-    if step == "interpret" {
-        d["origin"] = json!("interpreted");
     }
     if turn == Turn::Cancel {
         invalidate(&mut d);

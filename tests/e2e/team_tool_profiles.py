@@ -130,7 +130,7 @@ def exercise(home, kind):
             permission = {"team_read": True} if scope != "none" else {}
             if scope == "project":
                 permission["project_read"] = True
-            reply = lab.api("conversation", action="chat", text="Check today's roll call.", project="a",
+            reply = lab.api("conversation", action="chat", text=nonce(), project="a",
                             expected_instance=before["instance"], expected_policy_version=status["version"],
                             use_host=True, request_id=nonce(), **permission)
             assert not api.error, api.error

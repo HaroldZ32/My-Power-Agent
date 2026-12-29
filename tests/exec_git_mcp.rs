@@ -1779,10 +1779,7 @@ fn work_daemon_cold_runs_and_secretary_approval() {
 import sys,json,os
 def emit(**kw):
     print(json.dumps(kw),flush=True)
-if 'exec' in sys.argv:
-    req=json.load(sys.stdin)
-    emit(summary="propose",operation=dict(action="create",outcome=req["user"],scope="demo",acceptance="report"))
-    sys.exit()
+assert 'exec' not in sys.argv
 for line in sys.stdin:
     r=json.loads(line)
     if 'id' not in r: continue
@@ -1883,6 +1880,14 @@ for line in sys.stdin:
     );
     for i in 1..=2 {
         let ask = json!({"action":"ask","project":"cold","text":format!("goal-{i}"),"request_id":format!("goal-{i}")});
+        // An upgraded daemon can approve existing proposals, but cannot
+        // ask an unscoped command to generate a new one.
+        let version = work(json!({"action":"list"}))["version"].as_i64().unwrap();
+        let reply = json!({"summary":"propose","operation":{"action":"create","outcome":ask["text"],"scope":"demo","acceptance":"report"}});
+        rusqlite::Connection::open(ws.state_dir().join("mailbox.sqlite3")).unwrap().execute(
+            "INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms)
+            VALUES ('cold','secretary',0,?,?,?,?,'pending',0)",
+            rusqlite::params![version,ask["request_id"].as_str(),ask.to_string(),reply.to_string()]).unwrap();
         let proposal = director(ask.clone());
         assert_eq!(proposal["status"], "pending");
         assert_eq!(director(ask)["seq"], proposal["seq"]);

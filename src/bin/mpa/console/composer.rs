@@ -21,7 +21,6 @@ pub(super) struct Composer {
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
     pub(super) reviewed_proposal: Option<Value>,
-    pub consent: understanding::Consent,
     pub(super) assistant: assistant::Session,
     // Ticket metadata only. A panel refresh cannot discard a cancellation.
     pub(super) assist_active: Vec<agent_channel::admin_client::assistant::Ticket>,
@@ -36,9 +35,6 @@ pub(super) struct Draft {
     pub(super) review_transfer: bool,
     // Attachments stay with this draft when changing contacts or workspace.
     pub(super) local_sources: Vec<String>,
-    // A request follows this instance's draft, including after a project switch.
-    // User text, which may be edited or repeated, is never its receipt key.
-    pub(super) receipt_id: Option<Value>,
     pub(super) assist_ticket: Option<agent_channel::admin_client::assistant::Ticket>,
     pub(super) inquiry: Option<(String, Value)>,
     history: VecDeque<String>,
@@ -212,7 +208,6 @@ impl App {
         self.composer.draft.expire_mention();
         self.composer.assistant = assistant::Session::default();
         self.composer.reading = reading::Viewport::default();
-        self.clear_dialogue();
         self.nav.reset_conversation();
         self.composer.pending_proposal = None;
         self.composer.reviewed_proposal = None;
@@ -389,6 +384,7 @@ impl App {
             if !self.project.is_empty() {
                 add("assist", Op::Assist(assistant::Step::Open));
                 add("assist-receipt", Op::Assist(assistant::Step::Receipt));
+                add("draft-receipt", Op::DraftReceipt);
                 add("assist-proposals", Op::Assist(assistant::Step::Proposals));
             }
             add("local", Op::Local);
@@ -417,7 +413,6 @@ impl App {
             add("model", Op::Models);
             add("theme", Op::Theme);
             if !self.personal_home() {
-                options.extend(self.suggestion_choices());
                 options.extend(self.work_choices());
                 options.extend(self.draft_choices());
             }

@@ -52,6 +52,11 @@ def main(suite):
     with tempfile.TemporaryDirectory(prefix="mpa-logs-") as root, ThreadPoolExecutor(jobs) as pool:
         pending = {}
         for index, args in enumerate(cases):
+            if args[0] == "--not-run":
+                _, reason, name, *params = args
+                results.append(dict(case=[name, *params], status=None, not_run=reason))
+                print(f"NOT RUN {name} ({reason})", flush=True)
+                continue
             log = Path(root) / str(index)
             pending[pool.submit(run, args, log)] = log
         for task in as_completed(pending):
@@ -66,8 +71,10 @@ def main(suite):
         with Path(path).open("x") as report:
             json.dump(dict(suite=suite, jobs=jobs, elapsed=elapsed, results=results), report, indent=2)
     failed = [" ".join(i["case"]) for i in results if i["status"]]
-    if failed:
-        raise SystemExit(f"{len(failed)}/{len(results)} failed: " + ", ".join(failed))
+    unrun = sum("not_run" in item for item in results)
+    if failed or unrun:
+        summary = f"{len(failed)}/{len(results)} failed, {unrun} not run"
+        raise SystemExit(summary + (": " + ", ".join(failed) if failed else ""))
     print(f"Passed {len(results)} checks ({suite}) in {elapsed}s")
 
 

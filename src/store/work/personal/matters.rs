@@ -764,7 +764,7 @@ pub(super) fn sync_decision(
     Ok(())
 }
 
-pub(super) fn dismiss(
+pub(super) fn dismissible(
     db: &Connection,
     identity: &str,
     matter_id: &str,
@@ -809,6 +809,18 @@ pub(super) fn dismiss(
     if expected_revision.is_some_and(|exp| exp != current_rev) {
         return conflict("stale_matter_revision");
     }
+    Ok(matter)
+}
+
+pub(super) fn dismiss(
+    db: &Connection,
+    identity: &str,
+    matter_id: &str,
+    expected_project: Option<&(String, String)>,
+    expected_revision: Option<i64>,
+) -> Result<Value> {
+    let matter = dismissible(db, identity, matter_id, expected_project, expected_revision)?;
+    let current_rev = matter["revision"].as_i64().unwrap_or(1);
     let mut body = stored_json(db.query_row(
         "SELECT body FROM chat_open_matters WHERE id=?",
         [matter_id],
@@ -817,10 +829,21 @@ pub(super) fn dismiss(
     body["closed_reason"] = json!("dismissed");
     body["missing"] = json!([]);
     let now = now_ms();
-    db.execute(
-        "UPDATE chat_open_matters SET revision=?1, state='cancelled', body=?2, updated_ms=?3 WHERE id=?4",
-        params![current_rev + 1, body.to_string(), now, matter_id],
-    )?;
+    if db.execute(
+        "UPDATE chat_open_matters SET revision=?1, state='cancelled', body=?2, updated_ms=?3
+         WHERE id=?4 AND identity=?5 AND revision=?6 AND state IN ('open','waiting_decision')",
+        params![
+            current_rev + 1,
+            body.to_string(),
+            now,
+            matter_id,
+            identity,
+            current_rev
+        ],
+    )? != 1
+    {
+        return conflict("stale_matter_revision");
+    }
     Ok(json!({
         "state": "verified",
         "matter_id": matter_id,

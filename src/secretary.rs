@@ -9,7 +9,6 @@ mod manager_queue;
 mod person;
 mod personal;
 mod project;
-pub mod proposal;
 mod routing;
 mod service;
 mod staffing;

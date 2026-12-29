@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -726,7 +727,7 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
         api.interrupt = True
     try:
         write(0, action="meeting.speak", meeting_id=mid, question_id=card["question"]["question_id"],
-              revision=card["question"]["revision"], kind="round", text="Check recovery")
+              revision=card["question"]["revision"], kind="round", text=secrets.token_hex(16))
         card = wait(lambda m: any(a.sent.is_set() for a in endpoints))
         write(0, action="meeting.cancel", meeting_id=mid, meeting_revision=card["revision"])
         wait(lambda m: m["phase"] == "CANCELLED" and not m["active"])
@@ -838,7 +839,7 @@ def exercise_roles(kind, endpoints, refs, call, project, source, env):
             assert not project("director", action="manager").get("agent")
             project("director", action="appoint", agent=adviser, projects=["residents"],
                     level=1, epoch=0, expires_ms=4102444800000)
-        result = project("director", action=operation, project="residents", text="report",
+        result = project("director", action=operation, project="residents", text=secrets.token_hex(16),
                          request_id=f"verify-{role}")
         assert result["status"] == "report"
         verify(api, i + 2, role)
