@@ -59,6 +59,16 @@ impl TurnIntent {
 /// Split `raw` into `(outer_unquoted, quoted_segments)`, handling paired CJK
 /// and ASCII quotation marks (`「」`, `『』`, `“”`, `‘’`, `""`, `''`).
 pub(super) fn split_quoted_spans(raw: &str) -> (String, Vec<String>) {
+    split_quotes(raw, false)
+}
+
+/// A mask for locating clause boundaries in the original authenticated text.
+/// Mask one space per byte so non-ASCII quotations cannot shift offsets.
+pub(super) fn quote_mask(raw: &str) -> String {
+    split_quotes(raw, true).0
+}
+
+fn split_quotes(raw: &str, preserve_offsets: bool) -> (String, Vec<String>) {
     let mut outer = String::with_capacity(raw.len());
     let mut quoted = Vec::new();
     let chars: Vec<(usize, char)> = raw.char_indices().collect();
@@ -86,9 +96,13 @@ pub(super) fn split_quoted_spans(raw: &str) -> (String, Vec<String>) {
         if let Some(end_ch) = closer {
             if let Some(rel_end) = chars[i + 1..].iter().position(|&(_, c)| c == end_ch) {
                 let close_idx = i + 1 + rel_end;
-                let seg: String = chars[i + 1..close_idx].iter().map(|&(_, c)| c).collect();
-                quoted.push(seg);
-                outer.push(' ');
+                if preserve_offsets {
+                    let end = chars[close_idx].0 + end_ch.len_utf8();
+                    outer.extend(std::iter::repeat_n(' ', end - chars[i].0));
+                } else {
+                    quoted.push(raw[chars[i].0 + ch.len_utf8()..chars[close_idx].0].to_owned());
+                    outer.push(' ');
+                }
                 i = close_idx + 1;
                 continue;
             }

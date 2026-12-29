@@ -1,4 +1,5 @@
 use super::*;
+mod english;
 
 const REQUEST: &str = "请先给 delta 项目下单，做导出功能，验收后再给 omega 项目下单，做导入功能。";
 
@@ -251,6 +252,9 @@ fn v22_cross_project_wake_and_acceptance_share_the_transaction() {
 fn v02_cross_project_order_depends_on_the_users_link_not_the_models_chosen_item() {
     for (text, ordered) in [
         (REQUEST, true),
+        ("Please assign export to project delta. Please strengthen project omega by adding tests.",false),
+        ("Please assign export to project delta. Then, please assign import to project omega.",true),
+        ("Please assign export to project delta. After acceptance, please assign import to project omega. Do not wait for a demo.",true),
         (
             "请先给 delta 项目下单做导出验收后再给 omega 项目下单做导入。",
             true,
