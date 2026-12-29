@@ -265,6 +265,7 @@ impl App {
             .or_else(|| literal.strip_prefix("switch to "))
         {
             let name = name.trim();
+            self.projects = client.list_projects().await?;
             if self.projects.iter().any(|p| p.name == name) {
                 self.composer.draft.sent(Action::Write, &value);
                 return self.load_room(client, name.to_owned(), false).await;

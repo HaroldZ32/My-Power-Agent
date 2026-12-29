@@ -556,7 +556,7 @@ impl App {
                 return self.begin(Op::Personal(personal::Operation::Contacts))
             }
             Char('d') if ctrl => return self.begin(Op::Direct(direct::Operation::Contacts)),
-            Char('p') if ctrl && !home => self.choose_project(),
+            Char('p') if ctrl && !home => return self.begin(Op::Talk(Action::Projects)),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
             Char(_) if ctrl => {}
             Char('@')

@@ -481,7 +481,7 @@ impl App {
                 return Some((Op::Models, format!("{role}.default")))
             }
             Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
-            Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Talk(Action::Projects) => return Some((op, String::new())),
             Op::Delegations => return self.open_delegations(),
             Op::ScopeMenu => self.scope_menu(),
             Op::Scope(i, approve) => self.review_scope(i, approve),
@@ -812,7 +812,7 @@ impl App {
         match key.code {
             Char('q' | 'Q') => self.quit = true,
             Char('?') if self.modern() => self.page_help(),
-            Char('p' | 'P') if self.modern() => self.choose_project(),
+            Char('p' | 'P') if self.modern() => return self.begin(Op::Talk(Action::Projects)),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
             Char('i' | 'I') if self.tab == self::Tab::Conversation => {
                 self.composer.browsing = false

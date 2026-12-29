@@ -100,10 +100,21 @@ def holds(d):
                 "工程已停止" if zh else "Project stopped"],
                 absent=["工单暂缓" if zh else "Order on hold"])
     assert [lab.board(project) for project in ("a", "other")] == before
+    # A second authorized view can change the project while Home is open.
+    # Reopening /project must read the new state in this same terminal.
+    with Terminal(lab).open("en", 134, 42) as tty:
+        for action, status in (("pause", "paused"), ("resume", "active")):
+            lab.request(f"projects/other/{action}", {})
+            tty.say("/project")
+            save(tty, d.frames, f"project-{status}", [f"other  ·  {status}"])
+            tty.keys("Escape")
+            tty.wait("Conversation", absent=("Choose action",))
+    held_after, = lab.board("other")["orders"]
+    assert held_after["hold"] and held_after["state"] == "LOCKED" and lab.board("a")["stopped"]
     assert records(lab, "SELECT count(*) FROM work_runs") == [(0,)]
     assert records(lab, "SELECT count(*) FROM chat_requests") == [(0,)]
     assert d.api.posts + d.trace.posts == calls
-    print("AUTONOMY " + json.dumps(dict(user_actions=6, model_requests=0, roots=0, runs=0,
+    print("AUTONOMY " + json.dumps(dict(user_actions=12, model_requests=0, roots=0, runs=0,
                                         approvals=0, dispatches=0, notifications=0)))
 
 

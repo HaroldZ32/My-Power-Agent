@@ -561,7 +561,7 @@ impl App {
                 self.composer.draft.sent(Action::Write, raw);
                 self.clear_dialogue();
                 self.room.forget_review();
-                self.choose_project();
+                return Some(self.begin(Op::Talk(Action::Projects)));
             }
             "那给他加个测试" | "给他加个测试" | "加一个测试" => {
                 self.clarify_test();

@@ -761,6 +761,13 @@ impl App {
         let mut secret = None;
         match action {
             Meeting(m) => return self.handle_meeting(client, m, &value).await,
+            Projects => {
+                // Home and another authorized session can both pause or
+                // resume a project without reloading this conversation.
+                self.projects = client.list_projects().await?;
+                self.choose_project();
+                return Ok(());
+            }
             All => {
                 self.load_room(client, String::new(), false).await?;
                 if std::mem::take(&mut self.composer.workspace) {
