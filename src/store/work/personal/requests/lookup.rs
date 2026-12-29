@@ -73,9 +73,6 @@ pub(super) fn needs_project_clarification(targets: &[Value]) -> bool {
 impl Call<'_> {
     pub(super) fn targets(&self) -> Result<Vec<Value>> {
         let project = self.args["project"].as_str().unwrap_or("").trim();
-        if let Some(target) = plans::manager::goal_target(self, project)? {
-            return Ok(vec![target]);
-        }
         if project.is_empty() {
             let ident = if self.secretary() {
                 self.turn["to"]["identity"].as_str()
@@ -163,7 +160,12 @@ impl Call<'_> {
         let name = field(selected, "project")?;
         let uid = field(selected, "instance")?;
         project_ref(self.db, name, uid)?;
-        plans::manager::routing::decide(self.turn, &director::appointment(self.db)?, name, uid)?;
+        let appointment = director::appointment(self.db)?;
+        director::authority::Sender::from_turn(self.turn)
+            .and_then(|sender| {
+                director::authority::route(sender, &appointment, name, uid, now_ms())
+            })
+            .map_err(|why| Error::Conflict(why.into()))?;
         Ok(())
     }
 

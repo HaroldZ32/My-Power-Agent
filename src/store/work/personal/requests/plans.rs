@@ -4,7 +4,6 @@ use super::*;
 mod assignment;
 mod briefing;
 pub(super) mod choices;
-mod continuation;
 mod coordination;
 pub(in crate::store::work::personal) mod delegation;
 pub(super) mod goal;
@@ -13,12 +12,12 @@ mod group;
 mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
-pub(in crate::store::work::personal) mod manager;
 mod meeting;
 pub(in crate::store::work) mod message;
 mod model_config;
 pub(in crate::store::work::personal) mod order;
 mod person;
+mod personnel;
 pub(in crate::store) mod project;
 mod staffing;
 
@@ -52,7 +51,11 @@ fn entries(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
 }
 
-pub(super) fn step(db: &Connection, id: &str, key: &str) -> Result<Option<Value>> {
+pub(in crate::store::work::personal) fn step(
+    db: &Connection,
+    id: &str,
+    key: &str,
+) -> Result<Option<Value>> {
     Ok(db
         .query_row(
             "SELECT body FROM chat_plan_steps WHERE request=? AND step=?",
@@ -82,7 +85,6 @@ enum Preview {
     Discover(Value),
     Clarify(Value),
     Unavailable(&'static str),
-    BlockedByIntent(crate::store::work::personal::intent::TurnDisposition),
 }
 
 type PlanCheck<T> = Result<std::result::Result<T, Preview>>;
@@ -101,15 +103,16 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Res
         };
         return ordinary(&native, env, previous, capacity);
     }
-    if let Some(question) = delegation::clarify_alias(call)? {
-        return Ok(question);
+    let mut proposal = ordinary(call, env, previous, capacity)?;
+    if let Preview::Plan(effect) = &mut proposal {
+        delegation::restore(call, effect)?;
     }
-    delegation::attach(call, manager::preview(call, env, previous, capacity)?)
+    Ok(proposal)
 }
 
 fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
     use crate::store::work::personal::catalog::PlanTool;
-    if !call.secretary() && !manager::routing::direct_tool(call.turn, call.tool, call.args) {
+    if !call.secretary() {
         return invalid("secretary_required");
     }
     let Some(plan_tool) = PlanTool::parse(call.tool) else {
@@ -134,19 +137,17 @@ fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Re
         PlanTool::ModelConfig => model_config::preview(call, env, previous),
     }?;
     if let Preview::Plan(effect) = &mut preview {
-        manager::annotate(call.db, effect)?;
+        personnel::annotate(call.db, effect)?;
     }
     Ok(preview)
 }
 
 // Derive whether this change can release work from the reviewed effect.
-// Explicit user holds apply even when an existing queue enables execution.
+// Existing automatic dispatch is part of the effect shown in review.
 pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
     let ek = effect["kind"].as_str().unwrap_or("plan");
     let ea = effect["action"].as_str();
-    if manager::gate(effect) {
-        false
-    } else if ek == "governance" {
+    if ek == "governance" {
         effect["execution_impact"]["may_start_work"] == true
     } else if ek == "order" {
         let scheduling_live = effect["target"]["automatic"] == true
@@ -686,16 +687,6 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
 }
 
 fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
-    if call.tool == "chat_goal" && call.args["action"] == "create" {
-        if let Some(project) =
-            manager::goal_target(call, call.args["project"].as_str().unwrap_or("").trim()).ok()?
-        {
-            return Some((
-                project["project"].as_str()?.to_owned(),
-                project["instance"].as_str()?.to_owned(),
-            ));
-        }
-    }
     if let Some(pair) = matters::resolve_project_from_args(call.db, call.args) {
         return Some(pair);
     }
@@ -736,37 +727,6 @@ fn effective_plan_topic(call: &Call<'_>) -> Option<(String, String)> {
     let p = refs[0]["project"].as_str()?.to_owned();
     let u = refs[0]["instance"].as_str()?.to_owned();
     Some((p, u))
-}
-
-fn record_intent_block(
-    call: &Call<'_>,
-    resolved_topic: Option<(String, String)>,
-    disp: crate::store::work::personal::intent::TurnDisposition,
-) -> Result<Value> {
-    let mut resource = json!({"kind": "plan_guard"});
-    if let Some((p, u)) = resolved_topic {
-        resource["topic_project"] = json!(p);
-        resource["topic_instance"] = json!(u);
-    } else if let Some(raw_p) = call.args["project"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        resource["unresolved_topic_project"] = json!(raw_p);
-    }
-    call.record(
-        &resource,
-        json!({
-            "state": "blocked_by_turn_intent",
-            "blocked_by_intent": true,
-            "disposition": disp.as_str(),
-            "reason": "non_delegating_turn_cannot_create_plan",
-            "next_steps": [
-                "answer_or_clarify_in_conversation_without_persisting_matter",
-                "wait_for_explicit_user_delegation_before_proposing"
-            ],
-        }),
-    )
 }
 
 /// Only a recorded single choice can supply a scope. A text answer or a
@@ -813,8 +773,20 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         let proposal = preview(call, env, &Value::Null, capacity)?;
         return present_proposal(call, proposal, &Value::Null);
     }
-    use crate::store::work::personal::intent;
-    let resolved_topic = effective_plan_topic(call);
+    if let Some(id) = call.turn["decision_id"].as_str() {
+        let q = get(call.db, id)?;
+        if q["kind"] == "question"
+            && q["tool"] == call.tool
+            && q["input"]["action"] == call.args["action"]
+            && (q["clear_scopes"].is_array()
+                || (q["input"]["method"] == "archive" && q["office_options"][0]["field"] == "goal"))
+            && !q["resource"]["topic_instance"]
+                .as_str()
+                .is_some_and(|uid| answered_scope(call, id, uid))
+        {
+            return conflict("stale_review");
+        }
+    }
     let prior = match call.turn["decision_id"].as_str() {
         Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
         _ => {
@@ -833,98 +805,13 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
                 .unwrap_or(Value::Null)
         }
     };
-    // A revision refers to the reviewed item even if its regenerated tool
-    // input omits the optional selector. Never infer a different slot.
-    let mut revised;
-    let bound;
-    let call = if delegation::revising(call, &prior) && call.args.get("item").is_none() {
-        let slot = prior["effect"]["dispatch_item"]["slot"]
-            .as_u64()
-            .and_then(|n| n.checked_add(1))
-            .ok_or_else(|| Error::Conflict("invalid_dispatch_item".into()))?;
-        revised = call.args.clone();
-        revised["item"] = json!(slot);
-        bound = Call {
-            args: &revised,
-            id: call.id.clone(),
-            ..*call
-        };
-        &bound
-    } else {
-        call
-    };
-    let scoped = delegation::scoped_turn(call, resolved_topic.as_ref())?;
-    let with_constraints;
-    let call = if let Some(turn) = &scoped {
-        with_constraints = Call {
-            turn,
-            id: call.id.clone(),
-            ..*call
-        };
-        &with_constraints
-    } else {
-        call
-    };
-    let project = resolved_topic.as_ref().map(|(p, _)| p.as_str());
-    if let Some(disp) =
-        intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)
-    {
-        if disp != intent::TurnDisposition::ExplicitHold
-            || !intent::scoped::permits_review(
-                call.turn,
-                call.tool,
-                call.args,
-                project,
-                |name| matches!(matters::match_live_project(call.db, name), Ok(Some(_))),
-                |id| {
-                    resolved_topic
-                        .as_ref()
-                        .is_some_and(|(_, uid)| answered_scope(call, id, uid))
-                },
-            )
-        {
-            return record_intent_block(call, resolved_topic, disp);
-        }
-    }
-    if let Some(reply) = delegation::replay(call, resolved_topic.as_ref(), &prior)? {
-        return Ok(reply);
-    }
     let proposal = preview(call, env, &prior, capacity)?;
-    if let Some(block) = continuation::check(call, &proposal)? {
-        return Ok(block);
-    }
     present_proposal(call, proposal, &prior)
 }
 
 fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result<Value> {
     match proposal {
-        Preview::Plan(effect) => {
-            if call.turn["dispatch_protocol"]!=2 && crate::store::work::personal::intent::turn_holds_execution(call.turn) {
-                let enables_execution = may_start_work(&effect)
-                    || (effect["kind"] == "order"
-                        && effect["action"] == "accept"
-                        && (effect["impact"]["wakes_parent"] == true
-                            || effect["impact"]["unblocks_dependents"] == true));
-                if enables_execution {
-                    let topic = match (
-                        effect["target"]["project"].as_str(),
-                        effect["target"]["instance"].as_str(),
-                    ) {
-                        (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
-                        _ => effective_plan_topic(call),
-                    };
-                    return record_intent_block(
-                        call,
-                        topic,
-                        crate::store::work::personal::intent::TurnDisposition::ExplicitHold,
-                    );
-                }
-            }
-            present(call, effect, prior)
-        }
-        Preview::BlockedByIntent(disp) => {
-            record_intent_block(call, effective_plan_topic(call), disp)
-        }
+        Preview::Plan(effect) => present(call, effect, prior),
         Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
         Preview::Discover(plan) => Ok(json!({"model_discovery":plan})),
         Preview::Clarify(mut question) => {
@@ -1873,9 +1760,7 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     let id = field(r, "id")?;
     let turn = receipt(db, field(r, "turn")?)?;
     check_plan_turn(db, &turn, r)?;
-    if turn["model"]["origin"] != "secretary"
-        && !manager::routing::direct_tool(&turn, field(r, "tool")?, &r["input"])
-    {
+    if turn["model"]["origin"] != "secretary" {
         return conflict("stale_review");
     }
     provenance::check_review(db, &turn, r, req)?;
@@ -2982,8 +2867,11 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
     }
     // A failed advisory call cannot be retried as a project write. A stale
     // assignment that has not issued anything has no partial work to resume.
-    if manager::gate(&r["effect"])
-        || (r["effect"]["coordination"].is_object() && summary(db, field(&r, "id")?)?.is_empty())
+    if matches!(
+        r["effect"]["action"].as_str(),
+        Some("consult_manager" | "confirm_secretary")
+    ) || ((r["effect"]["coordination"].is_object() || r["decision"]["decision"] == "dispatch")
+        && summary(db, field(&r, "id")?)?.is_empty())
     {
         delegation::interrupt(db, &r, delegation::Interruption::Unknown)?;
         let out = publish(
@@ -3017,7 +2905,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
         "unified_state": result["unified_state"],
         "confirmed": result["confirmed"],
         "tool": r["tool"],
-        "completed_action": continuation::action(&r["effect"]),
+        "completed_action": r["effect"]["action"].as_str().or_else(||r["effect"]["mode"].as_str()).or_else(||r["effect"]["kind"].as_str()).unwrap_or_default(),
         "request": r["id"],
         "receipt_ref": result["receipt_ref"],
         "receipt_summary": result["receipt_summary"],
@@ -3059,7 +2947,6 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     db.execute("UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
         '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
         params![if resume{"queued"}else{"done"},field(r,"id")?,continuation.to_string(),turn])?;
-    manager::routing::refresh_leader(db, r)?;
     progress::completed(db, turn, field(r, "id")?, resume)?;
     if resume {
         result["resume"] = receipt(db, turn)?;
@@ -3076,21 +2963,14 @@ pub(in crate::store::work) fn perform(
     let id = field(req, "id")?;
     let r = get(tx, id)?;
     let issuing = req["phase"] == "issue";
-    let direct = r["decision"]["decision"] == "dispatch";
-    let mandate = r["decision"]["decision"] == "manager_advice"
-        && r["effect"]["action"] == "consult_manager"
-        && r["decision"]["epoch"] == r["effect"]["manager"]["epoch"];
-    if r["kind"] != "plan"
-        || r["state"] != "executing"
-        || !(mandate || direct || r["decision"]["decision"] == "approve")
-    {
+    if r["kind"] != "plan" || r["state"] != "executing" || r["decision"]["decision"] != "approve" {
         if !issuing && r["kind"] == "plan" && r["state"] == "done" {
             let reply = delegation::saved(tx, &r)?.unwrap_or_else(|| r["receipt"].clone());
             return Ok(ControlOutcome::plain(reply));
         }
         return conflict("inactive_plan");
     }
-    let mut turn = receipt(tx, field(&r, "turn")?)?;
+    let turn = receipt(tx, field(&r, "turn")?)?;
     provenance::check_review(tx, &turn, &r, &r["decision"])?;
     if turn["reply_protocol"] != 1 {
         return conflict("review_required_after_upgrade");
@@ -3098,7 +2978,7 @@ pub(in crate::store::work) fn perform(
     // A local receipt remains available even when the user declined a follow-up.
     let mut held;
     let req = if req["resume"] == true
-        && (r["reviewed_operation"] == true || intent::turn_holds_reply(&turn))
+        && (r["reviewed_operation"] == true || turn["dispatch_protocol"] != 2)
     {
         held = req.clone();
         held["resume"] = json!(false);
@@ -3111,13 +2991,8 @@ pub(in crate::store::work) fn perform(
             return Ok(out);
         }
     }
-    if !mandate && r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
+    if r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
         return conflict("plan_expired");
-    }
-    delegation::constrain(tx, &mut turn, &r["effect"])?;
-    if direct && manager::routing::direct_decision(tx, &turn, &r)?.as_ref() != Some(&r["decision"])
-    {
-        return conflict("dispatch_context_changed");
     }
     if turn["progress"]["wake"].is_string() && turn["waiting"] == id {
         // A duplicate approval cannot skip a pending reconciliation or
@@ -3292,12 +3167,6 @@ pub(in crate::store::work) fn perform(
         }
     }
     let envelope_changed = r["envelope"].is_object() && fresh_envelope != r["envelope"];
-    if manager::gate(&r["effect"]) {
-        if effect != r["effect"] || envelope_changed {
-            return conflict("manager_context_changed");
-        }
-        return manager::advance(tx, &call, &r, req, capacity);
-    }
     if effect != r["effect"] || envelope_changed {
         if r["reviewed_operation"] == true {
             let result = publish(

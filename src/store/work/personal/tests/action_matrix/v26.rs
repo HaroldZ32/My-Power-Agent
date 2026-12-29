@@ -144,9 +144,15 @@ fn v26_all_m71_operations_have_an_explicit_route_and_scoped_discovery() {
             ("local_human_composer", "member", false),
             ("result_event", "leader", false),
         ] {
-            let turn = json!({"source":source,"dispatch_role":role});
+            let turn = json!({"source":source,"dispatch_role":role,"dispatch_protocol":2});
+            let expected = expected
+                || role == "manager"
+                    && matches!(
+                        op,
+                        "chat_meeting.open" | "chat_coordination.wait" | "chat_coordination.move"
+                    );
             assert_eq!(
-                requests::plans::manager::routing::direct_tool(&turn, tool, &args),
+                requests::v2::direct::allows_call(&turn, tool, &args),
                 expected,
                 "{op}: {source} / {role}"
             );

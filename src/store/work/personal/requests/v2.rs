@@ -2,7 +2,7 @@
 //! the current leaf of a paged question identifies a business operation.
 use super::*;
 pub(in crate::store::work) mod dependencies;
-pub(super) mod direct;
+pub(in crate::store::work::personal) mod direct;
 mod existing;
 mod manager;
 pub(super) mod operations;
@@ -612,6 +612,9 @@ pub(in crate::store::work) fn tool_tx(
     capacity: i64,
 ) -> Result<ControlOutcome> {
     let t = receipt(tx, field(req, "request_id")?)?;
+    if t["dispatch_protocol"] != 2 {
+        return conflict("upgrade_required_dispatch_v2");
+    }
     let manager_action = direct::is_direct(&t)
         && matches!(
             req["tool"].as_str(),
@@ -623,10 +626,9 @@ pub(in crate::store::work) fn tool_tx(
                 && action::ORDER_CONTROLS
                     .iter()
                     .any(|(name, _)| req["args"]["action"] == *name));
-    if t["dispatch_protocol"] != 2
-        || (!office_action
-            && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
-            && !manager_action)
+    if !office_action
+        && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
+        && !manager_action
     {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
@@ -666,7 +668,7 @@ pub(in crate::store::work) fn tool_tx(
         tool: field(req, "tool")?,
         id: mint_random_hex(16)?,
     };
-    if !call.secretary() && !plans::manager::routing::direct_tool(&origin, call.tool, args) {
+    if !call.secretary() && !direct::allows_call(&origin, call.tool, args) {
         return conflict("office_dispatch_not_authorized");
     }
     if office_action {

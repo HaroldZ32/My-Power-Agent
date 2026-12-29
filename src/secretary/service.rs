@@ -164,17 +164,6 @@ impl Services {
         });
         before != sessions.len()
     }
-    pub(super) fn interrupt_manager_request(&self, id: &str) {
-        if let Ok(mut sessions) = self.0.lock() {
-            sessions.retain(|_, s| {
-                if s.role == ServiceRole::Manager && s.context["reviewed_manager_request"] == id {
-                    s.stop.send_replace(Some("service_interrupted"));
-                    return false;
-                }
-                true
-            });
-        }
-    }
     pub(super) fn interrupt_personal(&self, id: &str) {
         if let Ok(mut sessions) = self.0.lock() {
             sessions.retain(|_, s| {
@@ -800,9 +789,7 @@ impl ControlPlaneHandle {
         let clock = window.subscribe();
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
-        let manager_review = context["reviewed_manager_request"].clone();
         let workbench = context["workbench_dispatch"].clone();
-        let manager_attempt = context["manager_attempt"].clone();
         let queued_manager = context["manager_queue"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
@@ -879,17 +866,6 @@ impl ControlPlaneHandle {
             let current = resolve_role().await?;
             if current["appointment"] != *appointment {
                 return Err(ControlError::Conflict("appointment_changed".into()));
-            }
-            if role == ServiceRole::Manager && manager_review.is_string() {
-                let checked = self
-                    .secretary_store(json!({"action":"personal.perform","id":manager_review,
-                    "phase":"manager_check","manager_attempt":manager_attempt,"platform":self.plan_platform().await}))
-                    .await?;
-                if checked["valid"] != true {
-                    return Err(invalid("manager_request_expired"));
-                }
-                self.event_bus()
-                    .personal_event(json!({"request_id":checked["turn"]}));
             }
             if role == ServiceRole::Manager && workbench.is_object() {
                 self.secretary_store(json!({"action":"dispatch.check","ticket":workbench}))
@@ -971,14 +947,6 @@ impl ControlPlaneHandle {
                         if output.len() > 32768 {
                             return Err(invalid("service_reply_too_large"));
                         }
-                        if role == ServiceRole::Manager && manager_review.is_string() {
-                            let reply: Value = serde_json::from_str(&output)
-                                .map_err(|_| invalid("invalid_manager_advice"))?;
-                            let saved=self.secretary_store(json!({"action":"personal.manager_receipt","id":manager_review,"manager_attempt":manager_attempt,"reply":reply})).await?;
-                            if saved["recorded"] == true {
-                                self.event_bus().personal_event(json!({"request_id":saved["turn"],"manager_receipt":manager_review}));
-                            }
-                        }
                         if role == ServiceRole::Manager && workbench.is_object() {
                             let reply: Value = serde_json::from_str(&output)
                                 .map_err(|_| invalid("invalid_manager_advice"))?;
@@ -1026,22 +994,6 @@ impl ControlPlaneHandle {
                 if queued_manager.is_object() {
                     self.manager_queue_call("live", &queued_manager).await?;
                 }
-                if !manager_review.is_string() {
-                    return Ok(());
-                }
-                let request = self
-                    .secretary_store(json!({"action":"personal.request","id":manager_review}))
-                    .await?;
-                if request["state"] != "executing"
-                    || request["decision"]["decision"] != "manager_advice"
-                        && request["expires_ms"]
-                            .as_i64()
-                            .is_some_and(|end| end <= crate::orchestrator::now_ms())
-                {
-                    return Err(invalid("manager_request_expired"));
-                }
-                self.event_bus()
-                    .personal_event(json!({"request_id":request["turn"],"slow":true}));
             }
             Ok(())
         };

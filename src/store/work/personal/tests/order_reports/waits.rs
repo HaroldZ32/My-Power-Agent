@@ -71,6 +71,7 @@ fn v16_internal_work_locks_remain_internal_after_the_original_blocker_clears() {
             }
             "approval" => root.approval = true,
             "permission" => {
+                root.planning = false;
                 root.bound_to_policy = true;
                 root.write_paths = vec!["private".into()];
                 locked.dispatch.allowed = Some(vec!["public".into()]);

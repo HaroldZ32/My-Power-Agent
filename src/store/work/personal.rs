@@ -3,7 +3,7 @@
 use super::*;
 use rusqlite::Transaction;
 pub(in crate::store) mod catalog;
-mod intent;
+pub(super) mod dispatch_brief;
 mod legacy;
 pub(super) mod manager_queue;
 mod matters;
@@ -18,7 +18,7 @@ pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
-pub(super) use requests::plans::{inquiry, manager::brief as dispatch_brief, message, perform};
+pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::v2::{approve_tx, dependencies::advance_dependencies, tool_tx};
 
 // Dependency and manager callbacks can run after the personal turn ends.
@@ -86,7 +86,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
-    requests::recover(db, false)?;
+    requests::recover(db)?;
     requests::items::recover(db, false)?;
     orders::retire_legacy(db)?;
     // With recovery disabled, manual review must remain reachable.
@@ -427,11 +427,6 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     let office = director::appointment(db)?;
     let manager = office["agent"] == contact.address.id;
     let session = requests::session_with_seat(db, &contact.address.identity, &selected, &seat)?;
-    let turn_intent = if req["dispatch_protocol"] == 2 {
-        Value::Null
-    } else {
-        intent::classify_utterance(&prompt).to_json(&prompt, "local_human_composer")
-    };
     let mut body = json!({
         "session": session,
         "reply_protocol": 1,
@@ -443,7 +438,6 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "source": "local_human_composer",
         "text": text,
         "prompt": prompt,
-        "turn_intent": turn_intent,
     });
     if !sources.is_empty() {
         if selected["origin"] != "secretary" {
@@ -1030,9 +1024,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
                 &json!({"action":"personal.decide","id":id,
                 "revision":request["revision"],"decision":"cancel"}),
             )?;
-            let mut stopped = receipt(db, key)?;
-            stopped["stop_manager"] = json!(id);
-            return Ok(stopped);
+            return receipt(db, key);
         }
     }
     if !matches!(turn["status"].as_str(), Some("queued" | "generating")) {
@@ -1068,16 +1060,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
                 "UPDATE personal_turns SET status='waiting',updated_ms=? WHERE request_id=?",
                 params![now_ms(), key],
             )?;
-            let mut waiting = receipt(db, key)?;
-            if req["action"] == "personal.finish"
-                && requests::plans::manager::reserve(db, &waiting, id)?
-            {
-                // A one-shot instruction for the controller, never persisted in
-                // the turn returned to a model or on a duplicate finish.
-                waiting = receipt(db, key)?;
-                waiting["manager_consultation"] = json!(id);
-            }
-            return Ok(waiting);
+            return receipt(db, key);
         }
         db.execute("UPDATE chat_requests SET state='cancelled' WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred')",[id])?;
         manager_queue::cancel_declined(db)?;
@@ -1155,7 +1138,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         }
         "personal.tool" => requests::tool(tx, req),
         "personal.pause" => recovery::plan_failed(tx, req),
-        "personal.manager_receipt" => requests::plans::manager::receive(tx, req),
+        "personal.manager_receipt" => conflict("review_required_after_upgrade"),
         "personal.request" => requests::inspect(tx, req),
         "personal.evidence" => requests::evidence(tx, req),
         "personal.decide" => {
@@ -1173,6 +1156,11 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.budget" => legacy::receipt(tx, req),
         "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
+        "personal.send" if req.get("dispatch_protocol").is_none() => {
+            let mut replay = req.clone();
+            replay["action"] = json!("personal.legacy_receipt");
+            begin(tx, &replay)
+        }
         "personal.send" | "personal.legacy_receipt" => begin(tx, req),
         "personal.ready" => ready_round(
             tx,
@@ -1492,9 +1480,45 @@ mod tests {
         assert_eq!(fresh["items"], json!([]));
     }
 
+    // An existing M71 item was frozen in a prior transaction. Reconstruct
+    // that ledger using the typed writer, without parsing the original.
+    fn historical_root(db: &Connection, key: &str, project: &str) {
+        use crate::store::dispatch::{seal, Item, Source};
+        let turn = receipt(db, key).unwrap();
+        let original = field(&turn, "text").unwrap();
+        let tx = db.unchecked_transaction().unwrap();
+        let source = Source {
+            issuer: "0",
+            device: "local",
+            request: key,
+            audience: field(&turn["to"], "identity").unwrap(),
+            session: field(&turn, "session").unwrap(),
+            original,
+        }
+        .record(&tx)
+        .unwrap();
+        let uid = knowledge::uid(&tx, project).unwrap();
+        Item {
+            uid: &uid,
+            source: &source,
+            slot: 0,
+        }
+        .freeze(
+            &tx,
+            original,
+            &json!({"project":project,"read_only":false,"hold":false,"clause":0}),
+        )
+        .unwrap();
+        seal(&tx, &source).unwrap();
+        tx.commit().unwrap();
+    }
+
     fn tool_request(db: &Connection, key: &str, op: &str, args: &Value) -> Value {
         begin_with_read_policy(db, &message(db, key), op != "chat_lookup").unwrap();
         launch(db, key).unwrap();
+        if op == "chat_goal" && args["action"] == "create" {
+            historical_root(db, key, field(args, "project").unwrap());
+        }
         let req = json!({"action":"personal.tool","request_id":key,"actor":secretary_id(db).unwrap(),"tool":op,"args":args});
         let mut forged = req.clone();
         forged["actor"] = json!("0");
@@ -1625,36 +1649,14 @@ mod tests {
                 1
             );
             if scenario == "legacy" {
-                // Writer 56 could park another decision on the same turn
-                // while the first delivery still awaited its own reply.
-                launch(db, key).unwrap();
-                let follow = requests::tool(
-                    db,
-                    &json!({"request_id":key,"actor":from.id,
-                    "tool":"chat_question","args":{"question":"Which time?","choices":[]}}),
-                )
-                .unwrap();
-                finish(
-                    db,
-                    &json!({"request_id":key,"reason":"service_interrupted"}),
-                )
-                .unwrap();
+                assert!(sent["resume"].is_null());
+                assert!(launch(db, key).is_err());
                 db.execute("UPDATE personal_turns SET body=json_remove(body,'$.reply_protocol') WHERE request_id=?", [key]).unwrap();
                 let deadline = now_ms() + 60_000;
                 db.execute("UPDATE chat_inquiries SET scope=json_remove(scope,'$.reply_protocol'),deadline=?", [deadline]).unwrap();
                 assert!(direct::dialogue::next(db, None).unwrap().is_null());
-                let pending = requests::get(db, field(&follow, "request").unwrap()).unwrap();
-                requests::decide(
-                    db,
-                    &json!({"id":pending["id"],"revision":pending["revision"],
-                    "decision":"answer","text":"07:45"}),
-                )
-                .unwrap();
-                assert_eq!(receipt(db, key).unwrap()["reply_protocol"], 1);
-                assert!(
-                    direct::dialogue::next(db, None).unwrap().is_null(),
-                    "a later answer revived the earlier message"
-                );
+                recovery::recover_pending(db).unwrap();
+                assert!(direct::dialogue::next(db, None).unwrap().is_null());
                 assert_eq!(
                     db.query_row("SELECT deadline FROM chat_inquiries", [], |r| r
                         .get::<_, i64>(0))
@@ -1792,225 +1794,6 @@ mod tests {
         assert_eq!(b.orders.len(), 1);
         assert!(b.orders[0].write_paths.is_empty() && !b.automatic);
         assert_eq!(done["result"]["goal"], b.orders[0].id);
-    }
-
-    #[test]
-    fn goal_scope_is_resolved_before_advice_and_the_title_is_not_a_selector() {
-        let mut s = store();
-        team(&mut s, "delta");
-        s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
-        people::insert(&s.db, "8921", "Alex").unwrap();
-        let uid = knowledge::uid(&s.db, "delta").unwrap();
-        director::replace_appointment(
-            &s.db,
-            Some("8921"),
-            &json!({
-                "level":2,"projects":{"delta":uid},"expires_ms":now_ms()+60000
-            }),
-        )
-        .unwrap();
-        let start = |key: &str, text: &str| {
-            let mut msg = message(&s.db, key);
-            msg["text"] = json!(text);
-            begin(&s.db, &msg).unwrap();
-            launch(&s.db, key).unwrap()
-        };
-        let tool = |key: &str, tool: &str, args: &Value| {
-            requests::tool(
-                &s.db,
-                &json!({"actor":secretary_id(&s.db).unwrap(),"tool":tool,
-                "request_id":key,"args":args,"platform":{"installed":["pi"]}}),
-            )
-        };
-        start("first", "让 delta 里的助手随时知道今天是哪天");
-        let mut a =
-            json!({"action":"create","project":"delta","dispatch":"queue","goal":"日期与时区"});
-        // Scope and verification are the Leader's work. Omitting paths
-        // leaves the task in planning and never authorizes wider writes.
-        a["work_kind"] = json!("read_only");
-        a["write_paths"] = json!(["src"]);
-        assert_eq!(
-            tool("first", "chat_goal", &a).unwrap()["reason"],
-            "read_only_goal_has_writes"
-        );
-        a["work_kind"] = json!("change");
-        a.as_object_mut().unwrap().remove("write_paths");
-        let mut bad_run = a.clone();
-        bad_run["dispatch"] = json!("run");
-        bad_run["max_calls"] = json!(0);
-        assert_eq!(
-            tool("first", "chat_goal", &bad_run).unwrap_err().code(),
-            "goal_execution_grants_retired_upgrade_client"
-        );
-        a["unexpected"] = json!(true);
-        assert_eq!(
-            tool("first", "chat_goal", &a).unwrap_err().code(),
-            "invalid_goal_fields"
-        );
-        a.as_object_mut().unwrap().remove("unexpected");
-        assert!(list(&s.db, &json!({})).unwrap()["pending"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        let ask = tool("first", "chat_goal", &a).unwrap();
-        let id = &ask["request"];
-        let done = finish(
-            &s.db,
-            &json!({"action":"personal.finish","request_id":"first","attempt":1}),
-        )
-        .unwrap();
-        assert_eq!(done["manager_consultation"], *id);
-        requests::plans::pause(&s.db, &json!({"id":id,"reason":"invalid_model_setting"})).unwrap();
-        let turn = start("second", "¿Qué ocurrió con lo de antes?");
-        assert_eq!(
-            turn["prior_failure"]["detail"],
-            "legacy_create_goal_title_rejected"
-        );
-        assert_eq!(turn["prior_failure"]["project_action_executed"], false);
-        for (name, args) in [
-            (
-                "chat_model_config",
-                json!({"action":"service_set","service_role":"manager"}),
-            ),
-            ("chat_goal", a.clone()),
-            ("chat_follow", json!({"action":"dismiss","request":id})),
-        ] {
-            assert_eq!(
-                tool("second", name, &args).unwrap()["blocked_by_intent"],
-                true
-            );
-        }
-        assert!(tool(
-            "second",
-            "chat_follow",
-            &json!({"action":"status","request":id})
-        )
-        .is_ok());
-        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-        assert!(list(&s.db, &json!({})).unwrap()["pending"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
-        assert!(Board::load(&s.db, &p).unwrap().orders.is_empty());
-    }
-
-    #[test]
-    fn manager_advice_reserves_once_without_authorizing_the_project() {
-        let mut s = store();
-        team(&mut s, "delta");
-        s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
-        people::insert(&s.db, "8921", "Alex").unwrap();
-        let uid = knowledge::uid(&s.db, "delta").unwrap();
-        director::replace_appointment(
-            &s.db,
-            Some("8921"),
-            &json!({
-                "level":2,"projects":{"delta":uid},"expires_ms":now_ms()+60000
-            }),
-        )
-        .unwrap();
-        let request = |db: &Connection, key: &str, read: bool| {
-            let mut input = message(db, key);
-            input["text"] = if read {
-                json!("先查一下这个项目进度，安排导出任务。")
-            } else {
-                input["local_sources"] = json!(["/private/input.csv"]);
-                json!("给 delta 安排报表导出")
-            };
-            reviewed_begin(db, &input).unwrap();
-            let turn = launch(db, key).unwrap();
-            if read {
-                let lookup = requests::tool(
-                    db,
-                    &json!({"request_id":key,"actor":secretary_id(db).unwrap(),
-                    "tool":"chat_lookup","args":{"project":"delta","view":"progress"}}),
-                )
-                .unwrap();
-                finish(
-                    db,
-                    &json!({"request_id":key,"attempt":1,"reason":"service_interrupted"}),
-                )
-                .unwrap();
-                let read = requests::decide(
-                    db,
-                    &json!({"id":lookup["request"],"revision":1,"decision":"once"}),
-                )
-                .unwrap();
-                assert_eq!(read["state"], "allowed_once");
-                launch_round(db, key, Some(1)).unwrap();
-            }
-            let mut args = json!({"action":"create","project":"delta","dispatch":"register"});
-            if key == "beta" {
-                assert_eq!(turn["prior_failure"]["manager_sent"], true);
-                args["after_failure"] = json!("retry");
-            }
-            let ask = requests::tool(
-                db,
-                &json!({
-                    "action":"personal.tool","actor":secretary_id(db).unwrap(),"tool":"chat_goal",
-                    "request_id":key,"args":args,
-                    "platform":{"installed":["pi"]}
-                }),
-            )
-            .unwrap();
-            if key == "beta" {
-                assert_eq!(ask["state"], "unavailable", "{ask}");
-                assert_eq!(ask["reason"], "existing_manager_dispatch");
-                assert_eq!(ask["dispatch_state"], "unknown");
-            } else {
-                assert_eq!(ask["state"], "waiting", "{ask}");
-            }
-            let done = json!({"action":"personal.finish","request_id":key,"attempt":if read {2} else {1},"reason":"service_interrupted"});
-            let r = finish(db, &done).unwrap();
-            assert!(finish(db, &done).unwrap()["manager_consultation"].is_null());
-            (ask["request"].clone(), r)
-        };
-        let (read_id, read_turn) = request(&s.db, "lookup", true);
-        assert_eq!(read_turn["manager_consultation"], read_id);
-        let page = list(&s.db, &json!({})).unwrap();
-        assert_eq!(page["items"][0]["manager_consulting"], true);
-        assert_eq!(page["pending"][0]["state"], "executing");
-        let stopped = finish(
-            &s.db,
-            &json!({"action":"personal.interrupt","request_id":"lookup"}),
-        )
-        .unwrap();
-        assert_eq!(stopped["stop_manager"], read_id);
-        assert!(s
-            .secretary(&json!({"action":"personal.perform","id":read_id}))
-            .is_err());
-        let (id, first) = request(&s.db, "alpha", false);
-        assert_eq!(first["manager_consultation"], id);
-        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-        let run = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi"]}});
-        let job = s.secretary(&run).unwrap().value;
-        assert!(job["manager_job"].is_object(), "{job}");
-        assert!(!job.to_string().contains("/private/"));
-        assert!(s.secretary(&run).unwrap().value["manager_job"].is_null());
-        assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-        let check = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi"]},"phase":"manager_check"});
-        assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
-        assert!(s.secretary(&check).is_err());
-        assert!(director::appointment(&s.db).unwrap()["policy"]
-            .get("advice_used")
-            .is_none());
-        recover(&s.db).unwrap();
-        assert_eq!(receipt(&s.db, "alpha").unwrap()["status"], "interrupted");
-        assert!(s.secretary(&run).is_err());
-        let (prior, next) = request(&s.db, "beta", false);
-        assert_eq!(prior, id);
-        assert!(next["manager_consultation"].is_null());
-        let page = list(&s.db, &json!({})).unwrap();
-        assert!(page["pending"].as_array().unwrap().is_empty());
-        let sent: i64 =
-            s.db.query_row(
-                "SELECT count(*) FROM dispatch_attempts WHERE action='manager' AND state='unknown'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(sent, 1);
     }
 
     #[test]
@@ -2204,10 +1987,14 @@ mod tests {
 
     #[test]
     fn native_dead_session_expires_while_business_question_recovers() {
-        let s = store();
-        let db = &s.db;
+        let mut s = store();
+        let tx = s.db.transaction().unwrap();
+        let db = &*tx;
         let key = "parallel-native";
-        begin(db, &message(db, key)).unwrap();
+        let mut msg = message(db, key);
+        msg["dispatch_protocol"] = json!(2);
+        msg["text"] = json!(mint_random_hex(16).unwrap());
+        begin(db, &msg).unwrap();
         launch(db, key).unwrap();
         let id = mint_random_hex(16).unwrap();
         live_prompt(db, key, &id, "question");
@@ -2218,7 +2005,7 @@ mod tests {
         let business = requests::tool(
             db,
             &json!({"request_id":key,"actor":secretary_id(db).unwrap(),
-            "tool":"chat_question","args":{"question":"Where next?","choices":["Left","Right"]}}),
+            "tool":"chat_question","args":{"question":mint_random_hex(16).unwrap(),"choices":["A","B"]}}),
         )
         .unwrap();
         assert_eq!(business["revision"], 1);
@@ -2621,14 +2408,18 @@ mod tests {
 
     #[test]
     fn clarification_replays_only_the_saved_decision_across_restart() {
-        let store = store();
-        let db = &store.db;
-        let r = tool_request(
-            db,
-            "ask",
-            "chat_question",
-            &json!({"question":"What time?","choices":["now","later"],"recommended":2}),
-        );
+        let mut store = store();
+        let tx = store.db.transaction().unwrap();
+        let db = &*tx;
+        let mut input = message(db, "ask");
+        input["dispatch_protocol"] = json!(2);
+        input["text"] = json!(mint_random_hex(16).unwrap());
+        begin(db, &input).unwrap();
+        let t = launch(db, "ask").unwrap();
+        let choice = mint_random_hex(16).unwrap();
+        let r=requests::tool(db,&json!({"request_id":"ask","actor":t["to"]["id"],"attempt":1,
+            "tool":"chat_question","args":{"question":mint_random_hex(16).unwrap(),"choices":["A",choice]}})).unwrap();
+        finish(db,&json!({"action":"personal.finish","request_id":"ask","attempt":1,"answer":mint_random_hex(8).unwrap()})).unwrap();
         let mut reply =
             json!({"action":"personal.decide","decision":"defer","id":r["request"],"revision":1});
         assert_eq!(requests::decide(db, &reply).unwrap()["state"], "deferred");
@@ -2645,10 +2436,7 @@ mod tests {
         assert!(requests::decide(db, &reply).is_err());
         reply["revision"] = json!(1);
         let applied = requests::decide(db, &reply).unwrap();
-        assert_eq!(
-            applied["resume"]["continuation"]["choices"],
-            json!(["later"])
-        );
+        let key = field(&applied, "resume_id").unwrap();
         let repeat = requests::decide(db, &reply).unwrap();
         assert_eq!(repeat["replay"], true);
         assert!(repeat.get("resume").is_none());
@@ -2657,20 +2445,17 @@ mod tests {
             requests::decide(db, &reply).unwrap_err().code(),
             "request_id_conflict"
         );
-        launch(db, "ask").unwrap();
-        finish(
-            db,
-            &json!({"request_id":"ask","answer":"derived from choice"}),
-        )
-        .unwrap();
-        let msg = message(db, "again");
+        let resumed = launch(db, key).unwrap();
+        assert_eq!(resumed["continuation"]["choices"], json!([choice]));
+        let answer = mint_random_hex(16).unwrap();
+        finish(db, &json!({"request_id":key,"answer":answer})).unwrap();
+        let mut msg = message(db, "again");
+        msg["dispatch_protocol"] = json!(2);
+        msg["text"] = json!(mint_random_hex(16).unwrap());
         begin(db, &msg).unwrap();
         let next = launch(db, "again").unwrap();
-        assert_eq!(next["history"].as_array().unwrap().len(), 1);
-        assert_eq!(next["history"][0]["user"], "first");
-        assert!(next["history"][0]["reply"].is_null());
-        assert!(!next.to_string().contains("derived from choice"));
-        assert!(!next.to_string().contains("later"));
+        assert!(!next.to_string().contains(&answer));
+        assert!(!next.to_string().contains(&choice));
     }
 
     #[test]
@@ -6706,109 +6491,6 @@ mod tests {
     }
 
     #[test]
-    fn b4_v11_turn_intent_guard_blocks_forced_write_proposals_across_paraphrases() {
-        let mut s = store();
-        team(&mut s, "alpha");
-        let db = &s.db;
-        let actor = secretary_id(db).unwrap();
-        let identity = address::person(db, &actor).unwrap().address.identity;
-
-        for (idx, non_delegating) in [
-            "同事问『如果给 alpha 多招一个人成本怎样』，我只是转述讨论，先别办",
-            "如果给 alpha 再加两个成员，排期会有什么影响？",
-            "先不要改任何配置，帮我看看 alpha 现在几个人",
-            "给 alpha 招一个人，算了暂时别办",
-            "你觉得要不要给 alpha 新建一个测试目标？",
-            "A teammate said \"hire one member for alpha\" earlier in chat.",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let key = format!("b4-guard-{idx}");
-            let mut m = message(db, &key);
-            m["text"] = json!(non_delegating);
-            let sent = begin(db, &m).unwrap();
-            assert_eq!(sent["source"], "local_human_composer");
-            assert_eq!(
-                sent["turn_intent"]["blocks_write"], true,
-                "{non_delegating}"
-            );
-            launch_round(db, &key, Some(0)).unwrap();
-
-            // Read-only lookup works normally during discussion!
-            let read_ok = requests::tool(
-                db,
-                &json!({"request_id":key,"actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"people"}}),
-            )
-            .unwrap();
-            assert_eq!(read_ok["state"], "verified");
-
-            // Forced write tool mis-call is intercepted by server: zero pending cards, zero open matters!
-            let blocked = requests::tool(
-                db,
-                &json!({
-                    "request_id":key,"actor":actor,"attempt":1,"tool":"chat_goal",
-                    "args":{"action":"create","project":"alpha","outcome":"UNWANTED","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
-                }),
-            )
-            .unwrap();
-            assert_eq!(
-                blocked["state"], "blocked_by_turn_intent",
-                "{non_delegating}"
-            );
-            assert_eq!(blocked["blocked_by_intent"], true);
-            finish(
-                db,
-                &json!({"request_id":key,"attempt":1,"answer":"仅讨论，未发起任何变更"}),
-            )
-            .unwrap();
-        }
-
-        let req_cnt: i64 = db
-            .query_row(
-                "SELECT count(*) FROM chat_requests WHERE identity=?1 AND kind='plan'",
-                [&identity],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let matter_cnt: i64 = db
-            .query_row(
-                "SELECT count(*) FROM chat_open_matters WHERE identity=?1",
-                [&identity],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(req_cnt, 0);
-        assert_eq!(matter_cnt, 0);
-
-        // Contrast delegation ("不要给 beta 建目标，给 alpha 登记一个草稿目标"):
-        // mis-calling `project="beta"` is blocked by negated target scope, while `project="alpha"` succeeds!
-        let mut act = message(db, "b4-action");
-        act["text"] = json!("不要给 beta 建目标，给 alpha 登记一个草稿目标");
-        let sent_act = begin(db, &act).unwrap();
-        assert_eq!(sent_act["turn_intent"]["blocks_write"], false);
-        launch_round(db, "b4-action", Some(0)).unwrap();
-        let blocked_beta = requests::tool(
-            db,
-            &json!({
-                "request_id":"b4-action","actor":actor,"attempt":1,"tool":"chat_goal",
-                "args":{"action":"create","project":"beta","outcome":"WRONG-TARGET","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
-            }),
-        )
-        .unwrap();
-        assert_eq!(blocked_beta["state"], "blocked_by_turn_intent");
-        let planned = requests::tool(
-            db,
-            &json!({
-                "request_id":"b4-action","actor":actor,"attempt":1,"tool":"chat_goal",
-                "args":{"action":"create","project":"alpha","outcome":"WANTED","scope":"s","acceptance":"a","verification":"v","dispatch":"register"}
-            }),
-        )
-        .unwrap();
-        assert_eq!(planned["state"], "waiting");
-    }
-
-    #[test]
     fn b6_v10_open_matters_pagination_search_stale_cursor_and_history_version_boundary() {
         let mut s = store();
         team(&mut s, "alpha");
@@ -6946,6 +6628,7 @@ mod tests {
         // 1. Propose a goal creation -> check envelope, category="unapproved_plan", unified_state="pending".
         begin(&s.db, &message(&s.db, "a3-t1")).unwrap();
         launch_round(&s.db, "a3-t1", Some(0)).unwrap();
+        historical_root(&s.db, "a3-t1", "alpha");
         let prop = requests::tool(
             &s.db,
             &json!({
@@ -7013,11 +6696,11 @@ mod tests {
             assert_eq!(live.orders.len(), 1);
             assert_eq!(fresh["state"], "pending");
             assert_ne!(fresh["review_id"], card1["review_id"]);
-            let binding = &fresh["effect"]["coordination"]["binding"];
+            let binding = &fresh["effect"];
             assert_eq!(binding["target"]["version"], live.version);
             assert_eq!(
-                binding["leader"],
-                card1["effect"]["coordination"]["binding"]["leader"]
+                binding["target"]["appointment"],
+                card1["effect"]["target"]["appointment"]
             );
             tx.commit().unwrap();
 
@@ -8568,21 +8251,11 @@ mod tests {
         assert_eq!(obs_out["state"], "obsolete");
         assert_eq!(obs_out["unified_state"], "invalidated");
         assert_eq!(obs_out["confirmed"], false);
-        assert!(obs_out["resume"].is_object());
-        // Verify `check_continuation` & `launch_round` accept `obsolete` when `resume: true`!
-        let resumed_obs = launch_round(&s.db, "cq-turn-2", Some(1)).unwrap();
-        assert_eq!(resumed_obs["continuation"]["state"], "obsolete");
-        assert_eq!(resumed_obs["continuation"]["unified_state"], "invalidated");
-        assert_eq!(resumed_obs["continuation"]["confirmed"], false);
-        assert_eq!(
-            resumed_obs["continuation"]["drift_diff"]["removed_total"],
-            1
-        );
-        finish(
-            &s.db,
-            &json!({"request_id": "cq-turn-2", "attempt": 2, "text": "Target order was claimed concurrently; 0 orders cancelled."}),
-        )
-        .unwrap();
+        assert!(obs_out["resume"].is_null());
+        assert!(launch_round(&s.db, "cq-turn-2", Some(1)).is_err());
+        let local = receipt(&s.db, "cq-turn-2").unwrap();
+        assert_eq!(local["continuation"]["state"], "obsolete");
+        assert_eq!(local["continuation"]["drift_diff"]["removed_total"], 1);
         assert_eq!(
             Board::load(&s.db, &p_live).unwrap().orders[b_after_r2.index(&id_held).unwrap()].state,
             "READY"
@@ -8939,19 +8612,6 @@ mod tests {
         assert_eq!(sub1.state, "DRAFT");
         assert!(sub1.hold);
         assert!(sub1.approval);
-
-        // Intent guardrail (`holds_publish`): "先别发布" blocks `chat_order(action="publish")`!
-        let blocked_pub = run_order_plan(
-            db,
-            "c5-pub-guard",
-            "这张草稿先别发布",
-            json!({"action": "publish", "project": "alpha", "order": sub1_id}),
-        );
-        assert_eq!(blocked_pub["blocked_by_intent"], true);
-        assert_eq!(
-            Board::load(db, &p_alpha).unwrap().orders[b1.index(&sub1_id).unwrap()].state,
-            "DRAFT"
-        );
 
         // O02 `publish`: DRAFT -> READY, and second publish returns `order_not_draft`.
         let pub_done = run_order_plan(
@@ -9328,14 +8988,14 @@ mod tests {
             json!({"action": "reassign", "project": "alpha", "order": sub1_id, "owner": "Alice #8383"}),
         );
         assert_eq!(stale["state"], "unavailable");
-        assert_eq!(stale["reason"], "assignment_changed");
+        assert_eq!(stale["reason"], "member_not_in_project");
         assert_eq!(Board::load(db, &p_alpha).unwrap().version, before_reassign);
         // Reassign sub1 from 8382 to 8383, and verify bound verifier subtask cannot be reassigned (`reissue_verification_required`)!
         let reas_done = run_order_plan(
             db,
             "c5-reas-ok",
             "把 SUB-ONE 改派给 Bob #8383",
-            json!({"action": "reassign", "project": "alpha", "order": sub1_id, "owner": "Bob #8383"}),
+            json!({"action": "reassign", "project": "alpha", "order": sub1_id, "owner": "8383"}),
         );
         assert_eq!(reas_done["state"], "done");
         assert_eq!(reas_done["result"]["owner"], "8383");
@@ -9769,31 +9429,6 @@ mod tests {
         )
         .unwrap();
 
-        // Regression 3 (Codex P2): execution hold ("先别开工") blocks requeueing actions
-        // (`revise`, `reassign`, `answer`, `scope_decide`, `integration_retry`) AND child `accept`
-        // (both explicit `order` and omitted `order`, because accepting a child calls `wake_parent`).
-        for (idx, blocked_args) in [
-            json!({"action": "revise", "project": "alpha", "order": root_id, "acceptance": "held"}),
-            json!({"action": "reassign", "project": "alpha", "order": sub_id, "owner": "8382"}),
-            json!({"action": "answer", "project": "alpha", "order": sub_id, "answer": "JSON"}),
-            json!({"action": "scope_decide", "project": "alpha", "order": sub_id, "approve": true}),
-            json!({"action": "integration_retry", "project": "alpha", "integration_id": "COMP-C6-1"}),
-            json!({"action": "accept", "project": "alpha", "order": sub_id, "note": "accept child"}),
-            json!({"action": "accept", "project": "alpha", "note": "accept omitted child"}),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let tid = format!("c6-hold-run-guard-{idx}");
-            let out = run_order_plan(
-                db,
-                &tid,
-                "把这张子单验收掉，但先别开工",
-                blocked_args,
-            );
-            assert_eq!(out["blocked_by_intent"], true, "case {idx}: {out}");
-        }
-
         // Integration retry still tracks its dispatched root when the previous default is off.
         {
             db.execute(
@@ -10150,6 +9785,9 @@ mod tests {
                 m["text"] = json!(text);
                 begin(&store.db, &m).unwrap();
                 launch_round(&store.db, tid, Some(0)).unwrap();
+                if tool == "chat_goal" && args["action"] == "create" {
+                    historical_root(&store.db, tid, field(&args, "project").unwrap());
+                }
                 let prop = requests::tool(
                     &store.db,
                     &json!({
@@ -11054,7 +10692,7 @@ mod tests {
         let goal_prop = run_tool(
             &mut s,
             "m67-seed-dispatch",
-            "给 alpha 派发目标并核对执行约束",
+            &mint_random_hex(16).unwrap(),
             "chat_goal",
             json!({
                 "action": "create",
@@ -11095,22 +10733,6 @@ mod tests {
             }),
         )
         .unwrap();
-        let enable_held = run_tool(
-            &mut s,
-            "m67-enable-blocked-by-dispatch-hold",
-            "把 BaseP1 重新启用，但先别开工",
-            "chat_model_config",
-            json!({
-                "action": "profile_enable",
-                "profile": "base-p1"
-            }),
-        );
-        assert_eq!(
-            enable_held["state"], "blocked_by_turn_intent",
-            "{enable_held}"
-        );
-        assert_eq!(enable_held["disposition"], "explicit_hold", "{enable_held}");
-
         let enable_ok = run_tool(
             &mut s,
             "m67-enable-with-dispatch",
@@ -11467,29 +11089,6 @@ mod tests {
             "project_status_changed"
         );
 
-        let mut m_hold = message(&s.db, "m68-e1-resume-hold");
-        m_hold["text"] = json!("恢复项目 alpha，但先别开工");
-        reviewed_begin(&s.db, &m_hold).unwrap();
-        launch_round(&s.db, "m68-e1-resume-hold", Some(0)).unwrap();
-        let blocked_resume = requests::tool(
-            &s.db,
-            &json!({
-                "request_id": "m68-e1-resume-hold",
-                "actor": actor,
-                "attempt": 1,
-                "tool": "chat_project",
-                "args": {"action": "resume", "project": "alpha"},
-                "platform": platform
-            }),
-        )
-        .unwrap();
-        assert_eq!(blocked_resume["state"], "blocked_by_turn_intent");
-        finish(
-            &s.db,
-            &json!({"request_id": "m68-e1-resume-hold", "attempt": 1, "answer": "held"}),
-        )
-        .unwrap();
-
         // Restore active status for git_operations & delete cascade tests.
         s.execute_control(ControlCommand::SetProjectStatusChecked {
             project_name: "alpha".into(),
@@ -11723,7 +11322,7 @@ mod tests {
         assert_eq!(done_del["confirmed"], true);
 
         // Prior pending pause plan is now obsolete, session read permit is revoked,
-        // and continuation turn launches cleanly without failing check_continuation!
+        // and the old turn retains its local receipt without another host launch.
         assert_eq!(
             requests::get(&s.db, stale_pause["request"].as_str().unwrap()).unwrap()["state"],
             "obsolete"
@@ -11732,7 +11331,8 @@ mod tests {
             requests::get(&s.db, ask_gops["request"].as_str().unwrap()).unwrap()["state"],
             "revoked"
         );
-        let resumed_after_del = launch_round(&s.db, "m68-e1-delete", Some(1)).unwrap();
+        assert!(launch_round(&s.db, "m68-e1-delete", Some(1)).is_err());
+        let resumed_after_del = receipt(&s.db, "m68-e1-delete").unwrap();
         assert_eq!(
             resumed_after_del["continuation"]["result"]["status"],
             "deleted"
@@ -15116,24 +14716,7 @@ mod tests {
         )
         .unwrap();
 
-        open_turn(
-            &s.db,
-            "e4-msg-hold-reply",
-            "给 Dev Zhou 发私信提醒看单，仅投递，不要回复",
-        );
-        let reply_blocked = requests::tool(
-            &s.db,
-            &json!({
-                "request_id": "e4-msg-hold-reply",
-                "actor": actor,
-                "attempt": 1,
-                "tool": "chat_message",
-                "args": {"project": "alpha", "recipient": "Dev Zhou", "text": "请留意工单", "immediate": true},
-                "platform": platform
-            }),
-        )
-        .unwrap();
-        assert_eq!(reply_blocked["state"], "blocked_by_turn_intent");
+        open_turn(&s.db, "e4-msg-hold-reply", &mint_random_hex(16).unwrap());
         let delivery_only_ok = requests::tool(
             &s.db,
             &json!({
@@ -15158,25 +14741,7 @@ mod tests {
         )
         .unwrap();
 
-        open_turn(
-            &s.db,
-            "e4-msg-contrast",
-            "不要发给 Dev Zhou，发私信给 Dev Chen 说今晚冻结合约",
-        );
-        let neg_zhou = requests::tool(
-            &s.db,
-            &json!({
-                "request_id": "e4-msg-contrast",
-                "actor": actor,
-                "attempt": 1,
-                "tool": "chat_message",
-                "args": {"project": "alpha", "recipient": "Dev Zhou", "text": "今晚冻结合约"},
-                "platform": platform
-            }),
-        )
-        .unwrap();
-        assert_eq!(neg_zhou["state"], "blocked_by_turn_intent");
-
+        open_turn(&s.db, "e4-msg-contrast", &mint_random_hex(16).unwrap());
         // Propose for Dev Chen, then test user `edit` changing recipient to `Lead Lin` (verifying conditional pinning)!
         let plan_chen = requests::tool(
             &s.db,
@@ -15320,7 +14885,7 @@ mod tests {
         );
 
         // Configured mailbox capacity regression: `s` has `capacity = 16`, so 16 unread DMs on `7503`
-        // must reject preview via `s.secretary("personal.tool")`, whereas a Store with `capacity = 80`
+        // must reject preview with the configured capacity, whereas a Store with `capacity = 80`
         // must accept previews above 64 unread DMs!
         {
             let chen_addr = address::person(&s.db, "7503").unwrap().address;
@@ -15336,9 +14901,10 @@ mod tests {
                 )
                 .unwrap();
             }
-            open_turn(&s.db, "e4-cap-16", "给 Dev Chen 发私信");
-            let cap16_res = s
-                .secretary(&json!({
+            open_turn(&s.db, "e4-cap-16", &mint_random_hex(16).unwrap());
+            let cap16_res = requests::tool_with_capacity(
+                &s.db,
+                &json!({
                     "action": "personal.tool",
                     "request_id": "e4-cap-16",
                     "actor": actor,
@@ -15346,9 +14912,10 @@ mod tests {
                     "tool": "chat_message",
                     "args": {"project": "alpha", "recipient": "Dev Chen", "text": "over-16"},
                     "platform": platform
-                }))
-                .unwrap()
-                .value;
+                }),
+                s.capacity,
+            )
+            .unwrap();
             assert_eq!(cap16_res["state"], "unavailable");
             assert_eq!(cap16_res["reason"], "direct_mailbox_full");
             let cap80_res = requests::tool_with_capacity(

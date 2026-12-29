@@ -715,13 +715,11 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
             if name == "chat_follow" {
                 tool["description"]=json!("Inspect matters or verified receipts by request id. Use the original decision for changes.");
                 let props = &mut tool["inputSchema"]["properties"];
-                props.as_object_mut().unwrap().remove("after_failure");
                 props["action"]["enum"] = json!(["status", "matters"]);
             } else if agent_channel::store::is_personal_plan_tool(name)
                 && !matches!(name, "chat_order" | "chat_goal" | "chat_follow")
             {
                 let props = &mut tool["inputSchema"]["properties"];
-                props.as_object_mut().unwrap().remove("after_failure");
                 props["item"] = json!({"type":"integer","minimum":1,"description":"Stable number for this action in this turn. Omit when answering a clarification."});
             }
         }

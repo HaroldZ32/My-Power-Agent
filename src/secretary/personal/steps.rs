@@ -12,7 +12,6 @@ impl Steps {
     pub(super) fn observe(&mut self, result: &Value) -> Result<(), &'static str> {
         for field in [
             "model_discovery",
-            "manager_job",
             "project_job",
             "person_job",
             "delivery_job",
@@ -27,7 +26,6 @@ impl Steps {
                 continue;
             }
             let key = match field {
-                "manager_job" if step["attempt"].is_string() => &step["attempt"],
                 "delivery_job" if step["request"]["request_id"].is_string() => {
                     &step["request"]["request_id"]
                 }
@@ -66,15 +64,6 @@ mod tests {
     #[test]
     fn repeating_an_operation_with_a_new_description_does_not_repeat_the_effect() {
         let mut plan = Steps::default();
-        plan.observe(&json!({"manager_job":{"attempt":"a","context":"first"}}))
-            .unwrap();
-        plan.observe(&json!({"local_inspection":{"operation":"check","id":"x"}}))
-            .unwrap();
-        assert!(plan
-            .observe(&json!({"manager_job":{"attempt":"a","context":"second"}}))
-            .is_err());
-        plan.observe(&json!({"manager_job":{"attempt":"b","context":"first"}}))
-            .unwrap();
         plan.observe(&json!({"delivery_job":{"request":{"request_id":"d"}}}))
             .unwrap();
         assert!(plan

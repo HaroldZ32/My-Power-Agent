@@ -8,6 +8,33 @@ pub(in crate::store::work::personal::requests) fn is_direct(turn: &Value) -> boo
     manager_role(turn) == Some(DIRECT)
 }
 
+pub(in crate::store::work::personal) fn allows_call(
+    turn: &Value,
+    tool: &str,
+    args: &Value,
+) -> bool {
+    if turn["dispatch_protocol"] != 2
+        || !matches!(
+            turn["source"].as_str(),
+            Some("local_human_composer" | "decision_resume")
+        )
+    {
+        return false;
+    }
+    if is_direct(turn) {
+        return allows(DIRECT, tool, args["action"].as_str());
+    }
+    turn["dispatch_role"] == "leader"
+        && matches!(
+            (tool, args["action"].as_str()),
+            ("chat_goal", Some("create"))
+                | (
+                    "chat_order",
+                    Some("create" | "reassign" | "move" | "priority")
+                )
+        )
+}
+
 fn projects(db: &Connection, turn: &Value) -> Result<Vec<Value>> {
     if !is_direct(turn) || turn["manager"] != true || turn["model"]["origin"] == "secretary" {
         return conflict("office_dispatch_not_authorized");
