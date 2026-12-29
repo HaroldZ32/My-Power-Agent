@@ -2369,8 +2369,8 @@ fn v25_dispatch_inventory_holds_orders_with_a_missing_model_profile() {
     Connection::open(&f.mailbox)
         .unwrap()
         .execute(
-            r#"UPDATE work_boards SET body=json_set(body,'$.seats.801.profile',
-               json('{"profile_id":"retired","revision":1}'))"#,
+            r#"UPDATE work_boards SET body=json_set(body,
+               '$.seats.801.profile_id','retired','$.seats.801.revision',1)"#,
             [],
         )
         .unwrap();
@@ -2386,6 +2386,80 @@ fn v25_dispatch_inventory_holds_orders_with_a_missing_model_profile() {
         preview["dispatch_inventory"],
         f.report("storage-migrate")["dispatch_inventory"]
     );
+}
+
+#[test]
+fn v25_dispatch_inventory_uses_the_original_model_source_with_committed_wal() {
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = v25_executable_orders();
+    let key = f.root.join("auth.json");
+    fs::write(&key, r#"{"unused":"private-test-key"}"#).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let reference = import_source(&f.state, SourceKind::Pi, "fixture", &f.root, None)
+        .unwrap()
+        .source_ref;
+    // A v55 seat pins the same immutable revision and source as its profile.
+    let seat = serde_json::json!({"profile_id":"pi-test","revision":1,
+        "harness":"pi","model":"fixture/model","source_ref":reference});
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute(
+        r#"INSERT INTO model_profiles(id,revision,body) VALUES('pi-test',1,
+           json_set(?,'$.name','Fixture','$.disabled',json('false'),'$.deleted',json('false')))"#,
+        [seat.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.seats.801',json(?)) WHERE project='app'",
+        [seat.to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let check = || {
+        let before = f.snapshot();
+        let report = f.report("storage-check");
+        assert!(before == f.snapshot(), "preflight changed stored files");
+        let text = report.to_string();
+        for hidden in ["private-test-key", &reference.source_id, "source_ref"] {
+            assert!(!text.contains(hidden));
+        }
+        report["dispatch_inventory"][0].clone()
+    };
+    let wal = f.state.join("mailbox.sqlite3-wal");
+    assert!(!wal.exists());
+    let plain = check();
+    assert_eq!(plain["held"][0]["version"], 1);
+    assert_eq!(plain["continue"].as_array().unwrap().len(), 2, "{plain}");
+    assert_eq!(plain["continue"][0]["id"], "WO-3");
+    assert_eq!(plain["continue"][1]["id"], "WO-4");
+
+    // Change only the version of an already held order. Seeing this revision
+    // proves that the inspector read the WAL rather than just the main file.
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+         UPDATE work_boards SET body=json_set(body,'$.orders[1].version',2) WHERE project='app';",
+    )
+    .unwrap();
+    assert!(wal.metadata().unwrap().len() > 32);
+    let pending = check();
+    assert_eq!(pending["held"][0]["id"], "WO-2");
+    assert_eq!(pending["held"][0]["version"], 2);
+
+    fs::remove_dir_all(f.state.join("model-sources").join(&reference.source_id)).unwrap();
+    let missing = check();
+    drop(db);
+    assert!(!wal.exists());
+    assert_eq!(missing, check());
+    assert_eq!(missing["continue"], serde_json::json!([]));
+    let held = missing["held"].as_array().unwrap();
+    assert_eq!(held.len(), 3);
+    assert!(held
+        .iter()
+        .all(|o| o["reason"] == "model_source_unavailable"));
+    assert_eq!(pending["continue"], plain["continue"], "{pending}");
 }
 
 #[test]
