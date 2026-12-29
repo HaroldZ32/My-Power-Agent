@@ -248,12 +248,22 @@ fn item_queue_permission_preserves_answer_and_restarts_only_the_new_round() {
         &json!({"action":"personal.finish","request_id":key,"reason":"service_interrupted"}),
     )
     .unwrap();
+    let page = list(db, &json!({})).unwrap();
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["pending"][0]["id"], read["request"]);
+    let contact = &contacts(db, &json!({})).unwrap()["contacts"][0];
+    assert_eq!(contact["pending"], 1);
+    assert_eq!(contact["unread"], 1);
     let permit = requests::decide(
         db,
         &json!({"decision":"once","id":read["request"],"revision":read["revision"]}),
     )
     .unwrap();
     assert_eq!(permit["resume"]["resume_decision_id"], q["request"]);
+    assert_eq!(
+        contacts(db, &json!({})).unwrap()["contacts"][0]["pending"],
+        0
+    );
     recover_pending(db).unwrap();
     assert_eq!(
         recovery::tick(db, now_ms()).unwrap()["jobs"][0]["turn"]["request_id"],
