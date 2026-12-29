@@ -33,6 +33,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, watch};
 
+#[path = "support/watchdog.rs"]
+mod watchdog;
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 struct TempWorkspace {
@@ -3960,64 +3963,7 @@ async fn watchdog_consecutive_host_crashes_exhaust_max_retries_and_degrade() {
     .await
     .unwrap();
 
-    // Crash initial Captain + 2 successful respawns -> 3rd crash must exhaust max_retries=2 and mark degraded
-    for crash_num in 1..=3 {
-        let cur_cap = loop {
-            let captains: Vec<_> = ctrl
-                .hosts
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|mh| mh.last_role() == Some(HostRole::Captain) && mh.is_alive())
-                .cloned()
-                .collect();
-            if let Some(last) = captains.into_iter().last() {
-                break last;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        let prev_count = ctrl
-            .hosts
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|mh| mh.last_role() == Some(HostRole::Captain))
-            .count();
-        cur_cap.simulate_crash(Some(137), Some("SIGKILL"));
-
-        if crash_num <= 2 {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let count = ctrl
-                    .hosts
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|mh| mh.last_role() == Some(HostRole::Captain))
-                    .count();
-                if count > prev_count {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "expected respawn after crash #{crash_num}"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }
-    }
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if h.cp.get_agent("1").await.unwrap().lifecycle_status == "degraded" {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "consecutive host crashes must exhaust max_retries and mark agent degraded"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    watchdog::exhaust_leader_retries(&h, &ctrl, "1", HarnessKind::Pi, Duration::from_secs(2)).await;
 
     let proj = h.cp.get_project("proj-consec").await.unwrap();
     assert_eq!(proj.leader_id.as_deref(), Some("1"));
