@@ -1153,7 +1153,9 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
     let has_deliberative_question = (trimmed.ends_with(['?', '？'])
         || asks_for_opinion(&outer_lower))
         && has_deliberative_terms(&outer_lower);
-    if (has_deliberative_question || clauses.iter().any(|c| meeting_question(c)))
+    if (has_deliberative_question
+        || clauses.iter().any(|c| meeting_question(c))
+        || dispatch::meeting_progress_question(&clauses))
         && !trailing_override
     {
         signals.push("deliberative_consultation");
