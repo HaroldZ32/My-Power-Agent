@@ -27,12 +27,33 @@ fn waits_for_user(lower: &str) -> bool {
         )
 }
 
-/// Explicit review, discussion and status requests do not authorize work.
-/// A question mark or an address to the secretary carries no such meaning.
-fn reserved(lower: &str) -> bool {
+/// In a delivery instruction, an indirect question can be the object of
+/// a report due after the work. It neither delegates work nor asks for a
+/// decision beforehand. Keep any other evaluation in the same clause.
+fn completion_report(clause: &str) -> bool {
+    let Some(body) = clause
+        .strip_suffix("怎么样")
+        .or_else(|| clause.strip_suffix("如何"))
+    else {
+        return false;
+    };
+    if has_evaluation(body) {
+        return false;
+    }
+    ["告诉我", "汇报", "反馈"].iter().any(|verb| {
+        body.split_once(verb).is_some_and(|(when, topic)| {
+            has_any(when, &["完成后", "做完", "改完", "跑完", "测完", "结束后"])
+                && (topic.ends_with('得') || topic.ends_with("结果") || topic.ends_with("情况"))
+        })
+    })
+}
+
+/// Explicit review and discussion apply to the entire unquoted message,
+/// including the user's requested reporting instructions.
+fn reserved(lower: &str, requests: &[String]) -> bool {
     crate::secretary::intent::requests_review(lower)
         || waits_for_user(lower)
-        || has_evaluation(lower)
+        || requests.iter().any(|clause| has_evaluation(clause))
         || asks_for_opinion(lower)
         || has_deliberative_terms(lower)
         || has_any(
@@ -413,13 +434,14 @@ pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
     }
     let item = turn["dispatch_evidence"].as_str().unwrap_or(prompt);
     let (plain, quoted) = split_quoted_spans(prompt);
-    if !quoted.is_empty() || reserved(&plain.to_lowercase()) {
+    let clauses = split_clauses(&plain);
+    if !quoted.is_empty() || reserved(&plain.to_lowercase(), &clauses) {
         return false;
     }
     let mut restricted = false;
     let mut request = Vec::new();
     let mut documents_only = false;
-    for clause in split_clauses(&plain) {
+    for clause in clauses {
         if investigation::code_restriction(&clause)
             || investigation::other_files_restriction(&clause)
         {
@@ -497,7 +519,11 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     let raw = turn["prompt"].as_str().unwrap_or_default();
     let (outside, _) = split_quoted_spans(raw);
     let lower = outside.to_lowercase();
-    if outside.trim().is_empty() || reserved(&lower) {
+    let mut requests = split_clauses(&lower);
+    if kind == "goal" && creation.is_some() && turn["dispatch_evidence"].is_string() {
+        requests.retain(|c| !completion_report(c));
+    }
+    if outside.trim().is_empty() || reserved(&lower, &requests) {
         return false;
     }
     let investigation =
@@ -509,7 +535,7 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
         .filter(|(name, _)| kind == "goal" && !name.is_empty())
         .map(|(name, draft)| (name.to_lowercase(), draft));
     investigation
-        || split_clauses(&lower).iter().any(|c| {
+        || requests.iter().any(|c| {
             directive(c, project.as_ref().map(|(name, _)| name.as_str()))
                 || project
                     .as_ref()
