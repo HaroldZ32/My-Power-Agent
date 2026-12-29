@@ -66,6 +66,13 @@ fn validate(db: &Connection, service: &Service, plan: &Value, b: &Board) -> Resu
 
 pub(super) fn constrain(plan: &Value, step: &mut Value) {
     let limits = &plan["_constraints"];
+    // Only new dispatches have these sealed choices. A resumed older plan
+    // keeps its original fields and the legacy meeting prerequisite.
+    for key in ["meeting_first", "meeting_decision"] {
+        if let Some(value) = limits.get(key) {
+            step[key] = value.clone();
+        }
+    }
     if limits["read_only"] == true {
         step["write_paths"] = json!([]);
         step["work_kind"] = json!("read_only");

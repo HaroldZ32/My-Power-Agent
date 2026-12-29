@@ -114,6 +114,30 @@ fn split_quotes(raw: &str, preserve_offsets: bool) -> (String, Vec<String>) {
     (outer, quoted)
 }
 
+// Accepting the delivered result is already the user's responsibility.
+// Deciding what the acceptance criteria should be is a separate decision.
+fn delivery_acceptance(before: &str, after: &str) -> bool {
+    let object = after.trim_end_matches(['.', '。']).trim();
+    let subject = before.strip_suffix('由').unwrap_or(before).trim_end();
+    if object.is_empty() {
+        return matches!(
+            subject,
+            "验收" | "交付验收" | "最终验收" | "最后验收" | "最终验收结果" | "验收结果"
+        );
+    }
+    if subject.is_empty() && matches!(object, "最终验收" | "验收结果" | "验收与否") {
+        return true;
+    }
+    let Some(delivery) = object.strip_prefix("whether to accept ") else {
+        return false;
+    };
+    let delivery = delivery.strip_prefix("the ").unwrap_or(delivery);
+    matches!(
+        delivery.strip_prefix("final ").unwrap_or(delivery),
+        "result" | "delivery" | "submission" | "deliverable" | "work"
+    )
+}
+
 // These restrictions only narrow how an already-authorized item may proceed.
 // They cannot grant permission to dispatch or to change an existing goal.
 pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
@@ -139,7 +163,7 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
         ) {
             continue;
         }
-        let directive = |patterns: &[&str]| {
+        let directive = |patterns: &[&str], decision: bool| {
             patterns.iter().any(|pattern| {
                 clause.match_indices(*pattern).any(|(i, matched)| {
                     if pattern.is_ascii() && !contains_target_token(&clause, pattern) {
@@ -147,6 +171,9 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
                     }
                     let before = clause[..i].trim_end();
                     let after = clause[i + matched.len()..].trim_start();
+                    if decision && delivery_acceptance(before, after) {
+                        return false;
+                    }
                     // 定 in 定义, 定位 or 定制 describes work, not a
                     // decision the user has reserved for themselves.
                     if matched.ends_with('定') && after.starts_with(['义', '位', '制']) {
@@ -185,43 +212,87 @@ pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
                 })
             })
         };
-        first |= directive(&[
-            "先开会",
-            "先开个会",
-            "先讨论再",
-            "开会后再",
-            "先开技术会",
-            "meet first",
-            "hold a meeting first",
-            "discuss before",
-        ]);
-        reserved |= directive(&[
-            "我来决定",
-            "由我决定",
-            "本人决定",
-            "我来拍板",
-            "我拍板",
-            "我来定",
-            "由我定",
-            "我亲自决定",
-            "我最终确认",
-            "i will decide",
-            "i'll decide",
-            "leave the decision to me",
-            "my final decision",
-        ]);
+        first |= directive(
+            &[
+                "先开会",
+                "先开个会",
+                "先讨论再",
+                "开会后再",
+                "先开技术会",
+                "meet first",
+                "hold a meeting first",
+                "discuss before",
+            ],
+            false,
+        );
+        reserved |= directive(
+            &[
+                "我来决定",
+                "由我决定",
+                "本人决定",
+                "我来拍板",
+                "我拍板",
+                "我来定",
+                "由我定",
+                "我亲自决定",
+                "我最终确认",
+                "i will decide",
+                "i'll decide",
+                "leave the decision to me",
+                "my final decision",
+            ],
+            true,
+        );
     }
     (first, reserved)
 }
 
+/// Only the authenticated task or workbench instruction is evidence.
+/// Explicit choices on a structured request retain their existing meaning.
+pub(in crate::store::work) fn meeting_constraints(raw: &str, target: &mut Value) {
+    let (first, decision) = meeting_limits(raw);
+    if target.get("meeting_decision").is_none() {
+        target["meeting_decision"] = json!(decision);
+    }
+    if target.get("meeting_first").is_none() {
+        target["meeting_first"] = json!(first || target["meeting_decision"] == true);
+    }
+}
+
 #[cfg(test)]
 mod meeting_limit_tests {
-    use super::meeting_limits;
+    use super::{meeting_constraints, meeting_limits};
+    use serde_json::json;
+
+    #[test]
+    fn v13_structured_choices_survive_normalizing_a_direct_task() {
+        let mut local = json!({"meeting_first":false, "meeting_decision":false});
+        meeting_constraints("先开会，再修复导出", &mut local);
+        assert_eq!(local["meeting_first"], false);
+        let mut reserved = json!({"meeting_decision":true});
+        meeting_constraints("Fix export", &mut reserved);
+        assert_eq!(reserved["meeting_first"], true);
+        assert_eq!(reserved["meeting_decision"], true);
+    }
+
     #[test]
     fn v13_only_user_evidence_may_reserve_a_decision() {
         for (source, expected) in [
             ("A 项目先开会再实现，产品方向我来决定", (true, true)),
             ("A 先开会，再拆任务", (true, false)),
+            ("A 先开会，最终验收由我决定", (true, false)),
+            ("A 先开会，验收标准由我决定", (true, true)),
+            ("产品方向和最终验收由我决定", (false, true)),
+            ("我来决定验收标准", (false, true)),
+            ("最终验收由我拍板", (false, false)),
+            (
+                "I will decide whether to accept the final result.",
+                (false, false),
+            ),
+            (
+                "I will decide whether to accept the new direction.",
+                (false, true),
+            ),
             ("B 的产品方案由我拍板", (false, true)),
             ("最终方向由本人决定", (false, true)),
             ("最终方向由经理本人决定", (false, false)),
@@ -1626,6 +1697,7 @@ pub(in crate::store::work) fn workbench_constraints(raw: &str, args: &Value) -> 
     }
     let mut constraints =
         super::dispatch_brief::constraints(args, readonly, turn_holds_execution(&turn));
+    meeting_constraints(raw, &mut constraints);
     if crate::secretary::intent::requests_review(&workbench_instruction(raw).to_lowercase()) {
         constraints["review"] = json!(true);
     }
