@@ -29,6 +29,8 @@ pub struct Report {
     memory: PathBuf,
     databases: Vec<Database>,
     counts: BTreeMap<&'static str, i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dispatch_inventory: Vec<serde_json::Value>,
     workspace_errors: Vec<PathBuf>,
     missing: Vec<PathBuf>,
     writable: bool,
@@ -178,6 +180,9 @@ impl Report {
             &self.state.join("mailbox.sqlite3"),
             Kind::Mailbox,
         )?);
+        if full && self.databases.last().is_some_and(Database::writable) {
+            self.dispatch_inventory = Store::dispatch_inventory(db, &self.state)?;
+        }
         if has_table(db, "maintenance")? {
             self.maintenance = maintenance::active(db)?;
             self.restored_host_mode_off = restore::handover::launch_policy(db)?;
@@ -386,9 +391,22 @@ impl Report {
             };
             counts.insert(key, count);
         }
-        for &table in database::dispatch::TABLES {
+        // Count original business receipts before and after migration.
+        // The physical row counts (including migration-only records) are
+        // independently bound by the backup inventory.
+        for &table in database::dispatch::TABLES
+            .iter()
+            .chain(["dispatch_call_items"].iter())
+        {
             let count = if has_table(db, table)? {
-                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?
+                let filter = if matches!(table, "order_dispatch" | "project_pauses") {
+                    " WHERE reason IS NULL OR reason NOT GLOB 'backfill:*'"
+                } else {
+                    ""
+                };
+                db.query_row(&format!("SELECT count(*) FROM {table}{filter}"), [], |r| {
+                    r.get(0)
+                })?
             } else {
                 0
             };
@@ -424,8 +442,8 @@ impl Report {
     }
 
     fn require_format(&self) -> Result<()> {
-        if !self.databases.iter().all(Database::writable) {
-            return Err("unsupported_storage_format: newer writer required".into());
+        if let Some(reason) = self.databases.iter().find_map(Database::write_blocker) {
+            return Err(format!("unsupported_storage_format: {reason}").into());
         }
         Ok(())
     }
@@ -594,6 +612,7 @@ impl StorageGuard {
             missing: vec![],
             writable: false,
             maintenance: None,
+            dispatch_inventory: Vec::new(),
             protected_roots: Vec::new(),
             restored_host_mode_off: None,
         };
@@ -686,6 +705,10 @@ impl StorageGuard {
                     return Err("storage_migration_count_mismatch".into());
                 }
                 report.counts = after;
+                report.dispatch_inventory = inspect(&mailbox, |db| {
+                    Ok(Store::dispatch_inventory(db, &report.state)?)
+                })?
+                .ok_or("missing mailbox after migration")?;
             }
         }
         Ok(report)

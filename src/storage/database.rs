@@ -97,7 +97,11 @@ pub(crate) const REPLY_SCOPE_WRITER: i64 = 57;
 pub(crate) const REPLY_SCOPE_SCHEMA: &str = "CREATE TABLE direct_reply_scopes(
     identity TEXT PRIMARY KEY NOT NULL, agent TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
     body TEXT CHECK(body IS NULL OR json_valid(body)), deadline INTEGER, through_seq INTEGER NOT NULL)";
-pub(crate) const MAILBOX_WRITER: i64 = REPLY_SCOPE_WRITER;
+// Never reuse the experimental writer. Its mailbox looks like 57 but
+// already contains a different interpretation of legacy admission.
+pub(crate) const EXPERIMENTAL_WRITER: i64 = 58;
+pub(crate) const AUTONOMY_WRITER: i64 = 59;
+pub(crate) const MAILBOX_WRITER: i64 = AUTONOMY_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -589,7 +593,15 @@ impl Database {
     }
 
     pub(super) fn writable(&self) -> bool {
-        self.min_writer <= self.writer()
+        self.write_blocker().is_none()
+    }
+
+    pub(super) fn write_blocker(&self) -> Option<&'static str> {
+        if self.kind == Kind::Mailbox && self.min_writer == EXPERIMENTAL_WRITER {
+            Some("experimental mailbox writer 58 requires an isolated writer 57 backup")
+        } else {
+            (self.min_writer > self.writer()).then_some("newer writer required")
+        }
     }
 
     pub(super) fn current(&self) -> bool {
@@ -610,8 +622,11 @@ pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> 
         [],
         |r| r.get(0),
     )?;
-    if !empty && !Database::inspect(db, Path::new(""), kind)?.writable() {
-        return Err(incompatible("newer writer required"));
+    if !empty {
+        let record = Database::inspect(db, Path::new(""), kind)?;
+        if let Some(reason) = record.write_blocker() {
+            return Err(incompatible(reason));
+        }
     }
     Ok(())
 }

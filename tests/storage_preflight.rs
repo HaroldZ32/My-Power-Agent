@@ -2231,3 +2231,6 @@ fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
     drop(db);
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[path = "storage/dispatch_writer.rs"]
+mod dispatch_writer;

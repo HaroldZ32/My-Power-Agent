@@ -34,7 +34,6 @@ pub(in crate::store) fn initialize_resident_inbox(db: &mut Connection) -> rusqli
 }
 
 fn backfill(db: &Connection) -> Result<()> {
-    admission::normalize_registered(db)?;
     let mut stmt = db.prepare(
         "SELECT w.project FROM work_boards w JOIN projects p ON p.name=w.project
          WHERE p.status='active' AND NOT json_extract(w.body,'$.enabled')
