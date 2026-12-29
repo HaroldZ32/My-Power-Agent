@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+pub mod api;
 mod schema;
 mod scope;
 pub use schema::{create_schema, goal_schema};

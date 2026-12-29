@@ -711,24 +711,13 @@ impl App {
             .any(|cap| cap == "secretary.staffing.v1")
     }
 
-    pub(super) fn edit_goal_scope(&mut self, op: Op, value: &str) -> Dispatch {
-        let card = if op == Op::New {
-            json!({"action":"create","outcome":value,"acceptance":default_acceptance()})
-        } else {
-            self.room.action_card.as_ref()?["card"].clone()
-        };
-        if card["action"] != "create" {
-            return None;
-        }
+    pub(super) fn edit_goal_scope(&mut self, value: &str) -> Dispatch {
         let next = self.start_staffing(self.linked_intake().cloned().unwrap_or_default())?;
         let panel = self.staffing.as_mut()?;
-        panel.outcome = text(&card["outcome"]).into();
-        panel.acceptance = text(&card["acceptance"]).into();
-        panel.meeting = card["meeting_first"] == true;
-        panel.paths = items(&card["write_paths"])
-            .iter()
-            .map(|v| text(v).to_owned())
-            .collect();
+        panel.outcome = value.to_owned();
+        panel.acceptance = default_acceptance().to_owned();
+        panel.meeting = false;
+        panel.paths.clear();
         panel.original = value.into();
         panel.from_goal = true;
         self.room.forget_review();

@@ -43,6 +43,7 @@ mod director;
 pub(crate) use director::authority::in_term as active_manager_term;
 pub(super) use director::coordination::initialize as initialize_manager_reviews;
 mod inspection;
+mod issuance;
 mod issue;
 mod knowledge;
 mod leadership;

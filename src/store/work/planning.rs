@@ -112,6 +112,7 @@ impl Board {
         let verification = field(plan, "verification")?;
         let paths = runs::grants(plan, None)?;
         permitted(db, p, root, &paths)?;
+        issuance::check_plan(db, p, root, &paths)?;
         if !root.read_only && paths.is_empty() {
             return invalid("missing_planned_paths");
         }

@@ -307,6 +307,7 @@ impl App {
                 (
                     Dialog::Write(..)
                     | Dialog::Receipt(..)
+                    | Dialog::Action(..)
                     | Dialog::Targets(..)
                     | Dialog::Briefing(..)
                     | Dialog::Coordination(..)
