@@ -8,6 +8,8 @@ Connect a trusted project, assign a Leader and configure the team’s hosts and 
 
 The Manager dispatches tasks within their authority. Otherwise the Secretary contacts the Leader directly. A temporarily offline dispatcher retains the assignment. You can address the Leader or specify an existing member. Assigning work leaves appointments intact. For personnel or permission changes, check who proposed the change, who forwarded it and exactly what would change.
 
+When one team depends on another, include the checkpoint in the request. For example, “Please assign export to project delta. After acceptance, please assign import to project omega.” Submission leaves the second item waiting. Acceptance releases it if both projects are active and the original authority still applies. You can close Home in the meantime. If an item needs attention, check its receipt before resending the request.
+
 To review work before dispatch, include “Send it to me for my approval first.” To save a draft, ask to register the goal without starting work. While the Manager is working, use `Ctrl+O` to inspect progress, keep the consultation running in the background or stop it. On a review card, check the proposed effects before approving the current revision. Changes require a fresh review.
 
 You can keep chatting after dispatch. The Leader inspects the project, plans the work and defines the checks and write scope. Members can hold a technical meeting or request independent verification. A read-only assignment remains read-only. Writes stay within the permitted area of an isolated workspace.
@@ -19,6 +21,8 @@ You can keep chatting after dispatch. The Leader inspects the project, plans the
 | Claim | A member holds the current attempt | Inspect host status, checkpoints and child orders |
 | Submission | The Leader submitted a version with evidence | Read the report, accept or request changes on the same order |
 | Acceptance | You accepted this version | Review each [delivery destination](delivery.zh-CN.md) separately |
+
+When a report shows `/answer`, open it from Home. Check the project, order ID and current question. Select by number or press **E** to enter your own answer. Press **Enter** to send the selection, or **Esc** to leave it unanswered. A recommendation never selects itself. Your answer returns the same order to the queue under its existing permissions. If another device answered first, reopen the latest question. Replies proposed by a model still require review.
 
 Type `/exit` and press Enter or choose it in the command menu. Ctrl+C and Q in browse mode also close Home. Eligible work continues. Reopen with `mpa` to see reports and questions. Language selection uses `--lang`, then `MPA_LANG`, the language saved on normal exit and finally the system locale. Non-interactive commands leave preferences untouched.
 

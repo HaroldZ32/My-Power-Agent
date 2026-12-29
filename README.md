@@ -251,6 +251,7 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 | ↑ ↓ / Enter while browsing | Select an item and inspect its actions |
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
+| `/answer` | Answer a current order question. Check the project and order ID, choose an option or press **E** to write a reply. Press **Enter** to send or **Esc** to defer. |
 | `/exit` | Type it in the empty home prompt and press Enter, or select it from Ctrl+K. This closes the console and leaves background work running. Pasting the command or entering a partial match won't quit |
 
 ### Permissions and project work
