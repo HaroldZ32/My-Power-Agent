@@ -364,10 +364,27 @@ fn v15_managed_submission_opens_requested_post_work_review() {
 
 #[test]
 fn v14_leader_replacement_wakes_every_reopened_seat_including_idle_members() {
+    replace_leader("before_work");
+}
+
+#[test]
+fn v15_leader_replacement_reopens_submitted_review_and_moves_the_hold() {
+    replace_leader("after_work");
+}
+
+fn replace_leader(when: &str) {
     let f = Fixture::new();
     let mut s = f.open();
-    let (id, attempt) = issued(&mut s, "before_work", false);
-    let open = open_request(&mut s, &id, &attempt);
+    let (id, attempt) = issued(&mut s, when, false);
+    let open = if when == "after_work" {
+        work(
+            &mut s,
+            json!({"action":"submit","id":id,"attempt":attempt,
+                            "evidence":"e","meeting":agenda()}),
+        )
+    } else {
+        open_request(&mut s, &id, &attempt)
+    };
     s.execute("1", &open).unwrap();
     let initial = fetch(&mut s, "2");
     ready(&mut s, "2");
@@ -390,6 +407,12 @@ fn v14_leader_replacement_wakes_every_reopened_seat_including_idle_members() {
     assert_ne!(initial["meeting_id"], reopened["meeting_id"]);
     assert_eq!(reopened["decision_owner"], "3");
     assert_eq!(reopened["stage"], "ready");
+    let board = user(&mut s, "demo", json!({"action":"list"}));
+    let order = &board["orders"][0];
+    assert_eq!(order["meeting_waits"], json!([reopened["meeting_id"]]));
+    if when == "after_work" {
+        assert_eq!(order["state"], "SUBMITTED");
+    }
     assert!(s
         .execute("2", &submit(&initial, json!({"action":"ready"})))
         .is_err());

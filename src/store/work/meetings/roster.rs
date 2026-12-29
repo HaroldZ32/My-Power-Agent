@@ -43,6 +43,11 @@ pub(super) fn names(r: &Value, key: &str) -> Result<BTreeSet<String>> {
     Ok(ids)
 }
 
+fn can_discuss(order: &Order, goal: &str) -> bool {
+    !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
+        && (order.state != "SUBMITTED" || order.id == goal && order.meeting_after)
+}
+
 impl Meeting {
     pub(super) fn valid_authority(&self, db: &Connection, b: &Board) -> Result<bool> {
         if self.resident == b.enabled || b.leader.as_ref() != Some(&self.leader) {
@@ -117,8 +122,7 @@ impl Meeting {
         for id in affected {
             let o = &b.orders[b.index(&id)?];
             if (id != goal && o.parent.as_deref() != Some(goal))
-                || matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                || (o.state == "SUBMITTED" && !(id == goal && o.meeting_after))
+                || !can_discuss(o, goal)
                 || o.resolution.is_some()
                 || o.integration_check.is_some()
                 || o.verifying.is_some()
@@ -539,10 +543,9 @@ pub(in crate::store::work) fn reconcile(
             if p.status == "active"
                 && b.seats.len() >= 2
                 && Policy::get(db, &uid)?.enabled
-                && b.orders.iter().any(|o| {
-                    o.id == m.goal
-                        && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
-                })
+                && b.orders
+                    .iter()
+                    .any(|o| o.id == m.goal && can_discuss(o, &m.goal))
             {
                 let mut names = m
                     .cells
