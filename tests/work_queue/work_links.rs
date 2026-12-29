@@ -176,7 +176,7 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
                 request: json!({
                     "action":"staffing","installed":["codex","pi"],
                     "input":{"action":"draft","project":"a","expected_instance":uid,
-                    "step":"edit","request_id":"progress","text":"@1 在做什么？"}
+                    "step":"progress","request_id":"progress","agent_id":"1"}
                 }),
             },
         )
@@ -334,7 +334,7 @@ fn work_links_named_blocker_questions_find_the_task_beyond_generic_progress_card
             request: json!({
                 "action":"staffing","installed":["codex","pi"],
                 "input":{"action":"draft","project":"a","expected_instance":uid,
-                    "step":"edit","request_id":"blockers","text":"@1 卡在哪？"}
+                    "step":"progress","request_id":"blockers","agent_id":"1","attention":true}
             }),
         },
     );
@@ -358,76 +358,46 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
         .unwrap();
     let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
     let order = write(&mut s, "a", goal())["id"].clone();
-    let ask = |s: &mut Store, text: &str| {
+    let ask = |s: &mut Store, key: &str, selector: &str| {
+        let mut input = json!({"action":"draft","project":"a","expected_instance":uid,
+            "step":"progress","request_id":mint_random_hex(6).unwrap()});
+        input[key] = json!(selector);
         internal(
             s,
             W::Secretary {
-                request: json!({"action":"staffing","installed":["codex","pi"],
-        "input":{"action":"draft","project":"a","expected_instance":uid,
-            "step":"edit","request_id":mint_random_hex(6).unwrap(),"text":text}}),
+                request: json!({"action":"staffing","installed":["codex","pi"],"input":input}),
             },
         )
     };
-    assert_eq!(ask(&mut s, "Alex 在做什么？")["reason"], "choose_member");
-    for text in [
-        "Alex @1 在做什么？",
-        "Alex #1 在做什么？",
-        "@1在做什么？",
-        "What is #1 working on?",
-        "Alex @1，在做什么？",
-        "Alex (#1) 在做什么？",
+    assert_eq!(ask(&mut s, "name", "Alex")["reason"], "choose_member");
+    let first = ask(&mut s, "agent_id", "1");
+    assert_eq!(first["reason"], "progress");
+    assert_eq!(first["people"][0]["id"], "1");
+    assert_eq!(first["cards"][0]["id"], order);
+    let second = ask(&mut s, "agent_id", "2");
+    assert_eq!(second["reason"], "progress");
+    assert_eq!(second["people"][0]["id"], "2");
+    assert_eq!(second["cards"], json!([]));
+    for selector in [
+        "９", "x2", "10", "1x", "1_2", "1-2", "1.2", "４２", "1２", "1 2",
     ] {
-        let result = ask(&mut s, text);
-        assert_eq!(result["reason"], "progress", "{text}");
-        assert_eq!(result["people"][0]["id"], "1", "{text}");
-        assert_eq!(result["cards"][0]["id"], order, "{text}");
+        let result = ask(&mut s, "agent_id", selector);
+        assert_eq!(result["reason"], "unknown_member", "{selector}");
+        assert_eq!(result["people"], json!([]));
+        assert_eq!(result["cards"], json!([]));
     }
-    for text in ["Alex #2 卡在哪？", "Alex @2 在做什么？", "@2卡在哪？"] {
-        let result = ask(&mut s, text);
-        assert_eq!(result["reason"], "progress", "{text}");
-        assert_eq!(result["people"][0]["id"], "2", "{text}");
-        assert_eq!(result["cards"], json!([]), "{text}");
-    }
-    for text in [
-        "Alex ＃９ 在做什么？",
-        "Alex ＠x2 在做什么？",
-        "@10 卡在哪？",
-        "@1x 卡在哪？",
-        "#1_2 卡在哪？",
-        "Alex @9 卡在哪？",
-        "Alex #9 卡在哪？",
-        "@1 @9 在做什么？",
-        "@1-2 卡在哪？",
-        "@1.2 卡在哪？",
-        "@1 #x2 在做什么？",
-        "@1 #４２ 在做什么？",
-        "Alex @1２ 在做什么？",
-    ] {
-        let result = ask(&mut s, text);
-        assert_eq!(result["reason"], "unknown_member", "{text}");
-        assert_eq!(result["people"], json!([]), "{text}");
-        assert_eq!(result["cards"], json!([]), "{text}");
-    }
-
     f.db()
         .execute(
             "UPDATE person_profiles SET display_name='Sam' WHERE agent='2'",
             [],
         )
         .unwrap();
-    assert_eq!(ask(&mut s, "Alex 在做什么？")["people"][0]["id"], "1");
-    for text in [
-        "Alex #４２ 在做什么？",
-        "Alex ＃４２ 在做什么？",
-        "Alex ＠２ 在做什么？",
-        "Alex @x2 在做什么？",
-        "Alex # 在做什么？",
-        "Alex @-1 在做什么？",
-    ] {
-        let result = ask(&mut s, text);
-        assert_eq!(result["reason"], "unknown_member", "{text}");
-        assert_eq!(result["people"], json!([]), "{text}");
-        assert_eq!(result["cards"], json!([]), "{text}");
+    assert_eq!(ask(&mut s, "name", "Alex")["people"][0]["id"], "1");
+    for selector in ["Alex", "9", "x2", "-1", "２"] {
+        let result = ask(&mut s, "agent_id", selector);
+        assert_eq!(result["reason"], "unknown_member", "{selector}");
+        assert_eq!(result["people"], json!([]));
+        assert_eq!(result["cards"], json!([]));
     }
 }
 

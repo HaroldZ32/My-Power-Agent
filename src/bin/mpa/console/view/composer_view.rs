@@ -63,6 +63,7 @@ impl App {
             Action::Private => tr("Local only · no model", "仅本机 · 不调用模型"),
             Action::Chat => tr("Shared message · no model", "共享原话 · 不调用模型"),
             Action::Track => tr("Track a shared matter", "共享待办"),
+            _ if draft.review_transfer => tr("Preview before sending", "发送前核对原稿"),
             _ if self.dialogue_permitted() => {
                 tr("Project chat · /local to revoke", "项目对话 · /local 撤销")
             }

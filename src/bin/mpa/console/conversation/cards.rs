@@ -140,7 +140,7 @@ impl App {
         }
         // Free text is never projected into an operation. Existing
         // project dialogue requires its own independent consent.
-        if self.dialogue_permitted() {
+        if self.dialogue_permitted() && !self.composer.draft.review_transfer {
             return self.dialogue_turn(client, value, terminal).await;
         }
         self.offer_interpretation(client, &value).await
