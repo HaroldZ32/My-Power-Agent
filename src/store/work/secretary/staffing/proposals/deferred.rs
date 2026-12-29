@@ -195,10 +195,15 @@ mod tests {
             .execute_batch("DROP TABLE direct_reply_scopes; DROP TABLE secretary_deferred_drafts; DROP TABLE chat_progress_facts; UPDATE mpa_format SET min_writer=54")
             .unwrap();
         assert_eq!(writer(&store), 54);
-        let edit = json!({"step":"edit","text":"加一名工程成员和负责人，用 Codex","request_id":"original"});
-        let old = request(&mut store, edit.clone()).unwrap();
+        let edit = json!({"step":"edit","text":"opaque","intent":{"count":1,"leader":true,"harness":"codex"},"request_id":"original"});
+        let old = request(&mut store, edit).unwrap();
         let uid = knowledge::uid(&store.db, "demo").unwrap();
         let original = load(&store.db, &uid).unwrap();
+        // Preserve a writer-54 text-only request digest. New text-only
+        // requests are rejected, but exact historical replays still work.
+        let edit = json!({"action":"draft","project":"demo","expected_instance":uid,"step":"edit","request_id":"original","text":"opaque"});
+        let digest = sha256_hex(&edit.to_string());
+        assert_eq!(store.db.execute("UPDATE secretary_draft_receipts SET digest=? WHERE uid=? AND owner='0' AND request_id='original'",params![digest,uid]).unwrap(),1);
         drop(store);
         let mut store = open();
         assert_eq!(writer(&store), database::MAILBOX_WRITER);
@@ -245,14 +250,14 @@ mod tests {
                 hub_git_path: "/unused".into(),
             })
             .unwrap();
-        let text = "加一名工程成员和负责人，用 Codex";
+        let intent = json!({"count":1,"leader":true,"harness":"codex"});
         let mut current = request(
             &mut store,
-            json!({"step":"edit","request_id":"one","text":text}),
+            json!({"step":"edit","request_id":"one","text":"opaque","intent":intent}),
         )
         .unwrap();
         for i in 0..7 {
-            current=request(&mut store,json!({"step":"new","draft_id":current["draft_id"],"revision":current["revision"],"request_id":format!("new-{i}"),"text":text})).unwrap();
+            current=request(&mut store,json!({"step":"new","draft_id":current["draft_id"],"revision":current["revision"],"request_id":format!("new-{i}"),"text":"opaque","intent":intent})).unwrap();
         }
         let page = request(&mut store, json!({"step":"list"})).unwrap();
         assert_eq!(page["next"], 6);
@@ -268,10 +273,10 @@ mod tests {
             request(&mut store, stale).unwrap_err().code(),
             "stale_draft_revision"
         );
-        let invalid = json!({"step":"new","draft_id":current["draft_id"],"revision":current["revision"],"request_id":"not-an-edit","text":"先看看谁能接，不要加人。"});
+        let invalid = json!({"step":"new","draft_id":current["draft_id"],"revision":current["revision"],"request_id":"not-an-edit","text":"opaque"});
         assert_eq!(
             request(&mut store, invalid).unwrap_err().code(),
-            "invalid_new_draft"
+            "structured_draft_required"
         );
         assert_eq!(request(&mut store, json!({"step":"list"})).unwrap(), page);
         assert_eq!(

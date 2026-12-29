@@ -415,3 +415,72 @@ fn v19_handover_cannot_reissue_a_failure_or_misattribute_it_to_an_old_successful
         assert_eq!(count(&s.db, "acked"), 1);
     }
 }
+
+#[test]
+fn m76_replay_keeps_two_decisions_and_failure_separate_and_checks_grants_on_answer() {
+    let mut s = store();
+    team(&mut s, "delta");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let data = mint_random_hex(8).unwrap();
+    for i in 0..3 {
+        s.work_request(
+            "delta",
+            "0",
+            &json!({"action":"create","expected_instance":uid,
+          "version":board(&s.db).version,"request_id":format!("r{i}"),"outcome":data,
+          "scope":"x","acceptance":"y","meeting_first":false}),
+        )
+        .unwrap();
+    }
+    change(&mut s, |b| {
+        for (i, o) in b.orders.iter_mut().enumerate() {
+            o.state = if i == 2 { "FAILED" } else { "WAITING" }.into();
+            o.note = data.clone();
+            o.version += 1;
+        }
+    })
+    .unwrap();
+    fault(&s.db, "UPDATE ON order_events WHEN NEW.state='visible'");
+    assert!(consume(&mut s, false).is_err());
+    assert!(reports(&s).is_empty());
+    assert_eq!(count(&s.db, "pending"), 3);
+    resume(&s.db);
+    for _ in 0..3 {
+        consume(&mut s, false).unwrap();
+    }
+    assert_eq!(count(&s.db, "acked"), 3);
+    let mut cards = reports(&s);
+    assert_eq!(cards.len(), 3);
+    cards.retain(|c| c["order_receipt"]["kind"] == "root_question");
+    assert_eq!(cards.len(), 2);
+    let answer = |s: &Store, i: usize| {
+        let q = &cards[i]["order_receipt"];
+        json!({"action":"answer","request_id":format!("a{i}"),"version":board(&s.db).version,
+          "expected_instance":q["instance"],"id":q["order_id"],"question_id":q["object"],
+          "order_report":cards[i]["request_id"],"question_revision":q["revision"],"note":"u"})
+    };
+    let first = answer(&s, 0);
+    let mut wrong = first.clone();
+    wrong["order_report"] = cards[1]["request_id"].clone();
+    assert!(s.work_request("delta", "0", &wrong).is_err());
+    wrong = first.clone();
+    wrong["question_revision"] = json!(99);
+    assert!(s.work_request("delta", "0", &wrong).is_err());
+    let saved = s.work_request("delta", "0", &first).unwrap().value;
+    assert_eq!(s.work_request("delta", "0", &first).unwrap().value, saved);
+    let next = answer(&s, 1);
+    // Simulate losing the authorizing receipt after the card was displayed.
+    assert_eq!(
+        s.db.execute(
+            "DELETE FROM work_log WHERE project='delta' AND actor='0'
+        AND request->>'action'='create' AND response->>'id'=?",
+            [field(&next, "id").unwrap()]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(s.work_request("delta", "0", &next).is_err());
+    let b = board(&s.db);
+    assert_eq!(b.orders.iter().filter(|o| o.state == "WAITING").count(), 1);
+    assert_eq!(b.orders.iter().filter(|o| o.note == "u").count(), 1);
+}

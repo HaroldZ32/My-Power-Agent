@@ -14,6 +14,7 @@ pub(super) enum Operation {
     Suggest,
     Pending,
     Decisions,
+    AnswerOrder,
     Ready,
     AcceptReady,
     PrepareLocal,
@@ -155,6 +156,16 @@ impl Thread {
                 v["seq"].as_i64().unwrap_or_default() > *floor
                     || pending.contains(text(&v["request_id"]))
             })
+        })
+    }
+
+    pub fn order_questions(&self) -> impl Iterator<Item = &Value> {
+        self.visible().filter(|t| {
+            self.secretary()
+                && t["source"] == "order_result"
+                && t["request_id"].is_string()
+                && t["order_receipt"]["kind"] == "root_question"
+                && t["order_receipt"]["status"] == "current"
         })
     }
 
@@ -466,6 +477,7 @@ impl App {
             }
             Operation::Evidence => return self.view_evidence(&client, value).await,
             Operation::Decisions => return self.project_decisions(&client, value).await,
+            Operation::AnswerOrder => return self.open_order_answer(&client, value).await,
             Operation::Ready => return self.review_ready(&client, value).await,
             Operation::AcceptReady | Operation::PrepareLocal | Operation::DeliverLocal => {
                 return self.confirm_handoff(&client, op, value).await;

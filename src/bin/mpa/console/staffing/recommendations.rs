@@ -2,22 +2,6 @@
 //! staffing review can commit seats. Existing seats go to the model panel.
 use super::*;
 
-pub(in crate::console) fn recommend_hint(raw: &str) -> bool {
-    matches!(
-        raw.trim()
-            .trim_end_matches(['。', '.'])
-            .to_ascii_lowercase()
-            .as_str(),
-        "看看谁有空，给我安排一个负责人和两名工程成员"
-            | "看看谁有空,给我安排一个负责人和两名工程成员"
-            | "推荐团队"
-            | "推荐人选"
-            | "recommend a team"
-            | "suggest a team"
-            | "/recommend"
-    )
-}
-
 impl Panel {
     pub(super) fn suggestion_request(&self) -> Value {
         let mut request = self.request("recommend");
