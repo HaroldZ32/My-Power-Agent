@@ -365,20 +365,29 @@ pub(super) fn active(db: &Connection, run: &str) -> Result<bool> {
 
 // Delivery and cross-project publication retain their dedicated authenticated
 // approval paths. A dispatch does not entitle a model to authorize either.
-pub(super) fn validate_reply(db: &Connection, run: &str, reply: &Value) -> Result<()> {
+pub(super) fn validate_reply(
+    db: &Connection,
+    run: &str,
+    order: &Order,
+    reply: &Value,
+) -> Result<()> {
     if db.query_row("SELECT EXISTS(SELECT 1 FROM run_environments WHERE run=? AND claim->>'grant_id' IS NOT NULL)",
         [run],|r|r.get::<_,bool>(0))? {
         return conflict("legacy_attempt_requires_reconciliation");
     }
-    if reply["actions"].as_array().is_some_and(|actions| {
-        actions.iter().any(|a| {
-            matches!(
-                a["action"].as_str(),
-                Some("delivery.authorize" | "delivery.publish" | "version.publish")
-            )
-        })
-    }) {
-        return conflict("requires_local_user");
+    // A Leader can name another, exportable version. Enforce the active
+    // assignment as well as the source version checked by delivery::create.
+    let local_only = order.dispatch_scope.as_ref().is_some_and(|s| s.local_only);
+    for action in reply["actions"].as_array().into_iter().flatten() {
+        match action["action"].as_str() {
+            Some("delivery.create" | "delivery.propose") if local_only => {
+                return conflict("local_delivery_only");
+            }
+            Some("delivery.authorize" | "delivery.publish" | "version.publish") => {
+                return conflict("requires_local_user");
+            }
+            _ => {}
+        }
     }
     Ok(())
 }

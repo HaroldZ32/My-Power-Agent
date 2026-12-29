@@ -203,6 +203,55 @@ fn a_leader_can_propose_delivery_but_cannot_supply_an_approval() {
     assert!(dest.join("src/a").exists());
 }
 
+async fn enable_dispatch(p: &TestProject) -> (agent_channel::admin_client::AdminClient, Value) {
+    let local =
+        agent_channel::admin_client::AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
+    let uid = p.board()["instance"].clone();
+    let grant = local
+        .secretary(json!({"action":"access","project":"snap","version":0,
+        "instance":uid,"enabled":true}))
+        .await
+        .unwrap();
+    p.write(json!({"action":"automatic","on":true}));
+    let request = json!({"action":"work.submit","project":"snap","requires":"conversation.actions.v2",
+        "expected_instance":uid,"expected_policy_version":grant["version"]});
+    (local, request)
+}
+
+#[tokio::test]
+async fn v10_local_only_snapshot_can_be_verified_and_promoted_but_not_exported() {
+    let (p, _daemon, _) = ready();
+    let (local, mut request) = enable_dispatch(&p).await;
+    let n = p.board()["orders"].as_array().unwrap().len();
+    request["request_id"] = json!("v10-change");
+    request["operation"] = json!({"kind":"create","work_kind":"change","delivery":"local_only",
+        "write_scope":{"mode":"restricted","allow":["src"]},
+        "outcome":"b","scope":"s","acceptance":"a","verification":"v"});
+    let issued = local.conversation(request).await.unwrap();
+    assert!(issued["order_id"].is_string(), "{issued}");
+    let board = submitted(&p, n);
+    assert_eq!(board["orders"][n]["id"], issued["order_id"]);
+    let v = p.work(approve(&board, n));
+    assert_eq!(v["local_only"], true, "{v}");
+    let destination = p.ws.root.join("restricted");
+    let err = local
+        .work(
+            "snap",
+            json!({"action":"delivery.create","method":"directory",
+        "destination":destination,"revision":v["revision"],"snapshot_id":v["snapshot_id"],
+        "acceptance":"a","version":p.board()["version"],"expected_instance":v["uid"],
+        "request_id":"v10-restricted"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("local_delivery_only"), "{err}");
+    assert_eq!(
+        p.work(json!({"action":"delivery.list"}))["items"],
+        json!([])
+    );
+    assert!(!destination.exists());
+}
+
 #[test]
 fn a_member_cannot_invent_an_export_from_the_import_baseline() {
     let p = TestProject::new();
