@@ -1,12 +1,12 @@
-"""V9. Owner choice under a real running claim, with no manager appointed."""
+"""V06 and V9. Resolve a live contention with and without a scoped Manager."""
 from contextlib import ExitStack
 from pathlib import Path
 import tempfile
 
-from manager_coordination import BUSY, LEAD, competing, task, view
+from manager_coordination import BUSY, LEAD, MGR, competing, task, view
 from personal_pointer import click
 from personal_tools import Chat, say, turns
-from plan_lab import approve, pending, proposed, send
+from plan_lab import approve, dispatched, pending, proposed, send
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
@@ -77,7 +77,7 @@ def exercise(lab):
             assert approve(lab, api, tty, staff)["result"]["joined"] == 1
             assert addition["id"] in lab.board("b")["seats"]
             assert lab.board("b")["orders"][1]["owner"] == BUSY
-            send(api, tty, "现在让 b 里另一个人先做能做的。", project="b", action="move")
+            send(api, tty, "先给我审核，批准后再让 b 里另一个人先做能做的。", project="b", action="move")
             req = pending(lab, tty)
             old = req["effect"]["review"]
             task(lab, "b", "Unrelated hold", hold=True)
@@ -102,6 +102,72 @@ def exercise(lab):
             print("V9 contention without manager, permission, wait, refuse, pointer, one extra seat, stale approval, move", api.posts)
 
 
+def direct_move(lab, managed, *, change_demand=False):
+    def reject(*_):
+        raise AssertionError("no manager call expected")
+
+    with ExitStack() as stack:
+        api = lab.account(stack, "desk", "0", "pi")
+        api.RequestHandlerClass = Chat
+        api.prompts, api.script = [], proposed
+        manager, alternate, resume = stack.enter_context(competing(lab, reject))
+        lab.service("secretary", "desk")
+        api.owner = lab.api("secretary", action="status")["agent_id"]
+        api.tool = "chat_coordination"
+        if managed:
+            def schedule(_api, request, _identity):
+                prompt = str(request["messages"])
+                assert alternate in prompt
+                for private in ["Confidential A", "do not forward", "private-member"]:
+                    assert private not in prompt, private
+                if change_demand:
+                    lab.write("a", action="priority", priority=10)
+                return dict(schedule="Advance the verified ready order")
+
+            manager.workflow = schedule
+            lab.api("director", action="appoint", agent=MGR, projects=["b"], epoch=0,
+                    level=2, watch=False, contact=False, expires_ms=4102444800000)
+        before = lab.board("b")
+        active = lab.board()["orders"][0]
+        assert before["orders"][1]["owner"] == BUSY and active["state"] == "RUNNING"
+        with Terminal(lab).open("zh", 126, 42) as tty:
+            prompt = "现在让 b 里另一个人先做能做的。"
+            send(api, tty, prompt, project="b", action="move")
+            if change_demand:
+                # B is unchanged. The shared worker's other project changed
+                # its priority between the consultation and the reply.
+                page = lab.until(lambda: turns(lab), lambda p: manager.checked and p["items"] and (
+                    p["items"][-1]["status"] in ("done", "interrupted")
+                    or any(r["state"] == "pending" for r in p["pending"])), timeout=40)
+                assert manager.checked == 1 and lab.board()["priority"] == 10
+                assert lab.board("b") == before
+                assert page["items"][-1]["status"] != "done" or page["pending"]
+                print("V06 stale cross-project recommendation did not advance the queue")
+                return
+            request = dispatched(lab, prompt, api.tool, "move")
+            receipt = request["receipt"]
+            assert receipt["result"]["order"] == alternate and receipt["result"]["status"] == "applied"
+            assert receipt["result"]["priority_changed"] is False
+            result = lab.board("b")
+            assert result["orders"][1]["id"] == alternate
+            assert result["seats"] == before["seats"] and result["priority"] == before["priority"]
+            assert sorted(o["id"] for o in result["orders"]) == sorted(o["id"] for o in before["orders"])
+            running = lab.board()["orders"][0]
+            assert running["id"] == active["id"] and running["state"] == "RUNNING"
+            assert not turns(lab)["pending"]
+            assert manager.checked == int(managed) and not manager.error, (manager.checked, manager.error)
+            assert request["decision"]["decision"] == ("manager_execute" if managed else "dispatch")
+            lab.write("b", action="automatic", on=False)
+            resume.set()
+            lab.until(lab.board, lambda b: b["orders"][0]["state"] == "SUBMITTED")
+            print("V06 coordination with existing members, no personnel write or approval", "managed", managed)
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-stale-co-") as folder:
+        direct_move(Lab(Path(folder), review_reads=True), True, change_demand=True)
+    for with_manager in (True, False):
+        with tempfile.TemporaryDirectory(prefix="mpa-direct-co-") as folder:
+            direct_move(Lab(Path(folder), review_reads=True), with_manager)
     with tempfile.TemporaryDirectory(prefix="mpa-co-") as folder:
         exercise(Lab(Path(folder), review_reads=True))

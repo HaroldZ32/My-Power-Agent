@@ -199,6 +199,7 @@ pub(super) fn routine(db: &Connection, turn: &Value, plan: &Value) -> Result<boo
         Some("goal") => {
             plan["action"] == "create" && !matches!(plan["dispatch"].as_str(), Some("run"))
         }
+        Some("coordination") => plan["action"] == "move" && plan["review"]["runnable"] == true,
         Some("order") => matches!(
             plan["action"].as_str(),
             Some("create" | "reassign" | "move" | "priority")
@@ -214,7 +215,12 @@ pub(super) fn routine(db: &Connection, turn: &Value, plan: &Value) -> Result<boo
     let name = field(&plan["target"], "project")?;
     let uid = field(&plan["target"], "instance")?;
     let goal = plan["kind"] == "goal";
-    Ok(intent::delegated_plan(turn, plan)
+    let delegated = if plan["kind"] == "coordination" {
+        intent::delegated_change(turn, "order")
+    } else {
+        intent::delegated_plan(turn, plan)
+    };
+    Ok(delegated
         && ((turn["to"]["role"] == "leader"
             && turn["to"]["instance"] == uid
             && plan["coordination"]["binding"]["source"] == "leader")

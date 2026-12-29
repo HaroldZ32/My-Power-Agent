@@ -17,6 +17,13 @@ class DispatchSnapshot(unittest.TestCase):
         self.assertTrue(dispatch_settled(dict(self.turn, status="done"), []))
         self.assertTrue(dispatch_settled(dict(self.turn, status="interrupted"), []))
 
+    def test_manager_consultation_waits_only_for_the_same_authorized_advice(self):
+        request = dict(self.request, effect=dict(action="consult_manager"), decision=dict(decision="manager_advice"))
+        self.assertFalse(dispatch_settled(self.turn, [request]))
+        for change in (dict(effect=dict(action="move")), dict(state="pending"), dict(id="other"),
+                       dict(decision=dict(decision="approve"))):
+            self.assertTrue(dispatch_settled(self.turn, [dict(request, **change)]))
+
     def test_pending_approval_or_unrelated_execution_reaches_the_assertions(self):
         for change in (dict(state="pending"), dict(state="deferred"), dict(decision=None),
                        dict(decision=dict(decision="approve")), dict(kind="permission"),

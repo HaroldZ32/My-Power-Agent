@@ -38,9 +38,12 @@ def dispatch_settled(turn, pending):
     if len(pending) != 1:
         return True
     request, = pending
+    decision = (request.get("decision") or {}).get("decision")
+    consulting = (decision == "manager_advice"
+                  and (request.get("effect") or {}).get("action") == "consult_manager")
     return not (request["kind"] == "plan" and request["state"] == "executing"
                 and request["turn"] == turn["request_id"] and request["id"] == turn["waiting"]
-                and (request.get("decision") or {}).get("decision") in ("dispatch", "manager_execute"))
+                and (consulting or decision in ("dispatch", "manager_execute")))
 
 
 def wait_for_dispatch(lab, matches, timeout):

@@ -316,7 +316,7 @@ def coordination(lane):
     for action, text, labels in (
         ("wait", "先让他忙完，保持原排期", (BUSY, "执行中")),
         ("staff", "用 member 账号给 b 补个闲人", ("增援一人", "member")),
-        ("move", "让 b 里能独立做的事先做", ("Independent B", "Check B", B_LEAD)),
+        ("move", "先给我审核，批准后再让 b 里能独立做的事先做", ("Independent B", "Check B", B_LEAD)),
     ):
         review = preview()
         assert review["candidate"]["before"] == blocked

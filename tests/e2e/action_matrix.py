@@ -226,6 +226,8 @@ def compare_operations(complete, retired):
         else:
             spec["passed"] = op not in retired and {"direct": "direct", "review": "both",
                                                       "denied": "denied"}[expected] in proof
+            if spec.get("also_reviewed"):
+                spec["passed"] = spec["passed"] and "both" in proof
     return mapping
 
 
