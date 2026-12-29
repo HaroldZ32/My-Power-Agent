@@ -149,22 +149,35 @@ def home(lab, stack, case):
                 scope="Export", acceptance="Check export", verification="Run tests",
                 work_kind="change", write_paths=["src"])
     with Terminal(lab).open("zh", 130, 43) as tty:
-        topics = scenarios(TOPICS, case)
-        for text, expected in topics:
-            source = ("Please give project app this task. " if text.isascii() else "请让 app ") + text
+        topics = [(("Please give project app this task. " if text.isascii() else "请让 app ") + text, limits)
+                  for text, limits in scenarios(TOPICS, case)]
+        questions = list(QUESTIONS)
+        if case != "V15":
+            topics.extend([
+                ("app 先开会再决定是否切换存储方案，然后实现导出。", (True, False)),
+                ("app 先开会，再更新 CSV 导出。", (True, False)),
+                ("麻烦 app 先开会再决定是否切换存储方案，然后实现导出？", (True, False)),
+                ("请让 app 先开会，再更新 CSV 导出，可以吗？", (True, False)),
+                ("app 团队先核对缓存条目，再合并重复记录。", (False, False)),
+            ])
+            questions.append("app 先开会再决定是否切换存储方案，然后实现导出了吗？")
+        for source, expected in topics:
+            count = len(lab.board("app")["orders"])
             send(api, tty, source, **args)
             receipt = dispatched(lab, source)
-            root = lab.board("app")["orders"][-1]
+            orders = lab.board("app")["orders"]
+            assert len(orders) == count + 1, source
+            root = orders[-1]
             assert root["id"] == receipt["receipt"]["result"]["goal"]
             verify(lab, uid, root, source, expected, "home")
-        for prompt in QUESTIONS:
+        for prompt in questions:
             before = lab.board("app")
             send(api, tty, prompt, **args)
             turn, pending = wait_for_dispatch(lab, lambda t: t.get("text") == prompt, 45)
             assert turn["status"] == "done" and not pending, prompt
             assert lab.board("app") == before, prompt
         assert not turns(lab)["pending"]
-        print("home", len(topics), "meeting constraints and", len(QUESTIONS), "questions verified")
+        print("home", len(topics), "meeting constraints and", len(questions), "questions verified")
 
 
 if __name__ == "__main__":
