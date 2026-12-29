@@ -1,5 +1,6 @@
 //! Protocol fixtures use opaque values. No prompt or host is simulated.
 use super::*;
+mod managed;
 
 fn setup() -> (Store, Value, Value) {
     let mut s = store();
@@ -178,6 +179,7 @@ fn dispatch_v2_pending_selection_retains_limits_and_rejects_rebinding() {
     pending.as_object_mut().unwrap().remove("project_ref");
     pending["pending"] = t["project_set_ref"].clone();
     pending["delivery"] = json!("local_only");
+    pending["no_reply"] = json!(true);
     let a = s.secretary(&tool(&t, &pending)).unwrap().value;
     assert_eq!(a["state"], "needs_input", "{a}");
     assert_eq!(count(&s.db, "dispatch_items"), 0);
@@ -199,6 +201,14 @@ fn dispatch_v2_pending_selection_retains_limits_and_rejects_rebinding() {
         .unwrap(),
         "local_only"
     );
+    assert!(s
+        .db
+        .query_row(
+            "SELECT constraints_json->>'$.create.no_reply' FROM dispatch_items",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
     assert_eq!(count(&s.db, "dispatch_call_items"), 1);
     database::dispatch::verify(&s.db, 59).unwrap();
     assert_eq!(count(&s.db, "order_dispatch"), 1);
@@ -222,6 +232,44 @@ fn dispatch_v2_revoked_grant_does_not_survive_review_or_enable_siblings() {
     );
     assert_eq!(count(&s.db, "dispatch_items"), 0);
     assert_eq!(count(&s.db, "order_dispatch"), 0);
+}
+
+#[test]
+fn dispatch_v2_selected_project_preserves_the_original_batch_dependencies() {
+    for explicit in [true, false] {
+        let (mut s, t, mut spec) = setup();
+        let mut parent = spec.clone();
+        parent.as_object_mut().unwrap().remove("action");
+        let after = json!([{"item":1,"receipt":"submitted"}]);
+        let pending = json!({"outcome":spec["outcome"],"work_kind":spec["work_kind"],"pending":t["project_set_ref"],"after":after});
+        let request = tool(&t, &json!({"action":"create","items":[parent,pending]}));
+        let batch = s.secretary(&request).unwrap().value;
+        let q = &batch["items"][1];
+        let turn = resume(&mut s, &t, q);
+        for changed in [
+            json!([]),
+            json!([{"item":2,"receipt":"submitted"}]),
+            json!([{"item":1,"receipt":"approved"}]),
+        ] {
+            let mut edit = spec.clone();
+            edit["after"] = changed;
+            assert!(s.secretary(&tool(&turn, &edit)).is_err());
+        }
+        if explicit {
+            spec["after"] = after.clone();
+        }
+        let reply = s.secretary(&tool(&turn, &spec)).unwrap().value;
+        assert_eq!(reply["state"], "blocked");
+        assert_eq!(reply["operation_id"], q["operation_id"]);
+        let saved=s.db.query_row("SELECT constraints_json->'$.create.after' FROM dispatch_items WHERE slot=1 AND evidence=?",
+            [field(q,"operation_id").unwrap()], |r| stored_json(r.get(0)?)).unwrap();
+        assert_eq!(saved, after);
+        let replay = s.secretary(&tool(&turn, &spec)).unwrap().value;
+        assert_eq!(replay["operation_id"], reply["operation_id"]);
+        assert_eq!(count(&s.db, "dispatch_call_items"), 2);
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+        database::dispatch::verify(&s.db, 59).unwrap();
+    }
 }
 
 #[test]

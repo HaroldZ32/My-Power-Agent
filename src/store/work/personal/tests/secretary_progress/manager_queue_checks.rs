@@ -574,3 +574,40 @@ fn manager_queue_offline_reservation_reuses_the_attempt_and_question_after_recov
     assert_eq!(orders(&s), 1);
     database::dispatch::verify(&s.db, 59).unwrap();
 }
+
+#[test]
+fn manager_queue_managed_submission_wakes_dependent_reservation_after_chat_finishes() {
+    let (mut s, mut req) = prepare(false);
+    let mut delegated = req["args"].clone();
+    delegated.as_object_mut().unwrap().remove("action");
+    delegated["after"] = json!([{"item":1,"receipt":"submitted"}]);
+    let direct = json!({"route":"leader","work_kind":"read_only","project_ref":delegated["project_ref"],
+        "outcome":mint_random_hex(8).unwrap()});
+    req["args"] = json!({"action":"create","items":[direct,delegated]});
+    let first = s.secretary(&req).unwrap().value;
+    let dependent = &first["items"][1];
+    assert_eq!(dependent["state"], "blocked", "{first}");
+    assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+    finish(&s.db, &json!({"request_id":"mq-parent","answer":"ack"})).unwrap();
+    let job = s.work_control(WorkCommand::Next).unwrap().value;
+    let run = field(&job, "run").unwrap().to_owned();
+    s.work_control(WorkCommand::Stage {
+        run: run.clone(),
+        result: json!({"action":"submit","evidence":mint_random_hex(8).unwrap(),
+        "plan":{"scope":"S","acceptance":"A","verification":"V","write_paths":[]}}),
+    })
+    .unwrap();
+    let out = s.work_control(WorkCommand::Finish { run }).unwrap();
+    assert_eq!(out.value["state"], "SUBMITTED", "{}", out.value);
+    assert!(out
+        .events
+        .iter()
+        .any(|e| e.kind == "personal_manager_queue"));
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    assert_eq!(pending[0]["operation_id"], dependent["operation_id"]);
+    let ticket = phase(&mut s, "inspect", &pending[0]).unwrap()["ticket"].clone();
+    assert_eq!(ticket["operation_id"], dependent["operation_id"]);
+    assert_eq!(orders(&s), 1);
+    s.work_control(WorkCommand::Recover).unwrap();
+    assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), pending);
+}

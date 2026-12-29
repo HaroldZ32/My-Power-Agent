@@ -1,5 +1,5 @@
-//! A manager can request review before send or after a recorded reply.
-//! Approval always refers to that same attempt, never a fresh delegation.
+//! A registered item can require review while waiting, before the manager
+//! sends, or after advice. Reuse the original binding and any existing attempt.
 use super::*;
 
 pub(in crate::store::work::personal) fn manager_review(
@@ -7,20 +7,41 @@ pub(in crate::store::work::personal) fn manager_review(
     op: &str,
     saved: &Value,
 ) -> Result<ControlOutcome> {
+    bound_review(db, op, saved, true)
+}
+
+pub(super) fn waiting_review(
+    tx: &Transaction<'_>,
+    op: &str,
+    saved: &Value,
+) -> Result<ControlOutcome> {
+    bound_review(tx, op, saved, false)
+}
+
+fn bound_review(
+    db: &Connection,
+    op: &str,
+    saved: &Value,
+    delegated: bool,
+) -> Result<ControlOutcome> {
     if db.is_autocommit() {
         return conflict("transaction_required");
     }
     let (key,call,call_turn,attempt,state,question)=db.query_row("SELECT s.request,m.call_id,c.turn,a.attempt,t.state,
             coalesce(m.question_id,(SELECT q.body->>'root_question_id' FROM chat_requests q
-                WHERE q.turn=s.request AND q.body->>'operation_id'=a.operation ORDER BY q.seq LIMIT 1))
+                WHERE q.turn=s.request AND q.body->>'operation_id'=m.operation_id ORDER BY q.seq LIMIT 1))
         FROM dispatch_items i JOIN dispatch_sources s ON s.id=i.source
         JOIN dispatch_call_items m ON m.operation_id=i.evidence AND m.source_id=i.source AND m.item=i.slot+1
         JOIN chat_calls c ON c.id=m.call_id AND c.session=s.session
-        JOIN dispatch_actions a ON a.operation=m.operation_id AND a.source=i.source AND a.slot=i.slot AND a.uid=i.uid
-        JOIN dispatch_attempts t USING(action,operation,attempt)
-        WHERE m.operation_id=? AND m.protocol=2 AND m.op_kind='root' AND m.call_id IS NOT NULL
-            AND i.constraints_json->>'dispatch_protocol'=2 AND a.action='manager' AND t.state IN ('reserved','completed')",
-        [op],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?)))?;
+        LEFT JOIN dispatch_actions a ON a.operation=m.operation_id AND a.source=i.source AND a.slot=i.slot AND a.uid=i.uid AND a.action='manager'
+        LEFT JOIN dispatch_attempts t USING(action,operation,attempt)
+        WHERE m.operation_id=?1 AND m.protocol=2 AND m.op_kind='root' AND m.call_id IS NOT NULL
+            AND i.constraints_json->>'dispatch_protocol'=2 AND s.sealed=1 AND s.issuer='0' AND s.device='local'
+            AND ((?2 AND t.state IN ('reserved','completed')) OR (NOT ?2 AND a.attempt IS NULL))
+            AND NOT EXISTS(SELECT 1 FROM dispatch_actions d WHERE d.action='root' AND d.operation=m.operation_id)",
+        params![op, delegated],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?)))
+        .optional()?.ok_or_else(|| Error::Conflict("unbound_dispatch_item".into()))?;
     let parent = receipt(db, &key)?;
     current(db, &parent)?;
     if db.execute("UPDATE personal_turns SET updated_ms=updated_ms WHERE request_id=? AND body->>'dispatch_protocol'=2 AND coalesce(body->>'cancelling',0)=0",[&key])?!=1{
@@ -34,8 +55,17 @@ pub(in crate::store::work::personal) fn manager_review(
     let mut limits = saved.clone();
     limits["reviewed"] = json!(false);
     limits["review_sources"] = parent["review_sources"].clone();
-    let effect = json!({"kind":"goal","action":"create","target":{"project":limits["project"],"instance":limits["project_ref"]},
-        "input":limits["create"],"dispatcher":limits["manager"],"leader":limits["leader"],"manager_state":state,"attempt":attempt});
+    let mut effect = json!({"kind":"goal","action":"create","target":{"project":limits["project"],"instance":limits["project_ref"]},
+        "input":limits["create"],"dispatcher":limits["manager"],"leader":limits["leader"]});
+    if delegated {
+        effect["manager_state"] = json!(state);
+        effect["attempt"] = json!(attempt);
+    } else {
+        check_sources(db, &parent, &call, &saved["review_sources"])?;
+        // Bind the approval to the unmodified row as well as the specific
+        // disclosure snapshot. No synthetic manager attempt is needed.
+        effect["waiting_constraints"] = json!(sha256_hex(&saved.to_string()));
+    }
     let review = sha256_hex(&json!([op, effect, limits]).to_string());
     let id = mint_random_hex(16)?;
     let root = question.as_deref().unwrap_or(&id);
