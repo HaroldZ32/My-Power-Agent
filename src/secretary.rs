@@ -14,7 +14,6 @@ pub mod proposal;
 mod routing;
 mod service;
 mod staffing;
-mod understanding;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
 use crate::orchestrator::{git::import::Source, HarnessKind};
 use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};
@@ -365,13 +364,10 @@ impl ControlPlaneHandle {
             // The store checks the closed view schema before reading any rows.
             return self.secretary_store(request).await;
         }
-        if request["action"] == "draft"
-            && matches!(request["step"].as_str(), Some("interpret" | "interrupt"))
-        {
-            let cp = self.clone();
-            return tokio::spawn(async move { cp.understand_request(request).await })
-                .await
-                .map_err(|_| invalid("secretary_turn_interrupted"))?;
+        // Old interpretation tickets remain readable and interruptible via
+        // the ordinary draft controls. They cannot authorize a new model turn.
+        if request["action"] == "draft" && request["step"] == "interpret" {
+            return Err(invalid("use_project_assistant_v2"));
         }
         if request["action"] == "staffing" || request["action"] == "draft" {
             if request["step"] == "apply"

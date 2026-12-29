@@ -314,7 +314,7 @@ The secretary can propose shared tracking, briefing rules, project access change
 
 - Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
 - **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
-- In the `/project` workbench, use `Ctrl+K` to check team size, names and workload. Use `/availability` to inspect candidates and `/staff` to select people. For a staffing proposal, press `Ctrl+Y` to review the names before confirming with `Y`. You can keep text local or authorize model interpretation for one message or the current terminal session in the same project and configuration. Use `/local` to revoke the session permission. Keep sensitive data out of the input box.
+- In the `/project` workbench, use `Ctrl+K` to check team size, names and workload. Use `/availability` to inspect candidates and `/staff` to select people. For a staffing proposal, press `Ctrl+Y` to review the names before confirming with `Y`. Press Enter to keep a draft local or open the project assistant. Select the sharing scope, enter only what you want to send, then check the model and confirm this single request. Use `/local` to cancel a pending request. Keep sensitive data out of the input box.
 - **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
 <details>

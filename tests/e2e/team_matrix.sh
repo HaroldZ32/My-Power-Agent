@@ -85,8 +85,6 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
-  # Start the slow timeout scenario early so other journeys can overlap it.
-  run_fixture secretary_understanding --stall
   for scenario in first_project repair_recovery secretary_composer secretary_paraphrases \
       secretary_recheck work_links secretary_drafts secretary_multi_drafts secretary_project_dialogue \
       secretary_dialogue secretary_inquiry briefing_presence briefing_followups \

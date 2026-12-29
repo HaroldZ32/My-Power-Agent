@@ -477,3 +477,17 @@ async fn secretary_followup_intake_replays_without_delivery_or_schedule_authorit
     assert_eq!(items["matters"][0]["due_ms"], next["due_ms"]);
     assert_eq!(items["matters"][0]["order_id"], result["order_id"]);
 }
+
+#[tokio::test]
+async fn workbench_retires_session_interpretation_before_host_dispatch() {
+    let ws = TempWorkspace::new("interpret-retired");
+    let _daemon = start(&ws);
+    let client = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let status = client.secretary(json!({"action":"status"})).await.unwrap();
+    assert!(!status["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("secretary.interpret.v1")));
+    let err=client.secretary(json!({"action":"draft","step":"interpret","permit":"utterance_only","request_id":"retired","text":"x"})).await.unwrap_err();
+    assert!(err.contains("use_project_assistant_v2"), "{err}");
+}
