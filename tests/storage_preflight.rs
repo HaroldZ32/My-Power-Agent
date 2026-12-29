@@ -398,6 +398,63 @@ fn doctor_storage_reads_offline_without_a_checkout_or_auto_launch() {
 }
 
 #[test]
+fn v25_legacy_wait_keeps_the_original_matter_until_first_online_open() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    let mut board: Value = db
+        .query_row(
+            "SELECT body FROM work_boards WHERE project='app'",
+            [],
+            |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?).unwrap()),
+        )
+        .unwrap();
+    board["orders"][0]["parent"] = serde_json::json!("WO-2");
+    let qid = format!(
+        "Q-{}",
+        agent_channel::store::sha256_hex(
+            &serde_json::json!(["WO-2", 3, "802", "Waiting"]).to_string()
+        )
+    );
+    board["orders"].as_array_mut().unwrap().push(serde_json::json!({
+        "id":"WO-2","issuer":"0","owner":"802","outcome":"Review","scope":"src","acceptance":"pass",
+        "depends_on":[],"hold":false,"approval":false,"state":"WAITING","version":3,"note":"Waiting",
+        "question_id":qid,"questions":[{"id":qid,"version":3,"asked_by":"802","asked_ms":12,"question":"Waiting"}]
+    }));
+    db.execute(
+        "UPDATE work_boards SET body=? WHERE project='app'",
+        [board.to_string()],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO secretary_messages(project,uid,origin,kind,matter,body,created_ms)
+         VALUES('app','app-instance','user','user','follow','{}',11);
+         INSERT INTO secretary_matters(id,project,uid,revision,goal,state,waiting_for,next_action,
+            timezone,order_id,source_seq,receipt,updated_ms,since_event)
+         VALUES('follow','app','app-instance',1,'Review','waiting_user','0','等待答复或解除阻塞',
+            'UTC','WO-2',last_insert_rowid(),'{}',12,0);",
+    )
+    .unwrap();
+    previous_writer(&db, 55);
+    let state = || {
+        db.query_row(
+            "SELECT state||':'||waiting_for FROM secretary_matters WHERE id='follow'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    for _ in 0..2 {
+        f.report("storage-migrate");
+        assert_eq!(state(), "waiting_user:0");
+    }
+    for _ in 0..2 {
+        drop(agent_channel::store::Store::open(&f.mailbox, 16, Default::default()).unwrap());
+        assert_eq!(state(), "waiting_member:802");
+    }
+}
+
+#[test]
 fn older_mailbox_is_upgraded_once_and_lost_delivery_records_block_reinitialization() {
     let f = Fixture::new();
     f.report("storage-migrate");

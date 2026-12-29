@@ -2,6 +2,80 @@
 //! and due time as its matter. Neither one is a grant to write externally.
 use super::*;
 
+pub(super) const CHILD_WAIT: (&str, &str) = ("waiting_member", "等待成员汇报");
+
+pub(super) fn linked_child_wait(tx: &Transaction<'_>, scope: &Value, body: &Value) -> Result<bool> {
+    let project = field(scope, "project")?;
+    let uid = field(scope, "instance")?;
+    let id = field(body, "order_id")?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM secretary_matters m JOIN project_instances i ON i.uid=m.uid
+         WHERE m.uid=? AND i.project=? AND m.order_id=? AND m.state NOT IN ('done','cancelled'))",
+        params![uid, project, id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    let Some(p) = Store::query_project(tx, project)? else {
+        return Ok(false);
+    };
+    let board = Board::load(tx, &p)?;
+    Ok(board
+        .orders
+        .iter()
+        .any(|o| o.id == id && body["version"] == o.version && waiting_on_children(&board, o)))
+}
+
+pub(super) fn waiting_on_children(board: &Board, root: &Order) -> bool {
+    root.state == "WAITING"
+        && root.parent.is_none()
+        && !root.hold
+        && !root.approval
+        && root.reconciliation.is_none()
+        && root.meeting_waits.is_empty()
+        && root.staffing_waits.is_empty()
+        && root.scope_request["status"] != "pending"
+        && root.reportable_question().is_none()
+        && board.orders.iter().any(|o| {
+            o.parent.as_ref() == Some(&root.id)
+                && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+        })
+}
+
+// Repair only the automatic follow-up state. A user's own next step,
+// delivery history, deadline and notification cursor are all independent.
+pub(in crate::store::work) fn restore_waits(
+    tx: &Transaction<'_>,
+    project: &str,
+    uid: &str,
+    board: &mut Board,
+) -> Result<()> {
+    board.restore_question_intent(tx, project)?;
+    for root in board
+        .orders
+        .iter()
+        .filter(|o| waiting_on_children(board, o))
+    {
+        tx.execute(
+            "UPDATE secretary_matters AS m SET state=?,next_action=?,waiting_for=nullif(?,'')
+             WHERE m.uid=? AND m.project=? AND m.order_id=? AND m.state='waiting_user'
+             AND m.next_action=? AND coalesce(m.waiting_for,'0')='0'
+             AND EXISTS(SELECT 1 FROM secretary_messages s WHERE s.seq=m.source_seq
+                AND s.body->>'waiting_for' IS NULL AND s.body->>'next' IS NULL)",
+            params![
+                CHILD_WAIT.0,
+                CHILD_WAIT.1,
+                root.owner,
+                uid,
+                project,
+                root.id,
+                events::state("WAITING").1
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn initialize_followups(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "secretary_followups")? {
         return Ok(());
@@ -169,6 +243,7 @@ pub(super) fn report(tx: &Transaction<'_>, row: &mut Value, now: i64) -> Result<
         "ACCEPTED" => "已验收",
         "SUBMITTED" => "已提交，等待验收",
         "RUNNING" => "执行中",
+        "WAITING" if waiting_on_children(&board, o) => CHILD_WAIT.1,
         "WAITING" => "等待答复",
         "FAILED" => "执行失败",
         "LOCKED" => "等待解除阻塞",
