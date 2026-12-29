@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) fn retire_legacy(db: &Connection) -> Result<()> {
+    reports::recover_waits(db)?;
     db.execute(
         "UPDATE personal_turns SET status='interrupted',updated_ms=?,
         body=json_set(json_remove(body,'$.progress.wake','$.progress.wait'),

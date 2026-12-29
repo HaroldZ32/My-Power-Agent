@@ -1,6 +1,7 @@
 //! An order ID is not authorization. Resolve the same dispatch source on
 //! admission, on delivery, before a model sees a report and on each read.
 use super::*;
+mod structured;
 
 struct Source {
     intent: String,
@@ -10,6 +11,7 @@ struct Source {
     request: Option<String>,
     audience: Option<String>,
     session: Option<String>,
+    limits: Value,
 }
 
 fn local_created(
@@ -45,7 +47,7 @@ pub(super) fn access(
     let project = p.name.as_str();
     let origin = db
         .query_row(
-            "SELECT d.intent,d.source,s.issuer,s.device,s.request,s.audience,s.session
+            "SELECT d.intent,d.source,s.issuer,s.device,s.request,s.audience,s.session,d.constraints_json
          FROM order_dispatch d LEFT JOIN dispatch_sources s ON d.source=s.id
          WHERE d.uid=?1 AND d.order_id=?2",
             params![uid, root],
@@ -58,6 +60,7 @@ pub(super) fn access(
                     request: r.get(4)?,
                     audience: r.get(5)?,
                     session: r.get(6)?,
+                    limits: stored_json(r.get(7)?)?,
                 })
             },
         )
@@ -67,6 +70,14 @@ pub(super) fn access(
         .is_some_and(|d| matches!(d.intent.as_str(), "historical" | "reconcile"))
     {
         return Ok(None);
+    }
+    let structured = origin
+        .as_ref()
+        .is_some_and(|d| d.limits["dispatch_protocol"] == 2);
+    if let Some(s) = &origin {
+        if structured && !structured::item(db, uid, project, root, s)? {
+            return Ok(None);
+        }
     }
     let Some(source) = origin.filter(|d| d.source.is_some()) else {
         return Ok(local_created(db, project, root, None)?.then_some(Route::LocalOnly));
@@ -80,6 +91,9 @@ pub(super) fn access(
     ) else {
         return Ok(None);
     };
+    if structured && device != "local" {
+        return Ok(structured::api(db, uid, project, &source)?.then_some(Route::LocalOnly));
+    }
     if device == "local-admin" {
         let permitted =
             target == uid && session == uid && local_created(db, project, root, Some(request))?;
@@ -114,6 +128,11 @@ pub(super) fn access(
         .optional()?;
     if let Some(mut t) = original {
         t["request_id"] = json!(request);
+        if structured != (t["dispatch_protocol"] == 2)
+            || (structured && t["source"] != "local_human_composer")
+        {
+            return Ok(None);
+        }
         // Leader addresses include the observed board version to guard a
         // new command. Work itself changes that version. A report checks
         // the original appointment and project, never a new command lease.
@@ -164,16 +183,29 @@ pub(super) fn access(
                 Err(_) => return Ok(None),
             }
         }
+        if structured
+            && target == secretary.address.identity
+            && !structured::secretary(db, uid, project, &source, &t)?
+        {
+            return Ok(None);
+        }
         let permit = t["reply_protocol"] == 1
             && t["business_reads"] == true
             && target == secretary.address.identity
             && t["model"]["origin"] == "secretary"
-            && !intent::turn_holds_reply(&t);
+            && if structured {
+                source.limits["create"]["no_reply"] == false
+            } else {
+                !intent::turn_holds_reply(&t)
+            };
         return Ok(Some(if permit {
             Route::Secretary
         } else {
             Route::LocalOnly
         }));
+    }
+    if structured {
+        return Ok(None);
     }
     // Local workbench requests bind their operation ID, not a private
     // session. A deleted private session cannot fall through as a grant.
@@ -193,3 +225,6 @@ pub(super) fn access(
     // to use a model in an unrelated private chat.
     Ok(Some(Route::LocalOnly))
 }
+
+#[cfg(test)]
+mod tests;
