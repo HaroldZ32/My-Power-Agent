@@ -230,6 +230,7 @@ pub(in crate::store::work::personal::requests) fn lookup(call: &Call<'_>) -> Res
         Some(v) => integer(Some(v), 0, i64::MAX, "invalid_cursor")? as usize,
     };
     let mut resource = json!({"kind":"manager_metadata","view":view});
+    let mut result = json!({"state":"verified","view":view,"offset":offset});
     let rows = if view == "projects" {
         if a.get("project_ref").is_some() {
             return invalid("invalid_tool_arguments");
@@ -243,12 +244,16 @@ pub(in crate::store::work::personal::requests) fn lookup(call: &Call<'_>) -> Res
         let scope = Scope::load(call.db, call.turn, uid)?;
         resource["project"] = json!(scope.project.name);
         resource["instance"] = json!(uid);
+        result["board_version"] = json!(scope.board.version);
         scope.rows(call.db, uid, view)?
     };
     let start = offset.min(rows.len());
     let end = (start + 16).min(rows.len());
-    call.record(&resource,json!({"state":"verified","view":view,"project_ref":resource["instance"],
-        "items":rows[start..end],"offset":offset,"total":rows.len(),"next_offset":(end<rows.len()).then_some(end)}))
+    result["project_ref"] = resource["instance"].clone();
+    result["items"] = json!(rows[start..end]);
+    result["total"] = json!(rows.len());
+    result["next_offset"] = json!((end < rows.len()).then_some(end));
+    call.record(&resource, result)
 }
 
 pub(super) use proposals::{approve, propose};
