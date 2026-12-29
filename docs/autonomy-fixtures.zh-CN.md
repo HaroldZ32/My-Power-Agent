@@ -40,6 +40,7 @@ python3 -B tests/e2e/autonomy_matrix.py --case V25 --kind baseline \
 
 ~~~bash
 export MPA_E2E_BIN_DIR="$PWD/target/release"
+python3 -B tests/e2e/manager_boundaries.py --case V05
 python3 -B tests/e2e/coordination_chat.py --case V06
 python3 -B tests/e2e/coordination_chat.py --case V26
 python3 -B tests/e2e/meeting_entrypoints.py --case V13
@@ -55,6 +56,7 @@ for result in submitted question plain parallel child; do
 done
 ~~~
 
+- V05 的双项目样本从首页交办。先暂停领取，以便同时核对两张单的派发意图。检查双方经理和负责人的实际交接内容，本地操作和禁止发布适用于两项，保留原有函数仅约束对应项目。默认执行另见 V09。
 - V06 在有、无调度经理时都验证现有成员可直接调序，并核对共享成员的另一项目变更、原排期保留和跨项目限制。V26 在同一入口核对先审、拒绝和版本失效。完整的 108 项旧操作对照仍需执行 [PLAN 中的完整矩阵](plan-m72-m78.zh-CN.md#release)。
 - V13 和 V15 分别检查团队自决和用户保留决定。三个入口都跑避免误开会的反例。两个脚本不带参数时各自执行全部场景。
 - V09 可用 `--mode` 逐项复跑。`record` 要求先记下来，模型省略时序仍应暂缓。`investigate` 明确不能写文件，模型省略工作类型时也只能读取。

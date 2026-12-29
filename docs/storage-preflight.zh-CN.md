@@ -4,7 +4,7 @@
 
 ## M72–M78 的交办与执行记录
 
-状态库最低写入版本为 **58**，个人记忆和共享库仍为 3 和 2。先在隔离目录[试还原](recovery.zh-CN.md)，确认旧程序已停写。用新程序执行 `storage-check`，按工程实例检查 `dispatch_inventory`。除可继续的 `continue`、暂缓的 `held`、待核对的 `reconcile` 和已结束的 `closed` 外，`retired` 列出退役机制。逐项处理方法见[交办与恢复指南](autonomous-work.zh-CN.md#upgrades)。
+状态库最低写入版本为 **58**，个人记忆和共享库仍为 3 和 2。先停写并核验备份。保持服务离线，用新程序在[原机的三个目录](#手动升级前检查)执行只读 `storage-check`，按工程实例检查 `dispatch_inventory`。除可继续的 `continue`、暂缓的 `held`、待核对的 `reconcile` 和已结束的 `closed` 外，`retired` 列出退役机制。逐项处理方法见[交办与恢复指南](autonomous-work.zh-CN.md#upgrades)。
 
 | 最低写入版本 | 升级效果 |
 | --- | --- |
@@ -12,7 +12,7 @@
 | 57 | 把用户允许回复的范围绑定到具体消息。旧计数仅供审计 |
 | 58 | 按历史记录保存每张根单的执行意图。保留可靠的项目暂停，标出旧队列、疑似重复、缺来源和待核对项 |
 
-`storage-migrate` 可在隔离副本中断后重跑。升级不补发已办委托。迁移后再次执行 `storage-check`，把各项与升级前清单核对，再换用配套客户端。若发现缺表、唯一约束、索引或业务记录不符，请保持停写并[核对备份](recovery.zh-CN.md)。回退需用旧程序还原对应的旧备份。
+新版 `mpa doctor --restore` 在[试还原](recovery.zh-CN.md#还原隔离副本)时自动迁移副本，中断后重试同一条还原命令。不要解除隔离副本的保护或对它另跑迁移。仅在[继续使用原机](autonomous-work.zh-CN.md#upgrades)时，按原机停写编号解除保护，保持服务离线，再对原机目录执行 `storage-migrate`。升级不补发已办委托。迁移后再次执行 `storage-check`，把各项与升级前清单核对，再换用配套客户端。若发现缺表、唯一约束、索引或业务记录不符，请保持停写并[核对备份](recovery.zh-CN.md)。回退需用旧程序还原对应的旧备份。
 
 可分别将 `OLD071` 和 `M71_BIN_DIR` 指向含配套程序与插件的旧版目录，在独立环境执行以下演练。
 
@@ -190,11 +190,11 @@ mpa doctor --storage
 
 停写期间先[制作并核对三目录备份](recovery.zh-CN.md)，再单独保护外部引用和凭据。检查命令遇到非空 WAL 时会将主库和 WAL 复制到临时私有目录读取，需留出相应空间。不要把副本指回生产记忆库或工作区。旧版程序无法识别新格式，必须使用独立的程序目录和数据副本。
 
-确认路径和备份、解除当前实例的停写保护后，在相同环境中执行以下命令。
+确认继续使用原机，核实备份和原机三个目录。保持服务离线，用原程序执行 `mpa doctor --resume ID` 解除本次停写保护。明确设置上述三个目录变量，再用新程序执行以下命令。
 
 ```sh
-agent-channel storage-migrate
-agent-channel storage-check
+agent-channel --state-dir "${AGENT_CHANNEL_STATE_DIR:?}" storage-migrate --data-dir "${MPA_DATA_DIR:?}" --memory-dir "${AGENT_MEMORY_DIR:?}"
+agent-channel --state-dir "${AGENT_CHANNEL_STATE_DIR:?}" storage-check --data-dir "${MPA_DATA_DIR:?}" --memory-dir "${AGENT_MEMORY_DIR:?}"
 ```
 
 迁移先检查所有已发现的库，再逐库执行已有的建表、补列和索引初始化。每个库成功后在事务中写入格式标记。中断后保留现场，排除问题再用同一组参数执行，已标记完成的库会跳过。离线迁移不会启动调度器或对未完成 Run 做收尾。对照迁移前后的计数和项目状态，确认无误后再恢复服务。正常启动也会预检，并在打开旧库时自动升级。
@@ -241,7 +241,7 @@ python3 tests/e2e/m17_compat.py --legacy-bin-dir "$legacy/target/release" \
 
 ## 历史单目标授权（只读）
 
-最低写版本 34 新增 `goal_grants` 和按实例生效、到期、历史查询的索引。预检、备份、还原检查对照 `counts.goal_grants`。旧库缺表按零处理，升级不生成授权。旧表仅用于识别历史决策。格式 58 将有限授权中的未结任务列为待核对，不能按新交办自动领取。迁移中断后原表和最低写版本一起回滚。换机激活废止原机器上的生效授权，保留范围与消耗记录。需要继续时，从 `/run` 重新核对。
+最低写版本 34 新增 `goal_grants` 和按实例生效、到期、历史查询的索引。预检、备份、还原检查对照 `counts.goal_grants`。旧库缺表按零处理，升级不生成授权。旧表仅用于识别历史决策。格式 58 将有限授权中的未结任务列为待核对，不能按新交办自动领取。迁移中断后原表和最低写版本一起回滚。换机激活废止原机器上的生效授权，保留范围与消耗记录。需要继续时，由原用户先核实未决尝试、外部操作和回执，再[恢复指定历史单](autonomous-work.zh-CN.md#upgrades)。
 
 ## 补员委托
 

@@ -28,6 +28,8 @@ You can keep chatting after dispatch. The Leader inspects the project, plans the
 
 When Home shows work awaiting review, press **F6**. Select a project and order if several are ready. For versioned work, check the changes, tests and independent verification. Press **Y** to accept only, **R** for rework and other actions, or **Esc** to decide later. Where available, **D** accepts the version and prepares a directory delivery for separate approval before any write. Other orders open the project’s decision view.
 
+To request changes, describe the revision on the original order. If the work page stays open after you send the request, close any dialog and press **Esc** to return to Home. When the team submits again, the old version is marked as replaced. Check the order ID and the new submission version before accepting.
+
 Home shows one report per submission. If a model is unavailable, the local receipt preserves the evidence. After acceptance, the notification shows the new status. Open `/tasks` and select the order to inspect its history. A team waiting on subtasks needs no reply from you.
 
 When a report shows `/answer`, open it from Home. Check the project, order ID and current question. Select by number or press **E** to enter your own answer. Press **Enter** to send the selection, or **Esc** to leave it unanswered. A recommendation never selects itself. Your answer returns the same order to the queue under its existing permissions. If another device answered first, reopen the latest question. Replies proposed by a model still require review.
@@ -61,9 +63,21 @@ The schedule treats a paused project or held order as a normal wait. Only you ca
 ## Upgrades
 
 1. Use the original binaries to drain the daemon and verify a complete private backup. Preserve the original binaries, plugins and backup digest. Keep the old and new instances from running against the same accounts at the same time.
-2. Run the candidate’s `agent-channel storage-check` against the offline copy. Confirm the selected paths. Review `dispatch_inventory` by project instance. The table below explains its groups.
-3. Rehearse restoration separately. Run `agent-channel storage-migrate` on the isolated copy. It can resume after interruption. Compare identities, orders, submissions, authority, notifications and outstanding receipts before switching the daemon, clients and plugins. The resulting mailbox requires writer 58.
-4. For rollback, drain again and preserve a verified backup of the newer state. Reconcile new work, publications and outstanding external operations. Restore the matching old backup with the old binaries in isolation. Never downgrade a live database or resend an external operation from a stale backup.
+2. With all services offline, set `AGENT_CHANNEL_STATE_DIR`, `MPA_DATA_DIR` and `AGENT_MEMORY_DIR` to the original state, data and memory directories. Run the new program’s read-only check. Verify all three paths and review `dispatch_inventory` by project instance.
+
+   ```sh
+   agent-channel --state-dir "${AGENT_CHANNEL_STATE_DIR:?}" storage-check --data-dir "${MPA_DATA_DIR:?}" --memory-dir "${AGENT_MEMORY_DIR:?}"
+   ```
+
+3. Rehearse a [restore](recovery.zh-CN.md#还原隔离副本) to a separate directory. The new `mpa doctor --restore` migrates the copy automatically. Inspect `mpa doctor --restore-status DIR`. After an interruption, repeat the original restore command. Keep the `isolated` copy protected. Do not run `storage-migrate` or `--resume` on it.
+4. Only if continuing on the original machine, confirm the backup and the three original paths. Keep all services offline. Use the original `mpa doctor --resume ID` with the maintenance ID to lift the pause on that machine. Migrate with the new program. If interrupted, retry with the same paths.
+
+   ```sh
+   agent-channel --state-dir "${AGENT_CHANNEL_STATE_DIR:?}" storage-migrate --data-dir "${MPA_DATA_DIR:?}" --memory-dir "${AGENT_MEMORY_DIR:?}"
+   ```
+
+5. Repeat the read-only check in step 2. Compare identities, orders, submissions, authority, notifications and outstanding receipts before starting the matching daemon, clients and plugins. The upgraded mailbox requires writer 58.
+6. For rollback, drain again and preserve a verified backup of the newer state. Reconcile new work, publications and outstanding external operations. Restore the matching old backup with the old binaries in isolation. Never downgrade a live database or resend an external operation from a stale backup.
 
 | Inventory group | Meaning |
 | --- | --- |
