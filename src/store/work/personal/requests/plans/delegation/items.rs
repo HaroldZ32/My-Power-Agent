@@ -2,6 +2,7 @@
 //! titles. A test, implementation step or additional path is not a new item.
 use super::*;
 use crate::store::work::director::authority::direct_to_leader;
+mod timing;
 
 fn any(text: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|s| text.contains(s))
@@ -316,31 +317,6 @@ fn variants(text: &str) -> usize {
     1
 }
 
-// Only a reference to the preceding delivery carries this timing limit.
-fn user_acceptance(text: &str) -> bool {
-    let prefix = text.split([',', '，']).next().unwrap_or_default().trim();
-    [
-        "after i accept ",
-        "once i accept ",
-        "after i have accepted ",
-        "once i've accepted ",
-    ]
-    .iter()
-    .filter_map(|start| prefix.strip_prefix(start))
-    .any(|object| {
-        matches!(
-            object,
-            "it" | "the first"
-                | "the first one"
-                | "the first item"
-                | "the first order"
-                | "the first assignment"
-                | "the first result"
-                | "the previous item"
-        )
-    })
-}
-
 // Keep byte offsets into the original instruction, including punctuation.
 // A period between words can separate two explicit assignments. Dots in
 // paths, project names, versions and quoted examples cannot start a new one.
@@ -368,14 +344,13 @@ fn clauses(original: &str) -> Vec<(usize, &str)> {
         } else if matches!(ch, '，' | ',') {
             // A leading timing phrase travels with the second brief.
             let prefix = plain[start..offset].trim().to_ascii_lowercase();
-            if user_acceptance(&prefix)
+            if timing::prefix(&prefix)
                 || matches!(
                     prefix.as_str(),
                     "after acceptance"
                         | "after approval"
                         | "once accepted"
                         | "once complete"
-                        | "after the first is accepted"
                         | "then"
                         | "完成后"
                         | "验收后"
@@ -409,7 +384,7 @@ fn dependency(text: &str) -> bool {
             "验收后",
             "在此基础上",
             "前一项",
-            "after the first",
+            "上一项",
             "once complete",
             "then ",
         ],
@@ -423,26 +398,9 @@ fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
     let previous = intent::split_quoted_spans(previous).0.to_lowercase();
     let before = find_non_overlapping(instruction, &project.to_lowercase(), &[], true)
         .map_or(instruction, |(i, _)| &instruction[..i]);
-    let independent = |text: &str| {
-        any(
-            text,
-            &[
-                "不用等",
-                "不必等",
-                "无需等",
-                "别等",
-                "不要等",
-                "不依赖",
-                "without waiting",
-                "do not wait",
-                "don't wait",
-                "independent of",
-            ],
-        )
-    };
-    if independent(before)
+    if timing::independent(before)
         || clauses(instruction).iter().any(|(_, clause)| {
-            independent(clause)
+            timing::independent(clause)
                 && any(
                     clause,
                     &[
@@ -470,18 +428,14 @@ fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
             "在此基础上",
             "after acceptance",
             "after approval",
-            "after the first",
             "once complete",
             "once accepted",
         ],
-    ) || user_acceptance(before)
+    ) || timing::reference(instruction).is_some()
         || intent::contains_target_token(before, "then")
-        || (any(instruction, &["前一项", "上一项", "第一项"])
+        || (any(instruction, &["前一项", "上一项"])
             && any(instruction, &["后", "依赖", "等", "基于"]))
-        || any(
-            instruction,
-            &["after the first", "once the first", "after its acceptance"],
-        )
+        || instruction.contains("after its acceptance")
         || [
             "完成后",
             "做完后",
@@ -696,11 +650,6 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
         let evidence = original[current.start..end].trim();
         let previous =
             original[..current.start].trim_end_matches(['，', ',', '；', ';', '。', '\n', ' ']);
-        let instruction = intent::split_quoted_spans(evidence).0.to_lowercase();
-        let linked = dependency(&instruction)
-            || ["完成后", "做完后", "验收后"]
-                .iter()
-                .any(|ending| previous.ends_with(ending));
         let shared = named.iter().filter(|p| p.start == current.start).count() > 1;
         let listing = (!shared).then(|| listed(evidence)).flatten();
         // A heading applies to every deliverable in this list, while a
@@ -710,6 +659,8 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             .map(|v| intent::meeting_limits(v.heading))
             .unwrap_or_default();
         let heading = listing.as_ref().map(|v| v.heading).unwrap_or_default();
+        let plain_heading = intent::split_quoted_spans(heading).0.to_lowercase();
+        let heading_ref = timing::reference(&plain_heading);
         let entries = listing.map(|v| v.items);
         let count = if shared {
             1
@@ -739,13 +690,29 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 constraints["meeting_first"] = json!(true);
                 constraints["meeting_decision"] = json!(decision);
             }
-            let ordered = if n == 0 && index > 0 && named[index - 1].uid != current.uid {
+            // Each list entry is a separate instruction. A workflow inside
+            // an entry never establishes a link to its sibling.
+            let instruction = intent::split_quoted_spans(evidence).0.to_lowercase();
+            let numbered =
+                timing::reference(&instruction).or(if slot > 0 { heading_ref } else { None });
+            let ordered = if entries.is_some() {
+                timing::listed(&instruction, &plain_heading, n)
+                    || (n == 0
+                        && index > 0
+                        && between_projects(previous, &plain_heading, &current.project))
+            } else if n == 0 && index > 0 && named[index - 1].uid != current.uid {
                 between_projects(previous, &instruction, &current.project)
             } else {
-                linked
+                !timing::independent(&instruction)
+                    && (dependency(&instruction)
+                        || ["完成后", "做完后", "验收后"]
+                            .iter()
+                            .any(|ending| previous.ends_with(ending)))
             };
-            if slot > 0 && ordered {
-                constraints["after"] = json!(slot - 1);
+            // A shared description of several variants can specify how the
+            // later ones follow each other, never a self-link on the first.
+            if entries.is_some() || count == 1 || n > 0 || index > 0 {
+                timing::bind(&mut constraints, slot, numbered, ordered);
             }
             if count > 1 {
                 constraints["variant"] = json!(n + 1);

@@ -1,5 +1,6 @@
 use super::*;
 mod english;
+mod ordinals;
 
 const REQUEST: &str = "请先给 delta 项目下单，做导出功能，验收后再给 omega 项目下单，做导入功能。";
 

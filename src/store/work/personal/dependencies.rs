@@ -25,13 +25,14 @@ fn binding(db: &Connection, turn: &Value, item: &FrozenItem) -> Result<Value> {
 
 pub(super) fn pin(db: &Connection, turn: &Value, items: &mut [FrozenItem]) -> Result<()> {
     for n in 0..items.len() {
-        let Some(after) = items[n].constraints["after"].as_u64() else {
-            continue;
-        };
-        let Some(previous) = items[..n].get(after as usize) else {
-            return conflict("invalid_dispatch_dependency");
-        };
-        if previous.uid == items[n].uid {
+        if let Some(after) = items[n].constraints["after"].as_u64() {
+            let Some(previous) = items[..n].get(after as usize) else {
+                return conflict("invalid_dispatch_dependency");
+            };
+            if previous.uid == items[n].uid {
+                continue;
+            }
+        } else if items[n].constraints["clarify_after"] != true {
             continue;
         }
         // A missing or inaccessible target must not block an independent
@@ -46,9 +47,58 @@ pub(super) fn pin(db: &Connection, turn: &Value, items: &mut [FrozenItem]) -> Re
     Ok(())
 }
 
+// A clarification is separate from the sealed source. Only an answer to a
+// platform-issued choice on this turn can narrow an unresolved dependency.
+// Re-read it after a restart, even if a later receipt replaced continuation.
+pub(super) fn items(db: &Connection, source: &str) -> Result<Vec<FrozenItem>> {
+    let mut items = dispatch::items(db, source)?;
+    for part in items
+        .iter_mut()
+        .filter(|i| i.constraints["clarify_after"] == true)
+    {
+        let after: Option<i64> = db
+            .query_row(
+                "SELECT c.result->>'$.selected_option.global_ordinal' - 1
+             FROM dispatch_sources s JOIN chat_requests r ON r.turn=s.request
+              AND r.session=s.session AND r.identity=s.audience
+             JOIN chat_calls c ON c.id=r.call_id AND c.turn=r.turn AND c.session=r.session
+             WHERE s.id=?1 AND s.sealed=1 AND r.kind='question' AND r.state='answered'
+              AND c.tool='chat_goal' AND c.result->>'state'='answered'
+              AND c.result->>'$.selected_option.dependency_for'=?2+1
+              AND c.result->>'$.selected_option.global_ordinal' BETWEEN 1 AND ?2
+             ORDER BY r.seq LIMIT 1",
+                params![source, part.slot as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(slot) = after {
+            part.constraints["after"] = json!(slot);
+        }
+    }
+    Ok(items)
+}
+
 pub(super) fn authorized(db: &Connection, turn: &Value, item: &FrozenItem) -> Result<bool> {
     Ok(item.constraints["dispatch_authority"].is_string()
         && item.constraints["dispatch_authority"] == binding(db, turn, item)?)
+}
+
+// The last outstanding item can be clarified *after* its predecessors
+// were issued. There will be no further root commit to arm its wake.
+pub(super) fn park_answer(db: &Connection, turn: &Value) -> Result<bool> {
+    let Some(id) = turn["business"]["id"].as_str() else {
+        return Ok(false);
+    };
+    let r = requests::get(db, id)?;
+    if r["turn"] != turn["request_id"]
+        || r["session"] != turn["session"]
+        || r["receipt"]["confirmed"] != true
+        || r["receipt"]["reconcile_required"] == true
+        || requests::plans::delegation::saved(db, &r)?.as_ref() != Some(&turn["business"])
+    {
+        return Ok(false);
+    }
+    park(db, &r)
 }
 
 pub(super) fn active(db: &Connection, uid: &str) -> Result<bool> {
@@ -103,7 +153,7 @@ pub(super) fn park(db: &Connection, r: &Value) -> Result<bool> {
     if e["kind"] != "goal" || e["action"] != "create" {
         return Ok(false);
     }
-    let items = dispatch::items(db, source)?;
+    let items = items(db, source)?;
     if !items
         .iter()
         .any(|i| i.constraints.get("dispatch_authority").is_some())
@@ -207,7 +257,7 @@ pub(super) fn ready(db: &Connection, turn: &Value) -> Result<bool> {
     };
     let r = requests::get(db, field(turn, "decision_id")?)?;
     let source = field(&r["effect"]["dispatch_item"], "source")?;
-    let items = dispatch::items(db, source)?;
+    let items = items(db, source)?;
     let target = items
         .iter()
         .find(|i| i.slot + 1 == number)
@@ -260,6 +310,7 @@ struct Link {
     goal: String,
     key: String,
     confirmed: bool,
+    after: u64,
 }
 
 /// Board::save calls this after persisting the new state, still inside its
@@ -270,7 +321,7 @@ pub(in crate::store::work) fn changed(db: &Connection, project: &str) -> Result<
         "SELECT e.seq,e.object,e.version,e.uid,e.order_id,s.request,
             coalesce(p.state='completed' AND p.receipt->>'goal'=d.order_id
               AND r.state='done' AND r.receipt->>'confirmed'=1 AND r.receipt->'result'=json(p.receipt)
-              AND coalesce(r.receipt->>'reconcile_required',0)=0,0)
+              AND coalesce(r.receipt->>'reconcile_required',0)=0,0),d.slot
          FROM order_events e
          JOIN dispatch_sources s ON s.id=e.object AND s.sealed=1 AND s.issuer='0' AND s.device='local'
          JOIN personal_turns t ON t.request_id=s.request AND t.identity=s.audience AND t.identity=e.audience
@@ -278,7 +329,7 @@ pub(in crate::store::work) fn changed(db: &Connection, project: &str) -> Result<
             AND t.body->>'source'='local_human_composer' AND t.body->>'reply_protocol'=1
             AND t.body->>'dispatch_wait' IS NOT NULL
          JOIN dispatch_items i ON i.source=e.object AND i.slot=e.version AND i.uid!=e.uid
-         JOIN order_dispatch d ON d.source=e.object AND d.slot=i.constraints_json->>'after'
+         JOIN order_dispatch d ON d.source=e.object
             AND d.uid=e.uid AND d.order_id=e.order_id
          JOIN dispatch_actions a ON a.source=d.source AND a.slot=d.slot AND a.uid=d.uid AND a.action='root'
          JOIN dispatch_attempts p USING(action,operation,attempt)
@@ -296,14 +347,15 @@ pub(in crate::store::work) fn changed(db: &Connection, project: &str) -> Result<
                 goal: r.get(4)?,
                 key: r.get(5)?,
                 confirmed: r.get(6)?,
+                after: r.get::<_, i64>(7)? as u64,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for link in links {
-        let items = dispatch::items(db, &link.source)?;
+        let items = items(db, &link.source)?;
         let Some(target) = items
             .get(link.slot as usize)
-            .filter(|i| i.slot == link.slot)
+            .filter(|i| i.slot == link.slot && i.constraints["after"] == link.after)
         else {
             continue;
         };

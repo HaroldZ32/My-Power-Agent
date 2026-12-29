@@ -1551,6 +1551,21 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         (_, "expired") => matters::sync_decision(db, &request, "expired", &result)?,
         _ => {}
     }
+    if resume
+        && reply["selected_option"]["dependency_for"].is_u64()
+        && dependencies::park_answer(db, &turn)?
+    {
+        // Retain the verified dispatch receipt as the continuation. The
+        // answer resolves only the prerequisite, even after a long wait.
+        db.execute(
+            "UPDATE personal_turns SET status='done',updated_ms=?,seen_ms=NULL,
+            body=json_set(json_remove(body,'$.waiting'),'$.decision_id',body->>'$.business.id',
+                '$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
+            params![now_ms(), key],
+        )?;
+        progress::completed(db, key, id, false)?;
+        return Ok(result);
+    }
     let mut body = receipt(db, key)?;
     if resume {
         if let Some(obj) = body.as_object_mut() {
