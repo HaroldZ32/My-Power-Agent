@@ -23,6 +23,7 @@ pub(in crate::store) fn initialize_delivery_plans(db: &mut Connection) -> rusqli
 
 fn requests(db: &Connection, uid: &str, b: &Board, r: &Value) -> Result<Value> {
     let v = promotion::approved(db, uid, r)?;
+    execution_scope::check_version(db, uid, &v)?;
     let id = field(r, "order_id")?;
     let source = &b.orders[b.index(id)?];
     if v["order_id"] != id

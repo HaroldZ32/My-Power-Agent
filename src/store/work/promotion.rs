@@ -311,6 +311,14 @@ pub(super) fn execute(
             if let Some(input) = delivery::drift::input(db, uid, field(r, "id")?)? {
                 approved["external_input"] = input;
             }
+            if get(db, uid, rev)?["local_only"] == true
+                || b.orders[b.index(field(r, "id")?)?]
+                    .dispatch_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.local_only)
+            {
+                approved["local_only"] = json!(true);
+            }
             approved["approved_revision"] = json!(next);
             approved
         }
@@ -323,7 +331,12 @@ pub(super) fn execute(
             {
                 return conflict("invalid_restore_target");
             }
-            json!({"target_revision":target,"approved_revision":old["approved_revision"]})
+            let mut restored =
+                json!({"target_revision":target,"approved_revision":old["approved_revision"]});
+            if old["local_only"] == true {
+                restored["local_only"] = json!(true);
+            }
+            restored
         }
         _ => return invalid("invalid_version_request"),
     };
@@ -336,6 +349,9 @@ pub(super) fn execute(
         || snapshots::record(db, uid, to)?.root != proof.to_root
     {
         return conflict("version_tree_changed");
+    }
+    if r["action"] == "version.promote" {
+        execution_scope::check_diff(&b.orders[b.index(field(r, "id")?)?], &proof.paths)?;
     }
     if db.execute(
         "UPDATE snapshot_projects SET head=?,revision=? WHERE uid=? AND head=? AND revision=?",

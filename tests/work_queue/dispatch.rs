@@ -1005,3 +1005,6 @@ fn v10_cancelling_resident_work_cannot_restore_unrestricted_push() {
     let mut s = f.open();
     assert_eq!(scope(&mut s)["order"]["write_paths"], json!([]));
 }
+
+#[path = "dispatch/execution_scope.rs"]
+mod execution_scope;
