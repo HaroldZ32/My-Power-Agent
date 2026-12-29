@@ -3,6 +3,54 @@
 //! root. A dependent task never authorizes its prerequisites.
 use super::*;
 
+impl Order {
+    pub(super) fn live_root(&self) -> bool {
+        self.parent.is_none()
+            && self.merged_into.is_none()
+            && matches!(
+                self.state.as_str(),
+                "READY" | "RUNNING" | "WAITING" | "FAILED" | "SUBMITTED"
+            )
+    }
+
+    // A root's scheduling hold neither invalidates an existing integration
+    // nor hides a subsequently accepted result from other roots.
+    pub(super) fn snapshot_locked(&self) -> bool {
+        !self.issues.is_empty() || self.approval || (self.hold && self.parent.is_some())
+    }
+}
+
+impl Board {
+    // A root hold changes admission only. In particular its input version
+    // still identifies a running snapshot, question or integration. The
+    // board version and audit receipt record the change of scheduling.
+    pub(super) fn root_hold(&mut self, index: usize, op: &str) -> Result<Value> {
+        let o = &mut self.orders[index];
+        let held = op == "hold";
+        if o.hold == held {
+            return conflict(if held {
+                "order_already_on_hold"
+            } else {
+                "order_not_on_hold"
+            });
+        }
+        o.hold = held;
+        self.dispatch.release(&o.id, op);
+        let id = &self.orders[index].id;
+        let active = self
+            .orders
+            .iter()
+            .filter(|order| {
+                (&order.id == id || order.parent.as_ref() == Some(id)) && order.state == "RUNNING"
+            })
+            .count();
+        Ok(
+            json!({"id":id,"hold":held,"hold_scope":"order_tree","in_flight":active,
+            "keeps_running_attempts":true,"project_stopped":self.dispatch.paused()}),
+        )
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Gate {
     loaded: bool,

@@ -88,7 +88,8 @@ Manage tasks
                          Dispatch now unless held. The Leader plans missing details
   mpa stop               Pause new claims. Current work can finish
   mpa start              Resume the project. Historical holds remain in place
-  mpa release ID         Lift an individual hold
+  mpa hold ID            Pause new claims for this order and its subtasks
+  mpa release ID         Lift only this order's hold
   mpa resume ID "note" [--reconciled]   Release a historical order after inspection
   mpa merge-history ID INTO "note"      Link a duplicate to its surviving order
   mpa answer ID "reply"  Answer a question
@@ -143,7 +144,8 @@ More commands
                          默认派发，负责人补全计划。--hold 只暂缓这一项
   mpa stop               停止领取新任务，正在执行的任务可收尾
   mpa start              恢复项目，历史暂缓继续有效
-  mpa release ID         解除单项暂缓
+  mpa hold ID            暂停这张工单及其子单的新领取
+  mpa release ID         仅解除这张工单的暂停
   mpa resume ID "说明" [--reconciled]   核实旧回执后恢复指定历史工单
   mpa merge-history ID 目标ID "说明"    归并历史重复项，保留原证据
   mpa answer ID "答复"   回复提问
@@ -542,6 +544,33 @@ fn integration_review_hint() -> &'static str {
     )
 }
 
+fn order_hold_action(board: &Value, order: &Value) -> Option<&'static str> {
+    // A partial or older board without this flag cannot tell us which
+    // transition the user would confirm.
+    let held = order["hold"].as_bool()?;
+    if matches!(board["status"].as_str(), Some(status) if status != "active")
+        || !order["merged_into"].is_null()
+    {
+        return None;
+    }
+    let state = text(&order["state"]);
+    if matches!(state, "READY" | "LOCKED")
+        || (order["parent"].is_null()
+            && matches!(state, "RUNNING" | "WAITING" | "FAILED" | "SUBMITTED"))
+    {
+        Some(if held { "release" } else { "hold" })
+    } else {
+        None
+    }
+}
+
+fn order_hold_notice() -> &'static str {
+    tr(
+        "New claims paused for this order and its subtasks. Work already claimed can finish.",
+        "已暂停这张工单及其子单的新领取。已领取的工作仍可收尾。",
+    )
+}
+
 fn show(name: &str, board: &Value, named: bool) {
     let cli = if named {
         format!("mpa -p {name}")
@@ -599,12 +628,14 @@ fn show(name: &str, board: &Value, named: bool) {
                 ),
                 _ => {}
             }
-            if order["hold"] == true && matches!(state, "READY" | "LOCKED") {
-                println!(
-                    "  {}  {cli} release {id}",
-                    tr("Individual hold", "单项暂缓")
-                );
-            }
+        }
+        if let Some(action) = order_hold_action(board, order) {
+            let label = if action == "release" {
+                tr("Individual hold", "单项暂缓")
+            } else {
+                tr("Pause new claims", "暂停新领取")
+            };
+            println!("  {label}  {cli} {action} {id}");
         }
         match state {
             "SUBMITTED" if order["parent"].is_null() => {
@@ -717,7 +748,9 @@ async fn project(args: &[&str], named: Option<&str>) -> Result<()> {
         return Ok(());
     }
     change(&client, &name, &mut board, args).await?;
-    if args[0] == "start" {
+    if args[0] == "hold" {
+        println!("{}", order_hold_notice());
+    } else if args[0] == "start" {
         println!(
             "{}\n{}  mpa -p {name} status",
             scheduling_notice(),
@@ -788,7 +821,7 @@ fn task_request(board: &Value, outcome: &str, mut options: &[&str]) -> Result<Va
 async fn change(client: &AdminClient, name: &str, board: &mut Value, args: &[&str]) -> Result<()> {
     let request = match args {
         ["task", outcome, flags @ ..] => task_request(board, outcome, flags)?,
-        ["release", id] => json!({"action":"release","id":id}),
+        [action @ ("hold" | "release"), id] => json!({"action":action,"id":id}),
         ["resume", id, note, "--reconciled"] => {
             json!({"action":"resume","id":id,"note":note,"reconciled":true})
         }
@@ -866,7 +899,7 @@ async fn project_command(args: &[&str], named: Option<&str>) -> Result<()> {
     match args {
         ["init", rest @ ..] => setup::initialize(rest, named).await,
         ["status" | "start" | "stop" | "knowledge"]
-        | ["release" | "retry" | "knowledge", _]
+        | ["hold" | "release" | "retry" | "knowledge", _]
         | ["task", _, ..]
         | ["merge-history", _, _, _]
         | ["resume", _, _, "--reconciled"]

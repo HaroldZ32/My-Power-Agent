@@ -203,6 +203,174 @@ fn queue_only(lower: &str, name: &str, known_project: impl Fn(&str) -> bool) -> 
     requested && excluded
 }
 
+// A request to stop one task can also say to leave another project alone.
+// Keep the target adjacent to the affirmative request. This permits only
+// presentation of a local hold review, never a release or a project stop.
+fn pause_subject<'a>(clause: &'a str, name: &str) -> Option<&'a str> {
+    let clause = take(clause, &["请帮我", "帮我", "请", "please "]).trim_start();
+    let clause = take(clause, &["只", "先"]).trim_start();
+    let subject = ["暂停", "停一下", "暂挂", "pause ", "hold "]
+        .iter()
+        .find_map(|v| clause.strip_prefix(v))?
+        .trim();
+    let subject = take(subject, &["一下", "project "]).trim_start();
+    if !contains_target_token(subject, name) {
+        return None;
+    }
+    let rest = subject.strip_prefix(name)?.trim();
+    let rest = take(rest, &["项目的", "项目", "的"]).trim_start();
+    let rest = take(
+        rest,
+        &["那张", "那个", "那项", "这张", "这个", "这项", "the "],
+    );
+    let rest = rest.trim_end_matches('.');
+    if clause_has_target_negation(rest)
+        || clause_has_turn_retraction(rest)
+        || clause_has_meta_discussion(rest)
+        || has_any(rest, &["不要暂停", "别暂停", "取消暂停", "暂时不", "才怪"])
+    {
+        return None;
+    }
+    let title = match rest.rsplit_once('的') {
+        Some((title, "活儿" | "活" | "工单" | "任务" | "工作")) => title,
+        _ => rest
+            .strip_suffix(" task")
+            .or_else(|| rest.strip_suffix(" order"))
+            .unwrap_or(rest),
+    }
+    .trim();
+    (!title.is_empty()).then_some(title)
+}
+
+// A protected pronoun must refer directly to another known project or
+// the other tasks. An unqualified retraction still governs the whole turn.
+fn unchanged_other(clause: &str) -> bool {
+    let command = take(clause, &["不要", "别", "do not ", "don't "]);
+    let target = take(command, &["动", "改", "修改", "change ", "touch "]);
+    command != clause
+        && target != command
+        && matches!(
+            target,
+            "它" | "它的进度"
+                | "它的排期"
+                | "它的工单"
+                | "它的任务"
+                | "it"
+                | "its progress"
+                | "its schedule"
+        )
+}
+
+fn pause_only(lower: &str, name: &str, known_project: impl Fn(&str) -> bool) -> bool {
+    let clauses = split_clauses(lower);
+    let Some((first, rest)) = clauses.split_first() else {
+        return false;
+    };
+    if pause_subject(first, name).is_none() {
+        return false;
+    }
+    let mut other = false;
+    for clause in rest {
+        let clause = clause.trim_end_matches('.');
+        if contains_target_token(clause, name)
+            || clause_has_turn_retraction(clause)
+            || clause_has_strict_readonly_meta(clause)
+            || clause_has_meta_discussion(clause)
+        {
+            return false;
+        }
+        if other && unchanged_other(clause) {
+            other = false;
+            continue;
+        }
+        let subject = [
+            "继续",
+            "照旧",
+            "照常",
+            "保持不变",
+            " continues",
+            " as usual",
+        ]
+        .iter()
+        .find_map(|suffix| clause.strip_suffix(suffix));
+        if let Some(subject) = subject.map(str::trim) {
+            if subject == name
+                || !(known_project(subject)
+                    || matches!(
+                        subject,
+                        "其他任务" | "其他工单" | "另一张" | "另一个任务" | "其余任务"
+                    ))
+            {
+                return false;
+            }
+            other = true;
+            continue;
+        }
+        other = false;
+        // Only a first-person explanation can separate the two scopes.
+        let reason = take(
+            clause,
+            &[
+                "我还要",
+                "我还得",
+                "我需要",
+                "我要",
+                "我先",
+                "我想先",
+                "i need to ",
+                "i have to ",
+            ],
+        );
+        if reason == clause
+            || clause_has_target_negation(reason)
+            || has_any(
+                reason,
+                &[
+                    "撤回", "取消", "算了", "别", "不要", "暂停", "停止", "恢复", "cancel",
+                    "resume", "pause",
+                ],
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(in crate::store::work::personal) fn declines_pause(turn: &Value) -> bool {
+    let raw = turn["prompt"]
+        .as_str()
+        .or_else(|| turn["text"].as_str())
+        .unwrap_or_default();
+    let (outer, _) = split_quoted_spans(raw);
+    split_clauses(&outer).iter().any(|c| {
+        has_any(
+            c,
+            &[
+                "不要暂停",
+                "别暂停",
+                "不用暂停",
+                "不需要暂停",
+                "不要暂挂",
+                "别暂挂",
+                "don't pause",
+                "do not pause",
+                "don't hold",
+                "do not hold",
+            ],
+        )
+    })
+}
+
+pub(in crate::store::work::personal) fn pause_target(
+    turn: &Value,
+    project: &str,
+) -> Option<String> {
+    let (outer, _) = split_quoted_spans(turn["prompt"].as_str().or_else(|| turn["text"].as_str())?);
+    let clauses = split_clauses(&outer);
+    pause_subject(clauses.first()?, &project.to_lowercase()).map(str::to_owned)
+}
+
 pub(in crate::store::work::personal) fn permits_review(
     turn: &Value,
     tool: &str,
@@ -236,6 +404,7 @@ pub(in crate::store::work::personal) fn permits_review(
         return false;
     }
     match (tool, args["action"].as_str()) {
+        ("chat_order", Some("hold")) => pause_only(&lower, &name, known_project),
         ("chat_order", Some("clear_queue")) => queue_only(&lower, &name, known_project),
         ("chat_delivery", Some("publish"))
             if args["method"] == "archive" && args.get("output").is_none() =>
@@ -249,6 +418,25 @@ pub(in crate::store::work::personal) fn permits_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v10_a_single_order_pause_is_reviewable_without_releasing_other_work() {
+        for text in [
+            "请暂停 north 那个换算的活，我想先确认精度。其他任务继续，别动它的进度。",
+            "Please pause north rounding task. I need to verify the units. South continues, don't change its schedule.",
+        ] {
+            for (name, action, allowed) in [
+                ("north","hold",true),("south","hold",false),("north","release",false),("north","automatic",false),
+            ] {
+                assert_eq!(
+                    permits_review(&json!({"prompt":text}),"chat_order",
+                        &json!({"project":name,"action":action}),Some(name),
+                        |p| matches!(p,"north"|"south"), |_| false),
+                    allowed, "{text} {name} {action}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn only_the_named_queue_can_be_reviewed_after_a_project_specific_hold() {

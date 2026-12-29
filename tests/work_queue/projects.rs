@@ -1041,6 +1041,43 @@ mod promotion {
     }
 
     #[test]
+    fn v10_a_hold_preserves_snapshot_verification_and_an_explicit_acceptance() {
+        let p = TestProject::new();
+        p.assignment(VERIFY);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        p.write(json!({"action":"automatic","on":true}));
+        let before = submitted(&p, 0);
+        let id = &before["orders"][0]["id"];
+        p.write(json!({"action":"hold","id":id}));
+        let held = p.board();
+        assert_eq!(held["orders"][0]["hold"], true);
+        for key in ["version", "state", "integration", "delivery_run", "result"] {
+            assert_eq!(held["orders"][0][key], before["orders"][0][key], "{key}");
+        }
+        reject(&p, &approve(&before, 0));
+        let receipt = p.work(approve(&held, 0));
+        assert_eq!(receipt["revision"], 2);
+        p.write(json!({"action":"automatic","on":false}));
+        let dependent = p.write(
+            json!({"action":"create","outcome":"follow-up","scope":"evidence",
+            "acceptance":"verified","depends_on":[id],"dispatch_intent":"execute"}),
+        );
+        let after = p.board();
+        assert_eq!(after["orders"][0]["state"], "ACCEPTED");
+        let other = after["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == dependent["id"])
+            .unwrap();
+        assert!(!other["blockers"].as_array().unwrap().iter().any(|s| s
+            .as_str()
+            .is_some_and(|text| text.starts_with("missing_snapshot"))));
+    }
+
+    #[test]
     fn status_guides_snapshot_goals_to_integration_review() {
         let p = TestProject::new();
         p.assignment(VERIFY);

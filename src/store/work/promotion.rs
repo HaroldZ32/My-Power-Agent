@@ -212,7 +212,9 @@ fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value)
         || o.state != "SUBMITTED"
         || o.version != r["order_version"]
         || o.run.is_some()
-        || !b.blockers(o, p).is_empty()
+        // An explicit acceptance is not a new work claim. Keep checking
+        // every other blocker and the complete review proof below.
+        || b.blockers(o, p).iter().any(|reason| reason != "manual")
         || b.orders.iter().any(|c| {
             c.parent.as_ref() == Some(&o.id)
                 && (!matches!(c.state.as_str(), "ACCEPTED" | "CANCELLED") || !c.issues.is_empty())

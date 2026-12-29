@@ -636,6 +636,10 @@ impl Board {
                 targets.insert(o.id.clone(), o.owner.clone());
             } else if o.parent.is_some()
                 && matches!(o.state.as_str(), "WAITING" | "SUBMITTED" | "FAILED")
+                && !self
+                    .orders
+                    .iter()
+                    .any(|root| o.parent.as_ref() == Some(&root.id) && root.hold)
             {
                 if let Some(leader) = &self.leader {
                     targets.insert(o.id.clone(), leader.clone());
@@ -1306,7 +1310,15 @@ impl Board {
         if op == "create" {
             if let Some(pid) = r["parent"].as_str() {
                 let parent = &self.orders[self.index(pid)?];
-                if !self.blockers(parent, p).is_empty() {
+                // A claimed Leader can still hand in a batch prepared before
+                // the pause. Its children inherit the lock on every claim.
+                let in_flight =
+                    parent.state == "RUNNING" && parent.owned_by(actor) && self.leader(actor);
+                if self
+                    .blockers(parent, p)
+                    .iter()
+                    .any(|b| !in_flight || b != "manual")
+                {
                     return conflict("work_order_locked");
                 }
             }
@@ -1320,6 +1332,9 @@ impl Board {
         }
         let manager = user || (o.parent.is_some() && self.leader(actor));
         let owner = o.owned_by(actor);
+        if user && matches!(op, "hold" | "release") && o.live_root() {
+            return self.root_hold(i, op);
+        }
         if o.run.is_some() && !(user && op == "cancel") {
             return conflict("active_work_run");
         }

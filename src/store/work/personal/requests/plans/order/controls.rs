@@ -876,18 +876,19 @@ pub(super) fn preview(
                 &uid,
                 &b,
                 |_, o| {
-                    o.state == "READY"
-                        && o.hold != want_hold
-                        && o.run.is_none()
-                        && !live_runs.contains(&o.id)
+                    o.hold != want_hold
+                        && (o.live_root()
+                            || (o.state == "READY"
+                                && o.run.is_none()
+                                && !live_runs.contains(&o.id)))
                 },
                 if want_hold {
-                    "no_ready_unheld_orders"
+                    "no_unheld_orders"
                 } else {
                     "no_held_orders"
                 },
                 if want_hold {
-                    "Which READY work order to put on hold? · 请选择要暂挂的就绪工单"
+                    "Which order should stop taking new work? · 请选择要暂停新领取的工单"
                 } else {
                     "Which held work order to release? · 请选择要解除暂挂的工单"
                 },
@@ -896,13 +897,32 @@ pub(super) fn preview(
                 Err(pr) => return Ok(pr),
             };
             let o = &b.orders[idx];
-            if o.run.is_some() || live_runs.contains(&o.id) || o.state == "RUNNING" {
+            if want_hold {
+                let candidates = pause_candidates(call.turn, &project, &b);
+                if !candidates.is_empty() && !candidates.contains(&idx) {
+                    return Ok(Preview::Unavailable("hold_target_changed"));
+                }
+                if candidates.len() > 1
+                    && !call.turn["decision_id"]
+                        .as_str()
+                        .is_some_and(|id| answered_scope(call, id, &uid))
+                {
+                    return clarify_open_orders(
+                        &b,
+                        &candidates,
+                        "Which matching work order should pause? · 请选择要暂停的工单",
+                    );
+                }
+            }
+            if !o.live_root()
+                && (o.run.is_some() || live_runs.contains(&o.id) || o.state == "RUNNING")
+            {
                 return Ok(Preview::Unavailable("active_work_run"));
             }
-            if o.scope_request["status"] == "pending" {
+            if !o.live_root() && o.scope_request["status"] == "pending" {
                 return Ok(Preview::Unavailable("scope_decision_required"));
             }
-            if o.state != "READY" {
+            if !o.live_root() && o.state != "READY" {
                 return Ok(Preview::Unavailable(if want_hold {
                     "order_not_ready_for_hold"
                 } else {
@@ -918,11 +938,15 @@ pub(super) fn preview(
             }
 
             let input = json!({"action": op, "id": o.id});
-            dry_run(db, || {
+            let (transition, active_dispatch) = dry_run(db, || {
                 let mut b_check = b.clone();
-                b_check.apply(&p, "0", &input)?;
+                let transition = b_check.apply(&p, "0", &input)?;
                 b_check.after_action(db, &p, "0", &input)?;
-                Ok(())
+                let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
+                let active = (!want_hold)
+                    .then(|| b_check.dispatch.impact(|id| id == root_id))
+                    .flatten();
+                Ok((transition, active))
             })?;
 
             let child_subtasks_all: Vec<&Order> = b
@@ -946,10 +970,6 @@ pub(super) fn preview(
                     })
                 })
                 .collect();
-            let root_id = o.parent.as_deref().unwrap_or(o.id.as_str());
-            let active_dispatch = (!want_hold)
-                .then(|| b.dispatch.impact(|id| id == root_id))
-                .flatten();
             let mut effect = json!({
                 "kind": "order",
                 "action": op,
@@ -960,6 +980,9 @@ pub(super) fn preview(
                 "keeps_approval_flag": o.approval,
                 "keeps_board_automatic": b.automatic,
                 "impact": {
+                    "in_flight": transition["in_flight"].as_u64().unwrap_or_default(),
+                    "keeps_running_attempts": true,
+                    "project_stopped": b.dispatch.paused(),
                     "child_subtasks": child_preview,
                     "child_subtasks_total": child_total,
                     "child_subtasks_truncated": child_total > 16,
@@ -1743,7 +1766,7 @@ pub(super) fn apply(
     let oidx = b.index(&order_id)?;
     let o = &b.orders[oidx];
 
-    let step_body = json!({
+    let mut step_body = json!({
         "kind": "order",
         "action": action,
         "project": project,
@@ -1760,6 +1783,11 @@ pub(super) fn apply(
         "order_version": o.version,
         "board_version": b.version,
     });
+    if matches!(action, "hold" | "release") {
+        step_body["in_flight"] = e["impact"]["in_flight"].clone();
+        step_body["keeps_running_attempts"] = json!(true);
+        step_body["project_stopped"] = json!(b.dispatch.paused());
+    }
     register(tx, id, "order", &step_body)?;
 
     out.value = json!({
@@ -1778,5 +1806,10 @@ pub(super) fn apply(
         "board_version": b.version,
         "version": b.version,
     });
+    if matches!(action, "hold" | "release") {
+        for key in ["in_flight", "keeps_running_attempts", "project_stopped"] {
+            out.value[key] = step_body[key].clone();
+        }
+    }
     Ok(out)
 }

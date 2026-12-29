@@ -99,7 +99,7 @@ pub(super) fn hydrate(db: &Connection, project: &str, head: &str, b: &mut Board)
         }
         if let Some(id) = &o.snapshot_id {
             if readable(id)? {
-                if o.issues.is_empty() && !o.hold && !o.approval {
+                if !o.snapshot_locked() {
                     available.insert(o.id.clone());
                 }
             } else {

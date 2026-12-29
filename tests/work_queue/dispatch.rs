@@ -173,6 +173,72 @@ fn v04_planning_never_grants_implicit_writes_or_ignores_a_configured_empty_allow
 }
 
 #[test]
+fn v10_releasing_one_root_preserves_history_and_other_scheduling_locks() {
+    let (f, mut s) = setup();
+    let old = write(&mut s, "a", goal())["id"].clone();
+    f.db().execute("DELETE FROM order_dispatch", []).unwrap();
+    let queued = write(&mut s, "a", goal())["id"].clone();
+    for id in [&old, &queued] {
+        write(&mut s, "a", json!({"action":"hold","id":id}));
+        write(&mut s, "a", json!({"action":"release","id":id}));
+    }
+    let b = board(&mut s);
+    assert_eq!(b["orders"][0]["dispatch_blocker"], "historical_hold");
+    assert_eq!(b["orders"][1]["dispatch_blocker"], "queued");
+    assert!(next(&mut s).is_null());
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let job = next(&mut s);
+    assert_eq!(job["order_id"], queued);
+    submit(&mut s, &job);
+    assert!(next(&mut s).is_null());
+}
+
+#[test]
+fn v10_resident_attempt_survives_a_root_hold_but_a_child_cannot_start() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = write(&mut s, "demo", goal())["id"].clone();
+    let act = |s: &mut Store, actor: &str, mut request: Value| {
+        request["version"] = user(s, "demo", json!({"action":"list"}))["version"].clone();
+        request["request_id"] = json!(mint_random_hex(8).unwrap());
+        s.execute(
+            actor,
+            &json!({"op":"project_plan","action":"work","request":request}),
+        )
+        .map(|v| v.0)
+    };
+    let claim = act(&mut s, "1", json!({"action":"start","id":id})).unwrap();
+    assert!(claim["attempt"].is_string());
+    write(&mut s, "demo", json!({"action":"hold","id":id}));
+    let scope = internal(
+        &mut s,
+        W::ResidentScope {
+            project: "demo".into(),
+            agent: "1".into(),
+        },
+    );
+    assert_eq!(scope["run"], claim["attempt"]);
+    let child = act(
+        &mut s,
+        "1",
+        json!({"action":"create","parent":id,"owner":"2",
+        "scope":"app","outcome":"docs","acceptance":"proof"}),
+    )
+    .unwrap()["id"]
+        .clone();
+    act(
+        &mut s,
+        "1",
+        json!({"action":"wait","id":id,"attempt":claim["attempt"],"note":"checking"}),
+    )
+    .unwrap();
+    assert!(act(&mut s, "1", json!({"action":"release","id":id})).is_err());
+    assert!(act(&mut s, "2", json!({"action":"start","id":child})).is_err());
+    write(&mut s, "demo", json!({"action":"release","id":id}));
+    assert!(act(&mut s, "2", json!({"action":"start","id":child})).unwrap()["attempt"].is_string());
+}
+
+#[test]
 fn v10_project_stop_and_manual_holds_are_independent_across_restarts() {
     let (f, mut s) = setup();
     let a = write(&mut s, "a", task("in flight"));

@@ -179,7 +179,7 @@ mpa status
 A task in an active, staffed project is dispatched when you submit it. Find its `WO-` ID in `mpa status`. A receipt confirms dispatch. Check the claim, evidence and submission separately.
 
 > [!IMPORTANT]
-> An eligible task can send project context to your configured model provider immediately. Use trusted projects and accounts. Add `--hold` to defer a single task, then use `mpa release ID` when ready. `mpa stop` pauses new project claims and `mpa start` resumes them. Active work can finish during a pause.
+> An eligible task can send project context to your configured model provider immediately. Use trusted projects and accounts. Add `--hold` at creation or use `mpa hold ID` later to pause new claims for one order and its subtasks. `mpa release ID` lifts only that hold. `mpa stop` pauses new project claims and `mpa start` resumes them. Active work can finish during a pause.
 
 | Queue State | What It Means & Next Step |
 | --- | --- |

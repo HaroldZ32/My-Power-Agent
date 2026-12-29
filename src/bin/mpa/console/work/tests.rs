@@ -271,11 +271,51 @@ fn overview_empty_picker_search_never_selects_an_unrelated_command() {
 }
 
 #[test]
+fn v10_project_order_panel_limits_pause_to_an_open_root_or_idle_child() {
+    let mut app = app();
+    app.data["board"] = json!({"enabled":true,"status":"active","orders":[]});
+    assert_eq!(
+        order_hold_action(&app.data["board"], &json!({"state":"RUNNING"})),
+        None
+    );
+    let actions = |app: &mut App, state: &str, parent: Value, hold: bool| {
+        app.data["board"]["orders"] = json!([{"id":"WO-a","outcome":"target",
+            "state":state,"parent":parent,"hold":hold,"meeting_waits":["discussion"]}]);
+        app.legacy_rows(Tab::Tasks)
+            .into_iter()
+            .find(|row| row.id == "WO-a")
+            .unwrap()
+            .ops
+            .into_iter()
+            .filter(|op| matches!(op, Op::HoldOrder | Op::ReleaseOrder))
+            .collect::<Vec<_>>()
+    };
+    for state in [
+        "READY",
+        "LOCKED",
+        "RUNNING",
+        "WAITING",
+        "FAILED",
+        "SUBMITTED",
+    ] {
+        assert!(actions(&mut app, state, Value::Null, false) == [Op::HoldOrder]);
+        assert!(actions(&mut app, state, Value::Null, true) == [Op::ReleaseOrder]);
+    }
+    for state in ["DRAFT", "CANCELLED", "ACCEPTED"] {
+        assert!(actions(&mut app, state, Value::Null, true).is_empty());
+    }
+    assert!(actions(&mut app, "RUNNING", json!("parent"), false).is_empty());
+    assert!(actions(&mut app, "READY", json!("parent"), true) == [Op::ReleaseOrder]);
+    app.data["board"]["status"] = json!("aborted");
+    assert!(actions(&mut app, "READY", Value::Null, false).is_empty());
+}
+
+#[test]
 fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() {
     let mut app = app();
     app.switch(Tab::Conversation);
     app.composer.browsing = true;
-    for op in [Op::ApproveOrder, Op::ReleaseOrder] {
+    for op in [Op::ApproveOrder, Op::HoldOrder, Op::ReleaseOrder] {
         assert!(app.begin(op).is_none());
         assert!(matches!(app.dialog, Some(Dialog::Confirm(..))));
         assert!(key(&mut app, Enter).is_none());

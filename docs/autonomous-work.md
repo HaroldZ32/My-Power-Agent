@@ -33,11 +33,14 @@ mpa -p app task "Find the unit used by the timer" --read-only
 mpa -p app task "Fix the timer and add tests" --write src,tests --hold
 mpa -p app status
 mpa -p app release WO-REPLACE
+mpa -p app hold WO-REPLACE
 mpa -p app stop
 mpa -p app start
 ```
 
-Use the ID from the receipt. `--hold` defers one order. In Home you can also ask to queue a task for later. `stop` pauses new project claims while existing work can finish. `start` lifts the project pause. Individual holds, drafts, historical safeguards and dependencies stay in force. Resolve missing appointments, unavailable hosts, dependencies and verifier conflicts on the affected order.
+Use the ID from the receipt. `--hold` defers one new order. To pause an existing order, name it in Home, open its actions in the project panel, or run `mpa hold ID`. This blocks new claims on that order and its subtasks. Work already claimed can finish, and other orders in the project can continue. `mpa release ID` lifts only this hold. It preserves pending approvals and any project stop.
+
+`stop` pauses new project claims while existing work can finish. `start` lifts the project pause. Individual holds, drafts, historical safeguards and dependencies stay in force. Resolve missing appointments, unavailable hosts, dependencies and verifier conflicts on the affected order.
 
 The schedule treats a paused project or held order as a normal wait. Only you can lift the corresponding hold. To request changes, select the original submitted order. The team resumes on that order and the earlier report no longer asks for acceptance.
 

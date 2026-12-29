@@ -377,6 +377,80 @@ async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
 }
 
 #[tokio::test]
+async fn v10_cli_and_authorized_api_share_one_order_hold_without_granting_device_access() {
+    let ws = TempWorkspace::new("hold");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let admin = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    local
+        .create_project("app", &ws.repo_dir("app"), false)
+        .await
+        .unwrap();
+    local
+        .work(
+            "app",
+            json!({"action":"enable","request_id":"enable","version":0}),
+        )
+        .await
+        .unwrap();
+    let pair = local
+        .conversation(
+            json!({"action":"pair","project":"app","label":"view","permissions":["read"]}),
+        )
+        .await
+        .unwrap();
+    let reader = device(&daemon, &pair);
+    let cli = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mpa"))
+            .env_clear()
+            .env("HOME", &ws.root)
+            .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
+            .env("AGENT_MEMORY_DIR", ws.memory_dir())
+            .env("MPA_DATA_DIR", ws.data_dir())
+            .current_dir(&ws.root)
+            .args(["-p", "app"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    cli(&["task", "Check rounding", "--read-only"]);
+    cli(&["task", "Check docs", "--read-only"]);
+    let list = || local.work("app", json!({"action":"list"}));
+    let b = list().await.unwrap();
+    let id = b["orders"][0]["id"].as_str().unwrap();
+    assert!(cli(&["hold", id]).contains(&format!("release {id}")));
+    let held = list().await.unwrap();
+    assert_eq!(held["orders"][0]["hold"], true);
+    assert_eq!(held["orders"][1]["hold"], false);
+    assert_eq!(held["stopped"], false);
+    let release = json!({"action":"release","id":id,"request_id":"release","version":held["version"],
+                         "expected_instance":held["instance"]});
+    assert!(reader.work("app", release.clone()).await.is_err());
+    let mut stale = release.clone();
+    stale["version"] = b["version"].clone();
+    assert!(admin.work("app", stale).await.unwrap_err().contains("409"));
+    assert_eq!(admin.work("app", release).await.unwrap()["hold"], false);
+    let latest = list().await.unwrap();
+    let request = json!({"action":"hold","id":id,"request_id":"hold","version":latest["version"],
+                         "expected_instance":latest["instance"]});
+    let receipt = admin.work("app", request.clone()).await.unwrap();
+    assert_eq!(receipt["hold"], true);
+    assert_eq!(admin.work("app", request).await.unwrap(), receipt);
+    cli(&["stop"]);
+    cli(&["release", id]);
+    let released = list().await.unwrap();
+    assert_eq!(released["stopped"], true);
+    assert_eq!(released["orders"][0]["hold"], false);
+    assert_eq!(released["orders"][1]["hold"], false);
+}
+
+#[tokio::test]
 async fn console_settings_are_versioned_local_and_bound_to_the_reviewed_project() {
     let ws = TempWorkspace::new("settings");
     let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());

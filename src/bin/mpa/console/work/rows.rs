@@ -722,7 +722,10 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
     add(
         "review",
         tr("Review in project", "在工程中核对").into(),
-        tr("Reply, review or retry", "答复、验收或重试"),
+        tr(
+            "Pause, resume, reply, review or retry",
+            "暂停、恢复、答复、验收或重试",
+        ),
         activity(s, "order", id),
     );
 }
