@@ -32,44 +32,73 @@ const FILE_HOLDS: &[&str] = &[
     "do not modify",
 ];
 
+// “只做本地验证并汇报” limits the whole assignment. In a sequence such as
+// “修复导出并只在本地测试”, the location qualifies only the testing step.
+fn verification_only(clause: &str) -> bool {
+    let clause = clause.trim_end_matches(['。', '.', '!', '！']);
+    clause.match_indices(['只', '仅']).any(|(at, marker)| {
+        let before = clause[..at].trim_end();
+        let task = clause[at + marker.len()..].trim_start();
+        let coordinated = before.ends_with(['并', '且']) || before.ends_with("然后");
+        if before.ends_with('不') || (coordinated && task.starts_with('在')) {
+            return false;
+        }
+        let task = task.strip_prefix(['在', '做']).unwrap_or(task);
+        let Some(tail) = ["本地验证", "本地测试", "本地跑测试"]
+            .iter()
+            .find_map(|check| task.strip_prefix(check))
+            .map(str::trim)
+        else {
+            return false;
+        };
+        tail.is_empty()
+            || ([
+                "并",
+                "后",
+                "再",
+                "和",
+                "、",
+                "然后",
+                "之后",
+                "完成后",
+                "结束后",
+            ]
+            .iter()
+            .any(|link| tail.starts_with(link))
+                && has_any(tail, &["汇报", "反馈", "报告", "告诉我", "告知"]))
+    })
+}
+
 pub(super) fn no_edits(clause: &str) -> bool {
     // A reference to an earlier report is not a restriction on the current goal.
     let request = clause.replace("只读报告", "").replace("只读调查报告", "");
     has_any(&request, &["只读", "read-only", "read only"])
-        || clause
-            .trim_end_matches(['。', '.', '!', '！'])
-            .rsplit_once(['只', '仅'])
-            .is_some_and(|(before, task)| {
-                let task = task.strip_prefix(['在', '做']).unwrap_or(task);
-                !before.ends_with('不') && matches!(task, "本地验证" | "本地测试" | "本地跑测试")
-            })
+        || verification_only(clause)
         || ((has_any(clause, &["代码", "文件", "源码", "code", "files"])
             || contains_target_token(clause, "file"))
             && (has_any(clause, FILE_HOLDS)
                 || clause.trim_start_matches(['先', '请']).starts_with("不写")))
 }
 
-// A permission or choice continuation cannot expand the original scope.
-fn instructions(turn: &Value) -> impl Iterator<Item = String> + '_ {
+// A frozen item replaces the original prompt, which may include limits
+// belonging to another project. Each later clause can still narrow it.
+pub(in crate::store::work::personal) fn read_only(turn: &Value) -> bool {
+    let scoped = turn["dispatch_constraints"]["read_only"].as_bool();
+    if scoped == Some(true) {
+        return true;
+    }
     [
-        turn["prompt"].as_str().or_else(|| turn["text"].as_str()),
+        turn["prompt"]
+            .as_str()
+            .or_else(|| turn["text"].as_str())
+            .filter(|_| scoped.is_none()),
         turn["continuation"]["text"].as_str(),
         turn["continuation"]["change"].as_str(),
     ]
     .into_iter()
     .flatten()
     .flat_map(|s| split_clauses(&split_quoted_spans(s).0))
-}
-
-pub(in crate::store::work::personal) fn read_only(turn: &Value) -> bool {
-    if let Some(scoped) = turn["dispatch_constraints"]["read_only"].as_bool() {
-        return scoped
-            || ["text", "change"]
-                .iter()
-                .filter_map(|key| turn["continuation"][key].as_str())
-                .any(|v| no_edits(&split_quoted_spans(v).0.to_lowercase()));
-    }
-    instructions(turn).any(|clause| no_edits(&clause))
+    .any(|clause| no_edits(&clause))
 }
 
 fn count(token: &str) -> Option<u64> {

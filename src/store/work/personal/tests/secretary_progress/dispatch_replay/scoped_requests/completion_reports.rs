@@ -548,6 +548,10 @@ fn local_verification_only_survives_an_omitted_work_kind() {
         "仅在本地跑测试",
         "只在本地测试",
         "只做本地测试",
+        "只做本地验证并汇报结果",
+        "仅在本地跑测试后反馈结果",
+        "只做本地测试完成后汇报结果",
+        "只做本地验证并只汇报结果",
     ] {
         let (mut s, [project, _]) = projects();
         let text = format!("请让 {project} {verify}。仅限本地，先别发布。");
@@ -566,4 +570,62 @@ fn local_verification_only_survives_an_omitted_work_kind() {
             "continuation":{"change":format!("{verify}。")}});
         assert!(intent::goal_read_only(&edit, &json!({})), "{verify}");
     }
+}
+
+#[test]
+fn local_verification_with_a_report_rejects_write_proposals() {
+    for by_path in [false, true] {
+        let (s, [project, _]) = projects();
+        let text = format!("请让 {project} 只做本地验证并汇报结果。仅限本地，先别发布。");
+        ask(&s.db, "long", &text);
+        let args = if by_path {
+            json!({"project":project,"action":"create","write_paths":["src"]})
+        } else {
+            goal(&project)
+        };
+        let proposal = propose(&s.db, "long", args);
+        assert_eq!(
+            proposal["state"], "blocked_by_turn_intent",
+            "{text}, by_path={by_path}"
+        );
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 0);
+    }
+}
+
+#[test]
+fn local_verification_in_a_scoped_answer_keeps_its_own_clause() {
+    for key in ["text", "change"] {
+        let mut turn = json!({"source":"local_human_composer","prompt":"请给 pine 修复导出。bay 只做本地验证。",
+            "dispatch_constraints":{"read_only":false},"continuation":{}});
+        turn["continuation"][key] = json!("只做本地验证。完成后汇报。");
+        assert!(intent::goal_read_only(&turn, &json!({})), "{key}");
+        for args in [
+            goal("pine"),
+            json!({"action":"create","project":"pine","write_paths":["src"]}),
+        ] {
+            assert_eq!(
+                intent::check_turn_allows_tool_proposal(&turn, "chat_goal", &args, Some("pine")),
+                Some(intent::TurnDisposition::ExplicitHold),
+                "{key} {args}"
+            );
+        }
+        turn["continuation"][key] = json!("提示语是「只做本地验证。完成后汇报。」");
+        assert!(!intent::goal_read_only(&turn, &json!({})), "{key}");
+        turn["dispatch_constraints"]["read_only"] = json!(true);
+        turn["continuation"][key] = json!("请修复导出并只在本地测试。");
+        assert!(intent::goal_read_only(&turn, &json!({})), "{key}");
+    }
+}
+
+#[test]
+fn local_verification_after_a_requested_fix_limits_only_the_test_location() {
+    let (mut s, [project, _]) = projects();
+    let text = format!("请让 {project} 修复导出并只在本地测试。");
+    ask(&s.db, "long", &text);
+    let done = next(&mut s, "long", goal(&project));
+    assert!(done["next_review"].is_null(), "{done}");
+    let board = current(&s, &project);
+    assert_eq!(board.orders.len(), 1);
+    assert!(!board.orders[0].read_only, "{text}");
 }
