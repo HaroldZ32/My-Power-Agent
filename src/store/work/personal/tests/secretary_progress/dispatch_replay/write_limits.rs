@@ -197,6 +197,11 @@ fn path_limits_preserve_case_lists_and_never_widen_ambiguous_exclusions() {
         ),
         ("仅可写入“src/Alpha.rs”。", vec!["src/Alpha.rs"]),
         ("Only edit 'src/Alpha.rs'.", vec!["src/Alpha.rs"]),
+        ("两边分别只允许修改 src/Alpha.rs。", vec!["src/Alpha.rs"]),
+        (
+            "Only edit \"src/Alpha notes.rs\".",
+            vec!["src/Alpha notes.rs"],
+        ),
         (
             "Only modify src/Alpha.rs. Do not edit tests/B.rs.",
             vec!["src/Alpha.rs"],
@@ -215,6 +220,7 @@ fn path_limits_preserve_case_lists_and_never_widen_ambiguous_exclusions() {
         );
     }
     for raw in [
+        "Only modify src/Alpha notes.rs.",
         "Only modify docs.",
         "只允许修改 docs。",
         "Only edit src/a.rs or tests/b.rs.",
@@ -224,6 +230,7 @@ fn path_limits_preserve_case_lists_and_never_widen_ambiguous_exclusions() {
         "只允许修改 src/a.rs 或 tests/b.rs。",
         "Only modify src/ except src/private.",
         "Do not edit src/a.rs.",
+        "千万别动 src/a.rs。",
         "不要改 src/a.rs。",
     ] {
         assert!(resolve(raw, &[]).is_err(), "{raw}");
