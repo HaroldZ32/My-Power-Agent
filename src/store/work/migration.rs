@@ -190,7 +190,11 @@ impl Store {
             // The serialized board omits the live gate. A changed ceiling
             // blocks this preview without rewriting the root's intent.
             board.dispatch.allowed = planning::project_paths(db, &name)?;
-            Board::verify_stored_owners(db, std::iter::once(&mut board))?;
+            if !board.orders.is_empty() {
+                let project = Self::query_project(db, &name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                board.hydrate_blockers(db, &project)?;
+            }
             let mut report = json!({"project":name,"instance":uid,"status":status,
                 "project_stopped":plan.stopped,"continue":[],"held":[],"reconcile":[],"closed":[],
                 "retired":{"finite_goal_permissions":plan.limited,

@@ -457,9 +457,17 @@ impl Board {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if !board.enabled {
-            board.leader = project.leader_id.clone();
-            board.seats = project
+        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
+        board.hydrate_blockers(db, project)?;
+        Ok(board)
+    }
+
+    // The live board and the read-only upgrade preview share these checks.
+    // Their dispatch gates differ until the legacy intents have been migrated.
+    fn hydrate_blockers(&mut self, db: &Connection, project: &ProjectRecord) -> Result<()> {
+        if !self.enabled {
+            self.leader = project.leader_id.clone();
+            self.seats = project
                 .members
                 .iter()
                 .map(|m| {
@@ -470,11 +478,9 @@ impl Board {
                 })
                 .collect();
         }
-        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
-        board.hydrate_runtimes(db, &project.name)?;
-        board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
-        Self::verify_stored_owners(db, std::iter::once(&mut board))?;
-        Ok(board)
+        self.hydrate_runtimes(db, &project.name)?;
+        self.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Self::verify_stored_owners(db, std::iter::once(self))
     }
 
     // Derived blockers are deliberately absent from the serialized board.
