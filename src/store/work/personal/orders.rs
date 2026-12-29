@@ -65,6 +65,9 @@ pub(in crate::store::work) fn leader_brief(
 }
 
 pub(super) fn retire_legacy(db: &Connection) -> Result<()> {
+    // Offline migration preserves all business record counts. Only the
+    // running service can consume a parked wait and publish its result.
+    reports::recover_waits(db)?;
     db.execute(
         "UPDATE personal_turns SET status='interrupted',updated_ms=?,
         body=json_set(json_remove(body,'$.progress.wake','$.progress.wait'),
