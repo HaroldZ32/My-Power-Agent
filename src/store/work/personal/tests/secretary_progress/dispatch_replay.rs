@@ -1016,6 +1016,7 @@ fn a_private_schedule_does_not_erase_the_leaders_own_instruction() {
         ("After OMEGA is accepted", false),
         ("先等 omega 的导出结果", false),
         ("After omega-next is ready", true),
+        ("/tmp/schedule-fixture", false),
     ] {
         let mut s = store();
         manager(&mut s, "delta");

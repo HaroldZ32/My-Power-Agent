@@ -38,9 +38,10 @@ pub(in crate::store::work) fn leader_brief(
     // when the human brief is already scoped to this team. Suppress each
     // private field independently, never the entire legitimate handoff.
     let instruction = user.to_lowercase();
+    let mut schedule =
+        schedule.filter(|note| local_sources(note).is_ok_and(|(_, paths)| paths.is_empty()));
     let timing = schedule.as_deref().map(str::to_lowercase);
     let mut projects = db.prepare("SELECT name FROM projects WHERE name!=?")?;
-    let mut schedule = schedule;
     for other in projects.query_map([project], |r| r.get::<_, String>(0))? {
         let other = other?.to_lowercase();
         if intent::contains_target_token(&instruction, &other)

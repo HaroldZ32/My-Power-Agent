@@ -167,6 +167,7 @@ fn directive(clause: &str, project: Option<&str>) -> bool {
     [" for ", " in ", " on ", " to "].iter().any(|prep| {
         clause.match_indices(prep).any(|(at, _)| {
             let target = &clause[at + prep.len()..];
+            let target = target.strip_prefix("the ").unwrap_or(target);
             if target.starts_with("project ") {
                 return true;
             }
@@ -443,6 +444,7 @@ mod tests {
             "修复 alpha 项目的登录问题并补齐测试。",
             "重构 alpha 工程的依赖解析器。",
             "Fix the login bug in alpha.",
+            "Fix the sign-in countdown in the alpha project. Keep the existing format working and add regression tests.",
             "Stabilize the flaky tests for alpha.",
             "Port the export module to alpha and run its tests.",
         ] {
@@ -479,6 +481,8 @@ mod tests {
             "We could fix a bug in alpha.",
             "Do not fix export for alpha.",
             "Fix the login bug in alpha-old.",
+            "Fix the login bug in the alpha-old project.",
+            "There is a bug in the alpha project.",
             "They wrote: ‘Fix the login bug in alpha.’",
             "Only discuss how to fix export for alpha.",
         ] {
