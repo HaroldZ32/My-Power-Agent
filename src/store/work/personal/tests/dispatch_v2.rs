@@ -591,7 +591,7 @@ fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
     assert_eq!(goals.len(), 65);
     assert_eq!(count(&s.db, "dispatch_call_items"), 65);
     assert_eq!(count(&s.db, "order_dispatch"), 65);
-    for _ in 0..21 {
+    for turn in 0..21 {
         let id = mint_random_hex(16).unwrap();
         let mut msg = message(&s.db, &id);
         msg["text"] = json!(mint_random_hex(16).unwrap());
@@ -600,6 +600,18 @@ fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
         let next = launch(&s.db, &id).unwrap();
         assert_eq!(next["session"], t["session"]);
         assert_eq!(next["to"], t["to"]);
+        if turn == 20 {
+            let mut pending = spec.clone();
+            pending["review"] = json!("before_dispatch");
+            let request = tool(&next, &pending);
+            let plan = s.secretary(&request).unwrap().value;
+            let deny = json!({"action":"personal.decide","id":plan["request"],"revision":plan["revision"],"decision":"deny"});
+            assert_eq!(s.secretary(&deny).unwrap().value["state"], "denied");
+            let frozen = s.secretary(&request).unwrap().value;
+            assert_eq!(frozen["operation_id"], plan["operation_id"]);
+            assert_eq!(frozen["state"], "denied");
+            assert_eq!(count(&s.db, "order_dispatch"), 65);
+        }
         finish(&s.db,&json!({"action":"personal.finish","request_id":id,"attempt":next["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
     }
     database::dispatch::verify(&s.db, 59).unwrap();
