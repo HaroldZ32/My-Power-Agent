@@ -1450,6 +1450,9 @@ pub(in crate::store::work) fn workbench_constraints(raw: &str, args: &Value) -> 
     }
     let mut constraints =
         super::dispatch_brief::constraints(args, readonly, turn_holds_execution(&turn));
+    if crate::secretary::intent::requests_review(&workbench_instruction(raw).to_lowercase()) {
+        constraints["review"] = json!(true);
+    }
     constraints["no_reply"] = json!(turn_holds_reply(&turn));
     Some(constraints)
 }

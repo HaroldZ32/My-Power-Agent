@@ -272,8 +272,8 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
             return conflict("action_review_changed");
         }
         plan["review_id"] = json!(digest);
-        if card["action"] == "automatic" {
-            // The operator explicitly approved this whole-queue preview.
+        if card["action"] == "automatic" || plan["_constraints"]["review"] == true {
+            // The operator has already confirmed this exact local preview.
             plan["decision"] = json!(true);
             plan["status"] = json!("running");
             plan.as_object_mut().unwrap().remove("summary");

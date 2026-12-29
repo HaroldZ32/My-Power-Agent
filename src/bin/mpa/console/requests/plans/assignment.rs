@@ -313,6 +313,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             }
         }
     }
+    if t["automatic"] == true {
+        lines.push(
+            tr(
+                "Project scheduling may start work.",
+                "项目自动调度可能启动工作。",
+            )
+            .into(),
+        );
+    }
     if let Some(count) = t["active_dispatch"]["count"].as_u64() {
         lines.push(format!(
             "{}  {count}",
