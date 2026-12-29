@@ -206,7 +206,7 @@ fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
         "tool":"chat_goal","args":args,"platform":{"installed":["pi","codex"]}}),
     )
     .unwrap();
-    assert_eq!(p["state"], "waiting", "{p}");
+    assert_eq!(p["state"], "waiting", "{text} {p}");
     let turn = finish(
         &s.db,
         &json!({"action":"personal.finish","request_id":"long","reason":"service_interrupted"}),
@@ -1154,6 +1154,49 @@ fn queued_and_backoff_recover_after_three_days_without_expiring() {
         assert_eq!(
             launch(db, "long").unwrap()["starts"],
             if phase == "backoff" { 2 } else { 1 }
+        );
+    }
+}
+
+#[test]
+fn deferred_start_is_not_a_deadline_or_a_request_to_discard_the_order() {
+    for timing in [
+        "暂缓执行。",
+        "暂缓开工。",
+        "请暂缓启动。",
+        "明天再开工。",
+        "等到下周一再开始。",
+        "Hold off on execution.",
+        "Please defer starting.",
+        "Start tomorrow.",
+    ] {
+        let text = format!("请给 delta 项目下单修复导出，{timing}");
+        let mut s = store();
+        manager(&mut s, "delta");
+        let done = delegate(
+            &mut s,
+            &text,
+            json!({"action":"create","project":"delta",
+            "outcome":"Restore export","work_kind":"change"}),
+        );
+        assert_eq!(done["result"]["execution"], "hold", "{text} {done}");
+        let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        let b = Board::load(&s.db, &project).unwrap();
+        assert_eq!(b.orders.len(), 1);
+        assert!(b.orders[0].run.is_none());
+        assert_eq!(b.dispatch.intent(&b.orders[0]), "hold");
+    }
+    for text in [
+        "请给 delta 修复导出，明天前完成。",
+        "不必暂缓执行。",
+        "请把文案改为“暂缓开工”。",
+        "Please finish by tomorrow.",
+        "Don't defer starting.",
+        "Change the text to ‘Start tomorrow.’",
+    ] {
+        assert!(
+            !intent::turn_holds_execution(&json!({"prompt":text})),
+            "{text}"
         );
     }
 }

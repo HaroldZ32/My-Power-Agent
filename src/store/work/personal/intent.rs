@@ -287,7 +287,7 @@ fn queue_without_starting(clause: &str) -> bool {
 }
 
 fn clause_has_explicit_hold(clause: &str) -> bool {
-    if queue_without_starting(clause) {
+    if queue_without_starting(clause) || deferred_start(clause) {
         return false;
     }
     // Structural Chinese negation/hold before execution/mutation verbs, or standalone hold directives.
@@ -1028,10 +1028,69 @@ fn text_holds_publish(lower: &str) -> bool {
     )
 }
 
+// An explicit delay applies to starting the order, not to its due date.
+// Keep this separate from dependencies on acceptance of an earlier item.
+fn deferred_start(clause: &str) -> bool {
+    let clause = clause.trim_end_matches(['.', '。']).trim();
+    let clause = clause
+        .strip_prefix('请')
+        .or_else(|| clause.strip_prefix("please "))
+        .unwrap_or(clause)
+        .trim();
+    let start = ["开工", "开始", "执行", "启动"];
+    if let Some(rest) = clause
+        .strip_prefix("暂缓")
+        .or_else(|| clause.strip_prefix("推迟"))
+    {
+        return rest.is_empty() || start.contains(&rest);
+    }
+    if let Some((when, what)) = clause.rsplit_once('再') {
+        let when = when.strip_prefix("等到").unwrap_or(when);
+        if start.contains(&what)
+            && [
+                "明天",
+                "后天",
+                "稍后",
+                "下周",
+                "下星期",
+                "下个月",
+                "今晚",
+                "明早",
+                "下午",
+            ]
+            .iter()
+            .any(|prefix| when.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = clause
+        .strip_prefix("hold off on ")
+        .or_else(|| clause.strip_prefix("defer "))
+        .or_else(|| clause.strip_prefix("postpone "))
+    {
+        return matches!(
+            rest,
+            "execution" | "starting" | "starting work" | "running" | "work"
+        );
+    }
+    ["start ", "begin ", "start work ", "run "]
+        .iter()
+        .any(|prefix| {
+            clause.strip_prefix(prefix).is_some_and(|when| {
+                let when = when.strip_prefix("only ").unwrap_or(when);
+                matches!(
+                    when,
+                    "later" | "tomorrow" | "next week" | "tonight" | "next month"
+                ) || when.starts_with("tomorrow ")
+            })
+        })
+}
+
 fn text_holds_run(lower: &str) -> bool {
     split_clauses(lower)
         .iter()
-        .any(|clause| queue_without_starting(clause))
+        .any(|clause| queue_without_starting(clause) || deferred_start(clause))
         || has_any(
             lower,
             &[
