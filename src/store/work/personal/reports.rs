@@ -300,15 +300,16 @@ impl Event {
         report["result_ref"] = json!(result_ref(target));
         report["target"] = json!(target.id);
         report["owner"] = json!(target.owner);
-        report["outcome"] = json!(excerpt(&root.outcome));
+        report["outcome"] = json!(report_text(&root.outcome));
         match self.fact.kind.as_str() {
             SUBMITTED => {
-                report["evidence"] = json!(excerpt(target.result.as_deref().unwrap_or_default()));
+                report["evidence"] =
+                    json!(report_text(target.result.as_deref().unwrap_or_default()));
                 report["submission"] = json!({"run":target.delivery_run,"commit":target.commit,"snapshot":target.snapshot_id});
             }
             QUESTION => {
                 let q = target.reportable_question().unwrap_or_default();
-                report["question"] = json!(excerpt(q["question"].as_str().unwrap_or_default()));
+                report["question"] = json!(report_text(q["question"].as_str().unwrap_or_default()));
                 let opts = &q["options"];
                 if let Ok(valid) = questions::options(&opts["choices"], opts) {
                     let choices: Vec<_> = valid["choices"]
@@ -316,18 +317,19 @@ impl Event {
                         .into_iter()
                         .flatten()
                         .filter_map(Value::as_str)
-                        .map(excerpt)
+                        .map(report_text)
                         .collect();
                     report["options"] = json!({"choices":choices,"multiple":valid["multiple"],"recommended":valid["recommended"]});
                 }
             }
             SCOPE => {
                 let scope = &target.scope_request;
-                report["question"] = json!(excerpt(scope["reason"].as_str().unwrap_or_default()));
+                report["question"] =
+                    json!(report_text(scope["reason"].as_str().unwrap_or_default()));
                 report["scope_change"] = json!({"previous_count":scope["previous"].as_array().map_or(0, Vec::len),
                     "requested_count":scope["write_paths"].as_array().map_or(0, Vec::len),"extends_goal":scope["extend_goal"]==true});
             }
-            FAILED => report["failure"] = json!(excerpt(&target.note)),
+            FAILED => report["failure"] = json!(report_text(&target.note)),
             RECONCILE => report["reconcile_required"] = json!(true),
             _ => return Ok(None),
         }
@@ -343,12 +345,22 @@ struct Report {
     route: Route,
 }
 
-fn excerpt(value: &str) -> String {
+// Work fields already have a byte limit at admission. A second cutoff
+// could sever a digest, an option, or a caveat in the middle, presenting
+// different evidence to the user and the summarizer than the board has.
+// Redact first and preserve word boundaries across lines.
+fn report_text(value: &str) -> String {
     let clean = prompt_text(value).unwrap_or_else(|_| "[withheld]".into());
     clean
         .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
         .filter(|c| !people::unsafe_char(*c) && !c.is_control())
-        .take(768)
         .collect()
 }
 
