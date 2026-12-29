@@ -27,12 +27,33 @@ fn waits_for_user(lower: &str) -> bool {
         )
 }
 
-/// Explicit review, discussion and status requests do not authorize work.
-/// A question mark or an address to the secretary carries no such meaning.
-fn reserved(lower: &str) -> bool {
+/// In a delivery instruction, an indirect question can be the object of
+/// a report due after the work. It neither delegates work nor asks for a
+/// decision beforehand. Keep any other evaluation in the same clause.
+fn completion_report(clause: &str) -> bool {
+    let Some(body) = clause
+        .strip_suffix("怎么样")
+        .or_else(|| clause.strip_suffix("如何"))
+    else {
+        return false;
+    };
+    if has_evaluation(body) {
+        return false;
+    }
+    ["告诉我", "汇报", "反馈"].iter().any(|verb| {
+        body.split_once(verb).is_some_and(|(when, topic)| {
+            has_any(when, &["完成后", "做完", "改完", "跑完", "测完", "结束后"])
+                && (topic.ends_with('得') || topic.ends_with("结果") || topic.ends_with("情况"))
+        })
+    })
+}
+
+/// Explicit review and discussion apply to the entire unquoted message,
+/// including the user's requested reporting instructions.
+fn reserved(lower: &str, requests: &[String]) -> bool {
     crate::secretary::intent::requests_review(lower)
         || waits_for_user(lower)
-        || has_evaluation(lower)
+        || requests.iter().any(|clause| has_evaluation(clause))
         || asks_for_opinion(lower)
         || has_deliberative_terms(lower)
         || has_any(
@@ -413,13 +434,14 @@ pub(super) fn named_document(turn: &Value, args: &Value) -> bool {
     }
     let item = turn["dispatch_evidence"].as_str().unwrap_or(prompt);
     let (plain, quoted) = split_quoted_spans(prompt);
-    if !quoted.is_empty() || reserved(&plain.to_lowercase()) {
+    let clauses = split_clauses(&plain);
+    if !quoted.is_empty() || reserved(&plain.to_lowercase(), &clauses) {
         return false;
     }
     let mut restricted = false;
     let mut request = Vec::new();
     let mut documents_only = false;
-    for clause in split_clauses(&plain) {
+    for clause in clauses {
         if investigation::code_restriction(&clause)
             || investigation::other_files_restriction(&clause)
         {
@@ -490,6 +512,63 @@ pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     permitted_for(turn, kind, None)
 }
 
+/// An explicit local-only delivery can forbid publishing the result without
+/// forbidding work. Check the selected team's evidence and the original
+/// instruction. Publications themselves always keep the original block.
+pub(super) fn proposal_block(turn: &Value, creating_goal: bool) -> Option<TurnDisposition> {
+    let block = check_turn_allows_write_proposal(turn)?;
+    if !creating_goal
+        || block != TurnDisposition::ExplicitHold
+        || turn["source"] != "local_human_composer"
+        || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "done")
+        || turn["continuation"]["change"].is_string()
+        || turn["continuation"]["text"].is_string()
+        || turn_holds_execution(turn)
+    {
+        return Some(block);
+    }
+    let Some(item) = turn["dispatch_evidence"].as_str() else {
+        return Some(block);
+    };
+    let shared = turn["dispatch_constraints"]["shared_clauses"].as_array();
+    let context = split_clauses(item)
+        .into_iter()
+        .chain(
+            shared
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase),
+        )
+        .collect::<Vec<_>>();
+    let paired = |local: &str, limit: &str| local_only(local) && publication_limit(limit);
+    if !context
+        .windows(2)
+        .any(|p| paired(&p[0], &p[1]) || paired(&p[1], &p[0]))
+    {
+        return Some(block);
+    }
+
+    // A separate reservation, a discussion, or a quote must still be honored.
+    let (outside, quoted) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
+    let mut clauses = split_clauses(&outside);
+    let Some(index) = clauses.iter().position(|c| publication_limit(c)) else {
+        return Some(block);
+    };
+    clauses.remove(index);
+    if !quoted.is_empty()
+        || text_holds_run(&outside.to_lowercase())
+        || clauses.iter().any(|c| clause_has_explicit_hold(c))
+        || !clauses
+            .iter()
+            .any(|c| !completion_report(c) && directive(c, None))
+        || classify_utterance(&clauses.join("，")).disposition != TurnDisposition::ActionOrOpen
+    {
+        return Some(block);
+    }
+    None
+}
+
 pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bool)>) -> bool {
     if turn["source"] != "local_human_composer" || !matches!(kind, "goal" | "order") {
         return false;
@@ -497,19 +576,24 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     let raw = turn["prompt"].as_str().unwrap_or_default();
     let (outside, _) = split_quoted_spans(raw);
     let lower = outside.to_lowercase();
-    if outside.trim().is_empty() || reserved(&lower) {
+    let mut requests = split_clauses(&lower);
+    let creating_goal = kind == "goal" && creation.is_some();
+    if creating_goal && turn["dispatch_evidence"].is_string() {
+        requests.retain(|c| !completion_report(c));
+    }
+    if outside.trim().is_empty() || reserved(&lower, &requests) {
         return false;
     }
     let investigation =
         kind == "goal" && investigation::read_only(turn) && investigation::permits_review(raw);
-    if check_turn_allows_write_proposal(turn).is_some() && !investigation {
+    if proposal_block(turn, creating_goal).is_some() && !investigation {
         return false;
     }
     let project = creation
         .filter(|(name, _)| kind == "goal" && !name.is_empty())
         .map(|(name, draft)| (name.to_lowercase(), draft));
     investigation
-        || split_clauses(&lower).iter().any(|c| {
+        || requests.iter().any(|c| {
             directive(c, project.as_ref().map(|(name, _)| name.as_str()))
                 || project
                     .as_ref()

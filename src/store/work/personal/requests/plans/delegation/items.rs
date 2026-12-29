@@ -645,30 +645,20 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
         if shared && !refers_to_project {
             universal = true;
         }
-        // A standalone local-only boundary can finish an instruction
-        // addressed to both teams. Carry just the restriction, never a
-        // new example, private path or the rest of a project-specific note.
-        let local_only = after_shared
+        // A comma continues this chain of limits without turning the
+        // remainder of the sentence into a shared instruction.
+        after_shared = after_shared
             && !refers_to_project
-            && matches!(
-                subject.trim_end_matches('.').trim(),
-                "只在本地做"
-                    | "只在本地执行"
-                    | "只在本地修改"
-                    | "仅限本地"
-                    | "local only"
-                    | "keep it local"
-                    | "work locally only"
-            );
-        after_shared = false;
-        if preamble || universal || local_only {
+            && quoted.is_empty()
+            && intent::delivery_limit(subject);
+        if preamble || universal || after_shared {
             limits.push(plain);
-            if (universal || local_only) && quoted.is_empty() && !clause.is_empty() {
+            if (universal || after_shared) && quoted.is_empty() && !clause.is_empty() {
                 common.push(clause);
             }
         }
         if segment.ends_with(['；', ';', '。', '！', '!', '.', '\n']) {
-            after_shared = universal;
+            after_shared |= universal;
             universal = false;
         }
     }
