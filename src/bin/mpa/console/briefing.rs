@@ -10,6 +10,7 @@ pub(super) enum Pick {
     Detail(usize),
     Track(usize),
     Next,
+    Set(bool),
     Later,
 }
 

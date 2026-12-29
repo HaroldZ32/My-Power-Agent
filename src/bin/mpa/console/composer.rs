@@ -26,6 +26,9 @@ pub(super) struct Composer {
 #[derive(Default)]
 pub(super) struct Draft {
     pub editor: Editor,
+    // A request follows this instance's draft, including after a project switch.
+    // User text, which may be edited or repeated, is never its receipt key.
+    pub(super) receipt_id: Option<Value>,
     history: VecDeque<String>,
     recalled: Option<(usize, Editor)>,
     mode: Option<Action>,
@@ -289,17 +292,24 @@ impl App {
             }
             if self.data["cards_supported"] == true || self.personal_home() {
                 add("private", Op::Talk(Action::Private));
-                add("status", Op::Preview);
+                add("status", Op::Refresh);
             } else {
                 add("status", Op::Refresh);
             }
             add("briefing", Op::Briefing);
+            if !self.project.is_empty() {
+                add("briefing-on", Op::BriefingPick(briefing::Pick::Set(true)));
+                add("briefing-off", Op::BriefingPick(briefing::Pick::Set(false)));
+            }
             add("coordinate", Op::Coordination);
             add("scope", Op::ScopeMenu);
             add("dm", Op::Direct(direct::Operation::Contacts));
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
+            if !self.project.is_empty() && self.capability("secretary.inquiries.v1") {
+                add("inquiry", Op::Inquiry(false));
+            }
             add("local", Op::Local);
             add("track", Op::Talk(Action::Track));
             if !self.project.is_empty() {
@@ -324,6 +334,10 @@ impl App {
             }
             add("model", Op::Models);
             add("theme", Op::Theme);
+            if !self.personal_home() {
+                options.extend(self.work_choices());
+                options.extend(self.draft_choices());
+            }
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
@@ -582,34 +596,6 @@ impl App {
                 if home && action == Action::Write {
                     return self.send_personal(value);
                 }
-                if action == Action::Write {
-                    if self.draft_control(&value) {
-                        return self.start_proposal(value);
-                    }
-                    if coordination::command(&value) {
-                        return Some((Op::Coordination, value));
-                    }
-                    if self.briefing_command(&value) {
-                        return Some((Op::Briefing, value));
-                    }
-                    if let Some(control) = self.dialogue_control(&value) {
-                        return control;
-                    }
-                    if let Some(question) = self.work_question(&value) {
-                        return Some(question);
-                    }
-                }
-                if action == Action::Write
-                    && matches!(
-                        value.as_str(),
-                        "/delegate" | "补员委托" | "staffing delegation"
-                    )
-                {
-                    return self.begin(Op::Delegations);
-                }
-                if action == Action::Write && intake::explicit(&value) {
-                    return self.start_intake(&value);
-                }
                 if self.project.is_empty() {
                     self.composer.locating = true;
                     if self.projects.is_empty() {
@@ -618,18 +604,6 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
-                } else if action == Action::Write && self.proposal_route(&value) {
-                    return self.start_proposal(value);
-                } else if action == Action::Write
-                    && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
-                {
-                    return self.lead_by_name(&value);
-                } else if action == Action::Write
-                    && staffing::goal_hint(&value)
-                    && self.linked_intake().is_some()
-                    && self.staffing_supported()
-                {
-                    return self.open_import_goal(&value);
                 } else if action == Action::Write {
                     return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
@@ -790,24 +764,19 @@ mod tests {
     }
 
     #[test]
-    fn staffing_utterances_never_fall_through_to_a_work_order_or_model_chat() {
-        for raw in [
-            "看看谁有空，给我安排一个负责人和两名工程成员。",
-            "看看谁有空，给我安排一个负责人和一名工程成员。",
-            "先把用 Codex 的 3 个 Agent 加上，模型用 X",
-            "先看看谁能接，不要加人。",
-        ] {
+    fn freeform_draft_never_selects_an_operation() {
+        for raw in ["opaque-input", "/delegate", "3", "/tmp/local-draft"] {
             let mut app = app();
-            app.data["cards_supported"] = json!(true);
             app.room.status["capabilities"] = json!([
                 "secretary.staffing.v1",
                 "staffing.recommend.v1",
-                "secretary.drafts.v1"
+                "secretary.drafts.v1",
+                "secretary.intake.v1"
             ]);
             app.paste(raw);
-            let (op, _) = app.key(KeyEvent::from(Enter)).expect(raw);
-            assert!(!matches!(op, Op::Preview | Op::Talk(_)), "{raw}");
+            assert!(matches!(app.key(KeyEvent::from(Enter)), Some((Op::Preview, v)) if v==raw));
             assert_eq!(app.composer.draft.editor.text, raw);
+            assert!(app.dialog.is_none() && app.staffing.is_none() && app.intake.is_none());
         }
     }
 

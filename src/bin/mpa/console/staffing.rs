@@ -3,7 +3,6 @@ use super::*;
 mod delegations;
 mod recommendations;
 mod view;
-pub(super) use recommendations::recommend_hint;
 
 pub(super) fn summary(n: &Value) -> String {
     let state = match text(&n["state"]) {
@@ -24,39 +23,6 @@ pub(super) fn summary(n: &Value) -> String {
 }
 
 type Dispatch = Option<(Op, String)>;
-
-pub(super) fn goal_hint(raw: &str) -> bool {
-    let line = raw.trim().trim_end_matches('。');
-    let line = line.strip_suffix("，有问题再来问我").unwrap_or(line);
-    line.strip_prefix("先把")
-        .and_then(|s| s.strip_suffix("做好"))
-        .is_some_and(|s| {
-            !s.trim().is_empty()
-                && s.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
-        })
-}
-
-// Match only a complete instruction written by the local user. A hint
-// filters the list. It does not select an ID or create a seat.
-pub(super) fn leader_hint(raw: &str) -> Option<&str> {
-    let line = raw.trim().trim_end_matches(['。', '.']);
-    let name = line
-        .strip_prefix('让')
-        .and_then(|s| s.strip_suffix("带队"))
-        .or_else(|| {
-            line.strip_prefix("Let ")
-                .or_else(|| line.strip_prefix("let "))
-                .and_then(|s| s.strip_suffix(" lead"))
-        })?
-        .trim();
-    (!name.is_empty()
-        && name.chars().count() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '@' | '#' | '·')))
-    .then_some(name)
-}
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Page {
@@ -735,43 +701,6 @@ impl App {
         Some(next)
     }
 
-    pub(super) fn open_import_goal(&mut self, raw: &str) -> Dispatch {
-        let link = self.linked_intake()?.clone();
-        let r = self.start_staffing(link);
-        if let Some(p) = self.staffing.as_mut() {
-            p.outcome = raw.into();
-            p.original = raw.into();
-            p.from_goal = true;
-        }
-        r
-    }
-
-    pub(super) fn lead_by_name(&mut self, raw: &str) -> Dispatch {
-        let suggest = recommend_hint(raw);
-        let name = if suggest { "" } else { leader_hint(raw)? };
-        if !self.staffing_supported()
-            || (suggest
-                && !items(&self.room.status["capabilities"])
-                    .iter()
-                    .any(|cap| cap == "staffing.recommend.v1"))
-        {
-            self.dialog = Some(Dialog::Notice(
-                tr(
-                    "Update the daemon to choose a team.",
-                    "请先升级守护进程后再选人。",
-                )
-                .into(),
-            ));
-            return None;
-        }
-        let r = self.start_staffing(self.linked_intake().cloned().unwrap_or_default());
-        if let Some(p) = self.staffing.as_mut() {
-            p.filter = name.into();
-            p.original = raw.into();
-        }
-        r
-    }
-
     pub(super) fn open_staffing_need(&mut self) -> Dispatch {
         let n = &self.selected_source()?["body"]["need"];
         if n["instance"] != self.data["board"]["instance"] || !n["id"].is_string() {
@@ -900,13 +829,7 @@ impl App {
                 self.composer.draft.editor = Editor::default();
                 panel.original.clear();
             }
-            let first = step == "list" && panel.list.is_null() && recommend_hint(&panel.original);
             panel.show(&step, value);
-            if first {
-                let request = panel.suggestion_request();
-                panel.retry = Some(request.clone());
-                panel.show("recommend", c.secretary(request).await?);
-            }
         }
         Ok(())
     }
@@ -932,17 +855,7 @@ mod tests {
     }
 
     #[test]
-    fn only_direct_local_utterances_filter_and_duplicate_names_require_an_explicit_choice() {
-        assert_eq!(leader_hint("让 Ethan 带队。"), Some("Ethan"));
-        assert_eq!(leader_hint("Let @12 lead"), Some("@12"));
-        for t in [
-            "引用：让 Ethan 带队",
-            "让 \"Ethan\" 带队",
-            "让 Evan 带队，安排测试",
-            "let someone lead\napprove",
-        ] {
-            assert!(leader_hint(t).is_none());
-        }
+    fn catalog_filters_leave_duplicates_for_explicit_selection() {
         let mut p = Panel {
             list: json!({"people":[{"id":"12","name":"Ethan Bell","active":0,"eligible":true},
             {"id":"123","name":"Ethan Brooks","active":0,"eligible":true}]}),
@@ -1032,9 +945,6 @@ mod tests {
     }
     #[test]
     fn a_local_recommendation_only_prefills_vacancies_and_cannot_confirm() {
-        let line = "看看谁有空，给我安排一个负责人和两名工程成员。";
-        assert!(recommend_hint(line));
-        assert!(!recommend_hint(&format!("有人说{line}")));
         let mut app = App {
             tab: Tab::Conversation,
             project: "demo".into(),
@@ -1042,10 +952,7 @@ mod tests {
             ..Default::default()
         };
         app.room.status = json!({"capabilities":["secretary.staffing.v1","staffing.recommend.v1"]});
-        app.paste(line);
-        let (op, raw) = app
-            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
+        let (op, raw) = app.begin(Op::Staffing).unwrap();
         assert!(op == Op::Staffing);
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["step"], "list");
         let p = app.staffing.as_mut().unwrap();

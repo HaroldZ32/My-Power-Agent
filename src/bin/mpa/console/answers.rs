@@ -342,144 +342,80 @@ impl App {
         Some((op, target.to_string()))
     }
 
-    pub(super) fn work_question(&self, raw: &str) -> Dispatch {
+    pub(super) fn work_choices(&self) -> Vec<(String, composer::Choice)> {
+        let mut choices = Vec::new();
         if !self.capability("work.links.v1") {
-            return None;
+            return choices;
         }
-        // Only whole, read-only questions match. A polite prefix can be
-        // ignored, but a name, quoted command or extra action stays intact.
-        let normalized = raw
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-        let prompt = [
-            "帮我看一下",
-            "帮我看看",
-            "请问",
-            "我想知道",
-            "麻烦查下",
-            "请",
-            "show me ",
-            "please ",
-        ]
-        .into_iter()
-        .find_map(|p| normalized.strip_prefix(p))
-        .unwrap_or(&normalized)
-        .trim()
-        .trim_end_matches(['？', '?', '。', '.', '呢', '吗', '吧']);
         let focused = self.nav.focus.is_object();
-        if !focused && !self.project.is_empty() && self.capability("secretary.team.v1") {
-            let last = &self.data["local_answer"];
-            let follow = last["project"] == self.project
-                && last["instance"] == self.data["board"]["instance"]
-                && text(&last["topic"]).starts_with("team_");
-            if let Some(topic) = team_question(prompt, follow) {
-                let q = json!({"action":"work.answer","topic":topic,"project":self.project,"instance":self.data["board"]["instance"]});
-                return Some((Op::WorkQuestion, q.to_string()));
+        let mut add = |topic: &str, label: &str, global: bool| {
+            let mut q = if focused {
+                self.nav.focus.clone()
+            } else if global || self.project.is_empty() {
+                json!({})
+            } else {
+                json!({"project":self.project,"instance":self.data["board"]["instance"]})
+            };
+            q["action"] = json!("work.answer");
+            q["topic"] = json!(topic);
+            choices.push((
+                label.to_owned(),
+                composer::Choice::Related(Op::WorkQuestion, q),
+            ));
+        };
+        add("progress", tr("Progress", "进度"), false);
+        add("attention", tr("Blockers", "阻塞"), false);
+        add("decisions", tr("My decisions", "待我处理"), false);
+        if !focused && !self.project.is_empty() {
+            add(
+                "progress",
+                tr("All projects · Progress", "全部项目 · 进展"),
+                true,
+            );
+            add(
+                "attention",
+                tr("All projects · Blockers", "全部项目 · 阻塞"),
+                true,
+            );
+            add("groups", tr("Group progress", "各组进展"), false);
+            if self.capability("secretary.team.v1") {
+                add("team_count", tr("Team size", "团队人数"), false);
+                add("team_names", tr("Team names", "团队名单"), false);
+                add("team_leader", tr("Team leader", "负责人"), false);
+                add("team_members", tr("Team members", "工程成员"), false);
             }
         }
-        let (topic, global) = match prompt {
-            "所有项目进展"
-            | "各个项目进展怎么样"
-            | "各个工程的进度"
-            | "各工程进展"
-            | "全局进度"
-            | "所有工程的进度"
-            | "all projects"
-            | "how are all projects doing"
-            | "all project progress" => ("progress", true),
-            "哪个项目卡住了"
-            | "哪些工程遇到了阻塞"
-            | "哪些项目卡住了"
-            | "哪个工程卡住了"
-            | "哪些工程卡住了"
-            | "哪些工程有阻塞"
-            | "which projects are blocked"
-            | "blocked projects" => ("attention", true),
-            "卡在哪里"
-            | "哪里受阻了"
-            | "有哪些阻塞"
-            | "哪里卡住了"
-            | "为什么卡住了"
-            | "阻塞情况"
-            | "卡在哪"
-            | "blockers"
-            | "what is blocked"
-            | "what is blocking this"
-            | "why is this blocked" => ("attention", false),
-            "有哪些需要我拍板"
-            | "还有哪些要我处理"
-            | "有什么需要我决定"
-            | "哪些需要我处理"
-            | "待我处理"
-            | "我的待办决定"
-            | "my decisions"
-            | "what do i need to decide"
-            | "what needs my decision" => ("decisions", false),
-            "各组现在怎么样"
-            | "小组进展如何"
-            | "各小组都在忙什么"
-            | "各组进展"
-            | "各小组进度"
-            | "小组情况"
-            | "小组进度"
-            | "group progress"
-            | "group status"
-            | "how are the groups doing"
-            | "work groups"
-                if !focused && !self.project.is_empty() =>
-            {
-                ("groups", false)
-            }
-            "工程概况"
-            | "工程进展"
-            | "项目概览"
-            | "project status"
-            | "how is this project doing"
-            | "project overview" => ("progress", false),
-            "做到哪了" | "有什么进展" | "进度" | "进展" | "情况怎么样" | "进度怎么样"
-            | "在做什么" | "status" | "progress"
-                if focused =>
-            {
-                ("progress", false)
-            }
-            _ => return None,
-        };
-        if focused && global {
-            return None;
-        }
-        let mut q = if focused {
-            self.nav.focus.clone()
-        } else if global || self.project.is_empty() {
-            json!({})
-        } else {
-            json!({"project":self.project,"instance":self.data["board"]["instance"]})
-        };
-        q["action"] = json!("work.answer");
-        q["topic"] = json!(topic);
-        Some((Op::WorkQuestion, q.to_string()))
+        choices
     }
 
     pub(super) fn focused_key(&mut self, key: KeyEvent) -> Dispatch {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            Char('o') if ctrl=>self.show_links(),
-            Char('r') if ctrl=>return Some((Op::Refresh,String::new())),
-            Char('n'|'j') if ctrl||matches!(key.modifiers,KeyModifiers::ALT)=>self.composer.draft.editor.multiline("\n"),
-            Char(_) if ctrl=>(),
-            Char('?') if self.composer.draft.editor.text.is_empty()=>self.dialog=Some(Dialog::Notice(tr(
-                "Ask about progress, blockers or decisions. Only local work data is read.\nCtrl+O Open · Esc Return",
-                "可以问进度、阻塞或待我处理。仅查本机工作记录。\nCtrl+O 打开 · Esc 返回").into())),
-            Enter=>{
-                let raw=self.composer.draft.editor.text.trim();
-                if self.briefing_command(raw){return Some((Op::Briefing,raw.to_owned()));}
-                if let Some(action)=self.work_question(&self.composer.draft.editor.text){return Some(action);}
-                self.notice=tr("Try progress, blockers or my decisions","请问进度、阻塞或待我处理").into();
+            Char('o') if ctrl => self.show_links(),
+            Char('r') if ctrl => return Some((Op::Refresh, String::new())),
+            Char('k') if ctrl => {
+                self.composer.menu = Some(composer::Search {
+                    contacts: false,
+                    mention: false,
+                    query: String::new(),
+                    selected: 0,
+                    options: self.work_choices(),
+                });
             }
-            Up|Down=>self.composer.draft.recall(key.code==Up),
-            _=>self.composer.draft.editor.edit(key.code),
+            Char('n' | 'j') if ctrl || matches!(key.modifiers, KeyModifiers::ALT) => {
+                self.composer.draft.editor.multiline("\n")
+            }
+            Char(_) if ctrl => (),
+            Enter => {
+                self.notice = tr(
+                    "Ctrl+K · Local work details. Draft kept.",
+                    "Ctrl+K 选择本机工作详情，原稿已保留。",
+                )
+                .into()
+            }
+            Up | Down => self.composer.draft.recall(key.code == Up),
+            _ => self.composer.draft.editor.edit(key.code),
         }
         None
     }
@@ -521,90 +457,17 @@ impl App {
         next.appearance.saved = self.appearance.saved;
         next.room.status = self.room.status.clone();
         next.nav.focus = focus;
-        let (_, req) = next
-            .work_question("progress")
-            .ok_or("work_links_unavailable")?;
-        next.query_work(client, &req).await?;
+        if !next.capability("work.links.v1") {
+            return Err("work_links_unavailable".into());
+        }
+        let mut req = next.nav.focus.clone();
+        req["action"] = json!("work.answer");
+        req["topic"] = json!("progress");
+        next.query_work(client, &req.to_string()).await?;
         next.nav.origin = Some(Box::new(std::mem::take(self)));
         *self = next;
         Ok(())
     }
-}
-
-fn team_question(prompt: &str, follow: bool) -> Option<&'static str> {
-    let topic = match prompt {
-        "分别是谁" | "都有谁" | "哪几位" | "他们是谁" | "who are they" | "names" if follow => {
-            "team_names"
-        }
-        "不算带队的"
-        | "去掉负责人"
-        | "不包括负责人"
-        | "不算负责人"
-        | "只看成员"
-        | "excluding the leader"
-        | "without the lead"
-            if follow =>
-        {
-            "team_members"
-        }
-        "先别动他们" | "先别调整" | "先不动" | "leave them alone" if follow => {
-            "team_unchanged"
-        }
-        "谁有空" | "谁现在有空" | "大家忙不忙" | "who is free" | "who is available" => {
-            "team_load"
-        }
-        "最近登录老出错，先看看谁在管"
-        | "谁在管"
-        | "谁是负责人"
-        | "谁在带队"
-        | "谁负责这个项目"
-        | "who is in charge" => "team_leader",
-        "项目里都有谁"
-        | "团队名单"
-        | "谁在这个项目里"
-        | "谁在这个工程里"
-        | "团队都有谁"
-        | "who is on the team"
-        | "team roster" => "team_names",
-        "how big is the team"
-        | "how many people are on this project"
-        | "how many people are on the team"
-        | "team size" => "team_count",
-        _ => {
-            // Accept independent variations in the subject, measure and question.
-            // An appended action or a different project must not be consumed.
-            let tail = [
-                "咱们",
-                "咱",
-                "我们",
-                "当前",
-                "这个",
-                "本",
-                "这支",
-                "这个项目的",
-                "这边的",
-            ]
-            .into_iter()
-            .find_map(|p| prompt.strip_prefix(p))
-            .unwrap_or(prompt);
-            let tail = ["项目", "工程", "团队", "组", "队伍"]
-                .into_iter()
-                .find_map(|p| tail.strip_prefix(p))?;
-            let tail = tail.trim_start_matches(['里', '中', '内', '的']);
-            let tail = tail.strip_prefix("现在").unwrap_or(tail);
-            let tail = ["一共", "总共", "总计", "共有", "有"]
-                .into_iter()
-                .find_map(|p| tail.strip_prefix(p))
-                .unwrap_or(tail);
-            match tail.strip_prefix('有').unwrap_or(tail) {
-                "多少人" | "几个人" | "几人" | "几位" | "几号人" | "多少位" | "多少个人"
-                | "人数" | "几名成员" => "team_count",
-                "谁" | "哪些人" | "哪几位" | "都有谁" => "team_names",
-                _ => return None,
-            }
-        }
-    };
-    Some(topic)
 }
 
 fn team_summary(answer: &Value) -> String {

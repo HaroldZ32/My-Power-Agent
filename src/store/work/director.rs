@@ -138,6 +138,30 @@ fn feed(db: &Connection, p: &str, after: i64) -> Result<Value> {
     Ok(json!(entries))
 }
 
+// A slow request can finish beyond the first inbox page. Look it up by
+// the original unique key and never hydrate unrelated reports or questions.
+fn receipt_feed(
+    db: &Connection,
+    project: &str,
+    author: &str,
+    key: &str,
+    epoch: Option<i64>,
+) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT seq,input,reply,status FROM director_entries
+        WHERE project=? AND author=? AND request_id=? AND (?4 IS NULL OR epoch=?4)",
+    )?;
+    let rows = stmt
+        .query_map(params![project, author, key, epoch], |row| {
+            Ok(json!({
+                "seq":row.get::<_,i64>(0)?, "input":stored_json(row.get(1)?)?,
+                "reply":stored_json(row.get(2)?)?, "status":row.get::<_,String>(3)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(rows))
+}
+
 fn can_delegate(board: &Board, p: &ProjectRecord, op: &Value) -> bool {
     if p.status != "active" {
         return false;
@@ -498,6 +522,29 @@ impl Store {
                 }
                 ControlOutcome::plain(v)
             }
+            "inbox" if req.get("receipt_for").is_some() => {
+                let read = &req["receipt_for"];
+                let key = field(read, "request_id")?;
+                validate_request_id(key)?;
+                let (author, epoch) =
+                    match field(read, "action")? {
+                        "ask" => ("secretary", None),
+                        "advise" | "refresh" if device.is_none() => {
+                            check_scope(&tx, &m["policy"], &p)?;
+                            (
+                                field(&m, "agent")?,
+                                Some(m["epoch"].as_i64().ok_or_else(|| {
+                                    Error::Conflict("appointment_changed".into())
+                                })?),
+                            )
+                        }
+                        _ => return invalid("invalid_director_receipt"),
+                    };
+                ControlOutcome::plain(json!({
+                    "board":{"instance":knowledge::uid(&tx,project)?},
+                    "entries":receipt_feed(&tx,project,author,key,epoch)?
+                }))
+            }
             "inbox" => {
                 let mut stmt=tx.prepare("SELECT id,sender,payload,created_ms FROM submissions WHERE project_name=? AND destination='0' AND id>? ORDER BY id LIMIT 50")?;
                 let reports=stmt.query_map(params![project,req["after_report"].as_i64().unwrap_or(0)],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"payload":stored_json(r.get(2)?)?,"created_ms":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -639,5 +686,39 @@ impl Store {
         };
         tx.commit()?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn v21_service_receipt_crosses_page_without_crossing_author_project_or_term() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(name TEXT PRIMARY KEY);
+            INSERT INTO projects VALUES('a'),('b');",
+        )
+        .unwrap();
+        initialize(&db).unwrap();
+        for n in 1..=51 {
+            db.execute("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms)
+            VALUES('a','secretary',0,1,?,'{}','{}','report',0)",[n.to_string()]).unwrap();
+        }
+        db.execute_batch("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms)
+            VALUES('b','secretary',0,1,'51','{}','{}','report',0),('a','996',3,1,'51','{}','{}','report',0)").unwrap();
+        assert_eq!(feed(&db, "a", 0).unwrap().as_array().unwrap().len(), 50);
+        let rows = receipt_feed(&db, "a", "secretary", "51", None).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["seq"], 51);
+        assert_eq!(
+            receipt_feed(&db, "a", "996", "51", Some(3)).unwrap()[0]["seq"],
+            53
+        );
+        assert_eq!(
+            receipt_feed(&db, "a", "996", "51", Some(4)).unwrap(),
+            json!([])
+        );
     }
 }

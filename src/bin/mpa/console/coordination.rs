@@ -8,38 +8,6 @@ pub(super) struct Panel {
     pending: Option<(String, Value)>,
 }
 
-fn index(raw: &str) -> Option<usize> {
-    let n = raw
-        .strip_prefix("请总经理核对第")
-        .and_then(|v| v.strip_suffix('项'))
-        .or_else(|| raw.strip_prefix("review conflict "))?;
-    n.parse::<usize>().ok()?.checked_sub(1)
-}
-
-fn decision(raw: &str) -> Option<(usize, bool)> {
-    for (zh, en, approve) in [
-        ("确认调序第", "apply reorder ", true),
-        ("撤回调序第", "withdraw reorder ", false),
-    ] {
-        if let Some(n) = raw
-            .strip_prefix(zh)
-            .and_then(|s| s.strip_suffix('项'))
-            .or_else(|| raw.strip_prefix(en))
-        {
-            return Some((n.parse::<usize>().ok()?.checked_sub(1)?, approve));
-        }
-    }
-    None
-}
-
-pub(super) fn command(raw: &str) -> bool {
-    matches!(
-        raw.trim_end_matches(['?', '？', '。']),
-        "跨项目协调" | "谁在争用" | "看看跨项目排期" | "coordination" | "/coordinate"
-    ) || index(raw).is_some()
-        || decision(raw).is_some()
-}
-
 fn count(v: &Value) -> u64 {
     v.as_u64().unwrap_or_default()
 }
@@ -547,11 +515,11 @@ impl App {
         let mut status = String::new();
         let approve = match op {
             Op::Conflict(Pick::Decide(i, approved)) => Some((i, approved)),
-            _ => decision(value),
+            _ => None,
         };
         let ask = match op {
             Op::Conflict(Pick::Ask(i)) => Some(i),
-            _ => index(value),
+            _ => None,
         };
         if let Op::Conflict(pick @ (Pick::Wait(_) | Pick::Add(..) | Pick::Move(_))) = op {
             return self.conflict_pick(client, pick).await;

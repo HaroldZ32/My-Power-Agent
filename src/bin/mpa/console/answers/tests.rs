@@ -57,33 +57,21 @@ fn work_links_preserve_original_input_and_target_identity_for_named_progress() {
 }
 
 #[test]
-fn work_links_ignore_unrelated_writes_and_preserve_existing_progress_paths() {
+fn explicit_work_choices_preserve_current_and_global_scopes() {
     let app = scoped();
-    for q in [
-        "登录做到哪了？",
-        "小周在做什么",
-        "给登录补测试",
-        "开启自动执行",
-        "mpa://approve",
-        "帮我看看哪些工程卡住了并启动自动执行",
-        "Please show me blocked projects and approve them",
-        "status",
-    ] {
-        assert!(app.work_question(q).is_none(), "{q}");
+    let mut n = 0;
+    for (_, choice) in app.work_choices() {
+        let composer::Choice::Related(Op::WorkQuestion, q) = choice else {
+            panic!()
+        };
+        assert_eq!(q["action"], "work.answer");
+        if q.get("project").is_some() {
+            assert_eq!(q["instance"], "current");
+        } else {
+            n += 1
+        }
     }
-    for (q, topic) in [
-        ("哪个工程卡住了？", "attention"),
-        ("各组进展", "groups"),
-        ("待我处理", "decisions"),
-        ("请问各小组都在忙什么呢？", "groups"),
-        ("Please   what do I need to decide?", "decisions"),
-    ] {
-        let (op, raw) = app.work_question(q).unwrap();
-        assert!(op == Op::WorkQuestion);
-        let req: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(req["topic"], topic);
-        assert_eq!(req.get("project").is_none(), q.starts_with("哪个工程"));
-    }
+    assert_eq!(n, 2);
 }
 
 #[test]
@@ -93,8 +81,8 @@ fn work_links_hold_local_followups_inside_their_object_scope() {
     app.paste("/ask send this to a model");
     assert!(press(&mut app, KeyCode::Enter, KeyModifiers::NONE).is_none());
     assert!(app.composer.draft.editor.text.starts_with("/ask"));
-    app.composer.draft.editor = Editor::default();
-    app.paste("为什么卡住了？");
+    press(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     let (op, raw) = press(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
     assert!(op == Op::WorkQuestion);
     let req: Value = serde_json::from_str(&raw).unwrap();
@@ -233,45 +221,19 @@ fn work_links_disambiguate_matching_roster_members_without_guessing_a_task() {
 }
 
 #[test]
-fn default_team_followups_are_scoped_to_the_last_local_project_answer() {
+fn team_queries_require_current_project_and_capability() {
     let mut app = scoped();
+    let count = |app: &App| {
+        app.work_choices().iter().filter(|(_,item)|matches!(item,composer::Choice::Related(Op::WorkQuestion,q) if text(&q["topic"]).starts_with("team_"))).count()
+    };
+    assert_eq!(count(&app), 0);
     app.room.status["capabilities"]
         .as_array_mut()
         .unwrap()
         .push(json!("secretary.team.v1"));
-    for prompt in [
-        "这个工程一共有几个人？",
-        "咱项目里有几个人",
-        "我们团队现在总共有多少人",
-        "How big is the team?",
-    ] {
-        let (op, q) = app.work_question(prompt).unwrap();
-        assert!(op == Op::WorkQuestion);
-        assert_eq!(
-            serde_json::from_str::<Value>(&q).unwrap()["topic"],
-            "team_count"
-        );
-    }
-    for prompt in [
-        "分别是谁",
-        "不算带队的呢",
-        "给我调几个人",
-        "这个项目有几个人，给他们派活",
-        "另一个工程有几个人",
-    ] {
-        assert!(app.work_question(prompt).is_none());
-    }
-    app.data["local_answer"] = json!({"project":"demo","instance":"current","topic":"team_count"});
-    for (prompt, topic) in [
-        ("分别是谁", "team_names"),
-        ("不算带队的呢", "team_members"),
-        ("先别动他们", "team_unchanged"),
-    ] {
-        let (_, q) = app.work_question(prompt).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&q).unwrap()["topic"], topic);
-    }
-    app.data["board"]["instance"] = json!("rebuilt");
-    assert!(app.work_question("分别是谁").is_none());
+    assert_eq!(count(&app), 4);
+    app.project.clear();
+    assert_eq!(count(&app), 0);
 }
 
 #[test]
