@@ -204,7 +204,7 @@ pub(super) fn profile_review(db: &Connection, d: &mut Value) -> Result<()> {
 }
 
 /// Resolve the login independently of profile names. The caller supplies
-/// a source alias or source ID. A numeric choice also pins its revision.
+/// a source alias or source ID. The selected candidate pins its revision.
 pub(super) fn login(
     d: &mut Value,
     r: &Value,

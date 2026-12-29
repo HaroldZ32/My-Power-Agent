@@ -106,10 +106,12 @@ impl App {
         }
         request["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);
         self.composer.consent.request = Some(request);
-        if self.session_permission() {
+        if self.session_permission() && !self.composer.draft.review_transfer {
             return self.interpret_action(client, true, None).await;
         }
         self.composer.consent.permitted = None;
+        self.composer.consent.project = None;
+        self.composer.consent.suggestions = None;
         let mut options = vec![Op::Local, Op::Interpret(false), Op::Interpret(true)];
         if self.capability("secretary.dialogue.v1") && self.capability("secretary.team.v1") {
             options.push(Op::Dialogue);
@@ -127,7 +129,7 @@ impl App {
         let policy = if session {
             tr(
                 "Allow the same scope in this project until exit. /local revokes.",
-                "授权本工程本次会话内同范围的未识别原话。/local 撤销。",
+                "授权本工程本次会话内同范围的直接输入。/local 撤销。",
             )
         } else {
             tr("Once only.", "仅本次。")
@@ -302,8 +304,8 @@ impl App {
         format!("{} · {} / {} · {}\n{}\n\n{}",
             self.project,text(&profile["harness"]),profile["model"].as_str().unwrap_or(tr("Host default","宿主默认")),
             profile["profile_id"].as_str().unwrap_or(tr("Host login","宿主登录")),
-            tr("For this session, send unresolved messages, shared history and project context to this model. It may read names, workload, tasks and decisions. Replies are shared in this project. Review any action separately. /local revokes.",
-            "本次会话中，向该模型发送当前及后续未识别原话、项目共享历史和上下文，可查姓名、负载、工单、待决事项。答复在本项目共享。每项操作另行核对。输入 /local 撤销。"),
+            tr("For this session, send directly typed messages, shared history and project context to this model. It may read names, workload, tasks and decisions. Replies are shared in this project. Review any action separately. /local revokes.",
+            "本次会话中，向该模型发送当前原话及后续直接输入、项目共享历史和上下文，可查姓名、负载、工单、待决事项。答复在本项目共享。每项操作另行核对。输入 /local 撤销。"),
             self.composer.consent.request.as_ref().map(|r|text(&r["text"])).unwrap_or_default())
     }
 
@@ -829,10 +831,34 @@ mod dialogue_tests {
         });
         assert!(app.menu_key(KeyCode::Enter).is_none());
         assert_eq!(app.composer.draft.editor.text, "opaque-b");
+        assert!(app.composer.draft.review_transfer);
         app.room.status["version"] = json!(6);
         assert!(app.suggestion_choices().is_empty());
         app.local_only();
         assert!(app.suggestion_choices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pasted_drafts_require_preview_even_with_session_consent() {
+        let mut app = configured();
+        app.tab = Tab::Conversation;
+        app.room.status["capabilities"] = json!([
+            "secretary.interpret.v1",
+            "secretary.dialogue.v1",
+            "secretary.team.v1"
+        ]);
+        app.composer.consent.permitted = Some(app.scope());
+        app.paste("opaque");
+        assert!(app.composer.draft.review_transfer);
+        let client = AdminClient::connect_unix("/no-mpa-test-socket".into());
+        app.offer_interpretation(&client, "opaque").await.unwrap();
+        assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
+        assert!(!app.session_permission());
+        assert!(app.composer.consent.unknown.is_empty());
+        app.composer.draft.sent(Action::Write, "opaque");
+        assert!(!app.composer.draft.review_transfer);
+        app.composer.draft.recall(true);
+        assert!(app.composer.draft.review_transfer);
     }
 
     #[tokio::test]

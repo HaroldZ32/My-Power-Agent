@@ -20,12 +20,16 @@ pub(super) struct Composer {
     pub locating: bool,
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
+    pub(super) reviewed_proposal: Option<Value>,
     pub consent: understanding::Consent,
 }
 
 #[derive(Default)]
 pub(super) struct Draft {
     pub editor: Editor,
+    // Clipboard, history, and model suggestions require a fresh preview
+    // before transfer, regardless of the words in the draft.
+    pub(super) review_transfer: bool,
     // A request follows this instance's draft, including after a project switch.
     // User text, which may be edited or repeated, is never its receipt key.
     pub(super) receipt_id: Option<Value>,
@@ -61,6 +65,7 @@ impl Draft {
                 cursor: text.len(),
                 text,
             };
+            self.review_transfer = true;
             self.recalled = Some((next, original));
         }
     }
@@ -73,6 +78,7 @@ impl Draft {
             }
             self.editor = Editor::default();
             self.mode = None;
+            self.review_transfer = false;
             self.recalled = None;
         }
     }
@@ -152,6 +158,7 @@ impl App {
         self.clear_dialogue();
         self.nav.reset_conversation();
         self.composer.pending_proposal = None;
+        self.composer.reviewed_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
         if std::mem::take(&mut self.composer.locating)
@@ -160,6 +167,7 @@ impl App {
         {
             if current.editor.text.is_empty() {
                 current.editor = std::mem::take(&mut leaving.editor);
+                current.review_transfer = std::mem::take(&mut leaving.review_transfer);
                 current.mode = leaving.mode.take();
                 leaving.recalled = None;
             } else {
@@ -468,6 +476,7 @@ impl App {
                         }
                         Choice::Related(op, target) => return Some((op, target.to_string())),
                         Choice::Suggestion(value) => {
+                            self.composer.draft.review_transfer = true;
                             self.composer.draft.editor.insert(&value);
                         }
                         Choice::Mention(id) => {
@@ -670,7 +679,10 @@ impl App {
                 None if self.conference.is_some() => self.conference_paste(value),
                 None if self.tab == Tab::Work => self.work_paste(value),
                 None if self.tab == Tab::People => self.people_paste(value),
-                None if editing => self.composer.draft.editor.multiline(value),
+                None if editing => {
+                    self.composer.draft.review_transfer = true;
+                    self.composer.draft.editor.multiline(value);
+                }
                 _ => {}
             }
         }

@@ -21,6 +21,34 @@ impl App {
             }
             choices.push((label, composer::Choice::Related(Op::Proposal, value)));
         };
+        if current["status"] == "choose"
+            && current["instance"] == self.data["board"]["instance"]
+            && current["project"] == self.project
+            && current["draft_id"].is_string()
+            && current["revision"].is_u64()
+            && page["status"] != "drafts"
+        {
+            for (index, choice) in items(&current["choices"]).iter().enumerate() {
+                if let Some(reference) = choice["candidate_ref"].as_str().filter(|v| !v.is_empty())
+                {
+                    add(
+                        format!(
+                            "{} {} · {}",
+                            tr("Choose", "选择"),
+                            index + 1,
+                            view::visible(&choice_label(choice)).replace(['\n', '\r'], " ")
+                        ),
+                        json!({"step":"pick","candidate_ref":reference}),
+                    );
+                }
+            }
+        }
+        if self.proposal_active() && current["can_undo"] == true {
+            add(
+                tr("Undo last change", "撤回上一步").into(),
+                json!({"step":"undo"}),
+            );
+        }
         add(
             tr("Deferred drafts", "暂缓草案").into(),
             json!({"step":"list","offset":0}),
@@ -147,6 +175,45 @@ fn draft_menu_uses_visible_keys_and_revisions_even_for_identical_labels() {
     app.data["proposal"]["status"] = json!("done");
     app.data["local_answer"]["current"] = Value::Null;
     assert_eq!(picks(&app).len(), 2);
+    app.data["board"]["instance"] = json!("new");
+    assert!(picks(&app).is_empty());
+}
+
+#[test]
+fn draft_choices_use_scoped_candidate_references_and_keep_labels_for_display_only() {
+    let mut app = App {
+        project: "p".into(),
+        data: json!({"board":{"instance":"i"},"proposal":{"status":"choose","project":"p","instance":"i",
+        "draft_id":"d","revision":9,"choices":[
+        {"name":"same","id":"1","identity":"i1","candidate_ref":"person-a"},
+        {"name":"same","id":"2","identity":"i2","candidate_ref":"person-b"},
+        {"name":"alias","runtime":{"harness":"pi","source_ref":{"source_id":"s","revision":9}},"candidate_ref":"login"},
+        {"runtime":{"harness":"pi","model":"a/b"},"candidate_ref":"model"},
+        {"name":"stale"}]}}),
+        ..Default::default()
+    };
+    app.room.status = json!({"capabilities":["secretary.drafts.multiple.v1"]});
+    let picks = |app: &App| {
+        app.draft_choices()
+            .into_iter()
+            .filter_map(|(label, choice)| match choice {
+                composer::Choice::Related(Op::Proposal, req) if req["step"] == "pick" => {
+                    Some((label, req))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let menu = picks(&app);
+    assert_eq!(menu.len(), 4);
+    assert!(menu[0].0.contains("same #1") && menu[1].0.contains("same #2"));
+    assert!(menu[2].0.contains("s r9") && menu[3].0.contains("a/b"));
+    for ((_, request), reference) in menu.iter().zip(["person-a", "person-b", "login", "model"]) {
+        assert_eq!(
+            *request,
+            json!({"step":"pick","candidate_ref":reference,"project":"p","expected_instance":"i","draft_id":"d","revision":9})
+        );
+    }
     app.data["board"]["instance"] = json!("new");
     assert!(picks(&app).is_empty());
 }

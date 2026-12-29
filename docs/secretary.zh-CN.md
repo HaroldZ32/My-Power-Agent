@@ -131,6 +131,7 @@ mpa_project secretary '{"action":"intake","step":"list"}'
 在正常运行的按需工程中打开 `/staff`，选择人选或已有缺员申请。若已有增员草案，按 `Ctrl+K` 查看可用操作。
 
 - 选「暂缓当前草案」保存当前版本。选「暂缓草案」查看列表，再按 `Ctrl+K` 翻页或选「恢复」并核对编号和修订号。
+- 遇到同名人选、多个账号或型号时，按 `Ctrl+K` 选择具体候选，先核对编号、登录来源和配置版本。选择只更新草案。可用「撤回上一步」恢复最近一次修改。
 - 选「复核当前草案」查看人员负载、排队、策略、调度和模型配置的变化。要放弃该版本时选带编号和修订号的「取消草案」。
 - 按 `Ctrl+Y` 核对当前步骤，确认无误后按 `Y` 提交。创建身份和加入工程分别确认。按 Esc 退出核对。
 - 同一工程的其他终端可能已更新草案。遇到旧版本提示时重新读取，核对后再继续。
@@ -145,11 +146,11 @@ mpa_project secretary '{"action":"intake","step":"list"}'
 
 配置秘书模型并选择项目后，普通文字按回车会沿用当前许可，或让你选择保留原稿、仅本次允许解释、允许本会话解释。仅解释原话不会向模型发送项目共享历史。发送前检查文字中是否含有私人路径或其他敏感信息。可随时输入 `/local` 关闭后续调用。
 
-会话授权仅用于同一工程实例、策略版本和秘书模型配置，退出本次 `mpa` 后失效。模型输出须经核对才能用于办理。
+会话授权仅用于同一工程实例、策略版本和秘书模型配置，退出本次 `mpa` 后失效。粘贴、从历史取回和插入建议的草稿在外发前仍需核对。模型输出须经核对才能用于办理。
 
 模型等待超过 120 秒时，终端按原请求号查询回执。服务确认原调用仍在进行时继续等待，之后每 120 秒复查。若无法核实，先查原项目实例的原请求号。终端不会为了检查进度重复发送模型请求。
 
-本机管理端用 `POST /api/v1/secretary` 查询 `status`，检查 `capabilities` 中的 `secretary.drafts.v1`、`secretary.drafts.read.v1`、`secretary.drafts.preview.v1` 和 `secretary.drafts.apply.v1`。同一工程实例下，用户 0 的各个本机终端共用一份当前草案。使用 `action=draft`，始终提交 `project` 和 `expected_instance`。先用 `step=current` 查当前状态。初次 `edit` 传 `text` 和新 `request_id`，续办还需原 `draft_id` 和 `revision`。返回 `choose` 时补充选项，只有 `review` 能用 `step=apply` 加相同草案编号、修订、`review_id` 和新请求号提交。客户端不能传入 `plan`、授权或身份凭据。丢失回包时先用 `step=receipt` 和原请求号查回执。办理成功后返回的 `receipt_id` 就是这次 `apply` 的 `request_id`。旧记录只显示内部步骤编号时，仍需使用原草案提交请求号查回。服务拒绝同号异参、旧版本和已变更的任职。刷新后返回的 `changes` 逐项列出 `field`、`old`、`new`，涉及某人时还会附上 `agent`。配对端没有本机草案接口。
+本机管理端用 `POST /api/v1/secretary` 查询 `status`，检查 `capabilities` 中的 `secretary.drafts.controls.v2`、`secretary.drafts.v1`、`secretary.drafts.read.v1`、`secretary.drafts.preview.v1` 和 `secretary.drafts.apply.v1`。同一工程实例下，用户 0 的各个本机终端共用一份当前草案。使用 `action=draft`，始终提交 `project` 和 `expected_instance`。先用 `step=current` 查当前状态。初次 `edit` 传展示原文 `text`、结构化约束 `intent` 和新 `request_id`，续办还需原 `draft_id` 和 `revision`。只含原文的旧请求仅支持匹配已有回执。返回 `choose` 时用 `step=pick`、所选条目的 `candidate_ref` 和当前草案编号、修订、新请求号选择候选。过期时先取回当前草案。只有 `review` 能用 `step=apply` 加相同草案编号、修订、`review_id` 和新请求号提交。客户端不能传入 `plan`、授权或身份凭据。丢失回包时先用 `step=receipt` 和原请求号查回执。办理成功后返回的 `receipt_id` 就是这次 `apply` 的 `request_id`。旧记录只显示内部步骤编号时，仍需使用原草案提交请求号查回。服务拒绝同号异参、旧版本和已变更的任职。刷新后返回的 `changes` 逐项列出 `field`、`old`、`new`，涉及某人时还会附上 `agent`。配对端没有本机草案接口。
 
 若同时提供 `secretary.interpret.v1`，只有用户核准后才可以把原话作为 `step=interpret` 发送，附 `permit=utterance_only`、`expected_policy_version`，其余定位和请求号同 `edit`。服务先登记这一请求，再调用秘书。用 Esc 或 `step=interrupt` 加原请求号中断。掉线时使用 `step=recover_interpretation` 查询原稿对应的请求号。`unknown` 表示调用结果未知，同号重试只读取结果。中断、授权变更或其他窗口更新草案后，迟到的提取结果不会覆盖原稿。
 
