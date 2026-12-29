@@ -335,6 +335,70 @@ fn dependency(text: &str) -> bool {
     )
 }
 
+// A sequence within one team's work (for example "build, then test")
+// is not an instruction to wait for a different team. Look at the link
+// between the two clauses or an explicit reference to the preceding item.
+fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
+    let previous = intent::split_quoted_spans(previous).0.to_lowercase();
+    let before = find_non_overlapping(instruction, &project.to_lowercase(), &[], true)
+        .map_or(instruction, |(i, _)| &instruction[..i]);
+    if any(
+        instruction,
+        &[
+            "不用等",
+            "不必等",
+            "无需等",
+            "别等",
+            "不要等",
+            "不依赖",
+            "without waiting",
+            "do not wait",
+            "don't wait",
+            "independent of",
+        ],
+    ) {
+        return false;
+    }
+    any(
+        before,
+        &[
+            "验收后",
+            "通过后",
+            "完成后",
+            "做完后",
+            "做完再",
+            "然后",
+            "在此基础上",
+            "after acceptance",
+            "after approval",
+            "after the first",
+            "once complete",
+            "once accepted",
+            "then ",
+        ],
+    ) || (any(instruction, &["前一项", "上一项", "第一项"])
+        && any(instruction, &["后", "依赖", "等", "基于"]))
+        || any(
+            instruction,
+            &["after the first", "once the first", "after its acceptance"],
+        )
+        || [
+            "完成后",
+            "做完后",
+            "验收后",
+            "通过后",
+            "after approval",
+            "after acceptance",
+            "once accepted",
+            "once complete",
+            "然后",
+            "then",
+        ]
+        .iter()
+        .any(|ending| previous.ends_with(ending))
+        || (any(before, &["再给", "再让", "再请", "接下来"]) && any(&previous, &["先", "first "]))
+}
+
 fn reference(text: &str) -> bool {
     let s = text.trim_start();
     [
@@ -360,6 +424,57 @@ struct Named {
     project: String,
     uid: String,
     start: usize,
+}
+
+// A pair of explicit assignments can also be joined without punctuation.
+// Split only on an instruction to assign the later project. An incidental
+// reference or a quoted example must not create another dispatch slot.
+fn split_ordered_clause(original: &str, names: &mut [(usize, Named)]) {
+    let [(_, first), (_, next)] = names else {
+        return;
+    };
+    if first.start != next.start || first.uid == next.uid {
+        return;
+    }
+    let clause = original[first.start..]
+        .split(['，', ',', '；', ';', '。', '！', '!', '\n'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !intent::split_quoted_spans(&clause).1.is_empty() {
+        return;
+    }
+    let Some((_, left)) =
+        find_non_overlapping(&clause, &first.project.to_ascii_lowercase(), &[], true)
+    else {
+        return;
+    };
+    let Some((right, _)) =
+        find_non_overlapping(&clause, &next.project.to_ascii_lowercase(), &[], true)
+    else {
+        return;
+    };
+    let Some(link) = clause.get(left..right) else {
+        return;
+    };
+    let Some(start) = [
+        "再给",
+        "再让",
+        "再请",
+        "然后给",
+        "然后让",
+        "then assign ",
+        "then ask ",
+    ]
+    .iter()
+    .filter_map(|s| link.rfind(s))
+    .max() else {
+        return;
+    };
+    let (previous, instruction) = clause.split_at(left + start);
+    if between_projects(previous, instruction, &next.project) {
+        next.start += previous.len();
+    }
 }
 
 struct Listing<'a> {
@@ -520,7 +635,12 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 constraints["meeting_first"] = json!(true);
                 constraints["meeting_decision"] = json!(decision);
             }
-            if slot > 0 && linked {
+            let ordered = if n == 0 && index > 0 && named[index - 1].uid != current.uid {
+                between_projects(previous, &instruction, &current.project)
+            } else {
+                linked
+            };
+            if slot > 0 && ordered {
                 constraints["after"] = json!(slot - 1);
             }
             if count > 1 {
@@ -620,6 +740,7 @@ pub(super) fn identify(call: &Call<'_>, name: &str, uid: &str) -> Result<Vec<Fro
         }
     }
     named.sort_by_key(|(order, n)| (n.start, *order));
+    split_ordered_clause(original, &mut named);
     // Two project names in one undivided clause are not evidence of two
     // deliveries by themselves. Pick only the resolved reference.
     if !distributive

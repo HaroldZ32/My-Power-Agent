@@ -496,7 +496,7 @@ impl Board {
     pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
         let mut board = Self::load(db, p)?;
         if board.orders.is_empty() && !board.enabled {
-            return Ok(());
+            return personal::dependencies::changed(db, &p.name);
         }
         if matches!(p.status.as_str(), "aborted" | "deleted") {
             delivery::invalidate(db, p, None)?;
@@ -534,7 +534,7 @@ impl Board {
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
-        Ok(())
+        personal::dependencies::changed(db, project)
     }
 
     fn index(&self, id: &str) -> Result<usize> {

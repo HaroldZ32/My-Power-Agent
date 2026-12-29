@@ -304,6 +304,26 @@ mod tests {
     }
 
     #[test]
+    fn v10_cross_project_wait_distinguishes_acceptance_from_a_project_pause() {
+        let mut app = chat();
+        app.personal.turns = vec![
+            json!({"seq":1,"request_id":"wait","status":"done","text":"export first",
+            "dispatch_wait":[{"item":2,"project":"omega","predecessor":"delta","order":"WO-12"}]}),
+        ];
+        let waiting = screen(&mut app, 116, 24);
+        for value in ["delta", "omega", "WO-12", tr("must accept", "需先由你验收")] {
+            assert!(waiting.contains(value), "{waiting}");
+        }
+        app.personal.turns[0]["dispatch_wait"][0]["accepted"] = json!(true);
+        let stopped = screen(&mut app, 116, 24);
+        assert!(
+            stopped.contains(tr("Resume the paused project", "请恢复暂停的工程")),
+            "{stopped}"
+        );
+        assert!(!stopped.contains(tr("must accept", "需先由你验收")));
+    }
+
+    #[test]
     fn f3_fold_menu_keeps_logs_receipts_and_replies_independent() {
         let mut app = chat();
         app.personal.turns = vec![json!({"seq":1,"request_id":"a","text":"query",

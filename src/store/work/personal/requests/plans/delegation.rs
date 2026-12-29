@@ -59,6 +59,7 @@ fn frozen(call: &Call<'_>, name: &str, uid: &str) -> Result<(String, Vec<FrozenI
         let mut list = dispatch::items(call.db, &id)?;
         if list.is_empty() {
             list = items::identify(call, name, uid)?;
+            dependencies::pin(call.db, call.turn, &mut list)?;
             for i in &list {
                 Item {
                     uid: &i.uid,
@@ -230,6 +231,9 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
     let brief = project_brief(call, selected, name)?;
     let mut binding = json!({"source":origin,"slot":selected.slot});
     if let Some(prev) = selected.constraints["after"].as_u64() {
+        if dependencies::blocked(call.turn, selected.slot) {
+            return Ok(Preview::Unavailable("dispatch_dependency_pending"));
+        }
         let dependency = list
             .get(prev as usize)
             .filter(|item| item.slot == prev && prev < selected.slot)
@@ -250,13 +254,29 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
         if uid == dependency.uid {
             binding["depends_on"] = json!([goal]);
         } else {
+            // A wake only grants another turn. Recheck the original attempt
+            // and its published receipt before each consultation or write.
+            if !confirmed_dependency(call.db, call.turn, item)? {
+                return Ok(Preview::Unavailable("unconfirmed_dispatch_receipt"));
+            }
             let project = field(&order, "project")?;
             lookup::project_ref(call.db, project, &dependency.uid)?;
             let p = Store::query_project(call.db, project)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
             let b = Board::load(call.db, &p)?;
-            if b.orders[b.index(goal)?].state != "ACCEPTED" {
+            let upstream = &b.orders[b.index(goal)?];
+            if upstream.state != "ACCEPTED"
+                || upstream.parent.is_some()
+                || upstream.merged_into.is_some()
+                || upstream.reconciliation.is_some()
+                || p.status != "active"
+                || b.dispatch.paused()
+                || !dependencies::active(call.db, uid)?
+            {
                 return Ok(Preview::Unavailable("dispatch_dependency_pending"));
+            }
+            if !dependencies::authorized(call.db, call.turn, selected)? {
+                return Ok(Preview::Unavailable("manager_context_changed"));
             }
         }
     }
@@ -316,6 +336,36 @@ fn completed(db: &Connection, item: Item<'_>) -> Result<Option<Value>> {
         return conflict("unconfirmed_dispatch_receipt");
     }
     Ok(Some(request))
+}
+
+pub(in crate::store::work::personal) fn confirmed_dependency(
+    db: &Connection,
+    turn: &Value,
+    item: Item<'_>,
+) -> Result<bool> {
+    let request = match completed(db, item) {
+        Ok(Some(r)) => r,
+        Err(e @ Error::Storage(_)) => return Err(e),
+        _ => return Ok(false),
+    };
+    if request["turn"] != turn["request_id"]
+        || request["session"] != turn["session"]
+        || request["requester"]["identity"] != turn["to"]["identity"]
+        || request["receipt"]["reconcile_required"] == true
+    {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM order_dispatch
+          WHERE uid=? AND source=? AND slot=? AND order_id=? AND intent!='reconcile')",
+        params![
+            item.uid,
+            item.source,
+            item.slot as i64,
+            field(&request["receipt"]["result"], "goal")?
+        ],
+        |r| r.get(0),
+    )?)
 }
 
 fn replay_receipt(old: &Value, args: &Value) -> Value {

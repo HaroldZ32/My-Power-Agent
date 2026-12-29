@@ -526,6 +526,36 @@ impl App {
                         .message(format!("#{seq} {role} {}", i + 1)),
                     );
                 }
+                for held in items(&turn["dispatch_blocked"]) {
+                    let project = visible(text(&held["project"]));
+                    let reason = matter_progress::reason(text(&held["reason"]));
+                    sections.push(Section::new(
+                        format!("{id}/blocked/{}", held["item"]),
+                        format!("{project} · {reason}"),
+                        accent,
+                    ));
+                }
+                for wait in items(&turn["dispatch_wait"]) {
+                    let project = visible(text(&wait["project"]));
+                    let previous = visible(text(&wait["predecessor"]));
+                    let order = visible(text(&wait["order"]));
+                    let detail = if wait["accepted"] == true {
+                        crate::language::msg!(
+                            "{project} · You accepted {previous} {order}. Resume the paused project to continue.",
+                            "{project} · 你已验收 {previous} 的 {order}。请恢复暂停的工程以继续派发。"
+                        )
+                    } else {
+                        crate::language::msg!(
+                            "{project} · Pending dispatch. You must accept {previous} {order} first.",
+                            "{project} · 待派发。需先由你验收 {previous} 的 {order}。"
+                        )
+                    };
+                    sections.push(Section::new(
+                        format!("{id}/dependency/{}", wait["item"]),
+                        detail,
+                        accent,
+                    ));
+                }
                 let label =
                     matter_progress::label(turn, active == Some(id), self.personal.secretary());
                 sections.push(Section::new(format!("{id}/status"), label, accent.bold()));

@@ -429,6 +429,9 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
                 report(db, key, e.code())?;
                 continue;
             }
+            if !dependencies::ready(db, &t)? {
+                continue;
+            }
             json!({"turn":key})
         } else if matches!(wake, "manager" | "manager_service" | "plan") && t["status"] == "waiting"
         {

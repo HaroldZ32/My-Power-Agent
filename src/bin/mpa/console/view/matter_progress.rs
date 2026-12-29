@@ -247,6 +247,18 @@ pub(super) fn reason(code: &str) -> &str {
             "Check the manager's original request. No repeat consultation.",
             "待核对 · 总经理答复未知，请核对原委托。未再次咨询。",
         ),
+        "dispatch_dependency_unknown" => tr(
+            "Check the prerequisite's original receipt. The dependent item remains on hold.",
+            "待核对前项派发回执。依赖它的交办项仍暂缓派发。",
+        ),
+        "dispatch_dependency_cancelled" => tr(
+            "The prerequisite order was cancelled. The dependent item was not dispatched.",
+            "前项工单已取消，依赖它的交办项未派发。",
+        ),
+        "manager_context_changed" => tr(
+            "The assignment changed. Check the current dispatcher and project lead.",
+            "任职已变化，请核对当前调度人和工程负责人。",
+        ),
         "stale_project_instance" | "inactive_project" => tr(
             "Project changed or inactive. Check the project before proceeding.",
             "工程已替换或停用，请核对当前工程。",
