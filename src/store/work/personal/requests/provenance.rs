@@ -139,13 +139,68 @@ pub(in crate::store::work::personal) fn inherit(db: &Connection, turn: &mut Valu
     Ok(())
 }
 
-pub(super) fn check_review(turn: &Value, request: &Value, decision: &Value) -> Result<()> {
-    if turn["review_required"] == true
-        && (decision["decision"] != "approve"
-            || request["envelope"]["review"] != "before_dispatch"
-            || request["envelope"]["review_sources"] != turn["review_sources"])
+/// A sibling can read a report while a plan is awaiting a decision. Only
+/// disclosures made *after* this exact plan was recorded can be outside the
+/// frozen envelope. Never remove those disclosures from the parent turn.
+pub(super) fn check_review(
+    db: &Connection,
+    turn: &Value,
+    request: &Value,
+    decision: &Value,
+) -> Result<()> {
+    let saved = &request["envelope"];
+    if turn["review_required"] != true {
+        return if saved["review"] == "before_dispatch" {
+            conflict("review_required")
+        } else {
+            Ok(())
+        };
+    }
+    if decision["decision"] != "approve" {
+        return conflict("review_required");
+    }
+    let Some(current) = turn["review_sources"].as_array().filter(|v| !v.is_empty()) else {
+        return conflict("review_required");
+    };
+    let prior = match saved["review_sources"].as_array() {
+        Some(v) if saved["review"] == "before_dispatch" && !v.is_empty() => v.as_slice(),
+        None if saved.get("review_sources").is_none() && saved.get("review").is_none() => &[],
+        _ => return conflict("review_required"),
+    };
+    if !current.starts_with(prior) {
+        return conflict("review_required");
+    }
+    if current.len() == prior.len() {
+        return Ok(());
+    }
+    if turn["dispatch_protocol"] != 2
+        || saved["identity"] != turn["to"]["identity"]
+        || saved["session"] != turn["session"]
+        || saved["source_turn"] != turn["request_id"]
     {
         return conflict("review_required");
+    }
+    let mut later=db.prepare("SELECT EXISTS(
+        SELECT 1 FROM chat_calls plan JOIN chat_calls body ON body.session=plan.session AND body.seq>plan.seq
+        JOIN personal_turns t ON t.request_id=body.turn AND t.body->>'session'=body.session
+        WHERE plan.id=? AND plan.turn=? AND plan.session=? AND body.id=?
+        AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)")?;
+    for source in &current[prior.len()..] {
+        if source["audience"] != saved["identity"]
+            || !later.query_row(
+                params![
+                    field(request, "call_id")?,
+                    field(turn, "request_id")?,
+                    field(turn, "session")?,
+                    field(source, "call_id")?,
+                    field(&turn["to"], "identity")?,
+                    items::parent(turn)?
+                ],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return conflict("review_required");
+        }
     }
     Ok(())
 }

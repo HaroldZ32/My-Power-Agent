@@ -212,3 +212,78 @@ fn disclosure_v2_permission_does_not_include_legacy_queue_titles() {
     assert!(data["orders"][0]["title"].is_null());
     assert!(receipt(&s.db, "queue-only").unwrap()["review_required"].is_null());
 }
+
+#[test]
+fn disclosure_frozen_plan_survives_a_later_sibling_read_before_or_after_approval() {
+    for approved in [false, true] {
+        let mut s = store();
+        let order = dispatch(&mut s, 1).pop().unwrap();
+        change(&mut s, |b| submit(&mut b.orders[0], "v1")).unwrap();
+        consume(&mut s, false).unwrap();
+        let report = reports(&s).pop().unwrap();
+        let parent = open(&s, "pending-review");
+        s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2) WHERE request_id='pending-review'",[]).unwrap();
+        let q = s
+            .secretary(&json!({"action":"personal.tool","tool":"chat_question",
+            "request_id":parent["request_id"],"actor":parent["to"]["id"],"attempt":1,
+            "args":{"question":mint_random_hex(8).unwrap(),"choices":["A","B"]}}))
+            .unwrap()
+            .value;
+        let source = lookup(
+            &mut s,
+            &parent,
+            json!({"project":"delta","view":"reports","report_ref":report["request_id"]}),
+        )
+        .unwrap();
+        let plan=s.secretary(&json!({"action":"personal.tool","tool":"chat_goal",
+            "request_id":parent["request_id"],"actor":parent["to"]["id"],"attempt":1,
+            "args":{"action":"rework","project":"delta","goal":order,"note":mint_random_hex(8).unwrap()}})).unwrap().value;
+        let id = field(&plan, "request").unwrap();
+        finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":parent["request_id"],"attempt":1}),
+        )
+        .unwrap();
+        let frozen = requests::get(&s.db, id).unwrap();
+        assert_eq!(
+            frozen["envelope"]["review_sources"][0]["call_id"],
+            source["call_id"]
+        );
+        let decision = json!({"action":"personal.decide","id":id,"revision":frozen["revision"],
+            "decision":"approve","review_id":frozen["review_id"]});
+        if approved {
+            s.secretary(&decision).unwrap();
+        }
+        let resume = s
+            .secretary(&json!({"action":"personal.decide","decision":"answer",
+            "id":q["request"],"revision":q["revision"],"choices":[1]}))
+            .unwrap()
+            .value;
+        let child = launch(&s.db, field(&resume, "resume_id").unwrap()).unwrap();
+        let detail = lookup(
+            &mut s,
+            &child,
+            json!({"project":"delta","view":"progress","order_id":order}),
+        )
+        .unwrap();
+        let current = receipt(&s.db, "pending-review").unwrap();
+        assert_eq!(current["review_sources"][1]["call_id"], detail["call_id"]);
+        if !approved {
+            let mut stale = decision.clone();
+            stale["review_id"] = json!("other");
+            assert!(s.secretary(&stale).is_err());
+            s.secretary(&decision).unwrap();
+        }
+        let req = json!({"action":"personal.perform","id":id});
+        let done = s.secretary(&req).unwrap().value;
+        assert_eq!(done["state"], "done", "{done}");
+        let b = board(&s.db);
+        assert_ne!(b.orders[0].state, "SUBMITTED");
+        s.secretary(&req).unwrap();
+        assert_eq!(board(&s.db).version, b.version);
+        assert_eq!(
+            receipt(&s.db, "pending-review").unwrap()["review_sources"],
+            current["review_sources"]
+        );
+    }
+}

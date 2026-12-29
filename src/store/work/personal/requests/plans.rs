@@ -1858,7 +1858,7 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     {
         return conflict("stale_review");
     }
-    provenance::check_review(&turn, r, req)?;
+    provenance::check_review(db, &turn, r, req)?;
     if let Some(out) = inquiry::invalidate(db, r)? {
         return Ok(out);
     }
@@ -3058,7 +3058,7 @@ pub(in crate::store::work) fn perform(
         return conflict("inactive_plan");
     }
     let mut turn = receipt(tx, field(&r, "turn")?)?;
-    provenance::check_review(&turn, &r, &r["decision"])?;
+    provenance::check_review(tx, &turn, &r, &r["decision"])?;
     if turn["reply_protocol"] != 1 {
         return conflict("review_required_after_upgrade");
     }
@@ -3243,7 +3243,18 @@ pub(in crate::store::work) fn perform(
         }
         _ => return conflict("plan_conditions_changed"),
     };
-    let fresh_envelope = plan_envelope(&call, &effect);
+    let mut fresh_envelope = plan_envelope(&call, &effect);
+    // check_review authenticated the disclosure prefix. Re-validate every
+    // other field and the actual effect against the current project.
+    if turn["dispatch_protocol"] == 2 && effect == r["effect"] && turn["review_required"] == true {
+        for key in ["review", "review_sources"] {
+            if let Some(value) = r["envelope"].get(key) {
+                fresh_envelope[key] = value.clone();
+            } else if let Some(obj) = fresh_envelope.as_object_mut() {
+                obj.remove(key);
+            }
+        }
+    }
     let envelope_changed = r["envelope"].is_object() && fresh_envelope != r["envelope"];
     if manager::gate(&r["effect"]) {
         if effect != r["effect"] || envelope_changed {
