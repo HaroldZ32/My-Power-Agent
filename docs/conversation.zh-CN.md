@@ -165,7 +165,7 @@ mpa_project conversation '{"action":"pair","project":"app","label":"phone","perm
  "permissions":["cancel","chat","confirm","read","track"],"delivery_confirmation":false}
 ```
 
-按能力与动作权限的交集显示控件。项目操作入口需要 `conversation.actions.v2`。网页在「办理项目操作」中选择动作，终端在已选项目用 `/actions` 打开表单。操作和聊天分别填写。旧版服务没有声明能力时保留草稿，不把草稿改写成口令。跟踪、会议、交付各用其专有权限及独立请求。管理端还会报告 `director.proposals`。旧版提案使用独立的 [director 端点和令牌](workflows.md#秘书总经理和设备)，在网页选择「旧版提案」。两种令牌不互通。未声明交付确认能力时，不能用普通确认办理对外操作。
+按能力与动作权限的交集显示控件。项目操作入口需要 `conversation.actions.v2`。网页在「办理项目操作」中选择动作，终端在已选项目用 `/actions` 打开表单。操作和聊天分别填写。旧版服务没有声明能力时保留草稿，不把草稿改写成口令。跟踪、会议、交付各用其专有权限及独立请求。管理端还会报告 `director.proposals`。[总经理接口](workflows.md#秘书总经理和设备)使用独立的令牌。网页端仅显示当前会话已获准的操作。未声明交付确认能力时，不能用普通确认办理对外操作。
 
 | 权限 | 请求及边界 |
 |---|---|
