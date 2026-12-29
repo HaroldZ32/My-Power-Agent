@@ -57,7 +57,6 @@ struct Scope {
     version: Value,
     context: Arc<Value>,
     delegation: Option<String>,
-    interpretation: Option<Value>,
     stop: tokio::sync::watch::Sender<Option<&'static str>>,
     progress: Arc<Mutex<progress::Progress>>,
 }
@@ -128,7 +127,6 @@ impl Services {
                 version: Value::Null,
                 context: Arc::new(json!({"run":run})),
                 delegation: None,
-                interpretation: None,
                 stop: tokio::sync::watch::channel(None).0,
                 progress: Default::default(),
             },
@@ -181,21 +179,6 @@ impl Services {
         if let Ok(mut sessions) = self.0.lock() {
             sessions.retain(|_, s| {
                 if s.context["personal_turn"] == id {
-                    s.stop.send_replace(Some("service_interrupted"));
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-    }
-    pub(super) fn interrupt_interpretation(&self, input: &Value) {
-        if let Ok(mut sessions) = self.0.lock() {
-            sessions.retain(|_, s| {
-                if s.interpretation.as_ref().is_some_and(|v| {
-                    v["expected_instance"] == input["expected_instance"]
-                        && v["request_id"] == input["request_id"]
-                }) {
                     s.stop.send_replace(Some("service_interrupted"));
                     false
                 } else {
@@ -637,7 +620,7 @@ impl ControlPlaneHandle {
         context: Value,
         delegation: Option<String>,
     ) -> Result<String, ControlError> {
-        self.guarded_turn(role, status, context, delegation, None, None)
+        self.guarded_turn(role, status, context, delegation, None)
             .await
     }
 
@@ -647,7 +630,6 @@ impl ControlPlaneHandle {
         status: &Value,
         context: Value,
         delegation: Option<String>,
-        interpretation: Option<Value>,
         assistant: Option<ProjectScope>,
     ) -> Result<String, ControlError> {
         let name = role.as_str();
@@ -847,7 +829,6 @@ impl ControlPlaneHandle {
                     version: status["version"].clone(),
                     context: Arc::new(context),
                     delegation,
-                    interpretation: interpretation.clone(),
                     stop,
                     progress: Default::default(),
                 },
@@ -891,14 +872,6 @@ impl ControlPlaneHandle {
             if let Some(context) = staffing {
                 self.secretary_store(json!({"action":"staffing_check","context":context,"installed":Self::installed_harnesses()}))
                     .await?;
-            }
-            if let Some(input) = interpretation {
-                let check = self
-                    .secretary_store(json!({"action":"staffing","input":input,"phase":"check"}))
-                    .await?;
-                if check["allowed"] != true {
-                    return Err(invalid("stale_or_cancelled_interpretation"));
-                }
             }
             // Initialization can outlive a grant. Recheck the original policy
             // version and expiry, then match the holder's identity and term

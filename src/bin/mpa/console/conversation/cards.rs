@@ -138,12 +138,10 @@ impl App {
         if self.pending_dialogue().is_some() {
             return self.dialogue_turn(client, value, terminal).await;
         }
-        // Free text is never projected into an operation. Existing
-        // project dialogue requires its own independent consent.
-        if self.dialogue_permitted() && !self.composer.draft.review_transfer {
-            return self.dialogue_turn(client, value, terminal).await;
-        }
-        self.offer_interpretation(client, &value).await
+        // A new project draft stays local. The assistant starts with a
+        // separate empty editor after the operator selects what to share.
+        self.project_draft_options();
+        Ok(())
     }
 
     pub(in crate::console) async fn availability(&mut self, client: &AdminClient) -> Result<()> {

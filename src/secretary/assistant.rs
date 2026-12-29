@@ -179,7 +179,6 @@ impl ControlPlaneHandle {
                 &status,
                 prompt,
                 None,
-                None,
                 Some(scope.clone()),
             )
             .await?;
