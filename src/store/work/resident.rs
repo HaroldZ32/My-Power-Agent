@@ -251,12 +251,13 @@ pub(super) fn scope(db: &Connection, project: &str, agent: &str) -> Result<Value
         )
         .optional()?;
     let Some((run, id)) = attempt else {
-        // A closed assignment must not turn its long-lived transport into
-        // an unrestricted project writer. Preserve the legacy independent
-        // Git path only for a member with no scoped work in this instance.
+        // The hub is shared by the whole instance. An unassigned peer must
+        // not publish around another member's ceiling, even before the first
+        // claim or after a reassignment. Keep independent Git for projects
+        // without issued work. A dispatch-bound draft has a ceiling too.
         if b.orders
             .iter()
-            .any(|o| o.owner == agent && o.state != "DRAFT")
+            .any(|o| o.state != "DRAFT" || o.dispatch_scope.is_some())
             || db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM order_attempts
                 WHERE uid=? AND owner=? AND identity=? AND run GLOB 'resident-*')",
