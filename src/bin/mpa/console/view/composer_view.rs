@@ -473,7 +473,8 @@ impl App {
                         "goal_plan" => tr("Assignment plan", "交办方案"),
                         _ => requests::topic(text(&source["view"])),
                     };
-                    let context = format!("{} {}", visible(text(&source["project"])), visible(topic));
+                    let context =
+                        format!("{} {}", visible(text(&source["project"])), visible(topic));
                     let context = context.trim();
                     let separator = if context.is_empty() { "" } else { " · " };
                     logs.push(format!(
