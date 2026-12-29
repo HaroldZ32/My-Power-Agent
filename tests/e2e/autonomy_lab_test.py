@@ -12,7 +12,7 @@ import time
 import unittest
 
 from autonomy_lab import Gate, HostTrace, abort_write
-from autonomy_matrix import main, metrics
+from autonomy_matrix import COUNTS, main, metrics
 from harness_profiles import endpoint
 
 
@@ -100,6 +100,25 @@ class AutonomyFixtures(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 main(args)
             self.assertEqual((dest / "V28.json").read_text(), report)
+
+    def test_appointments_and_denials_do_not_count_as_new_approvals(self):
+        counted = metrics(dict(approvals=4, reviewed_joins=1, declined_needs=2, mandates=1))
+        self.assertEqual(counted["approvals"], 4)
+        self.assertIsNone(counted["denials"])
+        refused = metrics(dict(approvals=0, denials=4))
+        self.assertEqual(refused["denials"], 4)
+        self.assertEqual(refused["approvals"], 0)
+        with self.assertRaises(ValueError):
+            metrics(dict(reviewed_joins="member"))
+
+    def test_host_observations_exclude_unmeasured_personnel_details(self):
+        sample = metrics(dict(user_actions=2, model_requests=4, dispatches=1,
+                              approvals=0, roots=1, runs=1, notifications=1))
+        totals = {key: 0 for key in COUNTS}
+        for key in COUNTS:
+            totals[key] += sample[key]
+        self.assertEqual(totals["model_requests"], 4)
+        self.assertIsNone(metrics(totals)["reviewed_joins"])
 
     def test_failed_runs_and_untrusted_metrics(self):
         for malformed in ({"roots": -1}, {"runs": False}, {"token": "leak"}, {"intervals": [[2, 1]]}):
