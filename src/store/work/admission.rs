@@ -72,7 +72,12 @@ impl Gate {
         // authorization. Re-evaluate it on every board load, including
         // recovery, without needing the device token or a model session.
         if !b.orders.is_empty() && database::has_table(db, "dispatch_call_items")? {
-            gate.refresh_api(db, project, &uid, project_execution(db, project, b)?)?;
+            gate.blocked_api = secretary::api_dispatch::blocked_orders(
+                db,
+                project,
+                &uid,
+                project_execution(db, project, b)?,
+            )?;
         }
         if b.orders
             .iter()
@@ -81,39 +86,6 @@ impl Gate {
             gate.legacy(db, project, &uid, b)?;
         }
         Ok(gate)
-    }
-
-    fn refresh_api(
-        &mut self,
-        db: &Connection,
-        project: &str,
-        uid: &str,
-        authorized: bool,
-    ) -> Result<()> {
-        let mut stmt=db.prepare_cached(
-                "SELECT d.order_id FROM order_dispatch d
-                 JOIN dispatch_call_items m ON m.source_id=d.source AND m.item=d.slot+1 AND m.op_kind='root'
-                 JOIN secretary_requests a ON a.op=m.api_ref
-                 WHERE d.uid=?1 AND NOT (
-                    ?2 AND d.constraints_json->>'dispatch_protocol' IS 2
-                    AND d.constraints_json->>'project' IS ?3
-                    AND a.input->>'expected_instance' IS ?1
-                    AND (a.input->>'_device' IS NULL OR EXISTS(
-                        SELECT 1 FROM conversation_devices c WHERE c.id=a.input->>'_device'
-                          AND c.uid=?1 AND c.expires_ms>?4
-                          AND EXISTS(SELECT 1 FROM json_each(c.permissions) WHERE value='read')
-                          AND EXISTS(SELECT 1 FROM json_each(c.permissions) WHERE value='create')))
-                    AND EXISTS(SELECT 1 FROM secretary_service v
-                      WHERE v.slot=1 AND v.version=a.input->>'expected_policy_version'
-                        AND v.version=d.constraints_json->>'policy_version'
-                        AND EXISTS (SELECT 1 FROM json_each(v.bindings,'$.instances') WHERE key=?3 AND value=?1)
-                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.roots') g
-                            JOIN projects p ON p.name=g.key AND p.location=g.value WHERE g.key=?3)
-                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.allow') WHERE value='create')))")?;
-        self.blocked_api = stmt
-            .query_map(params![uid, authorized, project, now_ms()], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(())
     }
 
     // No legacy decision is inferred from the factory default. A matching
@@ -195,7 +167,8 @@ impl Gate {
                 if !self.blocked_api.is_empty() && !self.paused {
                     // The resume was authorized locally. Refresh before
                     // computing durable notices in this same transaction.
-                    self.refresh_api(db, project, &uid, true)?;
+                    self.blocked_api =
+                        secretary::api_dispatch::blocked_orders(db, project, &uid, true)?;
                 }
             }
             self.stop_changed = false;
