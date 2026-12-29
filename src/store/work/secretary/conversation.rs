@@ -295,6 +295,10 @@ fn request_key(device: Option<&Device>, id: &str) -> String {
     }
 }
 
+pub(super) fn local_legacy_receipt(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+    legacy_receipt(tx, req.clone(), None)
+}
+
 /// Older clients may still be waiting for the acknowledgment of a send.
 /// A receipt lookup must never reactivate its saved steps or a hosted turn.
 fn legacy_receipt(
@@ -437,6 +441,12 @@ impl Store {
                 return Ok(out);
             }
             Some("send" | "preview") => return legacy_receipt(&tx, req, device.as_ref()),
+            // Newly delegated local work must only be confirmed or advanced
+            // on its original control plane, even when a device can view it.
+            Some("confirm" | "advance") if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM secretary_requests WHERE op=? AND input->>'action'='delegate')",
+                [field(&req,"operation_id")?], |r|r.get::<_,bool>(0),
+            )? => return deny(),
             Some("progress" | "private") => {
                 if device.is_some() {
                     return deny();
@@ -473,7 +483,6 @@ impl Store {
                 return conflict("secretary_project_changed");
             }
         }
-        let client_key = req["request_id"].as_str().map(str::to_owned);
         if let Some(d) = &device {
             d.authorize(&tx, &mut req)?;
         }
@@ -706,11 +715,7 @@ impl Store {
             }
             "chat" | "confirm" | "advance" | "matters" | "track" | "revise" | "cancel"
             | "finish" | "subscribe" | "subscriptions" | "context" => {
-                let origin = device
-                    .as_ref()
-                    .zip(client_key.as_deref())
-                    .map(|(d, key)| (d.id.as_str(), key));
-                Self::secretary_tx_from(&tx, &req, origin)?
+                Self::secretary_tx(&tx, &req)?
             }
             _ => return invalid("invalid_conversation_request"),
         };

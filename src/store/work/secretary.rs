@@ -1,10 +1,11 @@
 //! Persist and authorize each delegation on the mailbox actor. Only the
 //! filesystem import runs outside the transaction, with its own durable ID.
 use super::*;
-use crate::secretary::{intent, Policy};
+use crate::secretary::Policy;
 use rusqlite::Transaction;
 mod continuity;
 mod delegation;
+mod local;
 mod routing;
 pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
@@ -154,7 +155,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","personal.chat.v1","personal.contacts.v1","direct.reply_scope.v1","personal.reply.v1","personal.requests.v1","personal.evidence.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.drafts.multiple.v1","secretary.drafts.controls.v2","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","secretary.delegate.v1","personal.chat.v1","personal.contacts.v1","direct.reply_scope.v1","personal.reply.v1","personal.requests.v1","personal.evidence.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.drafts.multiple.v1","secretary.drafts.controls.v2","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -360,222 +361,6 @@ impl Service {
             }
         }
         Ok(())
-    }
-
-    fn prepare(&self, tx: &Transaction<'_>, input: &Value) -> Result<Value> {
-        let request_id = field(input, "request_id")?;
-        validate_request_id(request_id)?;
-        field(input, "text")?;
-        if let Some((saved, mut plan)) = lookup(tx, request_id)? {
-            if input["action"] == "preview" {
-                return conflict("request_id_conflict");
-            }
-            check_request_match(&saved, input)?;
-            if plan["status"] == "waiting"
-                && plan["reason"] != "manager_service"
-                && plan["reason"] != "manager_reply_unknown"
-            {
-                self.authorize(&plan)?;
-                plan["status"] = json!("running");
-                plan.as_object_mut().unwrap().remove("reason");
-                plan.as_object_mut().unwrap().remove("summary");
-                save_plan(tx, &plan)?;
-            }
-            return Ok(plan);
-        }
-        let mut names: BTreeSet<_> = self.policy.roots.keys().cloned().collect();
-        names.extend(Store::query_all_projects(tx)?.into_iter().map(|p| p.name));
-        let intent = intent::parse(input, &names);
-        let mut operation = intent.operation;
-        let Some(project) = intent.project else {
-            return Ok(json!({"status":"clarify","choices":names,"summary":"请指定一个项目。"}));
-        };
-        if intent.invalid_follow_up {
-            return Ok(
-                json!({"status":"clarify","project":project,"summary":"请核对后续要求。可登记验收后的源码包、向指定分支提 PR 和明早汇报进度。合并或发布需另行决定。"}),
-            );
-        }
-        let action = operation["action"].as_str().unwrap_or_default().to_owned();
-        if action.is_empty() {
-            return Ok(
-                json!({"status":"clarify","reason":"not_understood","project":project,"summary":"请说明要查询的进度或要交办的具体目标。授权、删除、提案审批和外部写入需要用户另行决定。"}),
-            );
-        }
-        let mut pending = Vec::new();
-        let mut push = |mut operation: Value| -> Result<()> {
-            operation["idempotency_key"] = json!(mint_random_hex(16)?);
-            pending.push(operation);
-            Ok(())
-        };
-        let mut uid = Value::Null;
-        let mut expected = 0;
-        let mut needs_team = true;
-        let existing = Store::query_project(tx, &project)?;
-        if intent
-            .follow_up
-            .as_ref()
-            .is_some_and(|f| !f.deliveries.is_empty())
-            && !existing.as_ref().map_or_else(
-                || self.policy.snapshots.contains_key(&project),
-                |p| p.snapshot_id.is_some(),
-            )
-        {
-            return Ok(
-                json!({"status":"clarify","project":project,"summary":"验收后交付需要快照项目。请先核对目录或提交的快照预览。"}),
-            );
-        }
-        if let Some(p) = existing {
-            uid = json!(knowledge::uid(tx, &project)?);
-            let b = Board::load(tx, &p)?;
-            expected = b.version;
-            if action == "query" {
-                if input["action"] == "preview" {
-                    return cards::progress(
-                        tx,
-                        &project,
-                        operation["target"].as_str().unwrap_or(""),
-                    );
-                }
-                let active = b
-                    .orders
-                    .iter()
-                    .filter(|o| !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED"))
-                    .count();
-                let board = b.shared_view(tx, &p)?;
-                return Ok(
-                    json!({"status":"done","project":project,"instance":uid,"board":board,
-                    "summary":format!("{project} 共 {} 张工单，{active} 张尚未结束。",b.orders.len())}),
-                );
-            }
-            if p.status != "active" {
-                return conflict("project_not_active");
-            }
-            needs_team = b.leader.is_none();
-            if needs_team && intent.takeover && !b.seats.is_empty() {
-                return conflict("existing_team_needs_review");
-            }
-            if matches!(action.as_str(), "move" | "answer" | "rework") {
-                let target = operation["target"].as_str().unwrap_or("");
-                let mut choices: Vec<_> = b
-                    .orders
-                    .iter()
-                    .filter(|o| {
-                        let eligible = match action.as_str() {
-                            "answer" => o.state == "WAITING",
-                            "rework" => o.state == "SUBMITTED",
-                            _ => o.state == "READY",
-                        };
-                        eligible && (target.is_empty() || o.id == target || o.outcome == target)
-                    })
-                    .map(|o| json!({"id":o.id,"outcome":o.outcome,"version":o.version}))
-                    .collect();
-                if action == "answer" && !b.enabled {
-                    choices.extend(
-                        Store::query_questions(tx, &project, Some("pending"))?
-                            .into_iter()
-                            .filter(|q| {
-                                q.kind != "alert"
-                                    && (target.is_empty() || q.id == target || q.prompt == target)
-                            })
-                            .map(|q| json!({"question_id":q.id,"outcome":q.prompt})),
-                    );
-                }
-                if choices.len() != 1 {
-                    return Ok(
-                        json!({"project":project,"instance":uid,"status":"clarify","choices":choices,
-                        "summary":"请指定一张符合条件的工单。"}),
-                    );
-                }
-                if choices[0]["question_id"].is_string() {
-                    operation["question_id"] = choices[0]["question_id"].clone();
-                } else {
-                    operation["id"] = choices[0]["id"].clone();
-                    operation["order_version"] = choices[0]["version"].clone();
-                }
-                operation.as_object_mut().unwrap().remove("target");
-            }
-        } else if intent.takeover {
-            push(json!({"action":"import"}))?;
-        } else {
-            return Ok(
-                json!({"status":"clarify","project":project,"summary":"项目尚未接入，请确认来源。"}),
-            );
-        }
-        if needs_team && intent.takeover {
-            if self.policy.team.is_empty() {
-                return invalid("secretary_team_required");
-            }
-            push(json!({"action":"team"}))?;
-        }
-        if action == "create" {
-            if let Some(grant) = self.policy.snapshots.get(&project) {
-                operation["write_paths"] = json!(grant.write_paths);
-            }
-        }
-        if action != "team" {
-            push(operation)?;
-        }
-        let constraints = if action == "create" {
-            let Some(c) =
-                personal::workbench_constraints(field(input, "text")?, pending.last().unwrap())
-            else {
-                return Ok(
-                    json!({"status":"clarify","project":project,"instance":uid,"reason":"no_delegation","summary":"没有收到明确的交办要求。"}),
-                );
-            };
-            c
-        } else {
-            Value::Null
-        };
-        let appoint = pending.iter().any(|s| s["action"] == "team");
-        let automatic = action == "automatic";
-        let review = constraints["review"] == true;
-        let mut plan = json!({
-            "project":project,"instance":uid,"version":self.version,"expected_version":expected,
-            "status":if automatic||appoint||review{"confirm"}else{"running"},"pending":pending,"steps":[],"_constraints":constraints});
-        self.authorize(&plan)?;
-        if let Some(f) = intent.follow_up {
-            plan["follow_up"] = json!({"deliveries":f.deliveries});
-            if f.morning {
-                plan["follow_up"]["timezone"] =
-                    json!(self.policy.timezone.as_deref().unwrap_or("UTC"));
-            }
-        }
-        if appoint {
-            let changes = self.appointments(tx, &project)?;
-            let names = changes
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{} @{}",
-                        if c["to"] == "leader" {
-                            "负责人"
-                        } else {
-                            "成员"
-                        },
-                        c["agent"].as_str().unwrap()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("，");
-            plan["summary"] = json!(format!("请核对 {project} 的新增任职。{names}。"));
-            plan["personnel_changes"] = json!(changes);
-        } else if automatic {
-            plan["summary"] = json!(if pending.last().is_some_and(|step| step["on"] == false) {
-                format!("只暂停 {project} 领取新任务，已开始的工作会继续。")
-            } else {
-                format!("只恢复 {project} 的自动执行，保留单项暂缓，不授予额外的外部写入权限。")
-            });
-        } else if review {
-            let goal = field(pending.last().unwrap(), "outcome")?;
-            plan["summary"] = json!(format!(
-                "请审核 {project} 的目标「{goal}」。确认后才会交办。"
-            ));
-        } else if pending.is_empty() {
-            plan["status"] = json!("done");
-            plan["summary"] = json!("项目已有团队。");
-        }
-        Ok(plan)
     }
 }
 
@@ -834,6 +619,13 @@ impl Service {
                     self.set_team(tx, &p, &mut board)?
                 }
                 "answer" if step["question_id"].is_string() && !board.enabled => {
+                    if let Some(revision) = step["revision"].as_i64() {
+                        let q = Store::query_question(tx, &project, field(&step, "question_id")?)?;
+                        if q.is_none_or(|q| q.submission_id != Some(revision) || q.kind == "alert")
+                        {
+                            return conflict("stale_question");
+                        }
+                    }
                     let sent = Store::answer_question_tx(
                         tx,
                         project.clone(),
@@ -945,14 +737,6 @@ impl Store {
     }
 
     pub(super) fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
-        Self::secretary_tx_from(tx, req, None)
-    }
-
-    fn secretary_tx_from(
-        tx: &Transaction<'_>,
-        req: &Value,
-        origin: Option<(&str, &str)>,
-    ) -> Result<ControlOutcome> {
         let action = field(req, "action")?;
         if matches!(
             action,
@@ -1042,29 +826,35 @@ impl Store {
             "matters" => continuity::matters(tx, req)?,
             "messages" => continuity::messages(tx, req)?,
             "subscriptions" => events::subscriptions(tx, req)?,
-            "send" => {
+            "send" | "preview" => return conversation::local_legacy_receipt(tx, req),
+            "resume" => {
+                models::check_fields(req, &["action", "request_id", "operation_id"])?;
+                let (saved, plan) = lookup(tx, field(req, "request_id")?)?
+                    .ok_or_else(|| Error::NotFound("unknown_secretary_request".into()))?;
+                if saved["action"] != "send"
+                    || !saved["_device"].is_null()
+                    || field(req, "operation_id")? != plan["operation_id"]
+                {
+                    return invalid("secretary_action_denied");
+                }
+                let plan = service.resume_plan(tx, plan)?;
+                if plan["status"] == "running" {
+                    service.authorize(&plan)?;
+                }
+                json!({"input":saved,"receipt":public(plan)})
+            }
+            "delegate" => {
                 let mut plan = service.prepare(tx, req)?;
-                // Read-only and ambiguous utterances consume their key too.
-                // A replay must never turn a clarification into a write.
                 if plan.get("operation_id").is_none() {
-                    if req.get("review_id").is_some()
-                        && (!plan["pending"].is_array()
-                            || cards::review(tx, req, &mut plan)?["status"] != "review")
-                    {
-                        return conflict("action_review_changed");
-                    }
-                    if plan["status"] == "clarify" && plan["instance"].is_null() {
-                        if let Some(p) = plan["project"].as_str() {
-                            if Store::query_project(tx, p)?.is_some() {
-                                plan["instance"] = json!(knowledge::uid(tx, p)?);
-                            }
-                        }
-                    }
                     plan["operation_id"] = json!(mint_random_hex(16)?);
                     plan["request_id"] = req["request_id"].clone();
                     plan["agent_id"] = json!(service.id);
-                    delegation::begin(tx, req, &mut plan, origin)?;
-                    continuity::begin(tx, req, &mut plan)?;
+                    delegation::begin(tx, req, &mut plan)?;
+                    let mut message = req.clone();
+                    if message["text"].is_null() {
+                        message["text"] = req["operation"]["kind"].clone();
+                    }
+                    continuity::begin(tx, &message, &mut plan)?;
                     tx.execute(
                         "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
                         params![

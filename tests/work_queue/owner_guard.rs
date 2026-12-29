@@ -185,7 +185,7 @@ fn order_owner_captions_are_verified_per_order_for_the_admin_only() {
     let report = internal(
         &mut s,
         delegation(
-            json!({"action":"send","project":"a","request_id":"owner-report","text":"进度"}),
+            json!({"action":"delegate","project":"a","request_id":"owner-report","expected_policy_version":0,"operation":{"kind":"query"}}),
         ),
     );
     assert_eq!(report["board"]["orders"][0]["id"], child);

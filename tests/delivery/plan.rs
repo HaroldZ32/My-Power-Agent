@@ -28,8 +28,7 @@ fn setup() -> (TestProject, DaemonGuard, Value, Value) {
         MPA_PROJECT_BIN,
         &[
             "secretary",
-            &json!({"action":"send","request_id":"plan",
-        "text":"接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。"})
+            &json!({"action":"delegate","project":"snap","request_id":"plan","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true,"follow_up":{"archive":true,"pull_request_base":"develop"}},"text":"补齐登录测试"})
             .to_string(),
         ],
     );

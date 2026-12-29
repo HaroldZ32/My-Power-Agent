@@ -108,15 +108,16 @@ fn change_invalidates_a_pending_step_or_decision_without_undoing_completed_work(
     );
     let plan = call(
         &mut s,
-        json!({"action":"send","request_id":"r","text":"demo 交办 待处理"}),
+        json!({"action":"delegate","project":"demo","request_id":"r","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change"},"text":"o1"}),
     );
     assert!(plan["message_id"].is_number() && plan["matter_id"].is_string());
     let stop = json!({"action":"cancel","request_id":"cancelled","revision":1,"matter_id":plan["matter_id"]});
     call(&mut s, stop);
     assert_eq!(internal(&mut s, step(&plan))["status"], "cancelled");
+    let version = user(&mut s, "demo", json!({"action":"list"}))["version"].clone();
     let p = call(
         &mut s,
-        json!({"action":"send","request_id":"approve","text":"开启 demo 自动执行"}),
+        json!({"action":"delegate","project":"demo","request_id":"approve","expected_policy_version":1,"operation":{"kind":"automatic","on":true,"expected_version":version}}),
     );
     assert_eq!(p["status"], "confirm");
     call(
@@ -171,7 +172,7 @@ fn lost_wakeups_replay_board_transitions_and_digest_once() {
     );
     let plan = call(
         &mut s,
-        json!({"action":"send","request_id":"goal","text":"demo 交办 跟进这张单"}),
+        json!({"action":"delegate","project":"demo","request_id":"goal","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change"},"text":"o1"}),
     );
     let done = internal(&mut s, step(&plan));
     assert_eq!(done["status"], "done");

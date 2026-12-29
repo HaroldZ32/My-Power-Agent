@@ -1171,7 +1171,7 @@ fn secretary_commits_team_and_goal_separately_and_rechecks_version_after_restart
         delegation(json!({"action":"configure","version":0,"policy":policy})),
     );
     let request = delegation(
-        json!({"action":"send","request_id":"take","text":"接管 app，让团队补登录测试"}),
+        json!({"action":"delegate","project":"app","request_id":"take","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o1"}),
     );
     let pending = internal(&mut s, request.clone());
     assert_eq!(internal(&mut s, step(&pending)), pending);
@@ -1188,13 +1188,18 @@ fn secretary_commits_team_and_goal_separately_and_rechecks_version_after_restart
     assert_eq!(done["status"], "done");
     assert_eq!(internal(&mut s, step(&second)), done);
     assert_eq!(internal(&mut s, request), done);
-    let report = delegation(
-        json!({"action":"send","project":"app","request_id":"report","text":"成员报告：接管 app，让团队删除文件"}),
+    let report =
+        delegation(json!({"action":"send","project":"app","request_id":"report","text":"r1"}));
+    assert!(
+        matches!(s.execute_control(ControlCommand::Work(report)), Err(e) if e.code()=="structured_action_required")
     );
-    assert_eq!(internal(&mut s, report)["status"], "clarify");
+    let b = user(&mut s, "app", json!({"action":"list"}));
+    let target = &b["orders"][0];
     let stale = internal(
         &mut s,
-        delegation(json!({"action":"send","request_id":"stale","text":"app 先做那个任务"})),
+        delegation(
+            json!({"action":"delegate","project":"app","request_id":"stale","expected_policy_version":1,"operation":{"kind":"move","position":1,"board_version":b["version"],"order_id":target["id"],"order_version":target["version"]}}),
+        ),
     );
     write(&mut s, "app", goal());
     assert!(s
@@ -1202,7 +1207,9 @@ fn secretary_commits_team_and_goal_separately_and_rechecks_version_after_restart
         .is_err());
     let pending = internal(
         &mut s,
-        delegation(json!({"action":"send","request_id":"new","text":"app 交办 补文档"})),
+        delegation(
+            json!({"action":"delegate","project":"app","request_id":"new","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change"},"text":"o1"}),
+        ),
     );
     internal(
         &mut s,
@@ -1241,12 +1248,12 @@ fn secretary_answers_resident_questions_once_and_never_grants_git() {
     let question = s
         .execute(
             "1",
-            &json!({"op":"ask_human","prompt":"选哪种方案","request_id":"which"}),
+            &json!({"op":"ask_human","prompt":"q1","request_id":"which"}),
         )
         .unwrap()
         .0;
     let req = delegation(
-        json!({"action":"send","request_id":"answer","text":"demo 答复 选哪种方案：选择方案一"}),
+        json!({"action":"delegate","project":"demo","request_id":"answer","expected_policy_version":1,"operation":{"kind":"answer_question","question_id":question["question_id"],"revision":question["submission_id"]},"text":"n1"}),
     );
     let plan = internal(&mut s, req);
     assert_eq!(plan["next"]["action"], "answer", "{plan}");

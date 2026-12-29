@@ -2,7 +2,7 @@
 use super::*;
 
 fn input() -> Value {
-    json!({"action":"send","project":"app","text":"给 app 下单，修好导出","request_id":"one"})
+    json!({"action":"delegate","project":"app","request_id":"one","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change"},"text":"o1"})
 }
 
 fn configured(online: bool) -> (Fixture, Store, Value) {
@@ -104,14 +104,11 @@ fn v04_legacy_order_checks_the_dispatcher_before_and_after_sending() {
 fn v04_explicit_goal_review_precedes_the_workbench_manager_and_replays_once() {
     let (_f, mut s, _) = configured(true);
     let before = board(&mut s);
-    for (key, condition) in [
-        ("review", "先给我审核"),
-        ("after", "审批后再办"),
-        ("english", "Only after I review"),
-    ] {
+    for key in ["review", "after", "english"] {
         let mut request = input();
         request["request_id"] = json!(key);
-        request["text"] = json!(format!("给 app 下单，修好导出，{condition}"));
+        request["text"] = json!(mint_random_hex(16).unwrap());
+        request["operation"]["review"] = json!("before_dispatch");
         let pending = internal(&mut s, delegation(request.clone()));
         assert_eq!(pending["status"], "confirm", "{pending}");
         assert!(pending["personnel_changes"].is_null());
@@ -125,18 +122,17 @@ fn v04_explicit_goal_review_precedes_the_workbench_manager_and_replays_once() {
         assert_eq!(internal(&mut s, decline), denied);
         assert_eq!(internal(&mut s, delegation(request)), denied);
     }
-    for (key, verb) in [("approve", "批准发布"), ("deploy", "批准后部署到生产")] {
-        let result = internal(
-            &mut s,
-            delegation(json!({"action":"send","project":"app",
-            "request_id":key,"text":format!("给 app 下单，修好导出，{verb}")})),
-        );
-        assert_eq!(result["status"], "clarify");
+    for kind in ["approve", "deploy"] {
+        let mut request = input();
+        request["request_id"] = json!(kind);
+        request["operation"]["kind"] = json!(kind);
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(request)))
+            .is_err());
     }
     assert_eq!(board(&mut s), before);
     let request = delegation(
-        json!({"action":"send","project":"app","request_id":"review-and-send",
-        "text":"给 app 下单，修好导出。先给我审核，批准后再办。"}),
+        json!({"action":"delegate","project":"app","request_id":"review-and-send","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","review":"before_dispatch"},"text":"o2"}),
     );
     let pending = internal(&mut s, request.clone());
     assert_eq!(pending["status"], "confirm", "{pending}");
@@ -146,10 +142,7 @@ fn v04_explicit_goal_review_precedes_the_workbench_manager_and_replays_once() {
     );
     let confirmed = internal(&mut s, approve.clone());
     let dispatch = internal(&mut s, step(&confirmed));
-    assert_eq!(
-        dispatch["manager_job"]["context"]["user"],
-        "给 app 下单，修好导出。先给我审核，批准后再办。"
-    );
+    assert_eq!(dispatch["manager_job"]["context"]["user"], "o2");
     let ticket = &dispatch["manager_job"]["ticket"];
     assert_eq!(internal(&mut s, check(ticket))["valid"], true);
     assert_eq!(internal(&mut s, answer(ticket))["recorded"], true);
@@ -245,7 +238,7 @@ fn v06_team_confirmation_checks_exact_identity_at_decision_and_apply() {
             "allow":["create","team"]}})),
         );
         let send = delegation(
-            json!({"action":"send","request_id":"hire","text":"接管 demo，让团队补登录测试"}),
+            json!({"action":"delegate","project":"demo","request_id":"hire","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o1"}),
         );
         let pending = internal(&mut s, send.clone());
         assert_eq!(pending["status"], "confirm", "{pending}");
@@ -281,4 +274,93 @@ fn v06_team_confirmation_checks_exact_identity_at_decision_and_apply() {
             .as_object()
             .is_none_or(|seats| seats.is_empty()));
     }
+}
+
+#[test]
+fn legacy_text_only_reads_matching_receipts_and_resume_rechecks_authority() {
+    let (f, mut s, plan) = configured(true);
+    let legacy = json!({"action":"send","project":"app","request_id":"one","text":input()["text"],"use_host":false});
+    let mut fresh = legacy.clone();
+    fresh["request_id"] = json!("new");
+    for action in ["send", "preview"] {
+        fresh["action"] = json!(action);
+        assert!(
+            matches!(s.execute_control(ControlCommand::Work(delegation(fresh.clone()))),Err(e) if e.code()=="structured_action_required")
+        );
+    }
+    // Keep an existing, already authorized plan, changing just the wire
+    // format of its stored input to that of a pre-upgrade local request.
+    f.db()
+        .execute(
+            "UPDATE secretary_requests SET input=? WHERE request_id='one'",
+            [legacy.to_string()],
+        )
+        .unwrap();
+    let mut preview = legacy.clone();
+    preview["action"] = json!("preview");
+    preview.as_object_mut().unwrap().remove("use_host");
+    let resume = json!({"action":"resume","request_id":"one","operation_id":plan["operation_id"]});
+    let mut wrong = resume.clone();
+    wrong["operation_id"] = json!("other");
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(wrong)))
+        .is_err());
+    let mut changed = legacy.clone();
+    changed["text"] = json!(mint_random_hex(16).unwrap());
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(changed)))
+        .is_err());
+    assert_eq!(internal(&mut s, delegation(legacy.clone())), plan);
+    assert_eq!(internal(&mut s, delegation(preview)), plan);
+    assert_eq!(
+        internal(&mut s, delegation(resume.clone()))["receipt"],
+        plan
+    );
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":1,"policy":{}})),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(resume)))
+        .is_err());
+    assert_eq!(internal(&mut s, delegation(legacy)), plan);
+    assert_eq!(board(&mut s)["orders"], json!([]));
+}
+
+#[test]
+fn local_delegation_pins_policy_and_accepts_no_out_of_band_operation() {
+    let (_f, mut s, _) = configured(true);
+    for op in [
+        json!({"kind":"create","work_kind":"change","write_paths":["."]}),
+        json!({"kind":"create","work_kind":"change","destination":"file"}),
+        json!({"kind":"automatic","on":true,"expected_version":board(&mut s)["version"]}),
+        json!({"kind":"move","order_id":"missing","board_version":0,"position":1}),
+    ] {
+        let mut req = input();
+        req["request_id"] = json!("blocked");
+        req["operation"] = op;
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(req)))
+            .is_err());
+    }
+    let mut req = input();
+    req["request_id"] = json!("other");
+    req["expected_policy_version"] = json!(0);
+    assert!(
+        matches!(s.execute_control(ControlCommand::Work(delegation(req.clone()))),Err(e) if e.code()=="secretary_policy_changed")
+    );
+    req["expected_policy_version"] = json!(1);
+    req["operation"] =
+        json!({"kind":"create","work_kind":"read_only","route":"leader","held":true});
+    let direct = internal(&mut s, delegation(req));
+    assert_eq!(internal(&mut s, step(&direct))["status"], "done");
+    let after = board(&mut s);
+    let order = &after["orders"][0];
+    assert_eq!(order["owner"], "1");
+    assert_eq!(order["read_only"], true);
+    // Empty path vectors are omitted by Order's wire format.
+    assert!(order.get("write_paths").is_none());
+    assert_eq!(order["hold"], true);
+    write(&mut s, "app", json!({"action":"automatic","on":true}));
+    assert!(internal(&mut s, W::Next).is_null());
 }

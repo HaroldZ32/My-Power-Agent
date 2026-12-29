@@ -42,6 +42,14 @@ pub(crate) fn read_for(path: &str, request: &Value) -> Option<Value> {
         ("/api/v1/secretary", "chat" | "send") if request["use_host"] == true => {
             return Some(json!({"action":"receipt","request_id":key}))
         }
+        // Either local operation can reach the configured manager. A
+        // liveness probe cannot establish the exact operation or arguments.
+        ("/api/v1/secretary", "resume") => return Some(json!({"action":"status"})),
+        ("/api/v1/secretary", "delegate")
+            if request["use_host"] == true || request["operation"]["kind"] == "create" =>
+        {
+            return Some(json!({"action":"status"}))
+        }
         ("/api/v1/secretary", "confirm") if request["approve"] == true => {
             return Some(json!({"action":"status"}))
         }

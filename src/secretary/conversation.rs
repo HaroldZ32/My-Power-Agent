@@ -132,7 +132,7 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
     }
     if matches!(
         action.as_str(),
-        "configure" | "profile" | "access" | "remember" | "status"
+        "configure" | "profile" | "access" | "remember" | "status" | "delegate" | "resume"
     ) {
         return Err(error());
     }

@@ -1,5 +1,5 @@
 //! Common dispatch authority for the personal and compatibility transports.
-//! Callers authenticate the address and pass the unquoted human instruction.
+//! The routing decision receives only the authenticated role and binding.
 //! Host availability is checked only *after* the dispatcher is chosen.
 use serde_json::Value;
 
@@ -148,115 +148,93 @@ pub(crate) enum Route {
     Leader,
 }
 
-pub(crate) fn direct_to_leader(text: &str) -> bool {
-    let normalized = text.to_lowercase();
-    let compact = normalized.split_whitespace().collect::<String>();
-    if [
-        "不要直接",
-        "别直接",
-        "不要绕过",
-        "不要跳过",
-        "别绕过",
-        "别跳过",
-        "donotskip",
-        "don'tskip",
-        "不绕过",
-        "donotbypass",
-        "don'tbypass",
-    ]
-    .iter()
-    .any(|v| compact.contains(v))
-    {
-        return false;
+pub(crate) enum Sender<'a> {
+    Secretary {
+        direct: bool,
+    },
+    Leader {
+        project: Option<&'a str>,
+        instance: Option<&'a str>,
+    },
+    Manager {
+        agent: Option<&'a str>,
+        term: Option<i64>,
+    },
+}
+
+impl<'a> Sender<'a> {
+    pub(crate) fn from_turn(turn: &'a Value) -> Result<Self, &'static str> {
+        if turn["source"] != "local_human_composer" {
+            return Err("missing_authenticated_instruction");
+        }
+        if turn["model"]["origin"] == "secretary" {
+            return Ok(Self::Secretary {
+                direct: turn["dispatch_constraints"]["direct_to_leader"] == true,
+            });
+        }
+        let to = &turn["to"];
+        if to["role"] == "leader" {
+            return Ok(Self::Leader {
+                project: to["project"].as_str(),
+                instance: to["instance"].as_str(),
+            });
+        }
+        let term = if to["role"] == "manager" {
+            to["term"]
+                .as_str()
+                .filter(|s| *s == "0" || !s.starts_with(['+', '-', '0']))
+                .and_then(|s| s.parse::<i64>().ok())
+        } else if turn["manager_epoch"].is_number() {
+            turn["manager_epoch"].as_i64()
+        } else {
+            return Err("outside_appointment");
+        };
+        Ok(Self::Manager {
+            agent: to["id"].as_str(),
+            term,
+        })
     }
-    [
-        "直达负责人",
-        "直达项目负责人",
-        "直达leader",
-        "直接交给负责人",
-        "直接交给项目负责人",
-        "直接交给leader",
-        "直接找负责人",
-        "直接找项目负责人",
-        "直接找leader",
-        "直接给leader",
-        "不经过总经理",
-        "不用经过总经理",
-        "跳过总经理",
-        "绕过总经理",
-        "绕过manager",
-        "直接派给负责人",
-        "直接给负责人",
-        "直接给项目负责人",
-        "直接派给项目负责人",
-        "直接派给leader",
-        "直接让负责人",
-        "直接让项目负责人",
-        "directlytothelead",
-        "directlytoleader",
-        "directlytotheprojectlead",
-        "totheleaderdirectly",
-        "totheprojectleaddirectly",
-        "skipmanager",
-        "skipthemanager",
-        "bypassthemanager",
-    ]
-    .iter()
-    .any(|v| compact.contains(v))
 }
 
 pub(crate) fn route(
-    turn: &Value,
+    sender: Sender<'_>,
     appointment: &Value,
     project: &str,
     uid: &str,
-    instruction: &str,
     now: i64,
 ) -> Result<Route, &'static str> {
-    if turn["source"] != "local_human_composer" {
-        return Err("missing_authenticated_instruction");
-    }
     let allowed = appointment["agent"].is_string()
         && permits_dispatch(&appointment["policy"], project, uid, now);
-    let to = &turn["to"];
-    if turn["model"]["origin"] == "secretary" {
-        let direct = turn["dispatch_constraints"]["direct_to_leader"]
-            .as_bool()
-            .unwrap_or_else(|| direct_to_leader(instruction));
-        return Ok(if allowed && !direct {
+    match sender {
+        Sender::Secretary { direct } => Ok(if allowed && !direct {
             Route::Manager
         } else {
             Route::Leader
-        });
+        }),
+        Sender::Leader {
+            project: scope,
+            instance,
+        } => {
+            if scope == Some(project) && instance == Some(uid) {
+                Ok(Route::Leader)
+            } else {
+                Err("outside_appointment")
+            }
+        }
+        Sender::Manager { agent, term } => {
+            if agent.is_none()
+                || agent != appointment["agent"].as_str()
+                || term.is_none()
+                || term != appointment["epoch"].as_i64()
+            {
+                return Err("appointment_changed");
+            }
+            if !allowed {
+                return Err("manager_not_authorized_for_project");
+            }
+            Ok(Route::ManagerChat)
+        }
     }
-    if to["role"] == "leader" {
-        return if to["project"] == project && to["instance"] == uid {
-            Ok(Route::Leader)
-        } else {
-            Err("outside_appointment")
-        };
-    }
-    if to["role"] != "manager" && !turn["manager_epoch"].is_number() {
-        return Err("outside_appointment");
-    }
-    let term = appointment["epoch"].as_i64().ok_or("appointment_changed")?;
-    // A role address carries a canonical decimal string. A personal chat
-    // instead binds its appointment as an integer on the authenticated turn.
-    let addressed_term = if to["role"] == "manager" {
-        to["term"]
-            .as_str()
-            .filter(|s| *s == "0" || !s.starts_with(['+', '-', '0']))
-            .and_then(|s| s.parse::<i64>().ok())
-    } else {
-        turn["manager_epoch"].as_i64()
-    };
-    if to["id"] != appointment["agent"] || addressed_term != Some(term) {
-        return Err("appointment_changed");
-    }
-    if !allowed {
-        return Err("manager_not_authorized_for_project");
-    }
-    Ok(Route::ManagerChat)
 }
 
 #[cfg(test)]
@@ -352,44 +330,36 @@ mod tests {
         json!({"source":"local_human_composer","to":{"role":"secretary"},"model":{"origin":"secretary"}})
     }
 
+    fn choose(u: &Value, m: &Value, project: &str, uid: &str) -> Result<Route, &'static str> {
+        route(Sender::from_turn(u)?, m, project, uid, 100)
+    }
+
     #[test]
-    fn secretary_routes_by_appointment_and_human_direction() {
+    fn secretary_routes_by_appointment_and_bound_item_only() {
         let mut user = human();
         let mut m = officer(2);
-        let choose = |u: &Value, m: &Value, text: &str| route(u, m, "delta", "p01", text, 100);
-        assert_eq!(choose(&user, &Value::Null, "task"), Ok(Route::Leader));
+        let check = |u: &Value, m: &Value| choose(u, m, "delta", "p01");
+        assert_eq!(check(&user, &Value::Null), Ok(Route::Leader));
         for level in [0, 1, 3] {
-            assert_eq!(choose(&user, &officer(level), "task"), Ok(Route::Leader));
+            assert_eq!(check(&user, &officer(level)), Ok(Route::Leader));
         }
-        for prompt in [
-            "给 delta 安排工作",
-            "秘书，帮忙把这个交给 delta 看看？",
-            "Schedule this with delta",
-            "Don't skip the manager.",
-            "不要跳过总经理。",
-        ] {
-            assert_eq!(choose(&user, &m, prompt), Ok(Route::Manager));
+        for direct in [false, true, false] {
+            user["dispatch_constraints"]["direct_to_leader"] = json!(direct);
+            assert_eq!(
+                check(&user, &m),
+                Ok(if direct {
+                    Route::Leader
+                } else {
+                    Route::Manager
+                })
+            );
         }
-        for prompt in [
-            "请直接交给项目负责人",
-            "直接找 Leader",
-            "Send directly to the project lead.",
-        ] {
-            assert_eq!(choose(&user, &m, prompt), Ok(Route::Leader));
-        }
-        assert_eq!(
-            choose(&user, &m, "不要直接交给项目负责人"),
-            Ok(Route::Manager)
-        );
         user["source"] = json!("meeting");
-        assert_eq!(
-            choose(&user, &m, "task"),
-            Err("missing_authenticated_instruction")
-        );
+        assert_eq!(check(&user, &m), Err("missing_authenticated_instruction"));
         m["policy"]["expires_ms"] = json!(100);
-        assert_eq!(choose(&human(), &m, "task"), Ok(Route::Leader));
+        assert_eq!(check(&human(), &m), Ok(Route::Leader));
         assert_eq!(
-            route(&human(), &officer(2), "delta", "p02", "task", 100),
+            choose(&human(), &officer(2), "delta", "p02"),
             Ok(Route::Leader)
         );
     }
@@ -398,7 +368,8 @@ mod tests {
     fn manager_chat_never_falls_through_to_the_human_or_another_term() {
         let mut user =
             json!({"source":"local_human_composer","to":{"id":"1271","term":"9","role":"manager"}});
-        let choose = |u: &Value, m: &Value| route(u, m, "delta", "p01", "task", 100);
+        let choose =
+            |u: &Value, m: &Value| super::route(Sender::from_turn(u)?, m, "delta", "p01", 100);
         for level in [0, 1, 3] {
             assert_eq!(
                 choose(&user, &officer(level)),
@@ -412,7 +383,7 @@ mod tests {
             assert_eq!(choose(&user, &m), Ok(Route::ManagerChat));
         }
         assert_eq!(
-            route(&user, &m, "delta", "new", "task", 100),
+            self::choose(&user, &m, "delta", "new"),
             Err("manager_not_authorized_for_project")
         );
         for invalid in [json!(9), json!("09"), json!("+9"), Value::Null] {
@@ -434,18 +405,12 @@ mod tests {
     fn scoped_leader_chat_and_explicit_dates_are_enforced() {
         let user = json!({"source":"local_human_composer","to":{"role":"leader","project":"delta","instance":"p01"}});
         let m = officer(2);
+        assert_eq!(choose(&user, &m, "delta", "p01"), Ok(Route::Leader));
         assert_eq!(
-            route(&user, &m, "delta", "p01", "task", 100),
-            Ok(Route::Leader)
-        );
-        assert_eq!(
-            route(&user, &m, "delta", "p02", "task", 100),
+            choose(&user, &m, "delta", "p02"),
             Err("outside_appointment")
         );
-        assert_eq!(
-            route(&user, &m, "beta", "p01", "task", 100),
-            Err("outside_appointment")
-        );
+        assert_eq!(choose(&user, &m, "beta", "p01"), Err("outside_appointment"));
         assert!(in_term(&m["policy"], 100));
         assert!(!in_term(&Value::Null, 100));
         for v in [

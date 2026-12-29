@@ -249,6 +249,23 @@ mpa_project secretary '{"action":"receipt","request_id":"intake-1"}'
 
 默认只开放查询。按需在 `allow` 中分别列出导入、组队和工单动作。已开启自动调度的项目接单后可能立即开始工作。用 `/actions` 核对并调整整个项目的领取状态。
 
+### 脚本迁移到本机结构化交办
+
+本机管理客户端先检查 `status.capabilities` 是否包含 `secretary.delegate.v1`，再把当前策略的 `version` 填入 `expected_policy_version`。每次明确提交一个项目和一个 `operation`。正文 `text` 只提供目标或答复。配对设备仍用项目会话的 `work.preview` 和 `work.submit`。
+
+下面的例子假定已登记项目 app，当前策略版本为 1。第一条读取进度，第二条在核准目标后创建只读工单。
+
+```sh
+mpa_project secretary '{"action":"delegate","project":"app","request_id":"read-1","expected_policy_version":1,"operation":{"kind":"query"}}'
+mpa_project secretary '{"action":"delegate","project":"app","request_id":"goal-1","expected_policy_version":1,"operation":{"kind":"create","work_kind":"read_only","review":"before_dispatch"},"text":"核对测试覆盖范围"}'
+```
+
+- `create` 的 `work_kind` 可用 `read_only` 或 `change`。修改范围仍受既有授权约束。`held:true` 暂缓开工。`route` 默认 `appointed`，有权的在任总经理可转交。选 `leader` 时交给当前项目负责人。
+- 首次按授权接入时用 `kind=team`，或在 `create` 内加 `takeover:true` 依次接入和建单。涉及新任职、切换自动调度或要求审核时，核对 `confirm` 状态的回执，再用原 `operation_id`、`version` 和 `approve` 布尔值提交 `action=confirm`。
+- 工单操作 `move`、`answer`、`rework` 传 `board_version`、`order_id` 和 `order_version`。`move` 另填从 1 开始的 `position`。常驻项目请示用 `answer_question`，传 `question_id` 和以提问的 `submission_id` 为值的 `revision`。答复和退回都用 `text` 提交说明。`automatic` 传 `on` 和当前看板版本 `expected_version`。
+
+旧版顶层 `send` 和 `preview` 只能查回匹配的已保存回执。未登记的文字请求返回 `structured_action_required`。先通过 `receipt` 核对旧交办。如果本机已授权的请求仍有未完成步骤，可用 `{"action":"resume","request_id":"原请求号","operation_id":"原操作号"}` 恢复。恢复会复核权限和原计划，不能改变动作或补授权限。已发送且回复未明的总经理请求不会重发。
+
 ## 按预览接管快照项目
 
 本机 `status.capabilities` 包含 `secretary.snapshots.v1` 时，可以在 `policy.snapshots` 中为指定项目登记一次核对过的[快照输入](snapshots.zh-CN.md#从目录或提交新建项目)。以下示例使用新的状态目录、已有的 11 和 12 号成员、普通目录 `/work/app` 及 `jq`。先预览，再核对路径、排除项和敏感文件。
@@ -290,7 +307,7 @@ mpa_project secretary '{"action":"matters","project":"app"}'
 - 登记交付要求不会创建交付单或授予写权限。项目需要先[晋升正式版本](snapshots.zh-CN.md#联合验证和正式版本)，再[让 Leader 处理已登记的交付要求](delivery.zh-CN.md#让-leader-处理已登记的交付要求)。本机可先指定源码包路径，稍后补充 PR 的仓库和基线。每张交付单单独授权。
 - 到期时秘书按项目实例读取目标、成员任务和当前版本。汇报进入对话，不会调用模型。开发提前验收仍会按时汇报。只有汇报要求的已验收事项在汇报后结束，有交付要求的事项保留待核对状态。
 - 按[跟踪事项的修订规则](#长期交办与提醒)改期或撤销。取消提醒用 `clear_due:true`，停止跟踪用 `cancel`，核对交付后可用 `finish` 办结。停止跟踪不会撤销既有工单或交付授权。离线到期时重启后只补发一次。
-- 旧版 `secretary` 接口的 `action=send` 未指定 `requires` 时，当前 CLI 会声明 `secretary.followups.v1`。直接调用旧接口时请先查能力。此要求不适用于 `conversation.actions.v2` 的结构化操作。
+- 使用本机 `delegate` 创建目标时，可在 `operation` 中加 `"follow_up":{"archive":true,"pull_request_base":"develop","next_morning":true}`。各项可单独指定。源码包和 PR 只适用于快照项目，次日汇报使用策略时区的上午九点。
 
 ## 重试、中断和撤权
 
@@ -317,7 +334,7 @@ mpa_project secretary '{"action":"matters","project":"app"}'
 
 ## 长期交办与提醒
 
-仍用 `mpa_project secretary JSON`。每条新请求分配一个新的 `request_id`，超时重试保留原 ID 和完整参数。只想说句话用 `chat`，需要办理工单用 `send`。要跟踪已经说过的事情或提醒自己用 `track`。普通对话不会下单。以下示例假定本机已经有项目 app。
+仍用 `mpa_project secretary JSON`。每条新请求分配一个新的 `request_id`，超时重试保留原 ID 和完整参数。只想说句话用 `chat`，脚本办理工单用 `delegate`。要跟踪已经说过的事情或提醒自己用 `track`。普通对话不会下单。以下示例假定本机已经有项目 app。
 
 ```sh
 mpa_project secretary '{"action":"chat","request_id":"c1","text":"今天只讨论登录。","project":"app"}'
@@ -357,7 +374,7 @@ mpa_project secretary '{"action":"context","project":"app","budget":8192}'
 
 偏好 `preference` 和经验 `experience` 存入秘书的本地 MemOS。可按来源消息核对，读取无需向量服务。重建时只加载当前项目实例的近期消息、未结事项、工单和本地记录。未指定项目时只加载独立话题。预算按序列化的 UTF-8 字节数计算，范围 2048 到 49152。完整历史可用消息 ID 补读。
 
-本机 `secretary` 接口的 `chat` 或 `send` 使用 `use_host:true` 时，发给所选模型的上下文可能包含同一项目实例的本机私聊摘录和 `remember` 笔记，可能产生费用。终端 `/ask` 和配对设备使用共享对话接口，排除这些私聊和笔记。每次调用使用新的受限会话。聊天时可加 `matter_id` 优先讨论未结事项。换模型、宿主或重启后仍从服务端原始记录恢复。聊天回复没有办事权限，自动汇报和提醒独立运行。
+本机 `secretary` 接口的 `chat` 或 `delegate` 使用 `use_host:true` 时，发给所选模型的上下文可能包含同一项目实例的本机私聊摘录和 `remember` 笔记，可能产生费用。终端 `/ask` 和配对设备使用共享对话接口，排除这些私聊和笔记。每次调用使用新的受限会话。聊天时可加 `matter_id` 优先讨论未结事项。换模型、宿主或重启后仍从服务端原始记录恢复。聊天回复没有办事权限，自动汇报和提醒独立运行。
 
 ### 在当前工程核对团队
 

@@ -14,7 +14,6 @@ mod recovery;
 pub(super) mod reports;
 pub(super) use recovery::recover_pending;
 mod requests;
-pub(super) use intent::{workbench_constraints, workbench_instruction};
 pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,

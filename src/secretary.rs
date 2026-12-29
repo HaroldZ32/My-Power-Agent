@@ -113,6 +113,25 @@ enum Request {
     Interrupt {
         request_id: String,
     },
+    Delegate {
+        request_id: String,
+        project: String,
+        expected_policy_version: u64,
+        operation: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default)]
+        use_host: bool,
+    },
+    Resume {
+        operation_id: String,
+        request_id: String,
+    },
+    Preview {
+        project: Option<String>,
+        request_id: String,
+        text: String,
+    },
     Send {
         #[serde(rename = "requires", skip_serializing)]
         _requires: Option<RequiredCapability>,
@@ -404,7 +423,7 @@ impl ControlPlaneHandle {
             .collect();
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;
-        let mut hosted = matches!(input, Request::Send { use_host: true, .. });
+        let mut hosted = matches!(input, Request::Delegate { use_host: true, .. });
         let confirming = matches!(input, Request::Confirm { approve: true, .. });
         let mut original = json!(input);
         if reset {
@@ -451,9 +470,18 @@ impl ControlPlaneHandle {
                 let _guard = self.lifecycle_lock.lock().await;
                 return self.secretary_store(original).await;
             }
-            Request::Status { .. } | Request::Receipt { .. } => {
-                return self.secretary_store(json!(input)).await
+            Request::Resume { .. } => {
+                let resumed = self.secretary_store(original).await?;
+                original = resumed["input"].clone();
+                hosted = original["use_host"] == true;
+                resumed["receipt"].clone()
             }
+            // A legacy text retry reads only its exact receipt. Even if
+            // running, it must never enter the host or advancement loop.
+            Request::Send { .. }
+            | Request::Preview { .. }
+            | Request::Status { .. }
+            | Request::Receipt { .. } => return self.secretary_store(json!(input)).await,
             Request::Revise { .. } | Request::Cancel { .. } | Request::Finish { .. } => {
                 // Serialize revocation with a filesystem import's preflight and
                 // receipt. Before and after this boundary edits are atomic.
