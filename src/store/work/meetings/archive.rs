@@ -206,6 +206,7 @@ impl Meeting {
                 if self.question.decision.is_some() {
                     return conflict("question_already_decided");
                 }
+                self.question.legacy_review = false;
                 if question != self.question.text
                     || options != self.question.options
                     || impact != self.question.impact
@@ -254,6 +255,9 @@ impl Meeting {
                     }
                     self.review = Some(r.clone());
                     self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
+                    if r["kind"] == "goal_change" {
+                        self.question.legacy_review = false;
+                    }
                     self.phase = WaitingUser;
                     return self.invite(db);
                 }

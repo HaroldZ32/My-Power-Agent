@@ -386,6 +386,7 @@ fn v25_migration_keeps_the_roster_and_user_decision_but_only_archives_old_counts
         let mut next = f.open();
         let current = get(&mut next, &m);
         assert_eq!(current["question"]["decision"], answer);
+        assert!(current["question"].get("legacy_review").is_none());
         assert_eq!(current["cells"], previous["cells"]);
         assert_eq!(current["policy"], json!({"enabled":true}));
         assert!(current["deadline_ms"].is_null());
