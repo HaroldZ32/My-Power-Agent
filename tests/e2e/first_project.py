@@ -13,7 +13,7 @@ from model_fields import Catalog
 from model_meeting import CHECK, CHECKS, DEV, LEAD, MODULE, QA, change
 from roadmap_lab import BINS, Local, nonce
 from terminal_lab import Terminal
-from workbench_upgrade import UpgradeLab
+from workbench_upgrade import UpgradeLab, readonly
 
 IMPORT = "帮我把 ~/projects/my-app 加进来。"
 TEAM = "看看谁有空，给我安排一个负责人和两名工程成员。"
@@ -44,7 +44,7 @@ def internal(lab, server):
     print("Configured Responses from the list without inference", flush=True)
 
 
-def onboard(lab, tty, create_people):
+def onboard(lab, tty, api, create_people):
     tty.desk()
     tty.paste(IMPORT)
     tty.keys("Enter")
@@ -112,13 +112,18 @@ def onboard(lab, tty, create_people):
     tty.type("Login only. Lock for 10 minutes after five failures. " + CHECKS)
     tty.keys("Enter", "q")
     assert "login.py" in tty.wait("Y Apply")
+    # The Leader can claim work before the terminal displays the receipt.
+    # Install the loopback responder before dispatch.
+    assert not api.calls and not api.posts and not lab.board(PROJECT)["orders"]
+    stages, signature = login_workflow(lab, api, None, leader, engineer, verifier)
     tty.keys("Y")
     tty.wait("Receipt")
     b = lab.board(PROJECT)
-    assert not b["automatic"] and len(b["orders"]) == 1
-    goal = b["orders"][0]
-    assert goal["outcome"] == GOAL and goal["state"] == "READY" and not goal.get("run")
-    return goal["id"], leader, engineer, verifier
+    assert not b["automatic"] and not b["stopped"]
+    goal, = [o for o in b["orders"] if not o.get("parent")]
+    assert goal["outcome"] == GOAL and goal["owner"] == leader
+    assert goal["dispatch_intent"] == "execute" and goal["write_paths"] == ["login.py"]
+    return goal["id"], stages, signature
 
 
 def login_workflow(lab, api, goal, leader, engineer, verifier, *, add_checks=False):
@@ -185,21 +190,23 @@ def login_workflow(lab, api, goal, leader, engineer, verifier, *, add_checks=Fal
     return stages, signature
 
 
-def deliver(lab, tty, api, goal, leader, engineer, verifier):
-    stages, signature = login_workflow(lab, api, goal, leader, engineer, verifier)
-
+def deliver(lab, tty, api, goal, stages, signature):
     def read():
         return lab.board(PROJECT)
 
-    # This test deliberately exercises a pre-dispatch, queue-only receipt.
-    # Release the queue without minting a goal grant.
-    assert not api.calls
-    lab.write(PROJECT, action="automatic", on=True)
     tty.keys("Enter")
     tty.wait("Conversation")
-    b = lab.until(read, lambda v: v["orders"][0]["state"] == "SUBMITTED", timeout=90)
+    b = lab.until(read, lambda v: v["orders"][0]["state"] == "SUBMITTED" and not v["active_runs"], timeout=90)
+    root, implementation, verification = b["orders"]
+    assert not b["automatic"] and not b["stopped"] and root["id"] == goal
+    assert implementation["parent"] == verification["parent"] == goal
+    assert implementation["owner"] != verification["owner"]
     assert stages == ["planned", "implemented", "reviewed code", "tested", "reviewed tests"]
-    assert b["orders"][0]["result"] == signature and api.checked == 7
+    assert root["result"] == signature and api.checked == 7
+    with readonly(lab.root / "state/mailbox.sqlite3") as db:
+        runs = db.execute("SELECT order_id,owner FROM work_runs WHERE ended_ms IS NOT NULL "
+                          "ORDER BY started_ms").fetchall()
+    assert runs == [(o["id"], o["owner"]) for o in (root, implementation, root, verification, root)]
     print("Five Pi runs · plan, code, review, verify, submit", flush=True)
     tty.paste("还有哪些要我处理？")
     tty.keys("Enter")
@@ -292,25 +299,26 @@ def exercise(lab, server, old):
                 lab.profile("localpi")
                 lab.service("secretary", "localpi")
             with Terminal(lab).open("en", 110, 30) as tty:
-                goal, leader, engineer, verifier = onboard(lab, tty, create_people)
+                goal, stages, signature = onboard(lab, tty, api, create_people)
                 index, = lab.api("secretary", action="intake", step="list")["drafts"]
                 draft = lab.api("secretary", action="intake", step="get", draft_id=index["draft_id"])
                 assert draft["status"] == "ordered" and draft["order"] == goal
                 actions = [v["action"] for v in draft["steps"][1:]]
                 assert actions == ["person"] * len(create_people) + ["team", "goal"]
-                assert api.calls == 0
-                print("Queued · no automatic execution or host calls", flush=True)
-                deliver(lab, tty, api, goal, leader, engineer, verifier)
+                print("One dispatched goal with its reviewed scope and no project start", flush=True)
+                deliver(lab, tty, api, goal, stages, signature)
                 assert (source / "login.py").read_text() == "# stub"
             verify_delivery(lab)
             if old:
                 after = lab.board()
                 for key in ["instance", "seats", "leader", "automatic"]:
                     assert after[key] == before[key], key
-                # This open root still belongs to the incumbent leader. The
-                # admin view adds the live check without changing the order.
+                # Verify every original field. Only the ownership check and
+                # per-order historical hold are new in the admin view.
                 original, = before["orders"]
-                assert after["orders"] == [dict(original, owner_verified=True)]
+                assert not after["stopped"] and not after["active_runs"]
+                assert after["orders"] == [dict(original, owner_verified=True,
+                                                 dispatch_intent="historical", dispatch_blocker="historical_hold")]
                 print("Reused the 0.2.2 team and source without disturbing its original project", flush=True)
 
 
