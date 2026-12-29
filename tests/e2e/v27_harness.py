@@ -98,10 +98,16 @@ async def process(home, command, extra=None):
         HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
         ALL_PROXY="http://127.0.0.1:1",
     )
+    async with subprocess_group(home, command, {**env, **(extra or {})}) as proc:
+        yield proc
+
+
+@asynccontextmanager
+async def subprocess_group(home, command, env, *, stderr=asyncio.subprocess.PIPE):
     proc = await asyncio.create_subprocess_exec(
-        *command, cwd=home, env={**env, **(extra or {})}, start_new_session=True,
+        *command, cwd=home, env=env, start_new_session=True,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, limit=1024 * 1024,
+        stderr=stderr, limit=1024 * 1024,
     )
     try:
         yield proc
@@ -246,7 +252,8 @@ async def agy(home, args, settings):
 PROBES = {"codex": codex, "dsh": dsh, "pi": pi, "agy": agy}
 
 
-async def check(args, report):
+@asynccontextmanager
+async def disposable_channel(args, report):
     with tempfile.TemporaryDirectory(prefix="mpa-v27-", dir="/tmp") as temp:
         home = Path(temp)
         (home / "bin").mkdir()
@@ -271,12 +278,17 @@ async def check(args, report):
         async with process(home, daemon) as proc:
             ready = await asyncio.wait_for(proc.stderr.readline(), 5)
             require(ready.startswith(b"Listening"), "temporary daemon did not start")
-            names, reply = await PROBES[args.kind](home, args, settings)
-            require(reply.get("ok") is True and reply.get("agent_id") == agent,
-                    "authenticated identity did not match")
-            report.update(tools=len(names), whoami_match=True, catalog_match=False)
-            check_catalog(args.role, names)
-            report.update(catalog_match=True, tool_names=sorted(names))
+            yield home, settings, agent
+
+
+async def check(args, report):
+    async with disposable_channel(args, report) as (home, settings, agent):
+        names, reply = await PROBES[args.kind](home, args, settings)
+        require(reply.get("ok") is True and reply.get("agent_id") == agent,
+                "authenticated identity did not match")
+        report.update(tools=len(names), whoami_match=True, catalog_match=False)
+        check_catalog(args.role, names)
+        report.update(catalog_match=True, tool_names=sorted(names))
 
 
 def main():
@@ -290,20 +302,24 @@ def main():
     args = parser.parse_args()
     if args.kind in ("dsh", "pi") and not args.node:
         parser.error("pass --node for DSH and Pi")
+    return run(args, check, 25)
+
+
+def run(args, verify, timeout):
     os.umask(0o077)
     start = time.monotonic()
     with open(args.channel, "rb") as channel:
         digest = hashlib.file_digest(channel, "sha256").hexdigest()
     report = dict(host=args.kind, role=args.role, channel_sha256=digest, started=datetime.now(timezone.utc).isoformat())
     try:
-        asyncio.run(asyncio.wait_for(check(args, report), 25))
+        asyncio.run(asyncio.wait_for(verify(args, report), timeout))
     except CheckFailed as error:
         report["error"] = str(error)
     except Exception as error:
         report["error"] = type(error).__name__
     report["elapsed_s"] = round(time.monotonic() - start, 2)
     print(json.dumps(report))
-    return 0 if report.get("whoami_match") and report.get("catalog_match") else 1
+    return 0 if "error" not in report and report.get("whoami_match") and report.get("catalog_match") else 1
 
 
 if __name__ == "__main__":
