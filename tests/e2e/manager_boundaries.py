@@ -7,12 +7,65 @@ import tempfile
 from threading import Event
 
 from autonomy_lab import HostTrace
+from autonomy_legacy import LegacyLab
 from manager_handoff import MANAGER
-from manager_routing import records
+from manager_routing import Dispatch, records
 from order_dispatch import LEAD, project, sandbox, session
 from personal_tools import model_input, setup, turns
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
+
+
+def requested_review():
+    """A human may reserve approval even for an ordinary assignment."""
+    with tempfile.TemporaryDirectory(prefix="manager-review-") as home, ExitStack() as stack:
+        lab = LegacyLab(Path(home))
+        d = Dispatch(lab, stack)
+        d.bind()
+        d.appoint()
+        before = lab.board()
+        for route, instruction in [
+            ("manager", "请给 a 工程派个任务修复导出"),
+            ("manager_chat", "请给 a 工程派个任务修复导出"),
+            ("leader", "请直接交给项目负责人修复 a 工程导出"),
+        ]:
+            d.send(instruction + "。先给我审核，批准后再办。", direct=route == "manager_chat")
+            turn, pending = d.wait()
+            assert turn["status"] == "waiting" and lab.board() == before, route
+            card, = pending
+            assert card["state"] == "pending" and card["effect"]["action"] == "create"
+            assert card["effect"]["coordination"]["source"] == route
+            d.decide(card, "deny")
+            _, pending = d.wait()
+            assert not pending and lab.board() == before
+
+        policy = lab.api("secretary", action="access", project="a", enabled=True,
+                         instance=before["instance"], version=lab.api("secretary", action="status")["version"])
+        text = "给 a 下单，修复导出，先给我审核，批准后再办。"
+        calls = d.trace.accepted
+        request = dict(action="send", project="a", request_id=nonce(), text=text)
+        pending = lab.api("secretary", **request)
+        assert pending["status"] == "confirm" and lab.api("secretary", **request) == pending
+        assert d.trace.accepted == calls and lab.board() == before
+        decision = dict(action="confirm", operation_id=pending["operation_id"],
+                        version=pending["version"], approve=True)
+        done = lab.api("secretary", **decision)
+        assert done["status"] == "done" and lab.api("secretary", **decision) == done
+        assert d.trace.accepted == calls + 1 and len(lab.board()["orders"]) == 1
+
+        # The local operator confirms the exact preview by its digest.
+        # Replaying that decision must not require another confirmation.
+        draft = dict(action="preview", project="a", request_id=nonce(), text=text,
+                     expected_instance=before["instance"], expected_policy_version=policy["version"])
+        view = lab.api("conversation", **draft)
+        assert view["status"] == "review" and d.trace.accepted == calls + 1
+        send = dict(draft, action="send", review_id=view["review_id"])
+        receipt = lab.api("conversation", **send)
+        assert receipt["status"] == "done" and lab.api("conversation", **send)["order_id"] == receipt["order_id"]
+        assert [o["id"] for o in lab.board()["orders"]] == [done["order_id"], receipt["order_id"]]
+        assert d.trace.accepted == calls + 2
+        print("AUTONOMY " + json.dumps(dict(user_actions=10, model_requests=d.trace.posts + d.api.posts,
+              dispatches=d.trace.accepted, approvals=2, roots=2, runs=0)), flush=True)
 
 
 def intake_reuse():
@@ -137,8 +190,6 @@ def overlap():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", choices=["V02", "V06"], required=True)
-    if parser.parse_args().case == "V02":
-        overlap()
-    else:
-        intake_reuse()
+    scenarios = {"V02": overlap, "V04": requested_review, "V06": intake_reuse}
+    parser.add_argument("--case", choices=scenarios, required=True)
+    scenarios[parser.parse_args().case]()
