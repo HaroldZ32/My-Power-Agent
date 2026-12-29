@@ -30,6 +30,12 @@ When a report shows `/answer`, open it from Home. Check the project, order ID an
 
 Type `/exit` and press Enter or choose it in the command menu. Ctrl+C and Q in browse mode also close Home. Eligible work continues. Reopen with `mpa` to see reports and questions. Language selection uses `--lang`, then `MPA_LANG`, the language saved on normal exit and finally the system locale. Non-interactive commands leave preferences untouched.
 
+### Check an uncertain workbench request
+
+If the connection drops after you let the model interpret a draft, keep the text unchanged in the same project workbench. When prompted, press **Enter** to check the receipt. The workbench looks up the original request ID and project instance even if another terminal has disabled the model. Checking the receipt does not resend the draft.
+
+If the service confirms the request never arrived, it closes the old ID. Review your draft before granting permission again. If the result is still unknown, keep the request ID and avoid submitting the same task again. You can still inspect the team locally with `/staff`.
+
 ## Scope and holds
 
 ```sh
