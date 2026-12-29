@@ -9,6 +9,7 @@ pub(super) mod chat;
 mod execution;
 mod questions;
 mod receipt;
+pub(in crate::store) mod resident;
 mod roster;
 pub(super) use agenda::migrate;
 pub(super) use execution::{active, candidate, claim, deadline, expire, finish, recover, stage};
@@ -104,6 +105,8 @@ struct Cell {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Meeting {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    resident: bool,
     #[serde(default)]
     display_names: BTreeMap<String, String>,
     id: String,
@@ -418,27 +421,59 @@ fn notify(project: &str, value: Value) -> ControlOutcome {
 }
 
 pub(super) fn requested(r: &Value) -> Result<bool> {
-    if r.get("meeting_first").is_some() {
-        return flag(r, "meeting_first");
+    match r.get("meeting_when") {
+        Some(_) if r.get("meeting_first").is_some() => invalid("conflicting_meeting_fields"),
+        Some(v) if v == "before_work" => Ok(true),
+        Some(v) if v == "none" || v == "after_work" => Ok(false),
+        Some(_) => invalid("invalid_meeting_when"),
+        None => flag(r, "meeting_first"),
     }
-    // Preserve the documented opening imperative for older clients. Examples,
-    // negation, questions and words in acceptance criteria are not directives.
-    let outcome = r["outcome"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let Some(rest) = outcome
-        .strip_prefix("先开会")
-        .or_else(|| outcome.strip_prefix("meet first"))
-    else {
-        return Ok(false);
-    };
-    Ok(rest.is_empty()
-        || rest.starts_with(['，', ',', '。', '.', '！', '!', '；', ';', '\n'])
-        || rest.starts_with("再")
-        || rest.starts_with(" then ")
-        || rest.starts_with(" and "))
+}
+
+pub(super) fn reservation(r: &Value) -> Result<Option<bool>> {
+    if r.get("meeting_decision").is_some() && r.get("reserve_decision").is_some() {
+        return invalid("conflicting_meeting_fields");
+    }
+    ["meeting_decision", "reserve_decision"]
+        .iter()
+        .find(|k| r.get(**k).is_some())
+        .map(|k| flag(r, k))
+        .transpose()
+}
+
+/// Start the requested post-work discussion only with real material from the
+/// submitting Leader. The submission and its acceptance lock commit together.
+pub(super) fn after_submit(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    actor: &str,
+    r: &Value,
+) -> Result<()> {
+    let id = field(r, "id")?;
+    let o = &b.orders[b.index(id)?];
+    if !o.meeting_after || o.state != "SUBMITTED" {
+        return Ok(());
+    }
+    let mut spec = r["meeting"].clone();
+    if !spec.is_object() || !b.leader(actor) || o.parent.is_some() {
+        return invalid("meeting_agenda_required");
+    }
+    check_fields(
+        &spec,
+        &[
+            "topic",
+            "question",
+            "impact",
+            "options",
+            "participants",
+            "kind",
+            "include_manager",
+        ],
+    )?;
+    spec["goal"] = json!(id);
+    let mut m = Meeting::new(db, p, b, actor, &spec, None)?;
+    m.open(db, b)
 }
 
 pub(super) fn preserve_held_reply(

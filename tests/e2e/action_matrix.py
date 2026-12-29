@@ -48,12 +48,17 @@ def inspect_snapshot(lab, state, seen, binary):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as src:
         ids = [i for (i,) in src.execute("SELECT id FROM chat_requests WHERE kind='plan' AND state=?", (state,))
                if (i, state) not in seen]
-        if not ids:
+        roots = state == "done" and src.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='dispatch_call_items' AND type='table'"
+        ).fetchone()
+        if not ids and not roots:
             return []
         with tempfile.TemporaryDirectory(prefix="review-") as tmp:
             folder = Path(tmp)
             # Source availability is relative to the database. Only the loopback
             # lab has access to this fresh, disposable model source directory.
+            if roots:
+                (folder / "check-roots").touch()
             sources = path.parent / "model-sources"
             if sources.is_dir():
                 shutil.copytree(sources, folder / "model-sources", symlinks=True)
@@ -85,6 +90,7 @@ def scenario(case, binary, report):
         with serve(lab, *args, **kwargs) as child:
             yield child
             capture(lab, "done")
+            capture(lab, "denied")
 
     path = Path(__file__).with_name(case + ".py")
     with patch.object(Terminal, "keys", review), patch.object(Lab, "serve", service), patch.object(sys, "argv", [str(path)]):

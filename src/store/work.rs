@@ -46,6 +46,7 @@ mod director;
 pub(crate) use director::authority::in_term as active_manager_term;
 pub(super) use director::coordination::initialize as initialize_manager_reviews;
 mod inspection;
+mod issuance;
 mod issue;
 mod knowledge;
 mod leadership;
@@ -248,6 +249,8 @@ pub(super) struct Board {
     automatic: bool,
     #[serde(skip)]
     dispatch: admission::Gate,
+    #[serde(skip)]
+    meeting_wake: BTreeSet<String>,
     enabled: bool,
     leader: Option<String>,
     seats: BTreeMap<String, Seat>,
@@ -310,6 +313,8 @@ struct Order {
     decisions: Vec<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     meeting_first: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    meeting_after: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     meeting_decision: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,10 +536,10 @@ impl Board {
         self.hydrate_legacy_owners(db, project)
     }
 
-    pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
+    pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<Vec<StoreEvent>> {
         let mut board = Self::load(db, p)?;
         if board.orders.is_empty() && !board.enabled {
-            return Ok(());
+            return Ok(vec![]);
         }
         if matches!(p.status.as_str(), "aborted" | "deleted") {
             delivery::invalidate(db, p, None)?;
@@ -550,7 +555,23 @@ impl Board {
             }
         }
         board.version += 1;
-        board.save(db, &p.name)
+        board.save(db, &p.name)?;
+        // Leadership changes may reopen an active round with a new roster.
+        // Keep every notice pending until the outer status transaction commits.
+        Ok(board
+            .meeting_wake
+            .into_iter()
+            .map(|id| Self::inbox_event(p, id))
+            .collect())
+    }
+
+    fn inbox_event(p: &ProjectRecord, id: String) -> StoreEvent {
+        StoreEvent {
+            project_name: p.name.clone(),
+            agent_id: Some(id),
+            kind: "work_inbox".into(),
+            payload: json!({}),
+        }
     }
 
     fn save(&mut self, db: &Connection, project: &str) -> Result<()> {
@@ -569,6 +590,9 @@ impl Board {
         self.reconcile_questions(db, project)?;
         self.record_assignments(db)?;
         resident::sync(db, project, self)?;
+        if !self.enabled && !self.orders.is_empty() {
+            self.meeting_wake = meetings::resident::sync(db, project, self)?;
+        }
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -623,7 +647,8 @@ impl Board {
         if o.parent.as_deref().is_some_and(|pid| {
             self.orders.iter().any(|root| {
                 root.id == pid
-                    && (root.hold
+                    && (root.meeting_first
+                        || root.hold
                         || root.approval
                         || root.state == "DRAFT"
                         || root.reconciliation.is_some())
@@ -702,15 +727,10 @@ impl Board {
             .into_iter()
             .filter(|(id, owner)| before.get(id) != Some(owner))
             .map(|(_, owner)| owner)
+            .chain(self.meeting_wake.iter().cloned())
             .collect();
-        for id in targets {
-            out.events.push(StoreEvent {
-                project_name: p.name.clone(),
-                agent_id: Some(id),
-                kind: "work_inbox".into(),
-                payload: json!({}),
-            });
-        }
+        out.events
+            .extend(targets.into_iter().map(|id| Self::inbox_event(p, id)));
         out
     }
 
@@ -758,6 +778,11 @@ impl Board {
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
         } else if !p.members.is_empty() {
+            view["capabilities"] = json!([
+                "meetings.v1",
+                "meetings.receipts.v1",
+                "meetings.resident.v1"
+            ]);
             let roles = roles::residents(db, p, &scope)?;
             for field in [
                 "seats",
@@ -820,7 +845,8 @@ impl Board {
                 } else if !o.owned_by(actor) {
                     value.as_object_mut().unwrap().remove("decisions");
                 }
-                let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
+                let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+                    || (o.state == "SUBMITTED" && o.meeting_waits.is_empty())
                 {
                     vec![]
                 } else {
@@ -895,7 +921,11 @@ impl Board {
         if r.get("technical_meeting").is_some() {
             return invalid("retired_meeting_settings_upgrade_client");
         }
-        if r.get("meeting_decision").is_some() && (actor != "0" || r.get("parent").is_some()) {
+        if ["meeting_decision", "reserve_decision", "meeting_when"]
+            .iter()
+            .any(|k| r.get(*k).is_some())
+            && (actor != "0" || r.get("parent").is_some())
+        {
             return invalid("requires_user");
         }
         if r.get("assistant_limit").is_some() {
@@ -1016,12 +1046,9 @@ impl Board {
         if require_independent && (parent.is_some() || !self.enabled) {
             return invalid("independent_check_requires_managed_goal");
         }
-        let meeting_decision = actor == "0" && parent.is_none() && flag(r, "meeting_decision")?;
-        let meeting_first =
-            actor == "0" && parent.is_none() && (meetings::requested(r)? || meeting_decision);
-        if meeting_first && !self.enabled {
-            return invalid("meeting_requires_on_demand");
-        }
+        let meeting_decision = meetings::reservation(r)?.unwrap_or(false);
+        let meeting_first = actor == "0" && parent.is_none() && meetings::requested(r)?;
+        let meeting_after = r["meeting_when"] == "after_work";
         if parent.is_none() {
             self.dispatch
                 .register(&id, r, self.enabled, self.automatic)?;
@@ -1042,6 +1069,7 @@ impl Board {
             feedback: vec![],
             git_check,
             meeting_decision,
+            meeting_after,
             meeting_proposal: None,
             meeting_review: None,
             meeting_first,
@@ -1133,16 +1161,13 @@ impl Board {
         }
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
-        if target.parent.is_none()
-            && (r.get("meeting_first").is_some()
-                || (!target.meeting_first && r["outcome"] != target.outcome))
-        {
-            // Rewording the outcome cannot silently lift the user's hold.
-            // The user may still remove it explicitly, independently of an
-            // already-open discussion or a reserved decision.
+        if r.get("meeting_first").is_some() || r.get("meeting_when").is_some() {
+            if actor != "0" || target.parent.is_some() {
+                return invalid("requires_user");
+            }
             target.meeting_first = meetings::requested(r)?;
-            if target.meeting_first && !self.enabled {
-                return invalid("meeting_requires_on_demand");
+            if r.get("meeting_when").is_some() {
+                target.meeting_after = r["meeting_when"] == "after_work";
             }
         }
         target.outcome = field(r, "outcome")?.into();
@@ -1153,28 +1178,14 @@ impl Board {
         if r.get("technical_meeting").is_some() {
             return invalid("retired_meeting_settings_upgrade_client");
         }
-        let newly_reserved = !target.meeting_decision && r["meeting_decision"] == true;
-        if r.get("meeting_decision").is_some() {
+        if let Some(reserved) = meetings::reservation(r)? {
             if actor != "0" || target.parent.is_some() {
                 return invalid("requires_user");
             }
-            target.meeting_decision = flag(r, "meeting_decision")?;
+            target.meeting_decision = reserved;
         }
-        let changed = prior != meetings::requirement(target);
-        if changed {
+        if prior != meetings::requirement(target) {
             target.decisions.clear();
-        }
-        if target.meeting_decision
-            && (newly_reserved
-                || changed
-                || !target.decisions.iter().any(|d| d["decided_by"] == "0"))
-        {
-            // A prior internal conclusion cannot satisfy a new, explicit
-            // personal decision, even if the engineering inputs did not change.
-            if !self.enabled {
-                return invalid("meeting_requires_on_demand");
-            }
-            target.meeting_first = true;
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
@@ -1382,12 +1393,24 @@ impl Board {
             return conflict("active_work_run");
         }
         if !o.meeting_waits.is_empty()
-            && matches!(op, "start" | "accept" | "submit" | "answer" | "wait")
+            && matches!(
+                op,
+                "start" | "accept" | "submit" | "answer" | "wait" | "rework" | "publish"
+            )
         {
             return conflict("meeting_required");
         }
         if !o.staffing_waits.is_empty() && matches!(op, "start" | "accept" | "answer") {
             return conflict("staffing_required");
+        }
+        if matches!(op, "publish" | "submit" | "accept" | "start")
+            && o.parent.as_ref().is_some_and(|parent| {
+                self.orders
+                    .iter()
+                    .any(|root| root.id == *parent && root.meeting_first)
+            })
+        {
+            return conflict("meeting_required");
         }
         if o.meeting_first && matches!(op, "accept" | "submit") {
             return conflict("meeting_required");
@@ -1944,7 +1967,8 @@ impl Store {
             }
             return grants::request(tx, &p, &mut b, req);
         }
-        if action.starts_with("meeting.") {
+        let resident_open = action == "meeting.open" && !b.enabled && actor != "0";
+        if action.starts_with("meeting.") && !resident_open {
             if actor != "0" {
                 return invalid("requires_user");
             }
@@ -2024,6 +2048,10 @@ impl Store {
             } else {
                 b.agent_page(&p, actor, req)?
             };
+            if actor != "0" && !b.enabled {
+                view["instance"] = json!(knowledge::uid(tx, project)?);
+                view["meeting_inbox"] = json!(meetings::resident::pending(tx, &p, &b, actor)?);
+            }
             interaction::progress(tx, &mut view)?;
             return Ok(ControlOutcome::plain(view));
         }
@@ -2195,7 +2223,9 @@ impl Store {
             }
             b.plan(tx, &p, actor, id, req)?;
         }
-        let mut result = if action == "plan" && actor != "0" && !b.enabled {
+        let mut result = if resident_open {
+            meetings::resident::open(tx, &p, &mut b, actor, req)?
+        } else if action == "plan" && actor != "0" && !b.enabled {
             if req.get("plan").is_none() {
                 return invalid("technical_plan_required");
             }
@@ -2256,6 +2286,9 @@ impl Store {
         }
         if let Some(id) = attempt {
             result["attempt"] = json!(id);
+        }
+        if action == "submit" && !b.enabled {
+            meetings::after_submit(tx, &p, &mut b, actor, req)?;
         }
         if action != "cancel.batch" {
             b.after_action(tx, &p, actor, req)?;
@@ -2606,13 +2639,7 @@ impl Store {
                     Completion::Final(run),
                     &reply,
                 )
-                .and_then(|()| {
-                    if candidate.orders[i].meeting_waits.is_empty() {
-                        knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply)
-                    } else {
-                        Ok(())
-                    }
-                })
+                .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
         } else {
             conflict("snapshot_order_changed")
         };
@@ -2836,7 +2863,10 @@ impl Store {
                 } else {
                     false
                 };
-                Ok(ControlOutcome::plain(json!({"work":pending,"plan":plan})))
+                let meetings = meetings::resident::pending(db, &p, &board, &agent)?;
+                Ok(ControlOutcome::plain(
+                    json!({"work":pending,"plan":plan,"meetings":meetings}),
+                ))
             }
             WorkCommand::RecallWork { run, candidates } => {
                 environment::recall(&self.db, &run, &candidates)
@@ -3242,6 +3272,9 @@ impl Board {
             composition::invalidate(db, p, self)?;
         }
         composition::complete(db, p, self, actor, id, completion, reply)?;
+        if op == "submit" {
+            meetings::after_submit(db, p, self, actor, &r)?;
+        }
         Ok(())
     }
 }

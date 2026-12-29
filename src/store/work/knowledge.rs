@@ -473,6 +473,16 @@ pub(super) fn capture(
     run: &str,
     reply: &Value,
 ) -> Result<()> {
+    // An in-flight reply that predates a meeting lock isn't a delivery.
+    // An after-work hold is acquired by the successful submission itself,
+    // so its run and handover must survive both preview and final capture.
+    let post_work = o.meeting_after
+        && o.parent.is_none()
+        && o.state == "SUBMITTED"
+        && reply["action"] == "submit";
+    if !o.meeting_waits.is_empty() && !post_work {
+        return Ok(());
+    }
     if reply["action"] == "submit" {
         o.delivery_run = Some(run.into());
     }

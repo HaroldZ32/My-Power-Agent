@@ -3,6 +3,8 @@
 use super::*;
 #[path = "meetings/autonomy.rs"]
 mod autonomy;
+#[path = "meetings/resident.rs"]
+mod resident;
 
 fn board(s: &mut Store) -> Value {
     user(s, "a", json!({"action":"list"}))
@@ -132,29 +134,22 @@ fn conclusion(job: &Value) -> Value {
 }
 
 #[test]
-fn meeting_prerequisite_obeys_explicit_choice_and_only_clear_opening_instructions() {
+fn meeting_prerequisite_is_typed_and_independent_of_reservation() {
     let (_f, mut s, _) = setup(2);
-    for (outcome, choice, expected) in [
-        ("不用先开会，直接做", None, false),
-        ("记录里写了先开会", None, false),
-        ("Do not meet first", None, false),
-        ("Meet firstly", None, false),
-        ("先开会吗？", None, false),
-        ("先开会，再做", Some(false), false),
-        ("先开会，再做", None, true),
-        ("test", Some(true), true),
+    for (timing, expected) in [
+        ("none", false),
+        ("before_work", true),
+        ("after_work", false),
     ] {
         let mut r = goal();
-        r["outcome"] = json!(outcome);
-        r["scope"] = json!("先开会");
-        r["acceptance"] = json!("documentation includes meet first");
-        if let Some(choice) = choice {
-            r["meeting_first"] = json!(choice);
-        }
+        r["meeting_when"] = json!(timing);
+        r["reserve_decision"] = json!(true);
         write(&mut s, "a", r);
-        let b = board(&mut s);
-        let row = b["orders"].as_array().unwrap().last().unwrap();
-        assert_eq!(row["meeting_first"] == true, expected, "{outcome}");
+        let board = board(&mut s);
+        let row = board["orders"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["meeting_first"] == true, expected);
+        assert_eq!(row["meeting_after"] == true, timing == "after_work");
+        assert_eq!(row["meeting_decision"], true);
     }
 }
 
@@ -185,25 +180,16 @@ fn meeting_prerequisite_can_be_removed_but_an_open_discussion_still_blocks_work(
 }
 
 #[test]
-fn meeting_prerequisite_is_rejected_before_resident_creation_and_legacy_holds_can_be_released() {
+fn resident_meeting_prerequisite_can_be_released_explicitly() {
     let f = Fixture::new();
     let mut s = f.open();
-    let mut req = goal();
-    req["meeting_first"] = json!(true);
-    req["version"] = json!(0);
-    req["request_id"] = json!("unsupported");
-    let err = s
-        .execute_control(ControlCommand::Work(W::User {
-            project: "demo".into(),
-            request: req,
-        }))
-        .unwrap_err();
-    assert_eq!(err.code(), "meeting_requires_on_demand");
-    assert_eq!(user(&mut s, "demo", json!({"action":"list"}))["version"], 0);
     let mut r = goal();
-    r["outcome"] = json!("不用先开会");
+    r["meeting_first"] = json!(true);
     let g = write(&mut s, "demo", r.clone());
-    f.db().execute("UPDATE work_boards SET body=json_set(body,'$.orders[0].meeting_first',json('true')) WHERE project='demo'", []).unwrap();
+    assert_eq!(
+        user(&mut s, "demo", json!({"action":"list"}))["orders"][0]["meeting_first"],
+        true
+    );
     r["action"] = json!("revise");
     r["id"] = g["id"].clone();
     r["meeting_first"] = json!(false);
@@ -219,7 +205,8 @@ fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes
     let mut r = goal();
     r["action"] = json!("revise");
     r["id"] = spec["goal"].clone();
-    r["outcome"] = json!("先开会，再处理跨设备登录");
+    r["outcome"] = json!("r1");
+    r["meeting_first"] = json!(true);
     r["meeting_decision"] = json!(true);
     write(&mut s, "a", r);
     let job = internal(&mut s, W::Next);
@@ -288,7 +275,7 @@ fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes
     assert_eq!(final_copy["review"]["sources"][1], decision["source"]);
     for (query, found) in [
         ("Five Failed", true),
-        ("跨设备登录", true),
+        ("r1", true),
         ("Lock after five", false),
         ("Counter is global", true),
         ("monotonic", true),
@@ -307,7 +294,7 @@ fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes
         );
         if found {
             let row = &result["items"][0];
-            assert_eq!(row["goal_outcome"], "先开会，再处理跨设备登录");
+            assert_eq!(row["goal_outcome"], "r1");
             assert_eq!(row["roster"].as_array().unwrap().len(), 3);
             assert!(row.get("draft").is_none());
             if query == "monotonic" {

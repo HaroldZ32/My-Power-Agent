@@ -87,7 +87,7 @@ pub(super) fn respond(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
         return conflict("stale_question");
     }
     let opts = options(
-        &q.options.unwrap_or_default(),
+        &q.options.unwrap_or_else(|| json!([])),
         &q.metadata.unwrap_or_default(),
     )?;
     let text = response(&opts, req)?;

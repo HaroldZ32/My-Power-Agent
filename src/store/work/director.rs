@@ -416,7 +416,7 @@ impl Store {
         }
         let m = appointment(&tx)?;
         if action.starts_with("coordination.") {
-            let result = coordination::handle(&tx, &m, req, generated.as_ref(), self.capacity)?;
+            let result = coordination::handle(&tx, &m, req, generated.as_ref())?;
             tx.commit()?;
             return Ok(result);
         }
