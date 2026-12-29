@@ -47,6 +47,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["after"]["description"] =
         json!("Required receipts from registered operations or items in this batch.");
     properties["outcome"]["description"] = json!("Only the requested result for this item.");
+    properties["work_kind"]["description"] = json!("read_only requests a report or investigation without edits and omits write_scope. change requests modifications. Keep explicit file limits in write_scope.");
     properties["dispatch"]["default"] = json!(Dispatch::Execute);
     properties["route"]["default"] = json!(Route::Appointed);
     properties["review"]["default"] = json!(Review::Policy);
