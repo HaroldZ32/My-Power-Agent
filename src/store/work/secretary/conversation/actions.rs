@@ -86,7 +86,13 @@ fn authorize(
     Ok((p, op))
 }
 
-fn constraints(tx: &Transaction<'_>, req: &Value, op: &Operation, b: &Board) -> Result<Value> {
+fn constraints(
+    tx: &Transaction<'_>,
+    req: &Value,
+    op: &Operation,
+    p: &ProjectRecord,
+    b: &Board,
+) -> Result<Value> {
     let project = field(req, "project")?;
     let uid = field(req, "expected_instance")?;
     let mut data = json!({"dispatch_protocol":2,"project":project,"policy_version":req["expected_policy_version"],
@@ -109,6 +115,8 @@ fn constraints(tx: &Transaction<'_>, req: &Value, op: &Operation, b: &Board) -> 
                 parent: None,
                 plan: None,
             })?;
+            let bound = execution_scope::Bound::load(create, &inbound, p, b)?;
+            data["execution_blocker"] = json!(bound.initial_blocker());
             let office = director::appointment(tx)?;
             if create.route == Route::Appointed
                 && director::authority::permits_dispatch(&office["policy"], project, uid, now_ms())
@@ -222,7 +230,7 @@ pub(super) fn request(
         return Ok(ControlOutcome::plain(body["receipt"].clone()));
     }
     let b = Board::load(tx, &p)?;
-    let expected = constraints(tx, &req, &op, &b)?;
+    let expected = constraints(tx, &req, &op, &p, &b)?;
     let binding = json!([
         origin,
         device.map(|d| &d.permissions),
@@ -241,8 +249,12 @@ pub(super) fn request(
         card["may_start"] = json!(
             expected["execution_authorized"] == true
                 && expected["manager"].is_null()
+                && expected["execution_blocker"].is_null()
                 && matches!(&op,Operation::Create(c) if c.dispatch==Dispatch::Execute && c.after.is_empty() && c.assignee_ref.is_none())
         );
+        if expected["execution_blocker"].is_string() {
+            card["blocked"] = expected["execution_blocker"].clone();
+        }
         ticket["project"] = json!(p.name);
         ticket["instance"] = req["expected_instance"].clone();
         ticket["policy_version"] = req["expected_policy_version"].clone();

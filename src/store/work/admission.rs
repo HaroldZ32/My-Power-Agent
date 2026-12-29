@@ -177,7 +177,8 @@ impl Gate {
             .map_or("historical", String::as_str)
     }
     pub(super) fn permits(&self, o: &Order) -> bool {
-        o.planning || permits(self.allowed.as_deref(), &o.write_paths, o.bound_to_policy)
+        execution_scope::blocker(o).is_none()
+            && (o.planning || permits(self.allowed.as_deref(), &o.write_paths, o.bound_to_policy))
     }
     pub(super) fn reason(&self, o: &Order) -> Option<&'static str> {
         if o.reconciliation.is_some() {
@@ -191,6 +192,9 @@ impl Gate {
             .contains(o.parent.as_ref().unwrap_or(&o.id))
         {
             return Some("project_execution_authorization_required");
+        }
+        if let Some(reason) = execution_scope::blocker(o) {
+            return Some(reason);
         }
         if !self.permits(o) {
             return Some("write_permission_changed");

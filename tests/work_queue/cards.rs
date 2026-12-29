@@ -638,3 +638,24 @@ fn v26_signed_question_requires_current_revision_and_text_answer_wakes_once() {
     assert_eq!(answer.value, replay.value);
     assert!(replay.wake.is_none());
 }
+
+#[test]
+fn v26_execution_scope_blocks_preview_and_receipt_before_first_claim() {
+    let (_fixture, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    write(&mut s, "app", json!({"action":"leave","agent":"2"}));
+    req["operation"]["work_kind"] = json!("change");
+    let review = internal(&mut s, conversation(req.clone()));
+    assert_eq!(review["card"]["may_start"], false);
+    assert_eq!(review["card"]["blocked"], "missing_implementation_member");
+    let sent = approved(&req, &review);
+    let issued = internal(&mut s, conversation(sent.clone()));
+    assert_eq!(issued["blocked"], review["card"]["blocked"]);
+    assert_eq!(issued["claimed"], false);
+    assert_eq!(
+        board(&mut s)["orders"][0]["dispatch_blocker"],
+        issued["blocked"]
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(issued, internal(&mut s, conversation(sent)));
+}

@@ -10,6 +10,7 @@ pub(super) mod continuation;
 mod delivery;
 pub(super) mod direct;
 mod environment;
+mod execution_scope;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
 pub(super) mod interaction;
@@ -144,6 +145,13 @@ pub enum WorkCommand {
     CheckResident {
         agent: String,
         project: String,
+    },
+    ResidentPublication {
+        published: bool,
+        project: String,
+        job: Box<Value>,
+        base: String,
+        commit: String,
     },
     ResidentScope {
         agent: String,
@@ -327,6 +335,8 @@ struct Order {
     commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_scope: Option<execution_scope::Bound>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     scope_request: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +474,7 @@ impl Board {
             .unwrap_or_default();
         board.dispatch = admission::Gate::load(db, &project.name, &board)?;
         board.hydrate_blockers(db, project, mailbox_state(db))?;
+        execution_scope::hydrate(db, project, &mut board)?;
         Ok(board)
     }
 
@@ -948,7 +959,14 @@ impl Board {
         let root = parent
             .as_deref()
             .and_then(|id| self.orders.iter().find(|o| o.id == id));
+        if r.get("write_scope").is_some() || r.get("dispatch_scope").is_some() {
+            return invalid("invalid_work_scope_fields");
+        }
         let mut write_paths = runs::grants(r, root)?;
+        if let Some(parent) = root {
+            execution_scope::check_plan(parent, &write_paths)?;
+        }
+        let dispatch_scope = root.and_then(|parent| parent.dispatch_scope.clone());
         let (planning, read_only) = planning::validate_create(r, root, &write_paths)?;
         let bound_to_policy = root.map_or_else(
             || {
@@ -1038,6 +1056,7 @@ impl Board {
             result: None,
             commit: None,
             write_paths,
+            dispatch_scope,
             scope_request: Value::Null,
             snapshot_id: None,
             snapshot_base: None,
@@ -1319,6 +1338,14 @@ impl Board {
         if op == "create" {
             if let Some(pid) = r["parent"].as_str() {
                 let parent = &self.orders[self.index(pid)?];
+                if parent.dispatch_scope.is_some() {
+                    if r["parent_version"] != parent.version {
+                        return conflict("stale_parent_version");
+                    }
+                    if r.get("verify_order").is_none() {
+                        execution_scope::check_owner(parent, field(r, "owner")?)?;
+                    }
+                }
                 if !self.blockers(parent, p).is_empty() {
                     return conflict("work_order_locked");
                 }
@@ -1393,6 +1420,18 @@ impl Board {
         if op == "start" && owner && o.state == "READY" && !self.blockers(o, p).is_empty() {
             return conflict("work_order_locked");
         }
+        if op == "submit"
+            && o.dispatch_scope.is_some()
+            && o.parent.is_none()
+            && !o.read_only
+            && !self.orders.iter().any(|child| {
+                child.parent.as_deref() == Some(id)
+                    && child.state == "ACCEPTED"
+                    && !child.write_paths.is_empty()
+            })
+        {
+            return conflict("implementation_delivery_required");
+        }
         if matches!(op, "submit" | "cancel")
             && self.orders.iter().any(|c| {
                 c.parent.as_deref() == Some(id)
@@ -1403,6 +1442,7 @@ impl Board {
         }
         if op == "reassign" && manager && o.parent.is_some() {
             let new_owner = field(r, "owner")?;
+            execution_scope::check_owner(o, new_owner)?;
             if !self.seats.contains_key(new_owner) || self.leader(new_owner) {
                 return invalid("invalid_member");
             }
@@ -2100,6 +2140,21 @@ impl Store {
         }
         let before = b.resident_targets(&p);
         let mut attempt = None;
+        if action == "create" && !b.enabled && actor != "0" {
+            if let Some(id) = req["parent"].as_str() {
+                let parent = &b.orders[b.index(id)?];
+                if parent.dispatch_scope.is_some() {
+                    if parent.state != "RUNNING"
+                        || !parent.owned_by(actor)
+                        || !b.leader(actor)
+                        || b.dispatch.reason(parent).is_some()
+                    {
+                        return conflict("stale_order_attempt");
+                    }
+                    resident::verify(tx, &p, actor, parent, req)?;
+                }
+            }
+        }
         if action == "start" {
             let o = &b.orders[b.index(field(req, "id")?)?];
             attempt = Some(resident::claim(tx, &p, &b, actor, o)?);
@@ -2107,6 +2162,11 @@ impl Store {
             let id = field(req, "id")?;
             let o = &b.orders[b.index(id)?];
             resident::verify(tx, &p, actor, o, req)?;
+            if o.dispatch_scope.is_some()
+                && (b.dispatch.reason(o).is_some() || !b.blockers(o, &p).is_empty())
+            {
+                return conflict("work_order_locked");
+            }
             if !b.dispatch.permits(o) {
                 return conflict("write_permission_changed");
             }
@@ -2164,6 +2224,16 @@ impl Store {
         } else {
             b.apply(&p, actor, req)?
         };
+        if matches!(action, "plan" | "start") && actor != "0" && !b.enabled {
+            let order = &b.orders[b.index(field(req, "id")?)?];
+            result["order_version"] = json!(order.version);
+            result["write_paths"] = if action == "plan" || order.parent.is_some() {
+                json!(order.write_paths)
+            } else {
+                json!([])
+            };
+            result["dispatch_scope"] = json!(order.dispatch_scope);
+        }
         if let Some(id) = attempt {
             result["attempt"] = json!(id);
         }
@@ -2693,6 +2763,18 @@ impl Store {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
             }
+            WorkCommand::ResidentPublication {
+                project,
+                job,
+                base,
+                commit,
+                published,
+            } => {
+                let tx = self.db.transaction()?;
+                resident::publication(&tx, &project, &job, &base, &commit, published)?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(json!({})))
+            }
             WorkCommand::ResidentScope { agent, project } => Ok(ControlOutcome::plain(
                 resident::scope(&self.db, &project, &agent)?,
             )),
@@ -3033,6 +3115,10 @@ impl Board {
                 }
                 if op == "create" {
                     a["parent"] = json!(id);
+                    // A managed batch is already bound to this running parent.
+                    if a.get("parent_version").is_none() {
+                        a["parent_version"] = json!(self.orders[self.index(id)?].version);
+                    }
                     if let Some(deps) = a.get_mut("depends_on").and_then(Value::as_array_mut) {
                         for dep in deps {
                             if let Some(resolved) = dep.as_str().and_then(|k| refs.get(k)) {

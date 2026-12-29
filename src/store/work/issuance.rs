@@ -81,6 +81,10 @@ pub(super) fn create(
         parent: None,
         plan: None,
     })?;
+    // The source link is installed by item.complete below. Build the same
+    // scope as a later board load now so the initial receipt includes any
+    // missing implementation member or workspace baseline.
+    let bound = execution_scope::Bound::load(&spec, &inbound, &p, &board)?;
     let mode = match spec.dispatch {
         Dispatch::Execute => "execute",
         Dispatch::Register => "draft",
@@ -111,56 +115,14 @@ pub(super) fn create(
         return conflict("root_already_created");
     }
     let mut out = Store::work_tx(tx, project, "0", &input, None)?;
-    let board = Board::load(tx, &p)?;
-    let order = &board.orders[board.index(field(&out.value, "id")?)?];
+    let mut board = Board::load(tx, &p)?;
+    let index = board.index(field(&out.value, "id")?)?;
+    board.orders[index].dispatch_scope = Some(bound);
+    let order = &board.orders[index];
     out.value = json!({"operation_id":operation,"item":spec.item,"project":project,"project_ref":uid,
         "goal":order.id,"version":order.version,"state":order.state,"claimed":order.run.is_some(),
         "execution":board.dispatch.intent(order),"blocked":board.dispatch.reason(order),
         "planning":order.planning,"no_reply":spec.no_reply});
     item.complete(tx, Action::Root, operation, &out.value)?;
     Ok(out)
-}
-
-pub(super) fn check_plan(
-    db: &Connection,
-    p: &ProjectRecord,
-    root: &Order,
-    paths: &[String],
-) -> Result<()> {
-    let uid = knowledge::uid(db, &p.name)?;
-    let saved = db
-        .query_row(
-            "SELECT constraints_json FROM order_dispatch WHERE uid=? AND order_id=?
-        AND constraints_json->>'dispatch_protocol'=2",
-            params![uid, root.id],
-            |r| stored_json(r.get(0)?),
-        )
-        .optional()?;
-    if let Some(saved) = saved {
-        let spec: Create = decode(saved["create"].to_string())?;
-        let inbound: Vec<String> = decode(saved["inbound"].to_string())?;
-        let current = planning::project_paths(db, &p.name)?.unwrap_or_else(|| vec![".".into()]);
-        let allowed = spec.effective_scope(WriteLimits {
-            inbound: &inbound,
-            current: &current,
-            parent: None,
-            plan: None,
-        })?;
-        if paths.iter().any(|path| !allowed.allows_subtree(path)) {
-            return conflict("outside_dispatch_write_scope");
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn check_delivery(db: &Connection, uid: &str, order: &str) -> Result<()> {
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM order_dispatch WHERE uid=? AND order_id=? AND
-            constraints_json->>'$.create.delivery'='local_only')",
-        params![uid, order],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return conflict("local_delivery_only");
-    }
-    Ok(())
 }
