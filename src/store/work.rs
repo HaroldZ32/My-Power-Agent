@@ -734,7 +734,25 @@ impl Board {
         out
     }
 
-    fn user_view(&self, db: &Connection, p: &ProjectRecord) -> Result<Value> {
+    // A console mention is scoped to the board snapshot, immutable person,
+    // displayed profile and appointment. No identity or roster goes to a model.
+    fn member_ref(&self, uid: &str, id: &str, identity: &str, revision: i64) -> Option<Value> {
+        if !self.enabled || !self.seats.contains_key(id) {
+            return None;
+        }
+        let appointment = self.appointments.get(id)?;
+        let proof = sha256_hex(
+            &json!([uid, self.version, id, identity, revision, appointment]).to_string(),
+        );
+        Some(json!({"agent_id":id,"member_ref":proof}))
+    }
+
+    fn user_view(
+        &self,
+        db: &Connection,
+        p: &ProjectRecord,
+        include_mentions: bool,
+    ) -> Result<Value> {
         let mut view = self.view(p, "0");
         let mut stmt=db.prepare("SELECT id,order_id,owner,started_ms,result IS NOT NULL FROM work_runs WHERE project=? AND ended_ms IS NULL")?;
         let runs = stmt
@@ -802,12 +820,31 @@ impl Board {
         }
         if let Some(seats) = view["seats"].as_object() {
             let mut names = BTreeMap::new();
-            let mut stmt =
-                db.prepare_cached("SELECT display_name FROM person_profiles WHERE agent=?")?;
+            let mut refs = BTreeMap::new();
+            let mut stmt = db.prepare_cached(
+                "SELECT display_name,identity,revision FROM person_profiles WHERE agent=?",
+            )?;
             for id in seats.keys() {
-                if let Some(display) = stmt.query_row([id], |r| r.get::<_, String>(0)).optional()? {
-                    names.insert(id, display);
+                if let Some((display, identity, revision)) = stmt
+                    .query_row([id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    names.insert(id.clone(), display);
+                    if include_mentions {
+                        if let Some(reference) = self.member_ref(&scope, id, &identity, revision) {
+                            refs.insert(id.clone(), reference);
+                        }
+                    }
                 }
+            }
+            if !refs.is_empty() {
+                view["member_refs"] = json!(refs);
             }
             view["display_names"] = json!(names);
         }
@@ -817,7 +854,7 @@ impl Board {
     // Proposals can leave the admin console and secretary replies are saved
     // for replay. Neither should carry a live owner check or private meetings.
     fn shared_view(&self, db: &Connection, p: &ProjectRecord) -> Result<Value> {
-        let mut view = self.user_view(db, p)?;
+        let mut view = self.user_view(db, p, false)?;
         for order in view["orders"].as_array_mut().unwrap() {
             order.as_object_mut().unwrap().remove("owner_verified");
         }
@@ -2050,7 +2087,7 @@ impl Store {
         }
         if action == "list" {
             let mut view = if actor == "0" {
-                b.user_view(tx, &p)?
+                b.user_view(tx, &p, false)?
             } else {
                 b.agent_page(&p, actor, req)?
             };

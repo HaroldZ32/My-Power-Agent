@@ -27,6 +27,7 @@ pub(super) struct Composer {
 #[derive(Default)]
 pub(super) struct Draft {
     pub editor: Editor,
+    mention: Option<Mention>,
     // Clipboard, history, and model suggestions require a fresh preview
     // before transfer, regardless of the words in the draft.
     pub(super) review_transfer: bool,
@@ -39,7 +40,52 @@ pub(super) struct Draft {
     mode: Option<Action>,
 }
 
+// Only a menu gesture can produce a binding. Editing the selected span
+// invalidates it, including when the user types the same bytes back.
+enum Mention {
+    Bound { end: usize, reference: Value },
+    Expired,
+}
+
 impl Draft {
+    pub(super) fn expire_mention(&mut self) {
+        if self.mention.is_some() {
+            self.mention = (!self.editor.text.is_empty()).then_some(Mention::Expired);
+        }
+    }
+
+    fn edit(&mut self, apply: impl FnOnce(&mut Editor)) {
+        let old = (self.editor.cursor, self.editor.text.len());
+        apply(&mut self.editor);
+        if old.1 != self.editor.text.len()
+            && matches!(self.mention,
+            Some(Mention::Bound{end,..}) if self.editor.cursor.min(old.0) < end)
+        {
+            self.expire_mention();
+        }
+        if self.editor.text.is_empty() {
+            self.mention = None;
+        }
+    }
+
+    pub(super) fn mention(&self, board: &Value) -> Result<Option<Value>> {
+        match &self.mention {
+            None => Ok(None),
+            Some(Mention::Bound { reference, .. })
+                if reference["agent_id"].is_string()
+                    && reference["member_ref"].is_string()
+                    && board["member_refs"][text(&reference["agent_id"])] == *reference =>
+            {
+                Ok(Some(reference.clone()))
+            }
+            _ => Err(tr(
+                "Select one current team member again, or clear the draft.",
+                "请重新选择一位在任成员，或清空草稿。",
+            )
+            .into()),
+        }
+    }
+
     pub fn action(&self) -> Action {
         self.mode.unwrap_or(Action::Write)
     }
@@ -48,6 +94,7 @@ impl Draft {
         if self.history.is_empty() {
             return;
         }
+        self.expire_mention();
         let (index, original) = self
             .recalled
             .take()
@@ -77,6 +124,7 @@ impl Draft {
                 self.history.truncate(50);
             }
             self.editor = Editor::default();
+            self.mention = None;
             self.mode = None;
             self.review_transfer = false;
             self.recalled = None;
@@ -90,7 +138,7 @@ pub(super) enum Choice {
     Personal(personal::Operation, Value),
     Related(Op, Value),
     Suggestion(String),
-    Mention(String),
+    Mention(String, Value),
     Perform(Op),
     Settings,
     Help,
@@ -154,6 +202,7 @@ impl App {
             return;
         }
         self.composer.menu = None;
+        self.composer.draft.expire_mention();
         self.composer.reading = reading::Viewport::default();
         self.clear_dialogue();
         self.nav.reset_conversation();
@@ -202,7 +251,10 @@ impl App {
                 }
             }
             for (id, name) in names {
-                options.push((format!("@{id}  {name}"), Choice::Mention(id)));
+                options.push((
+                    format!("@{id}  {name}"),
+                    Choice::Mention(id.clone(), self.data["board"]["member_refs"][&id].clone()),
+                ));
             }
         } else if self.direct.open() {
             use direct::Operation::*;
@@ -439,7 +491,9 @@ impl App {
                     && menu.query.is_empty()
                     && c == (if menu.mention { '@' } else { '/' }) =>
             {
-                self.composer.draft.editor.insert(&c.to_string());
+                self.composer
+                    .draft
+                    .edit(|editor| editor.insert(&c.to_string()));
                 return None;
             }
             Char(c) => {
@@ -477,10 +531,24 @@ impl App {
                         Choice::Related(op, target) => return Some((op, target.to_string())),
                         Choice::Suggestion(value) => {
                             self.composer.draft.review_transfer = true;
-                            self.composer.draft.editor.insert(&value);
+                            self.composer.draft.edit(|editor| editor.insert(&value));
                         }
-                        Choice::Mention(id) => {
-                            self.composer.draft.editor.insert(&format!("@{id} "))
+                        Choice::Mention(id, reference) => {
+                            let draft = &mut self.composer.draft;
+                            draft.editor.insert(&format!("@{id} "));
+                            draft.mention = Some(
+                                if matches!(draft.mention, Some(Mention::Bound { .. }))
+                                    || reference["agent_id"] != id
+                                    || self.data["board"]["member_refs"][&id] != reference
+                                {
+                                    Mention::Expired
+                                } else {
+                                    Mention::Bound {
+                                        end: draft.editor.cursor - 1,
+                                        reference,
+                                    }
+                                },
+                            );
                         }
                         Choice::Perform(Op::Talk(
                             a @ (Action::Write
@@ -548,13 +616,13 @@ impl App {
             Esc => {
                 self.composer.browsing = true;
             }
-            Char('n' | 'j') if ctrl => draft.editor.multiline("\n"),
+            Char('n' | 'j') if ctrl => draft.edit(|editor| editor.multiline("\n")),
             Enter
                 if key
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
             {
-                draft.editor.multiline("\n")
+                draft.edit(|editor| editor.multiline("\n"))
             }
             Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
             Char('o') if ctrl && home => {
@@ -638,7 +706,7 @@ impl App {
                     self.dialog = Some(Dialog::Confirm(Op::Talk(action), value));
                 }
             }
-            code => draft.editor.edit(code),
+            code => draft.edit(|editor| editor.edit(code)),
         }
         None
     }
@@ -681,7 +749,7 @@ impl App {
                 None if self.tab == Tab::People => self.people_paste(value),
                 None if editing => {
                     self.composer.draft.review_transfer = true;
-                    self.composer.draft.editor.multiline(value);
+                    self.composer.draft.edit(|editor| editor.multiline(value));
                 }
                 _ => {}
             }

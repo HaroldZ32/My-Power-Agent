@@ -100,6 +100,9 @@ impl App {
         let mut request = json!({"action":"draft","step":"interpret","permit":"utterance_only","text":raw,
             "expected_policy_version":self.room.status["version"],"project":self.project,
             "expected_instance":self.data["board"]["instance"]});
+        if let Some(mention) = self.composer.draft.mention(&self.data["board"])? {
+            request["mention"] = mention;
+        }
         if self.proposal_active() {
             request["draft_id"] = d["draft_id"].clone();
             request["revision"] = d["revision"].clone();
@@ -253,6 +256,9 @@ impl App {
         if request["project"] != self.project
             || request["expected_instance"] != self.data["board"]["instance"]
             || request["expected_policy_version"] != self.room.status["version"]
+            || request.get("mention") != self.composer.draft.mention(&self.data["board"])?.as_ref()
+            || request.get("mention").is_some()
+                && request["text"] != self.composer.draft.editor.text.trim()
         {
             return Err("stale_interpretation_approval".into());
         }
@@ -564,6 +570,60 @@ mod dialogue_tests {
             "text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5
         }));
         app
+    }
+
+    #[tokio::test]
+    async fn verified_mention_follows_only_the_unchanged_selection_in_this_panel() {
+        let client = AdminClient::connect_unix("/no-mpa-test-socket".into());
+        use composer::Draft;
+        use KeyCode::{Char, Enter};
+        let press = |app: &mut App, code| assert!(app.key(KeyEvent::from(code)).is_none());
+        let mut app = configured();
+        app.tab = Tab::Conversation;
+        app.data["board"]["seats"]["42"] = json!({"display_name":"person"});
+        app.reset();
+        app.room.status = json!({"version":1,"policy":{"secretary":{"harness":"pi","model":"fixture"}},"capabilities":["secretary.interpret.v1"]});
+        let reference = json!({"agent_id":"42","member_ref":"ref-a"});
+        app.data["board"]["member_refs"]["42"] = reference.clone();
+        press(&mut app, Char('@'));
+        press(&mut app, Enter);
+        press(&mut app, Char('x'));
+        let original = app.composer.draft.editor.text.clone();
+        app.offer_interpretation(&client, &original).await.unwrap();
+        assert_eq!(
+            app.composer.consent.request.as_ref().unwrap()["mention"],
+            reference
+        );
+        assert!(!app.consent_text(false).contains("ref-a"));
+        app.dialog = None;
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        app.paste("@");
+        assert_eq!(app.composer.draft.editor.text, original);
+        assert!(app.offer_interpretation(&client, &original).await.is_err());
+        app.composer.draft = Draft::default();
+        app.paste(&original);
+        app.offer_interpretation(&client, &original).await.unwrap();
+        assert!(app
+            .composer
+            .consent
+            .request
+            .as_ref()
+            .unwrap()
+            .get("mention")
+            .is_none());
+        app.dialog = None;
+        app.composer.draft = Draft::default();
+        press(&mut app, Char('@'));
+        app.data["board"]["member_refs"]["42"]["member_ref"] = json!("ref-b");
+        press(&mut app, Enter);
+        assert!(app.composer.draft.mention(&app.data["board"]).is_err());
+        app.composer.draft = Draft::default();
+        press(&mut app, Char('@'));
+        press(&mut app, Enter);
+        app.switch(Tab::Work);
+        app.switch(Tab::Conversation);
+        assert!(app.composer.draft.mention(&app.data["board"]).is_err());
     }
 
     #[tokio::test]

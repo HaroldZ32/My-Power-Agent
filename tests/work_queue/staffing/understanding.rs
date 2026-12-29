@@ -376,3 +376,75 @@ fn an_unnamed_interpreted_headcount_can_still_review_two_recommendations() {
     assert_eq!(d["preview"]["added"].as_array().unwrap().len(), 2);
     assert_eq!(staff(&mut s, q).unwrap(), before);
 }
+
+#[test]
+fn interpreted_member_is_bound_to_the_menu_selection_before_and_after_the_call() {
+    let (f, mut s, q, mut input) = setup_call();
+    let seed = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"},{"agent":"2","harness":"pi"},{"agent":"3","harness":"pi"}]}),
+        "seed",
+    );
+    staff(&mut s, seed).unwrap();
+    let db = f.db();
+    for (id, display) in [("2", "other"), ("3", "2")] {
+        db.execute(
+            "UPDATE person_profiles SET display_name=?, revision=revision+1 WHERE agent=?",
+            [display, id],
+        )
+        .unwrap();
+    }
+    let board =
+        internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone();
+    let mention = &board["member_refs"]["2"];
+    assert_eq!(mention["agent_id"], "2");
+    for bad in [
+        Value::Null,
+        json!({"agent_id":"2"}),
+        json!({"agent_id":"3","member_ref":mention["member_ref"]}),
+    ] {
+        input["mention"] = bad;
+        assert!(staff(&mut s, input.clone()).is_err());
+    }
+    input["mention"] = mention.clone();
+    for (i, answer) in [
+        json!({"action":"progress"}),
+        json!({"action":"progress","name":"2"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        input["request_id"] = json!(format!("read-{i}"));
+        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+        let result = finish(&mut s, &input, answer);
+        assert_eq!(result["people"][0]["id"], "2");
+        assert_eq!(result["people"][0]["name"], "other");
+        assert_eq!(staff(&mut s, input.clone()).unwrap(), result);
+    }
+    input["request_id"] = json!("stale");
+    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+    db.execute(
+        "UPDATE person_profiles SET revision=revision+1 WHERE agent='2'",
+        [],
+    )
+    .unwrap();
+    let answer = json!({"action":"configure","name":"2","harness":"codex"});
+    assert_eq!(
+        finish(&mut s, &input, answer.clone())["status"],
+        "discarded"
+    );
+    input["request_id"] = json!("fresh");
+    assert!(staff(&mut s, input.clone()).is_err());
+    let current =
+        internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone();
+    input["mention"] = current["member_refs"]["2"].clone();
+    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+    let draft = finish(&mut s, &input, answer);
+    assert_eq!(draft["preview"]["effects"][0]["agent"], "2", "{draft}");
+    assert_eq!(draft["selected"][0]["name"], "other");
+    assert_eq!(
+        current,
+        internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone()
+    );
+}

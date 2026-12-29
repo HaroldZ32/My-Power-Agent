@@ -18,7 +18,7 @@ pub(super) fn process(
     d: &Value,
     request: &Value,
     cached: Option<(String, String)>,
-    active_project: bool,
+    project: &ProjectRecord,
 ) -> Result<Next> {
     let input = &request["input"];
     let key = field(input, "request_id")?;
@@ -61,7 +61,30 @@ pub(super) fn process(
 
     let raw = field(input, "text")?;
     let continuing = active(d);
-    let valid = active_project
+    // Check at reserve, at the pre-dispatch gate, and again at finish.
+    // A stale menu selection must not fall through to a name lookup.
+    let mut selected = None;
+    if let Some(mention) = input.get("mention") {
+        if let Some(id) = mention["agent_id"].as_str() {
+            let board = Board::load(tx, project)?;
+            let profile: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT identity,revision FROM person_profiles WHERE agent=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((identity, revision)) = profile {
+                if board.member_ref(uid, id, &identity, revision).as_ref() == Some(mention) {
+                    selected = Some(id);
+                }
+            }
+        }
+    }
+    let valid = project.status == "active"
+        && project.members.is_empty()
+        && (input.get("mention").is_none()
+            || selected.is_some() && (!continuing || d["intent"]["change"] == true))
         && service.policy.secretary.is_some()
         && input["expected_policy_version"] == service.version
         && input["permit"] == "utterance_only"
@@ -97,7 +120,7 @@ pub(super) fn process(
         // A transport failure leaves dispatch uncertain.
         return Ok(Next::Return(previous.unwrap_or_default()));
     };
-    let Some(turn) = proposal::interpret::extract(reply, continuing) else {
+    let Some(turn) = proposal::interpret::extract(reply, continuing, selected) else {
         return complete(json!({"kind":"interpret","instance":uid,"request_id":key,
             "status":"answer","reason":"not_understood"}));
     };
