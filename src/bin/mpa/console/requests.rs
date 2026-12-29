@@ -41,7 +41,7 @@ pub(super) fn order_line(o: &Value) -> String {
     line
 }
 
-pub(super) fn order_update(o: &Value) -> String {
+pub(super) fn order_update(o: &Value, summarized: bool) -> String {
     let title = match text(&o["status"]) {
         "unavailable" => return tr("Report unavailable", "报告已不可用").into(),
         "accepted" => tr("Accepted", "已验收"),
@@ -91,6 +91,11 @@ pub(super) fn order_update(o: &Value) -> String {
         }
     }
     for key in ["outcome", "question", "evidence", "failure"] {
+        // A completed summary sits immediately below the receipt. Keep
+        // the original evidence in the review and as the offline fallback.
+        if key == "evidence" && o["kind"] == "root_submitted" && summarized {
+            continue;
+        }
         if let Some(value) = o[key].as_str().filter(|v| !v.is_empty()) {
             line.push('\n');
             line.push_str(&view::visible(value));
@@ -850,30 +855,40 @@ fn manager_progress_keeps_real_reviews_actionable() {
 }
 
 #[test]
+fn only_a_completed_submission_summary_can_replace_inline_evidence() {
+    let receipt = json!({"status":"current","kind":"root_submitted","revision":4,
+        "order_id":"WO-1","project":"alpha","outcome":"Check the README","evidence":"tests passed"});
+    assert!(order_update(&receipt, false).contains("tests passed"));
+    let summary = order_update(&receipt, true);
+    assert!(summary.contains("WO-1 v4") && summary.contains("Check the README"));
+    assert!(!summary.contains("tests passed"));
+}
+
+#[test]
 fn show_only_current_decision_details_and_the_original_run() {
     let mut receipt = json!({"status":"current","kind":"root_reconcile","object":"original-24",
         "order_id":"WO-1","revision":2,"project":"alpha"});
-    assert!(order_update(&receipt).contains("original-24"));
-    assert!(!order_update(&receipt).contains("/answer"));
+    assert!(order_update(&receipt, false).contains("original-24"));
+    assert!(!order_update(&receipt, false).contains("/answer"));
     receipt["kind"] = json!("root_scope");
     receipt["scope_change"] = json!({"previous_count":1,"requested_count":3,"extends_goal":true});
-    let scope = order_update(&receipt);
+    let scope = order_update(&receipt, false);
     assert!(!scope.contains("/answer"));
     assert!(
         scope.contains("1 → 3") && scope.contains(tr("Extends the goal scope", "超出原目标范围"))
     );
     receipt["kind"] = json!("root_question");
     receipt["options"] = json!({"multiple":true,"choices":["A","B"],"recommended":2});
-    let choices = order_update(&receipt);
+    let choices = order_update(&receipt, true);
     assert!(choices.contains("/answer"));
     assert!(choices.contains(tr("Multiple selections allowed", "可多选")));
     assert!(choices.contains(tr("2. B · Recommended", "2. B · 建议")));
     receipt["status"] = json!("superseded");
-    assert!(!order_update(&receipt).contains("2. B"));
-    assert!(!order_update(&receipt).contains("/answer"));
+    assert!(!order_update(&receipt, false).contains("2. B"));
+    assert!(!order_update(&receipt, false).contains("/answer"));
     receipt["status"] = json!("unavailable");
-    assert!(!order_update(&receipt).contains("alpha"));
-    assert!(!order_update(&receipt).contains("/answer"));
+    assert!(!order_update(&receipt, false).contains("alpha"));
+    assert!(!order_update(&receipt, false).contains("/answer"));
 }
 
 #[test]

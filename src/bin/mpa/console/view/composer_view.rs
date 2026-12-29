@@ -577,7 +577,10 @@ impl App {
                 if turn["order_receipt"].is_object() {
                     sections.push(Section::new(
                         format!("{id}/order"),
-                        requests::order_update(&turn["order_receipt"]),
+                        requests::order_update(
+                            &turn["order_receipt"],
+                            turn["status"] == "done" && !text(&turn["answer"]).trim().is_empty(),
+                        ),
                         Style::new(),
                     ));
                 }

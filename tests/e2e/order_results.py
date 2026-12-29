@@ -25,6 +25,8 @@ def script(api, messages, names):
     if "order_report" in data:
         assert "PRIVATE-ISSUER" not in str(messages)
         assert not any(k in data for k in ("history", "continuation", "user", "open_matters"))
+        assert "outcome" not in data["order_report"]
+        assert "language of the report" in data["instructions"]
         assert not any("chat_" in n or "secretary_" in n for n in names)
         result = data["order_report"]
         assert result["status"] == "current"
@@ -243,7 +245,8 @@ def exercise(lab, case, legacy=False):
             assert cards(lab)[0]["request_id"] == first["request_id"] and desk.posts == before + 1
             for lang, label in (("zh", "已提交 · 待验收"), ("en", "Submitted · awaiting acceptance")):
                 with Terminal(lab).open(lang, 110, 32) as tty:
-                    tty.wait(label, also=(goal, "README-CHECKED-1"))
+                    frame = tty.wait(label, also=(goal, "Report README-CHECKED-1"))
+                    assert frame.count("README-CHECKED-1") == 1, (lang, frame)
         if case == "V18":
             lab.write(action="rework", id=goal, note="Repeat the verification")
             second = current(lab, 2)
