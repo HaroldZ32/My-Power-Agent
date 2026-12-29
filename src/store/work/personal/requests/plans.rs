@@ -3001,6 +3001,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     let resume = resume && !orders::handed_off(db, r, &outcome.value)?;
     let report = json!({"state":"done","result":outcome.value});
     let mut result = publish(db, r, report)?;
+    let resume = resume && !(result["confirmed"] == true && dependencies::park(db, r)?);
     matters::sync_decision(db, r, "done", &result)?;
     // The reviewed audience receives the minimal result and receipt_ref. No credential,
     // raw directory entry or unreviewed project fields enter the prompt.

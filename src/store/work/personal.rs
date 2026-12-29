@@ -3,6 +3,7 @@
 use super::*;
 use rusqlite::Transaction;
 pub(in crate::store) mod catalog;
+pub(super) mod dependencies;
 mod intent;
 mod legacy;
 mod matters;

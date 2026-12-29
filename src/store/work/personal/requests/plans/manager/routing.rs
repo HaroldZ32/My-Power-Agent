@@ -20,7 +20,7 @@ pub(in crate::store::work::personal) fn direct_tool(
         )
 }
 
-pub(in crate::store::work::personal::requests) fn decide(
+pub(in crate::store::work::personal) fn decide(
     turn: &Value,
     appointment: &Value,
     name: &str,
@@ -31,7 +31,7 @@ pub(in crate::store::work::personal::requests) fn decide(
         .map_err(|why| Error::Conflict(why.into()))
 }
 
-pub(super) fn binding(
+pub(in crate::store::work::personal) fn binding(
     db: &Connection,
     route: Route,
     target: &Value,
