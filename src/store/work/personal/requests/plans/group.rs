@@ -75,11 +75,7 @@ fn valid_group_name(raw: &str) -> bool {
 fn resolve_target_project(call: &Call<'_>) -> PlanCheck<Value> {
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
-        let names = refs
-            .iter()
-            .map(|r| field(r, "project").map(str::to_owned))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(Err(clarify("Which project? · 请选择项目", names)?));
+        return Ok(Err(choices::project(&refs)?));
     }
     let Some(target) = refs.pop() else {
         return Ok(Err(Preview::Unavailable("project_not_found")));
@@ -170,7 +166,11 @@ fn resolve_live_group(
                     )
                 })
                 .collect();
-            Ok(Err(clarify(question, choices)?))
+            Ok(Err(choices::pick(
+                question,
+                choices,
+                many.iter().map(|g| choices::group(trimmed, g)).collect(),
+            )?))
         }
     }
 }

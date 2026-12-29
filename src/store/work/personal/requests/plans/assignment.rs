@@ -146,7 +146,7 @@ pub(super) fn select_for_turn(
             Ok(Ok(((*p).clone(), diff)))
         }
         [] => Ok(Err(Preview::Unavailable("person_not_found"))),
-        _ => Ok(Err(clarify(
+        _ => Ok(Err(choices::pick(
             "Which person? · 请选择同名人员",
             found
                 .iter()
@@ -159,6 +159,7 @@ pub(super) fn select_for_turn(
                     )
                 })
                 .collect(),
+            found.iter().map(|p| choices::person(trimmed, p)).collect(),
         )?)),
     }
 }
@@ -848,7 +849,7 @@ fn preview_staffing_delegation(
                     [] => return Ok(Preview::Unavailable("no_open_staffing_shortage")),
                     [one] => one,
                     many => {
-                        return clarify(
+                        return choices::pick(
                             "Which staffing request? · 请选择要驳回的增员请求",
                             many.iter()
                                 .map(|n| {
@@ -859,6 +860,9 @@ fn preview_staffing_delegation(
                                         n["remaining"].as_u64().unwrap_or(1)
                                     )
                                 })
+                                .collect(),
+                            many.iter()
+                                .map(|n| json!({"field":"need_id","value":n["id"]}))
                                 .collect(),
                         );
                     }
@@ -920,12 +924,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     }
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
-        return clarify(
-            "Which project? · 请选择项目",
-            refs.iter()
-                .map(|r| field(r, "project").map(str::to_owned))
-                .collect::<Result<_>>()?,
-        );
+        return choices::project(&refs);
     }
     let Some(mut target) = refs.pop() else {
         return Ok(Preview::Unavailable("project_not_found"));

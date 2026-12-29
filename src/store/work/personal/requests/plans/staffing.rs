@@ -37,6 +37,8 @@ struct Input {
     exclude: Vec<String>,
     harness: Option<String>,
     profile: Option<String>,
+    #[serde(skip)]
+    selected_binding: Option<Value>,
     model: Option<String>,
     effort: Option<String>,
     account: Option<String>,
@@ -170,7 +172,11 @@ impl Profiles<'_> {
                 p["disabled"] != true && x.profile.as_deref().is_none_or(|id| p["profile_id"] == id)
             })
             .collect::<Vec<_>>();
-        if x.profile.is_none() {
+        if let Some(pin) = x.selected_binding.as_ref() {
+            // A selection is an exact seat, including historical revisions.
+            // resolve() still rechecks availability and disabled heads.
+            bindings = vec![pin];
+        } else if x.profile.is_none() {
             for b in defaults
                 .iter()
                 .filter(|b| {
@@ -245,9 +251,10 @@ impl Profiles<'_> {
                         )
                     })
                     .collect();
-                return Ok(Err(clarify(
+                return Ok(Err(choices::pick(
                     "Multiple profiles matched; please choose the exact profile · 匹配到多个模型实例，请明确选择",
                     choices,
+                candidates.iter().filter(|(t,_)| *t==4).map(|(_,p)|choices::staffing_profile(p)).collect(),
                 )?));
             }
         }
@@ -287,7 +294,7 @@ impl Profiles<'_> {
             x.effort.is_none() && options.iter().any(|other| other["effort"] != p["effort"]);
         if source_conflict || effort_conflict {
             let choices = options
-                .into_iter()
+                .iter()
                 .map(|v| {
                     format!(
                         "{} · {} · {} · {} · {}",
@@ -304,7 +311,14 @@ impl Profiles<'_> {
             } else {
                 "Which effort profile? · 请选用哪个档位的模型实例"
             };
-            return Ok(Err(clarify(prompt, choices)?));
+            return Ok(Err(choices::pick(
+                prompt,
+                choices,
+                options
+                    .iter()
+                    .map(|p| choices::staffing_profile(p))
+                    .collect(),
+            )?));
         }
         Ok(Ok(
             json!({"binding":binding(p),"harness":p["harness"],"model":p["model"],"effort":p["effort"],
@@ -408,7 +422,14 @@ fn choose_existing(
                     )
                 })
                 .collect();
-            return Ok(Err(clarify("Which person? · 请选择同名人员", choices)?));
+            return Ok(Err(choices::pick(
+                "Which person? · 请选择同名人员",
+                choices,
+                matches
+                    .iter()
+                    .map(|p| choices::person(trimmed, p))
+                    .collect(),
+            )?));
         }
         let Some(p) = matches.first().copied() else {
             return Ok(Err(Preview::Unavailable("person_not_found")));
@@ -461,11 +482,16 @@ fn choose_existing(
                 .cloned(),
         );
         if input.mode == "transfer" && picked.len() < count {
-            return Ok(Err(clarify(
+            let transfer: Vec<_> = picked.iter().map(|p| &p["identity"]).collect();
+            return Ok(Err(choices::pick(
                 "Not enough available colleagues · 可调入的人员不足，如何处理？",
                 vec![
                     "Wait · 暂不办理".into(),
                     "Propose also hiring to fill the gap · 缺额另拟新招".into(),
+                ],
+                vec![
+                    json!({"stop":true}),
+                    json!({"field":"mode","value":if transfer.is_empty() {"hire"}else{"mixed"},"people":transfer}),
                 ],
             )?));
         }
@@ -491,31 +517,7 @@ fn group(
         s.strip_prefix("G-")
             .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
     };
-    let folded = people::fold(trimmed);
-    let has_exact_live_name = all.iter().any(|v| {
-        v["archived"] == false
-            && v["name"]
-                .as_str()
-                .is_some_and(|s| people::fold(s) == folded)
-    });
-    let exact_id = if all.iter().any(|g| g["group_id"].as_str() == Some(trimmed)) {
-        Some(trimmed)
-    } else if !has_exact_live_name {
-        trimmed
-            .split(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
-            })
-            .map(str::trim)
-            .find(|tok| looks_gid(tok) && all.iter().any(|g| g["group_id"].as_str() == Some(*tok)))
-    } else {
-        None
-    };
-    if let Some(gid) = exact_id {
-        let found = all
-            .iter()
-            .find(|g| g["group_id"].as_str() == Some(gid))
-            .ok_or_else(|| Error::NotFound("group_not_found".into()))?;
+    if let Some(found) = all.iter().find(|g| g["group_id"].as_str() == Some(trimmed)) {
         if found["archived"] == true {
             return Ok(Err(Preview::Unavailable("inactive_group")));
         }
@@ -555,9 +557,10 @@ fn group(
                 )
             })
             .collect();
-        return Ok(Err(clarify(
+        return Ok(Err(choices::pick(
             "Which group? · 存在同名小组，请选择要加入的小组",
             choices,
+            rows.iter().map(|g| choices::group(trimmed, g)).collect(),
         )?));
     }
     Ok(Ok(json!({
@@ -592,6 +595,9 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         call.targets()?
     };
     if lookup::needs_project_clarification(&targets) {
+        if call.turn["dispatch_protocol"] == 2 {
+            return Ok(Err(choices::project(&targets)?));
+        }
         let choices = targets
             .iter()
             .map(|v| v["project"].clone())
@@ -638,12 +644,18 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         target["keep"] = json!(active);
     } else if input.leader.is_none() {
         let mut choices = vec!["First addition leads · 由本批第一人兼任，不增员".to_owned()];
+        let mut options = vec![json!({"field":"leader","value":"first"})];
         for id in b.seats.keys() {
             let contact = address::person(db, id)?;
+            options.push(json!({"field":"leader","value":id,"identity":contact.address.identity}));
             choices.push(format!("{} #{id} · 由现有成员负责", contact.name))
         }
         choices.push("Separate plan · 先不办理，另选负责人".into());
         let question = "Leader required · 项目尚无负责人，请选择职责安排";
+        if call.turn["dispatch_protocol"] == 2 {
+            options.push(json!({"stop":true}));
+            return Ok(Err(choices::pick(question, choices, options)?));
+        }
         return Ok(Err(clarify(question, choices)?));
     } else if let Some(leader) = input
         .leader
@@ -658,12 +670,13 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
             }
         }
         if matches.len() > 1 {
-            return Ok(Err(clarify(
+            return Ok(Err(choices::pick(
                 "Who will lead? · 请选择负责人",
                 matches
                     .iter()
                     .map(|c| format!("{} #{}", c.name, c.address.id))
                     .collect(),
+                matches.iter().map(|c|json!({"field":"leader","value":c.address.id,"identity":c.address.identity})).collect(),
             )?));
         }
         let Some(existing) = matches.pop() else {
@@ -1174,6 +1187,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     let db = call.db;
     let mut input: Input = serde_json::from_value(call.args.clone())
         .map_err(|_| Error::Request("invalid_staffing_fields".into()))?;
+    if let Some(id) = input.profile.as_deref() {
+        input.selected_binding = choices::staffing_pin(db, call.turn, prior, id)?;
+    }
     if !input.standalone
         && input.project.is_none()
         && (call.turn["continuation"]["tool"] == "chat_import"
@@ -2020,6 +2036,30 @@ mod tests {
             }
             assert!(director::appointment(&s.db).unwrap()["agent"].is_null());
         }
+    }
+
+    #[test]
+    fn pinned_staffing_choice_rechecks_the_selected_revision_not_just_the_head() {
+        let s = revised();
+        let db = &s.db;
+        let pin = json!({"profile_id":"work","revision":1});
+        let option = choices::staffing_profile(&pin);
+        let input = Input {
+            profile: Some("work".to_owned()),
+            selected_binding: Some(pin.clone()),
+            ..Default::default()
+        };
+        choices::check(db, &Value::Null, &option).unwrap();
+        let selected = seat(&profiles(db, &input), &Value::Null);
+        assert_eq!(selected["binding"], pin);
+        assert_eq!(selected["model"], "fixture/original");
+        assert!(choices::check(db, &Value::Null, &choices::profile(&pin)).is_err());
+        models::write_model(db,&json!({"action":"disable","profile_id":"work","revision":2,"request_id":"disable","version":models::version(db).unwrap()})).unwrap();
+        assert!(choices::check(db, &Value::Null, &option).is_err());
+        assert!(profiles(db, &input)
+            .find("member", &Value::Null)
+            .unwrap()
+            .is_err());
     }
 
     #[test]

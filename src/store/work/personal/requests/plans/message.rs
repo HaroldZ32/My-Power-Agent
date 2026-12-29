@@ -64,11 +64,7 @@ fn sanitize_short(raw: &str, cap: usize) -> String {
 fn resolve_explicit_project(call: &Call<'_>) -> PlanCheck<Value> {
     let mut targets = call.targets()?;
     if lookup::needs_project_clarification(&targets) {
-        let choices = targets
-            .iter()
-            .map(|t| field(t, "project").map(str::to_owned))
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(Err(clarify("Which project? · 请选择项目", choices)?));
+        return Ok(Err(choices::project(&targets)?));
     }
     let Some(target) = targets.pop() else {
         return Ok(Err(Preview::Unavailable("project_not_found")));
@@ -534,9 +530,9 @@ pub(super) fn preview(
                 [] => return Ok(Preview::Unavailable("dialogue_seat_unavailable")),
                 many => {
                     let choices = many.iter().map(|(p, _)| p.clone()).collect();
-                    return clarify(
+                    return choices::pick(
                         "Which project seat should reply to this message? · 该收件人在多个活跃工程任职，请选择使用哪个工程席位授权单次回复",
-                        choices,
+                        choices,many.iter().map(|(p,uid)|json!({"field":"project","value":p,"instance":uid})).collect(),
                     );
                 }
             }
