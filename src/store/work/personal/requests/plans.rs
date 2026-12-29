@@ -3,6 +3,7 @@
 use super::*;
 mod assignment;
 mod briefing;
+pub(super) mod choices;
 mod continuation;
 mod coordination;
 pub(in crate::store::work::personal) mod delegation;

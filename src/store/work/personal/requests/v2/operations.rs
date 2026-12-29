@@ -39,7 +39,7 @@ pub(super) fn propose(
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,stored_json(r.get(3)?)?))).optional()?;
     let bound = call.turn["operation_id"].as_str();
     let operation = if let Some((op, old_kind, slot, original)) = prior {
-        if old_kind != kind || bound.is_some_and(|id| id != op) {
+        if bound.is_some_and(|id| id != op) {
             return conflict("resume_requires_bound_item");
         }
         item = slot;
@@ -55,11 +55,50 @@ pub(super) fn propose(
             && latest["state"] == "answered"
             && latest["id"] == call.turn["resume_decision_id"]
             && latest["receipt"]["resume_id"] == call.turn["request_id"];
-        if answering {
+        if latest["tool"] != call.tool {
+            return conflict("resume_requires_bound_item");
+        }
+        let mut revised_mode = false;
+        if let Some(bound) = bound {
+            let question = get(db, field(call.turn, "resume_decision_id")?)?;
+            if question["operation_id"] != bound
+                || question["receipt"]["resume_id"] != call.key()
+                || question["kind"] != "question"
+                || question["state"] != "answered"
+                || question["root_question_id"] != call.turn["root_question_id"]
+            {
+                return conflict("resume_requires_bound_item");
+            }
+            if let Some(option) = plans::choices::selected(&question, &question["decision"])? {
+                plans::choices::resolve(&question["input"], option, &mut args)?;
+                revised_mode = option["field"] == "mode";
+            }
+            if answering {
+                // Check previous choices too. A second question cannot silently
+                // bind a replacement account, appointment or namesake.
+                let mut rows=db.prepare(&format!("{REQUEST} WHERE turn=? AND body->>'operation_id'=? AND kind='question' AND state='answered' AND body->>'office_options' IS NOT NULL"))?;
+                for row in rows.query_map(params![items::parent(call.turn)?, op], read)? {
+                    let q = row?;
+                    if let Some(option) = plans::choices::selected(&q, &q["decision"])? {
+                        plans::choices::check(db, &q, option)?;
+                    }
+                }
+            }
+        }
+        if old_kind != kind
+            && !revised_mode
+            && !(bound.is_some()
+                && args["mode"].is_string()
+                && latest["input"]["mode"] == args["mode"]
+                && latest["input"]["action"] == args["action"])
+        {
+            return conflict("resume_requires_bound_item");
+        }
+        if answering && latest["office_options"].is_null() {
             // The model picker is a request for a decision, not a permanent
             // staffing constraint. Consume it only for the selected option
             // on this exact leaf. A later clarification keeps that choice.
-            let picker = call.tool == "chat_staffing" && original["choose_model"] == true;
+            let picker = call.tool == "chat_staffing";
             let selecting = picker && latest["choice_options"].is_array();
             if selecting {
                 let selected = latest["decision"]["choices"][0]
@@ -78,7 +117,7 @@ pub(super) fn propose(
                 }
             }
             // A clarification fills gaps. It cannot silently replace a supplied target.
-            let frozen = if picker && latest["input"].is_object() {
+            let frozen = if latest["input"].is_object() {
                 &latest["input"]
             } else {
                 &original
@@ -96,7 +135,7 @@ pub(super) fn propose(
                     return conflict("dispatch_item_changed");
                 }
             }
-        } else {
+        } else if !answering {
             let same = if root.is_some() && latest["call_turn"] == call.key() {
                 latest["input"] == args
             } else {

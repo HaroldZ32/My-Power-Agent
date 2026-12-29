@@ -271,9 +271,10 @@ impl Profiles<'_> {
                         )
                     })
                     .collect();
-                return Ok(Err(clarify(
+                return Ok(Err(choices::pick(
                     "Multiple profiles matched; please choose the exact profile · 匹配到多个模型实例，请明确选择",
                     choices,
+                candidates.iter().filter(|(t,_)| *t==4).map(|(_,p)|choices::profile(p)).collect(),
                 )?));
             }
         }
@@ -313,7 +314,7 @@ impl Profiles<'_> {
             x.effort.is_none() && options.iter().any(|other| other["effort"] != p["effort"]);
         if source_conflict || effort_conflict {
             let choices = options
-                .into_iter()
+                .iter()
                 .map(|v| {
                     format!(
                         "{} · {} · {} · {} · {}",
@@ -330,7 +331,11 @@ impl Profiles<'_> {
             } else {
                 "Which effort profile? · 请选用哪个档位的模型实例"
             };
-            return Ok(Err(clarify(prompt, choices)?));
+            return Ok(Err(choices::pick(
+                prompt,
+                choices,
+                options.iter().map(|p| choices::profile(p)).collect(),
+            )?));
         }
         Ok(Ok(
             json!({"binding":binding(p),"harness":p["harness"],"model":p["model"],"effort":p["effort"],
@@ -434,7 +439,14 @@ fn choose_existing(
                     )
                 })
                 .collect();
-            return Ok(Err(clarify("Which person? · 请选择同名人员", choices)?));
+            return Ok(Err(choices::pick(
+                "Which person? · 请选择同名人员",
+                choices,
+                matches
+                    .iter()
+                    .map(|p| choices::person(trimmed, p))
+                    .collect(),
+            )?));
         }
         let Some(p) = matches.first().copied() else {
             return Ok(Err(Preview::Unavailable("person_not_found")));
@@ -487,11 +499,16 @@ fn choose_existing(
                 .cloned(),
         );
         if input.mode == "transfer" && picked.len() < count {
-            return Ok(Err(clarify(
+            let transfer: Vec<_> = picked.iter().map(|p| &p["identity"]).collect();
+            return Ok(Err(choices::pick(
                 "Not enough available colleagues · 可调入的人员不足，如何处理？",
                 vec![
                     "Wait · 暂不办理".into(),
                     "Propose also hiring to fill the gap · 缺额另拟新招".into(),
+                ],
+                vec![
+                    json!({"stop":true}),
+                    json!({"field":"mode","value":if transfer.is_empty() {"hire"}else{"mixed"},"people":transfer}),
                 ],
             )?));
         }
@@ -517,31 +534,7 @@ fn group(
         s.strip_prefix("G-")
             .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
     };
-    let folded = people::fold(trimmed);
-    let has_exact_live_name = all.iter().any(|v| {
-        v["archived"] == false
-            && v["name"]
-                .as_str()
-                .is_some_and(|s| people::fold(s) == folded)
-    });
-    let exact_id = if all.iter().any(|g| g["group_id"].as_str() == Some(trimmed)) {
-        Some(trimmed)
-    } else if !has_exact_live_name {
-        trimmed
-            .split(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
-            })
-            .map(str::trim)
-            .find(|tok| looks_gid(tok) && all.iter().any(|g| g["group_id"].as_str() == Some(*tok)))
-    } else {
-        None
-    };
-    if let Some(gid) = exact_id {
-        let found = all
-            .iter()
-            .find(|g| g["group_id"].as_str() == Some(gid))
-            .ok_or_else(|| Error::NotFound("group_not_found".into()))?;
+    if let Some(found) = all.iter().find(|g| g["group_id"].as_str() == Some(trimmed)) {
         if found["archived"] == true {
             return Ok(Err(Preview::Unavailable("inactive_group")));
         }
@@ -581,9 +574,10 @@ fn group(
                 )
             })
             .collect();
-        return Ok(Err(clarify(
+        return Ok(Err(choices::pick(
             "Which group? · 存在同名小组，请选择要加入的小组",
             choices,
+            rows.iter().map(|g| choices::group(trimmed, g)).collect(),
         )?));
     }
     Ok(Ok(json!({
@@ -634,6 +628,9 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         call.targets()?
     };
     if lookup::needs_project_clarification(&targets) {
+        if call.turn["dispatch_protocol"] == 2 {
+            return Ok(Err(choices::project(&targets)?));
+        }
         let choices = targets
             .iter()
             .map(|v| v["project"].clone())
@@ -680,8 +677,10 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         target["keep"] = json!(active);
     } else if input.leader.is_none() {
         let mut choices = vec!["First addition leads · 由本批第一人兼任，不增员".to_owned()];
+        let mut options = vec![json!({"field":"leader","value":"first"})];
         for id in b.seats.keys() {
             let contact = address::person(db, id)?;
+            options.push(json!({"field":"leader","value":id,"identity":contact.address.identity}));
             choices.push(format!("{} #{id} · 由现有成员负责", contact.name))
         }
         choices.push("Separate plan · 先不办理，另选负责人".into());
@@ -696,6 +695,10 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         } else {
             "Leader required · 项目尚无负责人，请选择职责安排"
         };
+        if call.turn["dispatch_protocol"] == 2 {
+            options.push(json!({"stop":true}));
+            return Ok(Err(choices::pick(question, choices, options)?));
+        }
         return Ok(Err(clarify(question, choices)?));
     } else if let Some(leader) = input
         .leader
@@ -710,12 +713,13 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
             }
         }
         if matches.len() > 1 {
-            return Ok(Err(clarify(
+            return Ok(Err(choices::pick(
                 "Who will lead? · 请选择负责人",
                 matches
                     .iter()
                     .map(|c| format!("{} #{}", c.name, c.address.id))
                     .collect(),
+                matches.iter().map(|c|json!({"field":"leader","value":c.address.id,"identity":c.address.identity})).collect(),
             )?));
         }
         let Some(existing) = matches.pop() else {

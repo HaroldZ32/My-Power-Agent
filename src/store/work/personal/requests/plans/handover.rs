@@ -23,25 +23,20 @@ fn details(order: &Value) -> Value {
 const ACCEPTED_GOAL_QUESTION: &str = "Which accepted goal? · 请选择已验收的目标";
 
 pub(super) fn matches_archive_source(request: &Value, args: &Value) -> bool {
-    let Some(index) = super::scope_answer_index(request, "chat_delivery", "publish", args) else {
+    let Some(_) = super::scope_answer_index(request, "chat_delivery", "publish", args) else {
         return false;
     };
-    let question = request.get("base_question").unwrap_or(&request["question"]);
-    if question != ACCEPTED_GOAL_QUESTION
-        || request["input"]["method"] != "archive"
+    if request["input"]["method"] != "archive"
         || args["method"] != "archive"
         || request["input"].get("output").is_some()
         || args.get("output").is_some()
     {
         return false;
     }
-    // Use the server-generated label on the selected page. The final field
-    // is always the immutable goal ID, even if the title contains delimiters.
-    entries(&request["choices"])
-        .get(index)
-        .and_then(Value::as_str)
-        .and_then(|label| label.rsplit_once(" · "))
-        .is_some_and(|(_, id)| !id.is_empty() && args["goal"] == id)
+    choices::selected(request, &request["decision"])
+        .ok()
+        .flatten()
+        .is_some_and(|option| option["field"] == "goal" && option["value"] == args["goal"])
 }
 
 fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order, Preview>> {
@@ -60,7 +55,7 @@ fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order
     match choices.as_slice() {
         [] => Ok(Err(Preview::Unavailable("no_accepted_version"))),
         [o] => Ok(Ok(o)),
-        _ => Ok(Err(clarify(
+        _ => Ok(Err(choices::pick(
             ACCEPTED_GOAL_QUESTION,
             choices
                 .iter()
@@ -72,6 +67,10 @@ fn accepted<'a>(b: &'a Board, a: &Value) -> Result<std::result::Result<&'a Order
                         o.id
                     )
                 })
+                .collect(),
+            choices
+                .iter()
+                .map(|o| json!({"field":"goal","value":o.id}))
                 .collect(),
         )?)),
     }
@@ -98,7 +97,7 @@ fn selected(db: &Connection, uid: &str, a: &Value, prior: &Value) -> PlanCheck<V
     match rows.as_slice() {
         [] => Ok(Err(Preview::Unavailable("no_pending_delivery"))),
         [o] => Ok(Ok(o.clone())),
-        _ => Ok(Err(clarify(
+        _ => Ok(Err(choices::pick(
             "Which delivery? · 请选择交付单",
             rows.iter()
                 .map(|o| {
@@ -110,6 +109,9 @@ fn selected(db: &Connection, uid: &str, a: &Value, prior: &Value) -> PlanCheck<V
                         o["id"].as_str().unwrap_or_default()
                     )
                 })
+                .collect(),
+            rows.iter()
+                .map(|o| json!({"field":"delivery","value":o["id"]}))
                 .collect(),
         )?)),
     }
@@ -150,12 +152,12 @@ fn recovery(
                 if roster.is_empty() {
                     return Ok(Preview::Unavailable("no_delivery_executor"));
                 }
-                return clarify(
+                return choices::pick(
                     "Who should deliver? · 请选择交付执行人",
                     roster
                         .iter()
                         .map(|v| Ok(format!("{} #{}", field(v, "name")?, field(v, "id")?)))
-                        .collect::<Result<_>>()?,
+                        .collect::<Result<_>>()?,roster.iter().map(|p|json!({"field":"person","value":p["id"],"identity":p["identity"],"appointment":p["appointment"]})).collect(),
                 );
             };
             let (person, diff) = match assignment::select_for_turn(
@@ -404,12 +406,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     models::check_fields(a, &fields)?;
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
-        return clarify(
-            "Which project? · 请选择项目",
-            refs.iter()
-                .map(|v| field(v, "project").map(str::to_owned))
-                .collect::<Result<_>>()?,
-        );
+        return choices::project(&refs);
     }
     let Some(mut target) = refs.pop() else {
         return Ok(Preview::Unavailable("project_not_found"));
@@ -449,6 +446,7 @@ mod scope_answer_tests {
             "kind":"question","tool":"chat_delivery","state":"answered",
             "question":ACCEPTED_GOAL_QUESTION,"input":{"action":"publish","method":"archive","project":"demo"},
             "choices":["login · v2 · first","report · v4 · first · v3 · second"],
+            "office_options":[{"field":"goal","value":"first"},{"field":"goal","value":"second"}],
             "decision":{"decision":"answer","choices":[2]}
         });
         let args = json!({"action":"publish","method":"archive","project":"demo","goal":"second"});
@@ -464,11 +462,13 @@ mod scope_answer_tests {
             changed[key] = json!(value);
             assert!(!matches_archive_source(&question, &changed));
         }
-        question["question"] = json!("Which delivery?");
-        assert!(!matches_archive_source(&question, &args));
-        question["base_question"] = json!(ACCEPTED_GOAL_QUESTION);
+        question["question"] = json!(mint_random_hex(6).unwrap());
+        question["choices"][1] = json!(mint_random_hex(6).unwrap());
         assert!(matches_archive_source(&question, &args));
-        question["decision"]["text"] = json!("先别办");
+        question["office_options"][1]["field"] = json!("project");
+        assert!(!matches_archive_source(&question, &args));
+        question["office_options"][1]["field"] = json!("goal");
+        question["decision"]["text"] = json!(mint_random_hex(6).unwrap());
         assert!(!matches_archive_source(&question, &args));
     }
 }

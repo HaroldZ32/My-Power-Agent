@@ -50,12 +50,7 @@ fn opt_trimmed<'a>(a: &'a Value, key: &str, err: &'static str) -> Result<Option<
 fn resolve_target_project(call: &Call<'_>) -> Result<std::result::Result<Value, Preview>> {
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
-        return Ok(Err(clarify(
-            "Which project? · 请选择项目",
-            refs.iter()
-                .map(|r| field(r, "project").map(str::to_owned))
-                .collect::<Result<_>>()?,
-        )?));
+        return Ok(Err(choices::project(&refs)?));
     }
     let Some(target) = refs.pop() else {
         return Ok(Err(Preview::Unavailable("project_not_found")));

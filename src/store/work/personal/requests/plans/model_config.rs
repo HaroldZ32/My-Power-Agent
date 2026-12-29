@@ -67,7 +67,7 @@ fn resolve_profile_by_name_or_id<'a>(
     match matches.as_slice() {
         [one] => Ok(Ok(*one)),
         [] => Ok(Err(Preview::Unavailable("profile_not_found"))),
-        many => Ok(Err(clarify(
+        many => Ok(Err(choices::pick(
             "Multiple profiles share that name; choose exact profile · 存在同名模型实例，请选择具体实例",
             many.iter()
                 .map(|p| {
@@ -80,6 +80,7 @@ fn resolve_profile_by_name_or_id<'a>(
                     )
                 })
                 .collect(),
+                many.iter().map(|p|choices::profile(p)).collect(),
         )?)),
     }
 }
@@ -115,9 +116,7 @@ fn resolve_source_by_alias(
         .iter()
         .filter(|s| {
             s["harness"].as_str() == Some(harness)
-                && s["alias"]
-                    .as_str()
-                    .is_some_and(|a| people::fold(a) == people::fold(acc))
+                && choices::account_matches(s, acc)
                 && s["available"] == true
         })
         .collect();
@@ -151,18 +150,14 @@ fn resolve_source_by_alias(
                     latest["alias"].as_str().unwrap_or(acc).to_owned(),
                 )));
             }
-            Ok(Err(clarify(
+            Ok(Err(choices::pick(
                 "Multiple matching accounts; choose exact account · 存在多个匹配账号，请选择具体账号",
                 matched
                     .iter()
-                    .map(|s| {
-                        format!(
-                            "{} · {}",
-                            s["alias"].as_str().unwrap_or_default(),
-                            s["harness"].as_str().unwrap_or_default()
-                        )
-                    })
+                    .map(|s| format!("{} · {} · {}",s["alias"].as_str().unwrap_or_default(),
+                       s["harness"].as_str().unwrap_or_default(),&choices::account_ref(s)[8..16]))
                     .collect(),
+                matched.iter().map(|s|choices::account(s)).collect(),
             )?))
         }
     }
@@ -304,12 +299,13 @@ fn verify_or_match_model(
     }
     if distinct_sels.len() > 1 || (best_tier == Some(4) && tier4_raw.len() > 1) {
         let choices: Vec<String> = distinct_sels
-            .into_iter()
+            .iter()
             .map(|sel| format!("{sel} · {harness} · {account}"))
             .collect();
-        return Ok(Err(clarify(
+        return Ok(Err(choices::pick(
             "Multiple models matched; please choose the exact model · 匹配到多个型号，请选择具体型号",
             choices,
+                distinct_sels.iter().map(|sel|json!({"field":"model","value":sel})).collect(),
         )?));
     }
     let (_, sel, cap) = matched.remove(0);
@@ -344,12 +340,7 @@ fn summarize_references(db: &Connection, refs: &[Value]) -> Result<Value> {
 fn resolve_single_project(call: &Call<'_>) -> Result<std::result::Result<Value, Preview>> {
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
-        return Ok(Err(clarify(
-            "Which project? · 请选择项目",
-            refs.iter()
-                .map(|r| field(r, "project").map(str::to_owned))
-                .collect::<Result<_>>()?,
-        )?));
+        return Ok(Err(choices::project(&refs)?));
     }
     let Some(target) = refs.pop() else {
         return Ok(Err(Preview::Unavailable("project_not_found")));
@@ -1684,19 +1675,30 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                             )
                         }
                     } else if old_seat.is_object() {
-                        let avail_sources: Vec<String> = platform_sources(env)
+                        let avail_sources: Vec<_> = platform_sources(env)
                             .iter()
                             .filter(|s| {
                                 s["harness"].as_str() == Some(h.as_str()) && s["available"] == true
                             })
-                            .map(|s| format!("{} · {h}", s["alias"].as_str().unwrap_or("source")))
                             .collect();
                         if !avail_sources.is_empty() {
-                            let mut choices = avail_sources;
+                            let mut choices: Vec<_> = avail_sources
+                                .iter()
+                                .map(|s| {
+                                    format!(
+                                        "{} · {h} · {}",
+                                        s["alias"].as_str().unwrap_or("source"),
+                                        &choices::account_ref(s)[8..16]
+                                    )
+                                })
+                                .collect();
+                            let mut options: Vec<_> =
+                                avail_sources.iter().map(|s| choices::account(s)).collect();
+                            options.push(json!({"field":"account","value":"host login"}));
                             choices.push(format!("host login · {h}"));
-                            return clarify(
+                            return choices::pick(
                                     "Migrating service role harness; choose target account or profile · 迁移服务角色宿主需明确选择账号或实例",
-                                    choices,
+                                    choices,options,
                                 );
                         }
                         (Value::Null, "host login".to_owned(), false)

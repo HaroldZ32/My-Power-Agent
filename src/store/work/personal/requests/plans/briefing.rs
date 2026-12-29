@@ -150,13 +150,7 @@ pub(super) fn preview(call: &Call<'_>, prior: &Value) -> Result<Preview> {
     }
     let mut projects = call.targets()?;
     if lookup::needs_project_clarification(&projects) {
-        return clarify(
-            "Which project? · 请选择项目",
-            projects
-                .iter()
-                .map(|p| field(p, "project").map(str::to_owned))
-                .collect::<Result<_>>()?,
-        );
+        return choices::project(&projects);
     }
     let Some(target) = projects.pop() else {
         return Ok(Preview::Unavailable("project_not_found"));
