@@ -37,6 +37,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 pub const ADMIN_SOCK_FILE: &str = "admin.sock";
 pub const ADMIN_TOKEN_FILE: &str = "admin.token";
+pub(crate) mod activity;
 mod conversation;
 
 #[derive(Clone)]
@@ -114,6 +115,21 @@ impl IntoResponse for ApiError {
             "error": code,
             "message": message,
         });
+        if status == StatusCode::NOT_FOUND
+            && matches!(
+                code.as_str(),
+                "unknown_secretary_request"
+                    | "draft_receipt_not_found"
+                    | "staffing_receipt_not_found"
+            )
+        {
+            return (
+                status,
+                axum::Extension(activity::MissingReceipt),
+                Json(body),
+            )
+                .into_response();
+        }
         (status, Json(body)).into_response()
     }
 }
@@ -462,6 +478,7 @@ fn build_router_inner(
             post(verify_orchestrator_session).get(verify_orchestrator_session_get),
         )
         .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
+        .layer(middleware::from_fn_with_state(activity::Calls::default(), activity::track))
         .layer(middleware::from_fn_with_state(state.clone(), admit_request))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
