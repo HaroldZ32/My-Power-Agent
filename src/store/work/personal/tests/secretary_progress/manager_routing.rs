@@ -218,26 +218,31 @@ fn a_personal_address_does_not_carry_manager_authority_across_terms() {
 
 #[test]
 fn secretary_uses_the_current_leader_without_promoting_an_observer_or_adviser() {
-    for (level, utterance) in [
-        (0, "请给 delta 项目安排导出修复工作。"),
-        (
-            1,
-            "Could you get project delta to repair export and test the fix?",
-        ),
-        (2, "请把 delta 的导出问题直接交给项目负责人。"),
-    ] {
+    for level in [0, 1, 2] {
         let mut s = officer(level);
-        talk(&s.db, "route", utterance, Value::Null);
-        let request = goal(&s.db, "route", &secretary_id(&s.db).unwrap()).unwrap();
-        end_chat(&s.db, "route");
-        let stored = requests::get(&s.db, field(&request, "request").unwrap()).unwrap();
-        assert_eq!(stored["effect"]["coordination"]["source"], "leader");
-        assert!(stored["effect"]["input"]["write_paths"]
-            .as_array()
-            .is_some_and(Vec::is_empty));
-        let done = apply(&mut s, &request).unwrap();
-        assert_eq!(done["state"], "done");
-        assert_eq!(board(&s.db).orders[0].owner, "8381");
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let version = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+        s.secretary(&json!({"action":"access","project":"delta","instance":uid,"version":version,"enabled":true})).unwrap();
+        let mut msg = message(&s.db, "route");
+        msg["text"] = json!(mint_random_hex(16).unwrap());
+        msg["dispatch_protocol"] = json!(2);
+        s.secretary(&msg).unwrap();
+        let t = launch(&s.db, "route").unwrap();
+        let route = if level == 2 { "leader" } else { "appointed" };
+        let spec = json!({"action":"create","project_ref":uid,"work_kind":"read_only","route":route,"outcome":mint_random_hex(16).unwrap()});
+        let result=s.secretary(&json!({"action":"personal.tool","tool":"chat_goal","actor":t["to"]["id"],"request_id":t["request_id"],"attempt":t["starts"],"args":spec})).unwrap().value;
+        assert!(result["goal"].is_string(), "{result}");
+        let b = board(&s.db);
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].owner, "8381");
+        assert!(b.orders[0].read_only && b.orders[0].write_paths.is_empty());
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM chat_plan_steps WHERE step='manager_sent'"
+            ),
+            0
+        );
         assert_eq!(
             count(
                 &s.db,

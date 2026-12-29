@@ -435,7 +435,7 @@ fn secretary_template_reuses_pinned_profiles_without_granting_more_actions() {
     let first = internal(
         &mut s,
         delegation(
-            json!({"action":"send","request_id":"teams","text":"接管 app，让团队补登录测试"}),
+            json!({"action":"delegate","project":"app","request_id":"teams","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o1"}),
         ),
     );
     let first = accept_team(&mut s, &first);

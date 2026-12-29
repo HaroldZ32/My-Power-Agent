@@ -32,8 +32,8 @@ pub(in crate::store::work::personal::requests) fn decide(
     name: &str,
     uid: &str,
 ) -> Result<Route> {
-    let instruction = intent::split_quoted_spans(field(turn, "prompt")?).0;
-    authority::route(turn, appointment, name, uid, &instruction, now_ms())
+    authority::Sender::from_turn(turn)
+        .and_then(|sender| authority::route(sender, appointment, name, uid, now_ms()))
         .map_err(|why| Error::Conflict(why.into()))
 }
 

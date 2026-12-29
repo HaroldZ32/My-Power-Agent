@@ -28,7 +28,7 @@ async fn configure(c: &AdminClient, source: &Path, commit: Option<&str>) -> Valu
 }
 
 fn send(key: &str) -> Value {
-    json!({"action":"send","request_id":key,"text":"接管这个项目，让团队补齐登录测试。"})
+    json!({"action":"delegate","project":"app","request_id":key,"expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true},"text":"o1"})
 }
 
 async fn approve_team(c: &AdminClient, pending: Value) -> Value {
@@ -72,7 +72,7 @@ async fn secretary_snapshot_intake_binds_plain_tree_team_goal_and_receipt() {
     assert_eq!(b["leader"], "73001");
     assert_eq!(b["orders"].as_array().unwrap().len(), 1);
     let goal = &b["orders"][0];
-    assert_eq!(goal["outcome"], "补齐登录测试");
+    assert_eq!(goal["outcome"], "o1");
     assert_eq!(goal["id"], receipt["order_id"]);
     assert_eq!(goal["write_paths"], json!(["tests", "src/login"]));
     let base = c
@@ -228,6 +228,7 @@ async fn secretary_snapshot_intake_resumes_after_publication_or_a_rolled_back_go
     for (name, event, steps) in [
         ("published", "UPDATE OF bindings ON secretary_service", 0),
         ("goal", "INSERT ON secretary_snapshot_goals", 2),
+        ("legacy", "INSERT ON secretary_snapshot_goals", 2),
     ] {
         let ws = TempWorkspace::new(name);
         let d = start(&ws);
@@ -256,9 +257,34 @@ async fn secretary_snapshot_intake_resumes_after_publication_or_a_rolled_back_go
             .unwrap()
             .execute("DROP TRIGGER interrupt", [])
             .unwrap();
+        let legacy = json!({"action":"send","project":"app","request_id":name,"text":send(name)["text"],"use_host":false});
+        if name == "legacy" {
+            // The previous local wire format used the same saved plan.
+            rusqlite::Connection::open(&file)
+                .unwrap()
+                .execute(
+                    "UPDATE secretary_requests SET input=? WHERE request_id=?",
+                    rusqlite::params![legacy.to_string(), name],
+                )
+                .unwrap();
+        }
         fs::rename(&source, ws.root.join("moved")).unwrap();
         let _restart = start(&ws);
-        let result = c.secretary(send(name)).await.unwrap();
+        let request = if name == "legacy" {
+            assert_eq!(c.secretary(legacy.clone()).await.unwrap(), partial);
+            let mut preview = legacy.clone();
+            preview["action"] = json!("preview");
+            preview.as_object_mut().unwrap().remove("use_host");
+            assert_eq!(c.secretary(preview).await.unwrap(), partial);
+            assert_eq!(
+                c.work("app", json!({"action":"list"})).await.unwrap()["orders"],
+                json!([])
+            );
+            json!({"action":"resume","request_id":name,"operation_id":partial["operation_id"]})
+        } else {
+            send(name)
+        };
+        let result = c.secretary(request.clone()).await.unwrap();
         assert_eq!(result["status"], "done", "{result}");
         assert_eq!(result["operation_id"], partial["operation_id"]);
         assert_eq!(
@@ -273,7 +299,10 @@ async fn secretary_snapshot_intake_resumes_after_publication_or_a_rolled_back_go
             result["steps"][2]["receipt"]["intake"]["snapshot_id"],
             first["snapshot_id"]
         );
-        assert_eq!(result, c.secretary(send(name)).await.unwrap());
+        assert_eq!(result, c.secretary(request).await.unwrap());
+        if name == "legacy" {
+            assert_eq!(result, c.secretary(legacy).await.unwrap());
+        }
         let b = c.work("app", json!({"action":"list"})).await.unwrap();
         assert_eq!(b["orders"].as_array().unwrap().len(), 1);
         assert!(!source.exists());
@@ -417,7 +446,7 @@ async fn secretary_followup_intake_replays_without_delivery_or_schedule_authorit
         .await
         .unwrap_err()
         .contains("delivery_plan_local_only"));
-    let req = json!({"action":"send","request_id":"roadmap","text":"接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。明天早上告诉我进度。"});
+    let req = json!({"action":"delegate","project":"app","request_id":"roadmap","expected_policy_version":2,"operation":{"kind":"create","work_kind":"change","takeover":true,"follow_up":{"archive":true,"pull_request_base":"develop","next_morning":true}},"text":"o1"});
     let mut bypass = req.clone();
     bypass["follow_up"] = json!({"deliveries":[{"method":"archive","destination":"override"}]});
     assert!(c.secretary(bypass).await.is_err());
@@ -435,7 +464,7 @@ async fn secretary_followup_intake_replays_without_delivery_or_schedule_authorit
     assert_eq!(b["automatic"], false);
     assert_eq!(b["deliveries"], json!([]));
     assert_eq!(b["orders"][0]["delivery_requests"], next["deliveries"]);
-    assert_eq!(b["orders"][0]["outcome"], "补齐登录测试");
+    assert_eq!(b["orders"][0]["outcome"], "o1");
     assert!(!source.join(".git").exists());
     drop(d);
     let _restart = start(&ws);

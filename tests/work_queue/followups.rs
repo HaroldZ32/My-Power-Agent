@@ -1,10 +1,10 @@
 use super::*;
 
-const ROADMAP:&str="接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。明天早上告诉我进度。";
+const ROADMAP: &str = "o1";
 const DAY: i64 = 86_400_000;
 
 fn request(id: &str, text: &str) -> Value {
-    json!({"action":"send","project":"app","request_id":id,"text":text})
+    json!({"action":"delegate","project":"app","request_id":id,"expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","takeover":true,"follow_up":{"archive":true,"pull_request_base":"develop","next_morning":true}},"text":text})
 }
 
 fn issued(f: &Fixture) -> (Store, Value) {
@@ -63,7 +63,7 @@ fn secretary_followup_records_separate_targets_and_an_exact_local_morning() {
     let m = matter(&mut s, &done);
     assert_eq!(m["source_message_id"], input["message_id"]);
     assert_eq!(m["due_ms"], due);
-    assert_eq!(m["goal"], "补齐登录测试");
+    assert_eq!(m["goal"], ROADMAP);
     assert_eq!(m["order_id"], done["order_id"]);
     assert_eq!(m["receipt"], done);
     let b = user(&mut s, "app", json!({"action":"list"}));
@@ -90,7 +90,7 @@ fn secretary_followup_records_separate_targets_and_an_exact_local_morning() {
     assert_eq!(body["progress"]["order_id"], done["order_id"]);
     assert_eq!(body["progress"]["project_revision"], 1);
     assert_eq!(body["progress"]["state"], "RUNNING");
-    assert!(body["summary"].as_str().unwrap().contains("补齐登录测试"));
+    assert!(body["summary"].as_str().unwrap().contains(ROADMAP));
     assert!(body["progress"].get("deliveries").is_none());
     assert_eq!(body["due_ms"], due);
     assert_eq!(body["source_message_id"], done["message_id"]);
@@ -142,7 +142,7 @@ fn secretary_followup_reports_an_already_accepted_goal_once_after_restart() {
     );
     let plan = call(
         &mut s,
-        json!({"action":"send","request_id":"a","text":"demo 交办 补测试。明天早上告诉我进度。"}),
+        json!({"action":"delegate","project":"demo","request_id":"a","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","follow_up":{"next_morning":true}},"text":"o1"}),
     );
     let done = internal(&mut s, step(&plan));
     let id = &done["order_id"];
@@ -185,20 +185,18 @@ fn secretary_followup_rejects_invalid_times_ambiguous_actions_and_non_snapshot_d
         &mut s,
         json!({"action":"configure","version":0,"policy":{"roots":{"demo":"/unused"},"allow":["create"]}}),
     );
-    for (i, text) in [
-        ROADMAP,
-        "demo 交办 测试。通过后给我一个源码包，再向 ../bad 提一个 PR，先别合并。",
-        "demo 交办 测试。通过后向 develop 提一个 PR，自动合并。",
-        "demo 交办 测试。通过后给我一个源码包。明天早上告诉我进度并删除项目。",
+    for (i, follow) in [
+        json!({"archive":true}),
+        json!({"pull_request_base":"../bad"}),
+        json!({"pull_request_base":"develop","merge":true}),
+        json!({"archive":true,"delete":true}),
     ]
-    .iter()
+    .into_iter()
     .enumerate()
     {
-        let req =
-            json!({"action":"send","project":"demo","text":text,"request_id":format!("q-{i}")});
-        let clarify = call(&mut s, req.clone());
-        assert_eq!(clarify["status"], "clarify", "{clarify}");
-        assert_eq!(call(&mut s, req), clarify);
+        let req = json!({"action":"delegate","project":"demo","expected_policy_version":1,"operation":{"kind":"create","work_kind":"change","follow_up":follow},"text":ROADMAP,"request_id":format!("q-{i}")});
+        rejects(&mut s, req.clone());
+        rejects(&mut s, req);
     }
     assert_eq!(
         call(&mut s, json!({"action":"matters"}))["matters"],

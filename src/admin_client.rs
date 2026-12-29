@@ -2057,6 +2057,20 @@ mod probe_tests {
             path,
             &json!({"action":"draft","step":"interpret"})
         ));
+        for operation in [
+            json!({"action":"delegate","operation":{"kind":"create"}}),
+            json!({"action":"delegate","use_host":true,"operation":{"kind":"move"}}),
+            json!({"action":"resume","request_id":"old","operation_id":"one"}),
+        ] {
+            assert_eq!(
+                activity::read_for(path, &operation),
+                Some(json!({"action":"status"}))
+            );
+        }
+        assert!(!service_request(
+            path,
+            &json!({"action":"delegate","operation":{"kind":"query"}})
+        ));
         for (kind, expected) in [("team", false), ("advice", true)] {
             assert_eq!(
                 service_request(
@@ -2100,6 +2114,8 @@ mod probe_tests {
             json!({"action":"send","request_id":"k","requires":"other"}),
             json!({"action":"status"}),
             json!({"action":"work.submit","request_id":"k"}),
+            json!({"action":"delegate","request_id":"k","project":"app","expected_policy_version":1,"operation":{"kind":"query"}}),
+            json!({"action":"resume","request_id":"k","operation_id":"o"}),
         ] {
             assert_eq!(client.secretary(req.clone()).await.unwrap(), req);
         }
