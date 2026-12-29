@@ -136,7 +136,8 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     }
     if recovered.iter().any(|code| code == reason)
         || p["failed"] == true
-        || intent::turn_holds_reply(turn)
+        || (turn["dispatch_protocol"] != 2 && intent::turn_holds_reply(turn))
+        || (turn["dispatch_protocol"] == 2 && !unsent)
         || turn["continuation"]["reconcile_required"] == true
         || (stalled && p["stalls"].as_i64().unwrap_or(0) < 5)
     {

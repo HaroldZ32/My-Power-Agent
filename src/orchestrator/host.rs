@@ -153,8 +153,10 @@ impl HostConfig {
     pub fn service_role(&self) -> Option<ServiceRole> {
         match self.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str) {
             Some("secretary" | "personal_secretary") => Some(ServiceRole::Secretary),
-            Some("personal" | "personal_dispatch") => Some(ServiceRole::Personal),
-            Some("manager") => Some(ServiceRole::Manager),
+            Some("personal" | "personal_dispatch" | "direct_manager") => {
+                Some(ServiceRole::Personal)
+            }
+            Some("manager" | "delegated_manager") => Some(ServiceRole::Manager),
             Some("meeting") => Some(ServiceRole::Meeting),
             _ => None,
         }
@@ -633,6 +635,7 @@ pub fn evaluate_tool_approval(
             "whoami"
                 | "contacts"
                 | "direct"
+                | "manager_submit"
                 | "secretary_context"
                 | "secretary_team"
                 | "secretary_step"

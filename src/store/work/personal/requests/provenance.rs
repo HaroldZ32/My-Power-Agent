@@ -48,6 +48,11 @@ impl Call<'_> {
         if result["state"] != "verified" || result["reused"] == true {
             return Ok(());
         }
+        if resource["kind"] == "manager_metadata" && v2::direct::is_direct(self.turn) {
+            // The manager view emits only immutable references and live
+            // scheduling fields. No meeting text or submitted body is read.
+            return Ok(());
+        }
         let view = match self.tool {
             "chat_lookup" => resource["view"].as_str().unwrap_or("unknown"),
             "chat_follow" => resource["kind"].as_str().unwrap_or("open_matters"),
@@ -183,7 +188,8 @@ pub(super) fn check_review(
     let mut later=db.prepare("SELECT EXISTS(
         SELECT 1 FROM chat_calls plan JOIN chat_calls body ON body.session=plan.session AND body.seq>plan.seq
         JOIN personal_turns t ON t.request_id=body.turn AND t.body->>'session'=body.session
-        WHERE plan.id=? AND plan.turn=? AND plan.session=? AND body.id=?
+        JOIN personal_turns pt ON pt.request_id=plan.turn AND pt.identity=t.identity AND pt.body->>'session'=plan.session
+        WHERE plan.id=? AND coalesce(pt.body->>'parent_turn',pt.request_id)=? AND plan.session=? AND body.id=?
         AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)")?;
     for source in &current[prior.len()..] {
         if source["audience"] != saved["identity"]

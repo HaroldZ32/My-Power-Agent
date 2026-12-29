@@ -562,6 +562,21 @@ impl ControlPlaneHandle {
         } else if !secretary && turn["manager"] == true {
             input["instructions"]=json!("Answer in the user's language. You have no current project dispatch authority in this office. Explain this boundary on assignment requests. Never claim to have dispatched work.");
         }
+        if turn["dispatch_protocol"] == 2 {
+            input["dispatch_protocol"] = json!(2);
+            let refs = turn["project_refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| json!({"name":r["project"],"project_ref":r["project_ref"]}))
+                .collect::<Vec<_>>();
+            input["project_refs"] = json!(refs);
+            input["project_set_ref"] = turn["project_set_ref"].clone();
+            input["planning_guidance"]=json!("Use the authenticated project references. Preserve each independent item's number across retries. A resumed answer may resolve only its question and uses no item number. Treat review and manager reservations as pending. Only a receipt containing a goal establishes creation.");
+            if turn["resume_id"].is_string() {
+                input["answer_to"] = turn["root_question_id"].clone();
+            }
+        }
         self.service_turn(role, &status, input, None).await
     }
 }

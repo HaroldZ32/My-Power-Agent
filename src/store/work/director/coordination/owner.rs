@@ -12,6 +12,16 @@ pub(in crate::store::work) fn review(db: &Connection, row: &Value, env: &Value) 
     let mut summary = json!({"problem":row["problem"],"agent":row["agent"],"name":row["name"],
         "requests":row["requests"],"candidate":candidate,"boards":state["boards"],"mandates":state["mandates"],
         "runnable":state["available"]==true && candidate.is_object(), "review_id":sha256_hex(&json!([row,state]).to_string())});
+    describe_move(db, candidate, &mut summary)?;
+    Ok(summary)
+}
+
+// Only the user's local impact review receives these details.
+pub(in crate::store::work) fn describe_move(
+    db: &Connection,
+    candidate: &Value,
+    summary: &mut Value,
+) -> Result<()> {
     if let Some(project) = candidate["project"].as_str() {
         let p = Store::query_project(db, project)?
             .ok_or_else(|| Error::Conflict("project_changed".into()))?;
@@ -27,7 +37,7 @@ pub(in crate::store::work) fn review(db: &Connection, row: &Value, env: &Value) 
         summary["runtime"] = json!({"harness":seat.harness,"model":seat.model});
         summary["owner_name"] = json!(address::person(db, &o.owner)?.name);
     }
-    Ok(summary)
+    Ok(())
 }
 
 // The caller re-computes the review on the current transaction before

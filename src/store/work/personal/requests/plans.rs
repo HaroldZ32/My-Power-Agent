@@ -6,7 +6,7 @@ mod briefing;
 mod continuation;
 mod coordination;
 pub(in crate::store::work::personal) mod delegation;
-mod goal;
+pub(super) mod goal;
 mod governance;
 mod group;
 mod handover;

@@ -18,7 +18,7 @@ fn installed(r: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn candidates(
+pub(super) fn candidates(
     db: &Connection,
     d: &Value,
     hosts: Option<&[&str]>,

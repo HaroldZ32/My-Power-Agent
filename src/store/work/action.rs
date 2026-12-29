@@ -7,9 +7,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub mod api;
+mod order;
+pub use order::{decode_order, OrderAction};
 mod schema;
 mod scope;
-pub use schema::{create_schema, goal_schema};
+pub use schema::{create_schema, goal_schema, order_schema};
 pub use scope::{EffectiveScope, Mode, WriteLimits, WriteScope};
 
 #[cfg(test)]
@@ -317,6 +319,31 @@ pub fn decode_create(args: &Value, entry: Entry<'_>, technical: bool) -> Result<
     };
     check_dependencies(&items)?;
     Ok(items)
+}
+
+/// A project answer narrows one previously admitted item. Its edges were
+/// checked with the entire batch, so they must not be treated as the graph
+/// of a new singleton. No answer can add, remove or redirect an edge.
+pub(super) fn decode_answer(
+    args: &Value,
+    entry: Entry<'_>,
+    technical: bool,
+    saved: &Create,
+) -> Result<Create> {
+    let mut input = args.clone();
+    let obj = input.as_object_mut().ok_or_else(bad_fields)?;
+    if obj.remove("action").as_ref() != Some(&json!("create"))
+        || obj.contains_key("item")
+        || obj.contains_key("items")
+    {
+        return conflict("resume_requires_bound_item");
+    }
+    obj.entry("after").or_insert_with(|| json!(saved.after));
+    let next = decode_item(input, saved.item, entry, technical)?;
+    if next.after != saved.after {
+        return conflict("dispatch_item_changed");
+    }
+    Ok(next)
 }
 
 fn check_dependencies(items: &[Create]) -> Result<()> {
