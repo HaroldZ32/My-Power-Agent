@@ -2704,11 +2704,7 @@ impl CaptainWakeupDispatcher {
         };
         // Only a live, authenticated order or a frozen seat notice can
         // restore a process. A legacy plan or a prior session alone cannot.
-        let actionable = pending["work"] == true
-            || pending["meetings"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty());
-        if actionable && cp.restart_agent_locked(id, None).await.is_err() {
+        if pending["restore"] == true && cp.restart_agent_locked(id, None).await.is_err() {
             self.logs
                 .append_line(id, "[wakeup] could not restore resident for pending work");
         }

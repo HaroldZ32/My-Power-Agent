@@ -2844,7 +2844,8 @@ impl Store {
                 };
                 let meetings = meetings::resident::pending(db, &p, &board, &agent)?;
                 Ok(ControlOutcome::plain(
-                    json!({"work":pending,"plan":plan,"meetings":meetings}),
+                    json!({"work":pending,"plan":plan,"meetings":meetings,
+                        "restore":pending || !meetings.is_empty()}),
                 ))
             }
             WorkCommand::RecallWork { run, candidates } => {
