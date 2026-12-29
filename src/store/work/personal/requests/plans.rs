@@ -647,7 +647,7 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
     let waiting = call.ask("plan", &resource, details)?;
     if let Some((old_id, old_turn)) = supersede_old_draft {
         call.db.execute(
-            "UPDATE chat_requests SET state='superseded' WHERE id=? AND state IN ('pending','deferred')",
+            "UPDATE chat_requests SET state='superseded' WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred')",
             [&old_id],
         )?;
         call.db.execute(
@@ -1405,7 +1405,7 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
                 ) {
                     if r["state"] == "deferred" {
                         call.db.execute(
-                            "UPDATE chat_requests SET state='pending' WHERE id=?",
+                            "UPDATE chat_requests SET state=CASE state WHEN 'item_deferred' THEN 'item_pending' ELSE 'pending' END WHERE id=? AND state IN ('deferred','item_deferred')",
                             [linked_rid],
                         )?;
                     }
@@ -1489,7 +1489,7 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
                 let rid = field(&r, "id")?;
                 if r["state"] == "deferred" {
                     call.db
-                        .execute("UPDATE chat_requests SET state='pending' WHERE id=?", [rid])?;
+                        .execute("UPDATE chat_requests SET state=CASE state WHEN 'item_deferred' THEN 'item_pending' ELSE 'pending' END WHERE id=? AND state IN ('deferred','item_deferred')", [rid])?;
                 }
                 call.record(
                     &json!({"kind":"plan_status"}),
@@ -1529,7 +1529,7 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     // Never fall back to an unrelated project's latest plan!
     let mut active_reqs = Vec::new();
     let mut req_stmt = call.db.prepare(&format!(
-        "{REQUEST} WHERE identity=?1 AND kind IN ('plan','question') AND state IN ('pending','deferred','executing') ORDER BY seq DESC"
+        "{REQUEST} WHERE identity=?1 AND kind IN ('plan','question') AND state IN ('pending','deferred','item_pending','item_deferred','executing') ORDER BY seq DESC"
     ))?;
     let req_rows = req_stmt
         .query_map([identity], read)?
@@ -1740,7 +1740,7 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
                     let rid = field(&r, "id")?;
                     if r["state"] == "deferred" {
                         call.db.execute(
-                            "UPDATE chat_requests SET state='pending' WHERE id=?",
+                            "UPDATE chat_requests SET state=CASE state WHEN 'item_deferred' THEN 'item_pending' ELSE 'pending' END WHERE id=? AND state IN ('deferred','item_deferred')",
                             [rid],
                         )?;
                     }

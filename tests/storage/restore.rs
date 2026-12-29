@@ -30,6 +30,7 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v55", "chat_progress_facts"),
         ("migration_counts_v56", "dispatch_actions"),
         ("migration_counts_v57", "direct_reply_scopes"),
+        ("migration_counts_v59", "dispatch_call_items"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -380,4 +381,46 @@ fn restore_deduplicates_hub_history_without_requiring_the_external_merge_commit(
         .unwrap()
         .iter()
         .any(|r| r["record"] == "done"));
+}
+
+#[test]
+fn v25_restore_hashes_original_receipts_across_backfill_and_registered_conversion() {
+    for registered in [false, true] {
+        let f = Fixture::new();
+        f.report("storage-migrate");
+        let db = Connection::open(&f.mailbox).unwrap();
+        previous_writer(&db, 57);
+        db.execute_batch(r#"INSERT INTO work_log(project,actor,request_id,request,response,created_ms)
+                VALUES('app','0','stop-id','{"action":"automatic","on":false,"expected_instance":"app-instance"}','{}',9);"#).unwrap();
+        if registered {
+            db.execute_batch(r#"
+                INSERT INTO dispatch_sources VALUES ('legacy','0','local','r','a','s','o',1,1);
+                INSERT INTO dispatch_items VALUES ('legacy',0,'app-instance','o','{"legacy":true}');
+                INSERT INTO order_dispatch VALUES ('app-instance','WO-1','legacy',0,'registered','{"legacy":true}',NULL,3,4);
+            "#).unwrap();
+        }
+        drop(db);
+        let saved = save(&f, &f.root.join("bundle"));
+        let dest = f.root.join("other");
+        let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+        assert_eq!(report["steps"][0]["to"]["min_writer"], CURRENT_WRITER);
+        let restored = target(&dest);
+        let db = Connection::open(&restored.mailbox).unwrap();
+        let order: (Option<String>, String, String, i64) = db.query_row(
+            "SELECT source,intent,constraints_json,updated_ms FROM order_dispatch WHERE order_id='WO-1'",
+            [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+        ).unwrap();
+        assert_eq!(order.1, "reconcile");
+        if registered {
+            assert_eq!(order.0.as_deref(), Some("legacy"));
+            assert_eq!(order.2, r#"{"legacy":true}"#);
+            assert_eq!(order.3, 4);
+        }
+        assert!(db
+            .prepare("SELECT 1 FROM project_pauses WHERE uid='app-instance'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
 }

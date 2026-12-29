@@ -135,13 +135,27 @@ fn disclosure_parent_and_queued_siblings_share_the_authentication_boundary() {
     let mut s = store();
     let order = dispatch(&mut s, 1).pop().unwrap();
     let parent = open(&s, "parent-request");
+    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2) WHERE request_id='parent-request'",[]).unwrap();
+    let mut ask = || {
+        s.secretary(&json!({"action":"personal.tool","tool":"chat_question",
+            "request_id":parent["request_id"],"actor":parent["to"]["id"],"attempt":1,
+            "args":{"question":mint_random_hex(8).unwrap(),"choices":["A","B"]}}))
+            .unwrap()
+            .value
+    };
+    let a = ask();
+    let b = ask();
     finish(&s.db,&json!({"action":"personal.finish","request_id":parent["request_id"],"attempt":1,"answer":"a"})).unwrap();
-    for key in ["child-a", "child-b"] {
-        s.db.execute("INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
-            SELECT identity,?1,?1,'queued',json_set(body,'$.parent_turn',request_id,'$.resume_id',?1),created_ms,updated_ms
-            FROM personal_turns WHERE request_id=?2",params![key,"parent-request"]).unwrap();
-    }
-    let first = launch(&s.db, "child-a").unwrap();
+    let mut choose = |q: &Value| {
+        s.secretary(&json!({"action":"personal.decide","decision":"answer",
+            "id":q["request"],"revision":q["revision"],"choices":[1]}))
+            .unwrap()
+            .value
+    };
+    let first_id = choose(&a);
+    let second_id = choose(&b);
+    let second_key = field(&second_id, "resume_id").unwrap();
+    let first = launch(&s.db, field(&first_id, "resume_id").unwrap()).unwrap();
     let lookup_result = lookup(
         &mut s,
         &first,
@@ -155,7 +169,7 @@ fn disclosure_parent_and_queued_siblings_share_the_authentication_boundary() {
         lookup_result["call_id"]
     );
     assert_eq!(
-        receipt(&s.db, "child-b").unwrap()["review_sources"],
+        receipt(&s.db, second_key).unwrap()["review_sources"],
         original["review_sources"]
     );
     assert_eq!(original["status"], "done");
@@ -164,7 +178,7 @@ fn disclosure_parent_and_queued_siblings_share_the_authentication_boundary() {
         [],
     )
     .unwrap();
-    assert!(receipt(&s.db, "child-b").is_err());
+    assert!(receipt(&s.db, second_key).is_err());
 }
 
 #[test]

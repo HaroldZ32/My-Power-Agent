@@ -1,0 +1,133 @@
+//! The same field sets are used for a single creation and each batch entry.
+//! Keep a top-level properties map for MCP clients that inspect the action
+//! selector without traversing oneOf.
+use super::*;
+
+fn reference() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":256})
+}
+
+fn number() -> Value {
+    json!({"type":"integer","minimum":1,"maximum":i64::MAX})
+}
+
+fn text() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":4096})
+}
+
+fn closed(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
+}
+
+fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
+    let mut dep = closed(
+        json!({"operation_id":reference(),"item":number(),"receipt":Receipt::schema()}),
+        &["receipt"],
+    );
+    dep["oneOf"] = json!([{"required":["operation_id"]},{"required":["item"]}]);
+    let paths = json!({"type":["array","null"],"items":{"type":"string","minLength":1}});
+    let mut scope = closed(
+        json!({
+            "mode":{"type":"string","enum":[Mode::Unrestricted,Mode::Restricted]},
+            "allow":paths,"exclude":paths
+        }),
+        &["mode"],
+    );
+    scope["type"] = json!(["object", "null"]);
+    scope["description"] = json!("Additional user limits on relative paths. Restricted requires an allow or exclude subtree. Omit when unspecified. Exclusions are inherited.");
+    let mut properties = json!({
+        "item":number(),"after":{"type":["array","null"],"items":dep},
+        "outcome":text(),"work_kind":WorkKind::schema(),
+        "review":Review::schema(),"dispatch":Dispatch::schema(),"route":Route::schema(),
+        "assignee_ref":reference(),"meeting_when":MeetingWhen::schema(),
+        "reserve_decision":{"type":"boolean"},"delivery":Delivery::schema(),
+        "write_scope":scope,"require_independent":{"type":"boolean"},"no_reply":{"type":"boolean"}
+    });
+    properties["item"]["description"] = json!("Stable number within this action and source. Defaults to the array position or 1. Reuse on retry.");
+    properties["after"]["description"] =
+        json!("Required receipts from registered operations or items in this batch.");
+    properties["outcome"]["description"] = json!("Only the requested result for this item.");
+    properties["dispatch"]["default"] = json!(Dispatch::Execute);
+    properties["route"]["default"] = json!(Route::Appointed);
+    properties["review"]["default"] = json!(Review::Policy);
+    properties["delivery"]["default"] = json!(Delivery::Policy);
+    properties["meeting_when"]["default"] = json!(MeetingWhen::None);
+    if !matches!(entry, Entry::Api(_)) {
+        properties["project_ref"] = reference();
+        properties["project_ref"]["description"] =
+            json!("Current authorized project instance reference.");
+    }
+    if matches!(entry, Entry::Directory) {
+        properties["pending"] = reference();
+        properties["pending"]["description"] =
+            json!("Registered unresolved project selection. Cannot dispatch until bound.");
+    }
+    if technical {
+        for key in ["scope", "acceptance", "verification"] {
+            properties[key] = text();
+        }
+    }
+    let mut item = closed(properties, &["outcome", "work_kind"]);
+    if matches!(entry, Entry::Directory) {
+        item["oneOf"] = json!([{"required":["project_ref"]},{"required":["pending"]}]);
+    }
+    item
+}
+
+/// Restrict the variant's keys without duplicating their definitions.
+fn branch(keys: &Value, actions: &[&str], required: &[&str]) -> Value {
+    let mut properties = json!({"action":{"enum":actions}});
+    for key in keys.as_object().unwrap().keys() {
+        properties[key] = json!({});
+    }
+    closed(properties, required)
+}
+
+pub fn create_schema(entry: Entry<'_>, technical: bool) -> Value {
+    let mut item = item_schema(entry, technical);
+    if matches!(entry, Entry::Api(_)) {
+        item["properties"]["kind"] = json!({"type":"string","enum":["create"]});
+        item["required"] = json!(["kind", "outcome", "work_kind"]);
+        return item;
+    }
+    let mut single = branch(&item["properties"], &["create"], &["outcome", "work_kind"]);
+    if let Some(targets) = item.get("oneOf") {
+        single["oneOf"] = targets.clone();
+    }
+    let mut properties = item["properties"].clone();
+    properties["action"] = json!({"type":"string","enum":["create"]});
+    properties["items"] = json!({"type":"array","minItems":1,"items":item});
+    let batch = branch(&json!({"items":{}}), &["create"], &["items"]);
+    let mut schema = closed(properties, &["action"]);
+    schema["oneOf"] = json!([single, batch]);
+    schema
+}
+
+/// Only authorized callers should advertise actions on existing goals.
+pub fn goal_schema(entry: Entry<'_>, technical: bool) -> Value {
+    let mut schema = create_schema(entry, technical);
+    if matches!(entry, Entry::Api(_)) {
+        return schema;
+    }
+    let properties = &mut schema["properties"];
+    let mut actions = ExistingAction::schema();
+    actions["enum"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!("create"));
+    properties["action"] = actions;
+    properties["order_id"] = reference();
+    properties["revision"] = number();
+    properties["note"] = text();
+    let mut keys = json!({"project_ref":{},"order_id":{},"revision":{}});
+    let mut required = vec!["order_id", "revision"];
+    if matches!(entry, Entry::Directory) {
+        required.push("project_ref");
+    }
+    let variants = schema["oneOf"].as_array_mut().unwrap();
+    variants.push(branch(&keys, &["publish"], &required));
+    required.push("note");
+    keys["note"] = json!({});
+    variants.push(branch(&keys, &["accept", "rework"], &required));
+    schema
+}

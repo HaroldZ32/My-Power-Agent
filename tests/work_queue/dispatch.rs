@@ -53,6 +53,8 @@ fn count(f: &Fixture, sql: &str) -> i64 {
     f.db().query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
+include!("../fixtures/previous_writer.rs");
+
 #[test]
 fn v09_claim_lands_with_the_attempt_and_does_not_enable_the_project() {
     let (f, mut s) = setup();
@@ -421,6 +423,7 @@ fn v25_writer56_registered_receipts_are_normalized_without_rebinding_the_source(
             .unwrap();
         }
         tx.commit().unwrap();
+        previous_writer(&db, 56);
         assert_eq!(
             count(
                 &f,

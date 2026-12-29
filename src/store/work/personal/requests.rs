@@ -2,6 +2,7 @@
 //! output and mailbox text are never interpreted as decisions.
 use super::*;
 
+pub(super) mod items;
 mod lookup;
 mod provenance;
 pub(super) use provenance::inherit;
@@ -175,7 +176,7 @@ fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
         )?;
     }
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
-    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
+    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
     release_empty_reservations(db)?;
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
     Ok(())
@@ -216,7 +217,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
     let expired: Vec<(String, i64)> = {
         let mut stmt = db.prepare(
             "SELECT id, revision FROM chat_requests
-             WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",
+             WHERE state IN ('pending','deferred','item_pending','item_deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",
         )?;
         let rows = stmt
             .query_map([now], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -225,7 +226,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
     };
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?1)",[now])?;
-    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",[now])?;
+    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",[now])?;
     if !expired.is_empty() {
         release_empty_reservations(db)?;
     }
@@ -350,6 +351,12 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
             body[k] = stored_json(v)?;
         }
     }
+    // Keep the existing client vocabulary on all list, inspect and follow surfaces.
+    match body["state"].as_str() {
+        Some("item_pending") => body["state"] = json!("pending"),
+        Some("item_deferred") => body["state"] = json!("deferred"),
+        _ => {}
+    }
     if body["native"] == true {
         match body["state"].as_str() {
             Some("native_live") => body["state"] = json!("pending"),
@@ -441,9 +448,9 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         .optional()?;
     view["session"] = json!(session);
     let mut stmt = db.prepare(&format!(
-        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','executing','native_live','native_held')
+        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','item_pending','item_deferred','executing','native_live','native_held')
           AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn
-          AND t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END)
+          AND (chat_requests.state IN ('item_pending','item_deferred') OR t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END))
           ORDER BY seq LIMIT 50"
     ))?;
     let mut pending = stmt
@@ -474,7 +481,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         "SELECT t.body->'to',COUNT(*),max(q.seq) FROM chat_requests q
         JOIN personal_turns t ON t.request_id=q.turn
         JOIN person_profiles p ON p.identity=q.identity
-        WHERE q.identity<>? AND ((q.state IN ('pending','deferred','executing') AND t.status='waiting')
+        WHERE q.identity<>? AND (q.state IN ('item_pending','item_deferred') OR (q.state IN ('pending','deferred','executing') AND t.status='waiting')
         OR (q.state IN ('native_live','native_held') AND t.status='generating'))
         GROUP BY q.identity ORDER BY max(q.seq) DESC LIMIT 32",
     )?;
@@ -741,6 +748,11 @@ impl Call<'_> {
         {
             details["conversation_clarification"] = json!(true);
         }
+        if self.turn["dispatch_protocol"] == 2
+            && (kind == "question" || details["operation_id"].is_string())
+        {
+            return items::ask(self, &id, kind, resource, details);
+        }
         // Only a new human-facing question advances the visible revision.
         let version = self.db.query_row(
             "SELECT count(*)+1 FROM chat_requests WHERE turn=?
@@ -949,6 +961,9 @@ pub(in crate::store::work) fn tool_with_capacity(
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
+    if turn["resume_id"].is_string() && !matches!(tool, "chat_lookup" | "chat_question") {
+        return conflict("resume_requires_bound_item");
+    }
     let call = Call {
         db,
         turn: &turn,
@@ -986,7 +1001,7 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "to", "request_id", "call_id"])?;
     let recipient = peer(db, req)?;
     let turn = receipt(db, field(req, "request_id")?)?;
-    if turn["to"]["identity"] != recipient.address.identity {
+    if turn["resume_id"].is_string() || turn["to"]["identity"] != recipient.address.identity {
         return conflict("receipt_recipient_changed");
     }
     let call = field(req, "call_id")?;
@@ -1081,7 +1096,7 @@ pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "id"])?;
     expire(db)?;
     let request = get(db, field(req, "id")?)?;
-    if request["effect"]["dispatch_item"].is_object() {
+    if request["dispatch_protocol"] == 2 || request["effect"]["dispatch_item"].is_object() {
         let turn = receipt(db, field(&request, "turn")?)?;
         if request["requester"]["identity"] != peer(db, &turn)?.address.identity {
             return conflict("receipt_recipient_changed");
@@ -1188,6 +1203,10 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             return conflict("upgrade_client_to_review_plan");
         }
     }
+    let item = request["dispatch_protocol"] == 2;
+    if item {
+        items::check(db, &request, &receipt(db, field(&request, "turn")?)?)?;
+    }
     if request["native"] == true {
         return native::decide(db, &request, req);
     }
@@ -1235,7 +1254,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     }
     let key = field(&request, "turn")?;
     let turn = receipt(db, key)?;
-    if turn["waiting"] != id || turn["status"] != "waiting" {
+    if !item && (turn["waiting"] != id || turn["status"] != "waiting") {
         return conflict("chat_request_not_ready");
     }
     if turn["reply_protocol"] != 1
@@ -1247,7 +1266,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let expired = request["expires_ms"].as_i64().unwrap_or(0) <= now_ms();
     let mut result = json!({"id":id,"revision":request["revision"],"turn":key});
     if action == "defer" && !expired {
-        db.execute("UPDATE chat_requests SET state='deferred' WHERE id=?", [id])?;
+        if db.execute("UPDATE chat_requests SET state=CASE WHEN state IN ('item_pending','item_deferred') THEN 'item_deferred' ELSE 'deferred' END
+            WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred') AND decision IS NULL", [id])?!=1 {return conflict("inactive_chat_request");}
         result["state"] = json!("deferred");
         matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
@@ -1263,9 +1283,14 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                 return conflict("chat_session_revoked");
             }
             let call_id = field(&request, "call_id")?;
+            let call_key = if item {
+                field(&request, "call_turn")?
+            } else {
+                key
+            };
             let args = db.query_row(
                 "SELECT args FROM chat_calls WHERE id=? AND turn=?",
-                params![call_id, key],
+                params![call_id, call_key],
                 |r| stored_json(r.get(0)?),
             )?;
             let call = Call {
@@ -1349,6 +1374,10 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "tool",
                                     "input",
                                     "local_choices",
+                                    "root_question_id",
+                                    "operation_id",
+                                    "dispatch_protocol",
+                                    "call_turn",
                                 ] {
                                     if !request[carry].is_null() {
                                         next_details[carry] = request[carry].clone();
@@ -1360,13 +1389,14 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                 let identity = field(&turn["to"], "identity")?;
                                 let rev = request["revision"].as_i64().unwrap_or(1);
                                 let scope_str = call.scope(&request["resource"]);
-                                db.execute(
-                                    "UPDATE chat_requests SET state='superseded', decision=?1 WHERE id=?2",
-                                    params![req.to_string(), id],
-                                )?;
+                                if db.execute(
+                                    "UPDATE chat_requests SET state='superseded', decision=?1 WHERE id=?2 AND revision=?3
+                                      AND state IN ('pending','deferred','item_pending','item_deferred') AND decision IS NULL AND expires_ms>?4",
+                                    params![req.to_string(), id,rev,now],
+                                )?!=1{return conflict("inactive_chat_request");}
                                 db.execute(
                                     "INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
-                                     VALUES(?1,?2,?3,?4,?5,'question',?6,?7,'pending',?8,?9,?10)",
+                                     VALUES(?1,?2,?3,?4,?5,'question',?6,?7,?11,?8,?9,?10)",
                                     params![
                                         next_id,
                                         identity,
@@ -1376,14 +1406,17 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                         rev,
                                         scope_str,
                                         now,
-                                        now + WAIT_MS,
+                                        request["expires_ms"].as_i64(),
                                         next_details.to_string(),
+                                        if item {"item_pending"} else {"pending"},
                                     ],
                                 )?;
-                                db.execute(
+                                if !item {
+                                    db.execute(
                                     "UPDATE personal_turns SET body=json_set(body,'$.waiting',?1), updated_ms=?2 WHERE request_id=?3",
                                     params![next_id, now, key],
                                 )?;
+                                }
                                 matters::record_page_flip(
                                     db,
                                     identity,
@@ -1393,13 +1426,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     &next_details,
                                 )?;
                                 let mut next_req = get(db, &next_id)?;
-                                progress::waiting(db, &next_req, "question")?;
+                                if !item {
+                                    progress::waiting(db, &next_req, "question")?;
+                                }
                                 if let Some(obj) = next_req.as_object_mut() {
                                     obj.remove("paged_all_choices");
                                     obj.remove("paged_all_objects");
                                     obj.remove("paged_all_choice_options");
                                 }
-                                return Ok(json!({
+                                let paged = json!({
                                     "id": id,
                                     "revision": rev,
                                     "turn": key,
@@ -1407,7 +1442,12 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "unified_state": "pending",
                                     "next_id": next_id,
                                     "next_request": next_req,
-                                }));
+                                });
+                                db.execute(
+                                    "UPDATE chat_requests SET receipt=? WHERE id=?",
+                                    params![paged.to_string(), id],
+                                )?;
+                                return Ok(paged);
                             }
                         }
                     }
@@ -1455,7 +1495,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                             .get(index - 1)
                             .ok_or_else(|| Error::Request("invalid_choice".into()))?;
                         call.check_project_choice(selected)?;
-                        call.record(&json!({"kind":"selected_project"}),json!({"state":"answered","project":selected["project"],"instance":selected["instance"]}))?
+                        let selected_reply = json!({"state":"answered","project":selected["project"],"instance":selected["instance"],"source":{"kind":"selected_project"}});
+                        if item {
+                            selected_reply
+                        } else {
+                            call.record(&json!({"kind":"selected_project"}), selected_reply)?
+                        }
+                    } else if item {
+                        reply["source"] = request["resource"].clone();
+                        reply
                     } else {
                         call.record(&request["resource"], reply)?
                     }
@@ -1472,14 +1520,20 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             }
         }
     };
-    let independent = if reply["state"] == "denied" {
+    if item && reply["state"] == "answered" {
+        result["state"] = json!("answered");
+        result["unified_state"] = json!("completed");
+        result["updated_ms"] = json!(now_ms());
+        return items::enqueue(db, &request, &turn, req, &reply, result);
+    }
+    let independent = if !item && reply["state"] == "denied" {
         plans::manager::remaining::instruction(db, &request)?
     } else {
         None
     };
     let pending = if independent.is_some() {
         vec![1]
-    } else if reply["state"] == "denied" {
+    } else if !item && reply["state"] == "denied" {
         plans::delegation::decline(db, &request)?
     } else {
         Vec::new()
@@ -1511,10 +1565,11 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     } else {
         request["expires_ms"].as_i64().unwrap_or_default()
     };
-    db.execute(
-        "UPDATE chat_requests SET state=?,decision=?,receipt=?,expires_ms=? WHERE id=?",
-        params![state, req.to_string(), result.to_string(), expires, id],
-    )?;
+    if db.execute(
+        "UPDATE chat_requests SET state=?,decision=?,receipt=?,expires_ms=? WHERE id=? AND revision=? AND decision IS NULL
+          AND state IN ('pending','deferred','item_pending','item_deferred')",
+        params![state, req.to_string(), result.to_string(), expires, id,request["revision"].as_i64()],
+    )?!=1 {return conflict("inactive_chat_request");}
     match (action, state) {
         ("answer", _) if resume => matters::sync_decision(db, &request, "answer", &reply)?,
         ("edit", _) if resume => matters::sync_decision(db, &request, "edit", &reply)?,
@@ -1522,6 +1577,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         (_, "cancelled") => matters::sync_decision(db, &request, "cancel", &result)?,
         (_, "expired") => matters::sync_decision(db, &request, "expired", &result)?,
         _ => {}
+    }
+    if item {
+        return Ok(result);
     }
     let mut body = receipt(db, key)?;
     if resume {
@@ -1543,6 +1601,30 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         body["round"] = json!(body["round"].as_u64().unwrap_or_default() + 1);
     } else {
         body["reason"] = json!(state);
+    }
+    if body["resume_id"].is_string() {
+        // The newly authorized read has not been sent yet. Its original
+        // question stays bound separately from this permission decision.
+        if let Some(progress) = body["progress"].as_object_mut() {
+            progress.remove("dispatch");
+        }
+        for key in [
+            "prompt",
+            "source",
+            "project_refs",
+            "model",
+            "name",
+            "manager",
+            "manager_epoch",
+            "leader_appointment",
+            "dispatch_role",
+            "business_reads",
+        ] {
+            body.as_object_mut().unwrap().remove(key);
+        }
+        if !resume {
+            items::project(db, &body)?;
+        }
     }
     let next = if resume { "queued" } else { "interrupted" };
     db.execute("UPDATE personal_turns SET body=json_remove(?1,'$.waiting','$.seq','$.status','$.request_id','$.created_ms','$.updated_ms','$.seen_ms'),status=?2,updated_ms=?3,seen_ms=NULL WHERE request_id=?4",
@@ -1577,10 +1659,10 @@ pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
     }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
-    db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred') AND turn IN
+    db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred','item_pending','item_deferred') AND turn IN
         (SELECT request_id FROM personal_turns WHERE status='generating' AND body->>'cancelling'=1)",[])?;
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
-        EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred'))",[])?;
+        EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred','item_pending','item_deferred'))",[])?;
     db.execute(
         "UPDATE chat_requests SET state='expired',receipt=NULL WHERE state IN ('native_live','native_held','native_dispatch')",
         [],
@@ -1603,20 +1685,22 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
             coalesce(c.tool='chat_question' AND r.body->>'conversation_clarification'=1
                 AND r.body->>'$.resource.kind'='clarification' AND r.body->>'local_choices' IS NOT 1,0)
         FROM chat_requests r
-        JOIN chat_calls c ON c.id=r.call_id AND c.turn=r.turn AND c.session=r.session
+        JOIN chat_calls c ON c.id=r.call_id AND c.turn=coalesce(r.body->>'call_turn',r.turn) AND c.session=r.session
         WHERE r.turn=?1 AND r.session=?2 AND r.kind='question' AND r.state='answered'
         AND r.id!=?3 AND r.expires_ms>?4 AND json_type(c.result,'$.question')='text'
         AND r.identity=?5 AND r.body->>'$.requester.identity'=?5 AND r.body->>'audience'='human:0'
         AND c.result->>'state'='answered' AND r.decision->>'decision'='answer'
+        AND r.body->>'root_question_id' IS ?6
         ORDER BY r.seq DESC",
     )?;
     let rows = stmt.query_map(
         params![
-            field(turn, "request_id")?,
+            items::parent(turn)?,
             field(turn, "session")?,
             latest,
             now_ms(),
-            field(&turn["to"], "identity")?
+            field(&turn["to"], "identity")?,
+            turn["root_question_id"].as_str()
         ],
         |r| {
             let value = stored_json(r.get(0)?)?;
@@ -2194,7 +2278,25 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         return Ok(());
     };
     let r = get(db, id)?;
-    if r["turn"] != turn["request_id"]
+    let mut owner = field(turn, "request_id")?;
+    if turn["resume_id"].is_string() {
+        let original = get(db, field(turn, "resume_decision_id")?)?;
+        if original["turn"] != items::parent(turn)?
+            || original["session"] != turn["session"]
+            || original["receipt"]["resume_id"] != turn["resume_id"]
+            || original["root_question_id"] != turn["root_question_id"]
+            || original["state"] != "answered"
+            || original["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+        {
+            return conflict("stale_chat_decision");
+        }
+        if original["id"] == id {
+            owner = items::parent(turn)?
+        } else if r["kind"] != "permission" {
+            return conflict("stale_chat_decision");
+        }
+    }
+    if r["turn"] != owner
         || r["session"] != turn["session"]
         || !(matches!(
             r["state"].as_str(),
