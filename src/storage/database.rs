@@ -253,7 +253,6 @@ impl Database {
             ).is_err(){return Err(incompatible("invalid LLM batch journal"));}
         }
         if kind == Kind::Mailbox && min_writer <= MAILBOX_WRITER {
-            dispatch::verify(db, min_writer)?;
             // Each marker and its ledger are installed atomically. Recreating
             // a lost ledger would also forget unconfirmed external operations.
             for (version, table, columns) in [
@@ -378,6 +377,10 @@ impl Database {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
             }
+            // Mapping checks join the conversation and secretary ledgers.
+            // Validate those schemas first so missing dependencies report
+            // an unsupported mailbox format, not a raw SQLite lookup error.
+            dispatch::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.
             if has_table(db, "secretary_deferred_drafts")? && (
                 min_writer < PROPOSAL_WRITER
