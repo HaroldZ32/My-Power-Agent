@@ -5071,3 +5071,106 @@ async fn local_names_are_unambiguous_replayable_and_bound_to_the_agent_incarnati
             .contains("stale_person_identity"));
     }
 }
+
+#[tokio::test]
+async fn v09_unassigned_resident_cannot_publish_or_merge_into_a_scoped_project() {
+    use agent_channel::store::WorkCommand;
+    let h = InProcessHarness::new("resident-hub", 16);
+    let name = "resident-project";
+    let repo = h._ws.repo_dir(name);
+    let project = h.cp.create_project(name, &repo, false).await.unwrap();
+    for (agent, leader) in [("1", true), ("2", false)] {
+        h.cp.spawn_agent(agent, &format!("member-{agent}"))
+            .await
+            .unwrap();
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: agent.into(),
+            project_name: name.into(),
+            harness: HarnessKind::Codex,
+            is_leader: leader,
+            role: if leader {
+                "leader".into()
+            } else {
+                "worker".into()
+            },
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+    }
+    let initial =
+        h.cp.mpa_git_sync("2", GitSyncAction::Push, None)
+            .await
+            .unwrap();
+    let peer = h.cp.mpa_git_status("2").await.unwrap();
+    let git = |repo: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@local",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let hub_head = || {
+        git(
+            Path::new(&project.hub_git_path),
+            &["rev-parse", &peer.assigned_branch],
+        )
+    };
+    let before = hub_head();
+    assert_eq!(initial.head_sha.as_deref(), Some(before.as_str()));
+    let user = |request| WorkCommand::User {
+        project: name.into(),
+        request,
+    };
+    let board = h.cp.work(user(json!({"action":"list"}))).await.unwrap();
+    h.cp.work(user(
+        json!({"action":"create","work_kind":"read_only","outcome":"o","scope":"s","acceptance":"a",
+        "dispatch_intent":"execute","version":board["version"],"request_id":"r1"}),
+    ))
+    .await
+    .unwrap();
+    let ws = Path::new(&peer.workspace_path);
+    fs::write(ws.join("unassigned"), b"change").unwrap();
+    git(ws, &["add", "unassigned"]);
+    git(ws, &["commit", "-m", "fixture"]);
+    let candidate = git(ws, &["rev-parse", "HEAD"]);
+    assert_ne!(candidate, before);
+    for (action, branch, reason) in [
+        (GitSyncAction::Push, None, "read_only_assignment"),
+        (
+            GitSyncAction::Push,
+            Some("mpa/agent-1"),
+            "order_branch_only",
+        ),
+        (
+            GitSyncAction::Merge,
+            Some("mpa/agent-1"),
+            "order_branch_only",
+        ),
+    ] {
+        let denied = h.cp.mpa_git_sync("2", action, branch).await.unwrap_err();
+        assert_eq!(denied.code(), reason);
+    }
+    h.cp.mpa_git_sync("2", GitSyncAction::Fetch, None)
+        .await
+        .unwrap();
+    assert_eq!(hub_head(), before);
+    assert_eq!(git(ws, &["rev-parse", "HEAD"]), candidate);
+    assert_eq!(fs::read(ws.join("unassigned")).unwrap(), b"change");
+}

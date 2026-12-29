@@ -371,6 +371,12 @@ fn card(call: &Call<'_>, spec: &Create, operation: &str, limits: Option<&Value>)
             json!({"operation_id":operation,"effect":effect,"original":call.turn["prompt"],
            "review_id":review,"limits":limits,"review_sources":limits["review_sources"]}),
         )?
+    } else if spec.pending.is_none() {
+        child.ask("question", &json!({"kind":"clarification"}), json!({
+            "question":"这项工作可以修改哪些相对路径，或应排除哪些路径？ · Which relative paths may this item change or must it exclude?",
+            "choices":[], "allow_text":true, "multiple":false,
+            "operation_id":operation,"create":spec,"missing":"write_scope"
+        }))?
     } else {
         let live = snapshot(call.db, call.turn)?;
         let candidates = call.turn["project_refs"]
@@ -401,6 +407,18 @@ fn card(call: &Call<'_>, spec: &Create, operation: &str, limits: Option<&Value>)
         question["create"] = json!(spec);
         child.ask("question", &json!({"kind":"clarification"}), question)?
     };
+    if limits.is_none() {
+        // A create can reserve an item before it needs its first question.
+        // Bind the same root for its lifetime, including paged/repeated asks.
+        if call.db.execute(
+            "UPDATE dispatch_call_items SET question_id=?1
+            WHERE operation_id=?2 AND op_kind='root' AND (question_id IS NULL OR question_id=?1)",
+            params![field(&result, "root_question_id")?, operation],
+        )? != 1
+        {
+            return conflict("unbound_dispatch_item");
+        }
+    }
     result["item"] = json!(spec.item);
     result["operation_id"] = json!(operation);
     Ok(result)
@@ -688,6 +706,10 @@ pub(in crate::store::work) fn tool_tx(
         } else {
             match constraints(tx, &origin, &spec) {
                 Err(e @ Error::Storage(_)) => return Err(e),
+                Err(Error::Request(reason)) if reason == "missing_write_scope" => {
+                    reply = card(&call, &spec, &operation, None)?;
+                    reply["reason"] = json!(reason);
+                }
                 Err(e) => {
                     reply["state"] = json!("denied");
                     reply["reason"] = json!(e.code());
