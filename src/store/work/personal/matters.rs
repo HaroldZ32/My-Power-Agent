@@ -840,7 +840,7 @@ pub(super) fn dismiss(
     }
     if let Some(req_id) = matter["request_id"].as_str() {
         let active_req: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred','executing'))",
+            "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred','executing'))",
             [req_id],
             |r| r.get(0),
         )?;
@@ -890,7 +890,10 @@ pub(super) fn available_actions_for_matter(db: &Connection, m: &Value) -> Vec<&'
             )
             .optional()
         {
-            if matches!(req_st.as_str(), "pending" | "deferred" | "executing") {
+            if matches!(
+                req_st.as_str(),
+                "pending" | "deferred" | "item_pending" | "item_deferred" | "executing"
+            ) {
                 return if stale {
                     vec!["status", "withdraw"]
                 } else {
@@ -945,7 +948,7 @@ fn matter_category_and_unified_state(
                 "unapproved_plan"
             };
             let uni = match req_st.as_str() {
-                "pending" | "deferred" => {
+                "pending" | "deferred" | "item_pending" | "item_deferred" => {
                     if stale_project {
                         "invalidated"
                     } else {
@@ -1683,7 +1686,12 @@ fn active_choice_list_options(
     else {
         return Ok(None);
     };
-    if q_expires <= now_ms() || !matches!(q_state.as_str(), "pending" | "deferred" | "answered") {
+    if q_expires <= now_ms()
+        || !matches!(
+            q_state.as_str(),
+            "pending" | "deferred" | "item_pending" | "item_deferred" | "answered"
+        )
+    {
         return Ok(None);
     }
     if database::has_table(db, "chat_open_matters")? {
@@ -1770,7 +1778,7 @@ pub(super) fn pending_draft_request_id(
                AND m.body->>'list_version'=?4
                AND m.state IN ('open','waiting_decision')
                AND r.kind IN ('plan','question')
-               AND r.state IN ('pending','deferred')
+               AND r.state IN ('pending','deferred','item_pending','item_deferred')
              ORDER BY m.updated_ms DESC, m.seq DESC LIMIT 1",
             params![identity, kind, instance, list_version],
             |r| Ok((r.get(0)?, r.get(1)?)),

@@ -351,10 +351,12 @@ impl ControlPlaneHandle {
         }
     }
 
-    fn start_personal(&self, turn: Value) {
+    pub(super) fn start_personal(&self, turn: Value) {
         let key = turn["request_id"].clone();
+        let visible = turn.get("parent_turn").unwrap_or(&key).clone();
         let round = turn["round"].as_u64().unwrap_or(0);
-        self.event_bus().personal_event(json!({"request_id":key}));
+        self.event_bus()
+            .personal_event(json!({"request_id":visible}));
         let cp = self.clone();
         let reserved = turn;
         tokio::spawn(async move {
@@ -382,11 +384,11 @@ impl ControlPlaneHandle {
             }
             if let Ok(done) = cp.secretary_store(store).await {
                 if let Some(id) = done.get("manager_consultation") {
-                    cp.event_bus().personal_event(json!({"request_id":key}));
+                    cp.event_bus().personal_event(json!({"request_id":visible}));
                     cp.continue_plan(id).await;
                 }
                 cp.event_bus().personal_event(
-                    json!({"request_id":key,"recover":done["progress"]["wake"].is_string()}),
+                    json!({"request_id":visible,"recover":done["progress"]["wake"].is_string()}),
                 );
                 cp.event_bus().direct_changed(&[]);
             }
@@ -455,7 +457,8 @@ impl ControlPlaneHandle {
         // Waiting owns no host. Completion, cancellation, contact changes
         // and mailbox activity wake the same reservation for revalidation.
         let (turn, _guard) = wait.await?;
-        self.event_bus().personal_event(json!({"request_id":key}));
+        self.event_bus()
+            .personal_event(json!({"request_id":turn.get("parent_turn").unwrap_or(key)}));
         let mut preserve_original_turn_seat = false;
         let (role, status) = if secretary {
             let mut status = self.secretary_store(json!({"action":"status"})).await?;
