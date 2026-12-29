@@ -245,7 +245,7 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 | `/project` / Tab | Select or add a project / switch pages without losing your draft |
 | `/desk` / `/home` | Open the local workbench / return to one-to-one chat |
 | `/dm` | Open the separate [direct mailbox](docs/direct-messages.zh-CN.md). Ctrl+A acknowledges a message. Ctrl+X revokes idle replies |
-| Ctrl+B / `/briefing` | Read a [return briefing](docs/briefings.zh-CN.md). Press Esc before following up or opening the original item |
+| Ctrl+B / `/briefing` | Read a [return briefing](docs/briefings.zh-CN.md). Press Enter to choose an item and see its available actions |
 | `/scope` / `/coordinate` | Review [write requests](docs/work-scope.zh-CN.md) or [conflicts across delegated projects](docs/manager-coordination.zh-CN.md) |
 | Ctrl+Y / Y in the project workbench | Inspect a staffing or settings proposal / confirm the reviewed step |
 | Ctrl+G / `/theme` | Expand goal progress / preview terminal colors |
@@ -264,7 +264,7 @@ A question settles a missing detail. It grants no permission. A read request sho
 
 Use `/project` for shared project activity. Paired devices can access only the projects and operations granted to them. `/chat` shares the text, `/private` records a local note and `/ask` requests a separate model response with shared context. Shared chat in the workbench requires your permission for this terminal session, project, policy and model. Use `/local` to revoke it.
 
-For manual controls, use `/new` to review a directory, `/drafts` to resume a saved intake and `/staff` to choose a team. Use `/run` to approve one goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
+For manual controls, use `/new` to review a directory, `/drafts` to resume a saved intake and `/staff` to choose a team. In a project, `/actions` opens a separate form for viewing progress, adding goals and reviewing queue changes. Use `/delegate` to let the manager recommend candidates for staffing requests. Review each appointment before it takes effect.
 
 See the [M50–M56 verification report](docs/acceptance-m50-m56.zh-CN.md) for tested paths, model comparisons and remaining gaps.
 
@@ -278,7 +278,7 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 1. Choose a project with `/project`. Open `/staff`. On an empty team, select a leader with `l` and a member with `m`. Choose their hosts and models, press Enter to review and confirm with `Y`.
 2. To queue a goal with acceptance criteria or snapshot write access, use `g`, `a` and `w` in `/staff`, then `q` to review and `Y` to queue. For a simple goal, choose **`/task`** in the Conversation menu. It opens a separate input. Enter queues the order immediately when auto-run is off. If auto-run is on, confirm with `Y`. A snapshot goal added this way has read-only access.
-3. Use **`/tasks`** to inspect the queue. Return to Conversation and press `I` if browsing. Choose `/start` and review the entire project queue and potential costs before pressing `Y`. Auto-run remains active after you close the terminal. Use `/stop` and `Y` to stop new claims. Work in progress can finish. Resume a paused project before adding orders or changing auto-run. Manage a separate single-goal grant through `/run`.
+3. Use **`/tasks`** to inspect the queue. Return to Conversation and press `I` if browsing. Choose `/start` and review the entire project queue and potential costs before pressing `Y`. Auto-run remains active after you close the terminal. Use `/stop` and `Y` to stop new claims. Work in progress can finish. Resume a paused project before adding orders or changing auto-run.
 
 ### Deliveries and settings
 - For **snapshot deliveries**, choose `/delivery`, inspect the version, destination and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
@@ -306,13 +306,13 @@ Open your project. In Conversation, use `/stop` and confirm if auto-run is on. C
 
 Answers, change requests, and retries requeue the task automatically. If auto-run is enabled, work may resume right away; if off, review the whole queue before re-enabling it.
 
-The secretary can propose shared tracking, briefing rules, project access changes, knowledge publication and delivery recovery. Review the audience, affected versions and delivery receipts before approving. In a legacy project conversation, you can defer one staffing draft and start another. See the [secretary guide](docs/secretary.zh-CN.md).
+The secretary can propose shared tracking, briefing rules, project access changes, knowledge publication and delivery recovery. Review the audience, affected versions and delivery receipts before approving. In the project workbench, press `Ctrl+K` to defer the current staffing draft or reopen a saved revision. See the [secretary guide](docs/secretary.zh-CN.md).
 
 ### Inbox, Secretary & Team
 
 - Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
 - **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
-- In the `/project` workbench for an on-demand team with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or allow it for this terminal session with the same project and configuration. Use `/local` to revoke the session permission. Keep sensitive data out of the input box.
+- In the `/project` workbench, use `Ctrl+K` to check team size, names and workload. Use `/availability` to inspect candidates and `/staff` to select people. For a staffing proposal, press `Ctrl+Y` to review the names before confirming with `Y`. You can keep text local or authorize model interpretation for one message or the current terminal session in the same project and configuration. Use `/local` to revoke the session permission. Keep sensitive data out of the input box.
 - **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
 <details>
