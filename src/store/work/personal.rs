@@ -403,6 +403,9 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         reply["replay"] = json!(true);
         return Ok(reply);
     }
+    if req["action"] == "personal.legacy_receipt" {
+        return conflict("upgrade_required_dispatch_v2");
+    }
     let contact = peer(db, req)?;
     let text = field(req, "text")?;
     let prompt = text.to_owned();
@@ -1160,7 +1163,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.budget" => legacy::receipt(tx, req),
         "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
-        "personal.send" => begin(tx, req),
+        "personal.send" | "personal.legacy_receipt" => begin(tx, req),
         "personal.ready" => ready_round(
             tx,
             field(req, "request_id")?,

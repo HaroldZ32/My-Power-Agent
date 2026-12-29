@@ -59,6 +59,59 @@ fn github(p: &TestProject, v: &Value, bare: &Path, base: &str) -> Value {
     req
 }
 
+#[tokio::test]
+async fn v10_local_only_leader_cannot_propose_another_approved_version() {
+    let (p, _daemon, v, bare, base) = fixture("sha1");
+    let h = Host::start(&p, &bare);
+    let proposal = github(&p, &v, &bare, &base);
+    p.assignment(&format!(
+        "    return dict(action='submit',evidence='v10',actions=[{proposal}])"
+    ));
+    let (local, mut request) = enable_dispatch(&p).await;
+    for delivery in ["local_only", "policy"] {
+        let n = p.board()["orders"].as_array().unwrap().len();
+        request["request_id"] = json!(delivery);
+        request["operation"] = json!({"kind":"create","work_kind":"read_only","delivery":delivery,
+            "outcome":"v10","scope":"s","acceptance":"a","verification":"v"});
+        let issued = local.conversation(request.clone()).await.unwrap();
+        assert!(issued["order_id"].is_string(), "{issued}");
+        let board = p.until(|b| {
+            matches!(
+                b["orders"][n]["state"].as_str(),
+                Some("SUBMITTED" | "FAILED")
+            )
+        });
+        let root = &board["orders"][n];
+        assert_eq!(root["id"], issued["order_id"]);
+        let list = p.work(json!({"action":"delivery.list"}));
+        if delivery == "local_only" {
+            assert_eq!(root["state"], "FAILED", "{root}");
+            assert_eq!(root["note"], "local_delivery_only");
+            assert_eq!(list["items"], json!([]));
+            let steps: i64 = p
+                .db()
+                .query_row("SELECT count(*) FROM delivery_steps", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(steps, 0);
+        } else {
+            assert_eq!(root["state"], "SUBMITTED", "{root}");
+            let orders = list["items"].as_array().unwrap();
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0]["requested_by"], "61");
+            assert_eq!(
+                orders[0]["actions"],
+                json!(["create_branch", "push", "open_pr"])
+            );
+            assert_eq!(orders[0]["state"], "WAITING_APPROVAL");
+            assert_eq!(orders[0]["source"]["snapshot_id"], v["snapshot_id"]);
+        }
+        assert_eq!(local.conversation(request.clone()).await.unwrap(), issued);
+        assert_eq!(h.count("push"), 0);
+        assert_eq!(h.count("open_pr"), 0);
+        assert!(git(&bare, &["for-each-ref", TARGET]).is_empty());
+    }
+}
+
 #[test]
 fn github_finds_closed_pr_after_lost_response_without_any_republication() {
     let (p, mut d, v, bare, base) = fixture("sha1");

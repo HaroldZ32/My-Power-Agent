@@ -229,6 +229,8 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 
 Choose a secretary model in **Settings**, then type a message and press Enter. You can talk before creating a project. The heading shows the recipient. Their model receives your words and eligible recent history. Project records, work orders and old direct messages stay separate.
 
+New personal messages use Dispatch v2. Upgrade the daemon and terminal together. An older client can retrieve a matching receipt but cannot start work from an unversioned message. See the [protocol and retry guide in Chinese](docs/dispatch-v2.zh-CN.md).
+
 Try **“Hire two new developers for the login project. Use Codex for both and keep the other defaults.”** Review the proposed people, accounts, roles and work that could start immediately. You can change or decline the plan. If a model cannot use the relevant tool, its text alone cannot create an approval or change your team.
 
 | Keys | Action |
