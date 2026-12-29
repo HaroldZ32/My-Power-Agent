@@ -3,6 +3,7 @@
 mod deadline;
 mod native;
 mod progress;
+use super::assistant::ProjectScope;
 use super::*;
 use crate::control_plane::TokenDigest;
 use crate::memory::config::ensure_private_dir;
@@ -20,6 +21,7 @@ use tokio::time::Instant;
 
 #[derive(Clone)]
 struct Scope {
+    assistant: Option<ProjectScope>,
     native: Option<(String, crate::orchestrator::host::native::Interactions)>,
     agent: String,
     role: ServiceRole,
@@ -90,6 +92,7 @@ impl Services {
         sessions.insert(
             key,
             Scope {
+                assistant: None,
                 native: None,
                 agent: agent.into(),
                 role: ServiceRole::Meeting,
@@ -176,6 +179,20 @@ impl Services {
             });
         }
     }
+    pub(super) fn cancel_assistant(&self, device: Option<&str>, operation: &str) {
+        if let Ok(sessions) = self.0.lock() {
+            for scope in sessions.values() {
+                if scope
+                    .assistant
+                    .as_ref()
+                    .is_some_and(|a| a.matches(device, operation))
+                {
+                    scope.stop.send_replace(Some("service_interrupted"));
+                }
+            }
+        }
+    }
+
     pub(super) fn live(&self, token: &TokenDigest) -> bool {
         self.lookup(token).is_some_and(|s| {
             s.nonce.is_none() && s.stop.borrow().is_none() && s.expires() > Instant::now()
@@ -289,6 +306,17 @@ impl ControlPlaneHandle {
             || Instant::now() >= scope.expires()
         {
             return Some(denied());
+        }
+        if scope.role == ServiceRole::ProjectAssistant {
+            let Some(assistant) = scope.assistant.as_ref() else {
+                return Some(denied());
+            };
+            let reply = assistant.tool(self, agent, req).await;
+            return Some(if self.services.live(token) {
+                reply.unwrap_or_else(|_| denied())
+            } else {
+                denied()
+            });
         }
         if scope.context["order_report"].is_object() && req["op"] != "whoami" {
             return Some(denied());
@@ -578,7 +606,7 @@ impl ControlPlaneHandle {
         context: Value,
         delegation: Option<String>,
     ) -> Result<String, ControlError> {
-        self.guarded_turn(role, status, context, delegation, None)
+        self.guarded_turn(role, status, context, delegation, None, None)
             .await
     }
 
@@ -589,9 +617,20 @@ impl ControlPlaneHandle {
         context: Value,
         delegation: Option<String>,
         interpretation: Option<Value>,
+        assistant: Option<ProjectScope>,
     ) -> Result<String, ControlError> {
         let name = role.as_str();
-        let profile: Profile = serde_json::from_value(status["policy"][name].clone())
+        if (role == ServiceRole::ProjectAssistant) != assistant.is_some() {
+            return Err(invalid("project_assistant_unavailable"));
+        }
+        // The operator-selected profile is a model binding only. A fresh
+        // project host has its own session, bearer, capability and input.
+        let owner = if assistant.is_some() {
+            "secretary"
+        } else {
+            name
+        };
+        let profile: Profile = serde_json::from_value(status["policy"][owner].clone())
             .map_err(|_| invalid("service_host_not_configured"))?;
         if is_host_mode_off_env() {
             return Err(invalid("host_mode_off"));
@@ -603,6 +642,9 @@ impl ControlPlaneHandle {
         let preserve_turn_seat =
             role == ServiceRole::Secretary && context["preserve_original_turn_seat"] == true;
         let resolve_role = || async {
+            if let Some(scope) = assistant.as_ref() {
+                scope.check(self).await?;
+            }
             if role == ServiceRole::Personal || preserve_turn_seat {
                 let mut req = json!({"action":"personal.live","request_id":turn_key});
                 if turn_attempt.is_number() {
@@ -612,7 +654,7 @@ impl ControlPlaneHandle {
             } else {
                 self.work(WorkCommand::RoleLaunch {
                     project: None,
-                    owner: name.into(),
+                    owner: owner.into(),
                     version,
                 })
                 .await
@@ -624,7 +666,9 @@ impl ControlPlaneHandle {
             return Err(invalid("secretary_policy_changed"));
         }
         let agent = match role {
-            ServiceRole::Secretary | ServiceRole::Personal => field(status, "agent_id")?,
+            ServiceRole::Secretary | ServiceRole::Personal | ServiceRole::ProjectAssistant => {
+                field(status, "agent_id")?
+            }
             ServiceRole::Manager => field(&context["context"], "author")?,
             ServiceRole::Meeting => return Err(invalid("requires_meeting_run")),
         }
@@ -771,6 +815,7 @@ impl ControlPlaneHandle {
             sessions.insert(
                 key,
                 Scope {
+                    assistant: assistant.clone(),
                     native: native::registry(&binding),
                     agent,
                     role,
@@ -871,7 +916,7 @@ impl ControlPlaneHandle {
                 let _ = self
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,
-                        owner: name.into(),
+                        owner: owner.into(),
                         version,
                         appointment: Some(appointment.clone()),
                         session: sid.clone(),

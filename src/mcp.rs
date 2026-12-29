@@ -1,3 +1,4 @@
+mod assistant;
 use crate::{failure, MainResult, FRAME};
 use agent_channel::orchestrator::exec::{
     estimate_mcp_tools_call_frame_bytes, BashStartRequest, ExecClient, ExecError, ExecManager,
@@ -703,6 +704,9 @@ fn tools_for_env(
     snapshot_run: bool,
     verification_run: bool,
 ) -> Vec<Value> {
+    if role == Some("project_assistant") {
+        return assistant::maximum();
+    }
     let mut available = tools();
     if matches!(role, Some("leader" | "member")) && !work_run {
         if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
@@ -1648,6 +1652,19 @@ async fn serve_rpc_stdio(
                         )
                         .await;
                     }
+                }
+                if tools.iter().any(|t| t["name"] == "project_lookup") {
+                    let listed = match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        backend.call("project_assistant_capabilities", json!({})),
+                    )
+                    .await
+                    {
+                        Ok(limits) => assistant::directory(&limits),
+                        Err(_) => Vec::new(),
+                    };
+                    reply(&output, rpc_result(id, json!({"tools":listed}))).await?;
+                    continue;
                 }
                 let mut listed = tools.clone();
                 if tools.iter().any(|t| t["name"] == "requirement_meeting_get") {

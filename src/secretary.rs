@@ -1,5 +1,6 @@
 //! Local delegation. Only the authenticated user can supply the original
 //! message or change the policy. A model may never construct a command.
+mod assistant;
 mod continuity;
 mod conversation;
 pub(crate) const MAX_DRAFT_BYTES: usize = 512 * 1024;
