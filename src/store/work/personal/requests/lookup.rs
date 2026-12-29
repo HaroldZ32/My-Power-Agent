@@ -618,16 +618,10 @@ impl Call<'_> {
             if o.result.as_deref() != Some(evidence.as_str()) {
                 continue;
             }
-            let safe = |text: &str, n| {
-                prompt_text(text)
-                    .unwrap_or_else(|_| "[withheld]".into())
-                    .chars()
-                    .take(n)
-                    .collect::<String>()
-            };
+            let visible = external_text(&evidence).unwrap_or_else(|_| "[withheld]".into());
             items.push(json!({"source":"submitted_evidence","order_id":o.id,"version":o.version,"state":o.state,
-                "run":o.delivery_run,"ended_ms":row.get::<_,i64>(2)?,"owner":o.owner,"name":safe(&row.get::<_,String>(1)?,128),
-                "title":safe(&o.outcome,128),"evidence":safe(&evidence,768),"truncated":evidence.chars().count()>768}));
+                "run":o.delivery_run,"ended_ms":row.get::<_,i64>(2)?,"owner":o.owner,"name":display_excerpt(&row.get::<_,String>(1)?,128),
+                "title":display_excerpt(&o.outcome,128),"evidence":visible.chars().take(768).collect::<String>(),"truncated":evidence.chars().count()>768}));
         }
         let mut result = json!({"project":project,"version":board.version,"topic":"reports","items":items,"total":items.len()});
         page_size(&mut result, "items", &self.args["cursor"], 3)?;
@@ -1402,7 +1396,7 @@ impl Call<'_> {
                 |r| r.get(0),
             )?;
             let safe_last_error = a.last_error.as_deref().map(|err| {
-                prompt_text(err)
+                external_text(err)
                     .unwrap_or_else(|_| "[withheld]".into())
                     .chars()
                     .filter(|c| !c.is_control())
@@ -1470,8 +1464,7 @@ impl Call<'_> {
                     .as_str()
                     .or_else(|| row["outcome"].as_str())
                     .unwrap_or_default();
-                let safe = prompt_text(title).unwrap_or_else(|_| "[withheld]".into());
-                *row = json!({"kind":row["kind"],"id":row["id"],"title":safe.chars().take(160).collect::<String>(),
+                *row = json!({"kind":row["kind"],"id":row["id"],"title":display_excerpt(title,160),
                         "phase":row["phase"],"next":row["next"],"updated_ms":row["updated_ms"]});
             }
             page["data_version"] = json!(decisions_fingerprint(
@@ -1648,12 +1641,7 @@ impl Call<'_> {
         if topic == "versions" {
             let uid = field(resource, "instance")?;
             let clean_text = |v: &Value, max_chars: usize| -> String {
-                prompt_text(v.as_str().unwrap_or_default())
-                    .unwrap_or_else(|_| "[withheld]".into())
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(max_chars)
-                    .collect()
+                display_excerpt(v.as_str().unwrap_or_default(), max_chars)
             };
             let data_ver =
                 versions_fingerprint(self.db, uid, board.version, p.snapshot_id.is_some())?;
@@ -1853,14 +1841,7 @@ impl Call<'_> {
             let mut items = Vec::with_capacity(raw_items.len());
             for row in &raw_items {
                 let q = &row["question"];
-                let safe = |s: &Value, n: usize| {
-                    prompt_text(s.as_str().unwrap_or_default())
-                        .unwrap_or_else(|_| "[withheld]".into())
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(n)
-                        .collect::<String>()
-                };
+                let safe = |s: &Value, n: usize| display_excerpt(s.as_str().unwrap_or_default(), n);
                 let all_failures = row["failed_runs"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -1920,11 +1901,10 @@ impl Call<'_> {
             let mut page =
                 secretary::briefing::chat(self.db, resource, &self.args["cursor"], board.version)?;
             for item in page["items"].as_array_mut().into_iter().flatten() {
-                item["title"] = json!(prompt_text(item["title"].as_str().unwrap_or_default())
-                    .unwrap_or_else(|_| "[withheld]".into())
-                    .chars()
-                    .take(128)
-                    .collect::<String>());
+                item["title"] = json!(display_excerpt(
+                    item["title"].as_str().unwrap_or_default(),
+                    128
+                ));
             }
             page["topic"] = json!("briefing");
             page["acknowledgement"] = json!("No read marker changed. Ctrl+B on the local terminal marks the full briefing read after its final page.");
@@ -2134,14 +2114,8 @@ impl Call<'_> {
                 self.db,
                 &json!({"action":"groups.list","project":project,"instance":uid}),
             )?;
-            let clean = |v: &Value| -> String {
-                prompt_text(v.as_str().unwrap_or_default())
-                    .unwrap_or_else(|_| "[withheld]".into())
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(96)
-                    .collect()
-            };
+            let clean =
+                |v: &Value| -> String { display_excerpt(v.as_str().unwrap_or_default(), 96) };
             let roster_names: BTreeMap<String, String> = page["roster"]
                 .as_array()
                 .into_iter()
@@ -2781,15 +2755,6 @@ impl Call<'_> {
             let rows = st.query_map([project], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
         };
-        let clean_text = |raw: &str, max_chars: usize| -> String {
-            prompt_text(raw)
-                .unwrap_or_else(|_| "[withheld]".into())
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(max_chars)
-                .collect()
-        };
-
         let classified: Vec<_> = secretary::order_activity(board, &activity, &p.status, &profiles)
             .enumerate()
             .map(|(idx, (o, act))| (idx, o, act))
@@ -2830,7 +2795,7 @@ impl Call<'_> {
             let owner_name = if owner_verified {
                 profiles
                     .get(&o.owner)
-                    .map(|(n, _)| Value::String(clean_text(n, 64)))
+                    .map(|(n, _)| Value::String(display_excerpt(n, 64)))
                     .unwrap_or(Value::Null)
             } else {
                 Value::Null
@@ -2903,9 +2868,9 @@ impl Call<'_> {
                 "parent": o.parent,
                 "queue_position": idx + 1,
                 "version": o.version,
-                "title": clean_text(&o.outcome, 200),
-                "scope": clean_text(&o.scope, 512),
-                "acceptance": clean_text(&o.acceptance, 512),
+                "title": display_excerpt(&o.outcome, 200),
+                "scope": display_excerpt(&o.scope, 512),
+                "acceptance": display_excerpt(&o.acceptance, 512),
                 "phase": act.phase,
                 "state": o.state,
                 "next": act.next,
@@ -2940,7 +2905,7 @@ impl Call<'_> {
                 "parent": o.parent,
                 "queue_position": idx + 1,
                 "version": o.version,
-                "title": clean_text(&o.outcome, 96),
+                "title": display_excerpt(&o.outcome, 96),
                 "phase": act.phase,
                 "state": o.state,
                 "next": act.next,
@@ -3063,7 +3028,7 @@ impl Call<'_> {
                 "state": o.state,
                 "next": act.next,
                 "owner": if owner_verified { o.owner.as_str() } else { "" },
-                "owner_name": owner_raw_name.map(|n| clean_text(n, 64)),
+                "owner_name": owner_raw_name.map(|n| display_excerpt(n, 64)),
                 "actor": act.actor,
                 "hold": o.hold,
                 "approval": o.approval,
@@ -3080,7 +3045,7 @@ impl Call<'_> {
             // operator authorized. Direct reads and v2 pages stay metadata
             // only. record_disclosure classifies legacy titles as bodies.
             if self.turn["dispatch_protocol"] != 2 && !self.direct_read(topic) {
-                row["title"] = json!(clean_text(&o.outcome, 96));
+                row["title"] = json!(display_excerpt(&o.outcome, 96));
             }
             if self.secretary() && act.phase == "failed" {
                 row["failure_receipt"] = failure(self.db, project, uid, o)?;
@@ -4351,14 +4316,7 @@ fn tracking(db: &Connection, project: &str, uid: &str, cursor: &Value) -> Result
          FROM secretary_matters m WHERE {TRACKING_SCOPE}
          ORDER BY state IN ('done','cancelled'),due_ms IS NULL,due_ms,updated_ms DESC,id LIMIT 12 OFFSET ?2"
     ))?;
-    let short = |s: String| {
-        prompt_text(&s)
-            .unwrap_or_else(|_| "[withheld]".into())
-            .chars()
-            .filter(|c| !people::unsafe_char(*c))
-            .take(96)
-            .collect::<String>()
-    };
+    let short = |s: String| display_excerpt(&s, 96);
     let rows = stmt.query_map(params![uid,offset],|r|Ok(json!({
         "matter_id":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,
         "text":short(r.get(2)?),"state":r.get::<_,String>(3)?,

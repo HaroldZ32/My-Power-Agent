@@ -59,7 +59,7 @@ pub(super) fn permission(args: &Value) -> Result<Value> {
     let mut filters = json!({});
     for key in ["object_id", "relation", "knowledge_state", "query"] {
         if let Some(value) = args[key].as_str() {
-            filters[key] = json!(prompt_text(value)?);
+            filters[key] = json!(value);
         }
     }
     Ok(
@@ -97,13 +97,8 @@ fn project_fields(v: &Value, keys: &[&str]) -> Value {
         if let Some(value) = v.get(key).filter(|v| !v.is_null()) {
             item[key] = match value {
                 Value::String(s) => {
-                    let visible = prompt_text(s).unwrap_or_else(|_| "[withheld]".into());
-                    let summary: String = visible
-                        .chars()
-                        .filter(|c| !people::unsafe_char(*c))
-                        .take(320)
-                        .collect();
-                    if summary != visible {
+                    let summary = display_excerpt(s, 320);
+                    if &summary != s {
                         item["truncated"] = json!(true);
                     }
                     json!(summary)

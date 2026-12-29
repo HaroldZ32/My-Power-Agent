@@ -69,12 +69,7 @@ fn valid_display_name(s: &str) -> bool {
 }
 
 fn sanitize_short(raw: &str) -> String {
-    prompt_text(raw)
-        .unwrap_or_else(|_| "[withheld]".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
+    display_excerpt(raw, 120)
 }
 
 fn sanitize_seat(seat: &Value, env: &Value) -> Value {

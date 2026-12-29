@@ -282,12 +282,7 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
 }
 
 fn sanitize_outcome(raw: &str) -> String {
-    prompt_text(raw)
-        .unwrap_or_else(|_| "[withheld]".into())
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect()
+    display_excerpt(raw, 120)
 }
 
 fn enrich_handover(b: &Board, items: &Value) -> Vec<Value> {
