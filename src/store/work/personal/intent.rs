@@ -219,9 +219,13 @@ fn questions_directive(before: &str, after: &str, decision: bool) -> bool {
 // They cannot grant permission to dispatch or to change an existing goal.
 pub(super) fn meeting_limits(evidence: &str) -> (bool, bool) {
     let (plain, _) = split_quoted_spans(evidence);
+    let clauses = split_clauses(&plain);
+    if dispatch::sequence_progress(&plain, &clauses) {
+        return (false, false);
+    }
     let mut first = false;
     let mut reserved = false;
-    for clause in split_clauses(&plain) {
+    for clause in clauses {
         if meeting_question(&clause)
             || clause_has_strict_readonly_meta(&clause)
             || has_any(
@@ -322,6 +326,28 @@ mod meeting_limit_tests {
         meeting_constraints("Fix export", &mut reserved);
         assert_eq!(reserved["meeting_first"], true);
         assert_eq!(reserved["meeting_decision"], true);
+    }
+
+    #[test]
+    fn v13_a_progress_question_does_not_request_a_meeting() {
+        for text in [
+            "app 先开会再决定是否切换存储方案，然后实现导出了吗？",
+            "app 先开个会，接着核对字段，再更新 CSV 导出了没",
+            "app 先开会，然后试过新方案了吗？",
+            "app 团队先开会讨论过方案，然后导出测试已经通过。",
+        ] {
+            assert_eq!(meeting_limits(text), (false, false), "{text}");
+        }
+        for text in [
+            "app 先开会再决定是否切换存储方案，然后实现导出。",
+            "麻烦 app 先开会再决定是否切换存储方案，然后实现导出？",
+            "请让 app 先开会，再更新 CSV 导出，可以吗？",
+            "请让 app 先开会。上次的导出修好了吗？",
+            "请让 app 先开会。然后上次的导出修好了吗？",
+            "请让 app 先开会并修复导出。再问一句：昨天的登录问题修好了吗？",
+        ] {
+            assert_eq!(meeting_limits(text), (true, false), "{text}");
+        }
     }
 
     #[test]
@@ -1155,7 +1181,7 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
         && has_deliberative_terms(&outer_lower);
     if (has_deliberative_question
         || clauses.iter().any(|c| meeting_question(c))
-        || dispatch::meeting_progress_question(&clauses))
+        || dispatch::sequence_progress(&outer, &clauses))
         && !trailing_override
     {
         signals.push("deliberative_consultation");

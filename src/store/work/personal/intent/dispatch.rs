@@ -440,19 +440,35 @@ fn next_step(clause: &str) -> Option<&str> {
         .map(str::trim_start)
 }
 
-// The completion question can govern a sequence across commas. A polite
-// question mark on an instruction, or a separate question, does not.
-pub(super) fn meeting_progress_question(clauses: &[String]) -> bool {
+// An inquiry or report about completed work can govern the whole sequence
+// across commas. A separate sentence cannot retract a preceding assignment.
+pub(super) fn sequence_progress(plain: &str, clauses: &[String]) -> bool {
     let [first, middle @ .., last] = clauses else {
         return false;
     };
-    has_any(first, MEETING_FIRST)
+    let breaks = ['。', '！', '!', '；', ';', '\n'];
+    let sentence = plain.trim().trim_end_matches(breaks);
+    let team = ["团队", "小组"].iter().any(|label| {
+        first
+            .split_once(label)
+            .is_some_and(|(_, step)| step.trim_start().starts_with('先'))
+    });
+    (team || has_any(first, MEETING_FIRST))
+        && !sentence.contains(breaks)
+        && !sentence.contains(". ")
         && middle.iter().all(|c| next_step(c).is_some())
-        && next_step(last).is_some_and(|step| {
-            let body = step.trim_end_matches(['?', '？']);
-            ["了吗", "了么", "了没", "了没有", "过吗", "过么"]
-                .iter()
-                .any(|suffix| body.ends_with(suffix))
+        && next_step(last).is_some_and(step_progress)
+}
+
+fn step_progress(step: &str) -> bool {
+    let body = step.trim_end_matches(['?', '？']);
+    ["了吗", "了么", "了没", "了没有", "过吗", "过么"]
+        .iter()
+        .any(|suffix| body.ends_with(suffix))
+        || ["已经", "早已", "现已", "曾经"].iter().any(|marker| {
+            // A completed action can describe the object of a new request.
+            body.split_once(marker)
+                .is_some_and(|(_, rest)| !rest.contains('的'))
         })
 }
 
@@ -466,6 +482,7 @@ fn sequence_step(body: &str, final_step: bool) -> bool {
         || clause_has_meta_discussion(body)
         || conditional(body)
         || reads(body)
+        || step_progress(body)
         || body.ends_with(['吗', '呢', '么', '了', '？', '?'])
         || object.starts_with('了')
         || matches!(
@@ -1090,6 +1107,9 @@ mod tests {
             "app 先开会再决定是否切换存储方案，然后实现导出了吗？",
             "app 先开个会，接着核对字段，再更新 CSV 导出了没",
             "app 先开会，然后试过新方案了吗？",
+            "app 团队先核对缓存条目，再合并重复记录了没",
+            "app 小组先核验字段，接着更新 CSV 导出了没有",
+            "app 团队先开会讨论过方案，然后导出测试已经通过。",
         ] {
             let turn = local(prompt);
             assert_eq!(
@@ -1102,6 +1122,7 @@ mod tests {
         for prompt in [
             "麻烦 app 先开会再决定是否切换存储方案，然后实现导出？",
             "请让 app 先开会，再更新 CSV 导出，可以吗？",
+            "请让 app 先开会并修复导出。再问一句：昨天的登录问题修好了吗？",
         ] {
             let turn = local(prompt);
             assert_eq!(proposal_block(&turn, true), None, "{prompt}");
@@ -1121,6 +1142,8 @@ mod tests {
             "APP 项目先开个会，接着统一校验规则。",
             "app 工程先开会，再梳理依赖，然后压缩日志。",
             "app 团队先核对缓存条目，再合并重复记录。",
+            "app 小组先核验字段，接着更新 CSV 导出。",
+            "app 团队先核对缓存条目，再清理已经失效的记录。",
             "app 先开会，再更新 CSV 导出。",
             "app 先开会，再修复过滤器。",
             "app 先开会，再修复导出失败。",

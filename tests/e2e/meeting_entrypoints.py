@@ -30,6 +30,12 @@ TOPICS = [
 ]
 
 QUESTIONS = (
+    "app 先开会再决定是否切换存储方案，然后实现导出了吗？",
+    "app 先开个会，接着核对字段，再更新 CSV 导出了没",
+    "app 先开会，然后试过新方案了吗？",
+    "app 团队先核对缓存条目，再合并重复记录了没",
+    "app 小组先核验字段，接着更新 CSV 导出了没有",
+    "app 团队先开会讨论过方案，然后导出测试已经通过。",
     "app 是否应该先开会再决定存储方案？",
     "app 是否由我决定切换存储方案？",
     "app 是否先开会",
@@ -137,6 +143,7 @@ def exercise(lab, case):
         before = lab.board("app")
         reply = lab.api("secretary", project="app", action="send", text=prompt, request_id=nonce())
         assert reply["status"] == "clarify" and lab.board("app") == before, prompt
+    print("workbench", len(QUESTIONS), "questions verified")
 
 
 def home(lab, stack, case):
@@ -158,9 +165,10 @@ def home(lab, stack, case):
                 ("app 先开会，再更新 CSV 导出。", (True, False)),
                 ("麻烦 app 先开会再决定是否切换存储方案，然后实现导出？", (True, False)),
                 ("请让 app 先开会，再更新 CSV 导出，可以吗？", (True, False)),
+                ("请让 app 先开会并修复导出。再问一句：昨天的登录问题修好了吗？", (True, False)),
                 ("app 团队先核对缓存条目，再合并重复记录。", (False, False)),
+                ("app 小组先核验字段，接着更新 CSV 导出。", (False, False)),
             ])
-            questions.append("app 先开会再决定是否切换存储方案，然后实现导出了吗？")
         for source, expected in topics:
             count = len(lab.board("app")["orders"])
             send(api, tty, source, **args)
