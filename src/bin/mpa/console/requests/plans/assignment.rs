@@ -47,10 +47,6 @@ fn policy(policy: &Value, lines: &mut Vec<String>) {
     for (k, description) in [
         ("contact", tr("May contact leads", "可联系负责人")),
         ("watch", tr("Watch enabled", "启用值守")),
-        (
-            "meeting_technical",
-            tr("Technical meeting authority", "可作会议技术决定"),
-        ),
     ] {
         if policy[k] == true {
             lines.push(format!("  {description}"));

@@ -203,18 +203,20 @@ def setup(lab, case):
     lab.service("manager", "manager")
     if case != "unappointed":
         lab.api("director", action="appoint", agent=MGR, projects=["a"], level=1, epoch=0,
-                meeting_technical=True, expires_ms=4102444800000)
+                expires_ms=4102444800000)
     check_probes(lab)
     technical = case == "technical"
-    goal = lab.write(action="create", scope="login", hold=True, write_paths=["login.py"],
+    # Keep the user hold distinct from the meeting hold. The unrelated
+    # manual order must still be locked when this meeting closes.
+    goal = lab.write(action="create", scope="login", hold=True, dispatch_intent="hold", write_paths=["login.py"],
                      outcome="Limit attempts after five failures",
                      acceptance=CHECKS + (" at 10 minutes" if technical else " at chosen duration"),
                      input_baseline="policy-v1")
-    help_page = lab.write(action="create", scope="help", outcome="Review help page",
-                          acceptance="No changes to login")
+    manual = lab.write(action="create", scope="manual", hold=True, dispatch_intent="hold",
+                       outcome="Keep this paused", acceptance="No implicit release")
     instance = lab.board()["instance"]
     spec = dict(goal=goal["id"], topic="Login after five failures", impact="Unlock time test",
-                kind="technical" if technical else "requirement",
+                kind="technical" if technical else "reserved", include_manager=case != "unappointed",
                 question="How to count atomically?" if technical else "How long is the lock?",
                 options=["Atomic counter", "Row lock"] if technical else ["10 minutes", "30 minutes"])
     preview = lab.work(action="meeting.preview", expected_instance=instance, **spec)
@@ -222,8 +224,8 @@ def setup(lab, case):
     assert all(not x["unavailable"] for x in preview["participants"])
     card = lab.write(action="meeting.open", preview=preview["preview"], **spec)
     assert bool(card["manager"]) == (case != "unappointed")
-    assert bool(card["question"]["invitation"]) == (case == "unappointed")
-    return card, help_page["id"]
+    assert bool(card["question"]["invitation"]) == (not technical)
+    return card, manual["id"]
 
 
 def contents(request):
@@ -305,7 +307,7 @@ def run_case(lab, case):
     started, release = threading.Event(), threading.Event()
     checked = []
     with lab.serve():
-        meeting, help_id = setup(lab, case)
+        meeting, manual_id = setup(lab, case)
         count = meeting["participants"]
         goal = meeting["goal"]
         scope = dict(meeting_id=meeting["meeting_id"], expected_instance=meeting["instance"])
@@ -324,7 +326,7 @@ def run_case(lab, case):
                 assert PRIVATE not in prompt
                 board = lab.board()
                 active = next(o for o in board["orders"] if o.get("run"))
-                if active["id"] == help_id:
+                if active["scope"] == "help":
                     assert m["phase"] != "CLOSED"
                     return dict(action="submit", evidence="Help page independently checked")
                 assert m["phase"] == "CLOSED"
@@ -346,10 +348,8 @@ def run_case(lab, case):
         for api in lab.apis.values():
             api.workflow = respond
         b_goal = lab.write("b", action="create", outcome="Project B only", scope="unrelated",
-                           acceptance="No A context")
-        lab.write("b", action="automatic", on=True)
+                           dispatch_intent="execute", acceptance="No A context")
         lab.until(lambda: lab.board("b"), lambda b: order(b, b_goal["id"])["state"] == "SUBMITTED")
-        lab.write("b", action="automatic", on=False)
 
         def other():
             b = lab.board("b")
@@ -364,11 +364,17 @@ def run_case(lab, case):
             lab.api("conversation", action="meeting.speak", kind="comment",
                     text="count per account across devices", **question_args(meeting))
         try:
-            lab.write(action="automatic", on=True)
+            help_id = lab.write(action="create", scope="help", outcome="Review help page",
+                                acceptance="No changes to login", work_kind="read_only",
+                                dispatch_intent="execute")["id"]
+            lab.until(lab.board, lambda b: order(b, help_id)["state"] == "SUBMITTED")
+            assert detail()["ready"] == 0 and not detail()["active"]
+            lab.write(action="release", id=goal)
             m = lab.until(detail, lambda _: started.is_set())
             run = m["active"][0]["run"]
             # Stop new claims while the active authenticated turn is held at the endpoint.
-            lab.write(action="automatic", on=False)
+            lab.request("projects/a/pause", {})
+            assert lab.board()["status"] == "paused"
             plan, batch, receipt = lab.batch([change(DEV, "cheap")])
             assert plan["effects"][0]["old"]["profile_id"] == "daily"
             assert plan["effects"][0]["after_run"] == run
@@ -388,7 +394,8 @@ def run_case(lab, case):
         assert board["seats"][DEV]["profile_id"] == "cheap" and "pending_after" not in board
         assert board["preferences"][DEV]["pi"]["profile_id"] == "daily"
         assert detail()["ready"] == part["ready"]
-        lab.write(action="automatic", on=True)
+        assert board["status"] == "paused"
+        lab.request("projects/a/resume", {})
         m = lab.until(detail, lambda c: c["phase"] in ("CLOSED", "WAITING_USER"))
         assert m["ready"] == m["opinions"] == count and not m["draft"]["needs_verification"]
         assert m["draft"]["followup"]["agent"] == QA
@@ -442,10 +449,10 @@ def run_case(lab, case):
         assert [r["claim"]["source_ref"] for r in attendance if r["owner"] == DEV] == [
             lab.refs["daily"], lab.refs["cheap"]]
         state = order(lab.board(), goal)
-        assert state["blockers"] == ["manual"] and not state.get("meeting_waits") and not checked
-        assert PRIVATE not in str(state)
-        lab.write(action="release", id=goal)
+        assert not state.get("meeting_waits") and PRIVATE not in str(state)
         board = lab.until(lab.board, lambda b: order(b, goal)["state"] == "SUBMITTED")
+        manual = order(board, manual_id)
+        assert "manual" in manual["blockers"] and not manual.get("run")
         revision = minutes["targets"][goal]["revision"]
         assert checked == [(stage, revision) for stage in ("implemented", "tested", "reviewed")]
         result = order(board, goal)["result"]

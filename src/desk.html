@@ -484,7 +484,7 @@ async function reviewDelivery(s,m){
 // A message can navigate to a meeting. Only the latest scoped projection
 // creates controls, and each answer includes the reviewed question revision.
 const phases={PREPARING:'准备报到',EXCHANGE:'收集意见',REVIEW:'归纳复核',WAITING_USER:'等待决定',FINALIZING:'归档中',CLOSED:'已归档',CANCELLED:'已取消'}
-const steps={ready:'等待报到',opinion:'等待发言',summary:'秘书归纳',leader_review:'Leader 复核',decision:'等你决定',reopen_or_resolve:'请在终端重开或接手',retry_takeover_or_cancel:'请在终端重试、接手或取消',archive:'查阅记录'}
+const steps={ready:'等待报到',opinion:'等待发言',summary:'秘书归纳',leader_review:'Leader 复核',decision:'等你决定',review_legacy_invitation:'核对旧版邀请',reopen_or_resolve:'请在终端重开或接手',manager_review:'经理协调资源',verify_or_resume_meeting:'请在终端核对原回执后再恢复',archive:'查阅记录'}
 const meetingEvents={invitation:'会议邀请',decision:'决定回执',summary:'讨论汇总',round:'开始新一轮',user:'用户发言',waiting:'请你决定',deferred:'已暂缓',closed:'会议归档',unresolved:'疑点未决',stopped:'会议已暂停'}
 const archived=m=>m.phase==='CLOSED'||m.phase==='CANCELLED'
 const needsChoice=m=>!archived(m)&&m.question.required&&m.question.invitation&&!m.question.decision
@@ -507,17 +507,20 @@ function progressText(m){
 }
 function meetingProgress(host,m){
   const head=node('div','',host,'row end')
-  node('span',phases[m.phase]||m.phase,head,'tag'+(needsChoice(m)||m.stopped?' wait':''))
+  const review=needsChoice(m)&&m.question.legacy_review
+  const phase=review&&m.phase==='WAITING_USER'?'待核对':phases[m.phase]||m.phase
+  node('span',phase,head,'tag'+(needsChoice(m)||m.stopped?' wait':''))
   node('small','第 '+m.round+' 轮',head)
   const bar=node('progress','',host)
   bar.max=m.participants*2
   bar.value=m.ready+m.opinions
   bar.setAttribute('aria-label','本轮报到和发言')
   node('small',progressText(m),host)
+  if(review)node('small','旧版可能自动要求你决定。请先核对原讨论。',host,'alert')
   if(!archived(m)){
-    if(m.project_status==='paused')node('small','项目已暂停',host)
+    if(m.project_paused||m.project_status==='paused')node('small','项目已暂停',host)
     else if(m.dispatched)node('small','关联工单已派发',host)
-    else if(!m.automatic)node('small','关联工单尚不可领取',host)
+    else if(m.dispatched===false)node('small','关联工单尚不可领取',host)
   }
   if(m.waiting_for.length)node('small','等待 '+m.waiting_for.map(id=>'#'+id).join('、'),host)
   for(const f of m.failures)node('small','#'+f.agent+' 执行失败 · '+safeText(f.reason||f.run),host,'alert')
@@ -641,7 +644,7 @@ async function loadMeetings(s){
   const current=cards.find(m=>m.meeting_id===open.id)
   if(!current||!sameQuestion(open.card,current)){
     invalidateMeeting(s,open,'问题或决定已更新。请重新核对。')
-  }else if(current.revision!==open.card.revision||current.automatic!==open.card.automatic||current.dispatched!==open.card.dispatched||current.project_status!==open.card.project_status){
+  }else if(current.revision!==open.card.revision||current.project_paused!==open.card.project_paused||current.dispatched!==open.card.dispatched||current.project_status!==open.card.project_status){
     el('meetingNote').textContent='进度有更新。重新打开可查看最新材料。'
     open.card=current
     open.progress.replaceChildren()
@@ -721,7 +724,7 @@ async function openMeeting(s,id,receipt,follow=false){
     meetingProgress(open.progress,m)
     open.receipt=node('div','',box)
     meetingReceipt(open.receipt,m.return_receipt)
-    node('small','目标 '+m.goal+' · 主持人 #'+m.leader+' · 轮次 '+m.round+'/'+m.policy.max_rounds+' · 已调用 '+m.calls+'/'+m.policy.max_calls,box)
+    node('small','目标 '+m.goal+' · 主持人 #'+(m.decision_owner||m.leader)+' · 轮次 '+m.round,box)
     if(Object.keys(m.unavailable||{}).length)details(box,'运行环境不可用',m.unavailable)
     if(m.redirect)node('button','转到关联会议',box).onclick=()=>openMeeting(s,m.redirect)
     const q=m.question,question=node('div','',box,'question')

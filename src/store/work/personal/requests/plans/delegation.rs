@@ -186,6 +186,14 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
             }
         }
     }
+    for key in ["meeting_first", "meeting_decision"] {
+        if let Some(confirmed) = selected.constraints[key].as_bool() {
+            binding[key] = json!(confirmed);
+            if effect["action"] == "consult_manager" {
+                effect["context"]["constraints"][key] = json!(confirmed);
+            }
+        }
+    }
     if effect["action"] == "consult_manager" && list.len() > 1 {
         effect["context"]["user"] = json!(prompt_text(&selected.evidence)?);
         effect["context"]["item"] = json!(selected.slot + 1);

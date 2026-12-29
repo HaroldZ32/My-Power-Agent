@@ -156,7 +156,7 @@ impl Progress {
         if !from.current() {
             match from.kind {
                 Kind::Mailbox => {
-                    Store::open(path, 256, Default::default())?;
+                    Store::migrate_offline(path)?;
                 }
                 Kind::Knowledge => {
                     SharedKbStore::open(path)?;

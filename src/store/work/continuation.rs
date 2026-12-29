@@ -35,7 +35,7 @@ pub(super) fn enqueue(
         WHERE w.id=? AND w.ended_ms IS NOT NULL AND e.claim->>'meeting' IS NULL)",[run],|r|r.get(0))?;
     let private = matches!(
         reply["action"].as_str(),
-        Some("meeting.open" | "staffing.request")
+        Some("meeting.open" | "meeting.propose" | "staffing.request")
     ) || reply["actions"]
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v["action"] == "meeting.open"));

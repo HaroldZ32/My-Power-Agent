@@ -295,7 +295,11 @@ struct Order {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     meeting_first: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    technical_meeting: bool,
+    meeting_decision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting_proposal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meeting_review: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_independent: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -376,6 +380,12 @@ impl Order {
     fn owned_by(&self, actor: &str) -> bool {
         self.owner_verified && self.owner == actor
     }
+}
+
+// Run only when opening a live mailbox. Each reconciliation must tolerate
+// a restart, including a failed launch before the first request.
+pub(super) fn reconcile_online(db: &mut Connection) -> rusqlite::Result<()> {
+    meetings::migrate(db)
 }
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -831,6 +841,12 @@ impl Board {
     }
 
     fn create(&mut self, actor: &str, r: &Value) -> Result<String> {
+        if r.get("technical_meeting").is_some() {
+            return invalid("retired_meeting_settings_upgrade_client");
+        }
+        if r.get("meeting_decision").is_some() && (actor != "0" || r.get("parent").is_some()) {
+            return invalid("requires_user");
+        }
         if r.get("assistant_limit").is_some() {
             return invalid("assistant_limit_retired_upgrade_client");
         }
@@ -935,7 +951,9 @@ impl Board {
         if require_independent && (parent.is_some() || !self.enabled) {
             return invalid("independent_check_requires_managed_goal");
         }
-        let meeting_first = actor == "0" && parent.is_none() && meetings::requested(r)?;
+        let meeting_decision = actor == "0" && parent.is_none() && flag(r, "meeting_decision")?;
+        let meeting_first =
+            actor == "0" && parent.is_none() && (meetings::requested(r)? || meeting_decision);
         if meeting_first && !self.enabled {
             return invalid("meeting_requires_on_demand");
         }
@@ -958,7 +976,9 @@ impl Board {
             require_independent,
             feedback: vec![],
             git_check,
-            technical_meeting: actor == "0" && parent.is_none() && flag(r, "technical_meeting")?,
+            meeting_decision,
+            meeting_proposal: None,
+            meeting_review: None,
             meeting_first,
             id: id.clone(),
             owner_verified: !owner.is_empty(),
@@ -1012,7 +1032,7 @@ impl Board {
     }
     // Reopen only the changed delivery and its downstream dependents.
     // Historical submissions remain in work_log, including after rework.
-    fn revise(&mut self, index: usize, r: &Value) -> Result<Value> {
+    fn revise(&mut self, index: usize, actor: &str, r: &Value) -> Result<Value> {
         let target = &self.orders[index];
         let id = target.id.clone();
         let mut affected = BTreeSet::from([id.clone()]);
@@ -1047,8 +1067,12 @@ impl Board {
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
         if target.parent.is_none()
-            && (r.get("meeting_first").is_some() || r["outcome"] != target.outcome)
+            && (r.get("meeting_first").is_some()
+                || (!target.meeting_first && r["outcome"] != target.outcome))
         {
+            // Rewording the outcome cannot silently lift the user's hold.
+            // The user may still remove it explicitly, independently of an
+            // already-open discussion or a reserved decision.
             target.meeting_first = meetings::requested(r)?;
             if target.meeting_first && !self.enabled {
                 return invalid("meeting_requires_on_demand");
@@ -1059,14 +1083,31 @@ impl Board {
         if r.get("input_baseline").is_some() {
             target.input_baseline = Some(field(r, "input_baseline")?.into());
         }
-        if target.parent.is_some() && r.get("technical_meeting").is_some() {
-            return invalid("technical_meeting_requires_root_goal");
+        if r.get("technical_meeting").is_some() {
+            return invalid("retired_meeting_settings_upgrade_client");
         }
-        if prior != meetings::requirement(target) {
+        let newly_reserved = !target.meeting_decision && r["meeting_decision"] == true;
+        if r.get("meeting_decision").is_some() {
+            if actor != "0" || target.parent.is_some() {
+                return invalid("requires_user");
+            }
+            target.meeting_decision = flag(r, "meeting_decision")?;
+        }
+        let changed = prior != meetings::requirement(target);
+        if changed {
             target.decisions.clear();
-            target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
-        } else if target.parent.is_none() && r.get("technical_meeting").is_some() {
-            target.technical_meeting = flag(r, "technical_meeting")?;
+        }
+        if target.meeting_decision
+            && (newly_reserved
+                || changed
+                || !target.decisions.iter().any(|d| d["decided_by"] == "0"))
+        {
+            // A prior internal conclusion cannot satisfy a new, explicit
+            // personal decision, even if the engineering inputs did not change.
+            if !self.enabled {
+                return invalid("meeting_requires_on_demand");
+            }
+            target.meeting_first = true;
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
@@ -1291,7 +1332,7 @@ impl Board {
             if o.resolution.is_some() || o.has_bound_verifier() {
                 return conflict("revise_integration_source");
             }
-            return self.revise(i, r);
+            return self.revise(i, actor, r);
         }
         if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
             return conflict("closed_work_order");
@@ -1403,8 +1444,23 @@ impl Board {
                 o.note = field(r, "note")?.into();
                 wake = o.parent.clone();
             }
+            "answer" if user && o.state == "WAITING" && o.meeting_review.is_some() => {
+                // This is optional new evidence supplied on the original
+                // order. It is not an invitation and cannot cast a vote.
+                if r.get("question_id").is_some() || r.get("choices").is_some() {
+                    return conflict("stale_child_question");
+                }
+                let note = field(r, "note")?;
+                if note.trim().is_empty() || note == o.note {
+                    return invalid("meeting_evidence_required");
+                }
+                o.meeting_review = None;
+                o.note = note.into();
+                o.state = "READY".into();
+            }
             "answer" if manager && o.state == "WAITING" => {
                 o.answer_question(actor, r)?;
+                o.meeting_proposal = None;
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
                 if op == "accept"
@@ -2899,7 +2955,7 @@ impl Board {
         if reply["action"] == "staffing.request" {
             return shortages::request(db, p, self, actor, id, run, reply);
         }
-        if meetings::leader_open(db, p, self, actor, id, reply)? {
+        if meetings::leader_open(db, p, self, actor, id, run, reply)? {
             return Ok(());
         }
         if self.leader(actor) {

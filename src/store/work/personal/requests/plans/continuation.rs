@@ -227,7 +227,6 @@ mod tests {
             ("level", json!(2)),
             ("watch", json!(true)),
             ("contact", json!(true)),
-            ("meeting_technical", json!(true)),
         ] {
             let mut amended = old.clone();
             amended["policy"][field] = value;

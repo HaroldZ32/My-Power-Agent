@@ -405,11 +405,8 @@ impl Store {
                 }
                 policy["contact"] = json!(true);
             }
-            if flag(req, "meeting_technical")? {
-                if level < 1 {
-                    return invalid("meeting_authority_requires_adviser");
-                }
-                policy["meeting_technical"] = json!(true);
+            if req.get("meeting_technical").is_some() {
+                return invalid("retired_meeting_settings_upgrade_client");
             }
             id = Some(agent);
             if level == 3 {

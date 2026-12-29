@@ -7,6 +7,7 @@ pub(super) fn stage(m: &Value) -> &str {
         "PREPARING" => tr("Checking in", "准备报到"),
         "EXCHANGE" => tr("Discussion", "收集意见"),
         "REVIEW" => tr("Review", "归纳复核"),
+        "WAITING_USER" if m["question"]["legacy_review"] == true => tr("Needs review", "待核对"),
         "WAITING_USER" => tr("Waiting for you", "等你决定"),
         "FINALIZING" => tr("Archiving", "正在归档"),
         "CLOSED" => tr("Closed", "已归档"),
@@ -21,8 +22,13 @@ fn next(m: &Value) -> &str {
         "summary" => tr("Secretary summary", "秘书归纳"),
         "leader_review" => tr("Leader review", "Leader 复核"),
         "decision" => tr("User decision", "用户决定"),
+        "review_legacy_invitation" => tr("Check the old invitation", "核对旧版邀请"),
         "reopen_or_resolve" => tr("Reopen or take over", "重开或接手"),
-        "retry_takeover_or_cancel" => tr("Retry, take over or cancel", "重试、接手或取消"),
+        "verify_or_resume_meeting" => tr(
+            "Verify the receipt, recover or cancel",
+            "核对回执、恢复或取消",
+        ),
+        "manager_review" => tr("Manager review", "总经理协调资源"),
         "archive" if m["redirect"].is_string() => tr("See linked meeting", "查看关联会议"),
         "archive" => tr("View records", "查阅记录"),
         other => other,
@@ -189,35 +195,22 @@ pub(super) fn card(m: &Value) -> String {
         out.push_str(&return_text(&m["return_receipt"]));
     }
     if !ended(m) {
-        let _ = writeln!(
-            out,
-            "{} {}/{} · {} {}/{}",
-            tr("Rounds", "轮次"),
-            m["round"],
-            m["policy"]["max_rounds"],
-            tr("Calls", "调用"),
-            m["calls"],
-            m["policy"]["max_calls"]
-        );
-        if m["project_status"] == "paused" {
+        let _ = writeln!(out, "{} {}", tr("Round", "轮次"), m["round"]);
+        if m["project_paused"] == true || m["project_status"] == "paused" {
             let _ = writeln!(out, "{}", tr("Project paused", "项目已暂停"));
-        } else if m["dispatched"] == true {
+        } else if m["dispatched"] == false {
             let _ = writeln!(
                 out,
                 "{}",
-                tr(
-                    "Meeting covered by the current goal grant",
-                    "本会关联已派发的目标"
-                )
+                tr("Check the related order's status", "查看关联工单的阻塞原因")
             );
-        } else if m["automatic"] == false {
+        }
+        if let Some(t) = m["deadline_ms"].as_i64() {
             let _ = writeln!(
                 out,
-                "{}",
-                tr(
-                    "Manual queue · review execution permissions",
-                    "手动队列 · 请核对执行授权"
-                )
+                "{} {}",
+                tr("User deadline", "用户指定期限"),
+                super::super::time_label(t)
             );
         }
     }
@@ -238,7 +231,15 @@ pub(super) fn card(m: &Value) -> String {
         );
     }
     if can_decide(m) {
-        let _ = writeln!(out, "{}", tr("Your decision is needed", "需要你决定"));
+        let hint = if q["legacy_review"] == true {
+            tr(
+                "An older release may have requested a decision automatically. Check the discussion first.",
+                "旧版可能自动要求你决定。请先核对原讨论。",
+            )
+        } else {
+            tr("Your decision is needed", "需要你决定")
+        };
+        let _ = writeln!(out, "{hint}");
     }
     for f in items(&m["failures"]) {
         let _ = writeln!(
@@ -419,15 +420,17 @@ pub(super) fn proposal(p: &Value) -> String {
     options(&mut out, &r["options"]);
     let _ = writeln!(
         out,
-        "{}\n{} · {}–{}",
+        "{}",
         if v["reserved"] == true {
             tr("User decision reserved", "保留用户决定")
+        } else if v["coordination"] == true {
+            tr("Manager coordinates resources", "总经理协调资源")
         } else {
-            tr("Delegated technical discussion", "已委托技术取舍")
-        },
-        tr("Call budget", "调用预算"),
-        v["minimum_calls"],
-        v["policy"]["max_calls"]
+            tr(
+                "The Leader reviews the discussion",
+                "项目负责人审阅讨论结果",
+            )
+        }
     );
     for row in items(&v["participants"]) {
         let seat = &row["runtime"];
@@ -494,10 +497,7 @@ impl App {
                         }
                         ops.push(Custom);
                     }
-                    if book.manage
-                        && m["next"] == "retry_takeover_or_cancel"
-                        && !matches!(text(&m["stopped"]), "call_limit" | "discussion_limit")
-                    {
+                    if book.manage && m["next"] == "verify_or_resume_meeting" {
                         if items(&m["failures"]).is_empty() {
                             ops.push(Retry(None));
                         } else {

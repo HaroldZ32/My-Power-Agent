@@ -53,7 +53,6 @@ pub(super) fn allowed_fields_for(op: &str) -> Option<&'static [&'static str]> {
             "outcome",
             "acceptance",
             "input_baseline",
-            "technical_meeting",
             "note",
         ],
         "reassign" => &["action", "project", "order", "owner", "note"],
@@ -279,7 +278,6 @@ fn order_brief(
         "next": next,
         "hold": o.hold,
         "approval": o.approval,
-        "technical_meeting": o.technical_meeting,
         "blockers": blockers_preview,
         "blockers_count": blockers_count,
         "blockers_truncated": blockers_count > 16,
@@ -1437,18 +1435,7 @@ pub(super) fn preview(
                 Some(_) => Some(field(a, "input_baseline")?.to_owned()),
                 None => None,
             };
-            let tech_opt = a
-                .get("technical_meeting")
-                .filter(|v| !v.is_null())
-                .map(|_| flag(a, "technical_meeting"))
-                .transpose()?;
-            if tech_opt.is_some() && o.parent.is_some() {
-                return invalid("technical_meeting_requires_root_goal");
-            }
-            if new_outcome == o.outcome
-                && new_acceptance == o.acceptance
-                && new_baseline.is_none()
-                && tech_opt.is_none_or(|tm| tm == o.technical_meeting)
+            if new_outcome == o.outcome && new_acceptance == o.acceptance && new_baseline.is_none()
             {
                 return invalid("no_order_fields_changed");
             }
@@ -1462,15 +1449,11 @@ pub(super) fn preview(
             if let Some(ref base) = new_baseline {
                 input["input_baseline"] = json!(base);
             }
-            if let Some(tm) = tech_opt {
-                input["technical_meeting"] = json!(tm);
-            }
-
-            let (rev_out, after_tm) = dry_run(db, || {
+            let rev_out = dry_run(db, || {
                 let mut b_check = b.clone();
                 let res = b_check.apply(&p, "0", &input)?;
                 b_check.after_action(db, &p, "0", &input)?;
-                Ok((res, b_check.orders[idx].technical_meeting))
+                Ok(res)
             })?;
 
             let affected_ids: Vec<String> = rev_out["affected"]
@@ -1524,7 +1507,6 @@ pub(super) fn preview(
                     "outcome": new_outcome,
                     "acceptance": new_acceptance,
                     "input_baseline": new_baseline.or_else(|| o.input_baseline.clone()),
-                    "technical_meeting": after_tm,
                     "next_state": if o.state == "DRAFT" { "DRAFT" } else { "READY" },
                 },
                 "impact": {

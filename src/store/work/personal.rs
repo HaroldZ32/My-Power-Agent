@@ -1845,7 +1845,7 @@ mod tests {
             &mut store,
             json!({"action":"create","scope":"client","acceptance":"two trials","outcome":"Choose cache policy"}),
         );
-        let mut spec = json!({"action":"meeting.preview","topic":"Cache","goal":goal["id"],"impact":"Response time","question":"Days?","options":["One","Two"]});
+        let mut spec = json!({"action":"meeting.preview","kind":"reserved","topic":"Cache","goal":goal["id"],"impact":"Response time","question":"Days?","options":["One","Two"]});
         let pre = work(&mut store, spec.clone());
         spec["preview"] = pre["preview"].clone();
         spec["action"] = json!("meeting.open");
@@ -9463,23 +9463,8 @@ mod tests {
         assert_eq!(b_rev.orders[b_rev.index(&sub1_id).unwrap()].state, "READY");
         assert_eq!(b_rev.orders[b_rev.index(&sub2_id).unwrap()].state, "READY");
 
-        // Standalone `technical_meeting` revision on root goal applies `technical_meeting = true`!
-        assert!(!b_rev.orders[b_rev.index(&root_id).unwrap()].technical_meeting);
-        let rev_tm = run_order_plan(
-            db,
-            "c5-rev-tm-only",
-            "开启 ROOT-MAIN 的技术会议委托标志",
-            json!({
-                "action": "revise",
-                "project": "alpha",
-                "order": root_id,
-                "technical_meeting": true
-            }),
-        );
-        assert_eq!(rev_tm["state"], "done");
-        let b_tm = Board::load(db, &p_alpha).unwrap();
-        assert!(b_tm.orders[b_tm.index(&root_id).unwrap()].technical_meeting);
-        // Repeating the identical `technical_meeting: true` revision now fails with `no_order_fields_changed`.
+        // A retired approval cannot be issued through the personal tool.
+        assert!(!b_rev.orders[b_rev.index(&root_id).unwrap()].meeting_decision);
         let mut t_tm_dup = message(db, "c5-rev-tm-dup");
         t_tm_dup["text"] = json!("再次设置相同的 technical_meeting");
         begin(db, &t_tm_dup).unwrap();
@@ -9497,7 +9482,7 @@ mod tests {
             )
             .unwrap_err()
             .code(),
-            "no_order_fields_changed"
+            "invalid_model_setting"
         );
         finish(
             db,
@@ -15771,11 +15756,7 @@ mod tests {
         assert_eq!(proj_msg_rec["completed"][0]["recipient"], "7504");
 
         // 3. `chat_meeting` (`O36` & `O37`): policy, open, retry, resume, cancel -> seat leave -> reopen, stale takeover after amend, takeover!
-        open_turn(
-            &s.db,
-            "e4-mtg-policy",
-            "把 alpha 的会议策略改成最多 4 轮、上限 40 次调用",
-        );
+        open_turn(&s.db, "e4-mtg-policy", "暂停 alpha 新会议");
         let pol_plan = requests::tool(
             &s.db,
             &json!({
@@ -15783,7 +15764,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "policy", "project": "alpha", "max_rounds": 4, "max_calls": 40},
+                "args": {"action": "policy", "project": "alpha", "enabled": false},
                 "platform": platform
             }),
         )
@@ -15791,11 +15772,10 @@ mod tests {
         assert_eq!(pol_plan["state"], "waiting");
         let pol_req_id = pol_plan["request"].as_str().unwrap().to_owned();
         let pol_rec = approve_and_perform(&mut s, "e4-mtg-policy", &pol_req_id, 1);
-        assert_eq!(pol_rec["result"]["policy"]["max_rounds"], 4);
-        assert_eq!(pol_rec["result"]["policy"]["max_calls"], 40);
+        assert_eq!(pol_rec["result"]["policy"], json!({"enabled":false}));
 
         // Unchanged policy returns `meeting_policy_unchanged`:
-        open_turn(&s.db, "e4-mtg-pol-same", "把 alpha 会议轮数设为 4");
+        open_turn(&s.db, "e4-mtg-pol-same", "暂停 alpha 新会议");
         let pol_same = requests::tool(
             &s.db,
             &json!({
@@ -15803,7 +15783,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "policy", "project": "alpha", "max_rounds": 4},
+                "args": {"action": "policy", "project": "alpha", "enabled": false},
                 "platform": platform
             }),
         )
@@ -15815,6 +15795,19 @@ mod tests {
             &json!({"request_id": "e4-mtg-pol-same", "attempt": 1, "answer": "policy unchanged"}),
         )
         .unwrap();
+
+        open_turn(&s.db, "e4-enable", "允许 alpha 新会议");
+        let enable = requests::tool(
+            &s.db,
+            &json!({"request_id":"e4-enable","actor":actor,"attempt":1,"tool":"chat_meeting",
+            "args":{"action":"policy","project":"alpha","enabled":true},"platform":platform}),
+        )
+        .unwrap();
+        assert_eq!(
+            approve_and_perform(&mut s, "e4-enable", enable["request"].as_str().unwrap(), 1)
+                ["state"],
+            "done"
+        );
 
         // Open requirement meeting with frozen participants `[Lead Lin, Dev Zhou]`:
         open_turn(
@@ -15937,7 +15930,7 @@ mod tests {
         let look_cont = &look_dec["resume"]["continuation"];
         let look_str = look_cont.to_string();
         assert!(!look_str.contains("display_names") && !look_str.contains("invitation"));
-        assert_eq!(look_cont["policy"]["max_rounds"], 4);
+        assert_eq!(look_cont["policy"], json!({"enabled":true}));
         assert_eq!(
             look_cont["items"][0]["failed_runs"][0]["run"],
             "MR-FAIL-7502"

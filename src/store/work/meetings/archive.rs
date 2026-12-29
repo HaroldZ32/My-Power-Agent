@@ -29,7 +29,7 @@ impl Meeting {
     }
 
     /// Produce an independent, deterministic draft even when the service is
-    /// missing, has no call budget, times out or returns ungrounded citations.
+    /// missing, interrupted or returns ungrounded citations.
     pub(super) fn summarize(
         &mut self,
         db: &Connection,
@@ -124,9 +124,6 @@ impl Meeting {
         agent: Option<String>,
         refs: Vec<i64>,
     ) -> Result<()> {
-        if self.round >= self.policy.max_rounds || self.calls >= self.policy.max_calls {
-            return self.stop(db, "discussion_limit");
-        }
         if self.cells.iter().any(|c| c.opinion.is_none()) {
             return conflict("round_in_progress");
         }
@@ -136,13 +133,15 @@ impl Meeting {
         {
             return invalid("unknown_participant");
         }
+        if !self.new_material(db, true)? {
+            return self.stop(db, "no_new_material");
+        }
         self.round += 1;
         self.phase = Preparing;
         self.focus = text;
         self.focus_agent = agent;
         self.previous_sources = refs;
         self.material += 1;
-        self.deadline_ms = now_ms() + i64::from(self.policy.round_seconds) * 1000;
         self.stopped = None;
         self.review = None;
         self.draft = None;
@@ -154,7 +153,7 @@ impl Meeting {
         }
         self.event(
             db,
-            &self.leader,
+            self.chair(),
             "round",
             &json!({"focus":self.focus,"agent":self.focus_agent,
             "sources":self.previous_sources,"deadline_ms":self.deadline_ms}),
@@ -188,7 +187,7 @@ impl Meeting {
                 let text = label(r, "question", 2048)?;
                 label(r, "impact", 1536)?;
                 let target = field(r, "agent")?.to_owned();
-                self.event(db, &self.leader, "review", &json!({"run":run,"review":r}))?;
+                self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
                 self.next_round(db, text, Some(target), sources)
             }
             "ask" => {
@@ -196,13 +195,18 @@ impl Meeting {
                 let question = label(r, "question", 2048)?;
                 let impact = label(r, "impact", 1536)?;
                 let options = questions::options(r)?;
+                if options.len() < 2 {
+                    return invalid("meeting_alternatives_required");
+                }
+
                 self.review = Some(r.clone());
-                self.event(db, &self.leader, "review", &json!({"run":run,"review":r}))?;
+                self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
                 // One current question per meeting. The Leader may refine an
                 // unanswered question, never undo a decision already issued.
                 if self.question.decision.is_some() {
                     return conflict("question_already_decided");
                 }
+                self.question.legacy_review = false;
                 if question != self.question.text
                     || options != self.question.options
                     || impact != self.question.impact
@@ -214,9 +218,8 @@ impl Meeting {
                     self.question.options = options;
                     self.material += 1;
                 }
-                self.invite(db)?;
                 self.phase = WaitingUser;
-                self.refresh_card(db, "waiting")
+                self.invite(db)
             }
             "conclude" => {
                 check_fields(
@@ -241,17 +244,25 @@ impl Meeting {
                         label(r, k, 1024)?;
                     }
                 }
-                if (self.reserved
-                    || self.question.required
-                    || r["kind"] != "technical"
-                    || r["unresolved"].is_string())
+                if self.question.decision.is_none() && r["decision_source"].is_number() {
+                    return invalid("meeting_decision_not_cited");
+                }
+                if (self.reserved || self.question.required || r["kind"] == "goal_change")
                     && self.question.decision.is_none()
                 {
+                    if !self.question.required && self.question.options.len() < 2 {
+                        return invalid("meeting_alternatives_required");
+                    }
                     self.review = Some(r.clone());
-                    self.event(db, &self.leader, "review", &json!({"run":run,"review":r}))?;
-                    self.invite(db)?;
+                    self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
+                    if r["kind"] == "goal_change" {
+                        self.question.legacy_review = false;
+                    }
                     self.phase = WaitingUser;
-                    return self.refresh_card(db, "waiting");
+                    return self.invite(db);
+                }
+                if self.question.decision.is_none() && r["unresolved"].is_string() {
+                    return self.stop(db, "owner_review_needed");
                 }
                 if let Some(answer) = &self.question.decision {
                     if r["decision_source"] != answer["source"]
@@ -260,9 +271,9 @@ impl Meeting {
                         return invalid("meeting_decision_not_cited");
                     }
                 }
-                self.event(db, &self.leader, "review", &json!({"run":run,"review":r}))?;
+                self.event(db, self.chair(), "review", &json!({"run":run,"review":r}))?;
                 self.review = Some(r.clone());
-                self.close(db, b, "leader", r)
+                self.close(db, b, self.chair_role(), r)
             }
             _ => invalid("invalid_meeting_review"),
         }
@@ -310,7 +321,7 @@ impl Meeting {
         if !self.targets_match(b) {
             return conflict("meeting_requirement_changed");
         }
-        if authority == "leader"
+        if authority != "user"
             && (!self.valid_authority(db, b)?
                 || self.cells.iter().any(|c| c.opinion.is_none())
                 || self.question.required && self.question.decision.is_none())
@@ -323,7 +334,7 @@ impl Meeting {
         let decided_by = if authority == "user" || self.question.decision.is_some() {
             "0"
         } else {
-            &self.leader
+            self.chair()
         };
         // Only this small, explicitly shared projection can enter engineering
         // context. The transcript, service output and deliberations stay local.
@@ -374,7 +385,9 @@ impl Meeting {
             }
         }
         excerpt["return_receipt"] = receipt;
-        self.message(db, "closed", excerpt)?;
+        if self.question.invitation.is_some() || authority == "user" {
+            self.message(db, "closed", excerpt)?;
+        }
         Ok(())
     }
 
@@ -387,11 +400,8 @@ impl Meeting {
             db,
             "system",
             "stopped",
-            &json!({"reason":reason,"calls":self.calls}),
+            &json!({"reason":reason,"owner":self.chair()}),
         )?;
-        if self.question.decision.is_none() {
-            self.invite(db)?;
-        }
         self.refresh_card(db, "stopped")
     }
 }
