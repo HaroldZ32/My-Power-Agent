@@ -173,7 +173,8 @@ impl ControlPlaneHandle {
         }
         context["author"] = result["agent"].clone();
         let prompt = json!({"instructions":INSTRUCTIONS,"context":context});
-        // service_turn has bounded startup, 120s execution and shutdown.
+        // Startup and shutdown are bounded. During execution the service
+        // probes for progress and keeps the same attempt while work advances.
         // Lost or interrupted output stays unknown and will not be retried.
         let answer = self
             .service_turn(ServiceRole::Manager, &status, prompt, None)
