@@ -89,13 +89,16 @@ fn unreported(db: &Connection, turn: &Value, now: i64) -> Result<Option<(String,
         return Ok(None);
     }
     let order = &board.orders[board.index(root)?];
-    let Some(fact) = reference(order).filter(|f| {
-        f.root == root
-            && matches!(f.kind.as_str(), SUBMITTED | FAILED)
-            && version.as_u64().is_some_and(|v| v < f.version)
-    }) else {
+    let Some(fact) = reference(order)
+        .filter(|f| f.root == root && version.as_u64().is_some_and(|v| v < f.version))
+    else {
         return Ok(None);
     };
+    match fact.kind.as_str() {
+        SUBMITTED | FAILED => {}
+        QUESTION if verified_question(db, turn, &p, &board, order)? => {}
+        _ => return Ok(None),
+    }
     // A second parked turn must not replay a version already reported by
     // M71. New-version duplicate receipts use the ordinary event unique key.
     let delivered = db.query_row(
@@ -113,4 +116,144 @@ fn unreported(db: &Connection, turn: &Value, now: i64) -> Result<Option<(String,
         |r| r.get::<_, bool>(0),
     )?;
     Ok((!delivered).then(|| (uid.to_owned(), fact)))
+}
+
+// A wait note alone is not a subscription. Match the original successful
+// follow call and its exact baseline before restoring an unanswered question.
+fn verified_question(
+    db: &Connection,
+    turn: &Value,
+    project: &ProjectRecord,
+    board: &Board,
+    order: &Order,
+) -> Result<bool> {
+    // Board::load has already distinguished M71's implicit child waits.
+    let Some(q) = order.reportable_question() else {
+        return Ok(false);
+    };
+    if order.parent.is_some()
+        || order.merged_into.is_some()
+        || !board.leader(&order.owner)
+        || !order.owned_by(field(&q, "asked_by")?)
+        || q["version"] != order.version
+        || q["question"] != order.note
+    {
+        return Ok(false);
+    }
+    let options = &q["options"];
+    if options.is_null() {
+        // Plain questions have no explicit choices to distinguish them
+        // from a yield to an internal prerequisite.
+        if board.dispatch.paused()
+            || !board.dispatch.permits(order)
+            || !board.blockers(order, project).is_empty()
+            || order.integration.as_ref().is_some_and(|g| {
+                matches!(
+                    g["state"].as_str(),
+                    Some("queued" | "building" | "conflict")
+                )
+            })
+        {
+            return Ok(false);
+        }
+    } else if questions::options(&options["choices"], options)? != *options {
+        return Ok(false);
+    }
+    let wait = &turn["progress"]["wait"];
+    let call: Option<Value> = db
+        .query_row(
+            "SELECT result FROM chat_calls WHERE id=? AND turn=? AND session=?
+         AND tool='chat_follow' AND args->>'action'='status' AND args->>'request'=?
+         AND json_type(args,'$.wait_for_change')='true' AND result->>'state'='waiting_for_order'",
+            params![
+                turn["progress"]["reference"].as_str(),
+                field(turn, "request_id")?,
+                field(turn, "session")?,
+                field(wait, "id")?
+            ],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?;
+    Ok(call.is_some_and(|r| {
+        r["request"] == wait["id"]
+            && r["revision"] == wait["revision"]
+            && r["order"] == wait["order"]
+    }))
+}
+
+#[test]
+fn v25_legacy_question_requires_the_same_follow_call_and_a_current_user_decision() {
+    let mut s = Store::open(std::path::Path::new(":memory:"), 16, Default::default()).unwrap();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "delta".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+    let mut b = Board {
+        leader: Some("8381".into()),
+        ..Board::default()
+    };
+    b.seats.insert("8381".into(), Seat::native("pi", None));
+    let id = b
+        .create(
+            "0",
+            &json!({"outcome":"Check","scope":"src","acceptance":"Verified"}),
+        )
+        .unwrap();
+    let before = json!({"order_id":id,"version":1,"status":"READY"});
+    let turn = json!({"request_id":"follow","session":"original","progress":{"reference":"call",
+        "wait":{"id":"plan","revision":1,"order":before}}});
+    let result = json!({"state":"waiting_for_order","request":"plan","revision":1,"order":before});
+    s.db.execute(
+        "INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms)
+         VALUES('call','original','follow','chat_follow','local',?,?,1)",
+        params![
+            json!({"action":"status","request":"plan","wait_for_change":true}).to_string(),
+            result.to_string()
+        ],
+    )
+    .unwrap();
+    let check = |board: &Board, t: &Value| {
+        verified_question(&s.db, t, &project, board, &board.orders[0]).unwrap()
+    };
+    let root = &mut b.orders[0];
+    root.state = "WAITING".into();
+    root.version += 1;
+    root.note = "Which format?".into();
+    root.reconcile_question(false);
+    assert!(check(&b, &turn));
+    for cause in [
+        "dependency",
+        "integration",
+        "hold",
+        "identity",
+        "new_version",
+    ] {
+        let mut locked = b.clone();
+        let o = &mut locked.orders[0];
+        match cause {
+            "dependency" => o.depends_on.push("missing".into()),
+            "integration" => o.integration = Some(json!({"state":"queued"})),
+            "hold" => o.hold = true,
+            "identity" => o.owner_verified = false,
+            _ => o.version += 1,
+        }
+        assert!(!check(&locked, &turn), "{cause}");
+    }
+    b.orders[0]
+        .attach_options(&json!({"options":["JSON","CSV"],"recommended":1}))
+        .unwrap();
+    assert!(check(&b, &turn));
+    for change in [
+        "/request_id",
+        "/session",
+        "/progress/reference",
+        "/progress/wait/order/order_id",
+    ] {
+        let mut other = turn.clone();
+        *other.pointer_mut(change).unwrap() = json!("other");
+        assert!(!check(&b, &other), "{change}");
+    }
 }
