@@ -94,6 +94,89 @@ fn reads(clause: &str) -> bool {
     )
 }
 
+/// A separate project question, suggestion or quotation is not another
+/// assignment. Reuse the turn classifier on this clause before applying
+/// the delegation grammar to the remaining instruction.
+pub(in crate::store::work::personal) fn conversation_only(turn: &Value, project: &str) -> bool {
+    let raw = turn["prompt"].as_str().unwrap_or_default();
+    let (outside, quoted) = split_quoted_spans(raw);
+    let lower = outside.to_lowercase();
+    let clause = lower.trim_matches(|c: char| c.is_whitespace() || "，,。；;！!.？?".contains(c));
+    // The name can separate a lookup from its object ("看看 omega 的进度").
+    // Keep the object exact so an assignment involving a progress bar or
+    // a status page is not mistaken for a project lookup.
+    let name = project.to_lowercase();
+    let status = clause.rsplit_once(&name).is_some_and(|(prefix, object)| {
+        let object = object.trim();
+        let object = object
+            .strip_prefix("项目")
+            .or_else(|| object.strip_prefix("工程"))
+            .unwrap_or(object)
+            .trim_start();
+        matches!(
+            object.trim_start_matches('的').trim_start(),
+            "状态" | "进度" | "进展" | "'s status" | "'s progress"
+        ) && has_any(
+            prefix,
+            &[
+                "看看",
+                "看下",
+                "看一下",
+                "查一下",
+                "查查",
+                "只查",
+                "只看",
+                "check ",
+                "look up ",
+            ],
+        )
+    });
+    let advice = has_any(
+        clause,
+        &[
+            "有何建议",
+            "只给建议",
+            "只提建议",
+            "仅给建议",
+            "给点建议",
+            "给些建议",
+            "提点建议",
+            "any suggestions",
+            "any advice",
+            "your advice",
+            "give me advice",
+            "give me suggestions",
+        ],
+    );
+    // An unanswered topic such as "omega 呢？" supplies no action.
+    // A polite request can itself be a question, so check its grammar.
+    let topic_question = !directive(clause, Some(project))
+        && (clause.ends_with('呢')
+            || (lower.trim().ends_with(['?', '？'])
+                && (clause == name
+                    || has_evaluation(clause)
+                    || ["what ", "how ", "when ", "who ", "where ", "why "]
+                        .iter()
+                        .any(|word| clause.starts_with(word)))));
+    matches!(
+        classify_utterance(raw).disposition,
+        TurnDisposition::DiscussionOnly
+            | TurnDisposition::QuotedRelay
+            | TurnDisposition::AmbiguousConsultation
+            | TurnDisposition::HypotheticalInquiry
+    ) || (clause.is_empty() && !quoted.is_empty())
+        || asks_for_explanation(turn)
+        || asks_for_opinion(clause)
+        || has_deliberative_terms(clause)
+        || reads(clause)
+        || topic_question
+        || (contains_target_token(clause, project)
+            && clause_has_target_negation(clause)
+            && !investigation::no_edits(clause))
+        || status
+        || advice
+}
+
 /// Grammatical request markers are independent of the task's vocabulary.
 /// The resolved project and object are authenticated separately by the caller.
 fn directive(clause: &str, project: Option<&str>) -> bool {
