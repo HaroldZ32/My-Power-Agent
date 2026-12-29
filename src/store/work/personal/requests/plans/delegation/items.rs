@@ -574,29 +574,6 @@ fn listed(evidence: &str) -> Option<Listing<'_>> {
     })
 }
 
-// A shared instruction may end with several short delivery limits. Match
-// the whole restriction so an example or private path cannot travel with it.
-fn delivery_limit(subject: &str) -> bool {
-    let text = subject.trim_end_matches('.').trim();
-    matches!(
-        text,
-        "只在本地做"
-            | "只在本地执行"
-            | "只在本地修改"
-            | "仅限本地"
-            | "local only"
-            | "keep it local"
-            | "work locally only"
-            | "do not publish"
-            | "don't publish"
-    ) || text.strip_suffix("发布").is_some_and(|negation| {
-        matches!(
-            negation.trim_end(),
-            "别" | "先别" | "不要" | "先不要" | "不" | "先不" | "暂不" | "暂时不要"
-        )
-    })
-}
-
 fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let mut list = Vec::new();
     // A qualifier following a named item belongs to that item, including
@@ -670,8 +647,10 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
         }
         // A comma continues this chain of limits without turning the
         // remainder of the sentence into a shared instruction.
-        after_shared =
-            after_shared && !refers_to_project && quoted.is_empty() && delivery_limit(subject);
+        after_shared = after_shared
+            && !refers_to_project
+            && quoted.is_empty()
+            && intent::delivery_limit(subject);
         if preamble || universal || after_shared {
             limits.push(plain);
             if (universal || after_shared) && quoted.is_empty() && !clause.is_empty() {

@@ -512,6 +512,63 @@ pub(super) fn permitted(turn: &Value, kind: &str) -> bool {
     permitted_for(turn, kind, None)
 }
 
+/// An explicit local-only delivery can forbid publishing the result without
+/// forbidding work. Check the selected team's evidence and the original
+/// instruction. Publications themselves always keep the original block.
+pub(super) fn proposal_block(turn: &Value, creating_goal: bool) -> Option<TurnDisposition> {
+    let block = check_turn_allows_write_proposal(turn)?;
+    if !creating_goal
+        || block != TurnDisposition::ExplicitHold
+        || turn["source"] != "local_human_composer"
+        || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "done")
+        || turn["continuation"]["change"].is_string()
+        || turn["continuation"]["text"].is_string()
+        || turn_holds_execution(turn)
+    {
+        return Some(block);
+    }
+    let Some(item) = turn["dispatch_evidence"].as_str() else {
+        return Some(block);
+    };
+    let shared = turn["dispatch_constraints"]["shared_clauses"].as_array();
+    let context = split_clauses(item)
+        .into_iter()
+        .chain(
+            shared
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_lowercase),
+        )
+        .collect::<Vec<_>>();
+    let paired = |local: &str, limit: &str| local_only(local) && publication_limit(limit);
+    if !context
+        .windows(2)
+        .any(|p| paired(&p[0], &p[1]) || paired(&p[1], &p[0]))
+    {
+        return Some(block);
+    }
+
+    // A separate reservation, a discussion, or a quote must still be honored.
+    let (outside, quoted) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
+    let mut clauses = split_clauses(&outside);
+    let Some(index) = clauses.iter().position(|c| publication_limit(c)) else {
+        return Some(block);
+    };
+    clauses.remove(index);
+    if !quoted.is_empty()
+        || text_holds_run(&outside.to_lowercase())
+        || clauses.iter().any(|c| clause_has_explicit_hold(c))
+        || !clauses
+            .iter()
+            .any(|c| !completion_report(c) && directive(c, None))
+        || classify_utterance(&clauses.join("，")).disposition != TurnDisposition::ActionOrOpen
+    {
+        return Some(block);
+    }
+    None
+}
+
 pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bool)>) -> bool {
     if turn["source"] != "local_human_composer" || !matches!(kind, "goal" | "order") {
         return false;
@@ -520,7 +577,8 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     let (outside, _) = split_quoted_spans(raw);
     let lower = outside.to_lowercase();
     let mut requests = split_clauses(&lower);
-    if kind == "goal" && creation.is_some() && turn["dispatch_evidence"].is_string() {
+    let creating_goal = kind == "goal" && creation.is_some();
+    if creating_goal && turn["dispatch_evidence"].is_string() {
         requests.retain(|c| !completion_report(c));
     }
     if outside.trim().is_empty() || reserved(&lower, &requests) {
@@ -528,7 +586,7 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     }
     let investigation =
         kind == "goal" && investigation::read_only(turn) && investigation::permits_review(raw);
-    if check_turn_allows_write_proposal(turn).is_some() && !investigation {
+    if proposal_block(turn, creating_goal).is_some() && !investigation {
         return false;
     }
     let project = creation
