@@ -12,9 +12,9 @@ import threading
 import time
 
 from harness_profiles import Model, pi_events
-from matter_recovery import restart, send
+from matter_recovery import restart, transport_probe
 from personal_tools import setup, turns
-from roadmap_lab import Lab
+from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
@@ -53,7 +53,7 @@ def exercise(stream):
         stack.callback(api.release.set)
         with Terminal(lab).open("en", 84, 26) as tty:
             start = time.monotonic()
-            issuing = send(lab, "Summarize the previous turn without changing anything.")
+            issuing = transport_probe(lab, nonce())
             assert api.accepted.wait(30)
             tty.wait("Slow response", timeout=145, also=("Esc to interrupt",))
             slow = time.monotonic() - start

@@ -7,10 +7,10 @@ import sqlite3
 import tempfile
 
 from autonomy_legacy import LegacyLab, capture, verify_restore
-from matter_recovery import send, wait
+from matter_recovery import transport_probe, wait
 from model_handover import doctor
 from personal_tools import model_input, turns
-from roadmap_lab import BINS
+from roadmap_lab import BINS, nonce
 from workbench_upgrade import readonly, writer
 
 
@@ -102,21 +102,21 @@ def exercise(lab, old, stack):
 
     def answer(_, messages, names):
         assert model_input(messages)["user"] == question
-        return "FRESH-ANSWER"
+        return reply_marker
 
     # The old exhausted setting is retained only as historical evidence.
-    question = "请只回复一句收到，不要变更工程。"
+    question, reply_marker = nonce(), nonce()
     desk.script = answer
     with lab.serve():
-        fresh = send(lab, question)
+        fresh = transport_probe(lab, question)
         done = wait(lab, "done")
-        assert done["request_id"] == fresh["request_id"] and done["answer"] == "FRESH-ANSWER"
+        assert done["request_id"] == fresh["request_id"] and done["answer"] == reply_marker
         assert (desk.posts, manager.posts) == (counts[0] + 1, counts[1])
         with readonly(box) as db:
             unchanged(db, expected)
     print("V25 upgraded writer", ctx["writer"], "to", writer(box),
           "with old writer rejection, interrupted migration and isolated rollback.",
-          "Open review retained, no replay, no unsolicited reports, one new private reply.")
+          "Open review retained, no replay, no unsolicited reports, one framing probe.")
 
 
 if __name__ == "__main__":
