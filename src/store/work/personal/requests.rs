@@ -178,6 +178,7 @@ fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
     }
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
     db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
+    manager_queue::cancel_declined(db)?;
     release_empty_reservations(db)?;
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
     Ok(())
@@ -229,6 +230,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?1)",[now])?;
     db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND (state!='executing' OR decision->>'decision' IS NOT 'manager_advice') AND expires_ms<=?",[now])?;
     if !expired.is_empty() {
+        manager_queue::cancel_declined(db)?;
         release_empty_reservations(db)?;
     }
     for (id, revision) in expired {
@@ -862,6 +864,14 @@ impl Call<'_> {
 
     fn run(&self, platform: &Value, capacity: i64) -> Result<Value> {
         use super::catalog::PersonalTool;
+        if v2::direct::is_direct(self.turn) {
+            if self.tool == "chat_lookup" {
+                return v2::direct::lookup(self);
+            }
+            if self.tool != "chat_question" {
+                return invalid("tool_not_available");
+            }
+        }
         match PersonalTool::parse(self.tool) {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
@@ -1595,6 +1605,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ => {}
     }
     if item {
+        if matches!(state, "denied" | "expired" | "cancelled" | "revoked") {
+            manager_queue::cancel_declined(db)?;
+        }
         return Ok(result);
     }
     let mut body = receipt(db, key)?;
@@ -1675,8 +1688,10 @@ pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
     }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
-    db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred','item_pending','item_deferred') AND turn IN
-        (SELECT request_id FROM personal_turns WHERE status='generating' AND body->>'cancelling'=1)",[])?;
+    if db.execute("UPDATE chat_requests SET state='cancelled' WHERE state IN ('pending','deferred','item_pending','item_deferred') AND turn IN
+        (SELECT request_id FROM personal_turns WHERE status='generating' AND body->>'cancelling'=1)",[])? > 0 {
+        manager_queue::cancel_declined(db)?;
+    }
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
         EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred','item_pending','item_deferred'))",[])?;
     db.execute(

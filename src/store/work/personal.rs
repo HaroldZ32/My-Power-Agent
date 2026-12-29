@@ -5,6 +5,7 @@ use rusqlite::Transaction;
 pub(in crate::store) mod catalog;
 mod intent;
 mod legacy;
+pub(super) mod manager_queue;
 mod matters;
 mod orders;
 pub(super) mod profile;
@@ -1297,6 +1298,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             return Ok(waiting);
         }
         db.execute("UPDATE chat_requests SET state='cancelled' WHERE id=? AND state IN ('pending','deferred','item_pending','item_deferred')",[id])?;
+        manager_queue::cancel_declined(db)?;
         reason = json!("inactive_chat_request");
     }
     if req["action"] == "personal.interrupt" || turn["cancelling"] == true {

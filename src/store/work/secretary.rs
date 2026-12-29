@@ -18,7 +18,7 @@ pub(in crate::store::work) use overview::{
 };
 mod staffing;
 pub(in crate::store::work) use staffing::delegate::{
-    admit as admit_delegation, reconcile_delegation, retire_delegations,
+    admit as admit_delegation, nomination_pool, reconcile_delegation, retire_delegations,
 };
 pub(in crate::store::work) use staffing::preview_or_query_conn as staffing_preview_conn;
 pub(in crate::store) use staffing::{
@@ -905,6 +905,8 @@ impl Store {
             Some("inquiry.preview" | "inquiry.send")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "manager.queue" {
+            personal::manager_queue::handle(&tx, req)?
         } else if req["action"] == "personal.tool" {
             personal::tool_tx(&tx, req, self.capacity)?
         } else if req["action"] == "personal.decide" && req["decision"] == "approve" {
@@ -1016,6 +1018,7 @@ impl Store {
             }
             "finish_turn" => continuity::finish_turn(tx, req)?,
             "recover_turns" => {
+                personal::manager_queue::recover(tx)?;
                 if req["recovery"] == true {
                     personal::recover_pending(tx)?;
                 } else {

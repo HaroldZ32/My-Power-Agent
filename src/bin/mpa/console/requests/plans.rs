@@ -439,6 +439,17 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "inquiry" => inquiry::review(e, lines),
         "message" => message::review(e, lines),
         "meeting" => meeting::review(e, lines),
+        "nomination" => lines.push(format!(
+            "{} · {} {} #{} · {}",
+            label(&e["target"]["project"]),
+            tr("Staffing recommendation", "补员推荐"),
+            label(&e["candidate"]["name"]),
+            label(&e["candidate"]["id"]),
+            tr(
+                "Record this recommendation only. No appointment changes.",
+                "只记录推荐，不改变任职。"
+            )
+        )),
         "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
         "delivery" => delivery::review(e, lines),
         "governance" => governance::review(e, lines),

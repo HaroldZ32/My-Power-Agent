@@ -48,6 +48,11 @@ impl Call<'_> {
         if result["state"] != "verified" || result["reused"] == true {
             return Ok(());
         }
+        if resource["kind"] == "manager_metadata" && v2::direct::is_direct(self.turn) {
+            // The manager view emits only immutable references and live
+            // scheduling fields. No meeting text or submitted body is read.
+            return Ok(());
+        }
         let view = match self.tool {
             "chat_lookup" => resource["view"].as_str().unwrap_or("unknown"),
             "chat_follow" => resource["kind"].as_str().unwrap_or("open_matters"),

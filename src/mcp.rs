@@ -712,7 +712,11 @@ fn tools_for_env(
     if let Some(role) = role {
         if matches!(
             role,
-            "personal" | "personal_secretary" | "personal_dispatch"
+            "personal"
+                | "personal_secretary"
+                | "personal_dispatch"
+                | "delegated_manager"
+                | "direct_manager"
         ) {
             available.retain(|t| t["name"] == "whoami");
             available.extend(agent_channel::store::personal_chat_tools(
@@ -721,19 +725,24 @@ fn tools_for_env(
                 chat_plans_enabled,
             ));
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
-                if matches!(protocol.as_str(), "2" | "2-bound") {
+                if role != "delegated_manager" && matches!(protocol.as_str(), "2" | "2-bound") {
                     use agent_channel::store::action::{create_schema, goal_schema, Entry};
                     available.retain(|x| {
-                        matches!(
-                            x["name"].as_str(),
-                            Some(
-                                "whoami"
-                                    | "chat_question"
-                                    | "chat_lookup"
-                                    | "chat_goal"
-                                    | "chat_order"
+                        (role == "direct_manager"
+                            && matches!(
+                                x["name"].as_str(),
+                                Some("chat_staffing" | "chat_meeting" | "chat_coordination")
+                            ))
+                            || matches!(
+                                x["name"].as_str(),
+                                Some(
+                                    "whoami"
+                                        | "chat_question"
+                                        | "chat_lookup"
+                                        | "chat_goal"
+                                        | "chat_order"
+                                )
                             )
-                        )
                     });
                     if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
                         order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
@@ -1826,6 +1835,48 @@ mod tests {
 
         let manager = tools_for_env(Some("manager"), true, true, true, false, false, false);
         assert_eq!(names(&manager), vec!["whoami", "secretary_context"]);
+        let direct = tools_for_env(
+            Some("direct_manager"),
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert!(!names(&direct).contains(&"manager_submit"));
+        assert!(!names(&direct).contains(&"chat_assignment"));
+        for (name, permitted) in [
+            ("chat_staffing", json!(["recommend"])),
+            ("chat_coordination", json!(["wait", "move"])),
+            ("chat_meeting", json!(["open"])),
+        ] {
+            let t = direct.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(t["inputSchema"]["properties"]["action"]["enum"], permitted);
+        }
+        let delegated = tools_for_env(
+            Some("delegated_manager"),
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(
+            names(&delegated),
+            vec!["whoami", "chat_lookup", "manager_submit"]
+        );
+        let off = tools_for_env(
+            Some("delegated_manager"),
+            true,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(names(&off), vec!["whoami"]);
 
         let legacy_sec = tools_for_env(Some("secretary"), true, true, true, false, false, false);
         assert_eq!(

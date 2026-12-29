@@ -293,6 +293,19 @@ impl ControlPlaneHandle {
         if scope.context["order_report"].is_object() && req["op"] != "whoami" {
             return Some(denied());
         }
+        if scope.role == ServiceRole::Manager
+            && scope.context["manager_queue"].is_object()
+            && req["op"] != "whoami"
+        {
+            let reply = self
+                .delegated_manager_tool(agent, &scope.context["manager_queue"], req)
+                .await;
+            return Some(if self.services.live(token) {
+                reply.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}))
+            } else {
+                denied()
+            });
+        }
         if let Some(key) = scope.context["personal_turn"]
             .as_str()
             .filter(|_| req["op"] != "whoami")
@@ -303,7 +316,17 @@ impl ControlPlaneHandle {
                 && (scope.role == ServiceRole::Secretary
                     || (scope.role == ServiceRole::Personal
                         && scope.context["dispatch_role"].is_string()
-                        && matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))))
+                        && if let Some(role) =
+                            crate::store::manager_tools::manager_role(&scope.context)
+                        {
+                            crate::store::manager_tools::allows(
+                                role,
+                                req["op"].as_str().unwrap_or_default(),
+                                req["action"].as_str(),
+                            )
+                        } else {
+                            matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))
+                        }))
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
@@ -659,7 +682,9 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_PROJECT_ROLE".into(),
-                    if turn_key.is_string() && role == ServiceRole::Secretary {
+                    if let Some(role) = crate::store::manager_tools::manager_role(&context) {
+                        role
+                    } else if turn_key.is_string() && role == ServiceRole::Secretary {
                         "personal_secretary"
                     } else if turn_key.is_string()
                         && role == ServiceRole::Personal
@@ -702,6 +727,7 @@ impl ControlPlaneHandle {
         if let Some(obj) = wire_context.as_object_mut() {
             obj.remove("personal_attempt");
             obj.remove("manager_attempt");
+            obj.remove("manager_queue");
             obj.remove("workbench_dispatch");
             obj.remove("preserve_original_turn_seat");
         }
@@ -730,6 +756,7 @@ impl ControlPlaneHandle {
         let manager_review = context["reviewed_manager_request"].clone();
         let workbench = context["workbench_dispatch"].clone();
         let manager_attempt = context["manager_attempt"].clone();
+        let queued_manager = context["manager_queue"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
         {
@@ -835,6 +862,9 @@ impl ControlPlaneHandle {
                     .personal_event(json!({"request_id":personal}));
             }
             self.services.advance(&key)?;
+            if role == ServiceRole::Manager && queued_manager.is_object() {
+                self.manager_queue_call("send", &queued_manager).await?;
+            }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
             if !preserve_turn_seat && (opened.is_ok() || probe.is_some_and(|p| p.observed())) {
@@ -953,6 +983,9 @@ impl ControlPlaneHandle {
                 if workbench.is_object() {
                     self.secretary_store(json!({"action":"dispatch.live","ticket":workbench}))
                         .await?;
+                }
+                if queued_manager.is_object() {
+                    self.manager_queue_call("live", &queued_manager).await?;
                 }
                 if !manager_review.is_string() {
                     return Ok(());
