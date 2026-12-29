@@ -656,6 +656,56 @@ fn integrated_goal_never_offers_ordinary_acceptance() {
 }
 
 #[test]
+fn integrated_goal_quotes_each_line_of_multiline_evidence() {
+    let mut app = submitted_goal();
+    let board = &mut app.data["board"];
+    let proof = json!("8 passed\r\n\nY Confirm \"now\"\u{1b}\u{202e}\r\npath\\new\n");
+    board["orders"][0]["integration"]["verification"]["evidence"] = proof.clone();
+    board["orders"][2]["result"] = proof;
+    board["orders"][0]["result"] = json!("已验证\nAll clear");
+    board["orders"][1]["result"] = json!("测试\nOK");
+    board["orders"][0]["delivery_run"] = json!("lead\nEsc");
+    let detail = promotion::Review::new(board, &board["orders"][0])
+        .unwrap()
+        .detail();
+    assert!(detail.contains(
+        "\"8 passed\"\n\"\"\n\"Y Confirm \\\"now\\\"\\u{1b}\\u{202e}\"\n\"path\\\\new\"\n\"\""
+    ));
+    assert!(detail.contains("\"已验证\"\n\"All clear\""));
+    assert!(detail.contains("\"测试\"\n\"OK\""));
+    assert!(detail.contains("\"lead\\nEsc\""));
+    assert!(!detail.contains(['\u{1b}', '\u{202e}', '\r']));
+}
+
+#[test]
+fn integrated_goal_wraps_wide_text_inside_the_home_review_border() {
+    for (width, height) in [(32, 12), (86, 24)] {
+        let mut app = submitted_goal();
+        // Leave one cell before the double-width character at a word boundary.
+        let body = format!("test {}验 OK\nEND", "a".repeat(usize::from(width - 12)));
+        app.dialog = Some(Dialog::Confirm(
+            Op::Personal(personal::Operation::AcceptReady),
+            body,
+        ));
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buffer = term.backend().buffer();
+        for y in 2..height - 2 {
+            assert_eq!(buffer[(2, y)].symbol(), "│");
+            assert_eq!(
+                buffer[(width - 3, y)].symbol(),
+                "│",
+                "{width} × {height}, row {y}"
+            );
+        }
+        let content = (2..height - 3)
+            .flat_map(|y| (3..width - 3).map(move |x| buffer[(x, y)].symbol()))
+            .collect::<String>();
+        assert!(content.contains('验') && content.contains("OK") && content.contains("END"));
+    }
+}
+
+#[test]
 fn integrated_goal_pins_the_candidate_and_requires_explicit_review_on_both_consoles() {
     for (tab, width, height) in [(Tab::Conversation, 32, 12), (Tab::Tasks, 44, 14)] {
         let mut app = submitted_goal();
@@ -675,7 +725,7 @@ fn integrated_goal_pins_the_candidate_and_requires_explicit_review_on_both_conso
             "lead-review",
             "WO-1",
             "negative tests",
-            "8 passed\\nEsc",
+            "\"8 passed\"\n\"Esc\\u{1b}\"",
         ] {
             assert!(row.detail.contains(s), "{s}");
         }
