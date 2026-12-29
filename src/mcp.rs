@@ -704,7 +704,7 @@ fn tools_for_env(
             ));
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
                 if role != "delegated_manager" && matches!(protocol.as_str(), "2" | "2-bound") {
-                    use agent_channel::store::action::{create_schema, Entry};
+                    use agent_channel::store::action::{create_schema, goal_schema, Entry};
                     available.retain(|x| {
                         (role == "direct_manager"
                             && matches!(
@@ -719,7 +719,12 @@ fn tools_for_env(
                     if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
                         let bound = protocol == "2-bound";
                         goal["description"]=json!("Register independent work items using authenticated project references. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
-                        goal["inputSchema"] = create_schema(
+                        let schema = if role == "personal_secretary" {
+                            goal_schema
+                        } else {
+                            create_schema
+                        };
+                        goal["inputSchema"] = schema(
                             if bound {
                                 Entry::Bound("")
                             } else {

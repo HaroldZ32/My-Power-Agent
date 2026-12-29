@@ -3,6 +3,7 @@
 use super::*;
 pub(in crate::store::work) mod dependencies;
 pub(super) mod direct;
+mod existing;
 mod manager;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
@@ -124,18 +125,16 @@ pub(super) fn check_choice(db: &Connection, t: &Value, selected: &Value) -> Resu
     Ok(())
 }
 
-pub(in crate::store::work::personal) fn constraints(
+fn project_grant(
     db: &Connection,
     origin: &Value,
-    spec: &Create,
+    uid: &str,
+    reference: Option<&str>,
 ) -> Result<Value> {
-    let Some(uid) = &spec.project_ref else {
-        return conflict("missing_project_instance");
-    };
     let refs = snapshot(db, origin)?;
     let find = |arr: &Value| {
         arr.as_array()
-            .and_then(|a| a.iter().find(|r| r["project_ref"] == *uid))
+            .and_then(|a| a.iter().find(|r| r["project_ref"] == uid))
             .cloned()
             .ok_or_else(|| Error::Conflict("outside_appointment".into()))
     };
@@ -156,7 +155,7 @@ pub(in crate::store::work::personal) fn constraints(
     if !limits["leader"].is_string() || limits["appointment"].is_null() {
         return conflict("leader_not_appointed");
     }
-    if let Some(reference) = &spec.assignee_ref {
+    if let Some(reference) = reference {
         let selected = limits["candidates"]
             .as_array()
             .into_iter()
@@ -172,6 +171,22 @@ pub(in crate::store::work::personal) fn constraints(
         limits["resolved_assignee"] = selected;
     }
     limits.as_object_mut().unwrap().remove("candidates");
+    Ok(limits)
+}
+pub(in crate::store::work::personal) fn constraints(
+    db: &Connection,
+    origin: &Value,
+    spec: &Create,
+) -> Result<Value> {
+    let Some(uid) = &spec.project_ref else {
+        return conflict("missing_project_instance");
+    };
+    let mut limits = project_grant(db, origin, uid, spec.assignee_ref.as_deref())?;
+    let live = snapshot(db, origin)?
+        .as_array()
+        .and_then(|a| a.iter().find(|v| v["project_ref"] == *uid))
+        .cloned()
+        .ok_or_else(|| Error::Conflict("outside_appointment".into()))?;
     if spec.meeting_when == action::MeetingWhen::AfterWork
         || (spec.reserve_decision && spec.meeting_when != action::MeetingWhen::BeforeWork)
     {
@@ -489,6 +504,11 @@ fn register(
                     value["replay"]=json!(true);
                     return Ok(Err(value))
                 }
+                if let Some(mut value) = manager_queue::last_update(db, op)? {
+                    value["item"] = json!(item);
+                    value["replay"] = json!(true);
+                    return Ok(Err(value));
+                }
                 let mut value=db.query_row("SELECT result FROM chat_calls WHERE turn=? AND result->>'operation_id'=? ORDER BY seq LIMIT 1",
                     params![call.key(),op],|r|stored_json(r.get(0)?))?;
                 value["replay"]=json!(true);
@@ -576,7 +596,7 @@ pub(in crate::store::work) fn tool_tx(
         }
         return direct::propose(tx, &call, &origin);
     }
-    let specs = action::decode_create(args, entry(&t)?, t["dispatch_role"] == "leader")?;
+    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let call = Call {
         db: tx,
         turn: &t,
@@ -585,6 +605,10 @@ pub(in crate::store::work) fn tool_tx(
         id: mint_random_hex(16)?,
     };
     let source = source(tx, &origin)?;
+    let specs = match goal {
+        action::Goal::Create(items) => items,
+        action::Goal::Existing(spec) => return existing::propose(&call, &source, &spec),
+    };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;
     for spec in &specs {
@@ -663,7 +687,9 @@ pub(in crate::store::work) fn approve_tx(
     }
     current(tx, &parent)?;
     let op = field(&q, "operation_id")?;
-    let mut out = if q["manager_direct"] == true {
+    let mut out = if q["existing_goal"] == true {
+        existing::apply(tx, &parent, &q, req)?
+    } else if q["manager_direct"] == true {
         direct::approve(tx, &parent, &q)?
     } else {
         let spec: Create = decode(q["limits"]["create"].to_string())?;

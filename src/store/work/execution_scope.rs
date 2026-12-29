@@ -17,7 +17,12 @@ pub(super) struct Bound {
 }
 
 impl Bound {
-    fn load(spec: &Create, inbound: &[String], p: &ProjectRecord, b: &Board) -> Result<Self> {
+    pub(super) fn load(
+        spec: &Create,
+        inbound: &[String],
+        p: &ProjectRecord,
+        b: &Board,
+    ) -> Result<Self> {
         let any = [".".to_string()];
         let grant = spec.effective_scope(WriteLimits {
             inbound,
@@ -49,6 +54,10 @@ impl Bound {
             }
         }
         Ok(result)
+    }
+
+    pub(super) fn initial_blocker(&self) -> Option<&'static str> {
+        self.denied
     }
 
     fn check(&self, paths: &[String]) -> Result<()> {
@@ -134,7 +143,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
 
 pub(super) fn blocker(o: &Order) -> Option<&'static str> {
     let grant = o.dispatch_scope.as_ref()?;
-    grant.denied.or_else(|| {
+    grant.initial_blocker().or_else(|| {
         (!o.planning && grant.check(&o.write_paths).is_err())
             .then_some("outside_dispatch_write_scope")
     })

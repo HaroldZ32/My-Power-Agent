@@ -81,6 +81,10 @@ pub(super) fn create(
         parent: None,
         plan: None,
     })?;
+    // The source link is installed by item.complete below. Build the same
+    // scope as a later board load now so the initial receipt includes any
+    // missing implementation member or workspace baseline.
+    let bound = execution_scope::Bound::load(&spec, &inbound, &p, &board)?;
     let mode = match spec.dispatch {
         Dispatch::Execute => "execute",
         Dispatch::Register => "draft",
@@ -111,8 +115,10 @@ pub(super) fn create(
         return conflict("root_already_created");
     }
     let mut out = Store::work_tx(tx, project, "0", &input, None)?;
-    let board = Board::load(tx, &p)?;
-    let order = &board.orders[board.index(field(&out.value, "id")?)?];
+    let mut board = Board::load(tx, &p)?;
+    let index = board.index(field(&out.value, "id")?)?;
+    board.orders[index].dispatch_scope = Some(bound);
+    let order = &board.orders[index];
     out.value = json!({"operation_id":operation,"item":spec.item,"project":project,"project_ref":uid,
         "goal":order.id,"version":order.version,"state":order.state,"claimed":order.run.is_some(),
         "execution":board.dispatch.intent(order),"blocked":board.dispatch.reason(order),

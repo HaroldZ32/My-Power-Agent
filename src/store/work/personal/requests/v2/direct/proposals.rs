@@ -152,7 +152,9 @@ pub(in crate::store::work::personal::requests::v2) fn propose(
             call.record(&json!({"kind":kind}), replay)?,
         ));
     }
-    if root.is_some() {
+    if let Some(root) = root {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE body->>'call_turn'=? AND body->>'root_question_id'=? AND kind='question')",
+            params![call.key(),root],|r|r.get::<_,bool>(0))? {return conflict("resume_already_consumed");}
         item=tx.query_row("SELECT coalesce(max(item),0)+1 FROM dispatch_call_items WHERE source_id=? AND op_kind=?",params![source,kind],|r|r.get(0))?;
     }
     let effect = preview(tx, origin, kind, call.args)?;
@@ -172,7 +174,10 @@ pub(in crate::store::work::personal::requests::v2) fn propose(
         SELECT s.id,2,?1,?2,?3,c.id,?4 FROM dispatch_sources s JOIN chat_calls c ON c.session=s.session
         JOIN personal_turns t ON t.request_id=c.turn AND t.identity=s.audience
         WHERE s.id=?5 AND s.sealed=1 AND c.id=?6 AND c.tool=?1 AND s.request=?7 AND
-            ((c.turn=s.request AND ?4 IS NULL) OR (t.body->>'parent_turn'=s.request AND t.body->>'resume_id'=c.turn AND t.body->>'root_question_id'=?4))",
+            ((c.turn=s.request AND ?4 IS NULL) OR (t.body->>'parent_turn'=s.request AND t.body->>'resume_id'=c.turn AND t.body->>'root_question_id'=?4
+              AND EXISTS(SELECT 1 FROM chat_requests q JOIN chat_requests r ON r.id=q.body->>'root_question_id' AND r.turn=q.turn
+                  WHERE q.id=t.body->>'resume_decision_id' AND q.state='answered' AND r.id=?4 AND r.body->>'root_question_id'=r.id
+                  AND q.turn=s.request AND q.identity=s.audience AND q.session=s.session AND q.receipt->>'resume_id'=c.turn)))",
         params![kind,item,op,root,source,call.id,field(origin,"request_id")?])?!=1{return conflict("unbound_dispatch_item");}
     outcome.value["operation_id"] = json!(op);
     Ok(outcome)

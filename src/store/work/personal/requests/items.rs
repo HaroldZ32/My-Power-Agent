@@ -57,7 +57,9 @@ pub(super) fn ask(
         if call.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM dispatch_call_items m
             LEFT JOIN dispatch_items i ON i.evidence=m.operation_id
-            WHERE m.question_id=? OR (m.operation_id=? AND i.uid IS NOT NULL))",
+            WHERE (m.question_id=?1 AND m.operation_id IS NOT ?2)
+               OR (m.operation_id=?2 AND (i.uid IS NOT NULL OR EXISTS(
+                   SELECT 1 FROM chat_requests q WHERE q.kind='plan' AND q.body->>'operation_id'=?2))))",
             params![root, operation],
             |row| row.get::<_, bool>(0),
         )? {
