@@ -2397,6 +2397,7 @@ async fn watchdog_set_leader_race_preserves_promoted_is_leader() {
     let proj_after_sl = h.cp.set_leader("proj-sl-race", "2").await.unwrap();
     assert_eq!(proj_after_sl.leader_id.as_deref(), Some("2"));
 
+    let mut events = h.cp.subscribe_events();
     ctrl.behavior.lock().unwrap().resume_gate = None;
     let _ = release.send(true);
 
@@ -2414,31 +2415,49 @@ async fn watchdog_set_leader_race_preserves_promoted_is_leader() {
     assert!(h.hooks.registry().slot_state("2").unwrap().is_leader);
     assert!(h.cp.get_agent("2").await.unwrap().is_leader);
 
-    // A fresh session receives a fresh watchdog retry budget.
-    for _ in 1..=3 {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-        let target = loop {
-            if let Some(mh) = ctrl.latest_alive_host(HarnessKind::Agy, HostRole::Captain) {
-                break mh;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        };
+    // A mock can be alive before the watchdog has resumed its session.
+    // Crash the promoted captain and each confirmed replacement in turn.
+    let mut pid = promoted.pid().unwrap();
+    for crash in 1..=3 {
+        let target = ctrl
+            .latest_alive_host(HarnessKind::Agy, HostRole::Captain)
+            .expect("promoted captain must be running");
+        assert_eq!(target.pid(), Some(pid));
         target.simulate_crash(Some(137), Some("exhaust promoted leader"));
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
 
-    let d_deg = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d_deg {
-        if h.cp.get_agent("2").await.unwrap().lifecycle_status == "degraded" {
-            break;
+        let event = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev.project_name == "proj-sl-race"
+                    && ev.agent_id.as_deref() == Some("2")
+                    && ((ev.kind == "host_resumed" && ev.payload["role"] == "captain")
+                        || matches!(ev.kind.as_str(), "leader_degraded" | "agent_degraded"))
+                {
+                    break ev;
+                }
+            }
+        })
+        .await
+        .expect("watchdog did not finish recovering the promoted captain");
+
+        let agent = h.cp.get_agent("2").await.unwrap();
+        assert!(agent.is_leader);
+        if crash == 3 {
+            assert_eq!(event.kind, "leader_degraded");
+            assert_eq!(agent.lifecycle_status, "degraded");
+            assert_eq!(agent.recovery_attempts, 2);
+        } else {
+            assert_eq!(event.kind, "host_resumed");
+            assert_eq!(event.payload["attempt"], crash);
+            let resumed = h.hooks.registry().captain_host("2").unwrap();
+            let next_pid = resumed.pid().unwrap();
+            assert_ne!(next_pid, pid);
+            assert_eq!(event.payload["pid"], next_pid);
+            assert_eq!(agent.pid, Some(i64::from(next_pid)));
+            assert_eq!(agent.recovery_attempts, crash);
+            pid = next_pid;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert_eq!(
-        h.cp.get_agent("2").await.unwrap().lifecycle_status,
-        "degraded"
-    );
 
     let logs2 = h.hooks.read_agent_logs("2", 200).unwrap().join("\n");
     assert!(
