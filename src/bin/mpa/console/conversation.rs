@@ -2,6 +2,8 @@
 //! classic console. Keep the snapshot unchanged for the lifetime of a dialog.
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
+mod actions;
+pub(super) use actions::{ActionForm, Form};
 pub(super) mod cards;
 mod delivery;
 mod meetings;
@@ -23,7 +25,7 @@ pub(super) struct Room {
     pub(super) stream: Option<ProjectEventStream>,
     pub(super) sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
-    pub(super) action_card: Option<Value>,
+    reviewed_action: Option<(agent_channel::admin_client::ProjectAction, Value)>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
     review: Option<delivery::Review>,
@@ -37,7 +39,7 @@ impl Room {
         }
     }
     pub(super) fn forget_review(&mut self) {
-        self.action_card = None;
+        self.reviewed_action = None;
         self.review = None;
         self.meetings.proposal = None;
         self.targets = None;
@@ -139,7 +141,7 @@ impl Action {
             Jump(Section::Inbox) => tr("Questions, reports and proposals", "请示、报告和提案"),
             Jump(Section::Team) => tr("Team", "团队"),
             Jump(Section::Help) => tr("Get started", "入门与示例"),
-            Write => tr("Delegate or check progress", "交办或查询进度"),
+            Write => tr("Project draft", "项目草稿"),
             Private => tr("Local private note", "本机私聊"),
             Chat => tr("Leave a message", "只记录消息"),
             ModelChat => tr("Ask the configured model", "请配置的模型回答"),
@@ -180,8 +182,8 @@ impl Action {
         Some(match self {
             Meeting(m) => return m.prompt(),
             Write => tr(
-                "e.g. status app, or assign a goal in Chinese",
-                "例如「进度怎么样？」或「交办 补齐登录测试」",
+                "Draft only. /actions for project work",
+                "保留草稿。用 /actions 办理项目操作",
             ),
             Private => tr("Save only in local history", "只记入本机记录"),
             Chat | Follow => tr("Shared message · no model call", "共享消息，不调用模型"),
@@ -415,6 +417,9 @@ impl App {
             }
             req
         };
+        if project.is_some() && has(agent_channel::store::action::api::CAPABILITY) {
+            data["action_caps"] = caps.clone();
+        }
         if project.is_some() && has("secretary.cards.v1") {
             data["cards_supported"] = json!(true);
             let current = client.conversation(request("progress")).await?;
@@ -515,7 +520,7 @@ impl App {
             cursor,
             stream,
             retry,
-            action_card: None,
+            reviewed_action: None,
             sections: Vec::new(),
         };
         self.projects = projects;
@@ -598,9 +603,6 @@ impl App {
             Action::Host(role, _) | Action::Model(role) | Action::DefaultModel(role) => {
                 format!("{}\n{}  {value}", role_name(role), action.label())
             }
-            Action::Write if self.room.action_card.is_some() => {
-                cards::detail(self.room.action_card.as_ref().unwrap())
-            }
             Action::Write | Action::Chat | Action::Private | Action::Track | Action::ModelChat => {
                 format!("{}\n{value}", self.project)
             }
@@ -626,7 +628,7 @@ impl App {
         let mut req = match action {
             ReviewDelivery(_) => return self.delivery_preview(),
             DecideDelivery(approve) => return self.delivery_decision(approve),
-            Write => json!({"action":"send","text":value}),
+            Write => return Err("structured_action_required".into()),
             Private => json!({"action":"private","text":value}),
             Chat | ModelChat => json!({"action":"chat","text":value,"use_host":action.hosted()}),
             Follow | AskFollow => {
@@ -672,7 +674,7 @@ impl App {
             Revoke => json!({"action":"unpair","device_id":self.rows[self.selected].id}),
             _ => return Err("not a conversation request".into()),
         };
-        if (action.hosted() || action == Write) && self.room.status["version"].is_number() {
+        if action.hosted() && self.room.status["version"].is_number() {
             req["expected_policy_version"] = self.room.status["version"].clone();
         }
         let source = if matches!(
@@ -778,26 +780,7 @@ impl App {
                 self.update_service(client, action, &value).await?;
             }
             _ => {
-                let mut request = self.scoped_request(action, &value, dialogue)?;
-                if action == Write {
-                    if self.data["cards_supported"] != true {
-                        return Err("missing_action_review".into());
-                    }
-                    let card = self
-                        .room
-                        .action_card
-                        .as_ref()
-                        .ok_or("missing_action_review")?;
-                    if !card["review_id"].is_string()
-                        || card["text"] != value
-                        || card["request_id"] != request["request_id"]
-                        || card["instance"] != request["expected_instance"]
-                        || card["policy_version"] != request["expected_policy_version"]
-                    {
-                        return Err("action_review_changed".into());
-                    }
-                    request["review_id"] = card["review_id"].clone();
-                }
+                let request = self.scoped_request(action, &value, dialogue)?;
                 let response = if action.hosted() {
                     self.pointer.check_interrupt()?;
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
@@ -830,17 +813,7 @@ impl App {
                     })
                     .await?
                 } else {
-                    match client.conversation(request.clone()).await {
-                        Ok(v) => v,
-                        Err(e)
-                            if action == Write
-                                && self.room.action_card.is_some()
-                                && e.contains("action_review_changed") =>
-                        {
-                            return self.changed_review(client, request).await;
-                        }
-                        Err(e) => return Err(e),
-                    }
+                    client.conversation(request).await?
                 };
                 self.room.retry = None;
                 if dialogue {

@@ -237,43 +237,30 @@ def workbench(d):
     mobile = lab.api("conversation", action="pair", project="a", label="mobile",
                      permissions=["read", "create"])
     viewer = lab.api("conversation", action="pair", project="a", label="reader", permissions=["read"])
-    key = nonce()
-    base = dict(project="a", action="send", text="给 a 下单，修复导出功能", request_id=key)
+    caps = lab.api("conversation", action="capabilities", project="a")
+    base = dict(project="a", action="work.submit", requires="conversation.actions.v2", request_id=nonce(),
+                expected_instance=caps["instance"], expected_policy_version=caps["policy_version"],
+                operation=dict(kind="create", work_kind="read_only", outcome=nonce()))
     calls = d.trace.accepted
-    previous = len(lab.board()["orders"])
+    before = lab.board()
     lab.request("conversation", base, token=viewer["token"], code=403)
-    assert d.trace.accepted == calls and len(lab.board()["orders"]) == previous
-    local = lab.api("secretary", **base)
-    d.sent += 1
-    assert local["status"] == "done" and local["order_id"]
-    assert d.trace.accepted == calls + 1
-    assert lab.api("conversation", **base)["order_id"] == local["order_id"]
-    assert d.trace.accepted == calls + 1
+    local = lab.api("conversation", **base)
     remote = lab.request("conversation", base, token=mobile["token"])
+    d.sent += 2
+    for reply in (local, remote):
+        assert reply["status"] == "waiting" and reply["blocked"] == "manager_authorization_required"
+        assert "_dispatch_source" not in reply and "_manager" not in reply
+    assert local["operation_id"] != remote["operation_id"]
+    assert lab.api("conversation", **base) == local
+    assert lab.request("conversation", base, token=mobile["token"]) == remote
+    direct = dict(base, operation=dict(base["operation"], route="leader", dispatch="hold"), request_id=nonce())
+    lab.request("conversation", direct, token=mobile["token"], code=403)
+    assert lab.board() == before and d.trace.accepted == calls
+    issued = lab.api("conversation", **direct)
     d.sent += 1
-    assert remote["status"] == "done" and remote["order_id"] != local["order_id"]
-    assert d.trace.accepted == calls + 2
-    assert lab.request("conversation", base, token=mobile["token"])["order_id"] == remote["order_id"]
-    assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 2
-    assert "_dispatch_source" not in remote and "_manager" not in remote
-    for text in ("请不要给 a 下单。", '他说“请给 a 下单修复导出”，这是原话。',
-                 "只讨论一下 a 项目是否应该修复导出。"):
-        result = lab.api("conversation", **dict(base, text=text, request_id=nonce()))
-        d.sent += 1
-        assert result["status"] == "clarify"
-        assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 2
-    direct = lab.api("conversation", **dict(base, text="给 a 下单，直接交给项目负责人修复导出功能",
-                                             request_id=nonce()))
-    d.sent += 1
-    assert direct["status"] == "done" and direct["order_id"]
-    assert d.trace.accepted == calls + 2 and len(lab.board()["orders"]) == previous + 3
-    board = lab.board()
-    orders = board["orders"][previous:]
-    assert [o["id"] for o in orders] == [r["order_id"] for r in (local, remote, direct)]
-    if board.get("dispatch_protocol") == "order.dispatch.v1":
-        assert all(o["dispatch_intent"] == "execute" for o in orders)
-    elif "stopped" in board:
-        assert all(o["dispatch_intent"] == "queued" for o in orders)
+    assert issued["status"] == "done" and issued["execution"] == "hold"
+    assert lab.board()["orders"][-1]["id"] == issued["order_id"]
+    assert d.trace.accepted == calls
 
 
 def language(d):

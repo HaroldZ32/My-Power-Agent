@@ -545,7 +545,9 @@ fn snapshot_meeting_uses_short_scoped_turns_without_candidate_trees_or_project_t
     )
     .unwrap();
     let _daemon = p.start();
-    p.init("先开会，确认锁定时长");
+    p.setup("r1");
+    p.write(json!({"action":"revise","id":p.board()["orders"][0]["id"],"outcome":"r1","acceptance":"verified","meeting_first":true}));
+    p.write(json!({"action":"automatic","on":true}));
     let b = p.until(|b| {
         b["orders"][0]["meeting_waits"].is_array() || b["orders"][0]["state"] == "FAILED"
     });

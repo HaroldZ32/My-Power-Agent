@@ -1250,6 +1250,11 @@ impl Store {
                 "meeting_create" | "meeting_ready" | "meeting_summary" | "meeting_status"
                 | "meeting_summaries",
             ) => self.meeting(agent, req),
+            Some(
+                "requirement_meeting_capability"
+                | "requirement_meeting_get"
+                | "requirement_meeting_submit",
+            ) => self.requirement_meeting(agent, req),
             Some("project_plan" | "project_assign") => self.project_plan(agent, req),
             Some("project_info") => Ok((self.op_project_info(agent)?, None, Vec::new())),
             Some("project_peers") => Ok((self.op_project_peers(agent)?, None, Vec::new())),
@@ -3204,7 +3209,7 @@ impl Store {
                 )?;
                 let updated = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                work::Board::on_status(&tx, &updated)?;
+                let mut events = work::Board::on_status(&tx, &updated)?;
                 if let Some(ref req_id) = chat_request_id {
                     let step_val = json!({
                         "kind": "assignment",
@@ -3221,15 +3226,19 @@ impl Store {
                     work::personal::record_chat_plan_step(&tx, req_id, "assignment", &step_val)?;
                 }
                 tx.commit()?;
-                Ok(ControlOutcome {
-                    value: serde_json::to_value(&updated).unwrap_or(Value::Null),
-                    wake: None,
-                    events: vec![StoreEvent {
+                events.insert(
+                    0,
+                    StoreEvent {
                         project_name,
                         kind: "leader_changed".into(),
                         agent_id: Some(agent_id.clone()),
                         payload: json!({ "leader_id": agent_id }),
-                    }],
+                    },
+                );
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&updated).unwrap_or(Value::Null),
+                    wake: None,
+                    events,
                 })
             }
             ControlCommand::SetProjectStatus {
@@ -3360,7 +3369,7 @@ impl Store {
                 }
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                work::Board::on_status(&tx, &proj)?;
+                let mut events = work::Board::on_status(&tx, &proj)?;
                 if let Some(ref req_id) = chat_request_id {
                     let after_board = work::Board::load(&tx, &proj)?;
                     let action_name = match status.as_str() {
@@ -3381,15 +3390,19 @@ impl Store {
                     work::personal::record_project_plan_step(&tx, req_id, &step_val)?;
                 }
                 tx.commit()?;
-                Ok(ControlOutcome {
-                    value: serde_json::to_value(&proj).unwrap_or(Value::Null),
-                    wake: None,
-                    events: vec![StoreEvent {
+                events.insert(
+                    0,
+                    StoreEvent {
                         project_name,
                         kind: "project_status".into(),
                         agent_id: None,
                         payload: json!({ "status": status }),
-                    }],
+                    },
+                );
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&proj).unwrap_or(Value::Null),
+                    wake: None,
+                    events,
                 })
             }
             ControlCommand::DeleteProject {

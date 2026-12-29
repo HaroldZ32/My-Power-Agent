@@ -49,6 +49,7 @@ fn backfill(db: &Connection) -> Result<()> {
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(db, &p)?;
         enqueue(db, &knowledge::uid(db, &name)?, &p, &board)?;
+        meetings::resident::sync(db, &name, &board)?;
     }
     Ok(())
 }

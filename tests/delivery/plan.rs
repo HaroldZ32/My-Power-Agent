@@ -267,18 +267,11 @@ async fn devices_can_page_work_events_without_private_delivery_data() {
         .unwrap();
     // A progress query and later message replay also use the project board.
     let (ordinary, _) = cards::pair(&p, &d, "ordinary", json!(["read"])).await;
-    let result = ordinary
-        .conversation(json!({"action":"send","project":"snap",
-        "request_id":"probe","text":"进度怎么样？"}))
-        .await
-        .unwrap();
-    assert!(result["board"]["orders"][3].is_object());
+    let result = cards::progress(&p, &ordinary).await;
+    assert!(result["orders"][3].is_object());
     assert!(!result.to_string().contains(delivery));
-    let receipt = ordinary
-        .conversation(json!({"action":"receipt","project":"snap","request_id":"probe"}))
-        .await
-        .unwrap();
-    assert_eq!(receipt["board"], result["board"]);
+    assert!(!result.to_string().contains("private-owner"));
+    assert!(!result.to_string().contains("private-name"));
     assert!(!cards::messages(&ordinary)
         .await
         .to_string()

@@ -191,6 +191,14 @@ impl ControlPlaneHandle {
         if input.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
+        if matches!(
+            input["action"].as_str(),
+            Some("work.preview" | "work.submit")
+        ) {
+            // Preserve the closed envelope for mailbox validation. These
+            // requests cannot enter the hosted dialogue or advance loops.
+            return self.conversation_store(input, device.as_deref()).await;
+        }
         let project_read = input.as_object_mut().and_then(|v| v.remove("project_read"));
         let team_read = input.as_object_mut().and_then(|v| v.remove("team_read"));
         let policy = input
@@ -302,44 +310,37 @@ impl ControlPlaneHandle {
                     )
                     .await?;
             }
-        } else if matches!(op.as_str(), "send" | "confirm") && result["status"] == "running" {
-            if req["use_host"] == true {
-                let cp = self.clone();
-                result = tokio::spawn(async move { cp.hosted_delegation(req, result).await })
-                    .await
-                    .map_err(|_| invalid("secretary_turn_interrupted"))??;
-            } else {
-                let mut completed = std::collections::BTreeSet::new();
-                while result["status"] == "running" {
-                    if !completed.insert(
-                        result["next"]["id"]
-                            .as_str()
-                            .ok_or_else(|| invalid("invalid_secretary_step"))?
-                            .to_owned(),
-                    ) {
-                        result = self
-                            .secretary_wait(&result, "secretary_step_unchanged")
-                            .await?;
-                        break;
+        } else if op == "confirm" && result["status"] == "running" {
+            let mut completed = std::collections::BTreeSet::new();
+            while result["status"] == "running" {
+                if !completed.insert(
+                    result["next"]["id"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid_secretary_step"))?
+                        .to_owned(),
+                ) {
+                    result = self
+                        .secretary_wait(&result, "secretary_step_unchanged")
+                        .await?;
+                    break;
+                }
+                let next = self.advance_workbench(&result, None, scoped).await;
+                match next {
+                    Ok(after) => result = after,
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            "device_not_authorized" | "conversation_action_denied"
+                        ) =>
+                    {
+                        return Err(e)
                     }
-                    let next = self.advance_workbench(&result, None, scoped).await;
-                    match next {
-                        Ok(after) => result = after,
-                        Err(e)
-                            if matches!(
-                                e.code(),
-                                "device_not_authorized" | "conversation_action_denied"
-                            ) =>
-                        {
-                            return Err(e)
+                    Err(e) => {
+                        result = self.secretary_wait(&result, e.code()).await?;
+                        if matches!(e, ControlError::Conflict(_)) {
+                            return Err(e);
                         }
-                        Err(e) => {
-                            result = self.secretary_wait(&result, e.code()).await?;
-                            if matches!(e, ControlError::Conflict(_)) {
-                                return Err(e);
-                            }
-                            break;
-                        }
+                        break;
                     }
                 }
             }

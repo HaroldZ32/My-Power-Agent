@@ -110,7 +110,7 @@ fn only_actual_competing_demand_crosses_the_project_boundary() {
 }
 
 #[test]
-fn one_manager_review_survives_restart_and_only_explicit_availability_is_relayed() {
+fn one_manager_review_survives_restart_without_sending_or_reading_private_mail() {
     let f = Fixture::new();
     let mut s = conflict_fixture(&f);
     appointment(&mut s, 0, 1, true);
@@ -120,7 +120,21 @@ fn one_manager_review_survives_restart_and_only_explicit_availability_is_relayed
     let response = json!({"ticket":reserved["ticket"],"reply":{"choice":"wait","ask":true,
         "recipient":"0","operation":{"action":"cancel"},"text":"forged private message"}});
     let sent = internal(&mut s, model(&r, response.clone()));
-    assert_eq!(sent["contact"]["status"], "delivered");
+    assert_eq!(sent["contact"]["status"], "unknown");
+    let snapshot = view(&mut s);
+    let loads = snapshot["loads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|person| person["agent"] == "2")
+        .unwrap();
+    assert_eq!(loads["assignments"].as_array().unwrap().len(), 2);
+    for assignment in loads["assignments"].as_array().unwrap() {
+        assert_eq!(assignment["ready"], 1);
+        assert_eq!(assignment["claimed"], false);
+        assert_eq!(assignment["runtime"], "unknown");
+        assert_eq!(assignment["willingness"], "unknown");
+    }
     drop(s);
     let mut s = f.open();
     assert_eq!(reserve(&mut s, &r), sent);
@@ -132,24 +146,43 @@ fn one_manager_review_survives_restart_and_only_explicit_availability_is_relayed
         .unwrap()
         .0;
     let messages = list["items"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    let question = &messages[0];
-    assert_eq!(question["from"]["address"]["id"], "3");
-    assert!(!question["text"].as_str().unwrap().contains("forged"));
-    let reply = |s: &mut Store, key: &str, text: &str| {
-        s.execute(
-            "2",
-            &json!({"op":"direct","request":{"action":"send","request_id":key,
-           "text":text,"reply_to":question["message_id"],"to":[question["from"]["address"]]}}),
-        )
-        .unwrap();
-    };
-    reply(&mut s, "first", "do not forward");
+    assert!(messages.is_empty());
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
     assert_eq!(reserve(&mut s, &r), sent);
-    reply(&mut s, "second", "忙碌");
-    let receipt = reserve(&mut s, &r);
-    assert_eq!(receipt["contact"]["availability"], "busy");
-    assert!(!receipt.to_string().contains("do not forward"));
+    assert!(sent["contact"]["availability"].is_null());
+    // A private reply to an old message stays unread for the recipient.
+    let address = |s: &mut Store, id: &str| {
+        internal(
+            s,
+            W::Contacts {
+                request: json!({"id":id}),
+            },
+        )["contacts"][0]["address"]
+            .clone()
+    };
+    let manager = address(&mut s, "3");
+    let member = address(&mut s, "2");
+    let msg=s.execute("3",&json!({"op":"direct","request":{"action":"send","request_id":"legacy-q","to":[member],"text":mint_random_hex(12).unwrap()}})).unwrap().0;
+    let reference = msg["message_id"].as_str().unwrap();
+    f.db().execute("UPDATE manager_reviews SET body=json_set(body,'$.contact',json(?)) WHERE problem=?",params![
+        json!({"status":"delivered","message_id":reference,"thread_id":msg["thread_id"],"from":manager["identity"],"to":member["identity"]}).to_string(),r["problem"].as_str()]).unwrap();
+    let private = mint_random_hex(16).unwrap();
+    s.execute("2",&json!({"op":"direct","request":{"action":"send","request_id":"private-r","to":[manager],"reply_to":reference,"text":private}})).unwrap();
+    let historical = reserve(&mut s, &r);
+    assert_eq!(historical["contact"]["status"], "delivered");
+    assert!(!historical.to_string().contains(&private));
+    assert_eq!(
+        s.execute("3", &json!({"op":"direct","request":{"action":"inbox"}}))
+            .unwrap()
+            .0["pending"],
+        1
+    );
     assert_eq!(
         internal(&mut s, direct(json!({"action":"inbox","project":"a"})))["entries"],
         json!([])

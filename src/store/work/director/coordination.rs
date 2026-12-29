@@ -103,66 +103,6 @@ fn receipt(db: &Connection, problem: &str) -> Result<Value> {
         .unwrap_or(Value::Null))
 }
 
-pub(in crate::store::work) fn respond(
-    db: &Connection,
-    key: &str,
-    message: &Value,
-    delivery: &Value,
-) -> Result<bool> {
-    let found=db.query_row("SELECT problem,body FROM manager_reviews WHERE json_extract(body,'$.contact.message_id')=?",
-        [key],|row|Ok((row.get::<_,String>(0)?,stored_json(row.get(1)?)?))).optional()?;
-    let Some((problem, mut body)) = found else {
-        return Ok(false);
-    };
-    let m = appointment(db)?;
-    let contact = &body["contact"];
-    if body["epoch"] != m["epoch"]
-        || m["policy"]["contact"] != true
-        || contact["status"] != "delivered"
-        || contact["thread_id"] != delivery["thread_id"]
-        || contact["to"] != message["from"]["address"]["identity"]
-        || contact["from"] != message["to"][0]["address"]["identity"]
-        || !scan::snapshot(db, &m)?["conflicts"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["problem"] == problem))
-    {
-        return Ok(false);
-    }
-    // The question explains the only two facts that can be relayed. Other
-    // replies stay private and unread in the Manager's own inbox.
-    let availability = match field(message, "text")?.trim() {
-        "空闲" | "available" => "available",
-        "忙碌" | "busy" => "busy",
-        _ => return Ok(false),
-    };
-    body["contact"]["status"] = json!("answered");
-    body["contact"]["availability"] = json!(availability);
-    body["contact"]["reply_ms"] = delivery["created_ms"].clone();
-    save(db, &problem, &body)?;
-    Ok(true)
-}
-
-fn contact(
-    db: &Connection,
-    capacity: i64,
-    m: &Value,
-    conflict: &Value,
-    body: &mut Value,
-) -> Result<ControlOutcome> {
-    let me = address::person(db, field(m, "agent")?)?;
-    let other = address::person(db, field(conflict, "agent")?)?;
-    if conflict["identity"] != other.address.identity {
-        return conflict_error();
-    }
-    let question = json!({"action":"send","request_id":mint_random_hex(16)?,"to":[other.address],
-        "text":"总经理正在核对你的并行排期。你现在能接下一项工作吗？回复「空闲」或「忙碌」会把这项状态转达给 0 号。无需提供项目或私信内容。"});
-    let result = direct::exchange(db, &me, capacity, &question)?;
-    body["contact"] = result.value.clone();
-    body["contact"]["from"] = json!(me.address.identity);
-    body["contact"]["to"] = json!(other.address.identity);
-    Ok(result)
-}
-
 fn conflict_error<T>() -> Result<T> {
     conflict("coordination_changed")
 }
@@ -195,7 +135,6 @@ pub(super) fn handle(
     m: &Value,
     r: &Value,
     generated: Option<&Value>,
-    capacity: i64,
 ) -> Result<ControlOutcome> {
     if matches!(
         r["action"].as_str(),
@@ -285,14 +224,11 @@ pub(super) fn handle(
     {
         json!({"status":"unavailable","reason":"invalid_choice","next":"user_or_leader"})
     } else {
-        if reply["ask"] == true && m["policy"]["contact"] == true && m["policy"]["level"] != 0 {
-            match contact(tx, capacity, m, row, &mut body) {
-                Ok(sent) => outcome = sent,
-                Err(Error::Conflict(code)) if code == "direct_mailbox_full" => {
-                    body["contact"] = json!({"status":"mailbox_full"})
-                }
-                Err(e) => return Err(e),
-            }
+        // Older providers could request a private check. They have not
+        // confirmed the facts, so keep any suggested move for human review.
+        // No private message, automatic response or inferred consent.
+        if reply["ask"] == true && m["policy"]["level"] != 0 {
+            body["contact"] = json!({"status":"unknown"});
         }
         if choice == Some("move") && m["policy"]["level"] != 0 {
             actions::recommend(tx, m, row, gen, &mut body, &mut outcome)?

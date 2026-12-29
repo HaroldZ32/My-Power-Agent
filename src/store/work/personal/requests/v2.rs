@@ -130,7 +130,7 @@ fn project_grant(
     origin: &Value,
     uid: &str,
     reference: Option<&str>,
-) -> Result<Value> {
+) -> Result<(Value, Value)> {
     let refs = snapshot(db, origin)?;
     let find = |arr: &Value| {
         arr.as_array()
@@ -171,7 +171,7 @@ fn project_grant(
         limits["resolved_assignee"] = selected;
     }
     limits.as_object_mut().unwrap().remove("candidates");
-    Ok(limits)
+    Ok((limits, live))
 }
 pub(in crate::store::work::personal) fn constraints(
     db: &Connection,
@@ -181,17 +181,7 @@ pub(in crate::store::work::personal) fn constraints(
     let Some(uid) = &spec.project_ref else {
         return conflict("missing_project_instance");
     };
-    let mut limits = project_grant(db, origin, uid, spec.assignee_ref.as_deref())?;
-    let live = snapshot(db, origin)?
-        .as_array()
-        .and_then(|a| a.iter().find(|v| v["project_ref"] == *uid))
-        .cloned()
-        .ok_or_else(|| Error::Conflict("outside_appointment".into()))?;
-    if spec.meeting_when == action::MeetingWhen::AfterWork
-        || (spec.reserve_decision && spec.meeting_when != action::MeetingWhen::BeforeWork)
-    {
-        return conflict("meeting_timing_unavailable");
-    }
+    let (mut limits, live) = project_grant(db, origin, uid, spec.assignee_ref.as_deref())?;
     let inbound: Vec<String> = decode(limits["inbound"].to_string())?;
     let current: Vec<String> = decode(live["inbound"].to_string())?;
     spec.effective_scope(WriteLimits {
