@@ -1225,6 +1225,29 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         turn["history"] = json!(history);
         turn["recent_references"] = json!({});
     }
+    if turn["dispatch_protocol"] == 2 {
+        // The assignment ceiling remains immutable. Restrict the directory
+        // exported to a new host to still-current appointments at launch.
+        let live = requests::v2::snapshot(db, &turn)?;
+        if let Some(captured) = turn["project_refs"].as_array_mut() {
+            captured.retain(|r| {
+                live.as_array().is_some_and(|refs| {
+                    refs.iter().any(|cur| {
+                        [
+                            "project",
+                            "project_ref",
+                            "manager_version",
+                            "manager_epoch",
+                            "leader",
+                            "appointment",
+                        ]
+                        .iter()
+                        .all(|field| cur[*field] == r[*field])
+                    })
+                })
+            });
+        }
+    }
     let (turn_evidence, checked_scopes) = requests::turn_evidence(db, &turn)?;
     turn["turn_evidence"] = json!(turn_evidence);
     turn["checked_scopes"] = json!(checked_scopes);

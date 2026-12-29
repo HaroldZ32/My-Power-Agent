@@ -451,3 +451,23 @@ fn dispatch_v2_approved_dependency_accepts_only_later_authenticated_disclosures(
         assert_eq!(count(&s.db, "order_dispatch"), if replace { 3 } else { 4 });
     }
 }
+
+#[test]
+fn dispatch_v2_resume_hides_an_instance_revoked_while_queued() {
+    let (mut s, t, spec) = setup();
+    let q = ask(&mut s, &t);
+    let next=s.secretary(&json!({"action":"personal.decide","decision":"answer","id":q["request"],"revision":q["revision"],"choices":[1]})).unwrap().value;
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":"R"})).unwrap();
+    let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+    s.secretary(&json!({"action":"access","version":v,"project":"delta","instance":spec["project_ref"],"enabled":false})).unwrap();
+    recover(&s.db).unwrap();
+    let resumed = launch(&s.db, field(&next, "resume_id").unwrap()).unwrap();
+    assert_eq!(resumed["project_refs"], json!([]));
+    assert_eq!(
+        receipt(&s.db, "p-root").unwrap()["project_refs"],
+        t["project_refs"]
+    );
+    let result = s.secretary(&tool(&resumed, &spec)).unwrap().value;
+    assert_eq!(result["state"], "denied");
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+}

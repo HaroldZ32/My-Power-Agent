@@ -548,6 +548,8 @@ impl ControlPlaneHandle {
             }
             if turn["prior_failure"].is_object() {
                 input["prior_failure"] = context::failure(&turn["prior_failure"]);
+            }
+            if turn["dispatch_protocol"] != 2 && turn["prior_failure"].is_object() {
                 input["follow_up_guidance"] = json!(
                     "Interpret the current message in context, in the user's language. The prior consultation ended before project work. Explain questions about the failure from the receipt and read tools only. A previous task, suggestion, read permission or failure is not a new instruction. If the user requests action now, mark its purpose with after_failure on the relevant proposal. Change settings only when requested. Ask only if the user's intended action remains unclear."
                 );
@@ -558,20 +560,32 @@ impl ControlPlaneHandle {
         }
         if !secretary && turn["dispatch_role"].is_string() {
             input["dispatch_role"] = turn["dispatch_role"].clone();
-            input["instructions"] = json!(format!("{} {}", prompts::DIRECT, prompts::DISPATCH));
+            if turn["dispatch_protocol"] == 2 {
+                input["instructions"] = json!(prompts::DIRECT);
+            } else {
+                input["instructions"] = json!(format!("{} {}", prompts::DIRECT, prompts::DISPATCH));
+            }
         } else if !secretary && turn["manager"] == true {
             input["instructions"]=json!("Answer in the user's language. You have no current project dispatch authority in this office. Explain this boundary on assignment requests. Never claim to have dispatched work.");
         }
         if turn["dispatch_protocol"] == 2 {
             input["dispatch_protocol"] = json!(2);
+            let can_read = !secretary || turn["business_reads"] == true;
             let refs = turn["project_refs"]
                 .as_array()
                 .into_iter()
                 .flatten()
+                .filter(|_| can_read)
+                .take(64)
                 .map(|r| json!({"name":r["project"],"project_ref":r["project_ref"]}))
                 .collect::<Vec<_>>();
             input["project_refs"] = json!(refs);
-            input["project_set_ref"] = turn["project_set_ref"].clone();
+            if can_read {
+                input["project_set_ref"] = turn["project_set_ref"].clone();
+                input["project_list_truncated"] = json!(turn["project_refs"]
+                    .as_array()
+                    .is_some_and(|a| a.len() > 64));
+            }
             input["planning_guidance"]=json!("Use the authenticated project references. Preserve each independent item's number across retries. A resumed answer may resolve only its question and uses no item number. Treat review and manager reservations as pending. Only a receipt containing a goal establishes creation.");
             if turn["resume_id"].is_string() {
                 input["answer_to"] = turn["root_question_id"].clone();
