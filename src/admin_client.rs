@@ -41,6 +41,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,9 +118,65 @@ enum Transport {
 pub struct AdminClient {
     transport: Transport,
     concurrent_probes: Arc<AtomicBool>,
+    service_wait: Option<watch::Sender<bool>>,
+}
+
+// An interrupted request can be dropped mid-await. Resume the client's
+// local action timer on every exit, including cancellation.
+struct ServiceWait(watch::Sender<bool>);
+
+impl Drop for ServiceWait {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+fn service_request(path: &str, req: &Value) -> bool {
+    let action = req["action"].as_str();
+    match path {
+        "/api/v1/director" => matches!(
+            action,
+            Some("ask" | "advise" | "refresh" | "coordination.review")
+        ),
+        "/api/v1/conversation" | "/api/v1/secretary" => {
+            req["use_host"] == true && matches!(action, Some("chat" | "send" | "follow_up"))
+                || path == "/api/v1/secretary"
+                    && match action {
+                        Some("draft") => req["step"] == "interpret",
+                        Some("staffing") => {
+                            req["step"] == "apply" && req["plan"]["kind"] == "advice"
+                        }
+                        Some("confirm") => req["approve"] == true,
+                        _ => false,
+                    }
+        }
+        _ => false,
+    }
+}
+
+fn service_probe(path: &str, req: &Value, http: bool) -> (Method, &'static str, Option<Value>) {
+    // A paired device cannot access admin health. Use its existing read
+    // permission on the same project without including text or a new key.
+    let (route, action) = match (http && req["project"].is_string(), path) {
+        (true, "/api/v1/director") => ("/api/v1/director", "inbox"),
+        (true, "/api/v1/conversation") => ("/api/v1/conversation", "capabilities"),
+        _ => return (Method::GET, "/api/v1/health", None),
+    };
+    let mut probe = json!({"action":action,"project":req["project"]});
+    if req["expected_instance"].is_string() {
+        probe["expected_instance"] = req["expected_instance"].clone();
+    }
+    (Method::POST, route, Some(probe))
 }
 
 impl AdminClient {
+    /// Observe a single foreground operation, including model calls
+    /// made conditionally after its local preview.
+    pub fn watch_service_wait(mut self, sender: watch::Sender<bool>) -> Self {
+        self.service_wait = Some(sender);
+        self
+    }
+
     pub fn connect_http(
         base_url: impl Into<String>,
         token: Option<String>,
@@ -131,7 +188,7 @@ impl AdminClient {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|err| err.to_string())?;
         let stream_client = reqwest::Client::builder()
@@ -140,6 +197,7 @@ impl AdminClient {
             .map_err(|err| err.to_string())?;
         Ok(Self {
             concurrent_probes: Default::default(),
+            service_wait: None,
             transport: Transport::Http {
                 base_url,
                 token: token.filter(|t| !t.trim().is_empty()),
@@ -152,6 +210,7 @@ impl AdminClient {
     pub fn connect_unix(socket_path: PathBuf) -> Self {
         Self {
             concurrent_probes: Default::default(),
+            service_wait: None,
             transport: Transport::Unix { socket_path },
         }
     }
@@ -320,6 +379,7 @@ impl AdminClient {
         let router = build_router(memory, "standalone", None);
         Ok(Self {
             concurrent_probes: Default::default(),
+            service_wait: None,
             transport: Transport::Standalone {
                 router,
                 _storage: std::sync::Arc::new(storage),
@@ -344,6 +404,46 @@ impl AdminClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        let Some(req) = body.as_ref().filter(|req| service_request(path, req)) else {
+            return self.send_json(method, path, body, false).await;
+        };
+        let probe = service_probe(path, req, matches!(self.transport, Transport::Http { .. }));
+        let _waiting = self.service_wait.clone().map(|tx| {
+            tx.send_replace(true);
+            ServiceWait(tx)
+        });
+        // The daemon alone owns progress, authority and stall detection.
+        // Probe only the original endpoint, never launch it or retry a POST
+        // that may already have reached the provider.
+        let disconnected = async {
+            loop {
+                tokio::time::sleep(crate::secretary::PROBE_AFTER).await;
+                for attempt in 0..2 {
+                    let check = self.send_json(probe.0.clone(), probe.1, probe.2.clone(), false);
+                    let reply = tokio::time::timeout(Duration::from_secs(3), check).await;
+                    if matches!(reply, Ok(Ok(ref health)) if health["ok"] == true) {
+                        break;
+                    }
+                    if attempt == 1 {
+                        return Err("service_unreachable_check_receipt".into());
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = self.send_json(method, path, body, true) => result,
+            error = disconnected => error,
+        }
+    }
+
+    async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        service: bool,
+    ) -> Result<Value, String> {
         match &self.transport {
             Transport::Http {
                 base_url,
@@ -355,11 +455,12 @@ impl AdminClient {
                 let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut builder = client.request(req_method, &url);
-                if matches!(path, "/api/v1/director" | "/api/v1/conversation") {
-                    builder = builder.timeout(Duration::from_secs(150));
-                } else if path == "/api/v1/config/test" {
-                    // Do not let reqwest's general 60s limit pre-empt a legacy batch.
-                    builder = builder.timeout(Self::LEGACY_TEST_BUDGET);
+                if !service {
+                    builder = builder.timeout(match path {
+                        "/api/v1/director" | "/api/v1/conversation" => Duration::from_secs(150),
+                        "/api/v1/config/test" => Self::LEGACY_TEST_BUDGET,
+                        _ => Duration::from_secs(60),
+                    });
                 }
                 if let Some(tok) = token {
                     builder = builder.bearer_auth(tok);
@@ -389,9 +490,15 @@ impl AdminClient {
                 Ok(parsed)
             }
             Transport::Unix { socket_path } => {
-                let stream = UnixStream::connect(socket_path)
-                    .await
-                    .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
+                let connect = UnixStream::connect(socket_path);
+                let stream = if service {
+                    tokio::time::timeout(Duration::from_secs(10), connect)
+                        .await
+                        .map_err(|_| "timed out connecting to service".to_owned())?
+                } else {
+                    connect.await
+                }
+                .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
                 Self::request_unix(stream, method, path, body).await
             }
             Transport::Standalone { router, .. } => {
@@ -1721,6 +1828,122 @@ fn url_encode(raw: &str) -> String {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn only_model_requests_suspend_the_console_timer() {
+        let path = "/api/v1/secretary";
+        for step in [
+            "interrupt",
+            "recover_interpretation",
+            "receipt",
+            "current",
+            "edit",
+        ] {
+            assert!(!service_request(
+                path,
+                &json!({"action":"draft","step":step})
+            ));
+        }
+        assert!(service_request(
+            path,
+            &json!({"action":"draft","step":"interpret"})
+        ));
+        for (kind, expected) in [("team", false), ("advice", true)] {
+            assert_eq!(
+                service_request(
+                    path,
+                    &json!({"action":"staffing","step":"apply","plan":{"kind":kind}})
+                ),
+                expected
+            );
+        }
+        assert!(!service_request(
+            "/api/v1/conversation",
+            &json!({"action":"chat"})
+        ));
+        assert!(!service_request(
+            "/api/v1/director",
+            &json!({"action":"inbox"})
+        ));
+    }
+
+    #[tokio::test]
+    async fn paired_http_checks_the_same_project_without_resending_the_turn() {
+        use axum::{routing::post, Json};
+        use tokio::sync::{mpsc, Notify};
+        use tokio::time::{advance, pause, resume, timeout};
+        for (path, action, read, reachable) in [
+            ("/api/v1/conversation", "chat", "capabilities", true),
+            ("/api/v1/director", "ask", "inbox", true),
+            ("/api/v1/conversation", "follow_up", "capabilities", false),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let release = Arc::new(Notify::new());
+            let gate = release.clone();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let router = Router::new().route(
+                path,
+                post(move |headers: http::HeaderMap, Json(req): Json<Value>| {
+                    assert_eq!(headers["authorization"], "Bearer loopback-device");
+                    let gate = gate.clone();
+                    tx.send(req.clone()).unwrap();
+                    async move {
+                        if req["action"] == action {
+                            gate.notified().await;
+                        }
+                        Json(json!({"ok":reachable}))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let (active, waiting) = watch::channel(false);
+            let client = AdminClient::connect_http(url, Some("loopback-device".into()))
+                .unwrap()
+                .watch_service_wait(active);
+            let mut req = json!({"project":"demo","expected_instance":"original",
+                    "action":action,"request_id":"once","text":"hello"});
+            if action != "ask" {
+                req["use_host"] = json!(true);
+            }
+            let task =
+                tokio::spawn(
+                    async move { client.request_json(Method::POST, path, Some(req)).await },
+                );
+            let limit = Duration::from_secs(3);
+            assert_eq!(
+                timeout(limit, rx.recv()).await.unwrap().unwrap()["request_id"],
+                "once"
+            );
+            assert!(*waiting.borrow());
+            pause();
+            advance(crate::secretary::PROBE_AFTER).await;
+            resume();
+            let probe = json!({"project":"demo","expected_instance":"original","action":read});
+            assert_eq!(timeout(limit, rx.recv()).await.unwrap().unwrap(), probe);
+            if reachable {
+                pause();
+                advance(Duration::from_secs(40)).await;
+                resume();
+                release.notify_one();
+                assert_eq!(
+                    timeout(limit, task).await.unwrap().unwrap().unwrap()["ok"],
+                    true
+                );
+            } else {
+                assert_eq!(timeout(limit, rx.recv()).await.unwrap().unwrap(), probe);
+                assert_eq!(
+                    timeout(limit, task).await.unwrap().unwrap().unwrap_err(),
+                    "service_unreachable_check_receipt"
+                );
+                release.notify_one();
+            }
+            assert!(!*waiting.borrow());
+            assert!(rx.try_recv().is_err());
+            server.abort();
+        }
+    }
+
     #[test]
     fn probe_deadline_tracks_capability_across_reloads_and_clones() {
         let client = AdminClient::connect_unix("unused".into());

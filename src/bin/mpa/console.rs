@@ -36,6 +36,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::time::Duration;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -871,11 +872,14 @@ impl App {
         op: Op,
         value: String,
         terminal: &mut ConsoleTerminal,
+        service: watch::Sender<bool>,
     ) -> Result<()> {
         if matches!(op, Op::Coordination | Op::Coordinate | Op::Conflict(_)) {
-            return self
-                .coordination_action(&options()?.connect_client().await?, op, &value)
-                .await;
+            let client = options()?
+                .connect_client()
+                .await?
+                .watch_service_wait(service);
+            return self.coordination_action(&client, op, &value).await;
         }
         if matches!(op, Op::Briefing | Op::BriefingPick(_) | Op::BriefingApply) {
             return self
@@ -896,7 +900,10 @@ impl App {
             }
             return Ok(());
         }
-        let client = options()?.connect_client().await?;
+        let client = options()?
+            .connect_client()
+            .await?
+            .watch_service_wait(service);
         let name = self.project.clone();
         let id = self
             .rows
@@ -1179,6 +1186,42 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
 
 type ConsoleTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
+async fn wait_for_action(
+    action: impl std::future::Future<Output = Result<()>>,
+    local_limit: Duration,
+    mut service: watch::Receiver<bool>,
+    mut interrupt: watch::Receiver<bool>,
+) -> Result<()> {
+    // Local setup and refresh are bounded separately from a monitored
+    // service turn. Esc still bounds cleanup even if the socket goes quiet.
+    let local_timeout = async {
+        loop {
+            if *service.borrow_and_update() {
+                if service.changed().await.is_err() {
+                    return;
+                }
+            } else if !matches!(
+                tokio::time::timeout(local_limit, service.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    };
+    let cancelling = async {
+        let _ = interrupt.changed().await;
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    };
+    tokio::select! {
+        biased;
+        result = action => result,
+        _ = cancelling => Err(tr("Interrupt unconfirmed. Check the original receipt.",
+            "中断尚未确认，请核对原回执。").into()),
+        _ = local_timeout => Err(tr("Timed out. Refresh before retrying.",
+            "请求超时，请刷新后核对结果。").into()),
+    }
+}
+
 async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
@@ -1334,9 +1377,13 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
-                let result = tokio::time::timeout(
+                let (service, waiting) = watch::channel(false);
+                let cancel = interrupt.subscribe();
+                let result = wait_for_action(
+                    app.execute(op, value, &mut terminal, service.clone()),
                     Duration::from_secs(if long { 150 } else { 30 }),
-                    app.execute(op, value, &mut terminal),
+                    waiting,
+                    cancel,
                 );
                 tokio::pin!(result);
                 loop {
@@ -1383,15 +1430,18 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 }
             }
             app.composer.live.clear();
-            if let Err(e) = result.unwrap_or_else(|_| {
-                Err(tr(
-                    "Timed out. Refresh before retrying.",
-                    "请求超时，请刷新后核对结果。",
-                )
-                .into())
-            }) {
+            if let Err(e) = result {
+                if model {
+                    app.clear_dialogue();
+                }
                 app.composer.locating = false;
-                let e = if e.contains("review_required_after_upgrade") {
+                let e = if e == "service_unreachable_check_receipt" {
+                    tr(
+                        "The service is unreachable. Check the original receipt before retrying.",
+                        "暂时连不上服务，请先核对原回执。",
+                    )
+                    .to_owned()
+                } else if e.contains("review_required_after_upgrade") {
                     tr(
                         "Review the original receipt and submit a new request if needed.",
                         "请核对升级前的原始回执。如需继续，请重新提出请求。",
@@ -1476,6 +1526,39 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_service_turn_can_outlive_the_local_action_deadline() {
+        use tokio::time::{sleep, Instant};
+        let local = Duration::from_secs(30);
+        let work = Duration::from_secs(3601);
+        let (active, service) = watch::channel(false);
+        let (stop, cancel) = watch::channel(false);
+        let action = async {
+            active.send_replace(true);
+            sleep(work).await;
+            active.send_replace(false);
+            // A stalled refresh after an otherwise healthy turn is still bounded.
+            std::future::pending().await
+        };
+        let start = Instant::now();
+        assert!(wait_for_action(action, local, service, cancel)
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), work + local);
+
+        active.send_replace(true);
+        let start = Instant::now();
+        let cancel = stop.subscribe();
+        let action = async {
+            stop.send_replace(true);
+            std::future::pending().await
+        };
+        assert!(wait_for_action(action, local, active.subscribe(), cancel)
+            .await
+            .is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
     }
 
     fn project() -> App {

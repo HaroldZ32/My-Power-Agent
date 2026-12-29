@@ -12,13 +12,13 @@ from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
-def slow_reply(lab, api, raw, before, scope):
-    """Allow the service to reach its real timeout without any paid provider."""
+def slow_reply(lab, api, raw, before, scope, *, stall):
+    """Cross the former UI cutoff with one real Pi turn on loopback."""
     seen, release = threading.Event(), threading.Event()
 
     def hold(_server, _request, _result):
         seen.set()
-        release.wait(165)
+        release.wait(360)
         return dict(action="add", count=1)
 
     # The intentionally late response can reach the socket after Pi closes it.
@@ -37,24 +37,54 @@ def slow_reply(lab, api, raw, before, scope):
             tty.type(raw)
             tty.keys("Enter")
             tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
-            tty.keys("Down", "Enter")
-            tty.wait("只可拟办", also=("仅本次。", "Y 确认"))
+            if stall:
+                tty.keys("Down", "Down", "Enter")
+                tty.wait("只可拟办", also=("/local", "Y 确认"))
+            else:
+                tty.keys("Down", "Enter")
+                tty.wait("只可拟办", also=("仅本次。", "Y 确认"))
+            checked = api.checked
             start = time.monotonic()
             tty.keys("Y")
             assert seen.wait(20), api.error
-            calls = api.calls
-            assert api.checked and not api.error
-            tty.wait("结果未知", timeout=150)
+            calls = api.calls, api.posts
+            assert api.checked == checked + 1 and not api.error
+            # The service probes at 120s. A healthy single request must
+            # still own this turn past the original 150s console deadline.
+            time.sleep(155)
+            tty.wait("正在生成", also=("Esc 中断",), absent=("请求超时", "结果未知"))
+            assert (api.calls, api.posts) == calls
+            assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
+            if not stall:
+                release.set()
+                tty.wait("Ctrl+Y 核对", timeout=35)
+                current = lab.api("secretary", **scope, step="current")
+                assert current["origin"] == "interpreted" and current["preview"]["added"] == ["6782"]
+                tty.say("取消")
+                lab.until(lambda: lab.api("secretary", **scope, step="current"),
+                          lambda d: d["status"] == "cancelled")
+                assert lab.board()["seats"] == before["seats"]
+                assert lab.board()["orders"] == before["orders"]
+                assert (api.calls, api.posts) == calls and not api.error
+                print(f"Slow reply after {time.monotonic() - start:.1f}s · one proposal, no resend")
+                return
+            # No progress even after a second probe. The service owns the
+            # five-minute stall window, including cancellation and cleanup.
+            time.sleep(130)
+            tty.wait("结果未知", timeout=60, also=("服务已接收", "不会自动重发"))
             elapsed = time.monotonic() - start
-            assert 110 <= elapsed <= 150, elapsed
+            assert 295 <= elapsed <= 345, elapsed
             for _ in range(2):
                 tty.keys("Escape")
                 tty.wait(raw, absent=("结果未知", "不会自动重发"))
                 tty.keys("Enter")
                 tty.wait("不会自动重发")
-                assert api.calls == calls
+                assert (api.calls, api.posts) == calls
             tty.keys("Escape")
             tty.wait(raw, absent=("不会自动重发",))
+            tty.say("呀")
+            tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
+            assert (api.calls, api.posts) == calls and not api.error
             assert lab.board()["seats"] == before["seats"]
             assert lab.board()["orders"] == before["orders"]
             assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
@@ -63,7 +93,7 @@ def slow_reply(lab, api, raw, before, scope):
         release.set()
 
 
-def check(lab, stack, stall):
+def check(lab, stack, stall, slow):
     lab.env["TERM"] = "xterm-256color"
     api = lab.account(stack, "local", "unused", "pi")
     api.reply = json.dumps(dict(action="add", count=1))
@@ -173,15 +203,17 @@ def check(lab, stack, stall):
     with lab.serve():
         assert lab.api("secretary", **paid) == interrupted
         assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
-        if stall:
-            slow_reply(lab, api, raw, before, scope)
+        if stall or slow:
+            slow_reply(lab, api, raw, before, scope, stall=stall)
     print("Utterance-only opt-in, isolated Pi identity, cancellation and replay OK")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stall", action="store_true", help="Wait for the real 120-second turn timeout")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--slow", action="store_true", help="Complete a slow reply after the 150s UI cutoff")
+    timing.add_argument("--stall", action="store_true", help="Wait for the real 300s no-progress deadline")
     args = parser.parse_args()
     with contextlib.ExitStack() as active:
         tmp = active.enter_context(tempfile.TemporaryDirectory(prefix="intent-"))
-        check(Lab(Path(tmp)), active, args.stall)
+        check(Lab(Path(tmp)), active, args.stall, args.slow)

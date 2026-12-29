@@ -12,6 +12,16 @@ pub(super) struct Consent {
     unknown: Vec<Value>,
 }
 
+async fn interpretation_receipt(client: &AdminClient, request: &Value) -> Result<Value> {
+    let lookup = client.secretary(json!({
+        "action":"draft","step":"recover_interpretation","project":request["project"],
+        "request_id":request["request_id"],"expected_instance":request["expected_instance"]
+    }));
+    tokio::time::timeout(Duration::from_secs(5), lookup)
+        .await
+        .map_err(|_| "interpretation_receipt_timeout".to_owned())?
+}
+
 impl App {
     fn scope(&self) -> Value {
         json!({"instance":self.data["board"]["instance"],
@@ -24,6 +34,15 @@ impl App {
             .permitted
             .as_ref()
             .is_some_and(|key| *key == self.scope())
+    }
+
+    fn pending_interpretation(&self, raw: &str) -> Option<&Value> {
+        self.composer.consent.unknown.iter().find(|p| {
+            p["text"] == raw
+                && p["project"] == self.project
+                && p["expected_instance"].is_string()
+                && p["expected_instance"] == self.data["board"]["instance"]
+        })
     }
 
     pub(super) fn local_only(&mut self) {
@@ -60,22 +79,14 @@ impl App {
             request["draft_id"] = d["draft_id"].clone();
             request["revision"] = d["revision"].clone();
         }
-        if let Some(prior) = self
-            .composer
-            .consent
-            .unknown
-            .iter()
-            .find(|p| p["text"] == raw && p["expected_instance"] == request["expected_instance"])
-            .cloned()
-        {
-            let receipt = client
-                .secretary(
-                    json!({"action":"draft","step":"recover_interpretation","project":self.project,
-                "request_id":prior["request_id"],"expected_instance":request["expected_instance"]}),
-                )
-                .await?;
+        if let Some(prior) = self.pending_interpretation(raw).cloned() {
+            self.clear_dialogue();
+            let Ok(receipt) = interpretation_receipt(client, &prior).await else {
+                self.unknown_interpretation(&prior, false);
+                return Ok(());
+            };
             if receipt["status"] != "unreserved" {
-                return self.interpreted(client, prior, receipt).await;
+                return self.interpreted(client, prior, receipt).await.map(|_| ());
             }
             // Only the store can attest that no reservation exists and
             // permanently fence the old key. A transport error or an
@@ -140,36 +151,53 @@ impl App {
         )
     }
 
+    fn unknown_interpretation(&mut self, request: &Value, received: bool) {
+        self.composer.consent.permitted = None;
+        let state = if received {
+            tr("Request received.", "服务已接收。")
+        } else {
+            tr("Delivery unconfirmed.", "尚未确认送达。")
+        };
+        self.dialog=Some(Dialog::Notice(format!("{state} {}\n{}",
+            tr("Result unknown. No automatic retry. Enter checks the receipt. /staff works locally.",
+            "结果未知，不会自动重发。回车查回执，/staff 可在本机继续。"),text(&request["request_id"]))));
+    }
+
     async fn interpreted(
         &mut self,
         client: &AdminClient,
         request: Value,
         reply: Value,
-    ) -> Result<()> {
-        if request["expected_instance"] != reply["instance"]
+    ) -> Result<bool> {
+        if request["project"] != self.project
+            || request["expected_instance"] != reply["instance"]
             || reply["instance"] != self.data["board"]["instance"]
         {
             return Err("stale_project_instance".into());
         }
-        if reply["status"] == "unknown" {
-            self.composer.consent.permitted = None;
-            self.dialog=Some(Dialog::Notice(format!("{}\n{}",
-                tr("Result unknown. No automatic retry. Enter checks the receipt. /staff works locally.",
-                "结果未知，不会自动重发。回车查回执，/staff 可在本机继续。"),text(&request["request_id"]))));
-            return Ok(());
+        if (reply.get("request_id").is_some()
+            || matches!(text(&reply["status"]), "unreserved" | "unknown"))
+            && reply["request_id"] != request["request_id"]
+        {
+            return Err("invalid_interpretation_receipt".into());
         }
-        self.composer
-            .consent
-            .unknown
-            .retain(|p| p["request_id"] != request["request_id"]);
-        if reply["reason"] == "not_understood"
+        if reply["status"] == "unknown" {
+            self.unknown_interpretation(&request, true);
+            return Ok(false);
+        }
+        let completed = if reply["status"] == "unreserved" {
+            self.dialog=Some(Dialog::Notice(tr(
+                "The service did not receive this request. The old key is closed. Review your draft before authorizing again.",
+                "服务未收到请求，旧请求号已关闭。请核对保留的原稿后重新授权。").into()));
+            false
+        } else if reply["reason"] == "not_understood"
             || matches!(text(&reply["status"]), "discarded" | "interrupted")
         {
             self.local_only();
-            return Ok(());
-        }
-        if reply["status"] == "answer" {
+            false
+        } else if reply["status"] == "answer" {
             self.data["local_answer"] = reply;
+            true
         } else if reply["draft_id"].is_string() {
             self.data["local_answer"] = Value::Null;
             // A receipt describes the result of a previous step. A second
@@ -178,13 +206,20 @@ impl App {
                 .secretary(json!({"action":"draft","step":"current",
                 "project":self.project, "expected_instance":request["expected_instance"]}))
                 .await?;
+            true
         } else {
             return Err("invalid_interpretation_receipt".into());
-        }
+        };
         self.composer
-            .draft
-            .sent(Action::Write, text(&request["text"]));
-        Ok(())
+            .consent
+            .unknown
+            .retain(|p| p["request_id"] != request["request_id"]);
+        if completed {
+            self.composer
+                .draft
+                .sent(Action::Write, text(&request["text"]));
+        }
+        Ok(completed)
     }
 
     pub(super) async fn interpret_action(
@@ -210,28 +245,43 @@ impl App {
             .request
             .take()
             .ok_or("no_pending_interpretation")?;
-        if request["expected_instance"] != self.data["board"]["instance"]
+        if request["project"] != self.project
+            || request["expected_instance"] != self.data["board"]["instance"]
             || request["expected_policy_version"] != self.room.status["version"]
         {
             return Err("stale_interpretation_approval".into());
         }
-        if session && approval.is_some() {
-            self.composer.consent.permitted = Some(self.scope());
-        }
+        // A lost connection or a dropped future must never leave permission
+        // active. Restore it only on a confirmed, uninterrupted result.
+        let grant = session.then(|| self.scope());
+        self.composer.consent.permitted = None;
         self.composer.consent.unknown.push(request.clone());
         let call = client.secretary(request.clone());
         tokio::pin!(call);
         let mut interrupt = self.pointer.interrupt.clone();
         let answer = tokio::select! {
-                r=&mut call=>r?,
+                r=&mut call=>r,
                 changed=interrupt.changed()=>{
                     changed.map_err(|_|"terminal_closed".to_owned())?;
-                    self.composer.consent.permitted=None;
                     client.secretary(json!({"action":"draft","step":"interrupt","project":request["project"],
-                        "expected_instance":request["expected_instance"],"request_id":request["request_id"]})).await?
+                        "expected_instance":request["expected_instance"],"request_id":request["request_id"]})).await
                 }
         };
-        self.interpreted(client, request, answer).await
+        let confirmed = answer.is_ok();
+        let answer = match answer {
+            Ok(reply) => reply,
+            Err(_) => match interpretation_receipt(client, &request).await {
+                Ok(receipt) => receipt,
+                Err(_) => {
+                    self.unknown_interpretation(&request, false);
+                    return Ok(());
+                }
+            },
+        };
+        if self.interpreted(client, request, answer).await? && confirmed && !*interrupt.borrow() {
+            self.composer.consent.permitted = grant;
+        }
+        Ok(())
     }
 }
 
@@ -363,6 +413,11 @@ impl App {
                 "正在核对回执，未再次发送。",
             )
             .into());
+        }
+        // A later dialogue grant covers different messages. It cannot
+        // reissue an unresolved single-utterance proposal as a chat turn.
+        if self.pending_interpretation(&raw).is_some() {
+            return self.offer_interpretation(client, &raw).await;
         }
         if !self.dialogue_permitted() {
             return Err("project_dialogue_expired".into());
@@ -588,10 +643,116 @@ mod dialogue_tests {
         };
         app.room.status = json!({"version":5,"policy":{"secretary":{"harness":"pi","model":"example"}},
             "capabilities":["secretary.dialogue.v1","secretary.team.v1"]});
-        app.composer.consent.request = Some(
-            json!({"text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5}),
-        );
+        app.composer.consent.request = Some(json!({
+            "action":"draft","step":"interpret","permit":"utterance_only",
+            "text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5
+        }));
         app
+    }
+
+    #[tokio::test]
+    async fn lost_interpretation_preserves_the_original_key_and_revokes_consent() {
+        let mut app = configured();
+        let _sender = app.pointer.begin_operation();
+        app.composer.consent.request.as_mut().unwrap()["request_id"] = json!("review-lost");
+        let request = app.composer.consent.request.clone().unwrap();
+        app.composer.draft.editor.insert("hello");
+        let client = AdminClient::connect_unix("/no-mpa-test-socket".into());
+        let approval = app.consent_text(true);
+        let result = app.interpret_action(&client, true, Some(&approval)).await;
+        assert!(!app.session_permission());
+        assert_eq!(app.composer.consent.unknown, [request]);
+        assert_eq!(app.composer.draft.editor.text, "hello");
+        assert!(result.is_ok());
+        assert!(
+            matches!(&app.dialog, Some(Dialog::Notice(note)) if note.contains("review-lost")
+            && note.contains(tr("Delivery unconfirmed.", "尚未确认送达。")))
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_send_checks_only_the_original_interpretation_even_after_a_dialogue_grant() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        use ratatui::{layout::Rect, TerminalOptions, Viewport};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recovery.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/api/v1/secretary",
+            post(move |Json(req): Json<Value>| {
+                tx.send(req.clone()).unwrap();
+                async move {
+                    if req["step"] == "recover_interpretation" {
+                        return (
+                            StatusCode::OK,
+                            Json(json!({"instance":"v","request_id":req["request_id"],
+                        "status":req["request_id"],"kind":"interpret"})),
+                        );
+                    }
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({"error":"connection_lost"})),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        let raw = "咱们缺位搭档，想来一位搭把手";
+        for status in ["unreserved", "unknown", "answer"] {
+            let mut app = configured();
+            let _control = app.pointer.begin_operation();
+            app.room.status["capabilities"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("secretary.interpret.v1"));
+            let pending = app.composer.consent.request.as_mut().unwrap();
+            pending["text"] = json!(raw);
+            pending["request_id"] = json!(status);
+            app.composer.draft.editor.insert(raw);
+            let approval = app.consent_text(true);
+            app.interpret_action(&client, true, Some(&approval))
+                .await
+                .unwrap();
+            let lookup = json!({"action":"draft","step":"recover_interpretation","project":"demo",
+                "expected_instance":"v","request_id":status});
+            assert_eq!(seen.try_recv().unwrap()["step"], "interpret");
+            assert_eq!(seen.try_recv().unwrap(), lookup);
+            assert!(!app.session_permission());
+            assert_eq!(
+                app.pending_interpretation(raw).is_some(),
+                status == "unknown"
+            );
+            assert_eq!(
+                app.composer.draft.editor.text.is_empty(),
+                status == "answer"
+            );
+            if status == "unknown" {
+                assert!(app.pending_interpretation("another message").is_none());
+                app.data["board"]["instance"] = json!("new");
+                assert!(app.pending_interpretation(raw).is_none());
+                app.data["board"]["instance"] = json!("v");
+                app.composer.consent.request = configured().composer.consent.request;
+                app.approve_dialogue(&app.dialogue_consent()).unwrap();
+                let mut terminal = Terminal::with_options(
+                    CrosstermBackend::new(io::stdout()),
+                    TerminalOptions {
+                        viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+                    },
+                )
+                .unwrap();
+                app.dialogue_turn(&client, raw.into(), &mut terminal)
+                    .await
+                    .unwrap();
+                assert_eq!(seen.try_recv().unwrap(), lookup);
+                assert!(!app.dialogue_permitted());
+                assert!(app.pending_interpretation(raw).is_some());
+            }
+            assert!(seen.try_recv().is_err());
+        }
+        server.abort();
     }
 
     #[tokio::test]
