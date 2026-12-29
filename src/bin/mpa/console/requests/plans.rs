@@ -235,15 +235,27 @@ fn effects(e: &Value, lines: &mut Vec<String>, delegated: bool) {
     let manager = &e["manager"];
     if e["action"] == "consult_manager" {
         let profile = &manager["profile"];
-        lines.push(format!(
-            "{} #{} · {} · {} / {} · {}",
+        let mut contact = vec![format!(
+            "{} #{}",
             tr("Consult manager", "请总经理拟方案"),
             label(&manager["agent"]),
-            label(&e["target"]["project"]),
-            label(&profile["harness"]),
-            label(&profile["profile_id"]),
-            label(&manager["account"])
-        ));
+        )];
+        let runtime = [&profile["harness"], &profile["profile_id"]]
+            .into_iter()
+            .map(label)
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        contact.extend(
+            [
+                label(&e["target"]["project"]),
+                runtime,
+                label(&manager["account"]),
+            ]
+            .into_iter()
+            .filter(|v| !v.is_empty()),
+        );
+        lines.push(contact.join(" · "));
         let notice = if delegated && e["kind"] != "staffing" {
             tr(
                 "Dispatch depends on your instructions and the manager’s current authority.",

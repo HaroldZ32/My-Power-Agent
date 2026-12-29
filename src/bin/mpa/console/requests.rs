@@ -19,6 +19,7 @@ pub(super) struct Panel {
     subject: Option<Subject>,
     pub request: Value,
     pub selection: Option<usize>,
+    needs_selection: bool,
     pub picked: BTreeSet<usize>,
     pub custom: Option<Editor>,
     pub scroll: u16,
@@ -332,6 +333,7 @@ impl Panel {
             request,
             subject: None,
             selection: None,
+            needs_selection: false,
             picked: BTreeSet::new(),
             custom: None,
             scroll: 0,
@@ -417,6 +419,12 @@ impl Panel {
     }
 
     fn send(&self, choice: &str) -> (Op, String) {
+        if choice == "defer" && self.subject.is_none() && consulting_manager(&self.request) {
+            return (
+                Op::Personal(personal::Operation::CloseProgress),
+                String::new(),
+            );
+        }
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
         if choice == "approve" && self.request["envelope"].is_object() {
             req["review_id"] = self.request["review_id"].clone();
@@ -478,7 +486,10 @@ impl Panel {
             return (!e.text.trim().is_empty())
                 .then(|| self.send(if self.plan() { "edit" } else { "answer" }));
         }
-        let index = self.selection?;
+        let Some(index) = self.selection else {
+            self.needs_selection = true;
+            return None;
+        };
         let len = self.options().len();
         if self.plan() {
             if index == 0 && consulting_manager(&self.request) {
@@ -749,7 +760,12 @@ impl Panel {
                 );
             }
         }
-        let tip = if max > 0 {
+        let tip = if self.needs_selection && self.selection.is_none() && self.custom.is_none() {
+            tr(
+                "Select an option with ↑↓ or a number, then press Enter",
+                "请先用方向键或数字选择，再按回车",
+            )
+        } else if max > 0 {
             tr("PgUp/PgDn · Scroll", "PgUp/PgDn 滚动详情")
         } else if self.multiple() {
             tr("Space / number · Select several", "空格或数字选择多项")
@@ -790,11 +806,39 @@ fn manager_progress_keeps_real_reviews_actionable() {
     assert!(consulting_manager(&request));
     assert_eq!(progress_label(&request), Some(tr("In progress", "办理中")));
     assert!(title(&request).contains(tr("Consulting manager", "总经理拟案中")));
-    let panel = Panel::new(request.clone());
+    let mut panel = Panel::new(request.clone());
+    assert!(panel.commit_choice().is_none());
+    assert!(panel.needs_selection);
+    panel.selection = Some(0);
+    // Closing the read-only status surface can race the final callback.
+    // It is not a new decision about an already completed request.
+    for dismissal in [
+        panel.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        panel.activate(pointer::Target::Later),
+        panel.commit_choice(),
+    ] {
+        assert!(matches!(
+            dismissal,
+            Some((Op::Personal(personal::Operation::CloseProgress), _))
+        ));
+    }
     assert_eq!(
         panel.options()[0],
         tr("Continue in background", "继续在后台咨询")
     );
+    panel.selection = Some(1);
+    let Some((Op::Personal(personal::Operation::Decide), req)) = panel.commit_choice() else {
+        panic!("an explicit cancellation must reach the manager");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&req).unwrap()["decision"],
+        "cancel"
+    );
+    request["effect"]["manager"] = json!({"agent":"8730"});
+    request["effect"]["target"] = json!({"project":"alpha"});
+    let display = plans::review(&request);
+    assert!(display.contains("#8730") && display.contains("alpha"));
+    assert!(!display.contains(" /  ·"), "{display}");
     request["state"] = json!("pending");
     request["decision"] = Value::Null;
     assert!(!consulting_manager(&request));

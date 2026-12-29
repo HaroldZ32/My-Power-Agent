@@ -556,9 +556,17 @@ impl App {
                         accent,
                     ));
                 }
-                let label =
-                    matter_progress::label(turn, active == Some(id), self.personal.secretary());
-                sections.push(Section::new(format!("{id}/status"), label, accent.bold()));
+                // A completed dispatch with no prose reply already has its
+                // receipt. An empty speaker line would imply a missing answer.
+                if turn["status"] != "done"
+                    || turn["business"]["confirmed"] != true
+                    || !text(&turn["answer"]).trim().is_empty()
+                    || turn["reason"].is_string()
+                {
+                    let label =
+                        matter_progress::label(turn, active == Some(id), self.personal.secretary());
+                    sections.push(Section::new(format!("{id}/status"), label, accent.bold()));
+                }
                 if turn["order_receipt"].is_object() {
                     sections.push(Section::new(
                         format!("{id}/order"),

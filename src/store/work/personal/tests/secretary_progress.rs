@@ -251,6 +251,18 @@ fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
         let b = Board::load(&s.db, &p).unwrap();
         assert_eq!(b.orders.len(), 1);
         assert_eq!(b.orders[0].write_paths, ["src"]);
+        assert_eq!(done["result"]["owner"], "8381");
+        let step = &done["completed"][0];
+        assert_eq!(step["owner"], "8381");
+        assert_eq!(step["id"], b.orders[0].id);
+        if mode == "hold" {
+            assert_eq!(step["actor"], "user");
+            assert_eq!(step["next"], "release_hold");
+            assert!(step["blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("manual")));
+        }
         assert_eq!(b.orders[0].state == "DRAFT", mode == "register");
         let effect: Value=s.db.query_row("SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute'",[],|r|stored_json(r.get(0)?)).unwrap();
         // Only draft registration keeps the issuing turn open. A deferred

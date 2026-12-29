@@ -23,6 +23,7 @@ pub(super) enum Operation {
     MoreRecords,
     Evidence,
     Inspect,
+    CloseProgress,
     Decide,
     Revoke,
     Contacts,
@@ -441,6 +442,9 @@ impl App {
             return Err("personal_recipient_changed".into());
         }
         let client = match op {
+            // The manager already owns this dispatch. Closing the status view
+            // neither defers the work nor races a completed manager decision.
+            Operation::CloseProgress => return Ok(()),
             Operation::Workspace => {
                 self.composer.workspace = true;
                 std::mem::swap(&mut self.composer.draft, &mut self.composer.workspace_draft);
@@ -463,7 +467,10 @@ impl App {
             _ => options()?.connect_client().await?,
         };
         match op {
-            Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::CloseProgress
+            | Operation::Workspace
+            | Operation::Clear
+            | Operation::Restore => unreachable!(),
             Operation::Related | Operation::Suggest => {
                 self.home_choices(op == Operation::Suggest);
                 return Ok(());

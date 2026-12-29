@@ -277,6 +277,15 @@ def run(mode, legacy=None):
             assert turn["business"]["confirmed"] and not turn["progress"].get("wake")
             assert manager.accepted == (0 if mode == "leader" else n)
             assert turn["starts"] == n
+            # Validate what a user can read without opening a separate board.
+            for receipt in [*turn.get("earlier_dispatches", []), turn["business"]]:
+                for step in receipt["completed"]:
+                    if step["kind"] != "goal":
+                        continue
+                    tty.wait(step["id"], also=(PROJECT, f"负责人 #{LEAD}"))
+                    assert step["owner"] == LEAD and step["project"] == PROJECT
+                    if mode == "hold":
+                        tty.wait("解除这张工单的暂缓", also=("用户", step["id"]))
             # A fast read-only item can submit while the second dispatch is
             # being issued. Its report is a separate, concurrent Home turn.
             # Count the exact total below once all reports are durable.

@@ -232,13 +232,45 @@ pub(super) fn receipt(v: &Value) -> String {
         v["version"],
         state(&v["state"])
     );
-    if v["planning"] == true {
+    if let Some(owner) = v["owner"].as_str().filter(|id| !id.is_empty()) {
+        s.push_str(&format!(
+            " · {} #{}",
+            tr("Leader", "负责人"),
+            view::visible(owner)
+        ));
+    }
+    if v["planning"] == true
+        && v["owner"] != ""
+        && !items(&v["blockers"]).iter().any(|b| b == "missing_leader")
+    {
         s.push_str(tr(
             "\nLeader planning · read-only inspection",
             "\n待负责人规划 · 只读勘察",
         ));
     }
-    if v["queue_only"] == true {
+    let blockers = items(&v["blockers"]);
+    if !blockers.is_empty() {
+        use crate::console::work;
+        let reasons = blockers
+            .iter()
+            .map(|b| work::reason(&label(b)))
+            .collect::<Vec<_>>();
+        s.push_str(&format!(
+            "\n{} · {}",
+            tr("Blocked", "暂未领取"),
+            reasons.join(" · ")
+        ));
+        let actor = text(&v["actor"]);
+        let next = text(&v["next"]);
+        if !actor.is_empty() && !next.is_empty() {
+            let who = if actor.bytes().all(|c| c.is_ascii_digit()) {
+                format!("#{actor}")
+            } else {
+                view::visible(work::label(actor))
+            };
+            s.push_str(&format!(" · {who} · {}", view::visible(work::label(next))));
+        }
+    } else if v["queue_only"] == true {
         s.push('\n');
         s.push_str(queue_hint());
     }

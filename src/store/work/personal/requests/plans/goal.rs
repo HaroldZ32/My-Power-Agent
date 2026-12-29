@@ -311,15 +311,34 @@ fn receipt(
     let p = Store::query_project(tx, project)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     let b = Board::load(tx, &p)?;
-    let o = &b.orders[b.index(order)?];
-    let queue_only = e["action"] == "create" && b.dispatch.reason(o).is_some();
+    let index = b.index(order)?;
+    let o = &b.orders[index];
+    // Freeze the same assignment, independent locks and next actor shown
+    // by Work at this commit. A later appointment cannot rewrite a receipt.
+    use crate::store::work::secretary;
+    let profiles = secretary::overview_people(tx)?;
+    let activity = secretary::Activity::current(tx, project, &b)?;
+    let (_, stage) = secretary::order_activity(&b, &activity, &p.status, &profiles)
+        .nth(index)
+        .ok_or_else(|| Error::Request("missing_goal".into()))?;
+    let owner = profiles
+        .get(&o.owner)
+        .filter(|(_, identity)| b.owner_verified(o, identity))
+        .map(|_| &o.owner);
+    let blocked = b
+        .dispatch
+        .reason(o)
+        .or_else(|| stage.blockers.first().map(String::as_str));
+    let queue_only = e["action"] == "create" && blocked.is_some();
     let step = json!({"kind":"goal","project":project,"instance":e["target"]["instance"],"id":order,
         "action":e["action"],"version":o.version,"state":o.state,"run":o.run,"delivery_run":o.delivery_run,
+        "owner":owner,"actor":stage.actor,"next":stage.next,"blockers":stage.blockers,
         "queue_only":queue_only,"read_only":o.read_only || (!o.planning && o.write_paths.is_empty()),
         "board_version":b.version,"dispatch_intent":b.dispatch.intent(o),"planning":o.planning,"revision":promoted["revision"],"receipt_id":out.value["receipt_id"]});
     register(tx, field(r, "id")?, "goal", &step)?;
     out.value = json!({"kind":"goal","action":e["action"],"project":project,"goal":order,"version":o.version,
-        "state":o.state,"claimed":o.run.is_some(),"execution":b.dispatch.intent(o),"planning":o.planning,"blocked":b.dispatch.reason(o),
+        "state":o.state,"claimed":o.run.is_some(),"execution":b.dispatch.intent(o),"planning":o.planning,"blocked":blocked,
+        "owner":owner,"actor":stage.actor,"next":stage.next,"blockers":stage.blockers,
         "queue_only":queue_only,"read_only":o.read_only || (!o.planning && o.write_paths.is_empty()),
         "approved_revision":step["revision"]});
     Ok(out)
