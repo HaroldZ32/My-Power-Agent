@@ -50,8 +50,8 @@ def migrate(lab, box, ctx):
         lab.invoke("agent-channel", cmd, bins=ctx["bins"], fail=True, timeout=12)
 
 
-def exercise(lab, old, stack):
-    ctx = capture(lab, old, stack)
+def exercise(lab, old, stack, expected_writer=None):
+    ctx = capture(lab, old, stack, expected_writer)
     original = lab.root
     box = original / "state/mailbox.sqlite3"
     desk, manager = lab.apis["desk"], lab.apis["director"]
@@ -82,6 +82,12 @@ def exercise(lab, old, stack):
     assert writer(box) == writer(restored)
     for _ in range(2):
         with lab.serve():
+            original_turn = lab.api("secretary", **ctx["first"])
+            assert original_turn["replay"] and original_turn["status"] == "done"
+            assert original_turn["business"]["result"]["goal"] == ctx["draft"]
+            unknown = dict(ctx["first"], request_id=nonce())
+            rejected = lab.request("secretary", unknown, code=409)
+            assert "upgrade_required_dispatch_v2" in str(rejected)
             page = turns(lab)
             held, = page["pending"]
             assert (held["id"], held["review_id"]) == pending
@@ -101,7 +107,8 @@ def exercise(lab, old, stack):
                                   "IN ('queued','generating')").fetchone() == (0,)
 
     def answer(_, messages, names):
-        assert model_input(messages)["user"] == question
+        payload = model_input(messages)
+        assert payload["dispatch_protocol"] == 2 and payload["user"] == question
         return reply_marker
 
     # The old exhausted setting is retained only as historical evidence.
@@ -120,8 +127,11 @@ def exercise(lab, old, stack):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Enable Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
+    parser.add_argument("--expected-writer", type=int, choices=(54, 55))
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mpa-order-upgrade-") as home, ExitStack() as stack:
-        exercise(LegacyLab(Path(home)), args.legacy_bin_dir.resolve(), stack)
+        exercise(LegacyLab(Path(home)), args.legacy_bin_dir.resolve(), stack, args.expected_writer)

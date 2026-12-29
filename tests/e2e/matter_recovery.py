@@ -7,10 +7,14 @@ from roadmap_lab import nonce
 
 
 def transport_probe(lab, marker):
-    """Opaque framing probe for the legacy timeout and upgrade harnesses only."""
+    """Exercise the current wire protocol with a random transport marker."""
     page = lab.api("secretary", action="personal.list")
-    return lab.api("secretary", action="personal.send", request_id=nonce(), text=marker,
-                   to=page["peer"]["address"], fingerprint=page["model"]["fingerprint"])
+    req = dict(action="personal.send", request_id=nonce(), text=marker,
+               to=page["peer"]["address"], fingerprint=page["model"]["fingerprint"])
+    turn = lab.api("secretary", dispatch_protocol=2, **req)
+    assert turn["request_id"] == req["request_id"] and turn["dispatch_protocol"] == 2
+    assert turn["status"] == "queued" and not turn.get("replay")
+    return turn
 
 
 def wait(lab, status, timeout=45):
