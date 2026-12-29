@@ -141,41 +141,57 @@ pub(in crate::store::work) fn candidate(
     Ok(selected)
 }
 
+pub(super) struct Submission<'a> {
+    pub owner: &'a str,
+    pub cell: &'a str,
+    pub stage: &'a str,
+    pub material: i64,
+    pub source: Value,
+}
+
 impl Meeting {
-    fn brief(&self, db: &Connection, task: &Task) -> Result<Value> {
-        let mut brief = json!({"meeting_id":self.id,"round":self.round,"cell":task.cell,
-            "stage":task.stage,"agent":task.owner,"role":task.role,"topic":self.topic,
+    pub(super) fn brief(
+        &self,
+        db: &Connection,
+        cell: &str,
+        stage: &str,
+        owner: &str,
+        role: &str,
+    ) -> Result<Value> {
+        let mut brief = json!({"meeting_id":self.id,"round":self.round,"cell":cell,
+            "stage":stage,"agent":owner,"role":role,"topic":self.topic,
             "question":self.question,"focus":self.focus,"focus_agent":self.focus_agent,
             "material":self.material,"decision_owner":self.chair(),"deadline_ms":self.deadline_ms});
-        if task.stage != "ready" {
+        if stage != "ready" {
             brief["requirements"] = json!(self.targets);
             brief["previous"] = json!(self.evidence(db, &self.previous_sources)?);
             brief["user_messages"] = json!(self.evidence(db, &self.inputs)?);
         }
-        if matches!(task.stage, "review" | "summary") {
+        if matches!(stage, "review" | "summary") {
             brief["opinions"] = json!(self.opinions(db)?);
         }
-        if task.stage == "review" {
+        if stage == "review" {
             brief["draft"] = json!(self.draft);
             brief["requires_user_decision"] = json!(self.question.required);
         }
         Ok(brief)
     }
 
-    fn accept(
+    pub(super) fn accept(
         &mut self,
         db: &Connection,
         b: &mut Board,
-        run: &str,
-        task: &Attempt,
+        task: Submission<'_>,
         reply: &Value,
     ) -> Result<Value> {
-        let agent = task.owner.as_str();
-        let stage = task.stage.as_str();
+        let agent = task.owner;
+        let stage = task.stage;
+        let mut source = task.source;
         if matches!(stage, "summary" | "review") && task.material != self.material {
             // A user supplied fresh input while the host was thinking. The
             // new material permits exactly one fresh review.
-            self.event(db, agent, "superseded", &json!({"run":run,"stage":stage}))?;
+            source["stage"] = json!(stage);
+            self.event(db, agent, "superseded", &source)?;
             return Ok(json!({"state":"superseded"}));
         }
         if stage == "summary" {
@@ -184,7 +200,10 @@ impl Meeting {
             }
             self.summarize(db, Some(reply), "summary_unavailable")?;
         } else if stage == "review" {
-            self.review(db, b, reply, run)?;
+            if agent != self.chair() {
+                return invalid("requires_meeting_chair");
+            }
+            self.review(db, b, reply, source)?;
         } else {
             let index = self
                 .cells
@@ -196,7 +215,8 @@ impl Meeting {
                 if reply["action"] != "ready" {
                     return invalid("meeting_ready_required");
                 }
-                let seq = self.event(db, agent, "ready", &json!({"run":run,"cell":task.cell}))?;
+                source["cell"] = json!(task.cell);
+                let seq = self.event(db, agent, "ready", &source)?;
                 self.cells[index].ready = Some(seq);
                 if self.cells.iter().all(|c| c.ready.is_some()) {
                     self.phase = Exchange;
@@ -238,16 +258,15 @@ impl Meeting {
                 {
                     return invalid("meeting_risk_requires_impact");
                 }
-                let seq = self.event(
-                    db,
-                    agent,
-                    "opinion",
-                    &json!({"run":run,"cell":task.cell,"opinion":reply}),
-                )?;
+                source["cell"] = json!(task.cell);
+                source["opinion"] = reply.clone();
+                let seq = self.event(db, agent, "opinion", &source)?;
                 self.cells[index].opinion = Some(seq);
                 if self.cells.iter().all(|c| c.opinion.is_some()) {
                     self.phase = Review;
-                    if available(db, self, b, &secretary_id(db)?, "secretary")?.is_none() {
+                    if self.resident {
+                        self.summarize(db, None, "resident_recorded_opinions")?;
+                    } else if available(db, self, b, &secretary_id(db)?, "secretary")?.is_none() {
                         self.summarize(db, None, "secretary_unavailable")?;
                     }
                 }
@@ -285,7 +304,7 @@ pub(in crate::store::work) fn claim(
         .ok_or_else(|| Error::Conflict("meeting_host_unavailable".into()))?;
     seat.available(db)?;
     let run = mint_random_hex(16)?;
-    let brief = m.brief(db, &t)?;
+    let brief = m.brief(db, &t.cell, t.stage, &t.owner, &t.role)?;
     let job = json!({"run":run,"owner":t.owner,"order_id":t.cell,"project":p.name,
         "instance":uid,"seat":seat,"service_version":version,"meeting":brief,"deadline_ms":m.deadline_ms});
     db.execute(
@@ -467,7 +486,18 @@ pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Optio
         db.execute_batch("SAVEPOINT meeting_reply")?;
         let mut next = m.clone();
         let mut board = b.clone();
-        let result = next.accept(db, &mut board, run, &t, &reply);
+        let result = next.accept(
+            db,
+            &mut board,
+            Submission {
+                owner: &t.owner,
+                cell: &t.cell,
+                stage: &t.stage,
+                material: t.material,
+                source: json!({"run":run}),
+            },
+            &reply,
+        );
         let receipt = match result {
             Ok(receipt) => {
                 next.recovery_due.remove(&format!("{}/{}", t.cell, t.stage));

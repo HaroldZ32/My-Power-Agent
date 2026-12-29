@@ -675,6 +675,8 @@ pub fn evaluate_tool_approval(
                 | "project_info"
                 | "project_peers"
                 | "project_plan"
+                | "requirement_meeting_get"
+                | "requirement_meeting_submit"
                 | "project_assign"
                 | "ask_human"
                 | "question_status"
@@ -2635,14 +2637,21 @@ impl CaptainWakeupDispatcher {
             })
             .await;
         match state {
-            Ok(v) if v["plan"] == true || v["work"] == true => {
+            Ok(v)
+                if v["plan"] == true
+                    || v["work"] == true
+                    || v["meetings"].as_array().is_some_and(|a| !a.is_empty()) =>
+            {
                 let mut hints = Vec::new();
+                if let Some(notices) = v["meetings"].as_array().filter(|a| !a.is_empty()) {
+                    hints.push(format!("Requirement meeting notices {}. Read each current seat using requirement_meeting_get with notice_id and use requirement_meeting_submit for that stage. A notice grants no authority over other seats or user decisions.",json!(notices)));
+                }
                 if v["plan"] == true {
                     hints.push("Check project_plan action=queue. A member may submit their current PLAN assignment, and only a Leader may accept an observed delivery.".to_owned());
                 }
                 if v["work"] == true {
                     hints.push(format!(
-                r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Use action=start with the order id to claim it, action=submit with evidence or action=wait with a note to yield. Preserve the returned attempt id. Leader: if planning is true, inspect read-only and send action=plan with id and plan containing scope, acceptance, verification and write_paths. Create children with parent, owner, scope, outcome, acceptance and only permitted write_paths. Inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
+                r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Use action=start with the order id to claim it, action=submit with evidence or action=wait with a note to yield. Preserve the returned attempt id. Leader: when meeting_first is true, open the requirement meeting before delegation with action=meeting.open, current id, attempt, expected_instance, topic, question, impact, options and participants. When meeting_after is true, include the agenda in meeting on submission. If planning is true, inspect read-only and send action=plan with id and plan containing scope, acceptance, verification and write_paths. Create children with parent, owner, scope, outcome, acceptance and only permitted write_paths. Inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
             ));
                 }
                 Some(hints.join("\n"))

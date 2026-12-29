@@ -51,14 +51,21 @@ async function connect(browser, label, permissions, width) {
 }
 
 async function run(browser) {
-  const status = await conversation({ action: 'send', text: 'status login', request_id: 'work-history' })
-  assert.equal(status.board.orders[0].id, card.goal)
+  const caps = await conversation({ action: 'capabilities' })
+  assert(caps.capabilities.includes('conversation.actions.v2'))
+  await local('secretary', { action: 'access', project: 'login', enabled: true,
+    instance: caps.instance, version: caps.policy_version })
   const legacy = await connect(browser, 'legacy', ['chat', 'confirm'], 375)
   assert.equal(await legacy.page.isVisible('#meetingPanel'), false)
   assert.doesNotMatch(await legacy.page.locator('#room').innerText(), /跨设备登录|锁定多久/)
   const viewer = await connect(browser, 'reviewer', ['meeting_read'], 960)
-  const taskLink = viewer.page.locator('#feed').getByRole('button', { name: '查看会议 · 跨设备登录', exact: true })
-  assert.equal(await taskLink.count(), 1, 'first history page links to its meeting')
+  if (!(await viewer.page.locator('#actions').evaluate(node => node.open))) {
+    await viewer.page.locator('#actions summary').click()
+  }
+  await viewer.page.locator('#actionCheck').click()
+  await viewer.page.locator('#actionResult').getByText(card.goal, { exact: false }).first().waitFor()
+  const taskLink = viewer.page.locator('#actionResult').getByRole('button', { name: '查看会议 · 跨设备登录', exact: true })
+  assert.equal(await taskLink.count(), 1, 'progress links to its meeting')
   await viewer.page.evaluate(() => loadMeetings(active))
   assert.equal(await taskLink.count(), 1, 'refresh never duplicates links')
   await taskLink.click()

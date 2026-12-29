@@ -9,6 +9,7 @@ pub(super) struct Gate {
     paused: bool,
     pub(super) allowed: Option<Vec<String>>,
     roots: BTreeMap<String, String>,
+    blocked_api: BTreeSet<String>,
     // Dirty entries are flushed together with the board, including when a
     // secretary operation or approved staffing change creates the root.
     dirty: BTreeSet<String>,
@@ -48,6 +49,32 @@ impl Gate {
             roots,
             ..Self::default()
         };
+        // The API capability only authorizes recording the operation.
+        // A worker consumes a root or a child under the separate project
+        // authorization. Re-evaluate it on every board load, including
+        // recovery, without needing the device token or a model session.
+        if !b.orders.is_empty() && database::has_table(db, "dispatch_call_items")? {
+            let mut stmt=db.prepare_cached(
+                "SELECT d.order_id FROM order_dispatch d
+                 JOIN dispatch_call_items m ON m.source_id=d.source AND m.item=d.slot+1 AND m.op_kind='root'
+                 JOIN secretary_requests a ON a.op=m.api_ref
+                 WHERE d.uid=?1 AND NOT (
+                    ?2 AND d.constraints_json->>'dispatch_protocol' IS 2
+                    AND d.constraints_json->>'project' IS ?3
+                    AND a.input->>'expected_instance' IS ?1
+                    AND EXISTS(SELECT 1 FROM secretary_service v
+                      WHERE v.slot=1 AND v.version=a.input->>'expected_policy_version'
+                        AND v.version=d.constraints_json->>'policy_version'
+                        AND EXISTS (SELECT 1 FROM json_each(v.bindings,'$.instances') WHERE key=?3 AND value=?1)
+                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.roots') g
+                            JOIN projects p ON p.name=g.key AND p.location=g.value WHERE g.key=?3)
+                        AND EXISTS (SELECT 1 FROM json_each(v.policy,'$.allow') WHERE value='create')))")?;
+            gate.blocked_api = stmt
+                .query_map(params![uid, b.enabled && b.automatic, project], |r| {
+                    r.get(0)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+        }
         if b.orders
             .iter()
             .any(|o| o.parent.is_none() && !gate.roots.contains_key(&o.id))
@@ -160,6 +187,12 @@ impl Gate {
         if self.paused {
             return Some("project_stopped");
         }
+        if self
+            .blocked_api
+            .contains(o.parent.as_ref().unwrap_or(&o.id))
+        {
+            return Some("project_execution_authorization_required");
+        }
         if let Some(reason) = execution_scope::blocker(o) {
             return Some(reason);
         }
@@ -185,7 +218,7 @@ impl Gate {
         mut targets: impl Iterator<Item = &'a String>,
     ) -> bool {
         let ready = |o: &Order| {
-            self.order(b, o)
+            self.reason(o).is_none()
                 && !o.hold
                 && !o.approval
                 && !matches!(o.state.as_str(), "DRAFT" | "CANCELLED" | "ACCEPTED")

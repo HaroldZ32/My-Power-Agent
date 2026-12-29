@@ -186,7 +186,7 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
-        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Use request.after=next_after for later pages. Work writes require request_id and version. A resident starts its own order, preserves the attempt for wait/submit, and uses action plan for a missing technical plan. Use queue to inspect blockers, dispatch receipts and deliveries. READY means eligible for assignment. Members: submit the assigned task with current revision, task_id, submission_id, request_id and evidence. Leader only: save a complete revision in dependency order (initially 0), or independently review a submitted task and accept with current revision, task_id, delivery_id and review evidence. Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
+        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Use request.after=next_after for later pages. Work writes require request_id and version. A resident starts its own order, preserves the attempt for wait/submit, and uses action plan for a missing technical plan. The Leader opens a required meeting with work request action meeting.open, id, version, attempt, expected_instance, request_id, topic, question, impact, options and optional participants. For meeting_after include the agenda as meeting when submitting. Read meeting_inbox through requirement_meeting_get. Use queue to inspect blockers, dispatch receipts and deliveries. READY means eligible for assignment. Members: submit the assigned task with current revision, task_id, submission_id, request_id and evidence. Leader only: save a complete revision in dependency order (initially 0), or independently review a submitted task and accept with current revision, task_id, delivery_id and review evidence. Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
             json!({
                 "request":{"type":"object","additionalProperties":true},
                 "action":{"type":"string","enum":["read","queue","work","save","submit","accept"]},
@@ -672,6 +672,28 @@ async fn resolve_exec_client(state_dir: &Path) -> MainResult<Arc<ExecClient>> {
     ))))
 }
 
+fn resident_meeting_tools() -> [Value; 2] {
+    let positive = json!({"type":"integer","minimum":1});
+    let id = json!({"type":"string","minLength":1,"maxLength":128});
+    let text = json!({"type":"string","minLength":1});
+    let reply = json!({"type":"object","additionalProperties":false,"required":["action"],
+        "properties":{"action":{"type":"string","enum":["ready","opinion","round","ask","conclude"]},
+            "position":text,"fact":text,"basis":text,"assumption":text,"question":text,
+            "impact":text,"reserved":{"type":"boolean"},"agent":id,"options":{"type":"array","items":text},
+            "sources":{"type":"array","items":positive},"conclusion":text,"conditions":text,
+            "dissent":text,"unresolved":text,"kind":text,"decision_source":positive}});
+    [
+        tool("requirement_meeting_get",
+            "Read your frozen seat and current meeting material using a notice_id from project_plan work list meeting_inbox. A read does not submit attendance.",
+            &["notice_id"], json!({"notice_id":positive}),true),
+        tool("requirement_meeting_submit",
+            "Submit one reply to your current meeting notice. Keep the request_id on retry. For ready submit action ready. For opinion provide position and basis. The chair reviews cited opinion sources with action round (question, impact, agent), ask (question, impact, options), or conclude (conclusion, basis, conditions). Cite decision_source in sources if the user decided.",
+            &["notice_id","meeting_id","round","stage","material","request_id","reply"],
+            json!({"notice_id":positive,"meeting_id":id,"round":positive,"stage":{"type":"string","enum":["ready","opinion","review"]},
+                "material":positive,"request_id":id,"reply":reply}),false),
+    ]
+}
+
 fn tools_for_env(
     role: Option<&str>,
     chat_tools_enabled: bool,
@@ -728,6 +750,9 @@ fn tools_for_env(
                 .as_str()
                 .is_some_and(|s| s.starts_with("subagent_"))
         });
+    }
+    if matches!(role, Some("leader" | "member")) && !work_run {
+        available.extend(resident_meeting_tools());
     }
     if role == Some("leader") {
         available.retain(|t| t["name"] != "mpa_git_sync");
@@ -1572,7 +1597,21 @@ async fn serve_rpc_stdio(
                         .await;
                     }
                 }
-                rpc_result(id, json!({"tools":tools}))
+                let mut listed = tools.clone();
+                if tools.iter().any(|t| t["name"] == "requirement_meeting_get") {
+                    let allowed = matches!(tokio::time::timeout(Duration::from_secs(2),
+                        backend.call("requirement_meeting_capability",json!({}))).await,
+                        Ok(reply) if reply["ok"]==true && reply["eligible"]==true);
+                    if !allowed {
+                        listed.retain(|t| {
+                            !matches!(
+                                t["name"].as_str(),
+                                Some("requirement_meeting_get" | "requirement_meeting_submit")
+                            )
+                        });
+                    }
+                }
+                rpc_result(id, json!({"tools":listed}))
             }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
@@ -1677,6 +1716,23 @@ mod tests {
 
     fn names(list: &[Value]) -> Vec<&str> {
         list.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    #[test]
+    fn resident_meeting_tools_require_resident_project_roles() {
+        for (role, run, eligible) in [
+            (None, false, false),
+            (Some("secretary"), false, false),
+            (Some("leader"), true, false),
+            (Some("member"), true, false),
+            (Some("leader"), false, true),
+            (Some("member"), false, true),
+        ] {
+            let list = tools_for_env(role, true, true, false, run, false, false);
+            for tool in ["requirement_meeting_get", "requirement_meeting_submit"] {
+                assert_eq!(names(&list).contains(&tool), eligible);
+            }
+        }
     }
 
     #[test]
