@@ -6,7 +6,7 @@ import tempfile
 from manager_coordination import BUSY, LEAD, MGR, competing, task, view
 from personal_pointer import click
 from personal_tools import Chat, say, turns
-from plan_lab import approve, dispatched, pending, proposed, send
+from plan_lab import approve, dispatched, pending, proposed, send, wait_for_dispatch
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
@@ -131,7 +131,17 @@ def direct_move(lab, managed, *, change_demand=False):
         active = lab.board()["orders"][0]
         assert before["orders"][1]["owner"] == BUSY and active["state"] == "RUNNING"
         with Terminal(lab).open("zh", 126, 42) as tty:
+            if not change_demand:
+                # Even a model proposing an otherwise valid move cannot
+                # change a queue the human explicitly asked to preserve.
+                for keep in ("请让 b 保持原排期。", "Please keep the current queue in project b unchanged."):
+                    send(api, tty, keep, project="b", action="move")
+                    turn, pending_requests = wait_for_dispatch(lab, lambda t: t["text"] == keep, timeout=30)
+                    assert not pending_requests and turn["status"] == "done"
+                    assert lab.board("b") == before and not manager.checked, keep
             prompt = "现在让 b 里另一个人先做能做的。"
+            if not managed:
+                prompt = "a 项目保持原排期。" + prompt
             send(api, tty, prompt, project="b", action="move")
             if change_demand:
                 # B is unchanged. The shared worker's other project changed

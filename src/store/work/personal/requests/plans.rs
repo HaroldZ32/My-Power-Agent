@@ -907,6 +907,13 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         call
     };
     let project = resolved_topic.as_ref().map(|(p, _)| p.as_str());
+    let known_project = |name: &str| {
+        matches!(matters::match_live_project(call.db, name),
+            Ok(matters::LiveProjectMatch::Exact(found, _)) if found.to_lowercase() == name)
+    };
+    if intent::scoped::blocks_move(call.turn, call.tool, call.args, project, known_project) {
+        return record_intent_block(call, resolved_topic, intent::TurnDisposition::ExplicitHold);
+    }
     if let Some(disp) =
         intent::check_turn_allows_tool_proposal(call.turn, call.tool, call.args, project)
     {
@@ -916,10 +923,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
                 call.tool,
                 call.args,
                 project,
-                |name| {
-                    matches!(matters::match_live_project(call.db, name),
-                    Ok(matters::LiveProjectMatch::Exact(found, _)) if found.to_lowercase() == name)
-                },
+                known_project,
                 |id| {
                     resolved_topic
                         .as_ref()

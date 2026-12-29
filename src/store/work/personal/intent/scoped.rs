@@ -141,6 +141,87 @@ fn local_place(s: &str) -> bool {
     )
 }
 
+// The model may pick either move tool. A human instruction to preserve
+// the existing order rules out both, even if phrased as an imperative.
+fn keeps_queue(clause: &str) -> bool {
+    const QUEUE: &[&str] = &["排期", "队列", "顺序", "次序", "先后", "原安排", "现有安排"];
+    if QUEUE.iter().any(|word| {
+        let Some((before, after)) = clause.split_once(word) else {
+            return false;
+        };
+        has_any(
+            before,
+            &[
+                "保持",
+                "维持",
+                "按原",
+                "不调整",
+                "不改变",
+                "不要调整",
+                "不要改变",
+            ],
+        ) || ["照旧", "不变", "不调整", "不改变", "保持不变", "维持不变"]
+            .iter()
+            .any(|suffix| after.trim_start().starts_with(suffix))
+    }) {
+        return true;
+    }
+    clause
+        .split(" and ")
+        .flat_map(|part| part.split(" while "))
+        .any(|part| {
+            let names = |words: &[&str]| words.iter().any(|word| contains_target_token(part, word));
+            names(&["queue", "schedule", "ordering", "sequence"])
+                && (has_any(
+                    part,
+                    &["unchanged", "as it is", "as they are", "as is", "intact"],
+                ) || names(&["keep", "preserve", "maintain", "retain"])
+                    && names(&["current", "existing", "original"]))
+        })
+}
+
+// Ignore a hold only when its own clause identifies another real project
+// and the requested project has been named separately by the human.
+pub(in crate::store::work::personal) fn blocks_move(
+    turn: &Value,
+    tool: &str,
+    args: &Value,
+    project: Option<&str>,
+    known_project: impl Fn(&str) -> bool,
+) -> bool {
+    if !matches!(tool, "chat_coordination" | "chat_order") || args["action"] != "move" {
+        return false;
+    }
+    let name = project.or_else(|| args["project"].as_str());
+    let original = turn["prompt"].as_str().or_else(|| turn["text"].as_str());
+    let change = turn["continuation"]["change"]
+        .as_str()
+        .or_else(|| turn["continuation"]["text"].as_str());
+    original.into_iter().chain(change).any(|message| {
+        let outside = split_quoted_spans(message).0.to_lowercase();
+        split_clauses(&outside).iter().any(|clause| {
+            if !keeps_queue(clause) {
+                return false;
+            }
+            let Some(target) = name else {
+                return true;
+            };
+            if contains_target_token(clause, target) || !contains_target_token(&outside, target) {
+                return true;
+            }
+            let other = clause
+                .split_once("项目")
+                .map(|(who, _)| who.trim())
+                .or_else(|| {
+                    clause
+                        .split_once("project ")
+                        .and_then(|(_, s)| s.split_whitespace().next())
+                });
+            !other.is_some_and(|who| !who.is_empty() && known_project(who))
+        })
+    })
+}
+
 fn unchanged(clause: &str) -> bool {
     let subject = take(clause, &["已经", "已"]);
     let scope = take(subject, &["开工的", "动工的", "开始的", "干起来的", "其他"]);
@@ -418,6 +499,42 @@ pub(in crate::store::work::personal) fn permits_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v06_preserved_queues_are_not_an_order_to_move_existing_work() {
+        for tool in ["chat_order", "chat_coordination"] {
+            let check = |prompt: &str| {
+                blocks_move(
+                    &json!({"prompt":prompt,"source":"local_human_composer"}),
+                    tool,
+                    &json!({"project":"b","action":"move"}),
+                    Some("b"),
+                    |name| matches!(name, "a" | "b"),
+                )
+            };
+            for prompt in [
+                "请让 b 保持原排期。",
+                "保持 b 项目的原排期。",
+                "b 项目保持原排期。请把 a 项目下一项工作提前。",
+                "Keep the queue in project b unchanged. Please advance the next order in project a.",
+                "先让他忙完，b 的队列顺序保持不变。",
+                "Please keep the current queue in project b unchanged.",
+                "Leave the schedule in b as it is.",
+            ] {
+                assert!(check(prompt), "{tool} {prompt}");
+            }
+            for prompt in [
+                "保持优先级不变，请让 b 现有成员先做能独立做的事。",
+                "请把 b 队列中可以做的任务提前，人员不变。",
+                "Please move the next ready order in b and keep its priority unchanged.",
+                "Move the ready task in project b up in the queue and keep priority unchanged.",
+                "请把 b 项目队列里下一项工作提前，a 项目保持原排期。",
+                "Keep the queue in project a unchanged. Please move the next ready order in project b up.",
+            ] {
+                assert!(!check(prompt), "{tool} {prompt}");
+            }
+        }
+    }
 
     #[test]
     fn v10_a_single_order_pause_is_reviewable_without_releasing_other_work() {
