@@ -490,7 +490,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return not_found("draft_receipt_not_found");
     }
     let continuing = active(&d);
-    let scoped = continuing
+    // These reads target the current project instance, irrespective of
+    // the operator's unfinished draft. Mutations still bind its revision.
+    let scoped = (continuing && !matches!(step, "progress" | "inspect"))
         || matches!(step, "apply" | "refresh" | "cancel" | "pick" | "undo")
         || input.get("draft_id").is_some()
         || input.get("revision").is_some();
