@@ -347,3 +347,46 @@ fn dispatch_v2_standalone_question_can_need_a_project_then_reask() {
     assert_eq!(count(&s.db, "dispatch_call_items"), 1);
     database::dispatch::verify(&s.db, 59).unwrap();
 }
+
+#[test]
+fn dispatch_v2_timing_and_reservation_are_independent() {
+    for (when, reserved) in [("none", true), ("before_work", false), ("after_work", true)] {
+        let (mut s, t, mut spec) = setup();
+        spec["meeting_when"] = json!(when);
+        spec["reserve_decision"] = json!(reserved);
+        let r = s.secretary(&tool(&t, &spec)).unwrap().value;
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        let b = Board::load(&s.db, &p).unwrap();
+        let o = &b.orders[b.index(field(&r, "goal").unwrap()).unwrap()];
+        assert_eq!(o.meeting_first, when == "before_work");
+        assert_eq!(o.meeting_after, when == "after_work");
+        assert_eq!(o.meeting_decision, reserved);
+    }
+}
+
+#[test]
+fn dispatch_v2_existing_goal_replay_preserves_the_exact_pending_review() {
+    let (mut s, t, mut spec) = setup();
+    spec["dispatch"] = json!("register");
+    let r = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let mut publish = json!({"action":"publish","project_ref":spec["project_ref"],"order_id":r["goal"],"revision":r["version"]});
+    let mut stale = publish.clone();
+    stale["revision"] = json!(9999);
+    assert!(s.secretary(&tool(&t, &stale)).is_err());
+    let plan = s.secretary(&tool(&t, &publish)).unwrap().value;
+    let replay = s.secretary(&tool(&t, &publish)).unwrap().value;
+    assert_eq!(plan["state"], "needs_review");
+    assert_eq!(replay["state"], "needs_review");
+    assert_eq!(plan["request"], replay["request"]);
+    publish["order_id"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(
+        s.secretary(&tool(&t, &publish)).unwrap().value["state"],
+        "conflict"
+    );
+    let q = requests::get(&s.db, field(&plan, "request").unwrap()).unwrap();
+    let decision = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],"review_id":q["review_id"],"decision":"approve"});
+    let reply = s.secretary(&decision).unwrap().value;
+    assert_eq!(reply["order_state"], "READY");
+    assert_eq!(reply["operation_id"], plan["operation_id"]);
+    database::dispatch::verify(&s.db, 59).unwrap();
+}

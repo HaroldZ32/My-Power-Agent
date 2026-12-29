@@ -7,7 +7,7 @@ fn preview(db: &Connection, t: &Value, spec: &ExistingGoal) -> Result<Value> {
     if t["model"]["origin"] != "secretary" {
         return conflict("office_dispatch_not_authorized");
     }
-    let target = project_grant(db, t, &spec.project_ref, None)?;
+    let (target, _) = project_grant(db, t, &spec.project_ref, None)?;
     let name = field(&target, "project")?;
     let p = Store::query_project(db, name)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -56,9 +56,8 @@ pub(super) fn propose(
         return conflict("office_dispatch_not_authorized");
     }
     let db = call.db;
-    let kind = serde_json::to_value(spec.action)
-        .map_err(|_| Error::Request("invalid_goal_action".into()))?;
-    let kind = kind.as_str().unwrap();
+    let action = json!(spec.action);
+    let kind = action.as_str().unwrap();
     if let Some((op,id))=db.query_row(
         "SELECT m.operation_id,q.id FROM dispatch_call_items m JOIN chat_requests q ON q.call_id=m.call_id
          AND q.body->>'operation_id'=m.operation_id WHERE m.source_id=? AND m.op_kind=? AND m.item=1",
@@ -68,7 +67,7 @@ pub(super) fn propose(
             json!({"state":"conflict","reason":"dispatch_item_changed"})
         } else if q["receipt"].is_object() {
             q["receipt"].clone()
-        } else if matches!(q["state"].as_str(),Some("item_pending"|"item_deferred")){
+        } else if matches!(q["state"].as_str(),Some("pending"|"deferred")){
             json!({"state":"needs_review","request":id,"revision":q["revision"]})
         } else {json!({"state":q["state"]})};
         result["operation_id"]=json!(op);

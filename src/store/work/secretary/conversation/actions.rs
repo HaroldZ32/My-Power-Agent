@@ -99,11 +99,6 @@ fn constraints(
         "execution_authorized":b.enabled && b.automatic && !b.dispatch.paused()});
     match op {
         Operation::Create(create) => {
-            if create.meeting_when == MeetingWhen::AfterWork
-                || create.reserve_decision && create.meeting_when != MeetingWhen::BeforeWork
-            {
-                return invalid("meeting_schedule_unavailable");
-            }
             let inbound = b
                 .dispatch
                 .allowed
