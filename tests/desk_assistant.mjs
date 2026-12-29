@@ -134,3 +134,39 @@ test('generating receipts can be refreshed, cancelled or closed without resubmis
     else assert.equal(active.assistant.state,'recorded')
   }
 })
+
+test('shared chat and follow-up never request a model or load the legacy proposal UI',()=>{
+  assert.doesNotMatch(html,/id="model"|value="legacy"|id="ask"/)
+  const section=html.slice(html.indexOf("el('compose').onsubmit="),html.indexOf("el('mode').onchange="))
+  for(const reply of [undefined,'m']){
+    const elements={compose:{},text:{value:'opaque'},mode:{value:'chat'}}
+    const calls=[]
+    runInNewContext(section,{active:{reply,can:()=>true},el:key=>elements[key],uuid:()=>'r',submit:(_,body)=>calls.push(body)})
+    elements.compose.onsubmit({preventDefault(){}})
+    assert.equal(calls[0].use_host,false)
+    assert.equal(calls[0].action,reply?'follow_up':'chat')
+  }
+})
+
+test('closing the assistant revokes the request, keeps the draft and clears sharing',async()=>{
+  for(const race of [true,false]){
+    const {ui,el,active,requests,info}=panel()
+    ui.assistStart(active,info)
+    el('assistant').open=true
+    el('assistText').value='opaque'
+    el('assistShare').value='history'
+    const flight=ui.assistCall('assist.preview')
+    if(!race)await flight
+    el('assistant').open=false
+    el('assistant').ontoggle()
+    await flight
+    await ui.assistCall('assist.submit')
+    assert.equal(active.assistant,null)
+    assert.equal(el('assistant').hidden,false)
+    assert.equal(el('assistText').value,'opaque')
+    assert.equal(el('assistShare').value,'')
+    assert.ok(el('assistAllow').hidden)
+    assert.equal(requests.length,race?3:2)
+    assert.ok(requests.slice(1).every(r=>r.action==='assist.cancel'&&r.request_id==='r'&&!r.text))
+  }
+})
