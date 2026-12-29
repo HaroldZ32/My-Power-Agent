@@ -77,6 +77,44 @@ fn draft_adds_to_the_existing_team_without_creating_a_goal_or_authorizing_runs()
 }
 
 #[test]
+fn draft_read_only_queries_leave_the_focused_revision_unchanged() {
+    let (_f, mut s, q) = setup();
+    let seed = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+        "seed",
+    );
+    staff(&mut s, seed).unwrap();
+    let d = staff(&mut s, turn(&q, &Value::Null, "first", json!({"count":2}))).unwrap();
+    let focused = json!({"action":"draft","project":"demo","step":"current","expected_instance":q["expected_instance"]});
+    assert!(d["draft_id"].is_string());
+    assert_eq!(staff(&mut s, focused.clone()).unwrap(), d);
+    for step in ["inspect", "progress"] {
+        let mut read = control(&q, &Value::Null, step, step);
+        if step == "progress" {
+            read["agent_id"] = json!("1");
+        }
+        let reply = staff(&mut s, read.clone()).unwrap();
+        assert_eq!(reply["status"], "answer");
+        assert_eq!(
+            reply["reason"],
+            if step == "progress" {
+                "progress"
+            } else {
+                "read_only"
+            }
+        );
+        assert_eq!(reply["instance"], q["expected_instance"]);
+        assert_eq!(staff(&mut s, focused.clone()).unwrap(), d);
+        read["expected_instance"] = json!("obsolete");
+        assert!(staff(&mut s, read).is_err());
+    }
+    assert!(staff(&mut s, control(&q, &Value::Null, "cancel", "cancel")).is_err());
+    assert_eq!(staff(&mut s, focused).unwrap(), d);
+}
+
+#[test]
 fn draft_respects_typed_counts_and_rejects_unmet_constraints() {
     for (intent, count) in [
         (json!({"count":1,"leader":true}), 1),
