@@ -176,12 +176,13 @@ const SELECT: &str =
     "SELECT seq,request_id,status,body,created_ms,updated_ms,seen_ms,digest FROM personal_turns";
 
 fn receipt(db: &Connection, key: &str) -> Result<Value> {
-    let mut t = db
+    let mut turn = db
         .query_row(&format!("{SELECT} WHERE request_id=?"), [key], row)
         .optional()?
         .ok_or_else(|| Error::NotFound("unknown_personal_turn".into()))?;
-    requests::items::hydrate(db, &mut t)?;
-    Ok(t)
+    requests::items::hydrate(db, &mut turn)?;
+    requests::inherit(db, &mut turn)?;
+    Ok(turn)
 }
 
 fn list(db: &Connection, req: &Value) -> Result<Value> {
@@ -1027,19 +1028,32 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
         let entry = if calls.is_empty()
             && !has_host_records
             && body["restricted"] != true
+            && body["review_required"] != true
             && status == "done"
         {
             json!({"user": body["prompt"], "reply": body["answer"]})
         } else {
             // Omitted evidence may contain a prior disclosure.
             let mut disclosed = has_host_records
+                || body["review_required"] == true
                 || (body["restricted"] == true
                     && (calls.is_empty()
                         || body["calls"].as_array().map_or(0, Vec::len) > calls.len()));
             let mut evidence = Vec::new();
             for (cid, tool, args, result) in &calls {
                 let state = result["state"].as_str().unwrap_or_default();
-                if matches!(state, "verified" | "answered" | "done") {
+                let reusable = tool == "chat_lookup"
+                    && state == "verified"
+                    && requests::lookup_reusable(db, turn, result)?;
+                // Only fresh, currently readable directory lookups may
+                // accompany ordinary conversation across turns. The reply
+                // preserves the actual order and names shown to the user.
+                let directory = reusable
+                    && matches!(
+                        result["source"]["view"].as_str(),
+                        Some("people" | "projects" | "team_names" | "team_members" | "team_leader")
+                    );
+                if !directory && matches!(state, "verified" | "answered" | "done") {
                     disclosed = true;
                 }
                 let mut ev = json!({
@@ -1058,7 +1072,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                     ev["request"] = result["request"].clone();
                 }
                 if tool == "chat_lookup" && state == "verified" {
-                    ev["reusable"] = json!(requests::lookup_reusable(db, turn, result)?);
+                    ev["reusable"] = json!(reusable);
                 } else if matches!(state, "unavailable" | "denied" | "blocked_by_turn_intent") {
                     if let Some(input) = requests::safe_args(tool, args) {
                         ev["input"] = input;
@@ -1176,6 +1190,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         )?;
         turn["reference_name_digests"] = json!(name_digests);
         turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
+        turn["report_references"] = json!(reports::references(db, &turn)?);
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
         // thread. Explicit local notes and unsubmitted drafts cannot enter it.
@@ -1518,6 +1533,7 @@ mod tests {
         assert_eq!(proof["request"]["state"], "allowed_once");
         assert_eq!(proof["result"]["state"], "verified");
         assert!(proof["result"].to_string().contains("ReceiptFixtureTask"));
+        assert_eq!(receipt(&s.db, "proof").unwrap()["review_required"], true);
         assert!(proof["request"].get("host_session").is_none());
         assert!(proof["request"].get("scope").is_none());
         let mut wrong = query.clone();
@@ -2642,7 +2658,8 @@ mod tests {
         let turn = launch(db, key).unwrap();
         assert_eq!(
             turn["earlier_answers"],
-            json!([{"question":"Timezone?","choices":["UTC"],"text":null}])
+            json!([{"question":"Timezone?","choices":["UTC"],"text":null,
+                "request_id":first["request"],"revision":1,"selection":[1],"origin":"chat_question"}])
         );
         assert_eq!(turn["continuation"]["text"], "07:45");
         finish(db, &json!({"request_id":key,"answer":"scheduled"})).unwrap();
@@ -3244,8 +3261,8 @@ mod tests {
         assert_eq!(hist.len(), 4);
         assert_eq!(hist[0], json!({"user":"CHIT-PROMPT","reply":"CHIT-REPLY"}));
         assert_eq!(hist[1]["user"], "ROSTER-PROMPT");
-        assert!(hist[1]["reply"].is_null());
-        assert_eq!(hist[1]["reply_withheld"], "verifiable_references_only");
+        assert_eq!(hist[1]["reply"], "先列 BetaTwo，再列 AlphaOne");
+        assert!(hist[1]["reply_withheld"].is_null());
         assert_eq!(hist[2]["user"], "FAIL-PROMPT");
         assert_eq!(hist[2]["reply"], "FAIL-REPLY-NO-PROFILE");
         assert_eq!(hist[2]["evidence"][1]["reason"], "no_compatible_profile");

@@ -496,6 +496,25 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
+    if r["envelope"]["review"] == "before_dispatch" {
+        lines.push(
+            tr(
+                "Review the effect below after reading external content",
+                "本次读取过外部正文，请核对下方实际变更",
+            )
+            .into(),
+        );
+        for source in items(&r["envelope"]["review_sources"]) {
+            lines.push(format!(
+                "  {} · {} · {} {} {}",
+                label(&source["view"]),
+                label(&source["project"]),
+                label(&source["order_id"]),
+                label(&source["report_ref"]),
+                label(&source["call_id"])
+            ));
+        }
+    }
     if actionable {
         lines.push(
             tr(
