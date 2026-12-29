@@ -1126,6 +1126,14 @@ impl Store {
         work::personal::initialize(&mut db)?;
         database::dispatch::initialize(&mut db)?;
         work::direct::dialogue::initialize_reply_scopes(&mut db)?;
+        work::migration::initialize(&mut db).map_err(|err| match err {
+            Error::Storage(db) => db,
+            other => rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(other),
+            ),
+        })?;
         work::initialize_overview(&db)?;
         work::initialize_resident_inbox(&mut db)?;
         Ok(Self {

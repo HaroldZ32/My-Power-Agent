@@ -15,6 +15,7 @@ pub(super) mod groups;
 pub(super) mod interaction;
 mod liveness;
 mod meetings;
+pub(in crate::store) mod migration;
 mod models;
 pub(super) mod personal;
 mod planning;
@@ -370,6 +371,10 @@ impl Order {
         self.git_check.is_some() || self.integration_check.is_some()
     }
 
+    fn resuming_scope(&self) -> bool {
+        self.scope_request["status"] == "approved" && self.scope_request["resumed"].is_null()
+    }
+
     fn capture_report_version(&mut self) {
         if matches!(self.state.as_str(), "SUBMITTED" | "FAILED")
             || (self.state == "WAITING" && self.reconciliation.is_some())
@@ -440,6 +445,10 @@ fn decode<T: serde::de::DeserializeOwned>(text: String) -> Result<T> {
     serde_json::from_str(&text).map_err(|_| Error::Request("invalid_work_record".into()))
 }
 
+fn mailbox_state(db: &Connection) -> Option<&Path> {
+    db.path().and_then(|p| Path::new(p).parent())
+}
+
 impl Board {
     pub(super) fn load(db: &Connection, project: &ProjectRecord) -> Result<Self> {
         let mut board: Self = db
@@ -452,9 +461,22 @@ impl Board {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if !board.enabled {
-            board.leader = project.leader_id.clone();
-            board.seats = project
+        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
+        board.hydrate_blockers(db, project, mailbox_state(db))?;
+        Ok(board)
+    }
+
+    // The live board and the read-only upgrade preview share these checks.
+    // Their dispatch gates differ until the legacy intents have been migrated.
+    fn hydrate_blockers(
+        &mut self,
+        db: &Connection,
+        project: &ProjectRecord,
+        state: Option<&Path>,
+    ) -> Result<()> {
+        if !self.enabled {
+            self.leader = project.leader_id.clone();
+            self.seats = project
                 .members
                 .iter()
                 .map(|m| {
@@ -465,11 +487,9 @@ impl Board {
                 })
                 .collect();
         }
-        board.dispatch = admission::Gate::load(db, &project.name, &board)?;
-        board.hydrate_runtimes(db, &project.name)?;
-        board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
-        Self::verify_stored_owners(db, std::iter::once(&mut board))?;
-        Ok(board)
+        self.hydrate_runtimes(db, &project.name, state)?;
+        self.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Self::verify_stored_owners(db, std::iter::once(self))
     }
 
     // Derived blockers are deliberately absent from the serialized board.
@@ -545,6 +565,13 @@ impl Board {
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
         self.blockers_for_status(o, &project.status)
+    }
+    // The on-demand scheduler can compose dependencies itself. A resident
+    // inbox still requires a ready snapshot, and every other lock still wins.
+    fn dispatch_blocker(&self, o: &Order, project: &ProjectRecord) -> Option<String> {
+        self.blockers(o, project)
+            .into_iter()
+            .find(|reason| !self.enabled || reason != "requires_integration")
     }
     fn blockers_for_status(&self, o: &Order, status: &str) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
@@ -2241,8 +2268,7 @@ impl Store {
                     {
                         continue;
                     }
-                    let blockers = board.blockers(o, &p);
-                    if !blockers.is_empty() && blockers != ["requires_integration"] {
+                    if board.dispatch_blocker(o, &p).is_some() {
                         continue;
                     }
                     if tx.query_row(
@@ -2318,8 +2344,7 @@ impl Store {
             return Ok(changed(&p.name, job));
         }
         let run = mint_random_hex(16)?;
-        let resuming = b.orders[idx].scope_request["status"] == "approved"
-            && b.orders[idx].scope_request["resumed"].is_null();
+        let resuming = b.orders[idx].resuming_scope();
         if resuming && !scope::current(&tx, &p, &b, &b.orders[idx])? {
             let o = &mut b.orders[idx];
             o.state = "WAITING".into();

@@ -161,7 +161,20 @@ fn compare(manifest: &Manifest, current: &Facts, report: &Report) -> Result<()> 
         for (table, count) in counts {
             let n = rows.get(table).ok_or("restore_table_missing")?;
             // Writer 19 appends one conversation card per existing delivery.
-            if n != count && !(backfill && table == "secretary_messages" && n > count) {
+            // Writer 59 freezes older per-order and project decisions.
+            // Check the original rows exactly, accepting only tagged additions
+            // to these two tables when restoring a pre-58 mailbox.
+            let dispatch_backfill = db == "mailbox.sqlite3"
+                && n > count
+                && matches!(table.as_str(), "order_dispatch" | "project_pauses")
+                && manifest.source["databases"][0]["min_writer"]
+                    .as_i64()
+                    .is_some_and(|v| v < database::AUTONOMY_WRITER)
+                && report.counts.get(table.as_str()) == Some(count);
+            if n != count
+                && !dispatch_backfill
+                && !(backfill && table == "secretary_messages" && n > count)
+            {
                 return Err(format!("restore_record_count: {table}").into());
             }
         }
@@ -179,6 +192,7 @@ fn compare(manifest: &Manifest, current: &Facts, report: &Report) -> Result<()> 
         .chain(manifest.source.get("migration_counts_v55"))
         .chain(manifest.source.get("migration_counts_v56"))
         .chain(manifest.source.get("migration_counts_v57"))
+        .chain(manifest.source.get("migration_counts_v59"))
         .chain(manifest.source.get("optional_draft_counts"))
     {
         let before: BTreeMap<String, i64> = serde_json::from_value(values.clone())?;

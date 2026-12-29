@@ -1,9 +1,14 @@
 // Construct an older schema only in an offline, disposable test database.
-const CURRENT_WRITER: i64 = 57;
+const CURRENT_WRITER: i64 = 59;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
-    db.execute_batch("DROP TABLE direct_reply_scopes;").unwrap();
+    db.execute_batch("DROP TABLE dispatch_call_items;
+       DELETE FROM order_dispatch WHERE reason GLOB 'backfill:*';
+       DELETE FROM project_pauses WHERE reason GLOB 'backfill:*';").unwrap();
+    if version < 57 {
+        db.execute_batch("DROP TABLE direct_reply_scopes;").unwrap();
+    }
     if version < 56 {
         // The action and its current attempt point to each other. A real intake
         // can populate both ledgers; clear them as one deferred-FK operation

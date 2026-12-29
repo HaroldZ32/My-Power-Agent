@@ -146,11 +146,13 @@ impl Progress {
         from: &Database,
         target: PathBuf,
     ) -> Result<(Database, String)> {
+        let migrating_dispatch = from.kind == Kind::Mailbox
+            && (database::DISPATCH_WRITER..database::AUTONOMY_WRITER).contains(&from.min_writer);
         let before = inspect(path, |db| {
             if &Database::inspect(db, &from.path, from.kind)? != from || !from.writable() {
                 return Err("restore_source_version".into());
             }
-            fingerprints(db, from.kind)
+            fingerprints(db, from.kind, migrating_dispatch)
         })?
         .ok_or("restore_database_missing")?;
         if !from.current() {
@@ -200,7 +202,7 @@ impl Progress {
                 return Err("restore_database_invalid".into());
             }
             for (&table, (width, expected)) in &before {
-                if &fingerprint(db, table, *width)? != expected {
+                if &fingerprint(db, table, *width, migrating_dispatch, None)? != expected {
                     return Err(format!("restore_record_changed: {table}").into());
                 }
             }
@@ -292,7 +294,11 @@ impl Progress {
 
 // Hash original typed fields, including full order JSON (dependencies,
 // acceptance and approval), independently of new tables and appended columns.
-fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (usize, String)>> {
+fn fingerprints(
+    db: &Connection,
+    kind: Kind,
+    migrating_dispatch: bool,
+) -> Result<BTreeMap<&'static str, (usize, String)>> {
     let tables: &[_] = match kind {
         Kind::Mailbox => &[
             "submissions",
@@ -351,6 +357,7 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
             "chat_budgets",
             "chat_open_matters",
             "chat_progress_facts",
+            "dispatch_call_items",
             "personal_turns",
             "work_group_receipts",
             "meeting_policy",
@@ -394,13 +401,28 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
             let width = db
                 .prepare(&format!("SELECT * FROM {table}"))?
                 .column_count();
-            result.insert(table, (width, fingerprint(db, table, width)?));
+            let expected = (migrating_dispatch && table == "order_dispatch")
+                .then(|| Store::registered_intents(db))
+                .transpose()?;
+            result.insert(
+                table,
+                (
+                    width,
+                    fingerprint(db, table, width, false, expected.as_ref())?,
+                ),
+            );
         }
     }
     Ok(result)
 }
 
-fn fingerprint(db: &Connection, table: &str, width: usize) -> Result<String> {
+fn fingerprint(
+    db: &Connection,
+    table: &str,
+    width: usize,
+    skip_backfill: bool,
+    expected: Option<&BTreeMap<(String, String), String>>,
+) -> Result<String> {
     // The progress index is a WITHOUT ROWID table. Hash its rows in the
     // same stable primary-key order on both sides of a migration.
     let order = if table == "chat_progress_facts" {
@@ -408,12 +430,29 @@ fn fingerprint(db: &Connection, table: &str, width: usize) -> Result<String> {
     } else {
         "rowid"
     };
-    let mut stmt = db.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
+    // Only a pre-59 restore may add tagged rows. A 59-to-59 restore hashes
+    // the entire table including any historical migration records.
+    let filter = if skip_backfill && matches!(table, "order_dispatch" | "project_pauses") {
+        "WHERE reason IS NULL OR reason NOT GLOB 'backfill:*'"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare(&format!("SELECT * FROM {table} {filter} ORDER BY {order}"))?;
+    let intent = expected.map(|_| stmt.column_index("intent")).transpose()?;
     let mut rows = stmt.query([])?;
     let mut digest = Sha256::new();
     while let Some(row) = rows.next()? {
         for i in 0..width {
-            let value = row.get_ref(i)?;
+            let replacement = match expected {
+                Some(changes) if intent == Some(i) => {
+                    changes.get(&(row.get("uid")?, row.get("order_id")?))
+                }
+                _ => None,
+            };
+            let value = match replacement {
+                Some(text) => ValueRef::Text(text.as_bytes()),
+                None => row.get_ref(i)?,
+            };
             digest.update([value.data_type() as u8]);
             match value {
                 ValueRef::Null => {}

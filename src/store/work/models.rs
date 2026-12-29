@@ -199,6 +199,10 @@ impl Binding {
     }
 
     pub(super) fn resolve(&self, db: &Connection) -> Result<Seat> {
+        self.resolve_in(db, mailbox_state(db))
+    }
+
+    pub(super) fn resolve_in(&self, db: &Connection, state: Option<&Path>) -> Result<Seat> {
         let head = lookup(db, &self.profile_id, None)?
             .filter(|p| !p.deleted)
             .ok_or_else(|| Error::NotFound("profile_not_found".into()))?;
@@ -212,7 +216,7 @@ impl Binding {
                 .filter(|p| !p.deleted && !p.disabled)
                 .ok_or_else(|| Error::NotFound("profile_revision_not_found".into()))?
         };
-        revision.check_source(db)?;
+        revision.check_source(state)?;
         Ok(Seat {
             harness: revision.harness,
             model: revision.model,
@@ -224,7 +228,7 @@ impl Binding {
 }
 
 impl Profile {
-    fn check_source(&self, db: &Connection) -> Result<()> {
+    fn check_source(&self, state: Option<&Path>) -> Result<()> {
         check_effort_login(
             &self.harness,
             self.effort.as_deref(),
@@ -236,11 +240,7 @@ impl Profile {
             }
             s.validate(HarnessKind::parse(&self.harness).map_err(Error::Request)?)
                 .map_err(|_| Error::Request("invalid_source_ref".into()))?;
-            if !db
-                .path()
-                .and_then(|p| std::path::Path::new(p).parent())
-                .is_some_and(|state| s.installed(state))
-            {
+            if !state.is_some_and(|state| s.installed(state)) {
                 return conflict("model_source_unavailable");
             }
         }
@@ -478,7 +478,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
             return conflict("reselect_effort");
         }
         profile.model = next_model;
-        profile.check_source(db)?;
+        profile.check_source(mailbox_state(db))?;
     } else {
         check_fields(
             r,
@@ -487,7 +487,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
         match action {
             "disable" => profile.disabled = true,
             "enable" => {
-                profile.check_source(db)?;
+                profile.check_source(mailbox_state(db))?;
                 profile.disabled = false;
             }
             "delete" => {
