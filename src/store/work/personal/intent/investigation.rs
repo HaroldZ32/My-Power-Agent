@@ -3,6 +3,12 @@
 use super::*;
 
 const FILE_HOLDS: &[&str] = &[
+    "别写",
+    "不要写",
+    "禁止写",
+    "不许写",
+    "不得写",
+    "勿写",
     "别改",
     "别动",
     "别碰",
@@ -16,6 +22,8 @@ const FILE_HOLDS: &[&str] = &[
     "禁止改",
     "禁止修改",
     "不许改",
+    "do not write",
+    "don't write",
     "do not edit",
     "don't edit",
     "don't change",
@@ -28,8 +36,10 @@ pub(super) fn no_edits(clause: &str) -> bool {
     // A reference to an earlier report is not a restriction on the current goal.
     let request = clause.replace("只读报告", "").replace("只读调查报告", "");
     has_any(&request, &["只读", "read-only", "read only"])
-        || (has_any(clause, &["代码", "文件", "源码", "code", "files"])
-            && has_any(clause, FILE_HOLDS))
+        || ((has_any(clause, &["代码", "文件", "源码", "code", "files"])
+            || contains_target_token(clause, "file"))
+            && (has_any(clause, FILE_HOLDS)
+                || clause.trim_start_matches(['先', '请']).starts_with("不写")))
 }
 
 // A permission or choice continuation cannot expand the original scope.
@@ -111,6 +121,7 @@ fn restriction_only(clause: &str) -> bool {
     if matches!(en, "read only" | "read-only")
         || FILE_HOLDS.iter().filter(|v| v.is_ascii()).any(|verb| {
             en.strip_prefix(verb).is_some_and(|object| {
+                let object = object.trim().strip_prefix("to ").unwrap_or(object);
                 matches!(
                     object.trim(),
                     "code"
@@ -119,6 +130,9 @@ fn restriction_only(clause: &str) -> bool {
                         | "the files"
                         | "any code"
                         | "any files"
+                        | "a file"
+                        | "any file"
+                        | "the file"
                         | "source code"
                 )
             })
@@ -141,7 +155,11 @@ fn restriction_only(clause: &str) -> bool {
     ]
     .iter()
     .fold(compact, |s, word| s.replace(word, ""));
-    no_edits(clause) && (rest == "只读" || FILE_HOLDS.contains(&rest.as_str()))
+    let rest = rest
+        .strip_suffix("入")
+        .filter(|s| s.ends_with('写'))
+        .unwrap_or(&rest);
+    no_edits(clause) && (matches!(rest, "只读" | "不写") || FILE_HOLDS.contains(&rest))
 }
 
 // A ban on *other* files explicitly excludes the named deliverable.

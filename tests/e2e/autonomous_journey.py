@@ -32,6 +32,8 @@ print("SPAWN-CHECK-PASSED")
 """
 MULTI = "给 MPA 项目派两项独立任务，分别检查 spawn.py 和 check.py，只读调查并各交一份报告。"
 HOLD = "请给 MPA 项目派个任务，改进 spawn.py。先排队别做。"
+RECORD = "请给 MPA 项目先记下来一个改进 spawn.py 的需求。"
+INVESTIGATE = "请帮我先查清楚 MPA 项目 spawn.py 无法选择模型的原因，别写文件。"
 SEATS = dict(lead=LEAD, implement=AUTHOR, verify=PEER)
 RESIDENT = "请给 My-Power-Agent 项目派一个只读任务，核对负责人的工程名和工作分支并提交结果。"
 
@@ -144,7 +146,8 @@ def resident(lab, request, tools):
 def team(lab, stack, mode, gate, legacy):
     # No global launch/concurrency override and no project start at any point.
     lab.env.pop("MPA_HOST_MODE", None)
-    assignment = dict(hold=HOLD, multi=MULTI, resident=RESIDENT).get(mode, SPAWN)
+    assignment = dict(hold=HOLD, record=RECORD, investigate=INVESTIGATE,
+                      multi=MULTI, resident=RESIDENT).get(mode, SPAWN)
     items = []
 
     def desk(api, messages, names):
@@ -173,6 +176,10 @@ def team(lab, stack, mode, gate, legacy):
                                      outcome="Inspect " + topic, work_kind="read_only",
                                      scope=topic, acceptance="Report", verification="Read the file")
         assert not data.get("continuation")
+        if mode in ("record", "investigate"):
+            # Neither the model nor the manager repeats the scope or timing.
+            outcome = "Inspect spawn.py" if mode == "investigate" else GOAL
+            return "chat_goal", dict(action="create", project=PROJECT, outcome=outcome)
         # No technical plan, dispatch mode, paths or account choice.
         return "chat_goal", dict(action="create", project=PROJECT, outcome=GOAL,
                                  work_kind="change", require_independent=True)
@@ -182,18 +189,26 @@ def team(lab, stack, mode, gate, legacy):
         assert assignment in prompt
         # A dispatch summary is deliberately less specific than the human request.
         outcome = "Check project name and branch" if mode == "resident" else "Update the agent factory"
+        if mode == "investigate":
+            outcome = "Inspect spawn.py"
         return dict(outcome="Inspect " + items[-1] if items else outcome, recipient=LEAD,
                     schedule="On hold" if mode == "hold" else "At next availability")
 
     def inspect(api, req, tools):
-        assert mode == "multi" and api.owner == LEAD
+        assert mode in ("multi", "investigate") and api.owner == LEAD
         assert "mpa_git_sync" not in str(req["tools"])
         if len(tools) == 1:
             return "project_candidate", dict(action="file", path="spawn.py" if "Inspect spawn.py" in str(req) else "check.py")
         assert "spawn" in str(tools[-1])
+        if mode == "investigate":
+            assert "def spawn():" in str(tools[-1])
+            return dict(action="submit", evidence="CHECK-PASSED: spawn() has no model parameter",
+                        plan=dict(scope="spawn.py", acceptance="Identify the limitation",
+                                  verification="Read the function signature", write_paths=[]))
         return dict(action="submit", evidence=f"CHECK-PASSED-{api.checked}")
 
-    script = inspect if mode in ("hold", "multi") else engineer(lab, gate, mode == "git", mode != "leader")
+    script = (inspect if mode in ("hold", "record", "investigate", "multi")
+              else engineer(lab, gate, mode == "git", mode != "leader"))
     if mode == "resident":
         session(lab, stack, "captain", LEAD, lambda api, req, turns: resident(lab, req, turns), "project_plan")
         lab.env["MPA_PI_SOURCE_AGENT_DIR"] = str(lab.home / "private-captain")
@@ -270,8 +285,9 @@ def run(mode, legacy=None):
         text, desk, manager = team(lab, stack, mode, gate, legacy)
         stack.callback(gate.release.set)
         n = 2 if mode == "multi" else 1
-        notifications = 0 if mode == "hold" else n
-        parallel = mode not in ("multi", "hold", "resident")
+        held = mode in ("hold", "record")
+        notifications = 0 if held else n
+        parallel = not held and mode not in ("multi", "investigate", "resident")
         with Terminal(lab).open("zh", 139, 45) as tty:
             turn = talk(lab, tty, text)
             assert turn["business"]["confirmed"] and not turn["progress"].get("wake")
@@ -289,12 +305,15 @@ def run(mode, legacy=None):
                         continue
                     tty.wait(step["id"], also=(PROJECT, f"负责人 #{LEAD}"))
                     assert step["owner"] == LEAD and step["project"] == PROJECT
-                    if mode == "hold":
+                    if mode == "investigate":
+                        assert step["read_only"], step
+                    if held:
+                        assert step["dispatch_intent"] == "hold", step
                         tty.wait("解除这张工单的暂缓", also=("用户", step["id"]))
             # A fast read-only item can submit while the second dispatch is
             # being issued. Its report is a separate, concurrent Home turn.
             # Count the exact total below once all reports are durable.
-            if mode != "multi":
+            if mode not in ("multi", "investigate"):
                 assert desk.posts == n
             if parallel:
                 assert gate.entered.wait(45), "the original assignment was not claimed"
@@ -320,6 +339,12 @@ def run(mode, legacy=None):
         if notifications:
             assert {o for o, _ in refs} == {o for o, _ in rows}
         runs = dbrows(lab, "SELECT started_ms,ended_ms FROM order_attempts ORDER BY started_ms")
+        if mode == "investigate":
+            order, = lab.board(PROJECT)["orders"]
+            assert order["state"] == "SUBMITTED" and order["read_only"]
+            assert not order.get("write_paths") and not order.get("commit")
+            assert "no model parameter" in order["result"]
+            assert (lab.home / ("input-" + PROJECT) / "spawn.py").read_text() == BEFORE
         if mode == "resident":
             assert dbrows(lab, "SELECT count(*) FROM work_runs") == [(0,)]
             assert dbrows(lab, "SELECT count(*) FROM order_events WHERE kind='resident_inbox' AND state='claimed'") == [(1,)]
@@ -342,7 +367,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--case", choices=["V09"], default="V09")
     parser.add_argument("--legacy-bin-dir", type=Path)
-    modes = ["git", "snapshot", "resident", "leader", "hold", "multi"]
+    modes = ["git", "snapshot", "resident", "leader", "hold", "multi", "record", "investigate"]
     parser.add_argument("--mode", choices=modes)
     args = parser.parse_args()
     if args.legacy_bin_dir:

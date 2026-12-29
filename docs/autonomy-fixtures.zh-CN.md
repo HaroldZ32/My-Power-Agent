@@ -34,6 +34,27 @@ python3 -B tests/e2e/autonomy_matrix.py --case V25 --kind baseline \
 | `roots`、`runs`、`notifications` | 已提交的根单、Run 及通知回执 |
 | `intervals` | 同机单调时钟的 `[[start_ns,end_ns], ...]`，附实际尝试归属和事务记录供复核 |
 
+## V09 首页和 V25 旧库
+
+指定候选程序目录。保留每版程序对应的 `plugins/`。以下检查使用各自的临时目录，不能传入日常工程或个人数据库。
+
+~~~bash
+export MPA_E2E_BIN_DIR="$PWD/target/release"
+python3 -B tests/e2e/autonomous_journey.py --case V09
+for old in "$OLD071" "$M71_BIN_DIR"; do
+  python3 -B tests/e2e/autonomous_journey.py --case V09 --legacy-bin-dir "$old"
+  python3 -B tests/e2e/autonomous_upgrade.py --case V25 --legacy-bin-dir "$old"
+  python3 -B tests/e2e/meeting_upgrade.py --case V25 --legacy-bin-dir "$old"
+done
+for result in submitted question plain parallel child; do
+  python3 -B tests/e2e/legacy_order_result.py --case V25 --legacy-bin-dir "$M71_BIN_DIR" --result "$result"
+done
+~~~
+
+- V09 可用 `--mode` 逐项复跑。`record` 要求先记下来，模型省略时序仍应暂缓。`investigate` 明确不能写文件，模型省略工作类型时也只能读取。
+- V25 分别核对历史工单隔离、订阅补读和会议。会议用例按升级后的新增活动计数，旧程序建立会议的 Run 和模型请求单列。
+- 旧工单跟进仅格式 55 具备。用 M71 在根单事务提交后、中断写回等待结果时生成现场。检查提交、显式提问、省略选项的提问、提问同时分配子单和纯内部等待。前四种只补本地回执，最后一种保持安静。此用例包含旧程序的派发、手动启动、审批和请求，升级后不得新增 Run 或模型请求。
+
 ## V28 独立首页试用
 
 此项会调用真实模型。使用获准的独立环境、已正常登录的 Codex CLI、tmux 和候选程序，遵循[联调条件](plan-m72-m78.zh-CN.md#release)。不要把账号文件、终端转录或原始会话提交到 Git。

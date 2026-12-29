@@ -1028,6 +1028,61 @@ fn text_holds_publish(lower: &str) -> bool {
     )
 }
 
+// A request to record an assignment can be a standalone timing clause
+// or part of the same clause as its object. "Only log failed requests"
+// describes an implementation detail, so don't treat arbitrary data as work.
+fn record_only(clause: &str) -> bool {
+    let text = clause.trim_end_matches('.').trim();
+    let en = text.strip_prefix("please ").unwrap_or(text);
+    let en = en.strip_suffix(" for now").unwrap_or(en);
+    if let Some(instruction) = en
+        .strip_prefix("just ")
+        .or_else(|| en.strip_prefix("only "))
+    {
+        if matches!(instruction, "note it down" | "make a note of it")
+            || ["record ", "log ", "register ", "queue "]
+                .iter()
+                .any(|verb| {
+                    instruction.strip_prefix(verb).is_some_and(|object| {
+                        let name = object.split_once(' ').map_or(object, |(_, tail)| tail);
+                        matches!(
+                            name,
+                            "it" | "this" | "task" | "issue" | "request" | "ticket"
+                        )
+                    })
+                })
+        {
+            return true;
+        }
+    }
+    ["先", "只", "仅", "暂时"].iter().any(|modifier| {
+        text.match_indices(modifier).any(|(at, prefix)| {
+            let before = text[..at].trim_end();
+            if ["不", "不要", "别", "不用", "无需", "禁止", "取消"]
+                .iter()
+                .any(|word| before.ends_with(word))
+            {
+                return false;
+            }
+            let rest = text[at + prefix.len()..].trim_start();
+            ["记下来", "记下", "登记", "记录", "记一下"]
+                .iter()
+                .any(|word| {
+                    let Some(object) = rest.strip_prefix(word) else {
+                        return false;
+                    };
+                    let object = object.trim_start();
+                    let object = object.strip_prefix("一下").unwrap_or(object).trim();
+                    matches!(object, "" | "吧" | "就好" | "就行" | "即可")
+                        || (object.starts_with(['这', '那']) && object.ends_with("问题"))
+                        || ["需求", "任务", "工单", "事项", "目标", "草稿"]
+                            .iter()
+                            .any(|name| object.ends_with(name))
+                })
+        })
+    })
+}
+
 // An explicit delay applies to starting the order, not to its due date.
 // Keep this separate from dependencies on acceptance of an earlier item.
 fn deferred_start(clause: &str) -> bool {
@@ -1088,24 +1143,23 @@ fn deferred_start(clause: &str) -> bool {
 }
 
 fn text_holds_run(lower: &str) -> bool {
-    split_clauses(lower)
-        .iter()
-        .any(|clause| queue_without_starting(clause) || deferred_start(clause))
-        || has_any(
-            lower,
-            &[
-                "先不要开工",
-                "先别开工",
-                "暂不开工",
-                "暂时不要开工",
-                "不要开工",
-                "别开工",
-                "don't run",
-                "do not run",
-                "don't start",
-                "do not start",
-            ],
-        )
+    split_clauses(lower).iter().any(|clause| {
+        queue_without_starting(clause) || deferred_start(clause) || record_only(clause)
+    }) || has_any(
+        lower,
+        &[
+            "先不要开工",
+            "先别开工",
+            "暂不开工",
+            "暂时不要开工",
+            "不要开工",
+            "别开工",
+            "don't run",
+            "do not run",
+            "don't start",
+            "do not start",
+        ],
+    )
 }
 
 // A bare "no response" can be a fault report. Only treat it as a
