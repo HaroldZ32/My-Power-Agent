@@ -448,3 +448,57 @@ fn interpreted_member_is_bound_to_the_menu_selection_before_and_after_the_call()
         internal(&mut s, direct(json!({"action":"inbox","project":"demo"})))["board"].clone()
     );
 }
+
+#[test]
+fn named_team_infers_only_members_after_filling_a_vacant_leader_slot() {
+    for (incumbent, explicit, names, leader) in [
+        (false, None, json!(["Nora", "Ellis"]), "4"),
+        (false, Some(1), json!(["Nora", "Ellis"]), "4"),
+        (false, Some(2), json!(["Nora", "Ellis"]), ""),
+        (false, None, json!(["Nora"]), "4"),
+        (true, None, json!(["Nora", "Ellis"]), "1"),
+    ] {
+        let (_fixture, mut s, q, input) = setup_call();
+        if incumbent {
+            let initial = approve(
+                &mut s,
+                &q,
+                json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+                "seed",
+            );
+            staff(&mut s, initial).unwrap();
+        }
+        for (id, name) in [("4", "Nora"), ("5", "Ellis")] {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: name.into(),
+                token_hash: sha256_hex(id),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+        }
+        let before = staff(&mut s, q.clone()).unwrap();
+        let mut answer = json!({"action":"add","leader":true,"names":names,"harness":"codex"});
+        if let Some(count) = explicit {
+            answer["count"] = json!(count);
+        }
+        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+        let draft = finish(&mut s, &input, answer);
+        if leader.is_empty() {
+            assert_eq!(draft["reason"], "unverified_member_list");
+            assert!(draft["review_id"].is_null());
+        } else {
+            assert_eq!(draft["status"], "review", "{draft}");
+            assert_eq!(draft["preview"]["leader"], leader);
+            assert_eq!(
+                draft["preview"]["added"],
+                if names.as_array().unwrap().len() == 1 {
+                    json!(["4"])
+                } else {
+                    json!(["4", "5"])
+                }
+            );
+        }
+        assert_eq!(staff(&mut s, q).unwrap(), before);
+    }
+}
