@@ -421,8 +421,12 @@ async function assistCall(action){
   try{
     const reply=await api(s,body)
     if(!current()){
-      // A close can race the creation of the preview on the server.
-      if(action==='assist.preview'&&reply.status==='review'&&assistMatch(s,ticket,reply))revokeAssistant(s,ticket)
+      // A close can race preview creation or the lookup of a live operation.
+      // Never cancel an arbitrary user-supplied lookup key without a match.
+      if(assistMatch(s,ticket,reply)&&(
+        action==='assist.preview'&&reply.status==='review'||
+        stage==='lookup'&&reply.status==='generating'
+      ))revokeAssistant(s,ticket)
       return
     }
     if(action==='assist.preview'){

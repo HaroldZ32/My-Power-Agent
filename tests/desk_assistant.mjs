@@ -170,3 +170,23 @@ test('closing the assistant revokes the request, keeps the draft and clears shar
     assert.ok(requests.slice(1).every(r=>r.action==='assist.cancel'&&r.request_id==='r'&&!r.text))
   }
 })
+
+test('closing during receipt lookup revokes only a matching live operation',async()=>{
+  for(const [status,instance,expected] of [['generating','i',true],['generating','other',false],['done','i',false]]){
+    const {ui,el,active,requests,info,response}=panel()
+    ui.assistStart(active,info)
+    el('assistant').open=true
+    el('assistKey').value='r'
+    Object.assign(response,{status,instance})
+    const flight=ui.assistCall('assist.receipt')
+    el('assistant').open=false
+    el('assistant').ontoggle()
+    assert.equal(requests.length,1)
+    await flight
+    assert.equal(requests.length,expected?2:1)
+    if(expected){
+      assert.equal(requests[1].action,'assist.cancel')
+      assert.equal(requests[1].request_id,'r')
+    }
+  }
+})
