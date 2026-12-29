@@ -463,6 +463,17 @@ impl Service {
             }
             if matches!(action.as_str(), "move" | "answer" | "rework") {
                 let target = operation["target"].as_str().unwrap_or("");
+                let direct = target.rsplit_once(['，', ',']).filter(|(id, clause)| {
+                    action == "move"
+                        && b.orders.iter().any(|o| o.id == id.trim())
+                        && director::authority::direct_leader_clause(clause)
+                });
+                if direct.is_some() && b.orders.iter().any(|o| o.outcome == target) {
+                    return Ok(json!({"status":"clarify","project":project,"instance":uid,
+                        "summary":"指定的工单编号和直达要求与另一张工单的标题相同，请核对工单。"}));
+                }
+                let target = direct.map_or(target, |(id, _)| id.trim());
+                let addressed_leader = direct.is_some();
                 let mut choices: Vec<_> = b
                     .orders
                     .iter()
@@ -492,6 +503,9 @@ impl Service {
                         json!({"project":project,"instance":uid,"status":"clarify","choices":choices,
                         "summary":"请指定一张符合条件的工单。"}),
                     );
+                }
+                if action == "move" {
+                    operation["direct_to_leader"] = json!(addressed_leader);
                 }
                 if choices[0]["question_id"].is_string() {
                     operation["question_id"] = choices[0]["question_id"].clone();
@@ -822,8 +836,9 @@ impl Service {
                 return conflict("secretary_project_changed");
             }
             let mut board = Board::load(tx, &p)?;
-            let manager_goal = action == "create" && plan["_manager"].is_object();
-            if !manager_goal && before != board.version {
+            let manager_dispatch =
+                matches!(action, "create" | "move") && plan["_manager"].is_object();
+            if before != board.version && !(manager_dispatch && action == "create") {
                 return conflict("stale_work_version");
             }
             if let Some(id) = step["id"].as_str() {
@@ -831,8 +846,11 @@ impl Service {
                     return conflict("stale_work_order");
                 }
             }
-            if manager_goal {
-                if let Some(reply) = routing::before_root(tx, self, &mut plan, &p, &board)? {
+            if action == "move" && !manager_dispatch {
+                routing::check_direct_move(tx, &plan, &board)?;
+            }
+            if manager_dispatch {
+                if let Some(reply) = routing::before_work(tx, self, &mut plan, &p, &board)? {
                     return Ok(ControlOutcome::plain(reply));
                 }
                 // The receipt and audit describe the actual pre-write board.

@@ -5,30 +5,42 @@ use super::*;
 use crate::store::dispatch::{self, Action::Manager};
 use director::authority::{self, Route};
 use personal::dispatch_brief;
+mod scheduling;
+pub(super) use scheduling::check_direct_move;
 
-pub(super) fn pin(tx: &Transaction<'_>, plan: &mut Value, text: &str) -> Result<()> {
-    let Some(instance) = plan["instance"].as_str() else {
-        // A project which is not yet imported has no incumbent dispatcher.
-        return Ok(());
-    };
-    let m = director::appointment(tx)?;
-    let verb = authority::route(
-        &json!({"source":"local_human_composer","model":{"origin":"secretary"}}),
-        &m,
+fn route(m: &Value, plan: &Value, text: &str) -> Result<Route> {
+    authority::route(
+        &json!({"source":"local_human_composer","model":{"origin":"secretary"},
+            "dispatch_constraints":plan["_constraints"]}),
+        m,
         field(plan, "project")?,
-        instance,
+        field(plan, "instance")?,
         &personal::workbench_instruction(text),
         now_ms(),
     )
-    .map_err(|why| Error::Conflict(why.into()))?;
-    if verb == Route::Manager {
+    .map_err(|why| Error::Conflict(why.into()))
+}
+
+pub(super) fn pin(tx: &Transaction<'_>, plan: &mut Value, text: &str) -> Result<()> {
+    if plan["pending"][0]["action"] == "move" {
+        plan["_constraints"] = scheduling::limits(plan);
+    }
+    if !plan["instance"].is_string() {
+        // A project which is not yet imported has no incumbent dispatcher.
+        return Ok(());
+    }
+    let m = director::appointment(tx)?;
+    if route(&m, plan, text)? == Route::Manager {
         if plan["_constraints"]["no_reply"] == true {
             return conflict("manager_reply_held");
         }
         let agent = field(&m, "agent")?;
         let identity = address::person(tx, agent)?.address.identity;
         plan["_manager"] = json!({"agent":agent,"identity":identity,"epoch":m["epoch"]});
-        if plan["pending"][0]["action"] == "create" {
+        if matches!(
+            plan["pending"][0]["action"].as_str(),
+            Some("create" | "move")
+        ) {
             let p = Store::query_project(tx, field(plan, "project")?)?
                 .ok_or_else(|| Error::Conflict("secretary_project_changed".into()))?;
             bind_goal(tx, plan, &p, &Board::load(tx, &p)?)?;
@@ -89,6 +101,10 @@ fn validate(
     let uid = field(plan, "instance")?;
     let m = director::appointment(db)?;
     let bound = &plan["_manager"];
+    let action = field(&plan["pending"][0], "action")?;
+    if action == "move" {
+        scheduling::check(plan, b)?;
+    }
     let compatible_board = match bound.get("goal_binding") {
         Some(guard) => {
             plan["expected_version"]
@@ -101,7 +117,7 @@ fn validate(
         None => plan["expected_version"] == b.version,
     };
     if plan["status"] != "running"
-        || plan["pending"][0]["action"] != "create"
+        || !matches!(action, "create" | "move")
         || m["agent"] != bound["agent"]
         || m["epoch"] != bound["epoch"]
         || bound["identity"] != address::person(db, field(&m, "agent")?)?.address.identity
@@ -152,7 +168,7 @@ fn park(tx: &Transaction<'_>, plan: &mut Value, reason: &str) -> Result<Value> {
 
 /// The job ticket stays inside the control plane. A concurrent replay can
 /// observe a wait, but cannot obtain a second ticket or change the order.
-pub(super) fn before_root(
+pub(super) fn before_work(
     tx: &Transaction<'_>,
     service: &Service,
     plan: &mut Value,
@@ -169,8 +185,12 @@ pub(super) fn before_root(
     }
     let (item, user) = delegation::frozen(tx, plan)?;
     let m = &plan["_manager"];
-    let context = json!({"author":m["agent"],"epoch":m["epoch"],"leader":leader,"user":user,
-        "project":plan["project"],"task":"goal","operation":"create","constraints":plan["_constraints"]});
+    let step = &plan["pending"][0];
+    let mut context = json!({"author":m["agent"],"epoch":m["epoch"],"leader":leader,"user":user,
+        "project":plan["project"],"task":"goal","operation":step["action"],"constraints":plan["_constraints"]});
+    if step["action"] == "move" {
+        scheduling::describe(&mut context, step, b)?;
+    }
     let prior = item.lookup(tx, Manager)?;
     if let Some(record) = &prior {
         match record.state.as_str() {
@@ -181,6 +201,9 @@ pub(super) fn before_root(
                     .ok_or_else(|| Error::Conflict("missing_manager_reply".into()))?;
                 if receipt["recipient"] != leader
                     || receipt["constraints"] != context["constraints"]
+                    || (step["action"] == "move"
+                        && (receipt["order"] != step["id"]
+                            || receipt["position"] != step["position"]))
                 {
                     return conflict("manager_context_changed");
                 }
@@ -278,8 +301,12 @@ pub(super) fn ticket(tx: &Transaction<'_>, service: &Service, req: &Value) -> Re
             }
         };
         let context = json!({"leader":m["leader"],"project":plan["project"],"user":original,"constraints":plan["_constraints"]});
-        let reply =
-            dispatch_brief::goal(&context, &req["reply"]).map_err(|e| Error::Conflict(e.into()))?;
+        let reply = if plan["pending"][0]["action"] == "move" {
+            scheduling::reply(&context, &req["reply"])
+        } else {
+            dispatch_brief::goal(&context, &req["reply"])
+        }
+        .map_err(|e| Error::Conflict(e.into()))?;
         item.complete(tx, Manager, attempt, &reply)?;
         return Ok(json!({"recorded":true}));
     }
