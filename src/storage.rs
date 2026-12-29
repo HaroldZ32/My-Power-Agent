@@ -186,7 +186,7 @@ impl Report {
                 .last()
                 .is_some_and(|d| d.min_writer <= database::MAILBOX_WRITER)
         {
-            self.dispatch_inventory = Store::dispatch_inventory(db)?;
+            self.dispatch_inventory = Store::dispatch_inventory(db, &self.state)?;
         }
         if has_table(db, "maintenance")? {
             self.maintenance = maintenance::active(db)?;
@@ -707,9 +707,10 @@ impl StorageGuard {
                     return Err("storage_migration_count_mismatch".into());
                 }
                 report.counts = after;
-                report.dispatch_inventory =
-                    inspect(&mailbox, |db| Ok(Store::dispatch_inventory(db)?))?
-                        .ok_or("missing mailbox after migration")?;
+                report.dispatch_inventory = inspect(&mailbox, |db| {
+                    Ok(Store::dispatch_inventory(db, &report.state)?)
+                })?
+                .ok_or("missing mailbox after migration")?;
             }
         }
         Ok(report)

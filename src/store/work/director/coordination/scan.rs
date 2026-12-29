@@ -29,10 +29,7 @@ fn classification(card: &Value) -> &'static str {
 }
 
 fn runnable(b: &Board, p: &ProjectRecord, gate: &admission::Gate, o: &Order) -> bool {
-    o.state == "READY" && gate.order(b, o) && o.run.is_none() && {
-        let blockers = b.blockers(o, p);
-        blockers.is_empty() || blockers == ["requires_integration"]
-    }
+    o.state == "READY" && gate.order(b, o) && o.run.is_none() && b.dispatch_blocker(o, p).is_none()
 }
 
 fn alternative(

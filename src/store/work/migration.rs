@@ -176,7 +176,9 @@ impl Inventory {
 impl Store {
     /// Only stable IDs, states and counts leave the mailbox. No prompts,
     /// titles, personal messages, credentials or provider settings.
-    pub(crate) fn dispatch_inventory(db: &Connection) -> Result<Vec<Value>> {
+    /// The connection may point at a scratch copy with replayed WAL frames.
+    /// Check installed model sources in the original state directory.
+    pub(crate) fn dispatch_inventory(db: &Connection, state: &Path) -> Result<Vec<Value>> {
         if !database::has_table(db, "project_instances")?
             || !database::has_table(db, "work_boards")?
             || !database::has_table(db, "work_log")?
@@ -187,20 +189,22 @@ impl Store {
         let mut projects = Vec::new();
         for (name, uid, status, mut board) in boards(db)? {
             let plan = Inventory::read(db, &name, &uid, &board)?;
-            // The serialized board omits the live gate. A changed ceiling
-            // blocks this preview without rewriting the root's intent.
-            board.dispatch.allowed = planning::project_paths(db, &name)?;
-            if !board.orders.is_empty() {
-                let project = Self::query_project(db, &name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                board.hydrate_blockers(db, &project)?;
-            }
             let mut report = json!({"project":name,"instance":uid,"status":status,
                 "project_stopped":plan.stopped,"continue":[],"held":[],"reconcile":[],"closed":[],
                 "retired":{"finite_goal_permissions":plan.limited,
                     "features":["goal_grants","manager_calls","turn_budgets","reply_quotas","meeting_limits","price_filters"]}});
+            if board.orders.is_empty() {
+                projects.push(report);
+                continue;
+            }
+            let project = Self::query_project(db, &name)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            let migrating = migration_pending(db, &name)?;
+            // Evaluate today's permissions without persisting new root intents.
+            board.dispatch.allowed = planning::project_paths(db, &name)?;
+            board.hydrate_blockers(db, &project, Some(state))?;
             for order in &board.orders {
-                let blockers = board.blockers_for_status(order, &status);
+                let blocker = board.dispatch_blocker(order, &project);
                 let root = order.parent.as_ref().unwrap_or(&order.id);
                 let decision = plan
                     .roots
@@ -233,10 +237,17 @@ impl Store {
                     ("held", "check_identity")
                 } else if order.state != "READY" {
                     ("held", order.state.as_str())
-                } else if let Some(blocker) = blockers.first() {
-                    ("held", blocker.as_str())
+                } else if migrating {
+                    ("held", "migration_paused")
+                } else if let Some(reason) = blocker.as_deref() {
+                    ("held", reason)
                 } else if !board.dispatch.permits(order) {
                     ("held", "write_permission_changed")
+                } else if board.enabled
+                    && order.resuming_scope()
+                    && !scope::current(db, &project, &board, order)?
+                {
+                    ("held", "scope_baseline_changed")
                 } else {
                     ("continue", decision.reason.as_str())
                 };
