@@ -1,0 +1,225 @@
+//! Protocol fixtures use opaque values. No prompt or host is simulated.
+use super::*;
+
+fn setup() -> (Store, Value, Value) {
+    let mut s = store();
+    team(&mut s, "delta");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+    s.secretary(
+        &json!({"action":"access","version":v,"project":"delta","instance":uid,"enabled":true}),
+    )
+    .unwrap();
+    let mut msg = message(&s.db, "p-root");
+    msg["text"] = json!(mint_random_hex(16).unwrap());
+    msg["dispatch_protocol"] = json!(2);
+    s.secretary(&msg).unwrap();
+    let t = launch(&s.db, "p-root").unwrap();
+    let spec = json!({"action":"create","project_ref":uid,"outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only"});
+    (s, t, spec)
+}
+
+fn tool(t: &Value, args: &Value) -> Value {
+    json!({"action":"personal.tool","tool":"chat_goal","request_id":t["request_id"],"attempt":t["starts"],"actor":t["to"]["id"],"args":args})
+}
+fn count(db: &Connection, table: &str) -> i64 {
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+fn ask(s: &mut Store, t: &Value) -> Value {
+    let mut call = tool(t, &json!({"question":"Q","choices":["A","B"]}));
+    call["tool"] = json!("chat_question");
+    s.secretary(&call).unwrap().value
+}
+fn resume(s: &mut Store, t: &Value, q: &Value) -> Value {
+    let next=s.secretary(&json!({"action":"personal.decide","decision":"answer","id":q["request"],"revision":q["revision"],"choices":[1]})).unwrap().value;
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":"R"})).unwrap();
+    launch(&s.db, field(&next, "resume_id").unwrap()).unwrap()
+}
+
+#[test]
+fn dispatch_v2_root_survives_flip_reask_and_lost_reply() {
+    let (mut s, t, spec) = setup();
+    let q = ask(&mut s, &t);
+    let root = field(&q, "request").unwrap();
+    let page = requests::build_paged_question(
+        "Q",
+        (0..18).map(|i| i.to_string()).collect(),
+        None,
+        0,
+        false,
+    )
+    .unwrap();
+    s.db.execute(
+        "UPDATE chat_requests SET body=json_patch(body,?) WHERE id=?",
+        params![page.to_string(), root],
+    )
+    .unwrap();
+    let flip=s.secretary(&json!({"action":"personal.decide","decision":"answer","id":root,"revision":1,"choices":[8]})).unwrap().value;
+    let first = resume(&mut s, &t, &json!({"request":flip["next_id"],"revision":1}));
+    let next = ask(&mut s, &first);
+    assert_eq!(next["root_question_id"], root);
+    let last = resume(&mut s, &first, &next);
+    assert_eq!(count(&s.db, "dispatch_sources"), 0);
+    let req = tool(&last, &spec);
+    let a = s.secretary(&req).unwrap().value;
+    assert!(a["goal"].is_string(), "{a}");
+    let b = s.secretary(&req).unwrap().value;
+    assert_eq!(a["goal"], b["goal"]);
+    assert_eq!(a["operation_id"], b["operation_id"]);
+    assert_eq!(
+        s.db.query_row("SELECT question_id FROM dispatch_call_items", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        root
+    );
+    database::dispatch::verify(&s.db, 59).unwrap();
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+    let mut bad = req.clone();
+    bad["args"]["outcome"] = json!(mint_random_hex(8).unwrap());
+    let clash = s.secretary(&bad).unwrap().value;
+    assert_eq!(clash["state"], "conflict");
+    assert_eq!(clash["operation_id"], a["operation_id"]);
+    bad["args"]["item"] = json!(4);
+    assert!(s.secretary(&bad).is_err());
+    assert_eq!(count(&s.db, "dispatch_call_items"), 1);
+}
+
+#[test]
+fn dispatch_v2_atomic_batch_and_replay() {
+    let (mut s, t, mut spec) = setup();
+    spec.as_object_mut().unwrap().remove("action");
+    let req = tool(&t, &json!({"action":"create","items":[spec,spec]}));
+    s.db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON dispatch_items WHEN NEW.slot=1 BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+    assert!(s.secretary(&req).is_err());
+    for table in [
+        "dispatch_sources",
+        "dispatch_items",
+        "dispatch_call_items",
+        "chat_calls",
+        "order_dispatch",
+    ] {
+        assert_eq!(count(&s.db, table), 0);
+    }
+    s.db.execute_batch("DROP TRIGGER fail_second").unwrap();
+    let a = s.secretary(&req).unwrap().value;
+    assert!(a["items"][0]["goal"].is_string(), "{a}");
+    assert_ne!(a["items"][0]["goal"], a["items"][1]["goal"]);
+    let b = s.secretary(&req).unwrap().value;
+    for i in 0..2 {
+        assert_eq!(b["items"][i]["goal"], a["items"][i]["goal"]);
+    }
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+}
+
+#[test]
+fn dispatch_v2_approval_consumes_only_its_operation() {
+    let (mut s, t, mut spec) = setup();
+    spec["review"] = json!("before_dispatch");
+    let req = tool(&t, &spec);
+    let a = s.secretary(&req).unwrap().value;
+    assert_eq!(a["state"], "needs_review", "{a}");
+    assert_eq!(s.secretary(&req).unwrap().value["request"], a["request"]);
+    let q = ask(&mut s, &t);
+    let q2 = ask(&mut s, &t);
+    assert_ne!(q["request"], q2["request"]);
+    let r = requests::get(&s.db, field(&a, "request").unwrap()).unwrap();
+    let mut approve = json!({"action":"personal.decide","decision":"approve","revision":r["revision"],"id":r["id"]});
+    assert!(s.secretary(&approve).is_err());
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+    approve["review_id"] = r["review_id"].clone();
+    let goal = s.secretary(&approve).unwrap().value;
+    assert!(goal["goal"].is_string(), "{goal}");
+    assert_eq!(s.secretary(&approve).unwrap().value["goal"], goal["goal"]);
+    assert_eq!(s.secretary(&req).unwrap().value["goal"], goal["goal"]);
+    database::dispatch::verify(&s.db, 59).unwrap();
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+    assert_eq!(
+        list(&s.db, &json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn dispatch_v2_two_independent_roots_allocate_distinct_slots() {
+    let (mut s, t, spec) = setup();
+    let a = ask(&mut s, &t);
+    let b = ask(&mut s, &t);
+    let decision = |q: &Value| json!({"action":"personal.decide","decision":"answer","id":q["request"],"revision":q["revision"],"choices":[2]});
+    let r1 = s.secretary(&decision(&b)).unwrap().value;
+    let r2 = s.secretary(&decision(&a)).unwrap().value;
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":"R"})).unwrap();
+    recover(&s.db).unwrap();
+    let work = requests::items::unsent(&s.db).unwrap();
+    assert_eq!(work.as_array().unwrap().len(), 2);
+    for (i, (q, r)) in [(&b, r1), (&a, r2)].into_iter().enumerate() {
+        let job = launch(&s.db, field(&r, "resume_id").unwrap()).unwrap();
+        let reply = s.secretary(&tool(&job, &spec)).unwrap().value;
+        assert_eq!(reply["item"], i + 1);
+        assert!(reply["goal"].is_string(), "{reply}");
+        let slot=s.db.query_row("SELECT i.slot FROM dispatch_items i JOIN dispatch_call_items m ON i.evidence=m.operation_id WHERE m.question_id=?",
+            [field(q,"request").unwrap()],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(slot, i as i64);
+        finish(&s.db,&json!({"action":"personal.finish","request_id":job["request_id"],"attempt":job["starts"],"answer":"R"})).unwrap();
+    }
+    assert_eq!(count(&s.db, "dispatch_sources"), 1);
+    assert_eq!(count(&s.db, "dispatch_call_items"), 2);
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+}
+
+#[test]
+fn dispatch_v2_pending_selection_retains_limits_and_rejects_rebinding() {
+    let (mut s, t, spec) = setup();
+    let mut pending = spec.clone();
+    pending.as_object_mut().unwrap().remove("project_ref");
+    pending["pending"] = t["project_set_ref"].clone();
+    pending["delivery"] = json!("local_only");
+    let a = s.secretary(&tool(&t, &pending)).unwrap().value;
+    assert_eq!(a["state"], "needs_input", "{a}");
+    assert_eq!(count(&s.db, "dispatch_items"), 0);
+    let job = resume(&mut s, &t, &a);
+    let mut changed = spec.clone();
+    changed["project_ref"] = json!(mint_random_hex(16).unwrap());
+    assert!(s.secretary(&tool(&job, &changed)).is_err());
+    let reply = s.secretary(&tool(&job, &spec)).unwrap().value;
+    assert_eq!(reply["operation_id"], a["operation_id"]);
+    assert!(reply["goal"].is_string(), "{reply}");
+    let replay = s.secretary(&tool(&job, &spec)).unwrap().value;
+    assert_eq!(reply["goal"], replay["goal"]);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT constraints_json->>'$.create.delivery' FROM dispatch_items",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "local_only"
+    );
+    assert_eq!(count(&s.db, "dispatch_call_items"), 1);
+    database::dispatch::verify(&s.db, 59).unwrap();
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+}
+
+#[test]
+fn dispatch_v2_revoked_grant_does_not_survive_review_or_enable_siblings() {
+    let (mut s, t, mut spec) = setup();
+    spec["review"] = json!("before_dispatch");
+    let a = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let r = requests::get(&s.db, field(&a, "request").unwrap()).unwrap();
+    let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+    s.secretary(&json!({"action":"access","version":v,"project":"delta","instance":spec["project_ref"],"enabled":false})).unwrap();
+    let approve = json!({"action":"personal.decide","decision":"approve","revision":r["revision"],"id":r["id"],"review_id":r["review_id"]});
+    assert!(s.secretary(&approve).is_err());
+    spec["item"] = json!(2);
+    spec["review"] = json!("policy");
+    assert_eq!(
+        s.secretary(&tool(&t, &spec)).unwrap().value["state"],
+        "denied"
+    );
+    assert_eq!(count(&s.db, "dispatch_items"), 0);
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+}

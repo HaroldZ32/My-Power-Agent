@@ -314,7 +314,7 @@ impl ControlPlaneHandle {
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
             }
-            let needs_platform = planning
+            let needs_platform = (planning && scope.context["dispatch_protocol"] != 2)
                 || (req["op"] == "chat_lookup"
                     && scope.role == ServiceRole::Secretary
                     && matches!(
@@ -644,6 +644,19 @@ impl ControlPlaneHandle {
             exec_socket: None,
             excerpt_only: false,
             channel_env: BTreeMap::from([
+                (
+                    "MPA_CHAT_PROTOCOL".into(),
+                    if context["dispatch_protocol"] == 2 {
+                        if context["dispatch_role"] == "leader" {
+                            "2-bound"
+                        } else {
+                            "2"
+                        }
+                    } else {
+                        "1"
+                    }
+                    .into(),
+                ),
                 (
                     "MPA_PROJECT_ROLE".into(),
                     if turn_key.is_string() && role == ServiceRole::Secretary {

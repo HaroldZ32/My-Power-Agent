@@ -24,6 +24,7 @@ pub(in crate::store) fn initialize_delivery_plans(db: &mut Connection) -> rusqli
 fn requests(db: &Connection, uid: &str, b: &Board, r: &Value) -> Result<Value> {
     let v = promotion::approved(db, uid, r)?;
     let id = field(r, "order_id")?;
+    issuance::check_delivery(db, uid, id)?;
     let source = &b.orders[b.index(id)?];
     if v["order_id"] != id
         || v["revision"] != r["revision"]
@@ -109,6 +110,7 @@ pub(in crate::store::work) fn prepare(
     }
     let uid = knowledge::uid(db, &p.name)?;
     let id = field(r, "order_id")?;
+    issuance::check_delivery(db, &uid, id)?;
     let selected = requests(db, &uid, b, r)?;
     let revision = integer(r.get("revision"), 1, i64::MAX, "invalid_revision")?;
     let snapshot = field(r, "snapshot_id")?;

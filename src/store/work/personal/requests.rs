@@ -6,6 +6,7 @@ pub(super) mod items;
 mod lookup;
 pub(super) mod native;
 pub(in crate::store) mod plans;
+pub(in crate::store::work) mod v2;
 
 // Bound the model context, not the ledger. Keep the tail in chronological
 // order so recent decisions and receipts survive long research turns.
@@ -539,12 +540,18 @@ impl Call<'_> {
             // An appointment is part of the local permission, not a model input.
             source.remove("membership");
         }
+        if self.turn["dispatch_protocol"] == 2
+            && self.tool == "chat_lookup"
+            && result["state"] == "verified"
+        {
+            v2::assignee_refs(self.turn, resource, &mut result);
+        }
         summarize_staffing_receipt(&mut result);
         if result.to_string().len() > MAX_TOOL_RESULT_BYTES {
             return invalid("tool_result_too_large");
         }
         self.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,?,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state'='waiting'",
+            ON CONFLICT(id) DO UPDATE SET scope=excluded.scope,result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state' IN ('waiting','accepting')",
             params![self.id,self.session(),self.key(),self.tool,self.scope(resource),self.args.to_string(),result.to_string(),now])?;
         let event = json!({"tool":self.tool,"call_id":self.id,"observed_ms":now,"source":resource,"state":result["state"],"request":result["request"],"input_version":result["input_version"]});
         self.db.execute("UPDATE personal_turns SET body=json_insert(json_set(body,'$.restricted',json('true'),'$.calls',coalesce(body->'calls',json('[]'))->'$'),'$.calls[#]',json(?)) WHERE request_id=?",
@@ -949,7 +956,9 @@ pub(in crate::store::work) fn tool_with_capacity(
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
-    if turn["resume_id"].is_string() && !matches!(tool, "chat_lookup" | "chat_question") {
+    if (turn["resume_id"].is_string() || turn["dispatch_protocol"] == 2)
+        && !matches!(tool, "chat_lookup" | "chat_question")
+    {
         return conflict("resume_requires_bound_item");
     }
     let call = Call {
@@ -1264,6 +1273,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         _ if expired => json!({"state":"expired"}),
         (_, "cancel") => json!({"state":"cancelled"}),
         ("permission" | "plan", "deny") => json!({"state":"denied"}),
+        ("plan", "approve" | "edit") if item => return conflict("item_review_required"),
         ("plan", "approve") => return plans::authorize(db, &request, req),
         (kind, choice) => {
             current(db, &turn)?;
@@ -1364,6 +1374,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "local_choices",
                                     "root_question_id",
                                     "operation_id",
+                                    "create",
+                                    "selected_instance",
                                     "dispatch_protocol",
                                     "call_turn",
                                 ] {
@@ -1482,7 +1494,11 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                         let selected = options
                             .get(index - 1)
                             .ok_or_else(|| Error::Request("invalid_choice".into()))?;
-                        call.check_project_choice(selected)?;
+                        if item {
+                            v2::check_choice(db, &turn, selected)?;
+                        } else {
+                            call.check_project_choice(selected)?;
+                        }
                         let selected_reply = json!({"state":"answered","project":selected["project"],"instance":selected["instance"],"source":{"kind":"selected_project"}});
                         if item {
                             selected_reply
@@ -2296,7 +2312,11 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             .flatten()
             .find(|o| o["project"] == c["project"] && o["instance"] == c["instance"])
             .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
-        call()?.check_project_choice(selected)?;
+        if turn["dispatch_protocol"] == 2 {
+            v2::check_choice(db, turn, selected)?;
+        } else {
+            call()?.check_project_choice(selected)?;
+        }
     }
     if r["kind"] == "permission" {
         let call = call()?;

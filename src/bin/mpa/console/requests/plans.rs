@@ -222,6 +222,60 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 }
 
 fn effects(e: &Value, lines: &mut Vec<String>) {
+    if e["kind"] == "goal" && e["action"] == "create" && e["input"]["item"].is_number() {
+        let input = &e["input"];
+        lines.push(format!(
+            "{} {} · {} · {}",
+            tr("Project", "项目"),
+            label(&e["target"]["project"]),
+            label(&e["target"]["instance"]),
+            input["item"]
+        ));
+        lines.push(format!(
+            "{} #{} · {} #{}",
+            tr("Leader", "负责人"),
+            label(&e["leader"]),
+            tr("Manager", "经理"),
+            label(&e["dispatcher"])
+        ));
+        for (key, en, zh) in [
+            ("outcome", "Outcome", "成果"),
+            ("scope", "Scope", "范围"),
+            ("acceptance", "Acceptance", "验收"),
+            ("verification", "Verification", "验证"),
+            ("work_kind", "Kind", "任务类型"),
+            ("dispatch", "Dispatch", "派发"),
+            ("meeting_when", "Meeting", "会议"),
+            ("delivery", "Delivery", "交付"),
+            ("assignee_ref", "Assignee reference", "经办人引用"),
+        ] {
+            if input[key].is_string() {
+                lines.push(format!("{} · {}", tr(en, zh), label(&input[key])));
+            }
+        }
+        for (key, en, zh) in [
+            ("allow", "Allowed", "允许写入"),
+            ("exclude", "Excluded", "排除路径"),
+        ] {
+            for path in items(&input["write_scope"][key]) {
+                lines.push(format!("{} · {}", tr(en, zh), label(path)));
+            }
+        }
+        for (key, en, zh) in [
+            ("reserve_decision", "Reserve the decision", "由用户拍板"),
+            (
+                "require_independent",
+                "Independent verification",
+                "独立复验",
+            ),
+            ("no_reply", "No follow-up", "无需续答"),
+        ] {
+            if input[key] == true {
+                lines.push(tr(en, zh).into());
+            }
+        }
+        return;
+    }
     let manager = &e["manager"];
     if e["action"] == "consult_manager" {
         let profile = &manager["profile"];

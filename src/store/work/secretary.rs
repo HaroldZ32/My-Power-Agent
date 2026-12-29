@@ -121,6 +121,14 @@ pub(in crate::store::work) fn report_access(
     Ok(service.policy.roots.contains_key(project) && service.bindings["instances"][project] == uid)
 }
 
+pub(super) fn dispatch_access(db: &Connection, project: &str, uid: &str) -> Result<Option<i64>> {
+    let s = Service::load(db)?;
+    Ok((s.policy.allow.contains("create")
+        && s.policy.roots.contains_key(project)
+        && s.bindings["instances"][project] == uid)
+        .then_some(s.version))
+}
+
 struct Service {
     id: String,
     version: i64,
@@ -898,7 +906,9 @@ impl Store {
         ) {
             inquiries::handle(&tx, req, self.capacity)?
         } else if req["action"] == "personal.tool" {
-            ControlOutcome::plain(personal::tool_with_capacity(&tx, req, self.capacity)?)
+            personal::tool_tx(&tx, req, self.capacity)?
+        } else if req["action"] == "personal.decide" && req["decision"] == "approve" {
+            personal::approve_tx(&tx, req)?
         } else if req["action"] == "personal.perform" {
             personal::perform(&tx, req, self.capacity)?
         } else {
