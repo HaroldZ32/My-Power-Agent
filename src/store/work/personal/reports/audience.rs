@@ -81,6 +81,11 @@ pub(super) fn access(
         return Ok(None);
     };
     if device == "local-admin" {
+        // Legacy sources used the original work_log key. A different
+        // instance's prefix stays intact and local_created rejects internal IDs.
+        let request = request
+            .strip_prefix(&protocol::direct_prefix(uid))
+            .unwrap_or(request);
         let permitted =
             target == uid && session == uid && local_created(db, project, root, Some(request))?;
         return Ok(permitted.then_some(Route::LocalOnly));
