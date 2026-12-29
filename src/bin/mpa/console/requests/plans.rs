@@ -231,7 +231,7 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
     }
 }
 
-fn effects(e: &Value, lines: &mut Vec<String>) {
+fn effects(e: &Value, lines: &mut Vec<String>, delegated: bool) {
     let manager = &e["manager"];
     if e["action"] == "consult_manager" {
         let profile = &manager["profile"];
@@ -244,13 +244,18 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
             label(&profile["profile_id"]),
             label(&manager["account"])
         ));
-        lines.push(
+        let notice = if delegated && e["kind"] != "staffing" {
+            tr(
+                "Dispatch depends on your instructions and the manager’s current authority.",
+                "系统会核对你的交办要求和总经理当前权限，再决定能否直接派单。",
+            )
+        } else {
             tr(
                 "Ask the manager for advice. Work waits for a separate decision.",
                 "请总经理提供建议 · 暂不开工，收到建议后另行核对",
             )
-            .into(),
-        );
+        };
+        lines.push(notice.into());
         lines.push(tr("Data sent to the manager", "发给总经理的内容").into());
         let c = &e["context"];
         let intent = match text(&c["task"]) {
@@ -420,13 +425,13 @@ pub(in crate::console) fn recorded_plan(r: &Value) -> String {
 
 fn describe(r: &Value, actionable: bool) -> String {
     let cat = super::category_label(r);
-    let uni = super::unified_state_label(r["unified_state"].as_str().unwrap_or(
-        if r["state"] == "done" {
+    let uni = super::progress_label(r).unwrap_or_else(|| {
+        super::unified_state_label(if r["state"] == "done" {
             "completed"
         } else {
             "pending"
-        },
-    ));
+        })
+    });
     let mut lines = vec![
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
@@ -507,10 +512,14 @@ fn describe(r: &Value, actionable: bool) -> String {
             ));
         }
     }
-    effects(&r["effect"], &mut lines);
+    effects(
+        &r["effect"],
+        &mut lines,
+        r["decision"]["decision"] == "manager_advice",
+    );
     if r["previous_effect"].is_object() && r["previous_effect"]["action"] != "consult_manager" {
         lines.push(tr("Previous effects", "变更前").into());
-        effects(&r["previous_effect"], &mut lines);
+        effects(&r["previous_effect"], &mut lines, false);
     }
     lines.push(format!(
         "{} {}",

@@ -189,7 +189,26 @@ pub(super) fn topic(s: &str) -> &str {
     }
 }
 
+// The durable consultation is inspectable with Ctrl+O. It is already
+// executing, so its presence in the request list is not a user decision.
+pub(in crate::console) fn consulting_manager(r: &Value) -> bool {
+    r["kind"] == "plan"
+        && r["state"] == "executing"
+        && r["decision"]["decision"] == "manager_advice"
+}
+
+pub(in crate::console) fn progress_label(r: &Value) -> Option<&str> {
+    if consulting_manager(r) {
+        Some(tr("In progress", "办理中"))
+    } else {
+        r["unified_state"].as_str().map(unified_state_label)
+    }
+}
+
 pub(in crate::console) fn category_label(r: &Value) -> &'static str {
+    if consulting_manager(r) {
+        return tr("Manager consultation", "总经理咨询");
+    }
     match text(&r["category"]) {
         "read_permission" => tr("Read permission", "读取许可"),
         "user_choice" => tr("User choice", "自选"),
@@ -227,7 +246,11 @@ pub(super) fn title(r: &Value) -> String {
     match text(&r["kind"]) {
         "plan" => format!(
             "{} · {} · {} · v{}",
-            tr("Review", "方案核对"),
+            if consulting_manager(r) {
+                tr("Consulting manager", "总经理拟案中")
+            } else {
+                tr("Review", "方案核对")
+            },
             plans::proposer(r),
             view::visible(text(&r["original"])),
             r["revision"]
@@ -331,7 +354,7 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
-            if self.executing() && self.request["decision"]["decision"] == "manager_advice" {
+            if consulting_manager(&self.request) {
                 return vec![
                     tr("Continue in background", "继续在后台咨询").into(),
                     tr("Stop consultation", "中断咨询").into(),
@@ -452,10 +475,7 @@ impl Panel {
         let index = self.selection?;
         let len = self.options().len();
         if self.plan() {
-            if index == 0
-                && self.executing()
-                && self.request["decision"]["decision"] == "manager_advice"
-            {
+            if index == 0 && consulting_manager(&self.request) {
                 return Some(self.send("defer"));
             }
             if index == 0 {
@@ -565,6 +585,8 @@ impl Panel {
             tr("Host permission", "宿主许可")
         } else if r["native"] == true {
             tr("Host question", "宿主提问")
+        } else if consulting_manager(r) {
+            tr("Consulting manager", "总经理拟案中")
         } else if self.plan() {
             tr("Review plan", "方案核对")
         } else if self.permission() {

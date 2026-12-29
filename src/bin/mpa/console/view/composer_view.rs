@@ -159,7 +159,16 @@ impl App {
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
         } else if self.personal_home() && !self.personal.pending.is_empty() {
-            tr("Ctrl+O · Pending request", "Ctrl+O · 待处理请求")
+            if self
+                .personal
+                .pending
+                .iter()
+                .all(requests::consulting_manager)
+            {
+                tr("Ctrl+O · Manager progress", "Ctrl+O · 总经理进度")
+            } else {
+                tr("Ctrl+O · Pending request", "Ctrl+O · 待处理请求")
+            }
         } else if self.personal_home() && !self.personal.other_pending.is_empty() {
             let sender = &self.personal.other_pending[0]["peer"];
             other = format!(

@@ -375,9 +375,17 @@ def stop_consultation(lab):
                 send(api, tty, "给 a 登记一个新的导出目标。", project="a", action="create",
                      dispatch="register", outcome="Reports", scope="export", acceptance="x", verification="y")
                 assert started.wait(timeout=35)
-                tty.wait("总经理拟案中", also=("Esc 中断",))
+                frame = tty.wait("总经理拟案中", also=("Esc 中断", "Ctrl+O"))
                 live, = turns(lab)["pending"]
                 assert live["state"] == "executing" and live["decision"]["decision"] == "manager_advice"
+                tty.keys("C-o")
+                detail = tty.wait("继续在后台咨询", also=("中断咨询",))
+                assert "待处理请求" not in frame and "总经理进度" in frame
+                assert "总经理拟案中" in detail
+                for label in ("方案核对", "未批方案", "待批", "另行核对", "仅批准本版"):
+                    assert label not in detail, label
+                tty.keys("1", "Enter")
+                tty.wait("总经理拟案中", also=("Esc 中断",), absent=("中断咨询",))
                 tty.keys("Escape")
                 lab.until(lambda: turns(lab), lambda page: not page["pending"] and
                           page["items"][-1]["status"] == "interrupted", timeout=10)

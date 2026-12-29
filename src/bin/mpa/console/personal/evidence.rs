@@ -94,10 +94,8 @@ fn explain(report: &Value) -> String {
     }
     if request.is_object() {
         let cat = requests::category_label(request);
-        let uni = request["unified_state"]
-            .as_str()
-            .map(requests::unified_state_label)
-            .unwrap_or_else(|| status(text(&request["state"])));
+        let uni =
+            requests::progress_label(request).unwrap_or_else(|| status(text(&request["state"])));
         lines.push(format!(
             "{} v{} · {cat} · {uni} ({}) · {}",
             tr("Request", "请求"),
