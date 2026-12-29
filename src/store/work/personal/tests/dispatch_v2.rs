@@ -392,6 +392,67 @@ fn dispatch_v2_existing_goal_replay_preserves_the_exact_pending_review() {
 }
 
 #[test]
+fn dispatch_v2_approved_dependency_accepts_only_later_authenticated_disclosures() {
+    for replace in [false, true] {
+        let (mut s, t, mut spec) = setup();
+        let first = s.secretary(&tool(&t, &spec)).unwrap().value;
+        let mut other = spec.clone();
+        other["item"] = json!(4);
+        let sibling = s.secretary(&tool(&t, &other)).unwrap().value;
+        let mut detail = tool(
+            &t,
+            &json!({"project":"delta","view":"progress","order_id":first["goal"]}),
+        );
+        detail["tool"] = json!("chat_lookup");
+        let read = s.secretary(&detail).unwrap().value;
+        assert_eq!(read["state"], "verified");
+        spec.as_object_mut().unwrap().remove("action");
+        spec["item"] = json!(3);
+        let mut dependent = spec.clone();
+        dependent["item"] = json!(2);
+        dependent["after"] = json!([{"item":3,"receipt":"approved"}]);
+        let a = s
+            .secretary(&tool(
+                &t,
+                &json!({"action":"create","items":[dependent,spec]}),
+            ))
+            .unwrap()
+            .value;
+        let choice = |i: usize| {
+            let q = &a["items"][i];
+            (q["request"].clone(), q["revision"].clone())
+        };
+        let approve = |s: &mut Store, i: usize| {
+            let (id, revision) = choice(i);
+            let card = requests::get(&s.db, id.as_str().unwrap()).unwrap();
+            s.secretary(&json!({"action":"personal.decide","decision":"approve","id":id,"revision":revision,"review_id":card["review_id"]})).unwrap().value
+        };
+        assert_eq!(approve(&mut s, 0)["state"], "blocked");
+        detail["args"]["order_id"] = sibling["goal"].clone();
+        let later = s.secretary(&detail).unwrap().value;
+        assert_ne!(later["call_id"], read["call_id"]);
+        assert_eq!(
+            receipt(&s.db, "p-root").unwrap()["review_sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        if replace {
+            s.db.execute("UPDATE dispatch_items SET constraints_json=json_set(constraints_json,'$.review_sources[0].call_id','other') WHERE slot=1",[]).unwrap();
+        }
+        assert!(approve(&mut s, 1)["goal"].is_string());
+        assert_eq!(count(&s.db, "order_dispatch"), if replace { 3 } else { 4 });
+        assert_eq!(
+            receipt(&s.db, "p-root").unwrap()["review_sources"][1]["call_id"],
+            later["call_id"]
+        );
+        approve(&mut s, 1);
+        assert_eq!(count(&s.db, "order_dispatch"), if replace { 3 } else { 4 });
+    }
+}
+
+#[test]
 fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() {
     let (mut s, t, spec) = setup();
     let r = s.secretary(&tool(&t, &spec)).unwrap().value;

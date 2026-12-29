@@ -653,37 +653,7 @@ pub(in crate::store::work) fn approve_tx(
         existing::apply(tx, &parent, &q, req)?
     } else {
         let op = field(&q, "operation_id")?;
-        let spec: Create = decode(q["limits"]["create"].to_string())?;
-        let mut limits = constraints(tx, &parent, &spec)?;
-        // A later independent lookup cannot have influenced this already
-        // frozen proposal. Keep its evidence only if the original log remains
-        // an exact prefix. Always revalidate all current grants above.
-        let old = q["limits"]["review_sources"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let current = limits["review_sources"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if !current.starts_with(old) {
-            return conflict("stale_review");
-        }
-        for later in &current[old.len()..] {
-            if later["audience"]!=parent["to"]["identity"] || !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_calls p JOIN chat_calls d ON p.session=d.session AND d.seq>p.seq
-             JOIN personal_turns t ON t.request_id=d.turn AND t.body->>'session'=d.session
-             WHERE p.id=? AND p.session=? AND d.id=? AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)",
-            params![field(&q,"call_id")?,field(&q,"session")?,field(later,"call_id")?,field(&parent["to"],"identity")?,field(&q,"turn")?],
-            |r|r.get::<_,bool>(0))? {return conflict("stale_review");}
-        }
-        limits["review_sources"] = q["limits"]["review_sources"].clone();
-        if q["limits"] != limits
-            || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
-        {
-            return conflict("stale_review");
-        }
-        limits["reviewed"] = json!(true);
+        let limits = approved_constraints(tx, &parent, &q)?;
         bind(tx, &parent, op, &limits)?
     };
     out.value["id"] = q["id"].clone();
@@ -692,4 +662,40 @@ pub(in crate::store::work) fn approve_tx(
     if tx.execute("UPDATE chat_requests SET state='done',decision=?,receipt=? WHERE id=? AND turn=? AND revision=? AND expires_ms>? AND decision IS NULL
           AND state IN ('item_pending','item_deferred')",params![req.to_string(),out.value.to_string(),field(&q,"id")?,field(&q,"turn")?,q["revision"].as_i64(),now_ms()])?!=1{return conflict("inactive_chat_request");}
     Ok(out)
+}
+
+fn approved_constraints(tx: &Transaction<'_>, parent: &Value, q: &Value) -> Result<Value> {
+    let op = field(q, "operation_id")?;
+    let spec: Create = decode(q["limits"]["create"].to_string())?;
+    let mut limits = constraints(tx, parent, &spec)?;
+    // A later independent lookup cannot have influenced this already
+    // frozen proposal. Keep its evidence only if the original log remains
+    // an exact prefix. Always revalidate all current grants above.
+    let old = q["limits"]["review_sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let current = limits["review_sources"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !current.starts_with(old) {
+        return conflict("stale_review");
+    }
+    for later in &current[old.len()..] {
+        if later["audience"]!=parent["to"]["identity"] || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_calls p JOIN chat_calls d ON p.session=d.session AND d.seq>p.seq
+             JOIN personal_turns t ON t.request_id=d.turn AND t.body->>'session'=d.session
+             WHERE p.id=? AND p.session=? AND d.id=? AND t.identity=? AND coalesce(t.body->>'parent_turn',t.request_id)=?)",
+            params![field(q,"call_id")?,field(q,"session")?,field(later,"call_id")?,field(&parent["to"],"identity")?,field(q,"turn")?],
+            |r|r.get::<_,bool>(0))? {return conflict("stale_review");}
+    }
+    limits["review_sources"] = q["limits"]["review_sources"].clone();
+    if q["limits"] != limits
+        || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
+    {
+        return conflict("stale_review");
+    }
+    limits["reviewed"] = json!(true);
+    Ok(limits)
 }

@@ -61,8 +61,28 @@ fn resume(
     {
         return conflict("dispatch_authority_changed");
     }
-    let mut fresh = constraints(tx, &t, &spec)?;
-    fresh["reviewed"] = saved["reviewed"].clone();
+    let fresh = if saved["reviewed"] == true {
+        // Reuse the exact approved effect, including its original disclosure
+        // prefix, but check the current project and appointment again.
+        let id = tx
+            .query_row(
+                "SELECT q.id FROM chat_requests q JOIN dispatch_sources s
+             ON s.request=q.turn AND s.session=q.session AND s.audience=q.identity
+             WHERE s.id=?1 AND q.turn=?2 AND q.body->>'operation_id'=?3
+               AND q.kind='plan' AND q.state='done' AND q.decision->>'decision'='approve'
+               AND q.decision->>'review_id'=q.body->>'review_id' AND q.receipt->>'operation_id'=?3
+               AND q.decision->>'revision'=q.revision AND q.decision->>'id'=q.id",
+                params![source, parent, op],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::Conflict("stale_review".into()))?;
+        let q = get(tx, &id)?;
+        items::check(tx, &q, &t)?;
+        approved_constraints(tx, &t, &q)?
+    } else {
+        constraints(tx, &t, &spec)?
+    };
     if fresh != *saved {
         return conflict("dispatch_item_changed");
     }
