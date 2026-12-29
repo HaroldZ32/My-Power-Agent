@@ -59,13 +59,26 @@ impl App {
         client: &AdminClient,
         raw: &str,
     ) -> Result<()> {
-        if !self.room.status["policy"]["secretary"].is_object()
-            || !items(&self.room.status["capabilities"])
-                .iter()
-                .any(|v| v == "secretary.interpret.v1")
-            || !agent_channel::secretary::proposal::interpret::eligible(raw, self.proposal_active())
-            || !self.data["board"]["instance"].is_string()
-        {
+        let can_offer = self.room.status["policy"]["secretary"].is_object()
+            && self.capability("secretary.interpret.v1")
+            && agent_channel::secretary::proposal::interpret::eligible(raw, self.proposal_active())
+            && self.data["board"]["instance"].is_string();
+        // Disabling the model prevents a new turn, but the original instance
+        // can still resolve its outstanding receipt without sending the text.
+        if let Some(prior) = self.pending_interpretation(raw).cloned() {
+            self.clear_dialogue();
+            let Ok(receipt) = interpretation_receipt(client, &prior).await else {
+                self.unknown_interpretation(&prior, false);
+                return Ok(());
+            };
+            let unreserved = receipt["status"] == "unreserved";
+            self.interpreted(client, prior, receipt).await?;
+            // Only a validated, permanently closed key allows a fresh offer.
+            if !unreserved || !can_offer {
+                return Ok(());
+            }
+        }
+        if !can_offer {
             self.dialog=Some(Dialog::Notice(tr(
                 "Draft kept locally. /staff opens team setup, /model opens settings, /chat shares a note. Use /ask to review a separate model question.",
                 "原稿留在本机。/staff 手选人员，/model 设置模型，/chat 共享消息，/ask 单独核对咨询内容。").into()));
@@ -78,29 +91,6 @@ impl App {
         if self.proposal_active() {
             request["draft_id"] = d["draft_id"].clone();
             request["revision"] = d["revision"].clone();
-        }
-        if let Some(prior) = self.pending_interpretation(raw).cloned() {
-            self.clear_dialogue();
-            let Ok(receipt) = interpretation_receipt(client, &prior).await else {
-                self.unknown_interpretation(&prior, false);
-                return Ok(());
-            };
-            if receipt["status"] != "unreserved" {
-                return self.interpreted(client, prior, receipt).await.map(|_| ());
-            }
-            // Only the store can attest that no reservation exists and
-            // permanently fence the old key. A transport error or an
-            // unknown receipt must never grant permission to send again.
-            if receipt["instance"] != prior["expected_instance"]
-                || receipt["request_id"] != prior["request_id"]
-            {
-                return Err("invalid_interpretation_receipt".into());
-            }
-            self.composer
-                .consent
-                .unknown
-                .retain(|old| old["request_id"] != prior["request_id"]);
-            self.composer.consent.permitted = None;
         }
         request["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);
         self.composer.consent.request = Some(request);
@@ -751,6 +741,68 @@ mod dialogue_tests {
                 assert!(app.pending_interpretation(raw).is_some());
             }
             assert!(seen.try_recv().is_err());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_model_recovers_only_the_original_text_and_instance() {
+        use axum::{routing::post, Json, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disabled.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/api/v1/secretary",
+            post(move |Json(req): Json<Value>| {
+                tx.send(req.clone()).unwrap();
+                async move {
+                    Json(json!({"instance":"v","request_id":req["request_id"],
+                        "status":req["request_id"],"kind":"interpret"}))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        for status in ["answer", "unknown", "unreserved"] {
+            let mut app = configured();
+            let mut prior = app.composer.consent.request.take().unwrap();
+            prior["request_id"] = json!(status);
+            app.composer.consent.unknown.push(prior.clone());
+            app.composer.draft.editor.insert("hello");
+            app.room.status["capabilities"] = json!(["secretary.interpret.v1"]);
+            app.room.status["version"] = json!(6);
+            app.room.status["policy"]["secretary"] = Value::Null;
+
+            app.offer_interpretation(&client, "hello again")
+                .await
+                .unwrap();
+            app.data["board"]["instance"] = json!("replacement");
+            app.offer_interpretation(&client, "hello").await.unwrap();
+            assert!(seen.try_recv().is_err());
+            assert_eq!(app.composer.consent.unknown, [prior]);
+            assert!(app.composer.consent.request.is_none());
+            assert_eq!(app.composer.draft.editor.text, "hello");
+
+            app.data["board"]["instance"] = json!("v");
+            app.offer_interpretation(&client, "hello").await.unwrap();
+            assert_eq!(
+                seen.try_recv().expect("same-instance receipt lookup"),
+                json!({"action":"draft","step":"recover_interpretation","project":"demo",
+                    "expected_instance":"v","request_id":status})
+            );
+            assert!(seen.try_recv().is_err());
+            assert!(app.composer.consent.request.is_none());
+            assert!(!app.session_permission());
+            assert_eq!(
+                app.pending_interpretation("hello").is_some(),
+                status == "unknown"
+            );
+            assert_eq!(
+                app.composer.draft.editor.text.is_empty(),
+                status == "answer"
+            );
         }
         server.abort();
     }
