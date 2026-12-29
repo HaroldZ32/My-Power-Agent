@@ -44,9 +44,11 @@ class Model(BaseHTTPRequestHandler):
             for c in req["contents"] for p in c["parts"] if "functionResponse" in p
         ]
         n = len(results)
-        if run.stage == "secretary":
+        # Dispatch can start while the secretary is still returning its receipt.
+        # Identify calls by the role-specific toolset, never a global phase.
+        is_secretary = "secretary_step" in json.dumps(req)
+        if is_secretary:
             owner = run.secretary
-            assert "secretary_step" in json.dumps(req)
         else:
             board = run.board()
             owner = board["active_runs"][0]["owner"]
@@ -55,7 +57,7 @@ class Model(BaseHTTPRequestHandler):
         if n == 0:
             return mcp("whoami")
         assert json.loads(results[0])["agent_id"] == owner
-        if run.stage == "secretary":
+        if is_secretary:
             if n == 1:
                 return mcp("secretary_context")
             step = json.loads(results[-1])
@@ -78,7 +80,12 @@ class Model(BaseHTTPRequestHandler):
         elif len(board["orders"]) == 1:
             child = dict(action="create", owner=MEMBER, outcome="update", scope="docs",
                          acceptance="tested", write_paths=["README.md"])
-            reply = dict(action="wait", actions=[child], note="delegated")
+            root_order = board["orders"][0]
+            assert root_order["planning"] and root_order["dispatch_intent"] == "execute"
+            assert root_order["bound_to_policy"] and root_order["write_paths"] == ["README.md"]
+            plan = dict(scope="README.md", write_paths=["README.md"],
+                        acceptance="append a tested line", verification="review the sealed README.md")
+            reply = dict(action="wait", plan=plan, actions=[child], note="delegated")
         else:
             child = board["orders"][1]
             assert child["state"] == "SUBMITTED" and child["result"] == "tested"
@@ -167,7 +174,7 @@ def exercise(root, api):
         preview = project("snapshots", action="preview_import", **spec)
         for agent in (LEAD, MEMBER):
             execute("mpa_agent", "spawn", "--name", agent, "--id", agent)
-        api.stage = "secretary"
+        api.stage = "intake"
         api.secretary = secretary(action="status")["agent_id"]
         policy = dict(secretary=profile, roots={"snap": str(source)},
                       snapshots={"snap": dict(digest=preview["digest"], write_paths=["README.md"])},
@@ -183,12 +190,11 @@ def exercise(root, api):
         steps = intake["steps"]
         assert [s["action"] for s in steps] == ["import", "team", "create"]
         assert steps[2]["receipt"]["intake"]["snapshot_id"] == steps[0]["receipt"]["import_id"]
-        assert api.calls == [(api.secretary, n) for n in range(6)]
-        assert not api.board()["automatic"]
+        assert [n for owner, n in api.calls if owner == api.secretary] == list(range(6))
+        started = api.board()
+        assert not started["automatic"] and not started["stopped"]
+        assert started["orders"][0]["id"] == intake["order_id"]
         print("Verified hosted intake, team and goal", intake["order_id"])
-        api.calls.clear()
-        api.stage = "work"
-        write(action="automatic", on=True)
         deadline = time.monotonic() + 90
         while True:
             orders = api.board()["orders"]
@@ -198,25 +204,32 @@ def exercise(root, api):
             assert time.monotonic() < deadline, api.calls
             time.sleep(.2)
         write(action="automatic", on=False)
+        assert api.board()["stopped"]
+        assert len(orders) == 2 and not orders[0].get("planning")
+        assert "README.md" in orders[0]["scope"].splitlines()
+        assert "append a tested line" in orders[0]["acceptance"].splitlines()
+        assert "review the sealed README.md" in orders[0]["acceptance"]
+        assert orders[0]["write_paths"] == orders[1]["write_paths"] == ["README.md"]
         assert orders[1]["state"] == "ACCEPTED"
         run = work(action="snapshot.run", run=orders[1]["delivery_run"])
         assert run["seal"]["paths"] == ["README.md"]
         assert (source / "README.md").read_text() == "original\n"
         assert not (source / ".git").exists()
-        assert api.calls == [(s, n) for s in (LEAD, MEMBER, LEAD)
-                             for n in range(4 if s == MEMBER else 3)]
+        work_calls = [(owner, n) for owner, n in api.calls if owner != api.secretary]
+        assert work_calls == [(s, n) for s in (LEAD, MEMBER, LEAD)
+                              for n in range(4 if s == MEMBER else 3)]
+        assert len(api.calls) == 16
         print("Verified scoped tools, file collection and review", orders[1]["snapshot_id"])
 
-        api.stage = "secretary"
         request = dict(action="send", text="snap 交办 补测试", request_id="task", use_host=True)
         receipt = secretary(**request)
         assert receipt["status"] == "done", receipt.get("reason")
-        assert api.calls[10:] == [(api.secretary, n) for n in range(4)]
+        assert api.calls[16:] == [(api.secretary, n) for n in range(4)]
 
     with daemon():
         assert secretary(action="status")["agent_id"] == api.secretary
         assert secretary(**take) == intake
-        assert secretary(**request) == receipt and len(api.calls) == 14
+        assert secretary(**request) == receipt and len(api.calls) == 20
         api.stage = "cancel"
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             pending = pool.submit(secretary, **{**request, "request_id": "interrupt-me"})
@@ -227,7 +240,7 @@ def exercise(root, api):
             finally:
                 api.release.set()
         after = api.board()
-        assert len(after["orders"]) == 3 and not after["automatic"]
+        assert len(after["orders"]) == 3 and not after["automatic"] and after["stopped"]
         assert after["orders"][1]["snapshot_id"] == orders[1]["snapshot_id"]
         print("Verified secretary identity, replay and interruption", receipt["order_id"])
 
