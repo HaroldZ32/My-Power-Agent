@@ -16,14 +16,16 @@ export default async function probe(pi) {
       for (let i = 0; i < 30 && !target; i++) {
         await new Promise((resolve) => setTimeout(resolve, 150));
       }
-      const tools = pi.getAllTools().filter((t) => t.name.startsWith("mcp__agent_channel__"));
-      if (!target || !tools.some((t) => t.name === name) || !pi.getActiveTools().includes(name)) {
+      const channel = (n) => n.startsWith("mcp__agent_channel__");
+      const registered = pi.getAllTools().map((t) => t.name).filter(channel).sort();
+      const tools = pi.getActiveTools().filter(channel).sort();
+      if (!target || !tools.includes(name) || JSON.stringify(registered) !== JSON.stringify(tools)) {
         throw new Error("missing or inactive tool");
       }
       const result = await target.execute("v27", {}, undefined, undefined, ctx);
       if (result.isError) throw new Error("call failed");
       const reply = JSON.parse(result.content.find((x) => x.type === "text").text);
-      const proof = { count: tools.length, name, ok: reply.ok, agent_id: reply.agent_id };
+      const proof = { tools, name, ok: reply.ok, agent_id: reply.agent_id };
       console.error("V27 " + JSON.stringify(proof));
     } catch {
       console.error('V27 {"ok":false}');
