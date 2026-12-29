@@ -246,7 +246,9 @@ impl App {
                     }
                 }
                 for p in items(&turn["references"]["people"]) {
-                    if p["mentioned"] == true && p["ambiguous_order"] != true {
+                    // New references are authenticated lookup rows. Older records
+                    // can additionally mark a link as ambiguous or unmentioned.
+                    if p["mentioned"] != false && p["ambiguous_order"] != true {
                         add(person(p, p));
                     }
                 }
