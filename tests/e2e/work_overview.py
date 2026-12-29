@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 
-from roadmap_lab import Lab
+from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
@@ -217,13 +217,15 @@ def question_links(lab):
             tty.keys("r")
             assert "Decision fixture 000" in tty.wait("Refreshed")
             tty.keys("Enter")
-            tty.type("Fixture answer")
+            answer = nonce()
+            tty.type(answer)
             tty.keys("Enter")
-            tty.wait("Fixture answer")
+            tty.wait(answer)
             tty.keys("y")
             questions = lab.until(lambda: lab.request("projects/a/questions?status=answered"),
                                   lambda q: q["questions"], timeout=8)["questions"]
             assert len(questions) == 1 and questions[0]["id"] == "q-000"
+            assert questions[0]["answer_text"] == answer
         print("Reviewed only the selected question beyond the first 100, stale reply rejected")
         with Terminal(lab).open("en", 102, 30) as tty:
             tty.type("UNSENT-PERSONAL")
