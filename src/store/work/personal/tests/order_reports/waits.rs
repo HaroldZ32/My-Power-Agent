@@ -117,3 +117,82 @@ fn v19_explicit_user_decision_is_distinct_from_the_parallel_child_wait() {
     assert_eq!(report["kind"], "root_question");
     assert_eq!(report["options"]["recommended"], 2);
 }
+
+#[test]
+fn v19_child_progress_cannot_take_a_user_decision_off_the_root() {
+    for first in [true, false] {
+        for action in ["submit", "wait"] {
+            let mut s = store();
+            let ids = dispatch(&mut s, 1);
+            let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+            change(&mut s, |b| {
+                create(b, Some(&ids[0]), "parallel");
+                for o in &mut b.orders {
+                    o.state = "RUNNING".into();
+                    o.version += 1;
+                }
+            })
+            .unwrap();
+            let child = |b: &mut Board| {
+                let id = b.orders[1].id.clone();
+                let request = if action == "wait" {
+                    json!({"action":action,"id":id,"note":"Which format?"})
+                } else {
+                    json!({"action":action,"id":id,"evidence":"Implementation tested."})
+                };
+                b.apply(&project, "8382", &request).unwrap();
+            };
+            if first {
+                change(&mut s, child).unwrap();
+            }
+            change(&mut s, |b| {
+                b.apply(
+                    &project,
+                    "8381",
+                    &json!({
+                        "action":"wait","id":ids[0],"note":"Should we ship?",
+                        "options":["Yes","No"],"recommended":2
+                    }),
+                )
+                .unwrap();
+            })
+            .unwrap();
+            consume(&mut s, false).unwrap();
+            assert_eq!(reports(&s).len(), 1, "{first} {action}");
+            let card = reports(&s).remove(0);
+            let q = &card["order_receipt"];
+            assert_eq!(q["options"]["recommended"], 2);
+            if !first {
+                change(&mut s, child).unwrap();
+            }
+            recovery::recover_pending(&s.db).unwrap();
+            consume(&mut s, false).unwrap();
+            let b = board(&s.db);
+            let o = &b.orders[0];
+            assert_eq!(o.state, "WAITING", "{first} {action}");
+            assert!(!o.pending);
+            assert_eq!(o.question_id.as_deref(), q["object"].as_str());
+            use crate::store::work::secretary::overview;
+            let cards = overview::current_cards(
+                &s.db,
+                &project,
+                &b,
+                &std::collections::BTreeSet::from([ids[0].clone()]),
+                &overview::people(&s.db).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cards[&ids[0]]["actor"], "user");
+            assert_eq!(cards[&ids[0]]["next"], "answer");
+            assert_eq!(reports(&s).len(), 1);
+            let answer = json!({"action":"answer","request_id":"home-child-race",
+                "version":b.version,"expected_instance":q["instance"],"id":ids[0],
+                "question_id":q["object"],"choices":[2],"order_report":card["request_id"],
+                "question_revision":q["revision"]});
+            s.work_request("delta", "0", &answer).unwrap();
+            let answered = board(&s.db);
+            assert_eq!(answered.orders[0].state, "READY");
+            assert_eq!(answered.orders[0].note, "No");
+            assert!(answered.orders[0].question_id.is_none());
+        }
+    }
+}

@@ -110,6 +110,7 @@ impl Project<'_> {
             "waiting" if !o.meeting_waits.is_empty() => "meeting",
             "waiting" if !o.staffing_waits.is_empty() => "staffing",
             "waiting" if !o.issues.is_empty() => "leader",
+            "waiting" if o.parent.is_none() && o.reportable_question().is_some() => "user",
             "waiting" if child_wait => {
                 next = "children";
                 "team"
