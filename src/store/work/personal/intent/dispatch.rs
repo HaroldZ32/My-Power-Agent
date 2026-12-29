@@ -287,6 +287,9 @@ fn directive(clause: &str, project: Option<&str>) -> bool {
     ];
     if !first.bytes().all(|b| b.is_ascii_alphabetic())
         || subjects.contains(&first)
+        || first.ends_with("ed")
+        || first.ends_with("ing")
+        || (first.ends_with('s') && !first.ends_with("ss"))
         || has_any(
             clause,
             &[" not ", "never ", "already ", "suggest ", "discuss "],
@@ -298,39 +301,43 @@ fn directive(clause: &str, project: Option<&str>) -> bool {
         clause.match_indices(prep).any(|(at, _)| {
             let target = &clause[at + prep.len()..];
             let target = target.strip_prefix("the ").unwrap_or(target);
-            if target.starts_with("project ") {
-                return true;
-            }
-            // Without the word "project", require an object and the exact
-            // resolved name after the preposition, including one-letter names.
-            let Some(rest) = project.and_then(|name| target.strip_prefix(name)) else {
+            // "Project" qualifies the target, not the intent. Both forms
+            // need the same imperative and the same resolved project.
+            let qualified = target.strip_prefix("project ");
+            if let Some(name) = project {
+                let Some(rest) = qualified.unwrap_or(target).strip_prefix(name) else {
+                    return false;
+                };
+                if !(rest.is_empty() || rest.starts_with([' ', '.', '!', '?'])) {
+                    return false;
+                }
+            } else if qualified.is_none_or(|name| name.trim().is_empty()) {
                 return false;
-            };
+            }
             let mut words = clause[..at].split_whitespace().skip(1);
             let Some(object) = words.next() else {
                 return false;
             };
-            if !(rest.is_empty() || rest.starts_with([' ', '.', '!', '?']))
-                || first.ends_with("ed")
-                || first.ends_with("ing")
-            {
-                return false;
-            }
-            // A mass noun or feature name need not take an article ("Fix
-            // login in alpha"). Exclude subject-predicate reports, including
-            // auxiliaries and participles, before authorizing a bare object.
+            // A bare object may be plural ("Add tests for alpha"). Exclude
+            // reports by the predicate, not by a noun's plural suffix.
             if matches!(object, "the" | "a" | "an" | "all" | "its") {
                 return words.next().is_some();
             }
-            !subjects.contains(&object)
-                && !object.ends_with("ed")
-                && !object.ends_with("ing")
-                && !matches!(
-                    object,
-                    "found" | "broke" | "broken" | "went" | "ran" | "still" | "now"
-                )
-                && (!first.ends_with('s') || first.ends_with("ss"))
-                && !object.ends_with('s')
+            if subjects.contains(&object) || object.ends_with("ing") {
+                return false;
+            }
+            // The subject of a status report can span more than one word
+            // ("Unit tests failed"). Only inspect the governing phrase,
+            // leaving a coordinated instruction to its own clause.
+            let states = [
+                "is", "was", "are", "were", "has", "have", "had", "still", "now", "found", "broke",
+                "broken", "went", "ran", "works", "fails", "passes", "runs", "crashes", "hangs",
+                "breaks", "stalls", "succeeds", "remains", "returns",
+            ];
+            !std::iter::once(object)
+                .chain(words)
+                .take_while(|w| !matches!(*w, "and" | "then"))
+                .any(|w| w.ends_with("ed") || states.contains(&w) || matches!(w, "pass" | "fail"))
         })
     })
 }
@@ -863,6 +870,13 @@ mod tests {
             "Fix the login bug in alpha.",
             "修复 alpha 的登录问题。",
             "Fix login in alpha.",
+            "Add tests for alpha.",
+            "Add tests for project alpha.",
+            "Add regression tests for project alpha.",
+            "Consolidate endpoints in the alpha project.",
+            "Harden checks on project alpha.",
+            "Port fixtures to alpha.",
+            "Compress logs in the project alpha.",
             "Fix the sign-in countdown in the alpha project. Keep the existing format working and add regression tests.",
             "Stabilize the flaky tests for alpha.",
             "Port the export module to alpha and run its tests.",
@@ -895,6 +909,21 @@ mod tests {
             "I saw a login bug in alpha.",
             "Login is broken in alpha.",
             "Tests failed in alpha.",
+            "Tests failed in project alpha.",
+            "Unit tests failed in project alpha.",
+            "Regression tests are failing in alpha.",
+            "Unit tests pass in project alpha.",
+            "Tests failed in the project alpha.",
+            "Tests are failing in project alpha.",
+            "Regression found in project alpha.",
+            "Export works in project alpha.",
+            "Deployment succeeded for project alpha.",
+            "Build broke on project alpha.",
+            "Tests pass in project alpha.",
+            "The tests failed in project alpha.",
+            "Add tests for project alpha-old.",
+            "Do not add tests for project alpha.",
+            "The maintainer wrote 'Add tests for project alpha.'",
             "Tests are failing in alpha.",
             "Regression found in alpha.",
             "Updated login for alpha.",
