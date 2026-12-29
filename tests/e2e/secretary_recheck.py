@@ -91,7 +91,10 @@ def exercise(lab, stack):
             tty.keys("Enter")
             tty.wait("Choose action")
             tty.keys("Enter")
-            tty.wait("refresh")
+            # The chooser still shows the draft underneath it. Wait for the
+            # project switch to finish before submitting in the new scope.
+            tty.wait("refresh", also=(" a  · ",),
+                     absent=("Choose action", "All projects", "Working…"))
             assert current() == changed
             tty.keys("Enter")
             fresh = lab.until(current, lambda d: d["revision"] > changed["revision"], timeout=15)
