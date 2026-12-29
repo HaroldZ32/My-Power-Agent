@@ -11,7 +11,7 @@ mod order;
 pub use order::{decode_order, OrderAction};
 mod schema;
 mod scope;
-pub use schema::{create_schema, goal_schema, order_schema};
+pub use schema::{create_schema, goal_schema, order_schema, reviewed_order_schema, ORDER_CONTROLS};
 pub use scope::{EffectiveScope, Mode, WriteLimits, WriteScope};
 
 #[cfg(test)]

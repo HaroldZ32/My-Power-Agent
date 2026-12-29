@@ -728,12 +728,16 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
     }
     if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
         order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
-        order["inputSchema"] =
+        order["inputSchema"] = if role == "personal_secretary" {
+            order["description"]=json!("Propose a child order, reassignment, queue change, or reviewed control. Bind project_ref, current board_version and the exact order or decision ID. Changes require the displayed review unless the assignment receipt explicitly says otherwise.");
+            agent_channel::store::action::reviewed_order_schema(&order["inputSchema"])
+        } else {
             agent_channel::store::action::order_schema(if protocol == "2-bound" {
                 Entry::Bound("")
             } else {
                 Entry::Directory
-            });
+            })
+        };
     }
     if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
         let bound = protocol == "2-bound";
@@ -1820,6 +1824,32 @@ mod tests {
                 configure_personal_v2(&mut list, role, "2");
                 let offered = names(&list);
                 assert!(offered.iter().all(|name| before.iter().any(|n| n == name)));
+                if let Some(order) = list.iter().find(|t| t["name"] == "chat_order") {
+                    let schema = &order["inputSchema"];
+                    let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+                    assert_eq!(
+                        actions.len(),
+                        if role == "personal_secretary" { 17 } else { 4 }
+                    );
+                    for branch in schema["oneOf"].as_array().unwrap() {
+                        for key in branch["properties"].as_object().unwrap().keys() {
+                            assert!(schema["properties"][key].is_object(), "{key}");
+                        }
+                    }
+                    if role == "personal_secretary" {
+                        for line in include_str!("../tests/e2e/m71_actions.tsv")
+                            .lines()
+                            .filter_map(|l| l.strip_prefix("chat_order."))
+                        {
+                            let parts = line.split('\t').collect::<Vec<_>>();
+                            assert_eq!(
+                                actions.contains(&json!(parts[0])),
+                                parts[2] != "retired",
+                                "{line}"
+                            );
+                        }
+                    }
+                }
                 if role == "personal_secretary" {
                     assert_eq!(offered, before);
                     if enabled {

@@ -5,7 +5,7 @@ pub(in crate::store::work) mod dependencies;
 pub(super) mod direct;
 mod existing;
 mod manager;
-mod operations;
+pub(super) mod operations;
 mod order;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
@@ -618,7 +618,11 @@ pub(in crate::store::work) fn tool_tx(
             Some("chat_staffing" | "chat_meeting" | "chat_coordination")
         );
     let office_action = t["model"]["origin"] == "secretary"
-        && req["tool"].as_str().is_some_and(operations::handles);
+        && (req["tool"].as_str().is_some_and(operations::handles)
+            || req["tool"] == "chat_order"
+                && action::ORDER_CONTROLS
+                    .iter()
+                    .any(|(name, _)| req["args"]["action"] == *name));
     if t["dispatch_protocol"] != 2
         || (!office_action
             && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))

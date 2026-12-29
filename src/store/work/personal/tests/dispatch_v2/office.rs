@@ -87,3 +87,70 @@ fn dispatch_v2_clarified_secretary_effect_cannot_spawn_an_unrelated_item() {
         "generating"
     );
 }
+
+#[test]
+fn dispatch_v2_native_staffing_checks_selection_before_and_after_review() {
+    for selection in [true, false] {
+        let (mut s, t, _) = setup();
+        models::write_model(&s.db,&json!({"action":"create","request_id":"sample","profile_id":"sample","name":"sample","version":models::version(&s.db).unwrap(),"harness":"pi","model":"fixture/chat"})).unwrap();
+        let mut req = tool(
+            &t,
+            &json!({"mode":"hire","harness":"pi","count":1,"standalone":true,"secretary_selection":1}),
+        );
+        req["tool"] = json!("chat_staffing");
+        req["platform"] = json!({"installed":["pi"],"sources":[]});
+        assert!(s.secretary(&req).is_err());
+        req["args"]["secretary_selection"] = json!(selection);
+        let card = s.secretary(&req).unwrap().value;
+        assert_eq!(card["state"], "needs_review", "{card}");
+        do_review(&mut s, &card, req["platform"].clone());
+    }
+}
+
+fn do_review(s: &mut Store, card: &Value, platform: Value) {
+    let q = requests::get(&s.db, field(card, "request").unwrap()).unwrap();
+    let approval=s.secretary(&json!({"action":"personal.decide","id":q["id"],"decision":"approve","revision":q["revision"],"review_id":q["review_id"]})).unwrap().value;
+    assert_eq!(approval["state"], "executing", "{approval}");
+    let mut run =
+        json!({"action":"personal.perform","id":q["id"],"resume":true,"platform":platform});
+    let mut result = s.secretary(&run).unwrap().value;
+    if !platform.is_null() {
+        let id = result["issue"]["id"].clone();
+        assert!(id.is_string(), "{result}");
+        let mut issue = run.clone();
+        issue["phase"] = json!("issue");
+        issue["issue_id"] = id.clone();
+        issue["token_hash"] = json!(sha256_hex(&id.to_string()));
+        issue["credentials_path"] = json!("fixture-path");
+        assert_eq!(s.secretary(&issue).unwrap().value["id"], id);
+        assert_eq!(s.secretary(&run).unwrap().value["confirm"], id);
+        run["confirmed"] = json!([id]);
+        result = s.secretary(&run).unwrap().value;
+    }
+    assert_eq!(result["state"], "done", "{result}");
+}
+
+#[test]
+fn dispatch_v2_native_board_control_requires_current_board_and_review() {
+    let (mut s, t, spec) = setup();
+    let board = |s: &Store| {
+        Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let initial = board(&s);
+    let mut req = tool(
+        &t,
+        &json!({"action":"automatic","project_ref":spec["project_ref"],"board_version":initial.version+1,"automatic":!initial.automatic}),
+    );
+    req["tool"] = json!("chat_order");
+    assert!(s.secretary(&req).is_err());
+    req["args"]["board_version"] = json!(initial.version);
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    assert_eq!(board(&s).automatic, initial.automatic);
+    do_review(&mut s, &card, Value::Null);
+    assert_ne!(board(&s).automatic, initial.automatic);
+}

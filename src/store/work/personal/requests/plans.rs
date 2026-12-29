@@ -92,7 +92,13 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
 
 fn preview(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Result<Preview> {
     if call.turn["dispatch_protocol"] == 2 {
-        return ordinary(call, env, previous, capacity);
+        let args = v2::operations::native_args(call)?;
+        let native = Call {
+            args: &args,
+            id: call.id.clone(),
+            ..*call
+        };
+        return ordinary(&native, env, previous, capacity);
     }
     if let Some(question) = delegation::clarify_alias(call)? {
         return Ok(question);
@@ -3250,6 +3256,9 @@ pub(in crate::store::work) fn perform(
                 }),
             )?;
             matters::sync_decision(tx, &r, "obsolete", &result)?;
+            if r["reviewed_operation"] == true {
+                return Ok(ControlOutcome::plain(result));
+            }
             let turn_key = field(&r, "turn")?;
             let continuation = json!({
                 "state": "obsolete",
