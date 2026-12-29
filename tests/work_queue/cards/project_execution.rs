@@ -225,6 +225,9 @@ fn api_dependencies_follow_actual_submission_and_acceptance_in_original_scope() 
     let first = internal(&mut s, send(&a, &d));
     let second = internal(&mut s, send(&b, &d));
     assert_eq!(first["blocked"], "dependency_receipt_required");
+    unrelated(&mut s);
+    assert_eq!(internal(&mut s, send(&a, &d)), first);
+    assert_eq!(internal(&mut s, send(&b, &d)), second);
     let job = internal(&mut s, W::Next);
     let run = job["run"].as_str().unwrap().to_owned();
     internal(
@@ -377,4 +380,200 @@ fn manager_never_sends_after_project_stop_or_revocation() {
     assert_eq!(manager(&mut s, "pending", &Value::Null), json!([]));
     assert!(internal(&mut s, W::Next).is_null());
     assert_eq!(board(&mut s)["orders"], json!([]));
+}
+
+fn setting(s: &mut Store, mut action: Value) -> Value {
+    action["version"] = internal(s, delegation(json!({"action":"status"})))["version"].clone();
+    internal(s, delegation(action))["version"].clone()
+}
+
+fn unrelated(s: &mut Store) -> Value {
+    setting(s, json!({"action":"timezone","timezone":"UTC+08:00"}));
+    setting(
+        s,
+        json!({"action":"profile","role":"secretary","profile":{"harness":"pi","model":"fixture/secretary"}}),
+    );
+    let uid = user(s, "demo", json!({"action":"list"}))["instance"].clone();
+    setting(
+        s,
+        json!({"action":"access","project":"demo","instance":uid,"enabled":true}),
+    )
+}
+
+#[test]
+fn api_grants_survive_unrelated_settings_for_waiting_and_issued_work_only() {
+    let (f, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    req["action"] = json!("work.submit");
+    let (d, _) = pair(&mut s, "app", json!(["read", "create"]));
+    let issued = internal(&mut s, send(&req, &d));
+    write(&mut s, "app", json!({"action":"automatic","on":false}));
+    let mut later = req.clone();
+    later["request_id"] = json!("later");
+    let waiting = internal(&mut s, send(&later, &d));
+    assert_eq!(
+        waiting["blocked"],
+        "project_execution_authorization_required"
+    );
+    let current = unrelated(&mut s);
+    assert_eq!(internal(&mut s, send(&later, &d)), waiting);
+    assert_eq!(internal(&mut s, send(&req, &d)), issued);
+    let mut stale = req.clone();
+    stale["request_id"] = json!("new");
+    assert!(s
+        .execute_control(ControlCommand::Work(send(&stale, &d)))
+        .is_err());
+    let mut changed = req.clone();
+    changed["expected_policy_version"] = current.clone();
+    changed["operation"]["outcome"] = json!(mint_random_hex(8).unwrap());
+    assert!(s
+        .execute_control(ControlCommand::Work(send(&changed, &d)))
+        .is_err());
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    assert!(internal(&mut s, W::Next).is_null());
+    write(&mut s, "app", json!({"action":"automatic","on":true}));
+    let done = internal(&mut s, send(&later, &d));
+    assert_eq!(done["operation_id"], waiting["operation_id"]);
+    assert_eq!(done["status"], "done", "{done}");
+    req["expected_policy_version"] = current;
+    assert_eq!(internal(&mut s, send(&req, &d)), issued);
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(internal(&mut s, W::Next)["order"]["id"], issued["order_id"]);
+}
+
+#[test]
+fn api_grants_revoke_and_restore_never_revive_a_root_or_its_waiter() {
+    for project in [true, false] {
+        let (f, mut s, mut req) = setup();
+        allow(&mut s, &mut req);
+        req["action"] = json!("work.submit");
+        let (d, _) = pair(&mut s, "app", json!(["read", "create"]));
+        let issued = internal(&mut s, send(&req, &d));
+        assert!(issued["order_id"].is_string());
+        let mut later = req.clone();
+        later["request_id"] = json!("later");
+        later["operation"]["after"] =
+            json!([{"operation_id":issued["operation_id"],"receipt":"submitted"}]);
+        let waiting = internal(&mut s, send(&later, &d));
+        assert_eq!(waiting["status"], "waiting");
+        for enabled in [false, true] {
+            let action = if project {
+                json!({"action":"access","project":"app","instance":req["expected_instance"],"enabled":enabled})
+            } else {
+                json!({"action":"configure","policy":{"roots":{"app":"/tmp"},
+                       "allow":if enabled{vec!["create"]}else{vec!["move"]}}})
+            };
+            req["expected_policy_version"] = setting(&mut s, action);
+        }
+        drop(s);
+        let mut s = f.open();
+        internal(&mut s, W::Recover);
+        for r in [&req, &later] {
+            assert!(s
+                .execute_control(ControlCommand::Work(send(r, &d)))
+                .is_err());
+        }
+        assert!(internal(&mut s, W::Next).is_null());
+        assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+        req["request_id"] = json!("fresh");
+        let fresh = internal(&mut s, send(&req, &d));
+        assert_eq!(internal(&mut s, W::Next)["order"]["id"], fresh["order_id"]);
+    }
+}
+
+#[test]
+fn api_grants_first_manager_profile_unblocks_but_replacement_does_not_retarget() {
+    for replace in [false, true] {
+        let (f, mut s, mut req) = setup();
+        allow(&mut s, &mut req);
+        internal(
+            &mut s,
+            direct(json!({"action":"appoint","epoch":0,"agent":"3","projects":["app"]})),
+        );
+        let (d, _) = pair(&mut s, "app", json!(["read", "create", "confirm"]));
+        req["action"] = json!("work.submit");
+        let waiting = internal(&mut s, send(&req, &d));
+        assert_eq!(
+            waiting["blocked"], "manager_authorization_required",
+            "{waiting}"
+        );
+        assert_eq!(manager(&mut s, "pending", &Value::Null), json!([]));
+        unrelated(&mut s);
+        assert_eq!(internal(&mut s, send(&req, &d)), waiting);
+        let profile = |name| json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":name}});
+        setting(&mut s, profile("fixture/manager"));
+        let registered = internal(&mut s, send(&req, &d));
+        assert_eq!(
+            registered["status"], "dispatched_to_manager",
+            "{registered}"
+        );
+        assert_eq!(registered["operation_id"], waiting["operation_id"]);
+        let target = manager(&mut s, "pending", &Value::Null)[0].clone();
+        assert_eq!(target["operation_id"], waiting["operation_id"]);
+        drop(s);
+        let mut s = f.open();
+        internal(&mut s, W::Recover);
+        if replace {
+            setting(&mut s, profile("fixture/other"));
+            setting(&mut s, profile("fixture/manager"));
+            let denied = manager(&mut s, "inspect", &target);
+            assert_eq!(denied["update"]["status"], "denied", "{denied}");
+            assert_eq!(board(&mut s)["orders"], json!([]));
+        } else {
+            let inspected = manager(&mut s, "inspect", &target);
+            let ticket = &inspected["ticket"];
+            assert_eq!(
+                inspected["service_version"],
+                internal(&mut s, delegation(json!({"action":"status"})))["version"]
+            );
+            assert_eq!(manager(&mut s, "send", ticket)["sent"], true);
+            setting(&mut s, json!({"action":"timezone","timezone":"UTC+01:00"}));
+            assert_eq!(manager(&mut s, "live", ticket)["valid"], true);
+            let submit = json!({"action":"manager.queue","phase":"tool","ticket":ticket,
+                "actor":ticket["manager"],"tool":"manager_submit","args":{"operation_id":ticket["operation_id"],
+                "assignee_ref":ticket["assignee_ref"],"recommendation":"needs_review"}});
+            assert_eq!(internal(&mut s, delegation(submit))["recorded"], true);
+            manager(&mut s, "finish", &target);
+            let mut preview = req.clone();
+            preview["action"] = json!("work.preview");
+            preview["expected_policy_version"] =
+                setting(&mut s, json!({"action":"timezone","timezone":"UTC+02:00"}));
+            let card = internal(&mut s, send(&preview, &d));
+            assert_eq!(card["policy_version"], preview["expected_policy_version"]);
+            let submit = approved(&preview, &card);
+            let done = internal(&mut s, send(&submit, &d));
+            assert_eq!(done["status"], "done");
+            assert_eq!(done["operation_id"], waiting["operation_id"]);
+            assert_eq!(internal(&mut s, send(&req, &d)), done);
+            assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(manager(&mut s, "pending", &Value::Null), json!([]));
+    }
+}
+
+#[test]
+fn api_grants_repairing_the_same_device_permissions_cannot_claim_old_roots() {
+    let (f, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    req["action"] = json!("work.submit");
+    let permissions = json!(["read", "create"]);
+    let (d, id) = pair(&mut s, "app", permissions.clone());
+    let old = internal(&mut s, send(&req, &d));
+    internal(
+        &mut s,
+        conversation(json!({"action":"unpair","project":"app","device_id":id})),
+    );
+    drop(s);
+    let mut s = f.open();
+    let (new, _) = pair(&mut s, "app", permissions);
+    assert!(s
+        .execute_control(ControlCommand::Work(send(&req, &d)))
+        .is_err());
+    assert!(internal(&mut s, W::Next).is_null());
+    let fresh = internal(&mut s, send(&req, &new));
+    assert_ne!(fresh["operation_id"], old["operation_id"]);
+    assert_ne!(fresh["order_id"], old["order_id"]);
+    assert_eq!(internal(&mut s, W::Next)["order"]["id"], fresh["order_id"]);
 }

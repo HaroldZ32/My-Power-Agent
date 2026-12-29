@@ -374,7 +374,7 @@ impl Job {
         }
         let version = secretary::dispatch_access(db, project, uid)?
             .ok_or_else(|| Error::Conflict("manager_not_authorized".into()))?;
-        if limits["manager_version"] != version {
+        if self.call.is_some() && limits["manager_version"] != version {
             return conflict("manager_service_changed");
         }
         // An API manager recommends one sealed creation. A new, unrelated
@@ -397,7 +397,7 @@ impl Job {
             .to_string(),
         );
         let mut ticket = json!({"operation_id":self.operation,"attempt":self.attempt,
-            "manager":manager,"epoch":active["epoch"],"version":version,
+            "manager":manager,"epoch":active["epoch"],"version":limits["manager_version"],
             "assignee_ref":reference,"agent":owner,"identity":person.identity,
             "appointment":term});
         if let Some(v) = bound_version {
@@ -422,7 +422,7 @@ impl Job {
             }
         }
         Ok(
-            json!({"ticket":ticket,"context":{"operation_id":self.operation,"author":manager,
+            json!({"ticket":ticket,"service_version":version,"context":{"operation_id":self.operation,"author":manager,
             "epoch":active["epoch"],"project":project,"project_ref":uid,"board_version":board.version,
             "assignee":assignee,"item":brief}}),
         )
@@ -623,7 +623,9 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
         "send" if job.state == "reserved" => {
             job.validate_ticket(tx, &req["ticket"])?;
             let (revision, _) = roles::service_seat(tx, "manager")?;
-            if req["ticket"]["version"] != revision {
+            // API tickets identify the original sealed operation. Its
+            // continuous manager grant was checked by validate_ticket.
+            if job.call.is_some() && req["ticket"]["version"] != revision {
                 return conflict("manager_service_changed");
             }
             job.binding.item().sent(tx, Manager, &job.attempt)?;

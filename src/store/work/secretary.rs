@@ -329,7 +329,8 @@ impl Service {
         self.save_settings(tx)
     }
 
-    fn save_settings(&self, tx: &Transaction<'_>) -> Result<Value> {
+    fn save_settings(&mut self, tx: &Transaction<'_>) -> Result<Value> {
+        self.record_work_grants(&Self::load(tx)?);
         tx.execute(
             "UPDATE secretary_service SET version=?,policy=?,bindings=? WHERE slot=1",
             params![
