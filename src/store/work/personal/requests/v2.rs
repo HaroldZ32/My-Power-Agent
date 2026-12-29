@@ -3,6 +3,7 @@
 use super::*;
 pub(in crate::store::work) mod dependencies;
 mod existing;
+mod order;
 use crate::store::dispatch::{Action, Item, Source};
 use action::{Create, Entry, Review, Route, WriteLimits};
 
@@ -519,7 +520,9 @@ pub(in crate::store::work) fn tool_tx(
     capacity: i64,
 ) -> Result<ControlOutcome> {
     let t = receipt(tx, field(req, "request_id")?)?;
-    if t["dispatch_protocol"] != 2 || req["tool"] != "chat_goal" {
+    if t["dispatch_protocol"] != 2
+        || !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
+    {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
     current(tx, &t)?;
@@ -551,18 +554,23 @@ pub(in crate::store::work) fn tool_tx(
     if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
         return conflict("resume_requires_bound_item");
     }
-    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
+
     let call = Call {
         db: tx,
         turn: &t,
         args,
-        tool: "chat_goal",
+        tool: field(req, "tool")?,
         id: mint_random_hex(16)?,
     };
     let source = source(tx, &origin)?;
+    if call.tool == "chat_order" {
+        let (item, op) = action::decode_order(args, entry(&t)?)?;
+        return existing::propose(&call, &source, &json!(op), item);
+    }
+    let goal = action::decode_goal(args, entry(&t)?, t["dispatch_role"] == "leader")?;
     let specs = match goal {
         action::Goal::Create(items) => items,
-        action::Goal::Existing(spec) => return existing::propose(&call, &source, &spec),
+        action::Goal::Existing(spec) => return existing::propose(&call, &source, &json!(spec), 1),
     };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;
