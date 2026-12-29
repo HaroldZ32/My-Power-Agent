@@ -342,6 +342,41 @@ impl Meeting {
         Ok(result)
     }
 
+    // A hold or a decision changes the order revision, but it does not edit
+    // the submitted snapshot. Never refresh an already stale proof. The
+    // promotion transaction still independently verifies the sealed runs.
+    pub(super) fn advance_target(
+        &self,
+        db: &Connection,
+        b: &mut Board,
+        index: usize,
+    ) -> Result<()> {
+        let order = &b.orders[index];
+        let submitted = order.id == self.goal
+            && order.meeting_after
+            && order.state == "SUBMITTED"
+            && order.integration.as_ref().is_some_and(|g| {
+                g["kind"] == "goal"
+                    && g["state"] == "ready"
+                    && g["submission_version"] == order.version
+            });
+        let current = if submitted {
+            match composition::check_input(db, &self.instance, b, order) {
+                Ok(()) => true,
+                Err(Error::Conflict(_)) => false,
+                Err(err) => return Err(err),
+            }
+        } else {
+            false
+        };
+        let order = &mut b.orders[index];
+        order.version += 1;
+        if let Some(group) = order.integration.as_mut().filter(|_| current) {
+            group["submission_version"] = json!(order.version);
+        }
+        Ok(())
+    }
+
     pub(super) fn open(&mut self, db: &Connection, b: &mut Board) -> Result<()> {
         if self.preview(db, b, None)?["can_open"] != true {
             return conflict("meeting_participant_unavailable");
@@ -355,7 +390,7 @@ impl Meeting {
                 o.pending = false;
             }
             if o.run.is_none() {
-                o.version += 1;
+                self.advance_target(db, b, idx)?;
             }
         }
         self.save(db)?;

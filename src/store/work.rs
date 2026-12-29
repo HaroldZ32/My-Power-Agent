@@ -2521,13 +2521,7 @@ impl Store {
                     Completion::Final(run),
                     &reply,
                 )
-                .and_then(|()| {
-                    if candidate.orders[i].meeting_waits.is_empty() {
-                        knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply)
-                    } else {
-                        Ok(())
-                    }
-                })
+                .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
         } else {
             conflict("snapshot_order_changed")
         };

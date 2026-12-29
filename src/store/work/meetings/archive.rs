@@ -361,7 +361,7 @@ impl Meeting {
             shared["requirement_revision"] = input["revision"].clone();
             o.decisions.push(shared);
             o.meeting_first = false;
-            o.version += 1;
+            self.advance_target(db, b, index)?;
         }
         self.phase = Closed;
         self.stopped = None;
