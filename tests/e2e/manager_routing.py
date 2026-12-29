@@ -168,12 +168,17 @@ class Dispatch:
         assert source == route and decision != "approve", (route, source, decision)
         return after["orders"][-1]
 
-    def report(self):
+    def report(self, expected_roots=None):
         prior_posts, prior_dispatches = self.before
         if self.legacy:
             roots = len(self.lab.board()["orders"])
         else:
-            [(roots,)] = records(self.lab, "SELECT count(*) FROM order_dispatch WHERE source IS NOT NULL")
+            # Exclude held administrative fixtures while retaining all
+            # assignments from Home, the workbench and paired devices.
+            [(roots,)] = records(self.lab, """SELECT count(*) FROM order_dispatch d
+                JOIN dispatch_sources s ON s.id=d.source WHERE s.device!='local-admin'""")
+        if expected_roots is not None:
+            assert roots == expected_roots, (roots, expected_roots)
         print("AUTONOMY " + json.dumps(dict(user_actions=self.sent+self.decisions,
               model_requests=self.trace.posts+self.api.posts-prior_posts, dispatches=self.trace.accepted-prior_dispatches,
               approvals=self.approved, denials=self.decisions-self.approved, roots=roots)))
@@ -227,7 +232,7 @@ def roles(d, baseline=False):
     assert continued["request_id"] == key and continued["status"] == "done" and not pending
     assert len(d.lab.board()["orders"]) == len(before["orders"])+1 and d.trace.accepted == 2
     workbench(d)
-    d.report()
+    d.report(expected_roots=10)
 
 
 def workbench(d):
@@ -340,8 +345,7 @@ def language(d):
     assert [len(d.lab.board(p)["orders"]) for p in projects] == [1, 1]
     assert records(d.lab, """SELECT body->>'$.effect.coordination.source' FROM chat_requests
                  WHERE turn=? AND body->>'$.effect.action'='create'""", d.key) == [("manager_chat",)]
-    d.report()
-
+    d.report(expected_roots=9)
 
 
 def personnel(d):
@@ -411,7 +415,7 @@ def personnel(d):
     assert d.lab.board()["orders"][1]["owner"] == MEMBER and d.lab.board()["seats"] == after["seats"]
     assert records(d.lab, """SELECT count(*) FROM chat_requests WHERE turn=?
                    AND body->>'tool'='chat_staffing' AND state='denied'""", d.key) == [(1,)]
-    d.report()
+    d.report(expected_roots=0)
 
 
 def term(d, stack, execute=False):
@@ -474,7 +478,7 @@ def term(d, stack, execute=False):
         finish_term(d, dispatched, work)
         assert lab.api("director", action="manager") == original
     else:
-        d.report()
+        d.report(expected_roots=65)
 
 
 def report_or_propose(api, messages, names):
