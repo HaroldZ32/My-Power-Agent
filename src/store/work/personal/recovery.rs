@@ -49,7 +49,11 @@ pub(super) fn report(db: &Connection, key: &str, reason: &str) -> Result<Value> 
         WHERE request_id=?4 AND status IN ('queued','generating','waiting')",
         params![now_ms(), reason, stage, key],
     )?;
-    receipt(db, key)
+    let result = receipt(db, key)?;
+    if result["status"] == "interrupted" {
+        requests::items::project(db, &result)?;
+    }
+    Ok(result)
 }
 
 fn confirmed(db: &Connection, turn: &Value) -> Result<bool> {

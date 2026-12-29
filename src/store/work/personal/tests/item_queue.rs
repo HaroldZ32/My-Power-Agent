@@ -89,7 +89,11 @@ fn item_queue_reverse_decisions_survive_restart_and_are_hidden() {
     let page = list(db, &json!({})).unwrap();
     assert_eq!(page["items"].as_array().unwrap().len(), 1);
     assert_eq!(page["items"][0]["answer"], "P");
-    assert_eq!(page["items"][0]["followups"][0]["answer"], "R");
+    let updates = &page["items"][0]["followups"];
+    assert_eq!(updates.as_array().unwrap().len(), 2);
+    assert_eq!(updates[0]["request"], b["request"]);
+    assert_eq!(updates[0]["reason"], "service_restarted");
+    assert_eq!(updates[1]["answer"], "R");
     assert_eq!(
         contacts(db, &json!({})).unwrap()["contacts"][0]["unread"],
         1
@@ -212,4 +216,52 @@ fn item_queue_expiry_and_revocation_are_scoped() {
         "interrupted"
     );
     assert!(requests::decide(db, &choose(&b, 1)).is_err());
+}
+
+#[test]
+fn item_queue_permission_preserves_answer_and_restarts_only_the_new_round() {
+    let mut s = store();
+    team(&mut s, "delta");
+    let tx = s.db.transaction().unwrap();
+    let db = &*tx;
+    let t = parent(db);
+    db.execute("UPDATE personal_turns SET body=json_set(body,'$.business_reads',json('false')) WHERE request_id='queue-parent'",[]).unwrap();
+    let q = ask(db, &t);
+    finish(
+        db,
+        &json!({"action":"personal.finish","request_id":t["request_id"],"answer":"P"}),
+    )
+    .unwrap();
+    let r = requests::decide(db, &choose(&q, 1)).unwrap();
+    let key = field(&r, "resume_id").unwrap();
+    let turn = launch(db, key).unwrap();
+    recovery::dispatch(db, &json!({"request_id":key,"attempt":turn["starts"]})).unwrap();
+    let read = requests::tool(
+        db,
+        &json!({"request_id":key,"actor":t["to"]["id"],
+        "tool":"chat_lookup","args":{"view":"progress","project":"delta"}}),
+    )
+    .unwrap();
+    assert_eq!(read["state"], "waiting", "{read}");
+    finish(
+        db,
+        &json!({"action":"personal.finish","request_id":key,"reason":"service_interrupted"}),
+    )
+    .unwrap();
+    let permit = requests::decide(
+        db,
+        &json!({"decision":"once","id":read["request"],"revision":read["revision"]}),
+    )
+    .unwrap();
+    assert_eq!(permit["resume"]["resume_decision_id"], q["request"]);
+    recover_pending(db).unwrap();
+    assert_eq!(
+        recovery::tick(db, now_ms()).unwrap()["jobs"][0]["turn"]["request_id"],
+        key
+    );
+    let second = launch(db, key).unwrap();
+    assert_eq!(second["continuation"]["state"], "verified");
+    assert_eq!(second["decision_id"], read["request"]);
+    assert_eq!(second["root_question_id"], q["request"]);
+    assert_eq!(second["earlier_answers"][0]["choices"], json!(["A"]));
 }

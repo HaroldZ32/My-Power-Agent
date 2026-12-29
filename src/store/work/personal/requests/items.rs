@@ -105,7 +105,7 @@ pub(super) fn enqueue(
     let id = field(request, "id")?;
     let now = now_ms();
     let resume_id = mint_random_hex(16)?;
-    let body = json!({"resume_id":resume_id,"decision_id":id,"parent_turn":key,
+    let body = json!({"resume_id":resume_id,"resume_decision_id":id,"decision_id":id,"parent_turn":key,
         "root_question_id":request["root_question_id"],"operation_id":request["operation_id"],
         "dispatch_protocol":2,"reply_protocol":1,"round":request["revision"],
         "to":turn["to"],"session":turn["session"],"progress":progress::initial(now)});
@@ -167,7 +167,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
            AND p.body->>'resume_id' IS NULL AND p.body->>'dispatch_protocol'=2
            AND c.result->>'state'='answered'",
          params![field(t,"parent_turn")?,field(&t["to"],"identity")?,field(t,"session")?,
-             field(t,"decision_id")?,id,field(t,"root_question_id")?],
+             field(t,"resume_decision_id")?,id,field(t,"root_question_id")?],
          |r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?))).optional()?
          .ok_or_else(|| Error::Conflict("invalid_resume".into()))?;
     for k in [
@@ -187,7 +187,11 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
             t[k] = v.clone();
         }
     }
-    t["continuation"] = answer;
+    // A subsequent read permit belongs to this execution, not the
+    // original user turn. Preserve its payload until the next launch.
+    if t["decision_id"] == t["resume_decision_id"] {
+        t["continuation"] = answer;
+    }
     t["source"] = json!("decision_resume");
     Ok(())
 }
@@ -198,14 +202,24 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
     db.execute("UPDATE personal_turns SET status='queued',body=json_set(body,'$.progress.wake',?1)
         WHERE body->>'resume_id'=request_id AND status IN ('queued','generating')
           AND coalesce(body->>'cancelling',0)=0
-          AND ((status='queued' AND coalesce(body->>'starts',0)=0 AND body->>'$.progress.dispatch.phase' IS NULL)
+          AND ((status='queued' AND body->>'$.progress.dispatch.phase' IS NULL
+                AND (coalesce(body->>'starts',0)=0 OR body->>'decision_id'!=body->>'resume_decision_id'))
              OR (body->>'$.progress.dispatch.phase'='reserved' AND body->>'$.progress.dispatch.attempt'=body->>'starts'))
-          AND EXISTS(SELECT 1 FROM chat_requests q WHERE q.id=personal_turns.body->>'decision_id'
+          AND EXISTS(SELECT 1 FROM chat_requests q WHERE q.id=personal_turns.body->>'resume_decision_id'
            AND q.turn=personal_turns.body->>'parent_turn' AND q.identity=personal_turns.identity
            AND q.state='answered' AND q.receipt->>'resume_id'=personal_turns.request_id)",[if arm {"turn"}else{"unsent"}])?;
-    db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
+    let mut interrupted=db.prepare("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
         WHERE body->>'resume_id' IS NOT NULL AND status IN ('queued','generating')
-          AND (status='generating' OR body->>'$.progress.wake' IS NOT ?)",params![now_ms(),if arm {"turn"}else{"unsent"}])?;
+          AND (status='generating' OR body->>'$.progress.wake' IS NOT ?) RETURNING body")?;
+    let turns = interrupted
+        .query_map(
+            params![now_ms(), if arm { "turn" } else { "unsent" }],
+            |r| stored_json(r.get(0)?),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for t in turns {
+        project(db, &t)?;
+    }
     Ok(())
 }
 
@@ -223,4 +237,19 @@ pub(in crate::store::work::personal) fn unsent(db: &Connection) -> Result<Value>
         jobs.push(receipt(db, &key)?);
     }
     Ok(json!(jobs))
+}
+
+// One durable result per decided leaf. The user sees it on the original
+// utterance even when the normal finish callback was lost at shutdown.
+pub(in crate::store::work::personal) fn project(db: &Connection, turn: &Value) -> Result<()> {
+    let Some(parent) = turn["parent_turn"].as_str() else {
+        return Ok(());
+    };
+    let decision = field(turn, "resume_decision_id")?;
+    let result = json!({"request":decision,"answer":turn["answer"],"reason":turn["reason"]});
+    db.execute("UPDATE personal_turns SET body=json_insert(json_insert(body,'$.followups',json('[]')),'$.followups[#]',json(?)),
+        updated_ms=?,seen_ms=NULL WHERE request_id=? AND identity=? AND body->>'session'=?
+        AND NOT EXISTS(SELECT 1 FROM json_each(personal_turns.body,'$.followups') WHERE value->>'request'=?)",
+        params![result.to_string(),now_ms(),parent,field(&turn["to"],"identity")?,field(turn,"session")?,decision])?;
+    Ok(())
 }

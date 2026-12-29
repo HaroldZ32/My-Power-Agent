@@ -1590,6 +1590,30 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     } else {
         body["reason"] = json!(state);
     }
+    if body["resume_id"].is_string() {
+        // The newly authorized read has not been sent yet. Its original
+        // question stays bound separately from this permission decision.
+        if let Some(progress) = body["progress"].as_object_mut() {
+            progress.remove("dispatch");
+        }
+        for key in [
+            "prompt",
+            "source",
+            "project_refs",
+            "model",
+            "name",
+            "manager",
+            "manager_epoch",
+            "leader_appointment",
+            "dispatch_role",
+            "business_reads",
+        ] {
+            body.as_object_mut().unwrap().remove(key);
+        }
+        if !resume {
+            items::project(db, &body)?;
+        }
+    }
     let next = if resume { "queued" } else { "interrupted" };
     db.execute("UPDATE personal_turns SET body=json_remove(?1,'$.waiting','$.seq','$.status','$.request_id','$.created_ms','$.updated_ms','$.seen_ms'),status=?2,updated_ms=?3,seen_ms=NULL WHERE request_id=?4",
         params![body.to_string(),next,now_ms(),key])?;
@@ -2196,11 +2220,25 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         return Ok(());
     };
     let r = get(db, id)?;
-    if r["turn"] != items::parent(turn)?
-        || (turn["resume_id"].is_string()
-            && (r["receipt"]["resume_id"] != turn["resume_id"]
-                || r["root_question_id"] != turn["root_question_id"]
-                || r["state"] != "answered"))
+    let mut owner = field(turn, "request_id")?;
+    if turn["resume_id"].is_string() {
+        let original = get(db, field(turn, "resume_decision_id")?)?;
+        if original["turn"] != items::parent(turn)?
+            || original["session"] != turn["session"]
+            || original["receipt"]["resume_id"] != turn["resume_id"]
+            || original["root_question_id"] != turn["root_question_id"]
+            || original["state"] != "answered"
+            || original["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+        {
+            return conflict("stale_chat_decision");
+        }
+        if original["id"] == id {
+            owner = items::parent(turn)?
+        } else if r["kind"] != "permission" {
+            return conflict("stale_chat_decision");
+        }
+    }
+    if r["turn"] != owner
         || r["session"] != turn["session"]
         || !(matches!(
             r["state"].as_str(),

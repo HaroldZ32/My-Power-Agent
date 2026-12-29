@@ -1324,14 +1324,9 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             params![status, answer, reason.as_str(), now_ms(), key],
         )?;
     }
-    if let Some(parent) = turn["parent_turn"].as_str() {
-        let decision = field(&turn, "decision_id")?;
-        let result = json!({"request":decision,"answer":answer,"reason":reason});
-        db.execute("UPDATE personal_turns SET body=json_insert(json_insert(body,'$.followups',json('[]')),'$.followups[#]',json(?)),
-            updated_ms=?,seen_ms=NULL WHERE request_id=? AND identity=? AND body->>'session'=?",
-            params![result.to_string(),now_ms(),parent,field(&turn["to"],"identity")?,field(&turn,"session")?])?;
-    }
-    receipt(db, key)
+    let finished = receipt(db, key)?;
+    requests::items::project(db, &finished)?;
+    Ok(finished)
 }
 
 pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
