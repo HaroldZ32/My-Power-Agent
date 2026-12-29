@@ -795,8 +795,10 @@ mod progress_tests {
 
     #[test]
     fn dispatch_v2_retry_retains_the_same_protocol_and_request_id() {
-        let mut thread = Thread::default();
-        thread.peer = json!({"address":{"identity":"p","role":"secretary"}});
+        let mut thread = Thread {
+            peer: json!({"address":{"identity":"p","role":"secretary"}}),
+            ..Thread::default()
+        };
         let raw = mint_random_hex(16).unwrap();
         let req = thread.outgoing(&raw, true).unwrap();
         assert_eq!(req["dispatch_protocol"], 2);
