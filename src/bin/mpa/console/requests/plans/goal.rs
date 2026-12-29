@@ -3,7 +3,6 @@ use super::*;
 fn action(v: &Value) -> &'static str {
     match text(&v["action"]) {
         "create" => tr("Create goal", "创建目标"),
-        "run" => tr("Run one goal", "单目标开工"),
         "publish" => tr("Queue draft", "草稿入队"),
         "accept" => tr("Accept result", "验收成果"),
         "rework" => tr("Return for rework", "要求返工"),
@@ -25,8 +24,8 @@ fn state(v: &Value) -> &'static str {
 
 fn queue_hint() -> &'static str {
     tr(
-        "Queue only. Auto-run is off. Use /run to authorize this goal.",
-        "仅排队，自动执行已关闭。可用 /run 单独授权此目标开工。",
+        "Waiting for release. Check the order and project status.",
+        "暂未领取，请查看工单和工程的暂停状态。",
     )
 }
 
@@ -55,7 +54,9 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     let o = &e["order"];
     let t = &e["target"];
     if e["action"] == "create" {
-        let owner = if text(&t["name"]).is_empty() {
+        let owner = if t["leader"].is_null() {
+            tr("Awaiting a project leader", "待任命项目负责人").into()
+        } else if text(&t["name"]).is_empty() {
             format!("#{}", label(&t["leader"]))
         } else {
             format!("{} #{}", label(&t["name"]), label(&t["leader"]))
@@ -73,19 +74,22 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 "批准后保存为草稿，不会开工。",
             )
             .into(),
-            _ if e["grant"].is_object() => crate::language::msg!(
-                "Authorize only this goal for up to {} calls. Work may start immediately.",
-                "批准后仅授权此目标，最多调用 {} 次，可能立即开工。",
-                e["grant"]["max_calls"]
-            ),
-            _ if t["managed"] != true => tr(
-                "The resident team keeps its assignment policy.",
-                "批准后按常驻团队现有规则分派。",
+            "hold" => tr(
+                "Hold this goal until you release it.",
+                "此目标暂缓，等待你解除。",
             )
             .into(),
-            _ if t["automatic"] == true => tr(
-                "Auto-run is on. Queuing may start work immediately.",
-                "已开启自动执行，批准入队后可能立即开工。",
+            _ if t["stopped"] == true => {
+                tr("Project stopped. No new claims.", "项目已停止，暂不领取。").into()
+            }
+            _ if e["input"]["planning"] == true => tr(
+                "The Leader will inspect the project read-only before assigning work.",
+                "负责人会先只读勘察，再分配任务。",
+            )
+            .into(),
+            "execute" => tr(
+                "Dispatch this goal. The team will claim it when ready.",
+                "已派发的任务会在条件满足后领取。",
             )
             .into(),
             _ => queue_hint().into(),
@@ -178,7 +182,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             label(&t["baseline"]["snapshot_id"])
         ));
     }
-    if e["dispatch"] == "run" || t["automatic"] == true {
+    if t["leader"].is_null() {
+        lines.push(
+            tr(
+                "Appoint a Leader to enable claims.",
+                "请先任命项目负责人，之后团队才能领取。",
+            )
+            .into(),
+        );
+    } else if e["dispatch"] == "execute" || t["automatic"] == true {
         lines.push(format!(
             "{}  {}",
             tr("Current assignment", "现任配置"),
@@ -194,93 +206,9 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             }
         }
     }
-    let grant = &e["grant"];
-    if grant.is_object() {
-        if e["execution_defaults"] == true {
-            lines.push(
-                tr(
-                    "Unspecified limits use the Run form defaults",
-                    "未指定的上限沿用开工表单默认值",
-                )
-                .into(),
-            )
-        }
-        lines.push(format!(
-            "{} {} · {} {}",
-            tr(
-                "Single goal · max runs and meetings",
-                "单目标 · 工程运行和会议调用合计上限"
-            ),
-            grant["max_calls"],
-            tr("until", "截至"),
-            conversation::time_label(grant["deadline_ms"].as_i64().unwrap_or_default()),
-        ));
-        lines.push(format!(
-            "{} · {}",
-            match text(&grant["children"]) {
-                "scope" => tr("Include future tasks within scope", "包含范围内新增子任务"),
-                "current" => tr("Current tasks only", "仅包含当前子任务"),
-                _ => tr("No child tasks", "不含子任务"),
-            },
-            if grant["meetings"] == true {
-                tr("Includes meetings", "含会议")
-            } else {
-                tr("No meetings", "不含会议")
-            }
-        ));
-        if let Some(orders) = grant["approved"].as_object() {
-            if !orders.is_empty() {
-                lines.push(format!(
-                    "{} {}",
-                    tr("Approved child tasks", "覆盖子任务"),
-                    orders.keys().cloned().collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
-        lines.push(
-            tr(
-                "Other goals remain queued · revoke in goal grants",
-                "其他目标不启动 · 可在单目标授权中撤销",
-            )
-            .into(),
-        );
-    } else if t["automatic"] == true && o["next_state"] != "DRAFT" {
-        lines.push(
-            tr(
-                "Existing project scheduling may start work",
-                "已有项目调度可能启动工作",
-            )
-            .into(),
-        );
-    } else if t["grant"].is_object() {
-        lines.push(format!(
-            "{} {} · {} {} · {}",
-            tr("Existing grant", "已有单目标授权"),
-            label(&t["grant"]["goal"]),
-            tr("Remaining", "剩余次数"),
-            t["grant"]["remaining"],
-            tr("No new authorization", "不新增授权")
-        ));
-    } else if t["managed"] != true {
-        lines.push(
-            tr(
-                "Resident team · current assignment policy remains in effect",
-                "常驻团队 · 保留原分派规则",
-            )
-            .into(),
-        );
-    } else {
-        lines.push(
-            tr(
-                "No additional engineering authorization",
-                "不新增工程运行授权",
-            )
-            .into(),
-        )
-    }
     lines.push(format!(
         "{}  {}",
-        tr("On approval", "批准后"),
+        tr("Next state", "后续状态"),
         state(&o["next_state"])
     ));
     if !items(&o["blockers"]).is_empty() {
@@ -304,13 +232,10 @@ pub(super) fn receipt(v: &Value) -> String {
         v["version"],
         state(&v["state"])
     );
-    if v["grant_id"].is_string() {
-        s.push_str(&format!(
-            "\n{} {} · {} {}",
-            tr("Grant", "单目标授权"),
-            label(&v["grant_id"]),
-            tr("Remaining", "剩余次数"),
-            v["remaining"]
+    if v["planning"] == true {
+        s.push_str(tr(
+            "\nLeader planning · read-only inspection",
+            "\n待负责人规划 · 只读勘察",
         ));
     }
     if v["queue_only"] == true {

@@ -1123,7 +1123,7 @@ fn mcp_project_human_and_server_discover_contracts() {
 }
 
 #[test]
-fn mcp_subagent_lifecycle_and_max_8_concurrent_limit() {
+fn mcp_subagent_lifecycle_and_queue_over_host_capacity() {
     let ws = TempWorkspace::new("mcp-subagent");
     let path_override = create_stub_harness_bin_dir(&ws.root, &["codex"]);
     let _daemon = DaemonGuard::spawn(
@@ -1218,18 +1218,19 @@ fn mcp_subagent_lifecycle_and_max_8_concurrent_limit() {
         ids.push(sid);
     }
 
-    // 9th active spawn rejected atomically
+    // With host mode off, every job remains queued, including the ninth.
     let ninth = mcp.call(
         "subagent_spawn",
         json!({"role": "worker", "prompt": "overflow"}),
     );
-    assert_eq!(ninth["result"]["isError"], true);
-    assert_eq!(tool_sc(&ninth)["error"], "subagent_limit_reached");
+    assert_eq!(ninth["result"]["isError"], false);
+    assert_eq!(tool_sc(&ninth)["status"], "queued");
+    ids.push(tool_sc(&ninth)["subagent_id"].as_str().unwrap().to_owned());
 
     // Status (list & single) + output + unknown errors
     let list_res = mcp.call("subagent_status", json!({}));
-    assert_eq!(tool_sc(&list_res)["active_count"], 8);
-    assert_eq!(tool_sc(&list_res)["subagents"].as_array().unwrap().len(), 8);
+    assert_eq!(tool_sc(&list_res)["active_count"], 9);
+    assert_eq!(tool_sc(&list_res)["subagents"].as_array().unwrap().len(), 9);
 
     let single_res = mcp.call("subagent_status", json!({"subagent_id": ids[0]}));
     assert_eq!(tool_sc(&single_res)["subagent_id"], ids[0]);

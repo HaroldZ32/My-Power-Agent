@@ -102,7 +102,7 @@ class RunTools(Model):
         return body
 
 
-def exercise(home, kind, required="project_candidate", script=None, assistant_limit=None):
+def exercise(home, kind, required="project_candidate", script=None, expected_helpers=None):
     lab = Lab(home)
     cli = shutil.which(kind)
     assert cli, kind
@@ -127,14 +127,13 @@ def exercise(home, kind, required="project_candidate", script=None, assistant_li
         lab.write(action="join", agent="8161", harness=kind)
         lab.write(action="leader", agent="8161")
         # DSH's excerpt-only ACP session advertises the native V4 ID.
-        selection = "deepseek-official/deepseek-v4-flash" if assistant_limit and kind == "dsh" else None
+        selection = "deepseek-official/deepseek-v4-flash" if expected_helpers and kind == "dsh" else None
         lab.profile("reader", model=selection)
         lab.batch([dict(agent="8161", profile_id="reader", revision=1)])
         api.script, api.required, api.owner = script or candidate, required, "8161"
         api.helper_turns = 0
-        extra = {} if assistant_limit is None else {"assistant_limit": assistant_limit}
-        lab.write(action="create", scope="read", outcome="Inspect assigned source", acceptance="read", **extra)
-        lab.write(action="automatic", on=True)
+        lab.write(action="create", scope="read", outcome="Inspect assigned source", acceptance="read",
+                  dispatch_intent="execute", work_kind="read_only")
         board = lab.until(lab.board, lambda b: api.error or b["orders"][0]["state"] in
                            ("SUBMITTED", "FAILED", "WAITING"))
         assert not api.error, api.error
@@ -142,9 +141,9 @@ def exercise(home, kind, required="project_candidate", script=None, assistant_li
         if required == "project_work":
             assert api.sealed and board["orders"][0]["result"] == "interactive-only"
         assert api.checked >= 3, api.checked
-        if assistant_limit is not None:
-            assert api.helper_turns == assistant_limit, api.helper_turns
-        print(kind, "authenticated whoami,", required, "permitted and denied", flush=True)
+        if expected_helpers is not None:
+            assert api.helper_turns == expected_helpers, api.helper_turns
+        print(kind, "authenticated whoami,", required, "permitted and denied", "helper calls", api.helper_turns, "requests", api.posts, flush=True)
 
 
 def candidate(api, req, turns):

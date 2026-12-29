@@ -34,7 +34,9 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 
-pub const MAX_SUBAGENTS_PER_CAPTAIN: usize = 8;
+// Limit concurrent sessions on one resident host. Additional requests stay in
+// the mailbox FIFO and start when the host releases a session.
+pub(crate) const SUBAGENT_HOST_CAPACITY: i64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

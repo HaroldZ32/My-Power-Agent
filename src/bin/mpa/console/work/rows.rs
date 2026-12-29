@@ -241,18 +241,21 @@ fn overview(p: &Value) -> String {
         ),
     ];
     if p["mode"] == "on_demand" {
-        let schedule = if p["automatic"] == true {
-            tr("Auto-run on", "自动执行开启")
-        } else if p["goal_execution"].is_object() {
-            tr("One goal authorized", "单目标授权")
+        if p["stopped"] == true {
+            lines.push(
+                tr(
+                    "Project stopped · resume to allow new claims",
+                    "工程已停止 · 恢复后才可领取",
+                )
+                .into(),
+            );
         } else {
-            label("automatic_off")
-        };
-        lines.push(format!(
-            "{}  {}",
-            schedule,
-            text(&p["goal_execution"]["goal"])
-        ));
+            lines.push(format!(
+                "{}  {}",
+                tr("Dispatched goals", "已派发目标"),
+                p["active_dispatch"]["count"].as_u64().unwrap_or_default()
+            ));
+        }
         if p["executor"] == false {
             lines.push(label("executor_off").into());
         }

@@ -476,8 +476,18 @@ fn details(order: &Value) {
     }
 }
 
+fn dispatched(board: &Value) -> bool {
+    board["stopped"] == false
+        && board["orders"].as_array().into_iter().flatten().any(|o| {
+            o["dispatch_intent"] == "execute"
+                && !matches!(text(&o["state"]), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
+        })
+}
+
 fn automatic(board: &Value) -> &'static str {
-    if board["automatic"] == true {
+    if dispatched(board) && board["automatic"] != true {
+        tr("Dispatched tasks enabled", "已派发任务可领取")
+    } else if board["automatic"] == true {
         tr("Auto-run on", "自动执行已开启")
     } else {
         tr("Auto-run off", "自动执行已关闭")
@@ -559,12 +569,18 @@ fn show(name: &str, board: &Value, named: bool) {
                 "本地队列已就绪，尚未组队。检查可用客户端，然后组队。"
             )
         );
-    } else if board["automatic"] == true {
+    } else if board["automatic"] == true || dispatched(board) {
         println!(
             "{}  {cli} stop",
             tr("Stop picking up tasks", "停止领取新任务")
         );
-    } else if orders.iter().any(|o| o["state"] == "READY") {
+    } else if orders.iter().any(|o| {
+        o["state"] == "READY"
+            && matches!(
+                o["dispatch_intent"].as_str(),
+                None | Some("execute" | "queued")
+            )
+    }) {
         println!("{}\n  {cli} start", cost());
     } else if orders
         .iter()
@@ -670,17 +686,7 @@ fn default_acceptance() -> &'static str {
 
 async fn change(client: &AdminClient, name: &str, board: &mut Value, args: &[&str]) -> Result<()> {
     let request = match args {
-        ["task", outcome]
-        | ["task", outcome, "--write" | "--assistants", _]
-        | ["task", outcome, "--write", _, "--assistants", _] => {
-            let limit = if let [.., "--assistants", n] = args {
-                n.parse::<u8>()
-                    .ok()
-                    .filter(|n| *n <= 2)
-                    .ok_or("invalid_assistant_limit")?
-            } else {
-                0
-            };
+        ["task", outcome] | ["task", outcome, "--write", _] => {
             let paths: Vec<_> = args
                 .get(3)
                 .filter(|_| args.get(2) == Some(&"--write"))
@@ -688,7 +694,7 @@ async fn change(client: &AdminClient, name: &str, board: &mut Value, args: &[&st
                 .flat_map(|v| v.split(','))
                 .map(str::trim)
                 .collect();
-            json!({"action":"create","outcome":outcome,"scope":"project","acceptance":default_acceptance(),"write_paths":paths,"assistant_limit":limit})
+            json!({"action":"create","outcome":outcome,"scope":"project","acceptance":default_acceptance(),"write_paths":paths})
         }
         ["start" | "stop"] => json!({"action":"automatic","on":args[0]=="start"}),
         ["retry", id] => json!({"action":"retry","id":id}),
@@ -762,8 +768,7 @@ async fn project_command(args: &[&str], named: Option<&str>) -> Result<()> {
         ["init", rest @ ..] => setup::initialize(rest, named).await,
         ["status" | "start" | "stop" | "knowledge"]
         | ["task" | "retry" | "knowledge", _]
-        | ["task", _, "--write" | "--assistants", _]
-        | ["task", _, "--write", _, "--assistants", _]
+        | ["task", _, "--write", _]
         | ["answer" | "accept" | "rework", _, _]
             if args.iter().all(|s| !s.trim().is_empty()) =>
         {

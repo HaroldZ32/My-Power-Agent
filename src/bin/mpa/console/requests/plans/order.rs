@@ -38,8 +38,6 @@ fn action_title(action: &str) -> &'static str {
         "enable" => tr("Enable managed work queue", "启用工程工作队列"),
         "priority" => tr("Update project queue priority", "修改项目调度优先级"),
         "automatic" => tr("Toggle project automatic execution", "切换项目自动执行"),
-        "grant_pause" => tr("Pause automatic queue scheduling", "暂停项目自动调度"),
-        "grant_stop" => tr("Stop active single-goal grant", "停止单目标执行授权"),
         "scope_decide" => tr("Decide subtask write-scope request", "裁决子单写入范围申请"),
         "integration_retry" => tr("Retry failed snapshot integration", "重试失败集成任务"),
         _ => tr("Work order operation", "工单调度操作"),
@@ -207,32 +205,30 @@ fn review_clear_queue(e: &Value, lines: &mut Vec<String>) {
         ));
     }
 
-    if impact["active_goal_grant"].is_object() {
+    if let Some(count) = impact["active_dispatch"]["count"].as_u64() {
         lines.push(format!(
-            "{}  {} (remaining={})",
-            tr("Active goal grant", "关联单目标授权"),
-            label(&impact["active_goal_grant"]["goal"]),
-            impact["active_goal_grant"]["remaining"],
+            "{}  {count}",
+            tr("Dispatched goals affected", "受影响的已派发目标")
         ));
     }
     if let Some(n) = e["note"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
-    let wakes_parent = impact["wakes_parent"] == true
-        && (t["automatic"] == true || impact["wakes_granted_parent"] == true);
-    if wakes_parent {
+    let wakes_active_parent = impact["wakes_parent"] == true
+        && (t["automatic"] == true || impact["wakes_dispatched_parent"] == true);
+    if wakes_active_parent {
         lines.push(
             tr(
-                "Single-project atomic commit · Warning: waking surviving parent goals under active scheduling/grant may start work · history preserved",
-                "单工程原子提交 · 唤醒存活父目标在当前自动执行或授权下可能启动工作 · 保留完整历史记录",
+                "Updates together · remaining parent goals may resume · history preserved",
+                "同一事务更新 · 其余父目标可能继续执行 · 保留完整历史记录",
             )
             .into(),
         );
     } else {
         lines.push(
             tr(
-                "Single-project atomic commit · no new runs · keeps scheduling & residents intact · history preserved",
-                "单工程原子提交 · 不启动新任务 · 不停用调度或常驻进程 · 保留完整历史记录",
+                "One project · scheduling and resident sessions unchanged · history preserved",
+                "同一工程 · 保留调度设置、常驻会话和完整历史记录",
             )
             .into(),
         );
@@ -549,40 +545,6 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
                 ));
             }
         }
-        "grant_pause" => {
-            lines.push(format!(
-                "{}  true → false · {} {} ({}) · {} {}",
-                tr("Automatic queue", "自动队列开关"),
-                tr("Target goal", "关联目标"),
-                label(&e["goal"]),
-                label(&e["goal_outcome"]),
-                tr("In-flight runs", "在途运行"),
-                e["in_flight_count"],
-            ));
-        }
-        "grant_stop" => {
-            let g = &e["grant"];
-            lines.push(format!(
-                "{}  {} · {} {} ({}) · {} {}/{} · {} {}",
-                tr("Grant", "停止授权"),
-                label(&g["grant_id"]),
-                tr("Goal", "目标"),
-                label(&g["goal"]),
-                label(&g["goal_title"]),
-                tr("Remaining calls", "剩余调用"),
-                g["remaining"],
-                g["max_calls"],
-                tr("In-flight runs", "在途运行"),
-                e["in_flight_count"],
-            ));
-            lines.push(
-                tr(
-                    "Stopped grants cannot be revived by an earlier plan; new runs require a fresh grant",
-                    "停止后不可靠旧方案恢复，后续运行需重新审批新授权",
-                )
-                .into(),
-            );
-        }
         "scope_decide" => {
             let sr = &e["scope_request"];
             let dec = &e["decision"];
@@ -644,9 +606,9 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
 
-    let scheduling_live = t["automatic"] == true || e["impact"]["active_goal_grant"].is_object();
+    let scheduling_live = t["automatic"] == true || e["impact"]["active_dispatch"].is_object();
     let order_unheld_and_released = o["hold"] != true && o["approval"] != true;
-    let may_start_work = match action {
+    let may_start = match action {
         "automatic" => e["after_automatic"] == true,
         "create" => {
             e["subtask"]["draft"] != true
@@ -677,19 +639,19 @@ fn review_controls_and_scheduling(action: &str, e: &Value, lines: &mut Vec<Strin
         _ => false,
     };
 
-    if may_start_work {
+    if may_start {
         lines.push(
             tr(
-                "Warning · active scheduling or goal grant may immediately start work",
-                "当前自动执行或单目标授权生效中，批准后可能立即开工",
+                "The team may claim dispatched work immediately.",
+                "团队可能立即领取已派发的工单。",
             )
             .into(),
         );
     } else {
         lines.push(
             tr(
-                "Verified single-project operation · no immediate work starts",
-                "已核验单工程操作 · 批准后不立即开工",
+                "No new work will start immediately.",
+                "不会立即启动新的工程任务。",
             )
             .into(),
         );
@@ -788,32 +750,30 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             tr("Dependent orders blocked", "受影响依赖工单"),
         ));
     }
-    if impact["active_goal_grant"].is_object() {
+    if let Some(count) = impact["active_dispatch"]["count"].as_u64() {
         lines.push(format!(
-            "{}  {} (remaining={})",
-            tr("Active goal grant", "关联单目标授权"),
-            label(&impact["active_goal_grant"]["goal"]),
-            impact["active_goal_grant"]["remaining"],
+            "{}  {count}",
+            tr("Dispatched goals affected", "受影响的已派发目标")
         ));
     }
     if let Some(n) = e["note"].as_str().filter(|s| !s.is_empty()) {
         lines.push(format!("{}  {}", tr("Note", "备注"), view::visible(n)));
     }
-    let wakes_parent = impact["wakes_parent"] == true
-        && (t["automatic"] == true || impact["active_goal_grant"].is_object());
-    if wakes_parent {
+    let wakes_active_parent = impact["wakes_parent"] == true
+        && (t["automatic"] == true || impact["active_dispatch"].is_object());
+    if wakes_active_parent {
         lines.push(
             tr(
-                "Cancels only this verified work order · Warning: waking parent goal under active scheduling/grant may start work · history preserved",
-                "批准后仅取消该已核验工单 · 唤醒父目标在当前自动执行或授权下可能启动工作 · 保留完整历史记录",
+                "Cancels only this order · its parent may resume · history preserved",
+                "仅取消此工单 · 父目标可能继续执行 · 保留完整历史记录",
             )
             .into(),
         );
     } else {
         lines.push(
             tr(
-                "Cancels only this verified work order · no new runs · history preserved",
-                "批准后仅取消该已核验工单 · 不启动新任务 · 保留完整历史记录",
+                "Cancels only this verified work order · history preserved",
+                "批准后仅取消该已核验工单 · 保留完整历史记录",
             )
             .into(),
         );
@@ -860,12 +820,6 @@ pub(super) fn receipt(item: &Value) -> String {
         )
     } else if item["question_id"].is_string() {
         format!(" · {}", label(&item["question_id"]))
-    } else if item["grant_id"].is_string() {
-        format!(
-            " · {} ({})",
-            label(&item["grant_id"]),
-            label(&item["grant_state"])
-        )
     } else if item["integration_id"].is_string() {
         format!(" · {}", label(&item["integration_id"]))
     } else {

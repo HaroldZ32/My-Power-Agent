@@ -136,8 +136,8 @@ pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
         effect["execution_impact"]["may_start_work"] == true
     } else if ek == "order" {
         let scheduling_live = effect["target"]["automatic"] == true
-            || effect["impact"]["active_goal_grant"].is_object();
-        let clear_wakes_granted_parent = effect["impact"]["wakes_granted_parent"] == true;
+            || effect["impact"]["active_dispatch"].is_object();
+        let clear_wakes_dispatched_parent = effect["impact"]["wakes_dispatched_parent"] == true;
         let order_unheld_and_released =
             effect["work_order"]["hold"] != true && effect["work_order"]["approval"] != true;
         match ea {
@@ -172,7 +172,7 @@ pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
             Some("cancel") => effect["impact"]["wakes_parent"] == true && scheduling_live,
             Some("clear_queue") => {
                 effect["impact"]["wakes_parent"] == true
-                    && (effect["target"]["automatic"] == true || clear_wakes_granted_parent)
+                    && (effect["target"]["automatic"] == true || clear_wakes_dispatched_parent)
             }
             _ => false,
         }
@@ -189,13 +189,15 @@ pub(in crate::store::work::personal) fn may_start_work(effect: &Value) -> bool {
     } else if ek == "meeting" {
         !matches!(ea, Some("cancel" | "policy")) && effect["review"]["eligible"] == true
     } else if ek == "goal"
-        && (effect["dispatch"] == "register" || effect["order"]["next_state"] == "DRAFT")
+        && (matches!(effect["dispatch"].as_str(), Some("register" | "hold"))
+            || effect["order"]["next_state"] == "DRAFT"
+            || effect["target"]["stopped"] == true)
     {
         false
     } else {
-        (ek == "goal" && (matches!(ea, Some("run" | "start")) || effect["grant"].is_object()))
+        (ek == "goal" && effect["dispatch"] == "execute")
             || effect["target"]["automatic"] == true
-            || effect["target"]["grant"].is_object()
+            || effect["target"]["active_dispatch"].is_object()
             || effect["execution_impact"]["may_start_work"] == true
     }
 }
@@ -284,8 +286,8 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
             "referenced_order_version": effect["order_reference"]["version"],
         }));
     }
-    if effect["grant"]["grant_id"].is_string() {
-        immutable_targets.push(json!({"grant_id": effect["grant"]["grant_id"]}));
+    if effect["impact"]["active_dispatch"].is_object() {
+        immutable_targets.push(json!({"active_dispatch":effect["impact"]["active_dispatch"]}));
     }
     if effect["order_question"]["question_id"].is_string() {
         immutable_targets
@@ -514,7 +516,7 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
         "handover": effect["handover"],
         "coordination": effect["coordination"]["review_id"],
         "automatic": effect["target"]["automatic"],
-        "grant": effect["target"]["grant"]["id"],
+        "active_dispatch": effect["target"]["active_dispatch"],
     });
     let impact_set = json!({
         "people_count": entries(&effect["people"]).len(),
@@ -926,8 +928,8 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
         Preview::Unavailable(reason @ ("goal_write_paths_required" | "specify_goal_work_kind" | "read_only_goal_has_writes")) => call.record(
             &json!({"kind":"plan_guard"}),
             json!({"state":"unavailable","reason":reason,"next_steps":[
-                "Infer the deliverable from the current request. For changes use work_kind=change with minimal relative write_paths for review. For investigation use work_kind=read_only without writes. If the scope is unknown, clarify or offer a separate investigation. Never silently downgrade a requested change.",
-                "Queueing does not start a stopped scheduler. For requested execution propose a bounded single-goal run for separate human approval."
+                "For changes use work_kind=change and preserve explicit path constraints. The Leader can plan the details. Use work_kind=read_only for investigation, without write paths.",
+                "Use dispatch=execute for an explicit assignment, hold for a deferred assignment, register for a draft. A project pause still applies."
             ]}),
         ),
         Preview::Unavailable(reason @ "manager_requires_standalone_hire") => call.record(

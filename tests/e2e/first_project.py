@@ -131,7 +131,11 @@ def login_workflow(lab, api, goal, leader, engineer, verifier, *, add_checks=Fal
 
     def work(server, request, _identity):
         assert "~/projects/my-app" not in json.dumps(request, ensure_ascii=False)
+        nonlocal goal
         board = read()
+        if goal is None:
+            root, = [o for o in board["orders"] if not o.get("parent")]
+            goal = root["id"]
         active, = [o for o in board["orders"] if o.get("run")]
         assert active["owner"] == server.owner
         tools = [m["content"] for m in request["messages"] if m.get("role") == "tool"]
@@ -187,19 +191,14 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     def read():
         return lab.board(PROJECT)
 
-    tty.keys("r")
-    tty.wait("Run one goal")
-    tty.keys("Enter")
-    tty.wait("Review goal grant")
+    # This test deliberately exercises a pre-dispatch, queue-only receipt.
+    # Release the queue without minting a goal grant.
     assert not api.calls
-    tty.keys("Y")
-    tty.wait("Grant receipt")
-    tty.keys("Escape")
-    tty.wait("Receipt")
+    lab.write(PROJECT, action="automatic", on=True)
     tty.keys("Enter")
     tty.wait("Conversation")
     b = lab.until(read, lambda v: v["orders"][0]["state"] == "SUBMITTED", timeout=90)
-    assert not b["automatic"] and stages == ["planned", "implemented", "reviewed code", "tested", "reviewed tests"]
+    assert stages == ["planned", "implemented", "reviewed code", "tested", "reviewed tests"]
     assert b["orders"][0]["result"] == signature and api.checked == 7
     print("Five Pi runs · plan, code, review, verify, submit", flush=True)
     tty.paste("还有哪些要我处理？")
@@ -311,7 +310,7 @@ def exercise(lab, server, old):
                 # This open root still belongs to the incumbent leader. The
                 # admin view adds the live check without changing the order.
                 original, = before["orders"]
-                assert after["orders"] == [dict(original, owner_verified=True, assistant_limit=0)]
+                assert after["orders"] == [dict(original, owner_verified=True)]
                 print("Reused the 0.2.2 team and source without disturbing its original project", flush=True)
 
 

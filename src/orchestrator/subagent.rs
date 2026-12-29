@@ -10,7 +10,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, watch, Notify};
 
 pub fn subagent_system_prompt(
     role: SubagentRole,
@@ -58,6 +58,7 @@ pub struct SubagentManager {
     exec: StdRwLock<Option<Arc<ExecManager>>>,
     watchdog: OnceLock<std::sync::Weak<Watchdog>>,
     active: Arc<StdRwLock<HashMap<String, String>>>,
+    slots: StdMutex<HashMap<String, std::sync::Weak<Notify>>>,
     listener_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -70,6 +71,7 @@ impl SubagentManager {
             exec: StdRwLock::new(None),
             watchdog: OnceLock::new(),
             active: Arc::new(StdRwLock::new(HashMap::new())),
+            slots: StdMutex::new(HashMap::new()),
             listener_tasks: StdMutex::new(Vec::new()),
         }
     }
@@ -124,8 +126,24 @@ impl SubagentManager {
     }
 
     pub fn remove_active(&self, subagent_id: &str) {
-        if let Ok(mut guard) = self.active.write() {
-            guard.remove(subagent_id);
+        if let Some(owner) = self
+            .active
+            .write()
+            .ok()
+            .and_then(|mut a| a.remove(subagent_id))
+        {
+            self.capacity_changed(&owner);
+        }
+    }
+
+    fn capacity_changed(&self, owner: &str) {
+        if let Some(wake) = self
+            .slots
+            .lock()
+            .ok()
+            .and_then(|slots| slots.get(owner)?.upgrade())
+        {
+            wake.notify_one();
         }
     }
 
@@ -166,6 +184,41 @@ impl SubagentManager {
         &self,
         rec: SubagentRecord,
     ) -> Result<SubagentRecord, ControlError> {
+        let Some(cp) = self.cp() else {
+            return self.launch(rec).await;
+        };
+        if self.registry.subagent_host(&rec.captain_id).is_none() {
+            return self.launch(rec).await;
+        }
+        let captain = rec.captain_id.clone();
+        if let Some(next) = cp.claim_queued_subagent(&captain).await? {
+            let own = next.id == rec.id;
+            let result = self.launch(next).await?;
+            if own {
+                return Ok(result);
+            }
+            self.capacity_changed(&captain);
+        }
+        cp.get_subagent(&rec.id).await
+    }
+
+    async fn drain(&self, captain_id: &str, handle: &Arc<HostHandle>) -> Result<(), ControlError> {
+        let Some(cp) = self.cp() else { return Ok(()) };
+        while self
+            .registry
+            .subagent_host(captain_id)
+            .is_some_and(|h| Arc::ptr_eq(&h, handle))
+            && handle.host.is_alive()
+        {
+            let Some(next) = cp.claim_queued_subagent(captain_id).await? else {
+                break;
+            };
+            self.launch(next).await?;
+        }
+        Ok(())
+    }
+
+    async fn launch(&self, rec: SubagentRecord) -> Result<SubagentRecord, ControlError> {
         let Some(handle) = self.registry.subagent_host(&rec.captain_id) else {
             if self.registry.slot_state(&rec.captain_id).is_some()
                 && !self.registry.is_host_mode_off()
@@ -189,6 +242,9 @@ impl SubagentManager {
                             None,
                         )
                         .await?;
+                    // Recheck after the durable slot is released. An earlier
+                    // in-memory notification may already have been consumed.
+                    self.capacity_changed(&rec.captain_id);
                     if updated.status == "failed" {
                         cp.event_bus().publish(
                             &rec.project_name,
@@ -207,6 +263,12 @@ impl SubagentManager {
             }
             return Ok(rec);
         };
+        if let Some(cp) = self.cp() {
+            let current = cp.get_subagent(&rec.id).await?;
+            if current.status != "queued" || current.host_session_id.as_deref() != Some(&rec.id) {
+                return Ok(current);
+            }
+        }
         let role = SubagentRole::parse(&rec.role).map_err(ControlError::Invalid)?;
         let resolved_model = rec
             .model
@@ -363,6 +425,9 @@ impl SubagentManager {
                             None,
                         )
                         .await?;
+                    // Recheck after the durable slot is released. An earlier
+                    // in-memory notification may already have been consumed.
+                    self.capacity_changed(&rec.captain_id);
                     if updated.status == "failed" {
                         cp.event_bus().publish(
                             &rec.project_name,
@@ -391,9 +456,6 @@ impl SubagentManager {
         if let Some(wd) = self.watchdog() {
             wd.deregister_subagent(subagent_id);
         }
-        if let Ok(mut guard) = self.active.write() {
-            guard.remove(subagent_id);
-        }
         if let Some(exec) = self.exec() {
             let killed = exec.kill_jobs_for_subagent(subagent_id).await;
             if killed > 0 {
@@ -406,13 +468,14 @@ impl SubagentManager {
         if let Some(handle) = self.registry.subagent_host(captain_id) {
             let _ = handle.cancel_session(subagent_id).await;
         }
+        self.remove_active(subagent_id);
         self.logs
             .append_line(captain_id, &format!("[subagent][{subagent_id}] cancelled"));
         Ok(())
     }
 
     pub fn spawn_subagent_event_listener(
-        &self,
+        self: &Arc<Self>,
         captain_id: &str,
         handle: Arc<HostHandle>,
         mut shutdown_rx: Option<watch::Receiver<bool>>,
@@ -424,7 +487,16 @@ impl SubagentManager {
         let cp = self.cp();
         let watchdog = self.watchdog();
         let exec = self.exec();
-        let active = self.active.clone();
+        let wake = Arc::new(Notify::new());
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|_, w| w.strong_count() > 0);
+            slots.insert(captain_id.clone(), Arc::downgrade(&wake));
+        }
+        let manager = Arc::downgrade(self);
+        let mut project_events = cp.as_ref().map(ControlPlaneHandle::subscribe_events);
+        // Subscribe before recovery to avoid losing the last release.
+        wake.notify_one();
         let mut last_db_hb: HashMap<String, i64> = HashMap::new();
 
         let jh = tokio::spawn(async move {
@@ -432,21 +504,47 @@ impl SubagentManager {
                 if shutdown_rx.as_ref().is_some_and(|r| *r.borrow()) {
                     break;
                 }
-                let ev_res = if let Some(ref mut srx) = shutdown_rx {
-                    tokio::select! {
-                        _ = srx.changed() => {
-                            if *srx.borrow() {
-                                break;
-                            }
-                            continue;
+                let ev_res = tokio::select! {
+                    _=async {
+                        match &mut shutdown_rx {
+                            Some(rx)=>{let _=rx.changed().await;}
+                            None=>std::future::pending().await,
                         }
-                        ev = rx.recv() => ev,
+                    } => break,
+                    change=async {
+                        match &mut project_events {
+                            Some(events)=>events.recv().await,
+                            None=>std::future::pending().await,
+                        }
+                    }=>{
+                        match change {
+                            Ok(ev) if ev.project_name == handle.config.project
+                                && matches!(ev.kind.as_str(),"project_status"|"work_changed") => wake.notify_one(),
+                            Err(broadcast::error::RecvError::Lagged(_)) => wake.notify_one(),
+                            Err(broadcast::error::RecvError::Closed) => project_events=None,
+                            _=>{}
+                        }
+                        continue;
                     }
-                } else {
-                    rx.recv().await
+                    _=wake.notified()=>{
+                        let Some(mgr)=manager.upgrade() else {break};
+                        if let Err(err)=mgr.drain(&captain_id,&handle).await {
+                            logs.append_line(&captain_id,&format!("[subagent] queue: {err}"));
+                        }
+                        continue;
+                    }
+                    ev=rx.recv()=>ev,
                 };
                 match ev_res {
                     Ok(host_ev) => {
+                        // A late event (including HostExited) from a replaced
+                        // host cannot own the new host's sessions or capacity.
+                        if !registry
+                            .subagent_host(&captain_id)
+                            .is_some_and(|h| Arc::ptr_eq(&h, &handle))
+                        {
+                            break;
+                        }
                         handle.observe_turn(&host_ev);
                         if let Some(ref wd) = watchdog {
                             wd.record_host_event(&captain_id, HostRole::Subagent, &host_ev)
@@ -537,8 +635,8 @@ impl SubagentManager {
                                     session_id,
                                     external_session_id.clone(),
                                 );
-                                if let Ok(mut guard) = active.write() {
-                                    guard.remove(session_id);
+                                if let Some(mgr) = manager.upgrade() {
+                                    mgr.remove_active(session_id);
                                 }
                                 if let Some(ref wd) = watchdog {
                                     wd.deregister_subagent(session_id);
@@ -572,8 +670,8 @@ impl SubagentManager {
                                             );
                                         }
                                     }
-                                    if let Ok(mut guard) = active.write() {
-                                        guard.remove(session_id);
+                                    if let Some(mgr) = manager.upgrade() {
+                                        mgr.remove_active(session_id);
                                     }
                                     if let Some(ref wd) = watchdog {
                                         wd.deregister_subagent(session_id);
@@ -618,8 +716,8 @@ impl SubagentManager {
                                             }
                                         }
                                     } else if is_current {
-                                        if let Ok(mut guard) = active.write() {
-                                            guard.remove(session_id);
+                                        if let Some(mgr) = manager.upgrade() {
+                                            mgr.remove_active(session_id);
                                         }
                                         if let Some(ref wd) = watchdog {
                                             wd.deregister_subagent(session_id);
@@ -657,8 +755,8 @@ impl SubagentManager {
                                                     );
                                                 }
                                             }
-                                            if let Ok(mut guard) = active.write() {
-                                                guard.remove(session_id);
+                                            if let Some(mgr) = manager.upgrade() {
+                                                mgr.remove_active(session_id);
                                             }
                                             if let Some(ref wd) = watchdog {
                                                 wd.deregister_subagent(session_id);

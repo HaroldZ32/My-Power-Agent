@@ -772,7 +772,7 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
     assert!(remote.conversation(req.clone()).await.is_err());
     let view = local.conversation(req.clone()).await.unwrap();
     assert_eq!(view["status"], "review", "{view}");
-    assert_eq!(view["card"]["may_start_work"], false);
+    assert_eq!(view["card"]["may_start"], false);
     assert_eq!(
         before,
         local
@@ -799,7 +799,7 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
     assert!(current["cards"][0]["blockers"]
         .as_array()
         .unwrap()
-        .contains(&json!("automatic_off")));
+        .contains(&json!("queued")));
     let note = json!({"action":"private","text":"private-only","request_id":"private-once","project":"app","expected_instance":caps["instance"]});
     assert!(mobile.conversation(note.clone()).await.is_err());
     assert!(remote.conversation(note.clone()).await.is_err());

@@ -62,6 +62,39 @@ fn parse_work_result(output: &str) -> Result<Value, String> {
 }
 
 impl ControlPlaneHandle {
+    pub(crate) async fn push_resident_work(
+        &self,
+        job: Value,
+        project: &str,
+        workspace: &Path,
+        hub: &Path,
+        branch: &str,
+    ) -> Result<GitSyncResult, String> {
+        let owner = job["owner"]
+            .as_str()
+            .ok_or("read_only_assignment")?
+            .to_owned();
+        let head = scope::resident_head(&job, workspace, hub, branch).await?;
+        let current = self
+            .work(W::ResidentScope {
+                agent: owner,
+                project: project.into(),
+            })
+            .await
+            .map_err(|e| e.code().to_owned())?;
+        if current != job {
+            return Err("stale_order_attempt".into());
+        }
+        publish_work_branch(workspace, hub, branch, Some(&head)).await?;
+        Ok(GitSyncResult {
+            action: "push".into(),
+            branch: Some(branch.into()),
+            head_sha: Some(head),
+            updated: true,
+            message: "published verified order changes to the assigned branch".into(),
+        })
+    }
+
     async fn scheduled_job(
         &self,
     ) -> Result<
@@ -74,6 +107,7 @@ impl ControlPlaneHandle {
         loop {
             let job = self
                 .work(W::Schedule {
+                    installed: Self::installed_harnesses(),
                     deferred: deferred.clone(),
                     reserved: reserved.take(),
                 })
@@ -284,6 +318,16 @@ impl ControlPlaneHandle {
         } else {
             None
         };
+        if self
+            .work(W::Active {
+                run: job["run"].as_str()?.into(),
+            })
+            .await
+            .ok()
+            != Some(json!(true))
+        {
+            return Some(json!({"ok":false,"error":"stale_run"}));
+        }
         let mailbox = |op: &str, request: Value| W::DirectRun {
             actor: agent.into(),
             run: job["run"].as_str().unwrap_or_default().into(),

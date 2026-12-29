@@ -548,6 +548,62 @@ fn roster_larger_than_pool_does_not_reserve_slots_and_rotates_across_projects() 
 }
 
 #[test]
+fn v10_meeting_cancellation_does_not_apply_a_plan_received_during_the_hold() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let root = write(
+        &mut s,
+        "a",
+        json!({"action":"create","outcome":"Repair login","work_kind":"change",
+            "planning":true,"dispatch_intent":"execute"}),
+    );
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["planning"], true);
+    let original = board(&mut s);
+    let meeting = open(
+        &mut s,
+        &json!({"action":"meeting.preview","expected_instance":original["instance"],
+            "goal":root["id"],"topic":"Login","question":"Which method?",
+            "kind":"technical","impact":"Changes scope","options":["A","B"]}),
+    );
+    let stale = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"apply old plan","evidence":"prior findings",
+            "plan":{"scope":"old scope","acceptance":"old acceptance",
+                "verification":"old tests","write_paths":["src"]}}),
+    );
+    assert_eq!(stale["state"], "READY", "{stale}");
+    let held = board(&mut s);
+    let order = &held["orders"][0];
+    assert_eq!(order["result"], "prior findings");
+    for field in ["planning", "scope", "acceptance", "write_paths"] {
+        assert_eq!(order[field], original["orders"][0][field], "{field}");
+    }
+    assert_eq!(order["meeting_waits"], json!([meeting["meeting_id"]]));
+    let current = get(&mut s, &meeting);
+    assert_eq!(current["phase"], "PREPARING");
+    assert!(current["redirect"].is_null());
+    let cancelled = op(&mut s, &current, json!({"action":"meeting.cancel"}));
+    assert_eq!(cancelled["phase"], "CANCELLED");
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(board(&mut s)["orders"][0]["planning"], true);
+    let reopened = op(&mut s, &cancelled, json!({"action":"meeting.reopen"}));
+    op(
+        &mut s,
+        &reopened,
+        json!({"action":"meeting.takeover","conclusion":"Use the current plan",
+        "conditions":"Recheck the scope","basis":"Stale reply"}),
+    );
+    let resumed = internal(&mut s, W::Next);
+    assert_eq!(resumed["order_id"], root["id"]);
+    assert_eq!(resumed["order"]["planning"], true);
+    assert_ne!(resumed["run"], job["run"]);
+}
+
+#[test]
 fn independent_holds_survive_an_inflight_goal_a_manual_queue_and_multiple_meetings() {
     let (_f, mut s, spec) = setup(2);
     let running = internal(&mut s, W::Next);
@@ -1345,7 +1401,7 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
     assert_eq!(target["released"], true);
     assert_eq!(target["claimable"], false);
     assert_eq!(target["phase"], "queued");
-    for blocker in ["manual", "automatic_off"] {
+    for blocker in ["manual", "project_stopped"] {
         assert!(target["blockers"]
             .as_array()
             .unwrap()
@@ -1380,34 +1436,19 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
 }
 
 #[test]
-fn goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit() {
-    use super::grants::{allow, latest};
-    let (_f, mut s, mut spec) = setup(2);
+fn v10_project_pause_controls_meetings_without_a_separate_approval() {
+    let (_f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
     write(&mut s, "a", json!({"action":"automatic","on":false}));
-    let target = spec["goal"].clone();
-    let other = write(&mut s, "a", goal())["id"].clone();
-    spec["goal"] = other;
-    let unrelated = open(&mut s, &spec);
-    spec["goal"] = target.clone();
-    let related = open(&mut s, &spec);
-    let g = allow(&mut s, &target, 5, "scope", false);
     assert!(internal(&mut s, W::Next).is_null());
-    assert_eq!(latest(&mut s)["remaining"], 5);
-    user(
-        &mut s,
-        "a",
-        json!({"action":"grant.stop","grant_id":g["grant_id"],"request_id":"more","expected_instance":g["instance"]}),
-    );
-    let g = allow(&mut s, &target, 1, "scope", true);
-    let job = step(&mut s, "ready");
-    assert_eq!(job["grant_id"], g["grant_id"]);
-    assert!(internal(&mut s, W::Next).is_null());
-    complete(&mut s, &job, json!({"action":"ready"}));
-    assert_eq!(latest(&mut s)["state"], "exhausted");
-    assert!(internal(&mut s, W::Next).is_null());
-    assert_eq!(get(&mut s, &unrelated)["calls"], 0);
-    assert_eq!(get(&mut s, &related)["calls"], 1);
-    assert_eq!(board(&mut s)["automatic"], false);
+    assert_eq!(get(&mut s, &m)["calls"], 0);
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    for _ in 0..2 {
+        let job = step(&mut s, "ready");
+        assert!(job.get("grant_id").is_none());
+        complete(&mut s, &job, json!({"action":"ready"}));
+    }
+    assert_eq!(get(&mut s, &m)["calls"], 2);
 }
 
 #[test]

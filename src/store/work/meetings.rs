@@ -417,26 +417,24 @@ pub(super) fn requested(r: &Value) -> Result<bool> {
         || rest.starts_with(" and "))
 }
 
-pub(super) fn leader_open(
-    db: &Connection,
-    p: &ProjectRecord,
-    b: &mut Board,
+pub(super) fn preserve_held_reply(
+    o: &mut Order,
     actor: &str,
-    id: &str,
     run: &str,
     reply: &Value,
 ) -> Result<bool> {
-    let i = b.index(id)?;
-    let o = &mut b.orders[i];
     if !o.meeting_waits.is_empty() {
         // A user requested discussion while this engineering run was live.
         // Preserve its captured candidate and evidence, never apply a plan
         // computed before the hold or treat a pending submission as accepted.
-        if !matches!(
-            reply["action"].as_str(),
-            Some("submit" | "wait" | "meeting.open")
-        ) {
-            return invalid("invalid_work_reply");
+        match reply["action"].as_str() {
+            // These requests attach independent blockers. Let their handlers
+            // validate the request without allowing an attached plan through.
+            Some("scope.request" | "staffing.request") if reply.get("plan").is_none() => {
+                return Ok(false);
+            }
+            Some("submit" | "wait" | "meeting.open") => {}
+            _ => return invalid("invalid_work_reply"),
         }
         o.state = "READY".into();
         o.pending = false;
@@ -451,6 +449,19 @@ pub(super) fn leader_open(
         o.version += 1;
         return Ok(true);
     }
+    Ok(false)
+}
+
+pub(super) fn leader_open(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    actor: &str,
+    id: &str,
+    reply: &Value,
+) -> Result<bool> {
+    let i = b.index(id)?;
+    let o = &b.orders[i];
     let direct = reply["action"] == "meeting.open";
     let actions = reply["actions"].as_array();
     let nested = actions.is_some_and(|a| a.iter().any(|v| v["action"] == "meeting.open"));

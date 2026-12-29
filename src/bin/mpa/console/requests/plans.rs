@@ -124,22 +124,15 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
                 label(&t["group"]["name"])
             ))
         }
-        lines.push(if t["automatic"] == true || t["grant"].is_object() {
-            format!(
-                "{} {}",
+        if let Some(count) = t["active_dispatch"]["count"].as_u64() {
+            lines.push(format!(
+                "{}  {count}",
                 tr(
-                    "Existing scheduling or goal grant may start work immediately.",
-                    "已有调度或单目标授权可能立即启动工作。"
-                ),
-                label(&t["grant"]["goal"])
-            )
-        } else {
-            tr(
-                "Effective on approval · no new execution grant · no work starts",
-                "批准后生效 · 不新增执行授权 · 不启动工程任务",
-            )
-            .into()
-        })
+                    "Dispatched goals that may resume",
+                    "可能恢复执行的已派发目标"
+                )
+            ));
+        }
     }
     for p in items(&e["people"]) {
         let mode = if p["create"] == true {

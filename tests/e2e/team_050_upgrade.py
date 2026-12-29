@@ -123,8 +123,8 @@ def verify_project(lab, old, ctx):
     b = lab.board()
     assert b["instance"] == uid and b["leader"] == LEAD and b["seats"] == original["seats"]
     for before, after in zip(original["orders"], b["orders"], strict=True):
-        assert after["assistant_limit"] == 0
-        expected = dict(before, assistant_limit=0)
+        assert "assistant_limit" not in after
+        expected = dict(before)
         if before["state"] == "WAITING" and before["note"]:
             q, = after["questions"]
             assert q["id"] == after["question_id"] and q["question"] == before["note"]

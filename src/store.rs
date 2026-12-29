@@ -664,6 +664,9 @@ pub enum ControlCommand {
         prompt: String,
         metadata: Option<Value>,
     },
+    ClaimQueuedSubagent {
+        captain_id: String,
+    },
     ListSubagents {
         captain_id: Option<String>,
         project_name: Option<String>,
@@ -2308,14 +2311,10 @@ impl Store {
         if member_sub_model.is_none() {
             return invalid("managed_subagents_disabled");
         }
-        let active_count: i64 = tx.query_row(
-            "SELECT count(*) FROM subagents
-             WHERE captain_id = ?1 AND status IN ('queued', 'running')",
-            [agent],
-            |r| r.get(0),
-        )?;
-        if active_count >= crate::orchestrator::MAX_SUBAGENTS_PER_CAPTAIN as i64 {
-            return conflict("subagent_limit_reached");
+        if role == crate::orchestrator::SubagentRole::Worker
+            && work::restricted_worker(&tx, &project_name, agent)?
+        {
+            return conflict("worker_requires_writable_workspace");
         }
         let now = now_ms();
         let sid = format!("sub-{}-{}", now, mint_random_hex(4)?);
@@ -2426,7 +2425,6 @@ impl Store {
             "captain_id": agent,
             "project_name": project_name,
             "active_count": active_count,
-            "max_active": crate::orchestrator::MAX_SUBAGENTS_PER_CAPTAIN,
             "subagents": list,
         }))
     }
@@ -4235,6 +4233,46 @@ impl Store {
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(rec).unwrap_or(Value::Null),
                 ))
+            }
+            ControlCommand::ClaimQueuedSubagent { captain_id } => {
+                // One transaction checks capacity, current membership and project state
+                // and pins the session id *before* handing a prompt to the host.
+                // Queued records with a session already pinned need reconciliation.
+                let tx = self.db.transaction()?;
+                let project: Option<String> = tx
+                    .query_row(
+                        "SELECT project_name FROM project_members WHERE agent_id=?",
+                        [&captain_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(project) = project else {
+                    return Ok(ControlOutcome::plain(Value::Null));
+                };
+                let restricted = work::restricted_worker(&tx, &project, &captain_id)?;
+                let id: Option<String>=tx.query_row(
+                    "UPDATE subagents SET host_session_id=id, updated_ms=?2
+                     WHERE rowid=(
+                        SELECT s.rowid FROM subagents s
+                        JOIN project_members pm ON pm.agent_id=s.captain_id AND pm.project_name=s.project_name
+                        JOIN projects p ON p.name=s.project_name
+                        JOIN project_instances i ON i.project=s.project_name
+                        WHERE s.captain_id=?1 AND s.status='queued' AND s.host_session_id IS NULL
+                        AND p.status='active' AND pm.sub_model IS NOT NULL
+                        AND ((p.leader_id IS NOT s.captain_id AND NOT ?4) OR s.role!='worker')
+                        AND NOT EXISTS(SELECT 1 FROM project_pauses WHERE uid=i.uid)
+                        ORDER BY s.created_ms,s.rowid LIMIT 1)
+                     AND (SELECT count(*) FROM subagents WHERE captain_id=?1
+                        AND (status='running' OR (status='queued' AND host_session_id IS NOT NULL))) < ?3
+                     RETURNING id",params![captain_id,now_ms(),crate::orchestrator::SUBAGENT_HOST_CAPACITY,restricted],
+                    |r|r.get(0)).optional()?;
+                let row = id
+                    .as_deref()
+                    .map(|id| Self::query_subagent(&tx, id))
+                    .transpose()?
+                    .flatten();
+                tx.commit()?;
+                Ok(ControlOutcome::plain(json!(row)))
             }
             ControlCommand::ListSubagents {
                 captain_id,

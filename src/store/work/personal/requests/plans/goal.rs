@@ -1,43 +1,6 @@
-//! A goal is reviewed against an immutable project, leader and baseline.
-//! Reuse the work queue and single-goal grant validators. The model supplies
-//! intended outcomes, never an actor, approval, command, or byte-level proof.
+//! The project, issuer and user constraints are immutable. The Leader
+//! supplies technical details during read-only planning.
 use super::*;
-
-fn run_options(a: &Value) -> Result<(i64, i64, &str, bool)> {
-    let count = integer(
-        a.get("max_calls").or(Some(&json!(DEFAULT_GOAL_CALLS))),
-        1,
-        1024,
-        "invalid_grant_budget",
-    )?;
-    let minutes = integer(
-        a.get("minutes").or(Some(&json!(DEFAULT_GOAL_MINUTES))),
-        1,
-        525600,
-        "invalid_grant_deadline",
-    )?;
-    let children = a
-        .get("children")
-        .map(|_| field(a, "children"))
-        .transpose()?
-        .unwrap_or("scope");
-    if !matches!(children, "none" | "current" | "scope") {
-        return invalid("invalid_child_scope");
-    }
-    Ok((count, minutes, children, flag(a, "meetings")?))
-}
-
-fn execution(call: &Call<'_>, uid: &str, id: &str) -> Result<Value> {
-    let (count, minutes, children, meetings) = run_options(call.args)?;
-    let deadline = call.turn["created_ms"]
-        .as_i64()
-        .ok_or_else(|| Error::Request("missing_start_time".into()))?
-        + minutes * 60_000;
-    Ok(
-        json!({"action":"grant.preview","expected_instance":uid,"goal":id,"max_calls":count,
-        "deadline_ms":deadline,"children":children,"meetings":meetings}),
-    )
-}
 
 fn goal_choice(o: &Order) -> String {
     let title: String = o
@@ -71,7 +34,6 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
         let matches = match field(a, "action")? {
             "accept" | "rework" => o.state == "SUBMITTED",
             "publish" => o.state == "DRAFT",
-            "run" => matches!(o.state.as_str(), "READY" | "DRAFT" | "WAITING"),
             _ => false,
         };
         if matches {
@@ -97,50 +59,84 @@ fn review_order(o: &Order) -> Value {
 }
 
 fn create(a: &Value, dispatch: &str) -> Result<Value> {
-    let acceptance = field(a, "acceptance")?;
-    let verification = field(a, "verification")?;
-    let result = json!({"action":"create","outcome":field(a,"outcome")?,"scope":field(a,"scope")?,
-        "acceptance":format!("{acceptance}\nVerification · 验证  {verification}"),
-        "draft":dispatch=="register","write_paths":runs::grants(a,None)?,
-        "require_independent":flag(a,"require_independent")?});
-    Ok(result)
+    let paths = runs::grants(a, None)?;
+    let planning = ["scope", "acceptance", "verification"]
+        .iter()
+        .any(|k| a.get(*k).is_none())
+        || (paths.is_empty() && a["work_kind"] == "change");
+    let mut input = json!({"action":"create","outcome":field(a,"outcome")?,"draft":dispatch=="register",
+        "planning":planning,"write_paths":paths,"require_independent":flag(a,"require_independent")?});
+    if a.get("scope").is_some() {
+        input["scope"] = json!(field(a, "scope")?);
+    }
+    if a.get("work_kind").is_some() {
+        input["work_kind"] = a["work_kind"].clone();
+    } else if planning {
+        input["work_kind"] = json!(if paths.is_empty() {
+            "read_only"
+        } else {
+            "change"
+        });
+    }
+    let mut acceptance = Vec::new();
+    if a.get("acceptance").is_some() {
+        acceptance.push(field(a, "acceptance")?.to_owned());
+    }
+    if a.get("verification").is_some() {
+        acceptance.push(format!(
+            "Verification · 验证  {}",
+            field(a, "verification")?
+        ));
+    }
+    if !acceptance.is_empty() {
+        input["acceptance"] = json!(acceptance.join("\n"));
+    }
+    match dispatch {
+        "execute" | "hold" => input["dispatch_intent"] = json!(dispatch),
+        "register" => input["dispatch_intent"] = json!("draft"),
+        _ => {}
+    }
+    Ok(input)
 }
 
-// The manager supplies the four work specification fields. Validate the
-// caller's selectors and permissions before reserving that consultation.
 fn checked_dispatch(a: &Value) -> Result<&str> {
     let op = field(a, "action")?;
+    if op == "run"
+        || a["dispatch"] == "run"
+        || ["max_calls", "minutes", "meetings", "children"]
+            .iter()
+            .any(|k| a.get(*k).is_some())
+    {
+        return invalid("goal_execution_grants_retired_upgrade_client");
+    }
     let dispatch = match op {
         "create" => a
             .get("dispatch")
             .map(|_| field(a, "dispatch"))
             .transpose()?
             .unwrap_or("queue"),
-        "run" => "run",
         _ => "",
     };
     let mut allowed = vec!["action", "project"];
     match op {
-        "create" if matches!(dispatch, "queue" | "run" | "register") => allowed.extend([
-            // Older clients also send a short title. It never selects an
-            // existing order or overrides the reviewed outcome on create.
-            "goal",
-            "item",
-            "work_kind",
-            "outcome",
-            "scope",
-            "acceptance",
-            "verification",
-            "dispatch",
-            "write_paths",
-            "require_independent",
-        ]),
-        "run" | "publish" => allowed.push("goal"),
+        "create" if matches!(dispatch, "queue" | "execute" | "hold" | "register") => allowed
+            .extend([
+                // Older clients also send a short title. It never selects an
+                // existing order or overrides the reviewed outcome on create.
+                "goal",
+                "item",
+                "work_kind",
+                "outcome",
+                "scope",
+                "acceptance",
+                "verification",
+                "dispatch",
+                "write_paths",
+                "require_independent",
+            ]),
+        "publish" => allowed.push("goal"),
         "accept" | "rework" => allowed.extend(["goal", "note"]),
         _ => return invalid("invalid_goal_action"),
-    }
-    if dispatch == "run" {
-        allowed.extend(["max_calls", "minutes", "children", "meetings"])
     }
     if !a
         .as_object()
@@ -166,23 +162,12 @@ fn checked_dispatch(a: &Value) -> Result<&str> {
     Ok(dispatch)
 }
 
-pub(super) fn preflight(a: &Value, consulting: bool) -> Result<Option<Preview>> {
-    let dispatch = checked_dispatch(a)?;
+pub(super) fn preflight(a: &Value, _consulting: bool) -> Result<Option<Preview>> {
+    checked_dispatch(a)?;
     let paths = runs::grants(a, None)?;
     flag(a, "require_independent")?;
-    if dispatch == "run" {
-        run_options(a)?;
-    }
-    if a["work_kind"] == "change" && paths.is_empty() {
-        return Ok(Some(Preview::Unavailable("goal_write_paths_required")));
-    }
     if a["work_kind"] == "read_only" && !paths.is_empty() {
         return Ok(Some(Preview::Unavailable("read_only_goal_has_writes")));
-    }
-    // Avoid spending a consultation to discover that the work cannot
-    // write. The agent can resolve this on the same turn, in any language.
-    if consulting && dispatch != "register" && paths.is_empty() && a.get("work_kind").is_none() {
-        return Ok(Some(Preview::Unavailable("specify_goal_work_kind")));
     }
     Ok(None)
 }
@@ -212,34 +197,22 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     if p.status != "active" || migration_pending(db, &project)? {
         return Ok(Preview::Unavailable("inactive_project"));
     }
-    let Some(leader) = b.leader.clone() else {
+    let leader = b.leader.clone().unwrap_or_default();
+    let runtime = if let Some(seat) = b.seats.get(&leader) {
+        json!(seat)
+    } else if leader.is_empty() && op == "create" && dispatch != "queue" && b.enabled {
+        Value::Null
+    } else if leader.is_empty() {
         return Ok(Preview::Unavailable("appoint_project_leader_first"));
-    };
-    let Some(seat) = b.seats.get(&leader) else {
+    } else {
         return Ok(Preview::Unavailable("missing_leader"));
     };
-    let runtime = json!(seat);
     target["version"] = json!(b.version);
     target["automatic"] = json!(b.automatic);
     target["managed"] = json!(b.enabled);
-    target["leader"] = json!(leader);
+    target["leader"] = json!(b.leader);
     target["profile"] = runtime.clone();
     target["account"] = json!(staffing::alias(env, &runtime));
-    // When a grant permits delegation, pin possible billable seats too.
-    // Keep these details in the local decision. Only return the receipt.
-    if dispatch == "run" && (a["children"] != "none" || a["meetings"] == true) {
-        let mut team = BTreeMap::new();
-        for (id, seat) in &b.seats {
-            if id != &leader {
-                let profile = json!(seat);
-                team.insert(
-                    id,
-                    json!({"profile":profile,"account":staffing::alias(env, &profile)}),
-                );
-            }
-        }
-        target["team"] = json!(team);
-    }
     target["appointment"] = json!(b.appointments.get(&leader));
     target["name"] = db
         .query_row(
@@ -250,18 +223,16 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
         .optional()?
         .map(Value::String)
         .unwrap_or_default();
-    target["grant"] = grants::Gate::load(db, &project, &b)?
-        .summary()
-        .unwrap_or_default();
+    target["stopped"] = json!(b.dispatch.paused());
     if p.snapshot_id.is_some() {
         target["baseline"] = promotion::head(db, &uid)?;
     }
-    let mut input = Value::Null;
+    let mut input;
     let mut result;
     if op == "create" {
         input = create(a, dispatch)?;
         b.apply(&p, "0", &input)?;
-        // A disposable ID makes the grant projection stable. The actual
+        // A disposable ID makes the preview stable. The actual
         // work order ID is allocated only in the final write transaction.
         let inserted = b
             .orders
@@ -280,7 +251,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             return conflict("stale_goal_owner");
         }
         result = review_order(o);
-        if op != "run" {
+        {
             input = json!({"action":op,"id":o.id});
             if op != "publish" {
                 input["note"] = json!(field(a, "note")?)
@@ -297,52 +268,26 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
             }
         }
     }
-    if matches!(dispatch, "run" | "queue")
+    if op == "create"
         && intent::investigation::read_only(call.turn)
-        && (b.automatic
-            || (op == "run" && !result["write_paths"].as_array().is_some_and(Vec::is_empty)))
+        && (a["work_kind"] == "change"
+            || !input["write_paths"].as_array().is_some_and(Vec::is_empty))
     {
         return Ok(Preview::BlockedByIntent(
             intent::TurnDisposition::ExplicitHold,
         ));
     }
     let goal = field(&result, "id")?.to_owned();
-    let mut grant = Value::Null;
-    let mut budget = Value::Null;
-    if dispatch == "run" {
-        if !b.enabled {
-            return Ok(Preview::Unavailable("resident_execution_managed_by_leader"));
-        }
-        if b.automatic {
-            if op == "run"
-                || ["max_calls", "minutes", "meetings", "children"]
-                    .iter()
-                    .any(|k| a.get(k).is_some())
-            {
-                return Ok(Preview::Unavailable("project_execution_already_active"));
-            }
-        } else {
-            budget = execution(call, &uid, &goal)?;
-            grant = grants::request(db, &p, &mut b, &budget)?.value;
-            if grant["step"] != "authorize" {
-                return Ok(Preview::Unavailable("other_grant_or_run_active"));
-            }
-            // The advanced preview ID contains an as-yet unallocated goal ID.
-            grant.as_object_mut().unwrap().remove("review_id");
-        }
-    }
     let o = &b.orders[b.index(&goal)?];
     result["blockers"] = json!(b.blockers(o, &p));
     result["next_state"] = if input["action"] == "version.promote" {
         json!("ACCEPTED")
-    } else if grant["publish"] == true {
-        json!("READY")
     } else {
         json!(o.state)
     };
     Ok(Preview::Plan(
         json!({"kind":"goal","action":op,"dispatch":dispatch,"target":target,"order":result,
-        "input":input,"budget":budget,"grant":grant,"execution_defaults":a.get("max_calls").is_none()||a.get("minutes").is_none()}),
+        "input":input}),
     ))
 }
 
@@ -359,18 +304,16 @@ fn receipt(
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     let b = Board::load(tx, &p)?;
     let o = &b.orders[b.index(order)?];
-    let queue_only =
-        e["action"] == "create" && e["dispatch"] == "queue" && b.enabled && !b.automatic;
+    let queue_only = e["action"] == "create" && b.dispatch.reason(o).is_some();
     let step = json!({"kind":"goal","project":project,"instance":e["target"]["instance"],"id":order,
         "action":e["action"],"version":o.version,"state":o.state,"run":o.run,"delivery_run":o.delivery_run,
-        "queue_only":queue_only,"read_only":o.write_paths.is_empty(),
-        "board_version":b.version,"grant_id":out.value["grant_id"],"remaining":out.value["remaining"],
-        "deadline_ms":out.value["deadline_ms"],"revision":promoted["revision"],"receipt_id":out.value["receipt_id"]});
+        "queue_only":queue_only,"read_only":o.read_only || (!o.planning && o.write_paths.is_empty()),
+        "board_version":b.version,"dispatch_intent":b.dispatch.intent(o),"planning":o.planning,"revision":promoted["revision"],"receipt_id":out.value["receipt_id"]});
     register(tx, field(r, "id")?, "goal", &step)?;
     out.value = json!({"kind":"goal","action":e["action"],"project":project,"goal":order,"version":o.version,
-        "state":o.state,"claimed":o.run.is_some(),"execution":if b.automatic{"automatic"}else if e["grant"].is_object(){"goal"}else{"unchanged"},
-        "queue_only":queue_only,"read_only":o.write_paths.is_empty(),
-        "approved_revision":step["revision"],"remaining":step["remaining"],"deadline_ms":step["deadline_ms"]});
+        "state":o.state,"claimed":o.run.is_some(),"execution":b.dispatch.intent(o),"planning":o.planning,"blocked":b.dispatch.reason(o),
+        "queue_only":queue_only,"read_only":o.read_only || (!o.planning && o.write_paths.is_empty()),
+        "approved_revision":step["revision"]});
     Ok(out)
 }
 
@@ -415,7 +358,7 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     if e["dispatch_item"]["depends_on"].is_array() {
         input["depends_on"] = e["dispatch_item"]["depends_on"].clone();
     }
-    let mut out = if input.is_object() {
+    let out = if input.is_object() {
         input["version"] = target["version"].clone();
         input["expected_instance"] = target["instance"].clone();
         input["request_id"] = json!(format!("chat-{id}-goal"));
@@ -429,23 +372,5 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         field(&e["order"], "id")?
     }
     .to_owned();
-    if e["grant"].is_object() {
-        let mut grant = e["budget"].clone();
-        grant["goal"] = json!(order);
-        let mut current = Store::work_tx(tx, project, "0", &grant, None)?.value;
-        grant["review_id"] = current["review_id"].take();
-        if let Some(map) = current.as_object_mut() {
-            map.remove("review_id");
-        }
-        current["goal"] = e["grant"]["goal"].clone();
-        if current != e["grant"] {
-            return conflict("stale_grant_review");
-        }
-        grant["action"] = json!("grant.apply");
-        grant["request_id"] = json!(format!("chat-{id}-authorize"));
-        let authorized = Store::work_tx(tx, project, "0", &grant, None)?;
-        out.events.extend(authorized.events);
-        out.value = authorized.value;
-    }
     receipt(tx, r, out, &order, &Value::Null)
 }

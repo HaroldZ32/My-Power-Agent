@@ -276,41 +276,24 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         .into(),
     );
     let t = &e["target"];
-    let impact_grant = e["execution_impact"]["active_grants"]
-        .as_array()
-        .and_then(|a| a.first());
-    lines.push(
-        if t["automatic"] == true || e["execution_impact"]["automatic_projects"] == true {
+    let projects = items(&e["execution_impact"]["active_dispatches"]);
+    if let Some(count) = t["active_dispatch"]["count"].as_u64() {
+        lines.push(format!(
+            "{}  {count}",
             tr(
-                "Existing scheduling may start work",
-                "已有自动调度可能启动工作",
+                "Dispatched goals that may resume",
+                "可能恢复执行的已派发目标"
             )
-            .into()
-        } else if t["grant"].is_object() {
-            format!(
-                "{} {} · {} {}",
-                tr("Existing goal grant", "已有单目标授权"),
-                label(&t["grant"]["goal"]),
-                tr("remaining runs", "剩余运行次数"),
-                t["grant"]["remaining"]
-            )
-        } else if let Some(g0) = impact_grant {
-            format!(
-                "{} ({}) {} · {} {}",
-                tr("Existing goal grant", "已有单目标授权"),
-                label(&g0["project"]),
-                label(&g0["grant"]["goal"]),
-                tr("remaining runs", "剩余运行次数"),
-                g0["grant"]["remaining"]
-            )
-        } else {
-            tr(
-                "No new execution grant · no work starts",
-                "不新增执行授权 · 不启动工程任务",
-            )
-            .into()
-        },
-    );
+        ));
+    }
+    for project in projects {
+        lines.push(format!(
+            "{} · {} {}",
+            label(&project["project"]),
+            tr("Dispatched goals", "已派发目标"),
+            project["active_dispatch"]["count"]
+        ));
+    }
 }
 
 pub(super) fn receipt(v: &Value) -> String {

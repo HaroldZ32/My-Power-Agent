@@ -841,14 +841,6 @@ impl App {
             }
             return Some((Op::Models, String::new()));
         }
-        if key == KeyCode::Char('r')
-            && panel.page == Page::Receipt
-            && panel.view["kind"] == "goal"
-            && panel.view["grant_supported"] == true
-        {
-            let v = panel.view.clone();
-            return self.review_goal_receipt(&v);
-        }
         let back = key == KeyCode::Esc
             && panel.editor.is_none()
             && (panel.page == Page::Delegations || !panel.delegating && panel.page == Page::Team);

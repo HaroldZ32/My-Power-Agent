@@ -697,9 +697,7 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
     target["version"] = json!(b.version);
     target["automatic"] = json!(b.automatic);
     target["snapshot"] = json!(p.snapshot_id.is_some());
-    target["grant"] = grants::Gate::load(db, &name, &b)?
-        .summary()
-        .unwrap_or_default();
+    target["active_dispatch"] = b.dispatch.summary(&b).unwrap_or_default();
     if let Some(leader) = b.leader.as_ref() {
         let active = address::role(db, "0", "leader", Some(&name))?;
         if input

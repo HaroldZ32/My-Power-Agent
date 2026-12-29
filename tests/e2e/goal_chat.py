@@ -15,7 +15,7 @@ from terminal_lab import Terminal
 
 REPORT = dict(action="create", outcome="Login failure report", scope="Public login form",
               acceptance="List failing inputs", verification="Repeat with empty user and wrong password")
-LIMIT = dict(max_calls=1, minutes=10, children="none")
+
 
 
 def investigation_scope(lab):
@@ -30,27 +30,25 @@ def investigation_scope(lab):
                   write_paths=["README.md"])
         original = lab.board()
         uid = original["instance"]
-        inspect = dict(REPORT, project="a", dispatch="run")
+        inspect = dict(REPORT, project="a", dispatch="execute", work_kind="read_only")
         with Terminal(lab).open("zh", 130, 43) as tty:
-            for text, args, limit in [
-                ("先查哪种输入会失败，别改代码", inspect, 12),
-                ("a 有人说登录有时候过不去。帮我排查一下是哪种输入会失败，先别改代码。", inspect, 12),
-                ("请帮我排查登录问题，先别改代码，最多跑两次。", dict(inspect, max_calls=2), 2),
-                ("帮我查查哪里的输入不对，代码先别动。", dict(inspect, **LIMIT), 1),
+            for text in [
+                "先查哪种输入会失败，别改代码",
+                "a 有人说登录有时候过不去。帮我排查一下是哪种输入会失败，先别改代码。",
+                "请帮我排查登录问题，先别改代码。",
+                "帮我查查哪里的输入不对，代码先别动。",
             ]:
-                send(api, tty, text, **args)
+                send(api, tty, text, **inspect)
                 draft = pending(lab, tty)["effect"]
-                assert draft["budget"]["max_calls"] == limit and not draft["budget"]["meetings"]
+                assert "budget" not in draft and draft["dispatch"] == "execute"
                 assert not draft["order"]["write_paths"]
-                tty.wait("只读", also=("合计上限 " + str(limit)))
+                tty.wait("只读", also=("条件满足后领取",))
                 tty.keys("n")
                 lab.until(lambda: turns(lab), lambda p: not p["pending"])
             for text, args in [
                 ("给我创建一个登录排查工单，别改代码。", dict(inspect, write_paths=["README.md"])),
                 ("帮我查一下登录失败的原因，只读。", dict(inspect, write_paths=["README.md"])),
-                ("给我新建个登录调查目标，先不要动代码，最多一次。", dict(inspect, max_calls=3)),
-                ("调查失败原因，别改代码。", dict(inspect, minutes=600)),
-                ("启动 Other task，只读。", dict(project="a", action="run", goal="Other task", **LIMIT)),
+                ("调查失败原因，别改代码。", dict(inspect, work_kind="change")),
                 ("这事儿算了，给我撤了，别再弄了。", inspect),
                 ("暂不调查这件事，只读。", inspect),
                 ("回头再调查，先别改代码。", inspect),
@@ -62,7 +60,7 @@ def investigation_scope(lab):
                 assert not result["pending"], text
                 assert result["items"][-1]["calls"][-1]["state"] == "blocked_by_turn_intent", text
             assert lab.board() == original and not history(lab, uid) and engine.posts == 0
-    print("Read-only goal previews, cost limits, existing writable goal and withdrawal verified")
+    print("Read-only scope, existing writable goal and withdrawal verified")
 
 
 def chat(lab, combined):
@@ -88,27 +86,19 @@ def chat(lab, combined):
         uid = initial["instance"]
         with Terminal(lab).open("zh", 130, 43) as tty:
             if combined:
-                send(api, tty, "先查 a 登录失败的输入，只读，最多跑一次，十分钟以内。", project="a",
-                     dispatch="run", **LIMIT, **REPORT)
-                draft = pending(lab, tty)
-                assert not history(lab, uid) and lab.board() == initial
-                tty.wait("单目标", also=("合计上限 1", "只读", "Repeat with empty user"))
-                tty.keys("n")
-                tty.wait("已拒绝")
-                assert lab.board() == initial and not history(lab, uid) and engine.posts == 0
-                send(api, tty, "a，就按前面的只读调查开工，上限一次，十分钟。", project="a",
-                     dispatch="run", **LIMIT, **REPORT)
+                send(api, tty, "先查 a 登录失败的输入，只读。", project="a",
+                     dispatch="execute", work_kind="read_only", **REPORT)
             else:
                 send(api, tty, "a 登记登录排查目标，先别开工。", project="a", dispatch="register", **REPORT)
                 draft = pending(lab, tty)
-                tty.wait("已登记草稿", also=("只读", "Public login form", "List failing inputs"))
+                tty.wait("保存为草稿", also=("只读", "Public login form", "List failing inputs"))
                 result = approve(lab, api, tty, draft)["result"]
                 assert result["state"] == "DRAFT" and not result["claimed"] and engine.posts == 0
                 assert not history(lab, uid)
-                send(api, tty, "启动刚才登记的登录排查，十分钟最多一次。", action="run",
-                     goal="Login failure", **LIMIT)
+                send(api, tty, "发布刚才登记的登录排查目标，开始排查。", action="publish",
+                     project="a", goal="Login failure")
             draft = pending(lab, tty)
-            tty.wait("单目标", also=("合计上限 1", "不含会议", "只读"))
+            tty.wait("只读")
             result = approve(lab, api, tty, draft)["result"]
             assert result["state"] == "READY" and not result["claimed"]
             assert working.wait(30)
@@ -116,7 +106,7 @@ def chat(lab, combined):
             assert order["owner"] == LEAD and order["id"] == result["goal"] and order["run"]
             assert first["id"] == initial["orders"][0]["id"] and first["state"] == "READY"
             assert not order.get("write_paths") and order["state"] == "RUNNING" and not lab.board()["automatic"]
-            assert history(lab, uid)[0]["remaining"] == 0
+            assert not history(lab, uid)
             release.set()
             submitted = lab.until(lab.board, lambda b: b["orders"][1]["state"] == "SUBMITTED")["orders"][1]
             assert submitted["result"] == "EMPTY-USER-REPORT-1"
@@ -125,10 +115,8 @@ def chat(lab, combined):
                 review = pending(lab, tty)
                 tty.wait("要求返工", also=("EMPTY-USER-REPORT-1", "Compare with successful login"))
                 result = approve(lab, api, tty, review)["result"]
-                assert result["state"] == "READY" and engine.checked == 1
+                assert result["state"] == "READY" and result["goal"] == order["id"]
                 assert lab.board()["orders"][1]["feedback"][-1]["version"] == submitted["version"]
-                send(api, tty, "a 登录调查再跑一次。", action="run", project="a", goal="Login failure", **LIMIT)
-                approve(lab, api, tty, pending(lab, tty))
                 submitted = lab.until(lab.board, lambda b: b["orders"][1]["state"] == "SUBMITTED")["orders"][1]
                 assert submitted["result"] == "EMPTY-USER-REPORT-2"
             send(api, tty, "验收 a 的登录调查。", action="accept", project="a", note="Login evidence reviewed")
@@ -140,7 +128,7 @@ def chat(lab, combined):
             assert lab.board()["orders"][1]["state"] == "ACCEPTED" and not lab.board()["automatic"]
             assert not turns(lab)["pending"] and engine.checked == (1 if combined else 2)
             print("V9", "combined" if combined else "register, run, rework", api.posts, "Pi chat posts",
-                  engine.checked, "individually capped runs, other goal untouched")
+                  engine.checked, "individual claims, other goal untouched")
 
 
 def integrated(lab, after_accept=None, *, home_review=None):
@@ -158,16 +146,13 @@ def integrated(lab, after_accept=None, *, home_review=None):
             send(api, tty, "给 my-app 排个登录锁定的任务，只改 login.py，独立验证。", project=PROJECT,
                  action="create", outcome="Implement lockout", scope="Login only", write_paths=["login.py"],
                  acceptance="Lock for ten minutes after five failures", verification=CHECKS,
-                 require_independent=True)
+                 require_independent=True, dispatch="execute", work_kind="change")
             req = pending(lab, tty)
             tty.wait("要求独立验证", also=("login.py", "Lock for ten minutes", "exact unlock"))
-            goal = approve(lab, api, tty, req)["result"]["goal"]
             assert engine.posts == 0
-            stages, evidence = login_workflow(lab, engine, goal, LEAD, DEV, QA)
-            send(api, tty, "把刚才的任务开起来，最多五次。", action="run", project=PROJECT, max_calls=5)
-            req = pending(lab, tty)
-            tty.wait("合计上限 5", also=("包含范围内新增子任务",))
-            approve(lab, api, tty, req)
+            stages, evidence = login_workflow(lab, engine, None, LEAD, DEV, QA)
+            goal = approve(lab, api, tty, req)["result"]["goal"]
+            assert lab.board(PROJECT)["orders"][0]["id"] == goal
             if home_review:
                 home_review(lab, api, tty)
                 assert len(stages) == 5 and engine.checked == 7

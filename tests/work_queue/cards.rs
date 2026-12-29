@@ -50,7 +50,7 @@ fn preview_is_private_and_checks_the_reviewed_message_board_and_policy() {
     assert_eq!(view["card"]["leader"], "1");
     assert_eq!(view["card"]["action"], "create");
     assert_eq!(view["card"]["outcome"], "给登录补测试");
-    assert_eq!(view["card"]["may_start_work"], true);
+    assert_eq!(view["card"]["may_start"], true);
     assert!(view["card"]["acceptance"].is_string());
     assert_eq!(view, internal(&mut s, conversation(r.clone())));
     assert!(view["review_id"].is_string());
@@ -137,7 +137,7 @@ fn live_progress_distinguishes_queued_startup_finishing_and_user_review() {
     assert!(read(&mut s)["blockers"]
         .as_array()
         .unwrap()
-        .contains(&json!("automatic_off")));
+        .contains(&json!("project_stopped")));
     write(&mut s, "app", json!({"action":"automatic","on":true}));
     let job = internal(&mut s, W::Next);
     assert_eq!(read(&mut s)["phase"], "starting");
@@ -193,7 +193,7 @@ fn resident_review_warns_of_direct_dispatch_with_automatic_off() {
     assert_eq!(view["status"], "review", "{view}");
     assert_eq!(view["card"]["mode"], "resident");
     assert_eq!(view["card"]["automatic"], false);
-    assert_eq!(view["card"]["may_start_work"], true);
+    assert_eq!(view["card"]["may_start"], true);
 }
 
 #[test]
