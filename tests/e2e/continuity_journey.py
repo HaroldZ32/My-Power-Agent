@@ -209,7 +209,7 @@ def run_start_demo(lab, *, with_control_idle=False, path="choose", seed=7103):
                 # Path A: unique match -> direct confirm once -> 1 profile, 1 agent, 1 seat!
                 api.case = "hire_flash"
                 say(tty, "给这个项目新招一个用 Pi、GLM5.3 Flash 的人")
-                tty.wait("方案核对", also=("新建模型实例", "fixture/glm-5.3-flash", "desk", "不启动工程任务"), timeout=45)
+                tty.wait("方案核对", also=("新建模型实例", "fixture/glm-5.3-flash", "desk", "本次补员没有可恢复执行的已派发目标"), timeout=45)
                 assert lab.api("models", action="list")["profiles"] == []
                 assert creds_snapshot(lab) == before_creds
                 tty.keys("1", "Enter")
@@ -228,7 +228,7 @@ def run_start_demo(lab, *, with_control_idle=False, path="choose", seed=7103):
                 assert lab.api("secretary", action="personal.request", id=draft1["id"])["state"] == "superseded"
                 assert lab.api("models", action="list")["profiles"] == []
                 tty.keys("2", "Enter")
-                tty.wait("旧版已失效", also=("新建模型实例", "不启动工程任务"), timeout=45)
+                tty.wait("旧版已失效", also=("新建模型实例", "本次补员没有可恢复执行的已派发目标"), timeout=45)
                 assert lab.api("models", action="list")["profiles"] == []
                 assert creds_snapshot(lab) == before_creds
                 tty.keys("1", "Enter")
@@ -244,7 +244,7 @@ def run_start_demo(lab, *, with_control_idle=False, path="choose", seed=7103):
                 say(tty, "刚才那位我来选吧")
                 tty.wait("请选择模型", also=("上次提及", "fixture/glm-5.3-flash"), timeout=45)
                 tty.keys("2", "Enter")
-                tty.wait("方案核对", also=("新建模型实例", "不启动工程任务"), timeout=45)
+                tty.wait("方案核对", also=("新建模型实例", "本次补员没有可恢复执行的已派发目标"), timeout=45)
                 assert lab.api("models", action="list")["profiles"] == []
                 tty.keys("1", "Enter")
                 tty.wait("HIRE-COMPLETE-", also=("平台回执", "已保存实例", "已入组"), absent=("正在回复",), timeout=45)
