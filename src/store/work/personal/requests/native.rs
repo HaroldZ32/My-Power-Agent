@@ -86,7 +86,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
     }
     // Withhold local paths and possible credentials even from the request
     // history. An operation that cannot be described safely is not offered.
-    if prompt_text(field(prompt, "question")?)? != prompt["question"] {
+    if external_text(field(prompt, "question")?)? != prompt["question"] {
         return invalid("private_native_prompt");
     }
     if let Some(items) = prompt["choices"].as_array() {
@@ -94,7 +94,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
             let label = item
                 .as_str()
                 .ok_or_else(|| Error::Request("invalid_native_choice".into()))?;
-            if prompt_text(label)? != label {
+            if external_text(label)? != label {
                 return invalid("private_native_prompt");
             }
         }

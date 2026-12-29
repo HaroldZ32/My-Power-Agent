@@ -116,7 +116,7 @@ pub(super) fn scoped_turn(
     };
     let mut turn = call.turn.clone();
     turn["dispatch_constraints"] = selected.constraints.clone();
-    turn["dispatch_evidence"] = json!(prompt_text(&selected.evidence)?);
+    turn["dispatch_evidence"] = json!(external_text(&selected.evidence)?);
     Ok(Some(turn))
 }
 
@@ -134,7 +134,7 @@ pub(super) fn constrain(db: &Connection, turn: &mut Value, effect: &Value) -> Re
         .ok_or_else(|| Error::Conflict("invalid_dispatch_item".into()))?;
     if list.len() > 1 {
         turn["dispatch_constraints"] = selected.constraints.clone();
-        turn["dispatch_evidence"] = json!(prompt_text(&selected.evidence)?);
+        turn["dispatch_evidence"] = json!(external_text(&selected.evidence)?);
     }
     Ok(())
 }
@@ -195,7 +195,7 @@ pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
         }
     }
     if effect["action"] == "consult_manager" && list.len() > 1 {
-        effect["context"]["user"] = json!(prompt_text(&selected.evidence)?);
+        effect["context"]["user"] = json!(external_text(&selected.evidence)?);
         effect["context"]["item"] = json!(selected.slot + 1);
     }
     effect["dispatch_item"] = binding;

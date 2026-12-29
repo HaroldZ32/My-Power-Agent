@@ -91,7 +91,6 @@ fn validate_subject(input: &Value) -> Result<()> {
             if raw != raw.trim()
                 || raw.chars().count() > cap
                 || raw.chars().any(people::unsafe_char)
-                || prompt_text(raw)? != raw
             {
                 return invalid("invalid_shared_tracking_text");
             }
@@ -197,7 +196,7 @@ pub(super) fn preview(call: &Call<'_>, prior: &Value) -> Result<Preview> {
         {
             return Ok(Preview::Unavailable("stale_briefing_item"));
         }
-        work_order = json!({"id":o.id,"version":o.version,"state":o.state,"title":prompt_text(&o.outcome).unwrap_or_else(|_|"[withheld]".into()).chars().take(128).collect::<String>()});
+        work_order = json!({"id":o.id,"version":o.version,"state":o.state,"title":display_excerpt(&o.outcome,128)});
         if action == "track" {
             input.as_object_mut().unwrap().remove("version");
         }

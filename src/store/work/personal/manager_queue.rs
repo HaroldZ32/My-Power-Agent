@@ -409,21 +409,16 @@ impl Job {
         let assignee =
             json!({"assignee_ref":reference,"role":if board.leader(owner){"leader"}else{"member"}});
         let mut brief = create.safe_args();
-        let text = |raw: &str| {
-            if self.call.is_none() {
-                Ok(raw.to_owned())
-            } else {
-                prompt_text(raw)
-            }
-        };
-        brief["outcome"] = json!(text(&create.outcome)?);
+        // These are the accepted item's shareable business fields. Local
+        // attachments and write boundaries are deliberately absent.
+        brief["outcome"] = json!(create.outcome);
         for (key, raw) in [
             ("scope", create.scope),
             ("acceptance", create.acceptance),
             ("verification", create.verification),
         ] {
             if let Some(raw) = raw {
-                brief[key] = json!(text(&raw)?)
+                brief[key] = json!(raw)
             }
         }
         Ok(

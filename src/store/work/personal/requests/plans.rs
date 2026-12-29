@@ -874,10 +874,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value, capacity: i64) -> Result<Val
                 call.tool,
                 call.args,
                 project,
-                |name| {
-                    matches!(matters::match_live_project(call.db, name),
-                    Ok(matters::LiveProjectMatch::Exact(found, _)) if found.to_lowercase() == name)
-                },
+                |name| matches!(matters::match_live_project(call.db, name), Ok(Some(_))),
                 |id| {
                     resolved_topic
                         .as_ref()
@@ -975,13 +972,6 @@ fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result
             &json!({"kind":"plan_guard"}),
             json!({"state":"unavailable","reason":reason,"next_steps":[
                 "No appointment was made. The proposed identities cannot fit one review message. Explain this and ask the user to specify a smaller roster. Never silently drop people or submit part of the list."
-            ]}),
-        ),
-        Preview::Unavailable(reason @ "manager_requires_standalone_hire") => call.record(
-            &json!({"kind":"plan_guard"}),
-            json!({"state":"unavailable","reason":reason,"next_steps":[
-                "Hire the candidate separately with chat_staffing(mode=hire,standalone=true,count=1). Omit project, group and leader.",
-                "After approval use the receipt person for a separate chat_assignment(action=appoint) review if requested. Staff the project separately."
             ]}),
         ),
         Preview::Unavailable(reason) => {
@@ -1134,7 +1124,7 @@ fn check_scope_against_live_project(
     let Some((got_p, got_u)) = item_scope else {
         return Err("conflicting_follow_scope");
     };
-    if people::fold(got_p) != people::fold(want_p) {
+    if got_p != want_p {
         return Err("conflicting_follow_scope");
     }
     if got_u != want_u {
@@ -1243,21 +1233,11 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     let want_project: Option<(String, String)> = match project {
         None => None,
         Some(raw_p) => match matters::match_live_project(call.db, raw_p)? {
-            matters::LiveProjectMatch::Exact(name, uid) => Some((name, uid)),
-            matters::LiveProjectMatch::Ambiguous(options) => {
-                return call.record(
-                    &json!({"kind":"open_matters"}),
-                    json!({
-                        "state": "ambiguous_target",
-                        "reason": "ambiguous_project_reference",
-                        "options": options,
-                    }),
-                );
-            }
-            matters::LiveProjectMatch::NotFound => {
+            Some(found) => Some(found),
+            None => {
                 let had_historical: bool = database::has_table(call.db, "chat_open_matters")?
                     && call.db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM chat_open_matters WHERE identity=?1 AND lower(coalesce(project,''))=lower(?2))",
+                        "SELECT EXISTS(SELECT 1 FROM chat_open_matters WHERE identity=?1 AND project=?2)",
                         params![identity, raw_p.trim()],
                         |r| r.get(0),
                     )?;
@@ -2447,12 +2427,7 @@ pub(in crate::store::work::personal) fn live_receipt_drift(
                                 } else if let Some(rec_nm) =
                                     receipt["result"]["group_name"].as_str()
                                 {
-                                    let live_safe: String = prompt_text(live_raw_name)
-                                        .unwrap_or_else(|_| "[withheld]".into())
-                                        .chars()
-                                        .filter(|c| !c.is_control())
-                                        .take(120)
-                                        .collect();
+                                    let live_safe = display_excerpt(live_raw_name, 120);
                                     if live_safe != rec_nm {
                                         changed = true;
                                         reasons.push("group_name_changed");

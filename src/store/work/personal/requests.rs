@@ -1670,12 +1670,9 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
             if r.get::<_, bool>(4)? {
                 // answer() saved only the chosen labels. Never copy the
                 // original list of choices, the tool input or local paths.
-                let question = value["question"].as_str().and_then(|s| prompt_text(s).ok());
+                let question = value["question"].as_str();
                 let choices = value["choices"].as_array().and_then(|labels| {
-                    labels
-                        .iter()
-                        .map(|label| label.as_str().and_then(|s| prompt_text(s).ok()))
-                        .collect::<Option<Vec<_>>>()
+                    labels.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
                 });
                 if let (Some(question), Some(choices)) = (question, choices) {
                     answer["question"] = json!(question);
