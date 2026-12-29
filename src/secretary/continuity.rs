@@ -262,6 +262,6 @@ fn suggestions(text: &str) -> Option<(String, Vec<String>)> {
     }
     reply
         .answer
-        .push_str("以上只供选择，尚未执行。可以说「只办第二件」或「先不做」。");
+        .push_str("以上是建议，尚未执行。请核对具体内容和影响后再决定。");
     Some((reply.answer, reply.suggestions))
 }
