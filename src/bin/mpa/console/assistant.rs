@@ -96,6 +96,17 @@ fn details(review: &Review) -> String {
 }
 
 impl App {
+    pub(super) fn local_only(&mut self) {
+        self.composer.assistant = Session::default();
+        self.dialog = Some(Dialog::Notice(
+            tr(
+                "Draft kept locally. Use /staff for team setup or /model for settings.",
+                "原稿留在本机。可用 /staff 手选人员，或用 /model 配置。",
+            )
+            .into(),
+        ));
+    }
+
     fn assist_caps(&self) -> Result<&Value> {
         let caps = &self.data["assist_caps"];
         if !api::supported(caps)
@@ -392,15 +403,27 @@ mod tests {
     #[test]
     fn assistant_never_inherits_the_project_draft_or_old_chat_permissions() {
         let mut app = room();
-        app.composer.draft.editor.insert("opaque");
+        let marker = mint_random_hex(16).unwrap();
+        app.room.status = json!({"version":4,"policy":{"secretary":{"harness":"pi"}},
+            "capabilities":["secretary.interpret.v1","secretary.dialogue.v1","secretary.team.v1"]});
+        app.paste(&marker);
+        assert!(app.composer.draft.review_transfer);
         app.begin_assist(Step::Open);
-        assert!(matches!(app.dialog,Some(Dialog::Pick(ref options,0)) if options[0]==Op::Local));
+        assert!(
+            matches!(app.dialog,Some(Dialog::Pick(ref options,0)) if options[0]==Op::Local
+            && options.iter().skip(1).all(|op| matches!(op,Op::Assist(Step::Preview(_)))))
+        );
         app.begin_assist(Step::Preview(Share::Project));
         assert!(matches!(app.dialog,Some(Dialog::Write(_,ref editor)) if editor.text.is_empty()));
         app.data["assist_caps"]["capabilities"] = json!(["conversation.v1"]);
         app.begin_assist(Step::Open);
         assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
-        assert_eq!(app.composer.draft.editor.text, "opaque");
+        assert_eq!(app.composer.draft.editor.text, marker);
+        app.composer.draft.sent(Action::Write, &marker);
+        assert!(!app.composer.draft.review_transfer);
+        app.composer.draft.recall(true);
+        assert!(app.composer.draft.review_transfer);
+        assert_eq!(app.composer.draft.editor.text, marker);
     }
 
     #[tokio::test]
