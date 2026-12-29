@@ -122,10 +122,22 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         ("scope", tr("Scope", "范围")),
         ("acceptance", tr("Acceptance", "验收条件")),
     ] {
-        lines.push(format!("{field}  {}", view::visible(text(&o[k]))))
+        let detail = text(&o[k]);
+        if !detail.trim().is_empty() {
+            lines.push(format!("{field}  {}", view::visible(detail)));
+        }
     }
     let paths = items(&o["write_paths"]);
-    lines.push(if paths.is_empty() {
+    let planning_change = e["action"] == "create"
+        && e["input"]["planning"] == true
+        && e["input"]["work_kind"] == "change";
+    lines.push(if paths.is_empty() && planning_change {
+        tr(
+            "The Leader will select files within project permissions after inspection.",
+            "负责人勘察后会在工程权限内确定可写文件。",
+        )
+        .to_owned()
+    } else if paths.is_empty() {
         tr("Read only · no file writes", "只读 · 不写文件").to_owned()
     } else {
         format!(
@@ -285,4 +297,35 @@ pub(super) fn receipt(v: &Value) -> String {
         ));
     }
     s
+}
+
+#[test]
+fn v05_goal_paths_distinguish_planned_changes_from_read_only_work() {
+    let render = |kind: &str, paths: Value| {
+        let mut lines = Vec::new();
+        review(
+            &serde_json::json!({"action":"create","dispatch":"execute",
+                "input":{"planning":true,"work_kind":kind},
+                "target":{"leader":"9415","project":"Notebook"},
+                "order":{"outcome":"Adjust the parser and add tests","scope":"",
+                    "acceptance":"","write_paths":paths}}),
+            &mut lines,
+        );
+        lines
+    };
+    let pending = render("change", serde_json::json!([]));
+    let read_only = tr("Read only · no file writes", "只读 · 不写文件");
+    assert!(!pending.iter().any(|line| line == read_only), "{pending:?}");
+    assert!(pending
+        .iter()
+        .any(|line| line.contains(tr("within project permissions", "在工程权限内"))));
+    for label in [tr("Scope", "范围"), tr("Acceptance", "验收条件")] {
+        assert!(!pending.iter().any(|line| line.trim() == label));
+    }
+    let limited = render("change", serde_json::json!(["parser.py"]));
+    assert!(limited.iter().any(|line| line.contains("parser.py")));
+    assert!(!limited.iter().any(|line| line == read_only));
+    assert!(render("read_only", serde_json::json!([]))
+        .iter()
+        .any(|line| line == read_only));
 }

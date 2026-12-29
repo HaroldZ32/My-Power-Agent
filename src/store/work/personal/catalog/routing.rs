@@ -3,6 +3,11 @@
 //! again by the store when the call arrives and when the plan is applied.
 use super::*;
 
+pub(super) fn goal_paths() -> Value {
+    json!({"type":"array","items":{"type":"string"},
+        "description":"A binding limit for the whole goal. Set only for an explicit user restriction on which files may change. A source file mentioned as context is not a limit. When related files such as tests are unspecified, omit this field and keep the full request in outcome. The Leader will inspect and plan within project permissions."})
+}
+
 pub(super) fn tools() -> [Value; 2] {
     let target =
         json!({"type":"string","description":"A project unambiguously identified by the human."});
@@ -18,7 +23,7 @@ pub(super) fn tools() -> [Value; 2] {
             json!({"project":target,"action":{"type":"string","enum":["create"]},"item":item,
                 "outcome":outcome,"work_kind":{"type":"string","enum":["change","read_only"]},
                 "dispatch":{"type":"string","enum":["register","execute","hold"]},
-                "require_independent":{"type":"boolean"},"write_paths":paths}),false),
+                "require_independent":{"type":"boolean"},"write_paths":goal_paths()}),false),
         mcp_tool("chat_order",
             "Schedule work within this team's existing membership. Keep a named owner. Use an existing parent for a subtask. Never change appointments, scope or publication settings.",
             &["project","action"],
@@ -32,6 +37,28 @@ pub(super) fn tools() -> [Value; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn v05_goal_paths_have_the_same_optional_restriction_in_both_chats() {
+        let schema = |role| {
+            let tools = personal_chat_tools(role, true, true);
+            let goal = tools.iter().find(|t| t["name"] == "chat_goal").unwrap();
+            let input = &goal["inputSchema"];
+            assert!(!input["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "write_paths"));
+            input["properties"]["write_paths"].clone()
+        };
+        let sec = schema("personal_secretary");
+        assert_eq!(sec, schema("personal_dispatch"));
+        let help = sec["description"].as_str().unwrap();
+        assert!(
+            help.contains("explicit") && help.contains("tests"),
+            "{help}"
+        );
+    }
+
     #[test]
     fn office_chat_has_no_general_administrative_capability() {
         let active = personal_chat_tools("personal_dispatch", true, true);
