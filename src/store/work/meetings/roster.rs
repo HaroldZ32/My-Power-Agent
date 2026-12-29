@@ -18,11 +18,14 @@ fn manager(db: &Connection, uid: &str, project: &str) -> Result<Option<Appointme
     }))
 }
 
-fn assignment(uid: &str, b: &Board, id: &str) -> String {
-    b.appointments
+fn assignment(db: &Connection, uid: &str, b: &Board, id: &str) -> Result<String> {
+    if !b.enabled {
+        return resident::appointment(db, uid, id);
+    }
+    Ok(b.appointments
         .get(id)
         .cloned()
-        .unwrap_or_else(|| sha256_hex(&format!("legacy:{uid}:{id}")))
+        .unwrap_or_else(|| sha256_hex(&format!("legacy:{uid}:{id}"))))
 }
 
 pub(super) fn names(r: &Value, key: &str) -> Result<BTreeSet<String>> {
@@ -42,7 +45,7 @@ pub(super) fn names(r: &Value, key: &str) -> Result<BTreeSet<String>> {
 
 impl Meeting {
     pub(super) fn valid_authority(&self, db: &Connection, b: &Board) -> Result<bool> {
-        if b.leader.as_ref() != Some(&self.leader) {
+        if self.resident == b.enabled || b.leader.as_ref() != Some(&self.leader) {
             return Ok(false);
         }
         if let Some(m) = &self.manager {
@@ -52,11 +55,15 @@ impl Meeting {
                 return Ok(false);
             }
         }
-        Ok(self.cells.iter().all(|c| {
-            c.role == "manager"
-                || b.seats.contains_key(&c.agent)
-                    && c.appointment == assignment(&self.instance, b, &c.agent)
-        }))
+        for c in &self.cells {
+            if c.role != "manager"
+                && (!b.seats.contains_key(&c.agent)
+                    || c.appointment != assignment(db, &self.instance, b, &c.agent)?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     pub(super) fn targets_match(&self, b: &Board) -> bool {
         self.targets.iter().all(|(id, prior)| {
@@ -76,7 +83,7 @@ impl Meeting {
         r: &Value,
         previous: Option<&Meeting>,
     ) -> Result<Self> {
-        if !b.enabled || p.status != "active" || migration_pending(db, &p.name)? {
+        if p.status != "active" || migration_pending(db, &p.name)? {
             return conflict("requires_active_work_project");
         }
         if issue::cyclic(db, p, b)? {
@@ -110,7 +117,8 @@ impl Meeting {
         for id in affected {
             let o = &b.orders[b.index(&id)?];
             if (id != goal && o.parent.as_deref() != Some(goal))
-                || matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
+                || matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+                || (o.state == "SUBMITTED" && !(id == goal && o.meeting_after))
                 || o.resolution.is_some()
                 || o.integration_check.is_some()
                 || o.verifying.is_some()
@@ -140,6 +148,9 @@ impl Meeting {
         // Scope and service are consulted only when the meeting actually
         // requests this participant. A local discussion needs neither.
         let manager = if coordination || flag(r, "include_manager")? {
+            if !b.enabled {
+                return conflict("manager_not_resident");
+            }
             let person = manager(db, &uid, &p.name)?
                 .ok_or_else(|| Error::Conflict("manager_not_authorized".into()))?;
             if coordination && director::appointment(db)?["policy"]["level"] != 2 {
@@ -156,7 +167,13 @@ impl Meeting {
                 return invalid("agent_not_in_project");
             }
             let role = if &agent == leader { "leader" } else { "member" };
-            cells.push(Cell::new(&id, 1, &agent, role, assignment(&uid, b, &agent)));
+            cells.push(Cell::new(
+                &id,
+                1,
+                &agent,
+                role,
+                assignment(db, &uid, b, &agent)?,
+            ));
         }
         if let Some(m) = &manager {
             if cells.iter().any(|c| c.agent == m.agent) {
@@ -207,6 +224,7 @@ impl Meeting {
             display_names.insert(cell.agent.clone(), display);
         }
         Ok(Self {
+            resident: !b.enabled,
             display_names,
             id,
             instance: uid,
@@ -275,6 +293,13 @@ impl Meeting {
         };
         let mut roster = Vec::new();
         for c in &self.cells {
+            if self.resident {
+                roster.push(
+                    json!({"agent":c.agent,"role":c.role,"appointment":c.appointment,
+                    "requires":"resident_inbox","restricted":true}),
+                );
+                continue;
+            }
             let result = if c.role == "manager" {
                 roles::service_seat(db, "manager").map(|(_, s)| s)
             } else if let Some(seat) = b.seats.get(&c.agent).cloned() {
@@ -297,7 +322,9 @@ impl Meeting {
             .collect();
         result["can_open"] = json!(missing.is_empty());
         result["missing_runtime"] = json!(missing);
-        {
+        if self.resident {
+            result["summarizer"] = json!({"kind":"recorded_opinions"});
+        } else {
             let summary = describe(
                 &secretary_id(db)?,
                 "secretary",
@@ -319,6 +346,10 @@ impl Meeting {
             let idx = b.index(id)?;
             let o = &mut b.orders[idx];
             o.meeting_waits.insert(self.id.clone());
+            if self.resident && o.state == "RUNNING" {
+                o.state = "READY".into();
+                o.pending = false;
+            }
             if o.run.is_none() {
                 o.version += 1;
             }
@@ -464,9 +495,6 @@ pub(in crate::store::work) fn reconcile(
     p: &ProjectRecord,
     b: &mut Board,
 ) -> Result<bool> {
-    if !b.enabled {
-        return Ok(false);
-    }
     let uid = knowledge::uid(db, &p.name)?;
     let mut changed = false;
     // Cancel-without-replacement holds still belong to the source goal.
@@ -553,6 +581,9 @@ pub(in crate::store::work) fn reconcile(
             // answer before closing, including for a reply already in flight.
             m.reserved = true;
             m.question.legacy_review = false;
+            if m.resident {
+                m.material += 1;
+            }
             m.invite(db)?;
             m.save(db)?;
         } else {

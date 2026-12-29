@@ -306,7 +306,9 @@ fn pause_preserves_scoped_authentication_for_claimed_meeting_runs_only() {
     )
     .unwrap();
     let mut daemon = p.start();
-    p.init("先开会，确认锁定时长");
+    p.setup("r1");
+    p.write(json!({"action":"revise","id":p.board()["orders"][0]["id"],"outcome":"r1","acceptance":"verified","meeting_first":true}));
+    p.write(json!({"action":"automatic","on":true}));
     wait(|| started.exists());
     let mut request = doctor(&p, &["--pause"]).spawn().unwrap();
     wait(|| p.ws.state_dir().join(".mpa-maintenance").exists());

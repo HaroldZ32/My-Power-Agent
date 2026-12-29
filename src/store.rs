@@ -1240,6 +1240,11 @@ impl Store {
                 "meeting_create" | "meeting_ready" | "meeting_summary" | "meeting_status"
                 | "meeting_summaries",
             ) => self.meeting(agent, req),
+            Some(
+                "requirement_meeting_capability"
+                | "requirement_meeting_get"
+                | "requirement_meeting_submit",
+            ) => self.requirement_meeting(agent, req),
             Some("project_plan" | "project_assign") => self.project_plan(agent, req),
             Some("project_info") => Ok((self.op_project_info(agent)?, None, Vec::new())),
             Some("project_peers") => Ok((self.op_project_peers(agent)?, None, Vec::new())),

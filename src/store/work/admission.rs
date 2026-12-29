@@ -233,7 +233,7 @@ impl Gate {
         mut targets: impl Iterator<Item = &'a String>,
     ) -> bool {
         let ready = |o: &Order| {
-            self.order(b, o)
+            self.reason(o).is_none()
                 && !o.hold
                 && !o.approval
                 && !matches!(o.state.as_str(), "DRAFT" | "CANCELLED" | "ACCEPTED")
