@@ -64,13 +64,18 @@ class TimeoutTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root:
             report = Path(root) / "report"
-            args = Namespace(cases=("interrupt", "stuck", "peer"), jobs=3, report=report)
-            with patch.multiple(matrix, __file__=__file__, run=limited, build=lambda: "unused"):
+            args = Namespace(cases=("interrupt", "stuck", "peer"), jobs=3, report=report, full=False)
+            # These synthetic children only exercise process cleanup. They do
+            # not build a Rust test binary or prove any retired selectors.
+            with patch.multiple(matrix, __file__=__file__, run=limited, build=lambda: "unused",
+                                retired_selectors=lambda _binary: set()):
                 with self.assertRaisesRegex(SystemExit, "incomplete action matrix"):
                     matrix.collect(args)
             summary = json.loads((report / "summary.json").read_text())
             self.assertCountEqual(summary["failures"], ["interrupt", "stuck"])
+            self.assertFalse(summary["full"])
             self.assertEqual(summary["paired"], ["probe"])
+            self.assertCountEqual(summary["missing"], summary["operations"])
             self.assertTrue((report / "interrupt.unwound").exists())
             self.assertFalse((report / "stuck.unwound").exists())
             for case in summary["failures"]:
