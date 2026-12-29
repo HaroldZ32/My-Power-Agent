@@ -384,6 +384,12 @@ impl Order {
     }
 }
 
+// Run only when opening a live mailbox. Each reconciliation must tolerate
+// a restart, including a failed launch before the first request.
+pub(super) fn reconcile_online(db: &mut Connection) -> rusqlite::Result<()> {
+    meetings::migrate(db)
+}
+
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     director::initialize(db)?;
     knowledge::initialize(db)?;
@@ -1137,6 +1143,10 @@ impl Board {
         }) {
             if o.state == "RUNNING" {
                 o.pending = true;
+            } else if o.parent.is_none() && o.reportable_question().is_some() {
+                // A child can release an internal wait. A user decision keeps
+                // its original version and receipt until the user answers.
+                return;
             } else {
                 o.state = "READY".into();
             }
@@ -1423,7 +1433,15 @@ impl Board {
                 wake = o.parent.clone();
             }
             "wait" if owner && o.state == "RUNNING" => {
-                o.state = if o.pending { "READY" } else { "WAITING" }.into();
+                // Explicit options (including [] for free text) distinguish
+                // a user question from yielding until a child reports back.
+                let question = o.parent.is_none() && r.get("options").is_some();
+                o.state = if o.pending && !question {
+                    "READY"
+                } else {
+                    "WAITING"
+                }
+                .into();
                 o.pending = false;
                 o.note = field(r, "note")?.into();
                 wake = o.parent.clone();

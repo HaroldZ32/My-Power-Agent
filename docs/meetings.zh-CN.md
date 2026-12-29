@@ -95,7 +95,8 @@ mpa_project work --name demo '{"action":"meeting.decide","expected_instance":"�
 - 每个参会 Run 使用新建的受限会话，仅开放身份核验 `whoami`，不挂载项目目录。AGY 仍可能列出原生工具，会议权限与钩子会拒绝执行。单个 Agent 在所有项目中最多有一个活动 Run。守护进程环境变量 `MPA_WORK_CONCURRENCY` 可将工单并发设为 1 到 16，默认 16。
 - `meeting.policy.get` 返回新会策略。使用 `meeting.policy`、看板 `version`、`request_id`、`expected_instance` 和 `policy={"enabled":false}` 停止新建会议，改为 `true` 恢复。会议随有效证据推进，无固定轮次、发言次数或单轮期限。用户可在预览和建会时给出 `deadline_ms`（UTC 毫秒）。到期后若仍需继续，用户在 `meeting.retry` 中给出新的明确期限。
 - 发送前中断时，原席位和阶段退避后恢复。反复遇到同一离线依赖时，等配置恢复后再针对失败 Run 执行 `meeting.retry`。已落库的意见只在本机补记一次。若 `reconciliation` 包含待查 Run，先查原回执和效果，不确定时禁止重发。仅在用户查证未生效后，使用 `meeting.retry` 携带原 `run`、`no_effect=true` 和说明依据的 `note`。普通发言或重启不能解除待核对。
-- `meeting.cancel` 取消会议并保留原单等待。用 `meeting.takeover` 写入用户的明确结论、依据和实施条件。升级保留旧会议的冻结名单、用户决定、明确暂停及待处理状态。原自动计数和截止记录移入只读历史。
+- `meeting.cancel` 取消会议并保留原单等待。用 `meeting.takeover` 写入用户的明确结论、依据和实施条件。升级保留旧会议的冻结名单、用户决定、明确暂停及待处理状态。离线迁移和备份恢复会先校验原始记录。首次启动服务时，原自动计数和截止记录移入只读历史。同一场会议只记一次。
+- 旧版有时在开会时自动邀请用户。若没有明确请示、主动保留决定、目标变化、改题、暂缓或决定的记录，原邀请显示「待核对」。可用 `question.legacy_review=true` 识别。进入等待用户阶段后，下一步为 `review_legacy_invitation`。请先查看原讨论再决定。升级保留原问题、等待和回执，不重发邀请，也不会代你选择。
 - 旧版客户端提交已退役的会议参数时会收到 `retired_meeting_settings_upgrade_client`。升级客户端后再发起新请求。旧版调用方可凭原身份、工程实例、操作号和完整原请求只读查回已完成的回执。没有已完成回执的旧请求不会自动补发。
 - 用户新增本人决定的要求时，较早的内部结论不能替用户表态。对同一份需求和同一议题已有明确决定后，重复的团队请求可以直接复用。确有新证据时，负责人可重新组织讨论。
 - 人员离任、任期失效或实际需求改变会使旧会失效。可组建有效名单时创建关联会议，不能组建则将未决事项交还主持人或用户。换机后尚未重绑登录、原总经理任期失效时，旧会显示 `CANCELLED`、`next=reopen_or_resolve`，原等待仍保留。重绑后由 0 号用 `meeting.reopen` 建立关联会议，再按原会的 `redirect` 转入新会。重新配置模型不会恢复总经理委托。目标撤销会结束对应等待。普通收尾、无关子单唤醒不会更改需求修订。
@@ -123,4 +124,11 @@ MPA_E2E_BIN_DIR="$M71_BIN" python3 -B tests/e2e/team_meetings.py --case V14 --le
 python3 -B tests/e2e/team_meetings.py --case V13
 python3 -B tests/e2e/team_meetings.py --case V14
 python3 -B tests/e2e/team_meetings.py --case V15
+```
+
+用原版 v0.7.1 和 M71 的程序及其各自的 Pi 插件生成旧会议，检查跨版本备份恢复、两次离线迁移和启动失败后重试，确认原邀请及决定仍然有效，且只有来源不明的邀请提示核对。
+
+```sh
+python3 -B tests/e2e/meeting_upgrade.py --legacy-bin-dir "$V071_BIN"
+python3 -B tests/e2e/meeting_upgrade.py --legacy-bin-dir "$M71_BIN"
 ```

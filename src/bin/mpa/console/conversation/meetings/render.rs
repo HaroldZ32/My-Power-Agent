@@ -7,6 +7,7 @@ pub(super) fn stage(m: &Value) -> &str {
         "PREPARING" => tr("Checking in", "准备报到"),
         "EXCHANGE" => tr("Discussion", "收集意见"),
         "REVIEW" => tr("Review", "归纳复核"),
+        "WAITING_USER" if m["question"]["legacy_review"] == true => tr("Needs review", "待核对"),
         "WAITING_USER" => tr("Waiting for you", "等你决定"),
         "FINALIZING" => tr("Archiving", "正在归档"),
         "CLOSED" => tr("Closed", "已归档"),
@@ -21,6 +22,7 @@ fn next(m: &Value) -> &str {
         "summary" => tr("Secretary summary", "秘书归纳"),
         "leader_review" => tr("Leader review", "Leader 复核"),
         "decision" => tr("User decision", "用户决定"),
+        "review_legacy_invitation" => tr("Check the old invitation", "核对旧版邀请"),
         "reopen_or_resolve" => tr("Reopen or take over", "重开或接手"),
         "verify_or_resume_meeting" => tr(
             "Verify the receipt, recover or cancel",
@@ -229,7 +231,15 @@ pub(super) fn card(m: &Value) -> String {
         );
     }
     if can_decide(m) {
-        let _ = writeln!(out, "{}", tr("Your decision is needed", "需要你决定"));
+        let hint = if q["legacy_review"] == true {
+            tr(
+                "An older release may have requested a decision automatically. Check the discussion first.",
+                "旧版可能自动要求你决定。请先核对原讨论。",
+            )
+        } else {
+            tr("Your decision is needed", "需要你决定")
+        };
+        let _ = writeln!(out, "{hint}");
     }
     for f in items(&m["failures"]) {
         let _ = writeln!(
