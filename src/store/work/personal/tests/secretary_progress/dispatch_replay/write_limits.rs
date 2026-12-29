@@ -142,9 +142,27 @@ fn a_shared_limit_and_each_projects_own_limit_both_apply() {
 
 #[test]
 fn preamble_and_quoted_shared_paths_stay_with_every_dispatch_item() {
-    for raw in [
-        "只允许修改 src/common.rs。请给 delta 项目修复导出。另给 omega 项目修复导入。",
-        "请给 delta 项目修复导出。另给 omega 项目修复导入。两边都只允许修改“src/common.rs”。",
+    for (raw, allowed) in [
+        (
+            "只允许修改 src/common.rs。请给 delta 项目修复导出。另给 omega 项目修复导入。",
+            "src/common.rs",
+        ),
+        (
+            "请给 delta 项目修复导出。另给 omega 项目修复导入。两边都只允许修改“src/common.rs”。",
+            "src/common.rs",
+        ),
+        (
+            "只允许修改“src”。请给 delta 项目修复导出。另给 omega 项目修复导入。",
+            "src",
+        ),
+        (
+            "请给 delta 项目修复导出。另给 omega 项目修复导入。两边都只允许修改“src”。",
+            "src",
+        ),
+        (
+            "Only edit 'src'. 请给 delta 项目修复导出。另给 omega 项目修复导入。",
+            "src",
+        ),
     ] {
         let mut s = ready(true);
         second_team(&mut s, true);
@@ -157,9 +175,31 @@ fn preamble_and_quoted_shared_paths_stay_with_every_dispatch_item() {
             issue(&mut s, args(name), true);
             assert_eq!(
                 current(&s, name).orders[0].write_paths,
-                ["src/common.rs"],
+                [allowed],
                 "{raw} {name}"
             );
+        }
+    }
+}
+
+#[test]
+fn an_unclear_shared_limit_never_falls_back_to_the_project_policy() {
+    for raw in [
+        "只允许修改“docs”。请给 delta 项目修复导出。另给 omega 项目修复导入。",
+        "请给 delta 项目修复导出。另给 omega 项目修复导入。两边都只允许修改“相关文件”。",
+        "请给 delta 项目修复导出。另给 omega 项目修复导入。两边都只允许修改“src/*.rs”。",
+        "只允许修改“src/../tests”。请给 delta 项目修复导出。另给 omega 项目修复导入。",
+        "Only edit 'relevant files'. 请给 delta 项目修复导出。另给 omega 项目修复导入。",
+    ] {
+        for name in ["delta", "omega"] {
+            let mut s = ready(true);
+            second_team(&mut s, true);
+            grant(&s, "omega", &["src", "tests"]);
+            ask(&s.db, "long", raw);
+            let p = propose(&s.db, "long", args(name));
+            assert_eq!(p["state"], "unavailable", "{raw} {name} {p}");
+            assert!(current(&s, name).orders.is_empty());
+            assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_actions"), 0);
         }
     }
 }
@@ -246,6 +286,15 @@ fn path_limits_preserve_case_lists_and_never_widen_ambiguous_exclusions() {
         resolve("Example: “please. Only edit src/a.rs.”", &[]).unwrap(),
         None
     );
+    assert_eq!(resolve("Example: “Only edit src.”", &[]).unwrap(), None);
+    assert_eq!(resolve("Example: “Only edit docs.”", &[]).unwrap(), None);
+    for raw in [
+        "只把按钮文案改成“Export”。",
+        "Only change the button label to 'Export'.",
+        "请只把“导出”改成“Export”。",
+    ] {
+        assert_eq!(resolve(raw, &[]).unwrap(), None, "{raw}");
+    }
 }
 
 #[test]

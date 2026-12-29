@@ -58,6 +58,9 @@ fn turn_paths(
     b: &Board,
     proposed: &[String],
 ) -> std::result::Result<Option<Vec<String>>, &'static str> {
+    if turn["dispatch_constraints"]["unclear_write_paths"] == true {
+        return Err(write_limits::UNCLEAR);
+    }
     let item = turn["dispatch_evidence"]
         .as_str()
         .or_else(|| turn["prompt"].as_str());

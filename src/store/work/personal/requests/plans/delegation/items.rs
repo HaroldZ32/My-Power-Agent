@@ -575,6 +575,7 @@ fn listed(evidence: &str) -> Option<Listing<'_>> {
 }
 
 fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
+    use write_limits::SharedLimit;
     let mut list = Vec::new();
     // A qualifier following a named item belongs to that item, including
     // after a comma. Only a preamble or an explicitly shared instruction
@@ -583,6 +584,7 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
     let mut preamble = true;
     let mut universal = false;
     let mut after_shared = false;
+    let mut unclear_write_paths = false;
     let mut common = Vec::new();
     let mut limits = Vec::new();
     for (_, segment) in clauses(original) {
@@ -653,11 +655,14 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
             && intent::delivery_limit(subject);
         if preamble || universal || after_shared {
             limits.push(plain);
-            if !clause.is_empty()
-                && ((universal || after_shared) && quoted.is_empty()
-                    || write_limits::shared_limit(clause, &quoted))
-            {
+            if !clause.is_empty() && (universal || after_shared) && quoted.is_empty() {
                 common.push(clause);
+            } else {
+                match write_limits::shared_limit(clause, &quoted) {
+                    SharedLimit::Literal => common.push(clause),
+                    SharedLimit::Unclear => unclear_write_paths = true,
+                    SharedLimit::None => {}
+                }
             }
         }
         if segment.ends_with(['；', ';', '。', '！', '!', '.', '\n']) {
@@ -754,6 +759,9 @@ fn parts(original: &str, named: &[Named]) -> Result<Vec<FrozenItem>> {
                 .collect();
             if !heading.is_empty() {
                 extra.insert(0, heading);
+            }
+            if unclear_write_paths {
+                constraints["unclear_write_paths"] = json!(true);
             }
             if !extra.is_empty() {
                 constraints["shared_clauses"] = json!(extra);
