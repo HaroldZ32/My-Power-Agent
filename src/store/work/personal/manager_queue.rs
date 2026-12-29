@@ -377,21 +377,32 @@ impl Job {
         if limits["manager_version"] != version {
             return conflict("manager_service_changed");
         }
+        // An API manager recommends one sealed creation. A new, unrelated
+        // order does not change the recipient, policy or execution grant
+        // rechecked above. Older persisted replies included the board
+        // revision in the reference. Reproduce only their original encoding.
+        let bound_version = if self.call.is_some() {
+            Some(board.version)
+        } else {
+            self.receipt
+                .as_ref()
+                .and_then(|reply| reply["ticket"]["board_version"].as_u64())
+                .filter(|v| *v <= board.version)
+        };
         let reference = sha256_hex(
-            &json!([
-                self.operation,
-                uid,
-                owner,
-                person.identity,
-                term,
-                board.version
-            ])
+            &match bound_version {
+                Some(v) => json!([self.operation, uid, owner, person.identity, term, v]),
+                None => json!([self.operation, uid, owner, person.identity, term]),
+            }
             .to_string(),
         );
         let mut ticket = json!({"operation_id":self.operation,"attempt":self.attempt,
             "manager":manager,"epoch":active["epoch"],"version":version,
             "assignee_ref":reference,"agent":owner,"identity":person.identity,
-            "appointment":term,"board_version":board.version});
+            "appointment":term});
+        if let Some(v) = bound_version {
+            ticket["board_version"] = json!(v);
+        }
         if self.call.is_none() {
             ticket["project_api"] = json!(true);
         }
