@@ -94,12 +94,14 @@ def exercise(lab):
             tty.keys("b")
             tty.wait("Issues  1/1")
             tty.keys("Enter")
-            tty.wait("Wait for upstream")
+            # The offline fixture has multiple pages of blocked orders.
+            # Find the dependency across the issue set, regardless of ID order.
+            tty.wait("Tasks · Issues  1/32+", also=("Batch ",))
             tty.keys("/")
             tty.paste("Wait for")
             tty.wait("/ Wait for")
             tty.keys("Enter")
-            tty.wait("Wait for  1/1")
+            tty.wait("Wait for  1/1", also=("Wait for upstream",))
             tty.keys("Enter")
             tty.wait("Task details")
             tty.keys("Down", "Enter")
