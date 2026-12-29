@@ -6,6 +6,8 @@ use crate::store::dispatch::OrderEvent;
 
 mod audience;
 mod delivery;
+mod parked;
+pub(super) use parked::recover_waits;
 
 use audience::Route;
 pub(in crate::store::work) use delivery::consume;
@@ -190,17 +192,24 @@ pub(in crate::store::work) fn changes(
         )?;
     }
     for next in current.difference(&old) {
+        next.enqueue(db, uid)?;
+    }
+    Ok(())
+}
+
+impl Fact {
+    fn enqueue(&self, db: &Connection, uid: &str) -> Result<()> {
         OrderEvent {
             uid,
-            order_id: &next.root,
-            kind: &next.kind,
-            object: &next.object,
-            version: next.version,
+            order_id: &self.root,
+            kind: &self.kind,
+            object: &self.object,
+            version: self.version,
             audience: USER,
         }
         .enqueue(db)?;
+        Ok(())
     }
-    Ok(())
 }
 
 struct Event {
