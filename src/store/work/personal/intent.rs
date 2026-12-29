@@ -6,7 +6,7 @@
 //! local human utterance (never model text, tool outputs, or recalled memories).
 use serde_json::{json, Value};
 mod dispatch;
-pub(super) use dispatch::{conversation_only, report_instruction};
+pub(super) use dispatch::{conversation_only, may_propose_local_goal, report_instruction};
 pub(super) mod investigation;
 pub(super) mod scoped;
 
@@ -1041,8 +1041,11 @@ pub(super) fn classify_utterance(raw_text: &str) -> TurnIntent {
         signals.push("meta_discussion");
     }
 
+    // Stating where the work would be delivered does not retract a stop.
     let last_clause_retraction = clauses
-        .last()
+        .iter()
+        .rev()
+        .find(|c| !delivery_limit(c))
         .is_some_and(|c| clause_has_turn_retraction(c));
     let any_hold = clauses.iter().any(|c| clause_has_explicit_hold(c));
     let any_positive_clause = clauses.iter().any(|c| clause_has_positive_delegation(c));
@@ -1249,15 +1252,22 @@ fn local_only(subject: &str) -> bool {
             return true;
         }
     }
+    if let Some(work) = subject
+        .strip_prefix(['只', '仅'])
+        .and_then(|s| s.strip_prefix("在本地"))
+    {
+        // The entire clause can be shared across teams. Do not forward
+        // file names or treat verification alone as permission to edit.
+        return matches!(work, "做" | "执行" | "改" | "修改")
+            || work
+                .split_once(['和', '并', '及', '与', '、'])
+                .is_some_and(|(edit, check)| {
+                    matches!(edit, "改" | "修改") && matches!(check, "验证" | "测试" | "跑测试")
+                });
+    }
     matches!(
         subject,
-        "只在本地做"
-            | "只在本地执行"
-            | "只在本地修改"
-            | "仅限本地"
-            | "local only"
-            | "keep it local"
-            | "work locally only"
+        "仅限本地" | "local only" | "keep it local" | "work locally only"
     )
 }
 
@@ -1354,6 +1364,8 @@ fn deferred_start(clause: &str) -> bool {
     if let Some(rest) = clause
         .strip_prefix("暂缓")
         .or_else(|| clause.strip_prefix("推迟"))
+        .or_else(|| clause.strip_prefix("暂停"))
+        .or_else(|| clause.strip_prefix("先暂停"))
     {
         return rest.is_empty() || start.contains(&rest);
     }
@@ -2024,8 +2036,9 @@ pub(super) fn check_turn_allows_tool_proposal(
     {
         return Some(TurnDisposition::ExplicitHold);
     }
-    let creating_goal = tool == "chat_goal" && args["action"] == "create";
-    if let Some(disp) = dispatch::proposal_block(turn, creating_goal) {
+    let goal_project =
+        resolved_project.filter(|_| tool == "chat_goal" && args["action"] == "create");
+    if let Some(disp) = dispatch::proposal_block(turn, goal_project) {
         if disp != TurnDisposition::ExplicitHold
             || tool != "chat_goal"
             || !(restricted || document)

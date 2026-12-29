@@ -94,6 +94,7 @@ fn a_report_after_testing_needs_no_additional_review() {
 #[test]
 fn the_publication_limit_travels_with_the_shared_local_boundary() {
     automatic("测完给我汇报结果", "只在本地执行，先别发布");
+    automatic("做完汇报测试结果", "只在本地改和验证，别推送或发布");
 }
 
 #[test]
@@ -343,5 +344,226 @@ fn an_order_hold_or_another_reservation_keeps_its_scope() {
             assert_eq!(p["state"], "blocked_by_turn_intent", "{limits}");
         }
         assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    }
+}
+
+fn secretary_input(s: &Store, text: &str) -> Value {
+    let mut request = message(&s.db, "long");
+    request["text"] = json!(text);
+    begin(&s.db, &request).unwrap();
+    launch(&s.db, "long").unwrap()
+}
+
+#[test]
+fn v28_local_change_and_verification_with_a_usage_report() {
+    let (mut s, [project, _]) = projects();
+    let text = format!(
+        "我想让 {project} 的调用方自己选运行方式。请交给团队在这个项目里把 factory.py 的 spawn 改好：\
+         原来只传名字的用法和结果保持不变，也能单独指定 harness、单独指定 model，\
+         或者两项一起指定，没指定的那项沿用原来的默认值。把这几种用法都补进测试并实际跑一遍，\
+         做完告诉我怎么调用、测试过没过。只在本地改和验证，别推送或发布。"
+    );
+    let turn = secretary_input(&s, &text);
+    assert_eq!(turn["turn_intent"]["may_propose_local_goal"], true);
+    assert_eq!(turn["turn_intent"]["blocks_write"], true);
+    assert!(!intent::turn_holds_execution(&turn));
+    let done = next(&mut s, "long", goal(&project));
+    assert!(done["next_review"].is_null(), "{done}");
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 1);
+    for brief in briefs(&s, &project) {
+        assert!(brief.contains(&text), "{brief}");
+    }
+}
+
+#[test]
+fn local_delivery_limits_apply_in_either_order_to_one_assignment() {
+    for limits in [
+        "仅在本地修改并测试，不要发布和推送",
+        "先别发布，只在本地修改",
+        "别推送或发布，只在本地改和验证",
+        "Local only, do not publish",
+    ] {
+        let (mut s, [project, _]) = projects();
+        let text =
+            format!("请把 {project} 的导出格式修好，补上测试，跑完汇报测试结果如何。{limits}。");
+        ask(&s.db, "long", &text);
+        let done = next(&mut s, "long", goal(&project));
+        assert!(done["next_review"].is_null(), "{text}");
+        for brief in briefs(&s, &project) {
+            assert!(brief.contains(limits), "{brief}");
+        }
+    }
+}
+
+#[test]
+fn local_delivery_never_cancels_a_retraction() {
+    for tail in [
+        "算了先别办。只在本地改和验证，别推送或发布。",
+        "只在本地改和验证，别推送或发布。算了先别办。",
+    ] {
+        let (s, [project, _]) = projects();
+        let text = format!("请给 {project} 创建导出目标。{tail}");
+        let turn = secretary_input(&s, &text);
+        assert_ne!(
+            turn["turn_intent"]["may_propose_local_goal"], true,
+            "{tail}"
+        );
+        let proposal = propose(&s.db, "long", goal(&project));
+        assert_eq!(proposal["state"], "blocked_by_turn_intent", "{tail}");
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 0);
+    }
+}
+
+#[test]
+fn local_delivery_limits_belong_to_the_team_they_follow() {
+    for tail in ["", "只在本地修改，别推送或发布。"] {
+        let (mut s, names) = projects();
+        let [first, second] = &names;
+        let text =
+            format!("请修复 {first} 的登录。仅限本地，先别发布。请修复 {second} 的导出。{tail}");
+        ask(&s.db, "long", &text);
+        for (i, project) in names.iter().enumerate() {
+            if i > 0 {
+                launch(&s.db, "long").unwrap();
+            }
+            let done = next(&mut s, "long", goal(project));
+            assert!(done["next_review"].is_null());
+            for brief in briefs(&s, project) {
+                for clause in ["仅限本地", "先别发布"] {
+                    assert_eq!(brief.contains(clause), i == 0, "{brief}");
+                }
+                for clause in ["只在本地修改", "别推送或发布"] {
+                    assert_eq!(
+                        brief.contains(clause),
+                        i == 1 && !tail.is_empty(),
+                        "{brief}"
+                    );
+                }
+                assert!(!brief.contains(&names[1 - i]), "{brief}");
+            }
+        }
+        assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 2);
+    }
+}
+
+#[test]
+fn an_independent_hold_cannot_borrow_a_local_limit_from_another_team() {
+    for tail in ["先别发布。", "只在本地修改，别推送或发布。先别开工。"] {
+        let (s, [first, second]) = projects();
+        let text =
+            format!("请修复 {first} 的登录。仅限本地，先别发布。请修复 {second} 的导出。{tail}");
+        ask(&s.db, "long", &text);
+        let p = propose(&s.db, "long", goal(&second));
+        assert_eq!(p["state"], "blocked_by_turn_intent", "{text}");
+        assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    }
+}
+
+#[test]
+fn local_delivery_does_not_authorize_other_actions_or_cancel_a_reservation() {
+    let request = "请给 pine 修复导出。";
+    let limits = "只在本地改和验证，别推送或发布。";
+    let turn = |prompt: &str| json!({"source":"local_human_composer","prompt":prompt});
+    let check = |prompt: &str| {
+        intent::check_turn_allows_tool_proposal(
+            &turn(prompt),
+            "chat_goal",
+            &goal("pine"),
+            Some("pine"),
+        )
+    };
+    let local = format!("{request}{limits}");
+    assert_eq!(check(&local), None);
+    for (source, target) in [("remote", "pine"), ("local_human_composer", "bay")] {
+        assert_eq!(
+            intent::check_turn_allows_tool_proposal(
+                &json!({"source":source, "prompt":local}),
+                "chat_goal",
+                &goal(target),
+                Some(target),
+            ),
+            Some(intent::TurnDisposition::ExplicitHold)
+        );
+    }
+    for (tool, action) in [
+        ("chat_goal", "publish"),
+        ("chat_order", "publish"),
+        ("chat_order", "create"),
+        ("chat_delivery", "publish"),
+        ("chat_delivery", "retry"),
+    ] {
+        assert_eq!(
+            intent::check_turn_allows_tool_proposal(
+                &turn(&local),
+                tool,
+                &json!({"action":action,"method":"git"}),
+                Some("pine"),
+            ),
+            Some(intent::TurnDisposition::ExplicitHold),
+            "{tool} {action}"
+        );
+    }
+    for text in [
+        format!("{local}先别开工。"),
+        format!("{local}暂停执行。"),
+        format!("{local}先暂停。"),
+        format!("{local}不要改文件。"),
+        format!("{local}只读验证。"),
+        format!("只讨论。{local}"),
+        format!("同事说「{local}」"),
+        format!("「{request}」{limits}"),
+        format!("{request}只在本地验证，先别发布。"),
+        format!("{request}只在本地改和验证，先别发布这张工单。"),
+        format!("{request}只在本地改和验证，别发布草稿。"),
+        format!("{request}只在本地改和验证 private.py，别推送或发布。"),
+        "请给 pine 只做本地验证。仅限本地，先别发布。".to_owned(),
+        "请给 pine 仅在本地跑测试。仅限本地，先别发布。".to_owned(),
+    ] {
+        assert!(check(&text).is_some(), "{text}");
+        let sent = secretary_input(&store(), &text);
+        assert_ne!(
+            sent["turn_intent"]["may_propose_local_goal"], true,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn local_delivery_cannot_bypass_a_request_for_personal_review() {
+    let (mut s, [project, _]) = projects();
+    let text = format!(
+        "请让 {project} 修复导出。只在本地改和验证，别推送或发布。先给我审核，批准后再办。"
+    );
+    ask(&s.db, "long", &text);
+    let pending = next(&mut s, "long", goal(&project));
+    assert!(pending["next_review"].is_string());
+    assert_eq!(count(&s.db, "SELECT count(*) FROM order_dispatch"), 0);
+}
+
+#[test]
+fn local_verification_only_survives_an_omitted_work_kind() {
+    for verify in [
+        "只做本地验证",
+        "仅在本地跑测试",
+        "只在本地测试",
+        "只做本地测试",
+    ] {
+        let (mut s, [project, _]) = projects();
+        let text = format!("请让 {project} {verify}。仅限本地，先别发布。");
+        let sent = secretary_input(&s, &text);
+        assert_ne!(
+            sent["turn_intent"]["may_propose_local_goal"], true,
+            "{text}"
+        );
+        let args = json!({"project":project,"action":"create","dispatch":"execute"});
+        let done = next(&mut s, "long", args);
+        assert!(done["next_review"].is_null(), "{done}");
+        let board = current(&s, &project);
+        assert_eq!(board.orders.len(), 1);
+        assert!(board.orders[0].read_only, "{text}");
+        let edit = json!({"dispatch_constraints":{"read_only":false},
+            "continuation":{"change":format!("{verify}。")}});
+        assert!(intent::goal_read_only(&edit, &json!({})), "{verify}");
     }
 }

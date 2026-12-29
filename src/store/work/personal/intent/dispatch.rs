@@ -865,62 +865,99 @@ fn preserves_call(clause: &str) -> bool {
     name.split('.').all(identifier) && (args.trim().is_empty() || identifier(args.trim()))
 }
 
-/// For a scoped assignment, distinguish local delivery and compatibility
-/// constraints from a stop. This only affects the check for a new goal.
-/// The team still receives the unmodified evidence and all its constraints.
-pub(super) fn proposal_block(turn: &Value, creating_goal: bool) -> Option<TurnDisposition> {
+fn paired_delivery(clauses: &[String]) -> bool {
+    // Each prohibition needs its own adjacent local instruction. One
+    // complete pair cannot explain away a separate, unqualified hold.
+    let mut paired = false;
+    for (i, clause) in clauses.iter().enumerate() {
+        if !publication_limit(clause) {
+            continue;
+        }
+        let before = i > 0 && local_only(&clauses[i - 1]);
+        let after = clauses.get(i + 1).is_some_and(|c| local_only(c));
+        if !before && !after {
+            return false;
+        }
+        paired = true;
+    }
+    paired
+}
+
+/// Before the model proposes a project, describe the scope of the hold.
+/// This hint never grants authority or carries over to a human correction.
+pub(in crate::store::work::personal) fn may_propose_local_goal(turn: &Value) -> bool {
+    turn["turn_intent"]["mode"] == "explicit_hold"
+        && !turn["decision_id"].is_string()
+        && !investigation::read_only(turn)
+        && !asks_for_explanation(turn)
+        && assignment_with_limits(turn, None)
+}
+
+pub(super) fn proposal_block(turn: &Value, goal_project: Option<&str>) -> Option<TurnDisposition> {
     let block = check_turn_allows_write_proposal(turn)?;
-    if !creating_goal
-        || block != TurnDisposition::ExplicitHold
-        || turn["source"] != "local_human_composer"
+    let local_goal = block == TurnDisposition::ExplicitHold
+        && goal_project.is_some()
+        && assignment_with_limits(turn, goal_project);
+    (!local_goal).then_some(block)
+}
+
+/// Distinguish local delivery and compatibility constraints from a stop.
+/// The team still receives the unmodified evidence and all its constraints.
+fn assignment_with_limits(turn: &Value, project: Option<&str>) -> bool {
+    if turn["source"] != "local_human_composer"
         || (turn["decision_id"].is_string() && turn["continuation"]["state"] != "done")
         || turn["continuation"]["change"].is_string()
         || turn["continuation"]["text"].is_string()
         || turn_holds_execution(turn)
     {
-        return Some(block);
+        return false;
     }
-    let Some(item) = turn["dispatch_evidence"].as_str() else {
-        return Some(block);
-    };
-    let shared = turn["dispatch_constraints"]["shared_clauses"].as_array();
-    let context = split_clauses(item)
-        .into_iter()
-        .chain(
-            shared
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_lowercase),
-        )
-        .collect::<Vec<_>>();
-    let paired = |local: &str, limit: &str| local_only(local) && publication_limit(limit);
+    // A single unmasked assignment uses the authenticated prompt directly.
+    // Never take its project or delivery instructions from the proposal.
+    let item = turn["dispatch_evidence"].as_str();
+    if item.is_none() && project.is_some_and(|p| !names_project(turn, p)) {
+        return false;
+    }
+    let prompt = turn["prompt"].as_str().unwrap_or_default();
     // A separate reservation, a discussion, or a quote must still be honored.
-    let (outside, quoted) = split_quoted_spans(turn["prompt"].as_str().unwrap_or_default());
+    let (outside, quoted) = split_quoted_spans(prompt);
     let mut clauses = split_clauses(&outside);
     let original = clauses.len();
-    if let Some(index) = clauses.iter().position(|c| publication_limit(c)) {
-        if !context
-            .windows(2)
-            .any(|p| paired(&p[0], &p[1]) || paired(&p[1], &p[0]))
-        {
-            return Some(block);
+    if clauses.iter().any(|c| publication_limit(c)) {
+        if !paired_delivery(&clauses) {
+            return false;
         }
-        clauses.remove(index);
+        // Another team's private delivery limit cannot stop this item's
+        // independent instruction or supply a missing half of its own limit.
+        if let Some(item) = item {
+            let mut context = split_clauses(item);
+            context.extend(
+                turn["dispatch_constraints"]["shared_clauses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_lowercase),
+            );
+            let independent = !context.iter().any(|c| delivery_limit(c))
+                && context.iter().any(|c| directive(c, project));
+            if !independent && !paired_delivery(&context) {
+                return false;
+            }
+        }
+        clauses.retain(|c| !publication_limit(c));
     }
-    clauses.retain(|c| !preserves_call(c));
-    if clauses.len() == original
-        || !quoted.is_empty()
-        || text_holds_run(&outside.to_lowercase())
-        || clauses.iter().any(|c| clause_has_explicit_hold(c))
-        || !clauses
+    if item.is_some() {
+        clauses.retain(|c| !preserves_call(c));
+    }
+    clauses.len() < original
+        && quoted.is_empty()
+        && !text_holds_run(&outside.to_lowercase())
+        && !clauses.iter().any(|c| clause_has_explicit_hold(c))
+        && clauses
             .iter()
             .any(|c| !completion_report(c) && directive(c, None))
-        || classify_utterance(&clauses.join("，")).disposition != TurnDisposition::ActionOrOpen
-    {
-        return Some(block);
-    }
-    None
+        && classify_utterance(&clauses.join("，")).disposition == TurnDisposition::ActionOrOpen
 }
 
 // A request to assess feasibility can itself be imperative. Its embedded
@@ -970,8 +1007,12 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     let (outside, quoted) = split_quoted_spans(raw);
     let lower = outside.to_lowercase();
     let mut requests = split_clauses(&lower);
-    let creating_goal = kind == "goal" && creation.is_some();
-    if creating_goal && turn["dispatch_evidence"].is_string() {
+    let goal_project = creation
+        .filter(|_| kind == "goal")
+        .map(|(project, _)| project);
+    if goal_project.is_some()
+        && (turn["dispatch_evidence"].is_string() || paired_delivery(&requests))
+    {
         requests.retain(|c| !completion_report(c));
     }
     if outside.trim().is_empty()
@@ -982,7 +1023,7 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     }
     let investigation =
         kind == "goal" && investigation::read_only(turn) && investigation::permits_review(raw);
-    if proposal_block(turn, creating_goal).is_some() && !investigation {
+    if proposal_block(turn, goal_project).is_some() && !investigation {
         return false;
     }
     let project = creation
@@ -1140,7 +1181,7 @@ mod tests {
         ] {
             let turn = local(prompt);
             assert_eq!(
-                proposal_block(&turn, true),
+                proposal_block(&turn, Some("app")),
                 Some(TurnDisposition::AmbiguousConsultation),
                 "{prompt}"
             );
@@ -1152,11 +1193,11 @@ mod tests {
             "请让 app 先开会并修复导出。再问一句：昨天的登录问题修好了吗？",
         ] {
             let turn = local(prompt);
-            assert_eq!(proposal_block(&turn, true), None, "{prompt}");
+            assert_eq!(proposal_block(&turn, Some("app")), None, "{prompt}");
             assert!(delegated_plan(&turn, &plan));
         }
         let unclear = local("先开会，然后实现导出。");
-        assert_eq!(proposal_block(&unclear, true), None);
+        assert_eq!(proposal_block(&unclear, Some("app")), None);
         assert!(!delegated_plan(&unclear, &plan));
     }
 

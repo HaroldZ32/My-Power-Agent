@@ -36,6 +36,13 @@ pub(super) fn no_edits(clause: &str) -> bool {
     // A reference to an earlier report is not a restriction on the current goal.
     let request = clause.replace("只读报告", "").replace("只读调查报告", "");
     has_any(&request, &["只读", "read-only", "read only"])
+        || clause
+            .trim_end_matches(['。', '.', '!', '！'])
+            .rsplit_once(['只', '仅'])
+            .is_some_and(|(before, task)| {
+                let task = task.strip_prefix(['在', '做']).unwrap_or(task);
+                !before.ends_with('不') && matches!(task, "本地验证" | "本地测试" | "本地跑测试")
+            })
         || ((has_any(clause, &["代码", "文件", "源码", "code", "files"])
             || contains_target_token(clause, "file"))
             && (has_any(clause, FILE_HOLDS)

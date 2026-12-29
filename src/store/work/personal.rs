@@ -1142,6 +1142,11 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
             turn["order_report"] = reports::validate(db, &turn)?;
             return Ok(turn);
         }
+        // Only the secretary's prompt gets this hint. The stored hold and
+        // the target-specific checks still apply to every tool proposal.
+        if intent::may_propose_local_goal(&turn) {
+            turn["turn_intent"]["may_propose_local_goal"] = json!(true);
+        }
         let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
         if turn["starts"] == 1 {
             turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;
