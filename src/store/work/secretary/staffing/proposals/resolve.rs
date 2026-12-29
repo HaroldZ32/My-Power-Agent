@@ -424,6 +424,17 @@ impl Review<'_> {
 
     fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value, refresh: bool) -> Result<()> {
         let intent: Intent = decode(d["intent"].to_string())?;
+        let needs_leader = b.leader.is_none();
+        // An explicit count covers members only. A list covers the whole
+        // proposed team, including the first person when filling a vacancy.
+        let member_count = intent.count.unwrap_or_else(|| {
+            let leader_slot = usize::from(needs_leader && intent.leader);
+            match &intent.names {
+                Some(names) => names.len().saturating_sub(leader_slot),
+                None if intent.name.is_some() && !intent.create => 1 - leader_slot,
+                None => 1,
+            }
+        });
         let mut request = json!({"kind":"recommend","members":1});
         // Ordinary team additions never settle a request. An explicit link
         // is pinned to one version in this project, including across steps.
@@ -453,7 +464,7 @@ impl Review<'_> {
                     "choose_staffing_need"
                 });
             };
-            if intent.count.unwrap_or(1) > need["remaining"].as_u64().unwrap_or(0) as usize {
+            if member_count > need["remaining"].as_u64().unwrap_or(0) as usize {
                 return invalid("too_many_staffing_additions");
             }
             request = json!({"kind":"recommend","need_id":need["id"]});
@@ -521,13 +532,10 @@ impl Review<'_> {
             if migration_pending(self.tx, &self.p.name)? {
                 return conflict("migration_paused");
             }
-            let needs_leader = b.leader.is_none();
             if needs_leader && !intent.leader {
                 return conflict("missing_leader");
             }
-            let count = intent
-                .count
-                .unwrap_or(1)
+            let count = member_count
                 .checked_add(usize::from(needs_leader))
                 .filter(|n| i64::try_from(*n).is_ok())
                 .ok_or_else(|| Error::Request("invalid_member_count".into()))?;

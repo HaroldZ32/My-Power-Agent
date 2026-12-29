@@ -22,6 +22,9 @@ pub(super) struct Composer {
     pub pending_proposal: Option<Value>,
     pub(super) reviewed_proposal: Option<Value>,
     pub consent: understanding::Consent,
+    pub(super) assistant: assistant::Session,
+    // Ticket metadata only. A panel refresh cannot discard a cancellation.
+    pub(super) assist_active: Vec<agent_channel::admin_client::assistant::Ticket>,
 }
 
 #[derive(Default)]
@@ -34,6 +37,7 @@ pub(super) struct Draft {
     // A request follows this instance's draft, including after a project switch.
     // User text, which may be edited or repeated, is never its receipt key.
     pub(super) receipt_id: Option<Value>,
+    pub(super) assist_ticket: Option<agent_channel::admin_client::assistant::Ticket>,
     pub(super) inquiry: Option<(String, Value)>,
     history: VecDeque<String>,
     recalled: Option<(usize, Editor)>,
@@ -203,6 +207,7 @@ impl App {
         }
         self.composer.menu = None;
         self.composer.draft.expire_mention();
+        self.composer.assistant = assistant::Session::default();
         self.composer.reading = reading::Viewport::default();
         self.clear_dialogue();
         self.nav.reset_conversation();
@@ -373,6 +378,11 @@ impl App {
             add("ask", Op::Talk(Action::ModelChat));
             if !self.project.is_empty() && self.capability("secretary.inquiries.v1") {
                 add("inquiry", Op::Inquiry(false));
+            }
+            if !self.project.is_empty() {
+                add("assist", Op::Assist(assistant::Step::Open));
+                add("assist-receipt", Op::Assist(assistant::Step::Receipt));
+                add("assist-proposals", Op::Assist(assistant::Step::Proposals));
             }
             add("local", Op::Local);
             add("track", Op::Talk(Action::Track));

@@ -25,7 +25,7 @@ pub(super) struct Room {
     pub(super) stream: Option<ProjectEventStream>,
     pub(super) sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
-    reviewed_action: Option<(agent_channel::admin_client::ProjectAction, Value)>,
+    pub(super) reviewed_action: Option<(agent_channel::admin_client::ProjectAction, Value)>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
     review: Option<delivery::Review>,
@@ -417,6 +417,9 @@ impl App {
             }
             req
         };
+        if project.is_some() && has(agent_channel::admin_client::assistant::CAPABILITY) {
+            data["assist_caps"] = caps.clone();
+        }
         if project.is_some() && has(agent_channel::store::action::api::CAPABILITY) {
             data["action_caps"] = caps.clone();
         }

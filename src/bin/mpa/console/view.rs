@@ -1146,6 +1146,7 @@ impl App {
                 } else if matches!(
                     op,
                     Op::SubmitAction
+                        | Op::Assist(_)
                         | Op::ApplyProposal
                         | Op::Coordinate
                         | Op::BriefingApply
