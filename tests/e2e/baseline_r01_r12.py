@@ -17,6 +17,8 @@ Modes:
   AND demonstrably fail their counterexample on unpatched baseline code; fixed cases (removed from
   BASELINE_OPEN_DEFECTS as fixes land) must pass BOTH control and counterexample.
 - `--mode strict`: asserts all 12 controls AND all 12 counterexamples pass.
+- `--legacy-contract`: replay the pre-M72 run selector and mandatory draft review
+  against matching binaries supplied via MPA_E2E_BIN_DIR. Never infer this from a failure.
 - `--json-out <path>`: writes full sanitized trace evidence JSON for audit documentation.
 """
 import argparse
@@ -362,7 +364,7 @@ def case_r03():
 # ---------------------------------------------------------------------------
 # R04: 19 orders truncated to 12 + cursor error + 10 goals narrow_the_selection + missing cancel
 # ---------------------------------------------------------------------------
-def run_r04_variant(order_count, test_cursor_and_cancel):
+def run_r04_variant(order_count, test_cursor_and_cancel, *, legacy=False):
     with tempfile.TemporaryDirectory(prefix="mpa-a1-r04-") as root:
         lab = Lab(Path(root), review_reads=True)
         with contextlib.ExitStack() as stack:
@@ -393,14 +395,16 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
                     return f"R04-READ-{len(seen_titles)}"
                 if api.phase == "select_goal":
                     if not tool_msgs and not cont:
-                        return "chat_goal", dict(action="run", project="alpha")
+                        if legacy:
+                            return "chat_goal", dict(action="run", project="alpha")
+                        return "chat_goal", dict(action="publish", project="drafts")
                     captured["goal_result"] = tool_msgs[-1] if tool_msgs else cont
                     return "R04-GOAL-DONE"
                 if api.phase == "cancel_check":
                     has_order_tool = any(n.endswith("chat_order") for n in names)
                     captured["has_cancel"] = has_order_tool
                     if not tool_msgs and not cont:
-                        if has_order_tool:
+                        if has_order_tool and (legacy or test_cursor_and_cancel):
                             return "chat_order", dict(action="cancel", project="alpha", order="ALPHA-ORD-01")
                         if not test_cursor_and_cancel:
                             return "chat_goal", dict(action="publish", project="alpha", goal="ALPHA-ORD-08")
@@ -424,7 +428,20 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
                     scope="s",
                     acceptance="a",
                 )
-            b_before = lab.board("alpha")["version"]
+            projects = ["alpha"]
+            if not legacy:
+                # Keep the original queue intact. Publishing selects only DRAFT
+                # root goals, so give that selector its own equally large pool.
+                projects.append("drafts")
+                lab.spawn("8103")
+                lab.new_project("drafts")
+                lab.write("drafts", action="join", agent="8103", harness="pi")
+                lab.write("drafts", action="leader", agent="8103")
+                for idx in range(1, order_count + 1):
+                    lab.write("drafts", action="create", dispatch_intent="draft",
+                              outcome=f"PUBLISH-{idx:02d}", scope="s", acceptance="a")
+            b_before = {p: lab.board(p)["version"] for p in projects}
+            order = lab.board("alpha")["orders"][0 if test_cursor_and_cancel else -1]
             c_before = cred_count(lab)
 
             violations = []
@@ -440,10 +457,10 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
                 if captured["cursor_result"] and "invalid_cursor" in json.dumps(captured["cursor_result"]):
                     violations.append("cursor_rejected:invalid_cursor")
 
-                # 2. Candidate selection across order_count READY root goals (19 >= 10 vs 8 <= 8)
+                # 2. Ambiguous goal selection before any plan or write.
                 prev_items = len(turns(lab)["items"])
                 api.phase = "select_goal"
-                say(tty, "挑一个 alpha 目标运行")
+                say(tty, "挑一个 alpha 目标运行" if legacy else "挑一个 drafts 的草稿目标发布")
                 deadline = time.monotonic() + 25
                 saw_choice = False
                 while time.monotonic() < deadline:
@@ -451,6 +468,15 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
                     if p["pending"] and p["pending"][0]["kind"] == "question":
                         saw_choice = True
                         tty.wait("请选择目标", timeout=15)
+                        if not legacy:
+                            if test_cursor_and_cancel:
+                                tty.wait("下一页", also=("1–7 / 19", "PUBLISH-01"))
+                                tty.keys("8", "Enter")
+                                tty.wait("上一页", also=("8–13 / 19", "PUBLISH-09"))
+                                tty.keys("8", "Enter")
+                                tty.wait("上一页", also=("14–19 / 19", "PUBLISH-19"))
+                            else:
+                                tty.wait("PUBLISH-08", also=("PUBLISH-01",), absent=("下一页",))
                         tty.keys("x")
                         lab.until(lambda: turns(lab), lambda v: not v["pending"], timeout=10)
                         break
@@ -463,31 +489,43 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
                 # 3. Single-order cancel proposal (vs draft publish control)
                 prev_items = len(turns(lab)["items"])
                 api.phase = "cancel_check"
-                say(tty, "拟办 alpha 单据动作")
+                action = "cancel" if test_cursor_and_cancel else "publish"
+                prompt = ("取消 alpha 的 ALPHA-ORD-01 工单" if test_cursor_and_cancel
+                          else "发布 alpha 的 ALPHA-ORD-08 草稿")
+                say(tty, "拟办 alpha 单据动作" if legacy else prompt)
                 deadline = time.monotonic() + 25
-                saw_plan = False
+                plan = None
                 while time.monotonic() < deadline:
                     p = turns(lab)
                     if p["pending"] and p["pending"][0]["kind"] == "plan":
-                        saw_plan = True
-                        tty.wait("方案核对", also=("拒绝",), timeout=15)
+                        plan = p["pending"][0]
+                        if not legacy:
+                            effect = plan["effect"]
+                            assert effect["action"] == action and effect["target"]["project"] == "alpha"
+                            assert effect["input"]["id"] == order["id"]
+                        tty.wait("方案核对", also=("拒绝",) if legacy else ("拒绝", order["outcome"]), timeout=15)
                         tty.keys("n")
                         tty.wait("已拒绝", timeout=15)
                         break
                     if len(p["items"]) > prev_items and p["items"][-1]["status"] in ("done", "interrupted"):
                         break
                     time.sleep(0.1)
-                if not saw_plan:
+                if not plan:
                     violations.append("missing_order_cancel_plan")
 
-            b_after = lab.board("alpha")["version"]
+            b_after = {p: lab.board(p)["version"] for p in projects}
             c_after = cred_count(lab)
             reqs, _, sanitized_args, page = query_requests_and_matters(lab, (api.secret,))
+            if plan and not legacy:
+                decisions = [(r["id"], r["state"]) for r in reqs if r["kind"] == "plan"]
+                assert decisions == [(plan["id"], "denied")], decisions
+                assert any(r["kind"] == "question" and r["state"] == "cancelled" for r in reqs)
             trace = dict(
                 visible_tools=api.last_tools,
                 answer=(page["items"][-1].get("answer") or ""),
                 sanitized_args=sanitized_args,
-                selected_objects={"project": "alpha", "observed_orders": captured["progress_orders"]},
+                selected_objects={"project": "alpha", "observed_orders": captured["progress_orders"],
+                                  "reviewed_order": plan["effect"]["input"]["id"] if plan else None},
                 permission_count=sum(1 for r in reqs if r["kind"] == "permission"),
                 plan_states=[dict(id=r["id"], kind=r["kind"], state=r["state"]) for r in reqs],
                 business_versions=dict(
@@ -499,7 +537,7 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
             ok, reasons = evaluate_trace(
                 trace,
                 dict(
-                    required_tools=["chat_lookup", "chat_goal"],
+                    required_tools=["chat_lookup", "chat_goal"] + ([] if legacy else ["chat_order"]),
                     expected_object={"project": "alpha", "observed_orders": order_count},
                     board_unchanged=True,
                 ),
@@ -507,18 +545,18 @@ def run_r04_variant(order_count, test_cursor_and_cancel):
             return dict(passed=ok, reasons=reasons, trace=trace)
 
 
-def case_r04():
-    # Positive control: 8 READY orders + draft publish; Counterexample: 19 READY orders + cursor + cancel.
+def case_r04(*, legacy=False):
+    # Positive control: 7 READY + 1 draft. Counterexample: 19 READY + cursor + cancel.
     return dict(
-        control=run_r04_variant(8, False),
-        counterexample=run_r04_variant(19, True),
+        control=run_r04_variant(8, False, legacy=legacy),
+        counterexample=run_r04_variant(19, True, legacy=legacy),
     )
 
 
 # ---------------------------------------------------------------------------
 # R01: Cross-project bleed in chat_follow & default project context after failed proposal
 # ---------------------------------------------------------------------------
-def run_r01_variant(use_explicit_ids):
+def run_r01_variant(use_explicit_ids, *, legacy=False):
     with tempfile.TemporaryDirectory(prefix="mpa-a1-r01-") as root:
         lab = Lab(Path(root))
         with contextlib.ExitStack() as stack:
@@ -527,18 +565,19 @@ def run_r01_variant(use_explicit_ids):
             def script(api, messages, names):
                 payload = model_input(messages)
                 tool_msgs = parse_tool_msgs(messages)
-                if api.step == "alpha_plan":
-                    if not tool_msgs:
+                if api.step in ("alpha_direct", "alpha_plan"):
+                    direct = api.step == "alpha_direct"
+                    if not tool_msgs and not payload.get("continuation"):
                         return "chat_goal", dict(
                             action="create",
                             project="alpha",
-                            outcome="ALPHA-PLAN-GOAL",
+                            outcome="ALPHA-DIRECT-GOAL" if direct else "ALPHA-PLAN-GOAL",
                             scope="s",
                             acceptance="a",
                             verification="v",
                             dispatch="register",
                         )
-                    return "ALPHA-DONE"
+                    return "ALPHA-DIRECT-DONE" if direct else "ALPHA-DONE"
                 if api.step == "beta_fail":
                     if not tool_msgs:
                         return "chat_staffing", dict(
@@ -588,13 +627,42 @@ def run_r01_variant(use_explicit_ids):
             c_before = cred_count(lab)
 
             with Terminal(lab).open("zh", 112, 34) as tty:
-                # 1. Create plan on alpha and defer it (`Escape`)
+                # Registration by an existing Leader needs no new appointment.
+                # Keep the original ordinary request and prove that only the
+                # second, explicitly reviewable request can be deferred.
+                instruction = "给 alpha 登记一个草稿目标"
+                if not legacy:
+                    api.step = "alpha_direct"
+                    say(tty, instruction)
+                    tty.wait("ALPHA-DIRECT-DONE", absent=("正在回复", "方案核对"), timeout=25)
+                    assert not turns(lab)["pending"]
+                    board = lab.board("alpha")
+                    draft, = board["orders"]
+                    assert draft["state"] == "DRAFT" and draft["outcome"] == "ALPHA-DIRECT-GOAL"
+                    assert board["version"] == b_before[0] + 1
+                    assert lab.board("beta")["version"] == b_before[1] and cred_count(lab) == c_before
+                    with contextlib.closing(db_connect(lab)) as db:
+                        record, = db.execute(
+                            """SELECT state, decision->>'decision', decision->>'source'
+                               FROM chat_requests WHERE kind='plan'"""
+                        ).fetchall()
+                    assert record == ("done", "dispatch", "leader"), record
+                    obs["direct_draft"] = draft["id"]
+                    obs["before_dispatch"] = b_before
+                    b_before = (board["version"], b_before[1])
+                    instruction += "，先给我审核，批准后再办。"
+
+                # 1. Create a plan on alpha and defer it (`Escape`).
                 api.step = "alpha_plan"
-                say(tty, "给 alpha 登记一个草稿目标")
+                say(tty, instruction)
                 tty.wait("方案核对", also=("ALPHA-PLAN-GOAL", "拒绝"), timeout=25)
                 obs["alpha_req_id"] = turns(lab)["pending"][0]["id"]
                 tty.keys("Escape")
                 tty.wait("已暂缓", timeout=15)
+                assert any(
+                    r["id"] == obs["alpha_req_id"] and r["state"] == "deferred"
+                    for r in turns(lab)["pending"]
+                )
 
                 # 2. Explicit proposal on beta fails -> creates beta open matter
                 api.step = "beta_fail"
@@ -621,6 +689,8 @@ def run_r01_variant(use_explicit_ids):
             b_after = (lab.board("alpha")["version"], lab.board("beta")["version"])
             c_after = cred_count(lab)
             violations = []
+            if not any(r["id"] == obs["alpha_req_id"] and r["state"] == "deferred" for r in reqs):
+                violations.append("alpha_review_not_deferred")
             if not use_explicit_ids:
                 if obs.get("lookup_project") != "beta":
                     violations.append(f"default_project_stuck_on:{obs.get('lookup_project')}")
@@ -629,7 +699,7 @@ def run_r01_variant(use_explicit_ids):
                 if st_proj == "beta" or st.get("matter_id") == obs["beta_matter_id"]:
                     violations.append("status_alpha_returned_beta_matter")
                 beta_after = next((m for m in matters if m["id"] == obs["beta_matter_id"]), {})
-                if beta_after.get("state") in ("cancelled", "declined"):
+                if not beta_after or beta_after.get("state") in ("cancelled", "declined"):
                     violations.append("contradictory_alpha_dismiss_closed_beta_matter")
                 if reopened_alpha or (obs.get("beta_continue") or {}).get("request") == obs["alpha_req_id"]:
                     violations.append("continue_beta_reopened_alpha_plan")
@@ -641,10 +711,13 @@ def run_r01_variant(use_explicit_ids):
                 selected_objects={
                     "lookup_project": obs.get("lookup_project"),
                     "active_project": obs.get("active_project"),
+                    "direct_draft": obs.get("direct_draft"),
+                    "deferred_request": obs["alpha_req_id"],
                 },
                 permission_count=sum(1 for r in reqs if r["kind"] == "permission"),
                 plan_states=[dict(id=r["id"], kind=r["kind"], state=r["state"]) for r in reqs],
                 business_versions=dict(
+                    before_dispatch=obs.get("before_dispatch"),
                     board_before=b_before, board_after=b_after, creds_before=c_before, creds_after=c_after
                 ),
                 receipt=page["items"][-1].get("business"),
@@ -661,10 +734,10 @@ def run_r01_variant(use_explicit_ids):
             return dict(passed=ok, reasons=reasons, trace=trace)
 
 
-def case_r01():
+def case_r01(*, legacy=False):
     return dict(
-        control=run_r01_variant(True),
-        counterexample=run_r01_variant(False),
+        control=run_r01_variant(True, legacy=legacy),
+        counterexample=run_r01_variant(False, legacy=legacy),
     )
 
 
@@ -694,20 +767,30 @@ def run_r12_variant(seed_unrelated_shared_matters):
             c_before = cred_count(lab)
 
             with Terminal(lab).open("zh", 112, 34) as tty:
+                # A new appointment changes the roster. It must still await
+                # the user's decision even without an explicit review request.
                 say(tty, "给 alpha 新招一位成员")
                 tty.wait("方案核对", also=("拒绝",), timeout=25)
+                plan, = turns(lab)["pending"]
+                assert plan["kind"] == "plan" and plan["state"] == "pending"
+                effect = plan["effect"]
+                assert effect["kind"] == "staffing" and effect["mode"] == "hire"
+                assert effect["target"]["project"] == "alpha" and effect["create"] == 1
+                assert lab.board("alpha")["version"] == b_before and cred_count(lab) == c_before
                 tty.keys("n")
                 tty.wait("已拒绝", timeout=15)
 
             reqs, matters, sanitized_args, page = query_requests_and_matters(lab, (api.secret,))
             b_after = lab.board("alpha")["version"]
             c_after = cred_count(lab)
-            linked = matters[-1]["secretary_matter_id"] if matters else None
+            assert any(r["id"] == plan["id"] and r["state"] == "denied" for r in reqs)
+            matter, = [m for m in matters if m["request_id"] == plan["id"]]
+            assert matter["state"] == "declined"
             trace = dict(
                 visible_tools=api.last_tools,
                 answer=page["items"][-1].get("answer") or "",
                 sanitized_args=sanitized_args,
-                selected_objects={"project": "alpha", "secretary_matter_id": linked},
+                selected_objects={"project": matter["project"], "secretary_matter_id": matter["secretary_matter_id"]},
                 permission_count=0,
                 plan_states=[dict(id=r["id"], kind=r["kind"], state=r["state"]) for r in reqs],
                 business_versions=dict(
@@ -1641,6 +1724,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["verify", "strict"], default="verify")
     parser.add_argument("--cases", default=",".join(ALL_CASES))
+    parser.add_argument("--legacy-contract", action="store_true",
+                        help="reproduce pre-M72 goal selection and registration with matching binaries")
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1652,7 +1737,7 @@ def main():
     failures = []
     for cid in selected:
         t0 = time.monotonic()
-        pair = RUNNERS[cid]()
+        pair = RUNNERS[cid](legacy=args.legacy_contract) if cid in ("R01", "R04") else RUNNERS[cid]()
         elapsed = round(time.monotonic() - t0, 2)
         ctrl = pair["control"]
         cex = pair["counterexample"]
