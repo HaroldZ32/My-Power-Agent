@@ -64,6 +64,12 @@ pub(super) fn order_update(o: &Value, summarized: bool) -> String {
         o["revision"]
     );
     if o["status"] != "current" {
+        if o["status"] == "accepted" && o["kind"] == "root_submitted" {
+            line.push_str(tr(
+                " · See /tasks for the record",
+                " · 在 /tasks 查看工单记录",
+            ));
+        }
         return line;
     }
     if let Some(target) = o["target"].as_str().filter(|id| *id != o["order_id"]) {
@@ -862,6 +868,13 @@ fn only_a_completed_submission_summary_can_replace_inline_evidence() {
     let summary = order_update(&receipt, true);
     assert!(summary.contains("WO-1 v4") && summary.contains("Check the README"));
     assert!(!summary.contains("tests passed"));
+
+    let mut accepted = receipt;
+    accepted["status"] = json!("accepted");
+    let archived = order_update(&accepted, false);
+    assert!(archived.contains("WO-1 v4") && archived.contains("/tasks"));
+    assert!(!archived.contains("tests passed") && !archived.contains("Check the README"));
+    assert!(!archived.contains(tr("Submitted · awaiting acceptance", "已提交 · 待验收")));
 }
 
 #[test]
