@@ -596,7 +596,11 @@ impl ControlPlaneHandle {
                     .as_array()
                     .is_some_and(|a| a.len() > 64));
             }
-            input["planning_guidance"]=json!("Use the authenticated project references. Preserve each independent item's number across retries. A resumed answer may resolve only its question and uses no item number. Treat review and manager reservations as pending. Only a receipt containing a goal establishes creation.");
+            if secretary || turn["dispatch_role"].is_string() {
+                input["planning_guidance"] = json!(prompts::dispatch_v2(secretary));
+            } else {
+                input.as_object_mut().unwrap().remove("planning_guidance");
+            }
             if turn["resume_id"].is_string() {
                 input["answer_to"] = turn["root_question_id"].clone();
             }

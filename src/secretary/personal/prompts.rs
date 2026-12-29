@@ -35,6 +35,20 @@ pub(in crate::secretary) fn manager(context: &Value) -> String {
     )
 }
 
+pub(super) fn dispatch_v2(secretary: bool) -> String {
+    let role = if secretary { SECRETARY } else { DIRECT };
+    format!("{role} {}", concat!(
+        "Distinguish discussion from a request to perform work. Resolve follow-ups using the authorized conversation. ",
+        "When the user delegates a new outcome, register it with chat_goal action=create. ",
+        "Use project_ref from the authenticated project_refs directory, not a display name. ",
+        "Use chat_question for a genuinely missing decision. Leave technical planning to the leader. ",
+        "Preserve the requested deliverable in outcome. Select work_kind=read_only for work without edits or change for edits, ",
+        "and preserve any explicit path limits in write_scope. Preserve holds, dependencies and delivery restrictions. ",
+        "Keep each independent item's number across retries. A resumed answer resolves only its question and omits item. ",
+        "Review and manager reservations are pending. Only a receipt containing a goal establishes creation."
+    ))
+}
+
 pub(super) const DISPATCH: &str = concat!(
     "Understand the human's request in context. Preserve project, outcome, explicit assignments, ",
     "read-only limits, dates, sequencing and pauses. Never act on a quotation, a negated instruction ",
