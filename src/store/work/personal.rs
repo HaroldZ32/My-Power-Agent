@@ -252,15 +252,36 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
     Ok(view)
 }
 
-// A source path stays on the local side of the provider boundary. A model
-// can refer to the attachment, never supply a path in its place.
-fn prompt_text(raw: &str) -> Result<String> {
-    local_sources(raw).map(|r| r.0)
+// Local attachments belong to a human composer or an explicit human edit.
+// Tools can only use their indices. Chat text never supplies a file reference.
+fn selected_sources(input: &Value) -> Result<Vec<String>> {
+    let Some(sources) = input.get("local_sources") else {
+        return Ok(Vec::new());
+    };
+    let sources = sources
+        .as_array()
+        .filter(|a| (1..=32).contains(&a.len()))
+        .ok_or_else(|| Error::Request("invalid_local_sources".into()))?;
+    sources
+        .iter()
+        .map(|v| {
+            let path = v
+                .as_str()
+                .ok_or_else(|| Error::Request("invalid_local_source".into()))?;
+            if !(Path::new(path).is_absolute() || path.starts_with("~/"))
+                || path.len() > 4096
+                || path.chars().any(char::is_control)
+            {
+                return invalid("absolute_source_required");
+            }
+            Ok(path.to_owned())
+        })
+        .collect()
 }
 
-// Only the placeholder string is model input. Source selection is re-derived from
-// the immutable user message at review time. Never accept a path from a tool.
-fn local_sources(raw: &str) -> Result<(String, Vec<String>)> {
+// Redact external projections, e.g. legacy report text or a resident error.
+// This is never used to choose attachments or process the user's message.
+fn prompt_text(raw: &str) -> Result<String> {
     let lower = raw.to_ascii_lowercase();
     if [
         "-----begin private key",
@@ -283,9 +304,8 @@ fn local_sources(raw: &str) -> Result<(String, Vec<String>)> {
     // as one private source, including any spaces or punctuation.
     let stripped = raw.trim();
     if (stripped.starts_with('/') || stripped.starts_with("~/")) && !stripped.contains('\n') {
-        return Ok(("[local source]".to_string(), vec![stripped.to_owned()]));
+        return Ok("[local source]".to_string());
     }
-    let mut paths = Vec::new();
     let mut prompt = String::new();
     let mut start = 0;
     for (i, c) in raw.char_indices() {
@@ -326,12 +346,11 @@ fn local_sources(raw: &str) -> Result<(String, Vec<String>)> {
             continue; // A standalone slash can separate alternatives or mark division.
         }
         prompt.push_str(&raw[start..path_start]);
-        paths.push(raw[path_start..end].to_owned());
         prompt.push_str("[local source]");
         start = end;
     }
     prompt.push_str(&raw[start..]);
-    Ok((prompt, paths))
+    Ok(prompt)
 }
 
 fn begin(db: &Connection, req: &Value) -> Result<Value> {
@@ -351,6 +370,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
             "text",
             "fingerprint",
             "dispatch_protocol",
+            "local_sources",
         ],
     )?;
     if req.get("dispatch_protocol").is_some_and(|v| v != 2) {
@@ -376,6 +396,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
             || reply["result_event"].is_number()
             || reply["dispatch_protocol"] != req["dispatch_protocol"]
             || reply["text"] != req["text"]
+            || reply.get("local_sources") != req.get("local_sources")
             || reply["to"] != json!(current.address)
         {
             return conflict("request_id_conflict");
@@ -385,7 +406,8 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     }
     let contact = peer(db, req)?;
     let text = field(req, "text")?;
-    let prompt = prompt_text(text)?;
+    let prompt = text.to_owned();
+    let sources = selected_sources(req)?;
     let (selected, seat) = profile::selected(db, &contact.address)?;
     if !profile::fingerprint_matches(&selected, &seat, field(req, "fingerprint")?) {
         return conflict("personal_model_changed");
@@ -411,6 +433,12 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "prompt": prompt,
         "turn_intent": turn_intent,
     });
+    if !sources.is_empty() {
+        if selected["origin"] != "secretary" {
+            return invalid("local_sources_not_supported");
+        }
+        body["local_sources"] = json!(sources);
+    }
     let time = now_ms();
     if manager {
         body["manager_epoch"] = office["epoch"].clone();
@@ -507,422 +535,28 @@ fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resul
     .map_err(Into::into)
 }
 
-fn find_non_overlapping(
-    haystack: &str,
-    needle: &str,
-    claimed: &[(usize, usize)],
-    word_boundary: bool,
-) -> Option<(usize, usize)> {
-    if needle.is_empty() {
-        return None;
-    }
-    let starts_alnum = needle
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let ends_alnum = needle
-        .chars()
-        .last()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    let mut start = 0;
-    while start < haystack.len() {
-        let rel = haystack[start..].find(needle)?;
-        let abs_start = start + rel;
-        let abs_end = abs_start + needle.len();
-        let overlaps = claimed.iter().any(|&(s, e)| abs_start < e && abs_end > s);
-        let boundary_ok = !word_boundary
-            || ((!starts_alnum
-                || haystack[..abs_start]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric()))
-                && (!ends_alnum
-                    || haystack[abs_end..]
-                        .chars()
-                        .next()
-                        .is_none_or(|c| !c.is_ascii_alphanumeric())));
-        if !overlaps && boundary_ok {
-            return Some((abs_start, abs_end));
-        }
-        start = abs_start
-            + haystack[abs_start..]
-                .chars()
-                .next()
-                .map_or(1, char::len_utf8);
-    }
-    None
-}
-
-pub(super) fn parse_display_ordinal(raw: &str) -> Option<usize> {
-    let mut s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix('@') {
-        return rest
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| (1..=64).contains(&n));
-    }
-    let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("ordinal:") {
-        return rest
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| (1..=64).contains(&n));
-    }
-    match lower
-        .trim_start_matches("the ")
-        .trim_end_matches(" one")
-        .trim_end_matches(" person")
-        .trim_end_matches(" work order")
-        .trim_end_matches(" order")
-        .trim_end_matches(" task")
-        .trim_end_matches(" item")
-    {
-        "first" | "1st" => return Some(1),
-        "second" | "2nd" => return Some(2),
-        "third" | "3rd" => return Some(3),
-        "fourth" | "4th" => return Some(4),
-        "fifth" | "5th" => return Some(5),
-        "sixth" | "6th" => return Some(6),
-        "seventh" | "7th" => return Some(7),
-        "eighth" | "8th" => return Some(8),
-        "ninth" | "9th" => return Some(9),
-        "tenth" | "10th" => return Some(10),
-        _ => {}
-    }
-    for prefix in ["前面", "刚才", "上面", "上次", "其中", "里面", "里头", "里"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim();
-        }
-    }
-    let rest = s.strip_prefix('第')?;
-    let num_part = [
-        "张工单",
-        "张单",
-        "个人",
-        "张",
-        "单",
-        "条",
-        "项",
-        "个",
-        "位",
-        "名",
-        "人",
-    ]
-    .into_iter()
-    .find_map(|suf| rest.strip_suffix(suf))?;
-    if let Ok(n) = num_part.parse::<usize>() {
-        return (1..=64).contains(&n).then_some(n);
-    }
-    let zh = match num_part {
-        "一" => 1,
-        "二" | "两" => 2,
-        "三" => 3,
-        "四" => 4,
-        "五" => 5,
-        "六" => 6,
-        "七" => 7,
-        "八" => 8,
-        "九" => 9,
-        "十" => 10,
-        "十一" => 11,
-        "十二" => 12,
-        "十三" => 13,
-        "十四" => 14,
-        "十五" => 15,
-        "十六" => 16,
-        "十七" => 17,
-        "十八" => 18,
-        "十九" => 19,
-        "二十" => 20,
-        _ => return None,
-    };
-    Some(zh)
-}
-
-fn mask_cited_quotes(folded: &str) -> String {
-    const CITE_VERBS: &[&str] = &[
-        "问",
-        "说",
-        "提到",
-        "转述",
-        "引用",
-        "原话",
-        "asked",
-        "said",
-        "quoted",
-        "wrote",
-        "mentioned",
-    ];
-    let chars: Vec<(usize, char)> = folded.char_indices().collect();
-    let mut out = String::with_capacity(folded.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        let (byte_pos, ch) = chars[i];
-        let closer = match ch {
-            '「' => Some('」'),
-            '『' => Some('』'),
-            '“' => Some('”'),
-            '‘' => Some('’'),
-            '"' => Some('"'),
-            _ => None,
-        };
-        if let Some(end_ch) = closer {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&(_, c)| c == end_ch) {
-                let prefix_window: String = folded[..byte_pos]
-                    .chars()
-                    .rev()
-                    .take(14)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                let trimmed_prefix = prefix_window.trim_end_matches(|c: char| {
-                    c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，')
-                });
-                let is_citation = CITE_VERBS.iter().any(|v| trimmed_prefix.ends_with(v));
-                if is_citation {
-                    out.push(ch);
-                    for _ in 0..rel_end {
-                        out.push('\u{FFFD}');
-                    }
-                    out.push(end_ch);
-                    i += rel_end + 2;
-                    continue;
+// Keep the bounded verified records in platform order. A generated reply
+// cannot introduce, remove, reorder, or choose a directory reference.
+fn person_references(observed: &[Value]) -> Vec<Value> {
+    observed
+        .iter()
+        .map(|entry| {
+            let mut clean = entry.clone();
+            if let Some(name) = clean.as_object_mut().and_then(|v| v.remove("name")) {
+                if let Some(raw) = name.as_str().filter(|s| !s.is_empty()) {
+                    clean["name_digest"] = json!(sha256_hex(&people::fold(raw)));
                 }
             }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
-fn candidate_person_names(entry: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(n) = entry["name"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let f = people::fold(n);
-        if !f.is_empty() {
-            out.push(f);
-        }
-    }
-    for alias in entry["aliases"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        let f = people::fold(alias.trim());
-        if !f.is_empty() && !out.contains(&f) {
-            out.push(f);
-        }
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    out
-}
-
-fn is_id_name_sep(c: char) -> bool {
-    c.is_whitespace()
-        || matches!(
-            c,
-            '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '·' | '-' | ':' | '：' | '/'
-        )
-}
-
-fn claim_adjacent_name(
-    searchable: &str,
-    id_s: usize,
-    id_e: usize,
-    names: &[String],
-    claimed: &mut Vec<(usize, usize)>,
-) -> usize {
-    let before_trimmed = searchable[..id_s].trim_end_matches(is_id_name_sep);
-    let before_end = before_trimmed.len();
-    for name in names {
-        if before_trimmed.ends_with(name.as_str()) {
-            let name_s = before_end - name.len();
-            let starts_alnum = name
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-            let boundary_ok = !starts_alnum
-                || searchable[..name_s]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric());
-            let overlaps = claimed.iter().any(|&(s, e)| name_s < e && before_end > s);
-            if boundary_ok && !overlaps {
-                claimed.push((name_s, id_s));
-                return name_s;
-            }
-        }
-    }
-    let after_slice = &searchable[id_e..];
-    let after_trimmed = after_slice.trim_start_matches(is_id_name_sep);
-    let after_start = searchable.len() - after_trimmed.len();
-    for name in names {
-        if after_trimmed.starts_with(name.as_str()) {
-            let name_e = after_start + name.len();
-            let ends_alnum = name
-                .chars()
-                .last()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-            let boundary_ok = !ends_alnum
-                || searchable[name_e..]
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric());
-            let overlaps = claimed.iter().any(|&(s, e)| id_e < e && name_e > s);
-            if boundary_ok && !overlaps {
-                claimed.push((id_e, name_e));
-                return id_s;
-            }
-        }
-    }
-    id_s
-}
-
-fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
-    let per_person_names: Vec<Vec<String>> = observed.iter().map(candidate_person_names).collect();
-    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for names in &per_person_names {
-        for n in names {
-            *name_counts.entry(n.clone()).or_default() += 1;
-        }
-    }
-    let searchable = mask_cited_quotes(&people::fold(answer));
-    let mut offsets: Vec<Option<usize>> = vec![None; observed.len()];
-    let mut matched_by_id: Vec<bool> = vec![false; observed.len()];
-    let mut ambiguous_flags: Vec<bool> = vec![false; observed.len()];
-    let mut claimed: Vec<(usize, usize)> = Vec::new();
-
-    // Pass 1: exact #id (or immutable identity) mentions, longest first, simultaneously
-    // claiming adjacent display-name spans ("小王子 #990003" or "Alex #8386").
-    let mut id_order: Vec<usize> = (0..observed.len()).collect();
-    id_order.sort_by(|&a, &b| {
-        let la = observed[a]["id"].as_str().map_or(0, str::len);
-        let lb = observed[b]["id"].as_str().map_or(0, str::len);
-        lb.cmp(&la).then(a.cmp(&b))
-    });
-    for idx in id_order {
-        let id = observed[idx]["id"].as_str().unwrap_or_default();
-        if !id.is_empty() {
-            let id_tag = people::fold(&format!("#{id}"));
-            while let Some((s, e)) = find_non_overlapping(&searchable, &id_tag, &claimed, true) {
-                claimed.push((s, e));
-                let earliest =
-                    claim_adjacent_name(&searchable, s, e, &per_person_names[idx], &mut claimed);
-                matched_by_id[idx] = true;
-                offsets[idx] = Some(offsets[idx].map_or(earliest, |old| old.min(earliest)));
-            }
-        }
-        let ident = observed[idx]["identity"].as_str().unwrap_or_default();
-        if !ident.is_empty() {
-            let ident_tag = people::fold(ident);
-            while let Some((s, e)) = find_non_overlapping(&searchable, &ident_tag, &claimed, true) {
-                claimed.push((s, e));
-                let earliest =
-                    claim_adjacent_name(&searchable, s, e, &per_person_names[idx], &mut claimed);
-                matched_by_id[idx] = true;
-                offsets[idx] = Some(offsets[idx].map_or(earliest, |old| old.min(earliest)));
-            }
-        }
-    }
-
-    // Pass 2: folded names & aliases across ALL observed people (including those already
-    // matched by #id when non-homonym, so prefixes like "小王" can never match inside any
-    // occurrence of "小王子").
-    let mut name_order: Vec<(usize, String)> = Vec::new();
-    for (idx, names) in per_person_names.iter().enumerate() {
-        for n in names {
-            name_order.push((idx, n.clone()));
-        }
-    }
-    name_order.sort_by(|(ia, na), (ib, nb)| nb.len().cmp(&na.len()).then(ia.cmp(ib)));
-    let mut shared_homonym_pos: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, folded) in name_order {
-        let homonym = name_counts.get(&folded).copied().unwrap_or(0) > 1;
-        if matched_by_id[idx] {
-            if !homonym {
-                while let Some((s, e)) = find_non_overlapping(&searchable, &folded, &claimed, true)
-                {
-                    claimed.push((s, e));
-                    offsets[idx] = Some(offsets[idx].map_or(s, |old| old.min(s)));
-                }
-            }
-            continue;
-        }
-        if !homonym {
-            while let Some((s, e)) = find_non_overlapping(&searchable, &folded, &claimed, true) {
-                claimed.push((s, e));
-                offsets[idx] = Some(offsets[idx].map_or(s, |old| old.min(s)));
-            }
-        } else if let Some((s, e)) = find_non_overlapping(&searchable, &folded, &claimed, true) {
-            claimed.push((s, e));
-            shared_homonym_pos.entry(folded).or_insert(s);
-            offsets[idx] = Some(offsets[idx].map_or(s, |old| old.min(s)));
-            ambiguous_flags[idx] = true;
-        } else if offsets[idx].is_none() {
-            if let Some(&pos) = shared_homonym_pos.get(&folded) {
-                offsets[idx] = Some(pos);
-                ambiguous_flags[idx] = true;
-            }
-        }
-    }
-
-    let mut ranked: Vec<(bool, usize, usize, Value)> = Vec::new();
-    for (idx, entry) in observed.iter().enumerate() {
-        let offset = offsets[idx];
-        let ambiguous = ambiguous_flags[idx];
-        let mentioned = offset.is_some();
-        let raw_name = entry["name"].as_str().unwrap_or_default().trim();
-        let mut clean = json!({
-            "id": entry["id"],
-            "identity": entry["identity"],
-            "role": entry["role"],
-            "view": entry["view"],
-            "call_id": entry["call_id"],
-            "mentioned": mentioned,
-        });
-        if !raw_name.is_empty() {
-            clean["name_digest"] = json!(sha256_hex(&people::fold(raw_name)));
-        }
-        if entry["profile_revision"].is_number() {
-            clean["profile_revision"] = entry["profile_revision"].clone();
-        }
-        if entry["project"].is_string() {
-            clean["project"] = entry["project"].clone();
-            clean["instance"] = entry["instance"].clone();
-        }
-        if ambiguous {
-            clean["ambiguous_order"] = json!(true);
-        }
-        ranked.push((!mentioned, offset.unwrap_or(usize::MAX), idx, clean));
-    }
-    ranked.sort_by_key(|(unmentioned, offset, idx, _)| (*unmentioned, *offset, *idx));
-    let mut shown_ordinal = 0usize;
-    ranked
-        .into_iter()
-        .map(|(unmentioned, _, _, mut item)| {
-            if unmentioned {
-                item["ordinal"] = Value::Null;
-            } else {
-                shown_ordinal += 1;
-                item["ordinal"] = json!(shown_ordinal);
-            }
-            item
+            clean
         })
         .collect()
 }
 
-fn inspect_person_reference_drift(db: &Connection, p: &Value) -> Result<(Value, Option<Value>)> {
+fn inspect_person_reference_drift(
+    db: &Connection,
+    turn: &Value,
+    p: &Value,
+) -> Result<(Value, Option<Value>)> {
     let saved_id = p["id"].as_str().unwrap_or_default();
     let saved_identity = p["identity"].as_str().unwrap_or_default();
     let saved_digest = p["name_digest"].as_str();
@@ -983,17 +617,46 @@ fn inspect_person_reference_drift(db: &Connection, p: &Value) -> Result<(Value, 
         }
     }
     let mut clean = p.clone();
+    if p["assignee_ref"].is_string()
+        && !turn["project_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|project| {
+                project["project_ref"] == p["instance"]
+                    && project["project"] == p["project"]
+                    && project["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|c| {
+                            c["agent"] == p["id"]
+                                && c["identity"] == p["identity"]
+                                && c["assignee_ref"] == p["assignee_ref"]
+                        })
+            })
+    {
+        appointment_changed = true;
+        clean.as_object_mut().unwrap().remove("assignee_ref");
+    }
     let digest_entry = saved_digest.map(|d| {
         json!({
             "id": p["id"],
             "identity": p["identity"],
-            "ordinal": p["ordinal"],
             "name_digest": d,
         })
     });
     if let Some(obj) = clean.as_object_mut() {
         obj.remove("name_digest");
-        obj.remove("profile_revision");
+        // Pre-upgrade rows may contain positions derived from reply prose.
+        for key in [
+            "profile_revision",
+            "mentioned",
+            "ambiguous_order",
+            "ordinal",
+        ] {
+            obj.remove(key);
+        }
         if renamed {
             obj.insert("renamed".into(), json!(true));
         }
@@ -1010,7 +673,29 @@ fn inspect_person_reference_drift(db: &Connection, p: &Value) -> Result<(Value, 
     Ok((clean, digest_entry))
 }
 
-fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value, Vec<Value>)> {
+fn same_context(previous: &Value, turn: &Value) -> bool {
+    if previous["model"]["fingerprint"] != turn["model"]["fingerprint"]
+        || previous["session"] != turn["session"]
+        || previous["manager_epoch"] != turn["manager_epoch"]
+        || previous["leader_appointment"] != turn["leader_appointment"]
+        || previous["dispatch_role"] != turn["dispatch_role"]
+    {
+        return false;
+    }
+    if previous["to"] == turn["to"] {
+        return true;
+    }
+    // The address term includes the work board version. An unrelated
+    // order edit invalidates that delivery address, not the leader's
+    // appointment. Revalidate the actual reads independently below.
+    turn["to"]["role"] == "leader"
+        && !turn["leader_appointment"].is_null()
+        && ["identity", "id", "role", "project", "instance"]
+            .iter()
+            .all(|k| previous["to"][*k] == turn["to"][*k])
+}
+
+fn authorized_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value, Vec<Value>)> {
     let mut stmt = db.prepare(
         "SELECT request_id,status,body FROM personal_turns
          WHERE identity=? AND seq<? AND status IN ('done','interrupted')
@@ -1024,6 +709,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
     let session = field(turn, "session")?;
     let mut history = Vec::new();
     let mut bytes = 0usize;
+    let direct = turn["model"]["origin"] != "secretary";
     let mut recent_people: Option<Value> = None;
     let mut name_digests: Vec<Value> = Vec::new();
     while let Some(r) = rows.next()? {
@@ -1033,9 +719,7 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
         let prev_key: String = r.get(0)?;
         let status: String = r.get(1)?;
         let body = stored_json(r.get(2)?)?;
-        if body["model"]["fingerprint"] != turn["model"]["fingerprint"]
-            || body["session"] != turn["session"]
-        {
+        if !same_context(&body, turn) {
             break;
         }
         let calls = call_stmt
@@ -1072,21 +756,31 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                 || body["review_required"] == true
                 || (body["restricted"] == true
                     && (calls.is_empty()
-                        || body["calls"].as_array().map_or(0, Vec::len) > calls.len()));
+                        // A permission decision appends another event for
+                        // the same call ID. Count missing calls, not events.
+                        || body["calls"].as_array().is_some_and(|events| events.iter().any(|event| {
+                            !calls.iter().any(|(id,_,_,_)| event["call_id"] == *id)
+                        }))));
             let mut evidence = Vec::new();
             for (cid, tool, args, result) in &calls {
                 let state = result["state"].as_str().unwrap_or_default();
                 let reusable = tool == "chat_lookup"
                     && state == "verified"
                     && requests::lookup_reusable(db, turn, result)?;
-                // Only fresh, currently readable directory lookups may
-                // accompany ordinary conversation across turns. The reply
-                // preserves the actual order and names shown to the user.
+                // A verified lookup can still be an expired permission, an
+                // old appointment, or contain prose from outside the chat.
                 let directory = reusable
-                    && matches!(
-                        result["source"]["view"].as_str(),
-                        Some("people" | "projects" | "team_names" | "team_members" | "team_leader")
-                    );
+                    && (result["source"]["kind"] == "manager_metadata"
+                        || matches!(
+                            result["source"]["view"].as_str(),
+                            Some(
+                                "people"
+                                    | "projects"
+                                    | "team_names"
+                                    | "team_members"
+                                    | "team_leader"
+                            )
+                        ));
                 if !directory && matches!(state, "verified" | "answered" | "done") {
                     disclosed = true;
                 }
@@ -1096,6 +790,11 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                     "source": result["source"],
                     "state": state,
                 });
+                if direct && !reusable {
+                    // Even a project name or instance can now be outside
+                    // this office. Retain just the call and its outcome.
+                    ev["source"] = json!({});
+                }
                 if result["observed_ms"].is_number() {
                     ev["observed_ms"] = result["observed_ms"].clone();
                 }
@@ -1107,7 +806,9 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                 }
                 if tool == "chat_lookup" && state == "verified" {
                     ev["reusable"] = json!(reusable);
-                } else if matches!(state, "unavailable" | "denied" | "blocked_by_turn_intent") {
+                } else if !direct
+                    && matches!(state, "unavailable" | "denied" | "blocked_by_turn_intent")
+                {
                     if let Some(input) = requests::safe_args(tool, args) {
                         ev["input"] = input;
                     }
@@ -1120,7 +821,6 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                     .filter(|v| !v.is_empty())
                 {
                     let mut filtered = Vec::new();
-                    let mut unshown_count = 0usize;
                     let mut digests = Vec::new();
                     for p in people {
                         let mut src = json!({"view": p["view"]});
@@ -1128,27 +828,30 @@ fn secretary_history(db: &Connection, turn: &Value) -> Result<(Vec<Value>, Value
                             src["project"] = p["project"].clone();
                             src["instance"] = p["instance"].clone();
                         }
-                        if requests::scope_denied(db, turn, &src)? {
+                        if direct {
+                            if !evidence.iter().any(|ev| {
+                                ev["call_id"] == p["call_id"]
+                                    && ev["reusable"] == true
+                                    && ev["source"]["project"] == p["project"]
+                                    && ev["source"]["instance"] == p["instance"]
+                                    && ev["source"]["view"] == p["view"]
+                            }) {
+                                continue;
+                            }
+                        } else if requests::scope_denied(db, turn, &src)? {
                             continue;
                         }
-                        if p["mentioned"] != true {
-                            unshown_count += 1;
-                            continue;
-                        }
-                        let (clean, digest_opt) = inspect_person_reference_drift(db, p)?;
+                        let (clean, digest_opt) = inspect_person_reference_drift(db, turn, p)?;
                         if let Some(d) = digest_opt {
                             digests.push(d);
                         }
                         filtered.push(clean);
                     }
                     if !filtered.is_empty() {
-                        let mut ref_obj = json!({
+                        let ref_obj = json!({
                             "turn": prev_key,
                             "people": filtered,
                         });
-                        if unshown_count > 0 {
-                            ref_obj["unshown_count"] = json!(unshown_count);
-                        }
                         name_digests = digests;
                         recent_people = Some(ref_obj);
                     }
@@ -1202,13 +905,47 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
     turn["status"] = json!("generating");
     progress::launched(db, &mut turn)?;
-    if turn["model"]["origin"] == "secretary" {
-        if turn["result_event"].is_number() {
+    if turn["dispatch_protocol"] == 2 {
+        // The assignment ceiling remains immutable. Restrict the directory
+        // exported to a new host to still-current appointments at launch.
+        let live = requests::v2::snapshot(db, &turn)?;
+        if let Some(captured) = turn["project_refs"].as_array_mut() {
+            captured.retain_mut(|r| {
+                let Some(current) = live.as_array().and_then(|refs| {
+                    refs.iter().find(|cur| {
+                        [
+                            "project",
+                            "project_ref",
+                            "manager_version",
+                            "manager_epoch",
+                            "leader",
+                            "appointment",
+                        ]
+                        .iter()
+                        .all(|field| cur[*field] == r[*field])
+                    })
+                }) else {
+                    return false;
+                };
+                if let Some(candidates) = r["candidates"].as_array_mut() {
+                    candidates.retain(|member| {
+                        current["candidates"]
+                            .as_array()
+                            .is_some_and(|rows| rows.contains(member))
+                    });
+                }
+                true
+            });
+        }
+    }
+    let secretary = turn["model"]["origin"] == "secretary";
+    if secretary || turn["manager"] == true || turn["to"]["role"] == "leader" {
+        if secretary && turn["result_event"].is_number() {
             turn["order_report"] = reports::validate(db, &turn)?;
             return Ok(turn);
         }
-        let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
-        if turn["starts"] == 1 {
+        let (history, recent_references, name_digests) = authorized_history(db, &turn)?;
+        if secretary && turn["starts"] == 1 {
             turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;
         }
         turn["history"] = json!(history);
@@ -1223,8 +960,10 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
             ],
         )?;
         turn["reference_name_digests"] = json!(name_digests);
-        turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
-        turn["report_references"] = json!(reports::references(db, &turn)?);
+        if secretary {
+            turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
+            turn["report_references"] = json!(reports::references(db, &turn)?);
+        }
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
         // thread. Explicit local notes and unsubmitted drafts cannot enter it.
@@ -1237,9 +976,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         let mut bytes = 0;
         while let Some(r) = rows.next()? {
             let body = stored_json(r.get(0)?)?;
-            if body["model"]["fingerprint"] != turn["model"]["fingerprint"]
-                || body["session"] != turn["session"]
-            {
+            if !same_context(&body, &turn) {
                 break;
             }
             // An answer derived from a tool may contain facts that are no longer
@@ -1257,29 +994,6 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         history.reverse();
         turn["history"] = json!(history);
         turn["recent_references"] = json!({});
-    }
-    if turn["dispatch_protocol"] == 2 {
-        // The assignment ceiling remains immutable. Restrict the directory
-        // exported to a new host to still-current appointments at launch.
-        let live = requests::v2::snapshot(db, &turn)?;
-        if let Some(captured) = turn["project_refs"].as_array_mut() {
-            captured.retain(|r| {
-                live.as_array().is_some_and(|refs| {
-                    refs.iter().any(|cur| {
-                        [
-                            "project",
-                            "project_ref",
-                            "manager_version",
-                            "manager_epoch",
-                            "leader",
-                            "appointment",
-                        ]
-                        .iter()
-                        .all(|field| cur[*field] == r[*field])
-                    })
-                })
-            });
-        }
     }
     let (turn_evidence, checked_scopes) = requests::turn_evidence(db, &turn)?;
     turn["turn_evidence"] = json!(turn_evidence);
@@ -1398,13 +1112,11 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     } else {
         None
     };
-    let references = if status == "done" && turn["model"]["origin"] == "secretary" {
+    let references = if status == "done" {
         turn["observed_people"]
             .as_array()
             .filter(|v| !v.is_empty())
-            .and_then(|observed| {
-                answer.map(|text| json!({"people": align_displayed_people(observed, text)}))
-            })
+            .map(|observed| json!({"people": person_references(observed)}))
     } else {
         None
     };
@@ -2191,7 +1903,8 @@ mod tests {
             input["text"] = if read {
                 json!("先查一下这个项目进度，安排导出任务。")
             } else {
-                json!("给 delta 安排报表导出，参考 /private/input.csv")
+                input["local_sources"] = json!(["/private/input.csv"]);
+                json!("给 delta 安排报表导出")
             };
             reviewed_begin(db, &input).unwrap();
             let turn = launch(db, key).unwrap();
@@ -3013,7 +2726,7 @@ mod tests {
         let store = store();
         let db = &store.db;
         let mut user = message(db, "edit-import");
-        user["text"] = json!("接入 “/tmp/first”");
+        user["local_sources"] = json!(["/tmp/first"]);
         begin(db, &user).unwrap();
         launch(db, "edit-import").unwrap();
         let mut request = json!({"request_id":"edit-import","actor":secretary_id(db).unwrap(),
@@ -3042,7 +2755,7 @@ mod tests {
         };
         resume(
             plan(&request, "/tmp/first"),
-            json!({"decision":"edit","text":"改用 “/tmp/second” 或 “/tmp/third”"}),
+            json!({"decision":"edit","text":mint_random_hex(8).unwrap(),"local_sources":["/tmp/second","/tmp/third"]}),
         );
         let choose = requests::tool(db, &request).unwrap();
         resume(choose, json!({"decision":"answer","choices":[2]}));
@@ -3065,7 +2778,7 @@ mod tests {
         )
         .unwrap();
         let mut next = message(db, "other-import");
-        next["text"] = json!("接入 “/tmp/fourth”");
+        next["local_sources"] = json!(["/tmp/fourth"]);
         begin(db, &next).unwrap();
         launch(db, "other-import").unwrap();
         request["request_id"] = json!("other-import");
@@ -3081,10 +2794,13 @@ mod tests {
         let store = store();
         let db = &store.db;
         let mut user = message(db, "intake");
-        user["text"] = json!("接入 “/tmp/sample project”");
+        user["local_sources"] = json!(["/tmp/sample project"]);
         begin(db, &user).unwrap();
         let turn = launch(db, "intake").unwrap();
-        assert_eq!(turn["prompt"], "接入 “[local source]”");
+        assert_eq!(turn["prompt"], user["text"]);
+        assert_eq!(begin(db, &user).unwrap()["replay"], true);
+        user["local_sources"] = json!(["/tmp/other"]);
+        assert_eq!(begin(db, &user).unwrap_err().code(), "request_id_conflict");
         let mut request = json!({"request_id":"intake","actor":secretary_id(db).unwrap(),"tool":"chat_import",
             "args":{"location":"/arbitrary"}});
         assert!(requests::tool(db, &request).is_err());
@@ -3111,41 +2827,31 @@ mod tests {
     }
 
     #[test]
-    fn local_paths_and_credentials_are_not_model_inputs() {
-        assert_eq!(
-            prompt_text("接入 ~/secret/app，再加一个开发").unwrap(),
-            "接入 [local source]，再加一个开发"
-        );
-        assert_eq!(
-            prompt_text("Please review “/private/a b”").unwrap(),
-            "Please review “[local source]”"
-        );
-        assert_eq!(
-            prompt_text("模型 fixture/bench").unwrap(),
-            "模型 fixture/bench"
-        );
-        for raw in [
-            "Explain https://example.com and compare it to the other option",
-            "Read https://example.org/path?to=/docs then summarize",
-            "Which of these / those should I choose?",
-            "A / B or C/D",
+    fn selected_text_is_not_a_file_reference_or_credential_filter() {
+        let store = store();
+        let db = &store.db;
+        let mut req = message(db, "selected-text");
+        req["dispatch_protocol"] = json!(2);
+        req["text"] = json!("/api/v1/conversation\npassword=123");
+        for invalid in [
+            json!([]),
+            json!("path"),
+            json!(["relative"]),
+            json!(["/tmp/\n"]),
+            json!(vec!["/x"; 33]),
         ] {
-            assert_eq!(prompt_text(raw).unwrap(), raw);
+            req["local_sources"] = invalid;
+            assert!(begin(db, &req).is_err());
         }
+        req.as_object_mut().unwrap().remove("local_sources");
+        begin(db, &req).unwrap();
+        let t = launch(db, "selected-text").unwrap();
+        assert_eq!(t["prompt"], req["text"]);
+        assert!(selected_sources(&t).unwrap().is_empty());
+        // Third-party error text is still redacted at its own boundary.
         assert_eq!(
-            prompt_text("Review /tmp/app and explain what to do next").unwrap(),
-            "Review [local source] and explain what to do next"
-        );
-        assert_eq!(
-            prompt_text("Compare '/a path' with ../second, then summarize").unwrap(),
-            "Compare '[local source]' with [local source], then summarize"
-        );
-        assert_eq!(
-            local_sources("/private/my project, 1").unwrap(),
-            (
-                "[local source]".into(),
-                vec!["/private/my project, 1".into()]
-            )
+            prompt_text("/private/my project, 1").unwrap(),
+            "[local source]"
         );
         assert!(prompt_text("Authorization: Bearer fixture-only").is_err());
     }
@@ -3230,7 +2936,7 @@ mod tests {
     }
 
     #[test]
-    fn secretary_history_separates_prompts_display_order_and_restricted_replies() {
+    fn secretary_history_uses_verified_roster_and_withholds_restricted_replies() {
         let mut s = store();
         team(&mut s, "delta");
         let db = &s.db;
@@ -3327,12 +3033,15 @@ mod tests {
         assert_eq!(hist[3]["user"], "DENY-PROMPT");
         assert_eq!(hist[3]["outcome"]["reason"], "denied");
         let refs = launched["recent_references"]["people"].as_array().unwrap();
-        assert_eq!(refs[0]["ordinal"], 1);
-        assert_eq!(refs[0]["id"], "8382");
-        assert_eq!(refs[0]["identity"], id_8382);
-        assert_eq!(refs[1]["ordinal"], 2);
-        assert_eq!(refs[1]["id"], "8381");
-        assert_eq!(refs[1]["identity"], id_8381);
+        assert!(refs
+            .iter()
+            .all(|p| p.get("ordinal").is_none() && p.get("mentioned").is_none()));
+        for (id, identity) in [("8381", &id_8381), ("8382", &id_8382)] {
+            assert!(refs.iter().any(|p| p["id"] == id
+                && p["identity"] == *identity
+                && p["call_id"] == roster["call_id"]));
+        }
+        assert_eq!(refs[0]["id"], roster["items"][0]["id"]);
         assert!(!json!(refs).to_string().contains("BetaTwo"));
         assert!(!json!(refs).to_string().contains("AlphaOne"));
         // Non-secretary agent still keeps strict isolation (restricted turns skipped).
@@ -4075,39 +3784,19 @@ mod tests {
     }
 
     #[test]
-    fn align_displayed_people_disambiguates_overlapping_names_and_homonyms() {
-        let observed = vec![
-            json!({"id":"8381","identity":"id-ann","name":"Ann","role":"member","view":"people","call_id":"c1"}),
-            json!({"id":"8382","identity":"id-anna","name":"Anna","role":"leader","view":"people","call_id":"c1"}),
+    fn directory_homonyms_keep_separate_identities_without_answer_positions() {
+        let rows = [
+            json!({"id":"8381","identity":"a","name":"same","call_id":"c1"}),
+            json!({"id":"8382","identity":"b","name":"same","call_id":"c2"}),
         ];
-        let both = align_displayed_people(&observed, "1. Anna leads; 2. Ann assists.");
-        assert_eq!(both[0]["id"], "8382");
-        assert_eq!(both[0]["ordinal"], 1);
-        assert_eq!(both[0]["mentioned"], true);
-        assert_eq!(both[1]["id"], "8381");
-        assert_eq!(both[1]["ordinal"], 2);
-        assert_eq!(both[1]["mentioned"], true);
-
-        let only_anna = align_displayed_people(&observed, "Anna is the only one active.");
-        assert_eq!(only_anna[0]["id"], "8382");
-        assert_eq!(only_anna[0]["mentioned"], true);
-        assert_eq!(only_anna[1]["id"], "8381");
-        assert_eq!(only_anna[1]["mentioned"], false);
-
-        let cjk = vec![
-            json!({"id":"8383","identity":"id-w1","name":"小王","role":"member","view":"people","call_id":"c2"}),
-            json!({"id":"8384","identity":"id-w2","name":"小王子","role":"leader","view":"people","call_id":"c2"}),
-        ];
-        let cjk_order = align_displayed_people(&cjk, "依次是小王子、小王");
-        assert_eq!(cjk_order[0]["id"], "8384");
-        assert_eq!(cjk_order[1]["id"], "8383");
-
-        let homonyms = vec![
-            json!({"id":"8385","identity":"id-h1","name":"Alex","role":"member","view":"people","call_id":"c3"}),
-            json!({"id":"8386","identity":"id-h2","name":"Alex","role":"member","view":"people","call_id":"c3"}),
-        ];
-        let dup = align_displayed_people(&homonyms, "Alex 和 Alex 都在");
-        assert!(dup.iter().all(|r| r["ambiguous_order"] == true));
+        let refs = person_references(&rows);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0]["name_digest"], refs[1]["name_digest"]);
+        for (entry, row) in refs.iter().zip(rows) {
+            assert_eq!(entry["identity"], row["identity"]);
+            assert_eq!(entry["call_id"], row["call_id"]);
+            assert!(entry.get("ordinal").is_none() && entry.get("name").is_none());
+        }
     }
 
     #[test]
@@ -6859,52 +6548,7 @@ mod tests {
     }
 
     #[test]
-    fn b3_v6_display_order_citations_homonyms_rehires_and_cross_turn_rename() {
-        // 1. Substring prefix + #id ("小王子 #990003" with unshown "小王" #990002), citation masking,
-        // multiple mentions, and disambiguated vs bare homonyms.
-        let observed = vec![
-            json!({"id":"990002","identity":"id-xw","name":"小王","role":"member","view":"people","call_id":"c1"}),
-            json!({"id":"990003","identity":"id-xwz","name":"小王子","role":"leader","view":"people","call_id":"c1"}),
-        ];
-        let r06 = align_displayed_people(&observed, "当前展示人员：小王子 #990003");
-        assert_eq!(r06[0]["id"], "990003");
-        assert_eq!(r06[0]["mentioned"], true);
-        assert_eq!(r06[0]["ordinal"], 1);
-        assert_eq!(r06[1]["id"], "990002");
-        assert_eq!(r06[1]["mentioned"], false);
-        assert!(r06[1]["ordinal"].is_null());
-
-        let cited = align_displayed_people(
-            &observed,
-            "你刚才问「小王现在有空吗」，目前实际可排班的是小王子，后面也由小王子跟进。",
-        );
-        assert_eq!(cited[0]["id"], "990003");
-        assert_eq!(cited[0]["mentioned"], true);
-        assert_eq!(cited[0]["ordinal"], 1);
-        assert_eq!(cited[1]["id"], "990002");
-        assert_eq!(cited[1]["mentioned"], false);
-
-        let homonyms = vec![
-            json!({"id":"8385","identity":"id-h1","name":"张伟","role":"member","view":"people","call_id":"c2"}),
-            json!({"id":"8386","identity":"id-h2","name":"张伟","role":"member","view":"people","call_id":"c2"}),
-        ];
-        let both_ids =
-            align_displayed_people(&homonyms, "第一位是 张伟 #8386，第二位是 张伟 #8385");
-        assert_eq!(both_ids[0]["id"], "8386");
-        assert_eq!(both_ids[0]["ordinal"], 1);
-        assert!(both_ids[0].get("ambiguous_order").is_none());
-        assert_eq!(both_ids[1]["id"], "8385");
-        assert_eq!(both_ids[1]["ordinal"], 2);
-        assert!(both_ids[1].get("ambiguous_order").is_none());
-
-        let one_id = align_displayed_people(&homonyms, "只有 张伟 #8386 在岗");
-        assert_eq!(one_id[0]["id"], "8386");
-        assert_eq!(one_id[0]["mentioned"], true);
-        assert_eq!(one_id[1]["id"], "8385");
-        assert_eq!(one_id[1]["mentioned"], false);
-
-        // 2. End-to-end store verification: cross-turn rename ("跨轮改名"), unshown ordinal rejection,
-        // and homonym re-hire / project departure ("同名重聘").
+    fn b3_v6_verified_references_rehires_and_cross_turn_rename() {
         let mut s = store();
         team(&mut s, "alpha");
         for (aid, disp, rkey) in [("8381", "小王", "ren-1"), ("8382", "小王子", "ren-2")] {
@@ -6954,17 +6598,14 @@ mod tests {
         begin(&s.db, &message(&s.db, "v6-t2")).unwrap();
         let t2 = launch_round(&s.db, "v6-t2", Some(0)).unwrap();
         let refs = t2["recent_references"]["people"].as_array().unwrap();
-        // Only displayed person #8382 is in recent_references["people"]; unshown #8381 ("小王") is excluded!
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0]["id"], "8382");
-        assert_eq!(refs[0]["identity"], id_8382);
-        assert_eq!(refs[0]["ordinal"], 1);
-        assert_eq!(refs[0]["renamed"], true);
-        assert_eq!(t2["recent_references"]["unshown_count"], 1);
+        assert_eq!(refs.len(), 2);
+        let renamed = refs.iter().find(|p| p["identity"] == id_8382).unwrap();
+        assert_eq!(renamed["renamed"], true);
+        assert!(refs.iter().all(|r| r.get("ordinal").is_none()));
         assert!(!json!(refs).to_string().contains("小王子"));
         assert!(!json!(refs).to_string().contains("王工"));
 
-        // Selecting "第二个" (unshown!) is rejected; selecting "第一个" resolves to #8382 ("王工") with reference_diffs!
+        // A display position is never mapped to a person.
         let unshown_sel = requests::tool(
             &s.db,
             &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"staff_config","person":"第二个"}}),
@@ -6973,12 +6614,12 @@ mod tests {
         assert_eq!(unshown_sel["items"].as_array().unwrap().len(), 0);
         assert_eq!(
             unshown_sel["unresolved"][0]["reason"],
-            "ordinal_not_displayed"
+            "identity_replaced_or_not_found"
         );
 
         let first_sel = requests::tool(
             &s.db,
-            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"staff_config","person":"第一个"}}),
+            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_lookup","args":{"view":"staff_config","person":id_8382}}),
         )
         .unwrap();
         assert_eq!(first_sel["items"][0]["person_id"], "8382");
@@ -6986,10 +6627,10 @@ mod tests {
         assert_eq!(first_sel["reference_diffs"][0]["renamed"], true);
         assert_eq!(first_sel["reference_diffs"][0]["current_name"], "王工");
 
-        // Appointment plan ("第一个" -> leader on alpha) targets #8382 and attaches reference_diff!
+        // An exact identity keeps the rename warning on the appointment card.
         let leader_plan = requests::tool(
             &s.db,
-            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_assignment","args":{"action":"leader","project":"alpha","person":"第一个"}}),
+            &json!({"request_id":"v6-t2","actor":actor,"attempt":1,"tool":"chat_assignment","args":{"action":"leader","project":"alpha","person":id_8382}}),
         )
         .unwrap();
         assert_eq!(leader_plan["state"], "waiting");
@@ -7040,7 +6681,7 @@ mod tests {
         launch_round(&s.db, "v6-t3", Some(0)).unwrap();
         let departed = requests::tool(
             &s.db,
-            &json!({"request_id":"v6-t3","actor":actor,"attempt":1,"tool":"chat_assignment","args":{"action":"leader","project":"alpha","person":"第一个"}}),
+            &json!({"request_id":"v6-t3","actor":actor,"attempt":1,"tool":"chat_assignment","args":{"action":"leader","project":"alpha","person":id_8382}}),
         )
         .unwrap();
         assert_eq!(departed["state"], "unavailable");
@@ -7922,8 +7563,7 @@ mod tests {
             "chat_page_changed"
         );
 
-        // Because this turn switched filters ("queued" -> "draft"), observed_orders marks ordinal_ambiguous=true,
-        // so ordinal "第二张" refuses to guess and opens a paged 19-candidate clarification card (`paged_total == 19`)!
+        // Invalid selectors cannot choose rows. Offer a paginated clarification.
         let ambig_try = requests::tool(
             &s.db,
             &json!({"request_id": "c1-filter-detail", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
@@ -7950,7 +7590,7 @@ mod tests {
         )
         .unwrap();
 
-        // C2: Single-page display ordinal ("第二张") + pre-approval zero writes + concurrent drift replacement + approval & receipt drift!
+        // C2: Exact ID, pre-approval zero writes, concurrent drift replacement and receipt drift.
         let mut tc2 = message(&s.db, "c2-ordinal-cancel");
         tc2["text"] = json!("只取消 alpha 里第二张工单");
         reviewed_begin(&s.db, &tc2).unwrap();
@@ -7968,7 +7608,7 @@ mod tests {
         };
         let prop = requests::tool(
             &s.db,
-            &json!({"request_id": "c2-ordinal-cancel", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
+            &json!({"request_id": "c2-ordinal-cancel", "actor": actor, "attempt": 1, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": expected_ids[1]}}),
         )
         .unwrap();
         assert_eq!(prop["state"], "waiting");
@@ -8191,7 +7831,7 @@ mod tests {
             tx.commit().unwrap();
         }
 
-        // Same-turn keyword `query` switch marks ordinal_ambiguous=true (refusing blind ordinal cancellation),
+        // A change of filter never creates a write selector,
         // and single-order detail with 300 open children stays well within the 24 KiB record cap!
         let mut t_rel = message(&s.db, "c1-query-and-300-children");
         t_rel["text"] = json!("校验同轮关键词切换与多子单详情体积上限");
@@ -8453,10 +8093,10 @@ mod tests {
                     .unwrap()
                     .to_owned();
                 assert!(chosen_label.contains("C4-GOAL-10"), "{chosen_label}");
-                // Feeding chosen_label directly back to chat_goal resolves goal #10 cleanly!
+                // Use the exact goal ID from the selected option.
                 let prop10 = requests::tool(
                     &s.db,
-                    &json!({"request_id": tid, "actor": actor, "attempt": 2, "tool": "chat_goal", "args": {"action": "publish", "project": "alpha", "goal": chosen_label}}),
+                    &json!({"request_id": tid, "actor": actor, "attempt": 2, "tool": "chat_goal", "args": {"action": "publish", "project": "alpha", "goal": ids[9]}}),
                 )
                 .unwrap();
                 assert_eq!(prop10["state"], "waiting");
@@ -8515,14 +8155,14 @@ mod tests {
             hid
         };
 
-        // Grant session read permission and read both progress list (query="HEAVY-450-DEPS") and order_id detail!
+        // Grant session read permission and read the progress list and detail by immutable ID.
         let mut th = message(&s.db, "c4-heavy-read");
         th["text"] = json!("读取 450 项依赖阻塞的工单");
         reviewed_begin(&s.db, &th).unwrap();
         launch_round(&s.db, "c4-heavy-read", Some(0)).unwrap();
         let ask_h = requests::tool(
             &s.db,
-            &json!({"request_id": "c4-heavy-read", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "query": "HEAVY-450-DEPS"}}),
+            &json!({"request_id": "c4-heavy-read", "actor": actor, "attempt": 1, "tool": "chat_lookup", "args": {"project": "alpha", "view": "progress", "query": heavy_id}}),
         )
         .unwrap();
         finish(
@@ -8757,7 +8397,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1b. Editing a `clear_queue` plan card with `"只取消第二张"` resolves ordinal #2 (`id2`) from the superseded plan card!
+        // A replacement plan still requires an exact order ID.
         let mut t_edit = message(&s.db, "cq-turn-edit");
         t_edit["text"] = json!("先拟办清空再改口只取消第二张");
         begin(&s.db, &t_edit).unwrap();
@@ -8780,7 +8420,7 @@ mod tests {
         launch_round(&s.db, "cq-turn-edit", Some(1)).unwrap();
         let prop_only2 = requests::tool(
             &s.db,
-            &json!({"request_id": "cq-turn-edit", "actor": actor, "attempt": 2, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": "第二张"}}),
+            &json!({"request_id": "cq-turn-edit", "actor": actor, "attempt": 2, "tool": "chat_order", "args": {"action": "cancel", "project": "alpha", "order": id2}}),
         )
         .unwrap();
         let r_only2 = requests::inspect(
@@ -11649,7 +11289,7 @@ mod tests {
         // 1. Local-source clarification on chat_project(action="create") sets local_choices=true
         //    and never leaks raw local paths into chat_open_matters or continuation.
         let mut m_loc = message(&s.db, "m68-e1-local-choice");
-        m_loc["text"] = json!("把 “/tmp/secret-repo-a” 或 “/tmp/secret-repo-b” 建成项目");
+        m_loc["local_sources"] = json!(["/tmp/secret-repo-a", "/tmp/secret-repo-b"]);
         reviewed_begin(&s.db, &m_loc).unwrap();
         launch_round(&s.db, "m68-e1-local-choice", Some(0)).unwrap();
         let ask_loc = requests::tool(
@@ -12262,7 +11902,7 @@ mod tests {
             lifecycle_status: Some("idle".into()),
             pid: Some(Some(4242)),
             host_session_id: Some(Some("secret-host-sess".into())),
-            last_error: None,
+            last_error: Some(Some(mint_random_hex(16).unwrap())),
         })
         .unwrap();
         s.execute_control(ControlCommand::HireAgent {
@@ -12302,6 +11942,13 @@ mod tests {
         .unwrap();
         assert_eq!(res_view["state"], "verified");
         assert_eq!(res_view["total"], 2);
+        let disclosed = receipt(&s.db, "e2-res-lookup").unwrap();
+        assert_eq!(disclosed["review_required"], true);
+        assert_eq!(disclosed["review_sources"][0]["view"], "residents");
+        assert_eq!(
+            disclosed["review_sources"][0]["call_id"],
+            res_view["call_id"]
+        );
         let res_raw = res_view.to_string();
         assert!(!res_raw.contains("/private/"));
         assert!(!res_raw.contains("secret-host-sess"));
@@ -14068,7 +13715,7 @@ mod tests {
                 "args": {
                     "action": "assign",
                     "project": "alpha",
-                    "order": "Gateway Parser",
+                    "order": ord1,
                     "group": "Core Engine",
                     "collaborators": [g2_id]
                 },
@@ -14419,8 +14066,7 @@ mod tests {
         .unwrap();
 
         // 6. Regression for Copilot review findings:
-        //    (a) Exact order title referencing another order ID (`"Follow up <ord1>"`) selects that exact order
-        //        rather than `<ord1>`, and >24 matching orders paginate via `clarify` instead of truncating at 24.
+        //    (a) A title containing another order ID cannot select that order.
         //    (b) Approval revalidation pins target `group_id` even if the group is renamed and another group takes its old name.
         //    (c) Valid path-like group name `"/core"` does not trigger false-positive `group_name_changed` on immediate receipt recheck.
         let follow_ord = work_write(
@@ -14447,7 +14093,7 @@ mod tests {
                 "args": {
                     "action": "assign",
                     "project": "alpha",
-                    "order": format!("Follow up {ord1}"),
+                    "order": follow_ord,
                     "group": "Host Squad"
                 },
                 "platform": platform
@@ -14462,7 +14108,7 @@ mod tests {
         )
         .unwrap();
 
-        // >24 substring matches ("Collab Order" matches 80 orders!) -> paginated clarification card with >24 total candidates!
+        // A shared title fragment cannot bind a write target.
         open_turn(&s.db, "e3-many-orders", "把 Collab Order 归给 Core Engine");
         let many_ord = requests::tool(
             &s.db,
@@ -14481,10 +14127,8 @@ mod tests {
             }),
         )
         .unwrap();
-        assert_eq!(many_ord["state"], "waiting");
-        let many_q = requests::get(&s.db, many_ord["request"].as_str().unwrap()).unwrap();
-        assert_eq!(many_q["kind"], "question");
-        assert_eq!(many_q["paged_total"], 80);
+        assert_eq!(many_ord["state"], "unavailable");
+        assert_eq!(many_ord["reason"], "order_not_found");
         finish(
             &s.db,
             &json!({"request_id": "e3-many-orders", "attempt": 1, "reason": "service_interrupted"}),
@@ -14956,10 +14600,8 @@ mod tests {
         )
         .unwrap();
 
-        // 9. Displayed-person reference tracking from `chat_lookup(view="groups", group=...)`:
-        //    Seed an older `people` lookup turn displaying `Lead Lin` first and `Dev Zhou` second,
-        //    then run a `groups` detail lookup displaying `Dev Chen #7403` first and `ScaleMember00 #7600` second,
-        //    and verify `"第二个人"` in a follow-up `chat_group` call resolves to `ScaleMember00` (`7600`)!
+        // Neither an earlier directory page nor an answer's presentation
+        // can turn an ordinal into a contact ID.
         open_turn(&s.db, "e3-old-people", "先看一下人员目录");
         requests::tool(
             &s.db,
@@ -15008,23 +14650,24 @@ mod tests {
         .unwrap();
 
         open_turn(&s.db, "e3-ord-follow", "把刚才第二个人设为该组联络人");
-        let ord_follow = requests::tool(
-            &s.db,
-            &json!({
-                "request_id": "e3-ord-follow",
-                "actor": actor,
-                "attempt": 1,
-                "tool": "chat_group",
-                "args": {
-                    "action": "members",
-                    "project": "alpha",
-                    "group": g1_id,
-                    "contact": "第二个人"
-                },
-                "platform": platform
-            }),
-        )
-        .unwrap();
+        let mut contact_update = json!({
+            "request_id": "e3-ord-follow",
+            "actor": actor,
+            "attempt": 1,
+            "tool": "chat_group",
+            "args": {
+                "action": "members",
+                "project": "alpha",
+                "group": g1_id,
+                "contact": "第二个人"
+            },
+            "platform": platform
+        });
+        let rejected = requests::tool(&s.db, &contact_update).unwrap();
+        assert_eq!(rejected["state"], "unavailable");
+        assert!(rejected["request"].is_null());
+        contact_update["args"]["contact"] = json!("7600");
+        let ord_follow = requests::tool(&s.db, &contact_update).unwrap();
         assert_eq!(ord_follow["state"], "waiting");
         let ord_follow_req = requests::get(&s.db, ord_follow["request"].as_str().unwrap()).unwrap();
         assert_eq!(ord_follow_req["effect"]["raw_plan"]["contact"], "7600");
@@ -15034,13 +14677,8 @@ mod tests {
         )
         .unwrap();
 
-        // 10. Displayed group-detail orders enter `observed_orders`:
-        //     - Grant session read permission on `progress` and display a single-page filtered progress result (`ord1`).
-        //     - Then inspect `g1_id` (which has BOTH owned & collaborating orders + pagination -> `ordinal_ambiguous == true`)
-        //       and verify a follow-up `chat_order(action="hold", order="second")` clarifies rather than falling back to an older list!
-        //     - Then create a clean group `g_clean` with exactly 2 owned orders (`ord_x1`, `ord_x2`) and 0 collaborating orders,
-        //       inspect `g_clean` via `chat_lookup(view="groups", group=g_clean)`, and verify `chat_order(action="release"|"hold", order="second")`
-        //       targets the exact second order shown in `g_clean`!
+        // Group details and progress pages never authorize a selector by
+        // position. Passing the exact observed ID still produces a review.
         let ord_x1 = work_write(
             &mut s,
             "alpha",
@@ -15082,14 +14720,15 @@ mod tests {
             &json!({"action": "personal.decide", "id": prog_wait["request"], "revision": 1, "decision": "session"}),
         )
         .unwrap();
-        launch(&s.db, "e3-prog-seed").unwrap();
+        let resumed = launch(&s.db, "e3-prog-seed").unwrap();
+        assert_eq!(resumed["continuation"]["total"], 0);
         finish(
             &s.db,
-            &json!({"request_id": "e3-prog-seed", "attempt": 2, "answer": "shown UniqueProgress 2 orders"}),
+            &json!({"request_id": "e3-prog-seed", "attempt": 2, "answer": mint_random_hex(16).unwrap()}),
         )
         .unwrap();
 
-        // Multi-section / paginated group detail (`g1_id`) marks `ordinal_ambiguous == true`,
+        // Group detail does not create ordinal selectors,
         // preventing `chat_order(order="second")` from silently targeting `ord_x2` from `e3-prog-seed`!
         open_turn(&s.db, "e3-grp-ambig-ord", "查看 Host Squad 组的工单");
         requests::tool(
@@ -15229,7 +14868,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_order",
-                "args": {"action": "hold", "project": "alpha", "order": "second"},
+                "args": {"action": "hold", "project": "alpha", "order": expected_second_in_clean},
                 "platform": platform
             }),
         )
@@ -16019,7 +15658,7 @@ mod tests {
                 "args": {
                     "action": "open",
                     "project": "alpha",
-                    "goal": "Auth Contract",
+                    "goal": root_goal,
                     "topic": "Signing Scheme",
                     "question": "Ed25519 or ECDSA?",
                     "impact": "Affects token wire format",
@@ -16049,7 +15688,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "resume", "project": "alpha", "meeting": "Signing Scheme"},
+                "args": {"action": "resume", "project": "alpha", "meeting": mtg_1},
                 "platform": {"installed": [], "sources": []}
             }),
         )
@@ -16064,7 +15703,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "resume", "project": "alpha", "meeting": "Signing Scheme"},
+                "args": {"action": "resume", "project": "alpha", "meeting": mtg_1},
                 "platform": platform
             }),
         )
@@ -16148,7 +15787,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "retry", "project": "alpha", "meeting": "Signing Scheme"},
+                "args": {"action": "retry", "project": "alpha", "meeting": mtg_1},
                 "platform": platform
             }),
         )
@@ -16184,7 +15823,7 @@ mod tests {
                 "args": {
                     "action": "reopen",
                     "project": "alpha",
-                    "meeting": "Signing Scheme",
+                    "meeting": mtg_1,
                     "participants": ["Lead Lin", "Dev Chen"]
                 },
                 "platform": platform

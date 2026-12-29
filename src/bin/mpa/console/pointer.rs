@@ -301,6 +301,9 @@ impl App {
                     if *op == chosen && *value == exact =>
                 {
                     self.dialog = None;
+                    if chosen == Op::Personal(personal::Operation::Send) {
+                        return self.confirm_personal();
+                    }
                     return Some((chosen, exact));
                 }
                 (_, Close) => return self.key(KeyEvent::from(KeyCode::Esc)),

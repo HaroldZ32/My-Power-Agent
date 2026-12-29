@@ -15,7 +15,15 @@ use ratatui::{
 use std::collections::BTreeSet;
 pub(super) use workplace::Subject;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    Typed,
+    Pasted,
+    Review,
+}
+
 pub(super) struct Panel {
+    transfer: Transfer,
     subject: Option<Subject>,
     pub request: Value,
     pub selection: Option<usize>,
@@ -306,6 +314,7 @@ impl Panel {
     pub fn new(request: Value) -> Self {
         Self {
             request,
+            transfer: Transfer::Typed,
             subject: None,
             selection: None,
             picked: BTreeSet::new(),
@@ -342,11 +351,16 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
-            if self.item_review() {
-                return vec![
-                    tr("Approve this revision only", "仅批准本版").into(),
-                    tr("Decline", "拒绝").into(),
-                ];
+            let approval = if self.request["effect"]["share_project"] == true {
+                tr(
+                    "Approve and share this text with the project",
+                    "批准本版并将所列内容共享到项目",
+                )
+            } else {
+                tr("Approve this revision only", "仅批准本版")
+            };
+            if self.item_review() && !self.executing() {
+                return vec![approval.into(), tr("Decline", "拒绝").into()];
             }
             if self.executing() && self.request["decision"]["decision"] == "manager_advice" {
                 return vec![
@@ -361,15 +375,7 @@ impl Panel {
                 ];
             }
             return vec![
-                if self.request["effect"]["share_project"] == true {
-                    tr(
-                        "Approve and share this text with the project",
-                        "批准本版并将所列内容共享到项目",
-                    )
-                } else {
-                    tr("Approve this revision only", "仅批准本版")
-                }
-                .into(),
+                approval.into(),
                 tr("Revise", "修改方案").into(),
                 tr("Decline", "拒绝").into(),
             ];
@@ -429,6 +435,9 @@ impl Panel {
 
     pub fn paste(&mut self, value: &str) {
         if let Some(editor) = &mut self.custom {
+            if self.subject.is_none() {
+                self.transfer = Transfer::Pasted;
+            }
             editor.insert(value)
         }
     }
@@ -452,7 +461,7 @@ impl Panel {
             }
             Target::Submit => self.commit_choice(),
             Target::Later if self.custom.is_some() => {
-                self.custom = None;
+                self.back_to_edit();
                 None
             }
             Target::Later => Some(self.send("defer")),
@@ -461,8 +470,22 @@ impl Panel {
         }
     }
 
+    fn back_to_edit(&mut self) {
+        if self.transfer == Transfer::Review {
+            self.transfer = Transfer::Pasted;
+        } else {
+            self.custom = None;
+            self.transfer = Transfer::Typed;
+        }
+    }
+
     fn commit_choice(&mut self) -> Option<(Op, String)> {
         if let Some(e) = &self.custom {
+            if self.transfer == Transfer::Pasted {
+                self.transfer = Transfer::Review;
+                self.scroll = 0;
+                return None;
+            }
             return (!e.text.trim().is_empty())
                 .then(|| self.send(if self.plan() { "edit" } else { "answer" }));
         }
@@ -516,8 +539,15 @@ impl Panel {
         }
         if let Some(e) = &mut self.custom {
             match key.code {
-                Esc => self.custom = None,
+                Esc => self.back_to_edit(),
                 Enter => return self.commit_choice(),
+                PageUp if self.transfer == Transfer::Review => {
+                    self.scroll = self.scroll.saturating_sub(2)
+                }
+                PageDown if self.transfer == Transfer::Review => {
+                    self.scroll = self.scroll.saturating_add(2)
+                }
+                _ if self.transfer == Transfer::Review => {}
                 code if !key.modifiers.contains(KeyModifiers::CONTROL) => e.edit(code),
                 _ => {}
             }
@@ -605,7 +635,9 @@ impl Panel {
         f.render_widget(Clear, self.area);
         f.render_widget(border, self.area);
         let choices = self.options();
-        let n = if self.custom.is_some() {
+        let n = if self.transfer == Transfer::Review {
+            0
+        } else if self.custom.is_some() {
             2
         } else {
             (choices.len() as u16)
@@ -623,7 +655,19 @@ impl Panel {
         self.choices = options;
         self.footer = footer;
         let follow_up = tr("Reply to continue this conversation", "提交后继续本次对话");
-        let body = if let Some(subject) = self.subject {
+        let body = if self.transfer == Transfer::Review {
+            let msg = self
+                .custom
+                .as_ref()
+                .map(|e| e.text.trim())
+                .unwrap_or_default();
+            format!("{} / {}\n{}\n\n{}",
+                view::visible(text(&r["model"]["harness"])),
+                view::visible(r["model"]["model"].as_str().unwrap_or(tr("host default", "宿主默认模型"))),
+                tr("The text below goes to the model. Remove local paths or credentials before sending. Esc to edit.",
+                   "以下原话将发送给模型。请先移除本机路径或凭据，Esc 返回编辑。"),
+                view::visible(msg))
+        } else if let Some(subject) = self.subject {
             format!(
                 "{}\n{}",
                 view::visible(text(&r["question"])),
@@ -739,7 +783,11 @@ impl Panel {
         f.render_widget(Line::from(tip).fg(MUTED), hint);
         let (confirm, later, cancel) = if self.custom.is_some() {
             (
-                tr("Enter Send", "Enter 提交"),
+                if self.transfer == Transfer::Pasted {
+                    tr("Enter Preview", "Enter 预览")
+                } else {
+                    tr("Enter Send", "Enter 提交")
+                },
                 tr("Esc Back", "Esc 返回"),
                 "",
             )
@@ -825,4 +873,60 @@ fn dispatch_v2_console_returns_only_the_presented_review_id() {
     let decision: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(decision["decision"], "deny");
     assert!(decision.get("review_id").is_none());
+}
+
+#[test]
+fn pasted_personal_decisions_require_preview_and_keep_the_edit_on_escape() {
+    for kind in ["plan", "question"] {
+        let mut p = Panel::new(json!({"kind":kind,"id":"r","revision":2}));
+        let k = |code| KeyEvent::from(code);
+        p.key(k(KeyCode::Char('e')));
+        p.paste("/api/v1/path");
+        assert!(p.key(k(KeyCode::Enter)).is_none());
+        assert!(p.key(k(KeyCode::Esc)).is_none());
+        assert_eq!(p.custom.as_ref().unwrap().text, "/api/v1/path");
+        assert!(p.activate(pointer::Target::Submit).is_none());
+        let (_, payload) = p.activate(pointer::Target::Submit).unwrap();
+        let data: Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(data["text"], "/api/v1/path");
+    }
+}
+
+#[test]
+fn project_publication_is_separately_labeled_and_only_an_approval_may_share() {
+    for version in [1, 2] {
+        let p = Panel::new(
+            json!({"kind":"plan","id":"q","revision":1,"dispatch_protocol":version,
+            "effect":{"share_project":true}}),
+        );
+        assert_eq!(
+            p.options()[0],
+            tr(
+                "Approve and share this text with the project",
+                "批准本版并将所列内容共享到项目"
+            )
+        );
+        for decision in ["approve", "edit", "answer", "deny"] {
+            let data: Value = serde_json::from_str(&p.send(decision).1).unwrap();
+            assert_eq!(data["share_project"] == true, decision == "approve");
+        }
+    }
+}
+
+#[test]
+fn active_item_offers_resume_and_stop_instead_of_a_second_decision() {
+    let mut p = Panel::new(json!({"kind":"plan","state":"executing","dispatch_protocol":2}));
+    assert_eq!(
+        p.options(),
+        [
+            tr("Resume remaining steps", "续办未完成部分"),
+            tr("Stop remaining steps", "停止后续步骤")
+        ]
+    );
+    p.selection = Some(1);
+    let (_, data) = p.commit_choice().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&data).unwrap()["decision"],
+        "cancel"
+    );
 }

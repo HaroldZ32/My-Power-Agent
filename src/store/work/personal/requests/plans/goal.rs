@@ -24,12 +24,7 @@ fn select(b: &Board, a: &Value) -> Result<std::result::Result<usize, Preview>> {
             if o.id == trimmed {
                 return Ok(Ok(i));
             }
-            // A title can end in another goal's ID. Match a complete live
-            // choice, keeping any colliding title in the clarification set.
-            let choice = trimmed.starts_with("[目标] ") && goal_choice(o) == trimmed;
-            if !choice && !people::fold(&o.outcome).contains(&people::fold(trimmed)) {
-                continue;
-            }
+            continue;
         }
         let matches = match field(a, "action")? {
             "accept" | "rework" => o.state == "SUBMITTED",

@@ -130,6 +130,10 @@ impl Op {
             Self::Briefing | Self::BriefingPick(_) => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
             Self::Personal(personal::Operation::Workspace) => tr("Local workbench", "本机工作台"),
+            Self::Personal(personal::Operation::Source) => tr("Add local source", "添加本机来源"),
+            Self::Personal(personal::Operation::ClearSources) => {
+                tr("Clear local sources", "清空本机来源")
+            }
             Self::Personal(personal::Operation::Clear) => tr("Hide history here", "收起本会话历史"),
             Self::Personal(personal::Operation::Restore) => tr("Restore history", "恢复会话历史"),
             Self::Personal(personal::Operation::Profiles) => {
@@ -214,6 +218,10 @@ impl Op {
 
     fn prompt(self) -> Option<&'static str> {
         match self {
+            Self::Personal(personal::Operation::Source) => Some(tr(
+                "Local directory · absolute path",
+                "本机目录 · 填写绝对路径",
+            )),
             Self::Assist(step) => step.prompt(),
             Self::Talk(action) => action.prompt(),
             Self::Add => Some(tr(
@@ -479,6 +487,15 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Personal(personal::Operation::Source) => {
+                if self.personal_home() && self.personal.secretary() {
+                    self.dialog = Some(Dialog::Write(op, Editor::default()));
+                }
+            }
+            Op::Personal(personal::Operation::ClearSources) => {
+                self.composer.draft.local_sources.clear();
+                self.notice = tr("Local sources cleared", "已清空本机来源").into();
+            }
             Op::Reply | Op::Answer if self.open_question(op) => return None,
             Op::OpenLink(i) => return self.follow_link(i),
             Op::Local if self.personal_home() => {
@@ -688,6 +705,10 @@ impl App {
                         return self.begin(op);
                     }
                 }
+                (Dialog::Write(Op::Personal(personal::Operation::Source), editor), Enter) => {
+                    self.add_local_source(&editor.text);
+                    return None;
+                }
                 (Dialog::Write(op @ Op::Assist(_), editor), Enter)
                     if !editor.text.trim().is_empty() =>
                 {
@@ -766,6 +787,9 @@ impl App {
                     Char('r' | 'R'),
                 ) => {
                     return self.submission_actions();
+                }
+                (Dialog::Confirm(Op::Personal(personal::Operation::Send), _), Char('y' | 'Y')) => {
+                    return self.confirm_personal();
                 }
                 (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
                     return Some((*op, std::mem::take(value)))

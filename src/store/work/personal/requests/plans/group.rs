@@ -97,34 +97,6 @@ fn looks_like_group_id(raw: &str) -> bool {
         .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn extract_group_id_token<'a>(raw: &'a str, all_groups: &[Value]) -> Option<&'a str> {
-    let trimmed = raw.trim();
-    if all_groups
-        .iter()
-        .any(|g| g["group_id"].as_str() == Some(trimmed))
-    {
-        return Some(trimmed);
-    }
-    let folded = people::fold(trimmed);
-    if all_groups.iter().any(|g| {
-        g["archived"] != true
-            && g["name"]
-                .as_str()
-                .is_some_and(|n| people::fold(n) == folded)
-    }) {
-        return None;
-    }
-    for tok in trimmed.split(|c: char| {
-        c.is_whitespace() || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
-    }) {
-        let t = tok.trim();
-        if looks_like_group_id(t) && all_groups.iter().any(|g| g["group_id"].as_str() == Some(t)) {
-            return Some(t);
-        }
-    }
-    None
-}
-
 fn resolve_live_group(
     all_groups: &[Value],
     ungrouped: &Value,
@@ -150,16 +122,15 @@ fn resolve_live_group(
         }
         return Ok(Ok(ug));
     }
-    if let Some(exact_gid) = extract_group_id_token(trimmed, all_groups) {
-        if let Some(found) = all_groups
-            .iter()
-            .find(|g| g["group_id"].as_str() == Some(exact_gid))
-        {
-            if found["archived"] == true {
-                return Ok(Err(Preview::Unavailable("inactive_group")));
-            }
-            return Ok(Ok(found.clone()));
-        }
+    if let Some(found) = all_groups
+        .iter()
+        .find(|g| g["group_id"].as_str() == Some(trimmed))
+    {
+        return if found["archived"] == true {
+            Ok(Err(Preview::Unavailable("inactive_group")))
+        } else {
+            Ok(Ok(found.clone()))
+        };
     }
     if looks_like_group_id(trimmed) {
         return Ok(Err(Preview::Unavailable("group_not_found")));
@@ -364,13 +335,7 @@ fn sanitize_linked_orders(
         .collect()
 }
 
-fn resolve_target_order<'a>(
-    call: &Call<'_>,
-    project: &str,
-    uid: &str,
-    b: &'a Board,
-    raw_sel: &str,
-) -> PlanCheck<&'a Order> {
+fn resolve_target_order<'a>(b: &'a Board, raw_sel: &str) -> PlanCheck<&'a Order> {
     let trimmed = raw_sel.trim();
     if trimmed.is_empty() {
         return invalid("missing_order");
@@ -379,117 +344,7 @@ fn resolve_target_order<'a>(
     if let Ok(idx) = b.index(trimmed).or_else(|_| b.index(bare)) {
         return Ok(Ok(&b.orders[idx]));
     }
-    if let Some(ord) = order::parse_order_ordinal(trimmed) {
-        let open_orders: Vec<&Order> = b
-            .orders
-            .iter()
-            .filter(|o| !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED"))
-            .collect();
-        if let Some(obs) = order::load_recent_observed_orders(call.db, call.turn, project, uid)? {
-            if obs["ordinal_ambiguous"] == true {
-                if open_orders.is_empty() {
-                    return Ok(Err(Preview::Unavailable("order_not_found")));
-                }
-                let choices = open_orders
-                    .iter()
-                    .map(|o| format!("{} · {} ({})", o.id, sanitize_short(&o.outcome), o.state))
-                    .collect();
-                return Ok(Err(clarify(
-                    "Order list was paged or multi-section; please confirm the exact work order · 工单列表曾翻页或含多个分段，请确认具体工单",
-                    choices,
-                )?));
-            }
-            let items = entries(&obs["items"]);
-            let Some(item) = items
-                .iter()
-                .find(|row| row["ordinal"].as_u64() == Some(ord as u64))
-            else {
-                return Ok(Err(Preview::Unavailable("order_ordinal_out_of_range")));
-            };
-            let Some(oid) = item["order_id"].as_str() else {
-                return Ok(Err(Preview::Unavailable("order_not_found")));
-            };
-            if let Ok(live_idx) = b.index(oid) {
-                return Ok(Ok(&b.orders[live_idx]));
-            }
-            return Ok(Err(Preview::Unavailable("order_not_found")));
-        }
-        if open_orders.is_empty() {
-            return Ok(Err(Preview::Unavailable("order_not_found")));
-        }
-        let choices = open_orders
-            .iter()
-            .map(|o| format!("{} · {} ({})", o.id, sanitize_short(&o.outcome), o.state))
-            .collect();
-        return Ok(Err(clarify(
-            "Order list has not been shown yet; please confirm the exact work order · 尚未展示工单列表，请确认要归组的具体工单",
-            choices,
-        )?));
-    }
-    let needle = people::fold(trimmed);
-    let exact_open: Vec<&Order> = b
-        .orders
-        .iter()
-        .filter(|o| {
-            !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                && people::fold(&o.outcome) == needle
-        })
-        .collect();
-    let exact_all: Vec<&Order> = if !exact_open.is_empty() {
-        exact_open
-    } else {
-        b.orders
-            .iter()
-            .filter(|o| people::fold(&o.outcome) == needle)
-            .collect()
-    };
-    match exact_all.as_slice() {
-        [one] => return Ok(Ok(*one)),
-        many if many.len() > 1 => {
-            let choices = many
-                .iter()
-                .map(|o| format!("{} · {} ({})", o.id, sanitize_short(&o.outcome), o.state))
-                .collect();
-            return Ok(Err(clarify(
-                "Which work order? · 请选择要归组的工单",
-                choices,
-            )?));
-        }
-        _ => {}
-    }
-    for tok in trimmed.split(|c: char| {
-        c.is_whitespace() || matches!(c, '·' | '(' | ')' | '[' | ']' | '（' | '）' | ',' | '，')
-    }) {
-        let t = tok.trim().trim_start_matches('#');
-        if !t.is_empty() {
-            if let Ok(idx) = b.index(t) {
-                return Ok(Ok(&b.orders[idx]));
-            }
-        }
-    }
-    let matches: Vec<&Order> = b
-        .orders
-        .iter()
-        .filter(|o| {
-            !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                && (people::fold(&o.outcome).contains(&needle)
-                    || people::fold(&o.id).contains(&needle))
-        })
-        .collect();
-    match matches.as_slice() {
-        [one] => Ok(Ok(*one)),
-        [] => Ok(Err(Preview::Unavailable("order_not_found"))),
-        many => {
-            let choices = many
-                .iter()
-                .map(|o| format!("{} · {} ({})", o.id, sanitize_short(&o.outcome), o.state))
-                .collect();
-            Ok(Err(clarify(
-                "Which work order? · 请选择要归组的工单",
-                choices,
-            )?))
-        }
-    }
+    Ok(Err(Preview::Unavailable("order_not_found")))
 }
 
 pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Preview> {
@@ -1239,7 +1094,7 @@ pub(super) fn preview(call: &Call<'_>, _env: &Value, prior: &Value) -> Result<Pr
                 .filter(|_| same_arg("group") && same_arg("action"))
                 .and_then(|pe| pe["group"]["group_id"].as_str())
                 .unwrap_or(g_sel);
-            let ord = match resolve_target_order(call, &proj_name, &uid, &b, eff_ord_sel)? {
+            let ord = match resolve_target_order(&b, eff_ord_sel)? {
                 Ok(o) => o,
                 Err(stop) => return Ok(stop),
             };

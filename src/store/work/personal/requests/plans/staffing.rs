@@ -381,54 +381,7 @@ fn choose_existing(
     let mut ref_diffs = vec![];
     for name in &input.people {
         let trimmed = name.trim();
-        let matches: Vec<&Value> = if let Some(ord) =
-            crate::store::work::personal::parse_display_ordinal(trimmed)
-        {
-            if recent_refs.is_empty() {
-                return Ok(Err(Preview::Unavailable("no_displayed_person_reference")));
-            }
-            let Some(ref_entry) = recent_refs
-                .iter()
-                .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
-            else {
-                return Ok(Err(Preview::Unavailable("ordinal_not_displayed")));
-            };
-            if ref_entry["ambiguous_order"] == true {
-                let ambig: Vec<&Value> = recent_refs
-                    .iter()
-                    .filter(|r| r["ambiguous_order"] == true)
-                    .filter_map(|r| {
-                        let ident = r["identity"].as_str()?;
-                        rows.iter().find(|p| p["identity"].as_str() == Some(ident))
-                    })
-                    .collect();
-                if ambig.len() > 1 {
-                    let choices = ambig
-                        .iter()
-                        .map(|p| {
-                            format!(
-                                "{} #{} · {} · {}",
-                                p["display_name"].as_str().unwrap_or_default(),
-                                p["id"].as_str().unwrap_or_default(),
-                                p["role"].as_str().unwrap_or_default(),
-                                p["availability"].as_str().unwrap_or_default()
-                            )
-                        })
-                        .collect();
-                    return Ok(Err(clarify("Which person? · 请选择同名人员", choices)?));
-                }
-                return Ok(Err(Preview::Unavailable("ambiguous_displayed_person")));
-            }
-            let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
-            let found: Vec<&Value> = rows
-                .iter()
-                .filter(|r| r["identity"].as_str() == Some(want_ident))
-                .collect();
-            if found.is_empty() {
-                return Ok(Err(Preview::Unavailable("person_identity_changed")));
-            }
-            found
-        } else {
+        let matches: Vec<&Value> = {
             let direct: Vec<&Value> = rows.iter().filter(|r| matches_person(r, trimmed)).collect();
             if !direct.is_empty() {
                 if direct.len() == 1

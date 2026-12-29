@@ -20,14 +20,11 @@ pub(super) fn sources(call: &Call<'_>) -> Result<Vec<String>> {
         if prior["state"] == "done" {
             break;
         }
-        if let Some(text) = prior["decision"]["text"].as_str() {
-            let (_, paths) = local_sources(text)?;
-            if !paths.is_empty() {
-                return Ok(paths);
-            }
+        if prior["decision"].get("local_sources").is_some() {
+            return selected_sources(&prior["decision"]);
         }
     }
-    local_sources(field(call.turn, "text")?).map(|pair| pair.1)
+    selected_sources(call.turn)
 }
 
 fn source(call: &Call<'_>, sources: &[String]) -> Result<Value> {

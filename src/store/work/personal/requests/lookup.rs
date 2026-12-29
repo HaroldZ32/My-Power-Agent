@@ -117,28 +117,11 @@ impl Call<'_> {
                 }
             };
         }
-        let needle = people::fold(project);
-        let mut options = Vec::new();
-        let mut names = self
-            .db
-            .prepare("SELECT project,uid FROM project_instances ORDER BY project")?;
-        let mut rows = names.query([])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
-            let uid: String = row.get(1)?;
-            let normalized = people::fold(&name);
-            let option = json!({"project":name,"instance":uid});
-            if project == name {
-                return Ok(vec![option]);
-            }
-            if normalized.contains(&needle) && options.len() < 9 {
-                options.push(option)
-            }
-        }
-        if options.len() > 8 {
-            return invalid("narrow_project_reference");
-        }
-        Ok(options)
+        Ok(self.db.query_row(
+            "SELECT project,uid FROM project_instances WHERE project=?",
+            [project],
+            |r| Ok(json!({"project": r.get::<_, String>(0)?, "instance": r.get::<_, String>(1)?})),
+        ).optional()?.into_iter().collect())
     }
 
     pub(super) fn membership(&self, project: &str) -> Result<String> {
@@ -3033,7 +3016,6 @@ impl Call<'_> {
             };
             if let Some(ref q) = query {
                 let hit = people::fold(&o.id).contains(q)
-                    || people::fold(&o.outcome).contains(q)
                     || (owner_verified && people::fold(&o.owner).contains(q))
                     || owner_raw_name.is_some_and(|n| people::fold(n).contains(q));
                 if !hit {
@@ -3908,72 +3890,6 @@ fn select_people_rows<'a>(
         };
     for raw in selectors {
         let trimmed = raw.trim();
-        if let Some(ord) = super::super::parse_display_ordinal(trimmed) {
-            if recent_refs.is_empty() {
-                unresolved.push(json!({
-                    "query": trimmed,
-                    "ordinal": ord,
-                    "reason": "no_displayed_person_reference",
-                }));
-                continue;
-            }
-            let Some(ref_entry) = recent_refs
-                .iter()
-                .find(|r| r["ordinal"].as_u64() == Some(ord as u64) && r["mentioned"] == true)
-            else {
-                unresolved.push(json!({
-                    "query": trimmed,
-                    "ordinal": ord,
-                    "reason": "ordinal_not_displayed",
-                }));
-                continue;
-            };
-            if ref_entry["ambiguous_order"] == true {
-                let ambig: Vec<Value> = recent_refs
-                    .iter()
-                    .filter(|r| r["ambiguous_order"] == true)
-                    .filter_map(|r| {
-                        let ident = r["identity"].as_str()?;
-                        all.iter().find(|p| p["identity"].as_str() == Some(ident))
-                    })
-                    .map(|m| {
-                        json!({
-                            "id": m["id"],
-                            "identity": m["identity"],
-                            "name": m["display_name"],
-                            "role": m["role"],
-                        })
-                    })
-                    .collect();
-                unresolved.push(json!({
-                    "query": trimmed,
-                    "ordinal": ord,
-                    "reason": "ambiguous_displayed_person",
-                    "matches": ambig,
-                }));
-                continue;
-            }
-            let want_ident = ref_entry["identity"].as_str().unwrap_or_default();
-            if let Some(live) = all
-                .iter()
-                .find(|p| p["identity"].as_str() == Some(want_ident))
-            {
-                record_ref_diff(ref_entry, live, trimmed, &mut ref_diffs);
-                if let Some(id) = live["id"].as_str() {
-                    if seen_ids.insert(id.to_owned()) {
-                        selected.push(live);
-                    }
-                }
-            } else {
-                unresolved.push(json!({
-                    "query": trimmed,
-                    "ordinal": ord,
-                    "expected_identity": want_ident,
-                    "reason": "identity_replaced_or_not_found",
-                }));
-            }
-            continue;
-        }
         let bare_id = trimmed.trim_start_matches('#');
         let folded = people::fold(trimmed);
         let exact_identity: Vec<&Value> = all
@@ -4330,6 +4246,9 @@ pub(super) fn observed_people(
             "view": view,
             "call_id": call_id,
         });
+        if row["identity"] == identity && row["assignee_ref"].is_string() {
+            entry["assignee_ref"] = row["assignee_ref"].clone();
+        }
         if let Some(project) = resource["project"].as_str() {
             entry["project"] = json!(project);
             entry["instance"] = resource["instance"].clone();
