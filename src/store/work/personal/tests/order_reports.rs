@@ -528,3 +528,34 @@ fn v17_replay_backlog_respects_the_consumer_page_and_keeps_resident_wakes_separa
         34
     );
 }
+
+#[test]
+fn v17_result_evidence_keeps_a_complete_digest_and_the_final_caveat() {
+    let mut s = store();
+    dispatch(&mut s, 1);
+    let evidence = format!(
+        "{} SHA-256 {}. Check rounding before publication.",
+        "Compatibility verified. ".repeat(30),
+        "0123456789abcdef".repeat(4)
+    );
+    assert!(evidence.len() > 768);
+    change(&mut s, |b| submit(&mut b.orders[0], &evidence)).unwrap();
+    consume(&mut s, true).unwrap();
+    let card = reports(&s).remove(0);
+    assert_eq!(card["order_receipt"]["evidence"], evidence);
+    let key = field(&card, "request_id").unwrap();
+    let batch = recovery::tick(&s.db, now_ms()).unwrap();
+    assert_eq!(batch["jobs"].as_array().unwrap().len(), 1);
+    let t = launch(&s.db, key).unwrap();
+    assert_eq!(t["order_report"]["evidence"], evidence);
+    assert!(t["order_report"]["outcome"].is_null());
+
+    let mut other = store();
+    dispatch(&mut other, 1);
+    let sensitive = format!("{} password=redaction-fixture", "checked ".repeat(100));
+    change(&mut other, |b| submit(&mut b.orders[0], &sensitive)).unwrap();
+    consume(&mut other, true).unwrap();
+    let withheld = reports(&other).remove(0);
+    assert_eq!(withheld["order_receipt"]["evidence"], "[withheld]");
+    assert!(!withheld.to_string().contains("redaction-fixture"));
+}
