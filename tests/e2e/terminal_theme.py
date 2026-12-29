@@ -87,7 +87,9 @@ def pages(tty, theme, pane_env=()):
         tty.type("/meeting")
         tty.keys("Enter")
         # The meeting list uses an accent and a bold marker on the page background.
-        check_styles(tty, theme, accent="› Decide · Login policy", body="Enter Actions")
+        # Members are checking in. There is no pending decision for the user.
+        tty.wait("Checking in", also=("Next · Check in",), absent=("Decide ·",))
+        check_styles(tty, theme, accent="› Login policy", body="Enter Actions")
     with tty.open(width=110, height=29, args=["memory"], ready="Model Config", pane_env=pane_env):
         check_styles(tty, theme, selected="▶ Memory Data Dir", body="Model Config")
         # Storage has no model target. The local error must not start discovery.

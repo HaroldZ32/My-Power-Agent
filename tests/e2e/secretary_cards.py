@@ -84,10 +84,12 @@ def exercise(lab):
             tty.type("开工")
             tty.wait("开工")
             tty.keys("Enter")
-            view = tty.wait("整个项目队列")
-            assert "现有调度可能启动工作" in view and "2 张就绪" in view
+            shared = messages()
+            tty.wait("a · 项目队列", also=("恢复新领取", "草稿和暂缓的工单继续保持锁定",
+                                          "2 张就绪", "执行器关闭", "确认后向项目读者共享原话", "Y 确认"))
             tty.keys("n")
-            assert not lab.board()["automatic"]
+            tty.wait("开工", absent=("Y 确认", "恢复新领取"))
+            assert lab.board() == board and messages() == shared
             assert lab.api("secretary", action="status")["version"] == grant["version"]
         with Terminal(lab).open() as tty:
             tty.project_view()
