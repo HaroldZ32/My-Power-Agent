@@ -519,3 +519,58 @@ fn manager_queue_initial_approval_replays_the_reservation_before_any_host_runs()
     );
     assert_eq!(orders(&s), 0);
 }
+
+#[test]
+fn manager_queue_offline_reservation_reuses_the_attempt_and_question_after_recovery() {
+    let (mut s, mut req) = prepare(false);
+    let mut question = req.clone();
+    question["tool"] = json!("chat_question");
+    question["args"] = json!({"question":"Q","choices":["A","B"]});
+    let root = s.secretary(&question).unwrap().value;
+    let answer = s
+        .secretary(&json!({"action":"personal.decide","id":root["request"],
+        "revision":root["revision"],"decision":"answer","choices":[1]}))
+        .unwrap()
+        .value;
+    finish(
+        &s.db,
+        &json!({"request_id":"mq-parent","attempt":req["attempt"],"answer":"R"}),
+    )
+    .unwrap();
+    let child = launch(&s.db, field(&answer, "resume_id").unwrap()).unwrap();
+    req["request_id"] = child["request_id"].clone();
+    req["attempt"] = child["starts"].clone();
+    let reservation = s.secretary(&req).unwrap().value;
+    let target = phase(&mut s, "pending", &Value::Null).unwrap()[0].clone();
+    let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+    assert_eq!(ticket["operation_id"], reservation["operation_id"]);
+    for changed in [true, false] {
+        let offline = phase(&mut s, "finish", &ticket).unwrap();
+        assert_eq!(offline["changed"], changed);
+        assert_eq!(offline["update"]["reason"], "manager_offline");
+        assert_eq!(s.secretary(&req).unwrap().value["state"], "blocked");
+        assert_eq!(orders(&s), 0);
+    }
+    finish(
+        &s.db,
+        &json!({"request_id":child["request_id"],"attempt":child["starts"],"answer":"R"}),
+    )
+    .unwrap();
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    assert_eq!(phase(&mut s, "pending", &target).unwrap(), json!([target]));
+    phase(&mut s, "send", &ticket).unwrap();
+    let mut advice = submit(&ticket);
+    advice["recommendation"] = json!("needs_review");
+    tool(&mut s, &ticket, "manager_submit", &advice).unwrap();
+    phase(&mut s, "finish", &ticket).unwrap();
+    let q = review_card(&s);
+    assert_eq!(q["manager_attempt"], target["attempt"]);
+    assert_eq!(q["root_question_id"], root["request"]);
+    assert_eq!(q["turn"], "mq-parent");
+    assert_eq!(q["call_turn"], child["request_id"]);
+    let approval = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],
+        "review_id":q["review_id"],"decision":"approve"});
+    assert!(s.secretary(&approval).unwrap().value["goal"].is_string());
+    assert_eq!(orders(&s), 1);
+    database::dispatch::verify(&s.db, 59).unwrap();
+}

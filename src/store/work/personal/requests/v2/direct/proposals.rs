@@ -42,6 +42,9 @@ fn preview(db: &Connection, turn: &Value, tool: &str, a: &Value) -> Result<Value
             {
                 return invalid("invalid_meeting_options");
             }
+            if !scope.board.seats.keys().all(|id| scope.visible_member(id)) {
+                return conflict("appointment_changed");
+            }
             let mut input = json!({"action":"meeting.open","expected_instance":uid,"version":scope.board.version,
                 "kind":"reserved","include_manager":true,"topic":field(a,"topic")?,"goal":field(a,"goal")?,
                 "question":field(a,"question")?,"impact":field(a,"impact")?,"options":a["options"]});
@@ -54,13 +57,20 @@ fn preview(db: &Connection, turn: &Value, tool: &str, a: &Value) -> Result<Value
         "chat_coordination" => {
             models::check_fields(a, &["action", "project_ref", "conflict_ref", "item"])?;
             let key = field(a, "conflict_ref")?;
-            let row = scope
+            let mut row = scope
                 .conflicts(db, uid)?
                 .into_iter()
                 .find(|row| row["conflict_ref"] == key)
                 .ok_or_else(|| Error::Conflict("coordination_changed".into()))?;
             if action == "move" && row["runnable"] != true {
                 return conflict("no_ready_alternative");
+            }
+            if action == "move" && turn["review_required"] == true {
+                director::coordination::owner::describe_move(
+                    db,
+                    &row["candidate"].clone(),
+                    &mut row,
+                )?;
             }
             Ok(json!({"kind":"coordination","target":target,"action":action,"review":row}))
         }
@@ -80,9 +90,9 @@ fn apply(tx: &Transaction<'_>, effect: &Value, op: &str) -> Result<ControlOutcom
             out.value = json!({"state":"done","meeting_id":out.value["meeting_id"],"phase":out.value["phase"]});
             out
         }
-        Some("coordination") if effect["action"] == "wait" => {
-            ControlOutcome::plain(json!({"state":"waiting","priority_changed":false}))
-        }
+        Some("coordination") if effect["action"] == "wait" => ControlOutcome::plain(
+            json!({"state":"done","decision":"wait","priority_changed":false}),
+        ),
         Some("coordination") if effect["action"] == "move" => {
             let m = director::appointment(tx)?;
             let mut plan = effect["review"].clone();

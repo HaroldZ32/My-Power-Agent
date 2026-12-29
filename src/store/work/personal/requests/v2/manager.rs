@@ -10,16 +10,17 @@ pub(in crate::store::work::personal) fn manager_review(
     if db.is_autocommit() {
         return conflict("transaction_required");
     }
-    let (key,call,attempt,state,question)=db.query_row("SELECT s.request,m.call_id,a.attempt,t.state,
+    let (key,call,call_turn,attempt,state,question)=db.query_row("SELECT s.request,m.call_id,c.turn,a.attempt,t.state,
             coalesce(m.question_id,(SELECT q.body->>'root_question_id' FROM chat_requests q
                 WHERE q.turn=s.request AND q.body->>'operation_id'=a.operation ORDER BY q.seq LIMIT 1))
         FROM dispatch_items i JOIN dispatch_sources s ON s.id=i.source
         JOIN dispatch_call_items m ON m.operation_id=i.evidence AND m.source_id=i.source AND m.item=i.slot+1
+        JOIN chat_calls c ON c.id=m.call_id AND c.session=s.session
         JOIN dispatch_actions a ON a.operation=m.operation_id AND a.source=i.source AND a.slot=i.slot AND a.uid=i.uid
         JOIN dispatch_attempts t USING(action,operation,attempt)
         WHERE m.operation_id=? AND m.protocol=2 AND m.op_kind='root' AND m.call_id IS NOT NULL
             AND i.constraints_json->>'dispatch_protocol'=2 AND a.action='manager' AND t.state IN ('reserved','completed')",
-        [op],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
+        [op],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<String>>(5)?)))?;
     let parent = receipt(db, &key)?;
     current(db, &parent)?;
     if db.execute("UPDATE personal_turns SET updated_ms=updated_ms WHERE request_id=? AND body->>'dispatch_protocol'=2 AND coalesce(body->>'cancelling',0)=0",[&key])?!=1{
@@ -40,7 +41,7 @@ pub(in crate::store::work::personal) fn manager_review(
     let root = question.as_deref().unwrap_or(&id);
     let body = json!({"dispatch_protocol":2,"operation_id":op,"root_question_id":root,"effect":effect,"manager_attempt":attempt,
         "limits":limits,"review_id":review,"review_sources":limits["review_sources"],"tool":"chat_goal","name":parent["name"],"original":parent["prompt"],
-        "audience":"human:0","requester":parent["to"],"model":parent["model"],"call_turn":key});
+        "audience":"human:0","requester":parent["to"],"model":parent["model"],"call_turn":call_turn});
     let now = now_ms();
     let revision:i64=db.query_row("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
         SELECT ?1,?2,?3,?4,?5,'plan',coalesce(max(revision),0)+1,?6,'item_pending',?7,?8,?9

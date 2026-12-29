@@ -84,6 +84,15 @@ pub(in crate::store::work) fn reconcile_delegation(
 // Never look up a replacement by project name, model name or manager ID.
 // Even a reappointment of the same person advances the epoch.
 fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
+    current_mandate(db, uid, b, true)
+}
+
+fn current_mandate(
+    db: &Connection,
+    uid: &str,
+    b: &Board,
+    retire_stale: bool,
+) -> Result<Option<Value>> {
     let Some((raw, deadline)) = db
         .query_row(
             "SELECT body,expires_ms FROM staffing_delegations WHERE uid=? AND state='active'",
@@ -120,7 +129,9 @@ fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
     } else {
         return Ok(Some(director::authority::recommendation(d)));
     };
-    close(db, &mut d, reason)?;
+    if retire_stale {
+        close(db, &mut d, reason)?;
+    }
     Ok(None)
 }
 
@@ -281,7 +292,7 @@ pub(in crate::store::work) fn nomination_pool(
     board: &Board,
     manager: &Value,
 ) -> Result<Vec<Value>> {
-    let Some(d) = active(db, uid, board)? else {
+    let Some(d) = current_mandate(db, uid, board, false)? else {
         return Ok(Vec::new());
     };
     if d["agent"] != manager["agent"] || d["epoch"] != manager["epoch"] {

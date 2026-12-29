@@ -82,6 +82,15 @@ impl Scope {
         })
     }
 
+    fn visible_member(&self, id: &str) -> bool {
+        self.target["leader"] == id
+            || self.target["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["agent"] == id)
+    }
+
     fn people(&self, db: &Connection) -> Result<Vec<Value>> {
         let mut people = Vec::new();
         for id in self.board.seats.keys() {
@@ -154,7 +163,11 @@ impl Scope {
             let stamp = director::coordination::scoped_observation(db, &self.manager, row)?;
             let candidate = &stamp["candidate"];
             let token = sha256_hex(&json!([uid, row["problem"], stamp, relations]).to_string());
-            let runnable = stamp["available"] == true && candidate["project"] == self.project.name;
+            let runnable = stamp["available"] == true
+                && candidate["project"] == self.project.name
+                && candidate["owner"]
+                    .as_str()
+                    .is_some_and(|id| self.visible_member(id));
             result.push(json!({"agent":row["agent"],"name":row["name"],"requests":requests,
                 "conflict_ref":token,"runnable":runnable,"candidate":if runnable{candidate.clone()}else{Value::Null},
                 "boards":stamp["boards"]}));
@@ -173,7 +186,7 @@ impl Scope {
                 let gate = admission::Gate::load(db, &self.project.name, b)?;
                 let mut rows = Vec::new();
                 for o in &b.orders {
-                    if !o.owner_verified {
+                    if !o.owner_verified || !self.visible_member(&o.owner) {
                         continue;
                     }
                     if view == "reports" {

@@ -107,6 +107,16 @@ pub(in crate::store::work) fn review(
     input: &mut Value,
     installed: &[&str],
 ) -> Result<Value> {
+    preview(db, p, b, input, Some(installed))
+}
+
+fn preview(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    input: &mut Value,
+    installed: Option<&[&str]>,
+) -> Result<Value> {
     let op = field(input, "action")?.to_owned();
     let uid = field(input, "expected_instance")?;
     if op == "meeting.policy" {
@@ -151,7 +161,7 @@ pub(in crate::store::work) fn review(
         }
     }
 
-    let mut review = m.preview(db, b, Some(installed))?;
+    let mut review = m.preview(db, b, installed)?;
     if op == "meeting.resume" && review["can_open"] != true {
         return conflict("meeting_participant_unavailable");
     }
@@ -182,13 +192,13 @@ pub(in crate::store::work) fn review(
         });
         // The caller runs the original edit under a rollback-only savepoint.
         // Only the final meeting request may publish an invitation or decision.
-        let result = m.edit(db, p, b, input, "0", Some(installed))?;
+        let result = m.edit(db, p, b, input, "0", installed)?;
         if op == "meeting.decide" {
             review["selection"] = result["selection"].clone();
         }
         if op == "meeting.reopen" {
             let next = Meeting::load(db, uid, field(&result, "meeting_id")?)?;
-            let mut rep = next.preview(db, b, Some(installed))?;
+            let mut rep = next.preview(db, b, installed)?;
             if rep["can_open"] != true {
                 return conflict("meeting_participant_unavailable");
             }
@@ -242,9 +252,12 @@ pub(in crate::store::work) fn manager_proposal(
     b: &Board,
     input: &mut Value,
 ) -> Result<Value> {
-    let meeting = Meeting::new(db, p, b, "0", input, None)?;
-    let mut review = meeting.preview(db, b, None)?;
-    input["preview"] = review["preview"].clone();
-    review["names"] = json!(meeting.display_names);
+    if input["action"] != "meeting.open" {
+        return conflict("office_dispatch_not_authorized");
+    }
+    let review = preview(db, p, &mut b.clone(), input, None)?;
+    if review["can_open"] != true {
+        return conflict("meeting_participant_unavailable");
+    }
     Ok(review)
 }

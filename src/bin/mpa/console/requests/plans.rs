@@ -440,7 +440,8 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "message" => message::review(e, lines),
         "meeting" => meeting::review(e, lines),
         "nomination" => lines.push(format!(
-            "{} {} #{} · {}",
+            "{} · {} {} #{} · {}",
+            label(&e["target"]["project"]),
             tr("Staffing recommendation", "补员推荐"),
             label(&e["candidate"]["name"]),
             label(&e["candidate"]["id"]),

@@ -147,7 +147,7 @@ impl ControlPlaneHandle {
                 tokio::select! {
                     _=stop.changed()=>return,
                     e=personal.recv()=>match e{
-                        Ok(e) if e["manager_queue"]==true || (pending && (e["settings"]==true || e["revoked"]==true))=>break,
+                        Ok(e) if e["manager_queue"]==true || (pending && (e["settings"]==true || e["recover"]==true || e["revoked"]==true))=>break,
                         Err(RecvError::Closed)=>return,
                         Err(RecvError::Lagged(_))=>break,
                         _=>(),
