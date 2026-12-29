@@ -319,6 +319,31 @@ pub fn decode_create(args: &Value, entry: Entry<'_>, technical: bool) -> Result<
     Ok(items)
 }
 
+/// A project answer narrows one previously admitted item. Its edges were
+/// checked with the entire batch, so they must not be treated as the graph
+/// of a new singleton. No answer can add, remove or redirect an edge.
+pub(super) fn decode_answer(
+    args: &Value,
+    entry: Entry<'_>,
+    technical: bool,
+    saved: &Create,
+) -> Result<Create> {
+    let mut input = args.clone();
+    let obj = input.as_object_mut().ok_or_else(bad_fields)?;
+    if obj.remove("action").as_ref() != Some(&json!("create"))
+        || obj.contains_key("item")
+        || obj.contains_key("items")
+    {
+        return conflict("resume_requires_bound_item");
+    }
+    obj.entry("after").or_insert_with(|| json!(saved.after));
+    let next = decode_item(input, saved.item, entry, technical)?;
+    if next.after != saved.after {
+        return conflict("dispatch_item_changed");
+    }
+    Ok(next)
+}
+
 fn check_dependencies(items: &[Create]) -> Result<()> {
     let mut remaining = BTreeMap::new();
     let mut dependents = BTreeMap::<i64, Vec<i64>>::new();
