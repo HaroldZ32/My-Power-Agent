@@ -53,9 +53,6 @@ pub(crate) fn read_for(path: &str, request: &Value) -> Option<Value> {
         ("/api/v1/secretary", "confirm") if request["approve"] == true => {
             return Some(json!({"action":"status"}))
         }
-        ("/api/v1/secretary", "draft") if request["step"] == "interpret" => {
-            json!({"action":"draft","step":"receipt","request_id":key})
-        }
         ("/api/v1/secretary", "staffing")
             if request["step"] == "apply" && request["plan"]["kind"] == "advice" =>
         {

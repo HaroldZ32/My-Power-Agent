@@ -129,18 +129,107 @@ fn progress_with_owner(v: &Value, owner: &str) -> String {
 }
 
 impl App {
-    pub(in crate::console) async fn preview_message(
+    pub(in crate::console) async fn inquiry_action(
         &mut self,
         client: &AdminClient,
-        value: String,
-        terminal: &mut ConsoleTerminal,
+        value: &str,
+        send: bool,
     ) -> Result<()> {
-        if self.pending_dialogue().is_some() {
-            return self.dialogue_turn(client, value, terminal).await;
+        if !send {
+            if let Some((_, prior)) = &self.composer.draft.inquiry {
+                if prior["sent"] == true {
+                    if prior["project"] != self.project
+                        || prior["expected_instance"] != self.data["board"]["instance"]
+                    {
+                        return Err("inquiry_review_changed".into());
+                    }
+                    let receipt = client
+                        .secretary(json!({"action":"inquiry.recover",
+                        "request_id":prior["request_id"],"project":prior["project"],
+                        "expected_instance":prior["expected_instance"]}))
+                        .await?;
+                    if receipt["request_id"] != prior["request_id"]
+                        || receipt["project"] != prior["project"]
+                        || receipt["instance"] != prior["expected_instance"]
+                    {
+                        return Err("inquiry_review_changed".into());
+                    }
+                    if receipt["status"] == "interrupted"
+                        && receipt["reason"] == "inquiry_not_reserved"
+                    {
+                        self.composer.draft.inquiry = None;
+                        return Err(tr(
+                            "The original key is closed. Review a new inquiry before sending.",
+                            "原代问未送达，请求号已关闭。请重新核对后再发送。",
+                        )
+                        .into());
+                    }
+                    if !receipt["matter_id"].is_string() || !receipt["summary"].is_string() {
+                        return Err("inquiry_review_changed".into());
+                    }
+                    self.composer.draft.inquiry = None;
+                    self.notice = text(&receipt["summary"]).into();
+                    return Ok(());
+                }
+            }
+            let mut request = json!({"action":"inquiry.preview","project":self.project,"expected_instance":self.data["board"]["instance"],
+                "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,"text":value});
+            let view = client.secretary(request.clone()).await.map_err(|e| {
+                if e.contains("secretary_authority_changed") {
+                    tr(
+                        "Allow this project in secretary settings first.",
+                        "请先在秘书设置中授权本项目。",
+                    )
+                    .to_owned()
+                } else {
+                    e
+                }
+            })?;
+            let target = &view["source"]["leader"];
+            let id = text(&target["address"]["id"]);
+            if view["status"] != "review"
+                || view["source"]["instance"] != request["expected_instance"]
+                || !view["review_id"].is_string()
+                || id.is_empty()
+            {
+                return Err("inquiry_review_changed".into());
+            }
+            let preview = format!(
+                "{} · {} #{}\n{}\n\n{}",
+                self.project,
+                view::visible(text(&target["name"])),
+                id,
+                view::visible(text(&view["question"])),
+                tr(
+                    "Send only this question? The leader may reply if authorized.",
+                    "仅发送这条问题？获授权的负责人可在空闲时回复。"
+                )
+            );
+            request["action"] = json!("inquiry.send");
+            request["confirm"] = json!(true);
+            request["review_id"] = view["review_id"].clone();
+            self.composer.draft.inquiry = Some((preview.clone(), request));
+            self.dialog = Some(Dialog::Confirm(Op::Inquiry(true), preview));
+            return Ok(());
         }
-        // A new project draft stays local. The assistant starts with a
-        // separate empty editor after the operator selects what to share.
-        self.project_draft_options();
+        let (old, request) = self
+            .composer
+            .draft
+            .inquiry
+            .as_mut()
+            .ok_or("inquiry_review_changed")?;
+        if value != *old
+            || request["project"] != self.project
+            || request["expected_instance"] != self.data["board"]["instance"]
+        {
+            return Err("inquiry_review_changed".into());
+        }
+        let outbound = request.clone();
+        request["sent"] = json!(true);
+        let result = client.secretary(outbound).await?;
+        self.composer.draft.inquiry = None;
+        self.refresh().await?;
+        self.notice = text(&result["summary"]).into();
         Ok(())
     }
 

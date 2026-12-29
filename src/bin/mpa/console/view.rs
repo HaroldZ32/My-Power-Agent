@@ -1150,11 +1150,9 @@ impl App {
                         | Op::ApplyProposal
                         | Op::Coordinate
                         | Op::BriefingApply
-                        | Op::Interpret(_)
                         | Op::Scope(..)
                         | Op::Direct(_)
                         | Op::Personal(_)
-                        | Op::Dialogue
                         | Op::Inquiry(_)
                 ) {
                     value.clone()

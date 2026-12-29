@@ -1121,3 +1121,55 @@ fn v26_project_forms_never_copy_the_draft_or_downgrade_to_send() {
     );
     assert_eq!(app.composer.draft.editor.text, "unshared");
 }
+
+#[test]
+fn verified_mention_follows_only_the_unchanged_selection_in_this_panel() {
+    use composer::Draft;
+    use KeyCode::{Char, Enter};
+    let press = |app: &mut App, code| assert!(app.key(KeyEvent::from(code)).is_none());
+    let mut app = App {
+        project: "demo".into(),
+        tab: Tab::Conversation,
+        data: json!({"board":{"instance":"v","seats":{"42":{"display_name":"person"}}}}),
+        ..App::default()
+    };
+    app.reset();
+    app.room.status = json!({"version":1,"policy":{"secretary":{"harness":"pi","model":"fixture"}},"capabilities":["secretary.interpret.v1"]});
+    let reference = json!({"agent_id":"42","member_ref":"ref-a"});
+    app.data["board"]["member_refs"]["42"] = reference.clone();
+    press(&mut app, Char('@'));
+    press(&mut app, Enter);
+    press(&mut app, Char('x'));
+    let original = app.composer.draft.editor.text.clone();
+    assert_eq!(
+        app.composer.draft.mention(&app.data["board"]).unwrap(),
+        Some(reference)
+    );
+    assert!(!original.contains("ref-a"));
+    app.dialog = None;
+    press(&mut app, KeyCode::Home);
+    press(&mut app, KeyCode::Delete);
+    app.paste("@");
+    assert_eq!(app.composer.draft.editor.text, original);
+    assert!(app.composer.draft.mention(&app.data["board"]).is_err());
+    app.composer.draft = Draft::default();
+    app.paste(&original);
+    assert!(app
+        .composer
+        .draft
+        .mention(&app.data["board"])
+        .unwrap()
+        .is_none());
+    app.dialog = None;
+    app.composer.draft = Draft::default();
+    press(&mut app, Char('@'));
+    app.data["board"]["member_refs"]["42"]["member_ref"] = json!("ref-b");
+    press(&mut app, Enter);
+    assert!(app.composer.draft.mention(&app.data["board"]).is_err());
+    app.composer.draft = Draft::default();
+    press(&mut app, Char('@'));
+    press(&mut app, Enter);
+    app.switch(Tab::Work);
+    app.switch(Tab::Conversation);
+    assert!(app.composer.draft.mention(&app.data["board"]).is_err());
+}

@@ -20,7 +20,6 @@ mod reading;
 mod requests;
 mod scope;
 mod staffing;
-mod understanding;
 mod view;
 mod work;
 use conversation::{Action, Room};
@@ -85,8 +84,7 @@ enum Op {
     SubmitAction,
     Proposal,
     ApplyProposal,
-    Interpret(bool),
-    Dialogue,
+    DraftReceipt,
     Local,
     Add,
     Open(usize),
@@ -170,16 +168,8 @@ impl Op {
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Proposal => tr("Local proposal", "本机拟办"),
-            Self::Local => tr(
-                "Keep local · revoke permission",
-                "仅本机处理 · 撤销会话授权",
-            ),
-            Self::Dialogue => tr(
-                "Chat with project access this session",
-                "本次会话与秘书对话并查项目",
-            ),
-            Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
-            Self::Interpret(true) => tr("Allow here this session", "本工程本次会话允许"),
+            Self::Local => tr("Keep local · close assistant", "保留原稿 · 关闭项目助手"),
+            Self::DraftReceipt => tr("Local proposal receipt", "本机拟办回执"),
             Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Availability => tr("People availability", "人员负载"),
             Self::Actions => tr("Project actions", "项目操作"),
@@ -223,6 +213,7 @@ impl Op {
                 "本机目录 · 填写绝对路径",
             )),
             Self::Assist(step) => step.prompt(),
+            Self::DraftReceipt => Some(tr("Original draft request number", "原拟办请求号")),
             Self::Talk(action) => action.prompt(),
             Self::Add => Some(tr(
                 "Folder path · use . for the current folder",
@@ -506,10 +497,6 @@ impl App {
                 self.local_only();
                 return cancel;
             }
-            Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
-            Op::Interpret(session) => {
-                self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
-            }
             Op::Inquiry(false)
                 if self
                     .composer
@@ -709,7 +696,7 @@ impl App {
                     self.add_local_source(&editor.text);
                     return None;
                 }
-                (Dialog::Write(op @ Op::Assist(_), editor), Enter)
+                (Dialog::Write(op @ (Op::Assist(_) | Op::DraftReceipt), editor), Enter)
                     if !editor.text.trim().is_empty() =>
                 {
                     return Some((*op, std::mem::take(&mut editor.text)));
@@ -968,27 +955,21 @@ impl App {
             Op::Proposal | Op::ApplyProposal => {
                 return self.proposal_action(&client, op, value).await
             }
-            Op::Interpret(session) => {
-                return self.interpret_action(&client, session, Some(&value)).await
-            }
+            Op::DraftReceipt => return self.draft_receipt(&client, value.trim()).await,
             Op::Local => {
                 self.local_only();
                 return Ok(());
-            }
-            Op::Dialogue => {
-                let raw = self.approve_dialogue(&value)?;
-                return self.dialogue_turn(&client, raw, terminal).await;
             }
             Op::Availability => return self.availability(&client).await,
             Op::Assist(step) => return self.assist_action(&client, step, value).await,
             Op::ReviewAction => return self.review_action(&client, &value).await,
             Op::SubmitAction => return self.submit_action(&client, value).await,
-            Op::Preview => return self.preview_message(&client, value, terminal).await,
-            Op::Talk(action) => {
-                return self
-                    .talk_action(&client, action, value, terminal, false)
-                    .await
+            Op::Preview => {
+                // A new project draft stays local. Sharing starts in a separate editor.
+                self.begin_assist(assistant::Step::Open);
+                return Ok(());
             }
+            Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -1369,9 +1350,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 return Ok(());
             }
             let model = matches!(op, Op::Talk(a) if a.hosted())
-                || matches!(op, Op::Interpret(_) | Op::Assist(assistant::Step::Submit))
-                || op == Op::Dialogue
-                || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
+                || matches!(op, Op::Assist(assistant::Step::Submit));
             // Paging uses the last painted anchor. Render once the older
             // rows are present, so a loading frame cannot eat the movement.
             if !matches!(
@@ -1468,9 +1447,6 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             }
             app.composer.live.clear();
             if let Err(e) = result {
-                if model {
-                    app.clear_dialogue();
-                }
                 app.composer.locating = false;
                 let e = if e == "service_unreachable_check_receipt" {
                     tr(

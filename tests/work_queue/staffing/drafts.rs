@@ -365,7 +365,7 @@ fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
     );
 }
 
-mod understanding;
+mod draft_scope;
 
 #[test]
 fn a_role_change_cannot_include_a_new_leader_in_a_revised_member_batch() {
