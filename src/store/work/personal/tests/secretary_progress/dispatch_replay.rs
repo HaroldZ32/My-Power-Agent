@@ -1,5 +1,7 @@
 use super::*;
 
+mod recovery_between_items;
+
 fn count(db: &Connection, query: &str) -> i64 {
     db.query_row(query, [], |r| r.get(0)).unwrap()
 }
