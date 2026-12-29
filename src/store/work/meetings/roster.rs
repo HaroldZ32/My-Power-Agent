@@ -194,6 +194,7 @@ impl Meeting {
             options,
             impact,
             required: reserved,
+            legacy_review: false,
             invitation: None,
             decision: None,
         };
@@ -415,6 +416,9 @@ impl Meeting {
         let mut next = Self::new(db, p, b, "0", &spec, Some(self))?;
         if self.reserved || self.question.required {
             next.question.required = true;
+            next.question.legacy_review = self.question.legacy_review
+                && r["kind"] != "reserved"
+                && !b.orders[b.index(&self.goal)?].meeting_decision;
             next.reserved = true;
         }
         next.proposal = self.proposal.clone();
@@ -540,12 +544,15 @@ pub(in crate::store::work) fn reconcile(
             }
             m.cancel(db, b, reason, false)?;
             m.unresolved(db, b)?;
-        } else if !m.question.required && b.orders[b.index(&m.goal)?].meeting_decision {
+        } else if (!m.question.required || m.question.legacy_review)
+            && b.orders[b.index(&m.goal)?].meeting_decision
+        {
             // The user can reserve the decision during an existing round,
             // even while its chair is reviewing the unchanged requirements.
             // Keep this roster and evidence. The chair must now cite a user
             // answer before closing, including for a reply already in flight.
             m.reserved = true;
+            m.question.legacy_review = false;
             m.invite(db)?;
             m.save(db)?;
         } else {

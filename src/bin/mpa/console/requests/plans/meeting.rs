@@ -79,6 +79,7 @@ fn next_responsible_text(nr: &Value, names: &Value) -> String {
         "summary" => tr("secretary draft summary", "秘书汇总意见草案"),
         "leader_review" => tr("leader review & conclusion", "工程负责人审阅并结会"),
         "decision" => tr("your decision", "等待你的决定"),
+        "review_legacy_invitation" => tr("check the old invitation", "核对旧版邀请"),
         "goal_queue_resumes" => tr(
             "held goal released to project leader",
             "解除会议挂起，交回工程负责人",

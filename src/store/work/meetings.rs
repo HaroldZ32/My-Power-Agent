@@ -84,6 +84,8 @@ struct Question {
     options: Vec<String>,
     impact: String,
     required: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    legacy_review: bool,
     invitation: Option<i64>,
     decision: Option<Value>,
 }
@@ -292,6 +294,7 @@ impl Meeting {
             Review if self.draft.is_none() => "summary",
             Review if self.coordination => "manager_review",
             Review => "leader_review",
+            WaitingUser if self.question.legacy_review => "review_legacy_invitation",
             WaitingUser => "decision",
             Finalizing => "archive",
             _ => "done",
@@ -373,7 +376,7 @@ impl Meeting {
             WaitingUser => json!({
                 "role": "user",
                 "agents": ["0"],
-                "step": "decision",
+                "step": self.next_step(),
             }),
             Finalizing => json!({
                 "role": "secretary",

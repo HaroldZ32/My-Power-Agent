@@ -179,6 +179,7 @@ impl Meeting {
         }
         match kind {
             "defer" => {
+                self.question.legacy_review = false;
                 if self.phase == Review && self.draft.is_some() {
                     self.phase = WaitingUser;
                 }
@@ -237,6 +238,7 @@ impl Meeting {
         let event = self.event(db, actor, "decision", &answer)?;
         answer["source"] = json!(event);
         self.inputs.push(event);
+        self.question.legacy_review = false;
         self.question.decision = Some(answer.clone());
         self.changed_material();
         self.matter(db, seq, "review", Some(self.chair()), self.next_step())?;
@@ -253,6 +255,7 @@ impl Meeting {
         self.question.text = label(r, "question", 2048)?;
         self.question.impact = label(r, "impact", 1536)?;
         self.question.options = options(r)?;
+        self.question.legacy_review = false;
         self.question.decision = None;
         self.question.required = true;
         self.reserved = true;

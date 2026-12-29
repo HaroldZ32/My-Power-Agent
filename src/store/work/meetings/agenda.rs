@@ -6,6 +6,9 @@ pub(in crate::store::work) fn migrate(db: &mut Connection) -> rusqlite::Result<(
     // The previous deadline was calculated from round_seconds. Preserve the
     // original clock and counts in the audit log, never turn them into a
     // deadline supplied by the user. Keep all holds, votes and invitations.
+    // An old invitation alone proves neither user intent nor a chair's
+    // request. Even a technical discussion without a manager invited the
+    // user at open. A later explicit request can reuse that invitation.
     let tx = db.transaction()?;
     tx.execute_batch(
         "UPDATE meeting_policy SET body=json_remove(body,'$.max_calls','$.max_rounds','$.timeout_seconds','$.round_seconds')
@@ -16,6 +19,15 @@ pub(in crate::store::work) fn migrate(db: &mut Connection) -> rusqlite::Result<(
               json_object('policy',body->'policy','deadline_ms',body->'deadline_ms','calls',body->'calls','stopped',body->'stopped'),
               updated_ms FROM requirement_meetings
           WHERE phase NOT IN ('CLOSED','CANCELLED') AND json_type(body,'$.calls') IS NOT NULL;
+         UPDATE requirement_meetings AS m SET body=json_set(body,'$.question.legacy_review',json('true'))
+          WHERE phase NOT IN ('CLOSED','CANCELLED') AND json_type(body,'$.calls') IS NOT NULL
+            AND body->>'$.question.required'=1 AND body->>'$.question.invitation' IS NOT NULL
+            AND body->>'$.question.decision' IS NULL
+            AND NOT EXISTS (SELECT 1 FROM meeting_events e WHERE e.uid=m.uid AND e.meeting=m.id
+              AND (e.kind IN ('amended','defer','decision')
+                OR (e.kind='opinion' AND e.body->>'$.opinion.reserved'=1)
+                OR (e.kind='review' AND (e.body->>'$.review.action'='ask'
+                                         OR e.body->>'$.review.kind'='goal_change'))));
          UPDATE requirement_meetings SET due_ms=body->>'$.manager.expires_ms',
           body=json_set(json_remove(body,'$.policy.max_calls','$.policy.max_rounds','$.policy.timeout_seconds',
               '$.policy.round_seconds','$.calls','$.manager.technical','$.deadline_ms'),
