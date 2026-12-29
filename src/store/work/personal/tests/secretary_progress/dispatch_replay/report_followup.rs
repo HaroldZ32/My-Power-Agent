@@ -1,6 +1,20 @@
 use super::*;
 
 const REPAIR: &str = "按刚才的报告修一下，连错五次锁十分钟，补个测试。";
+const QUESTIONS: &[&str] = &[
+    "Based on the last report, please give me a quick overview.",
+    "Based on the last report, please list the remaining risks.",
+    "Using the accepted report, please estimate the remaining effort.",
+    "Based on that report, please outline the next steps.",
+    "Using the accepted report, please provide a short digest.",
+    "Based on the last report, please tell us what went wrong.",
+    "按刚才的报告概括一下。",
+    "按刚才的报告估算一下。",
+    "根据这份排查报告，请归纳一下。",
+    "根据这份报告梳理一下，再说说影响。",
+    "请按照刚验收的调查报告大致测算一下。",
+    "按刚才的报告简单整理一下。",
+];
 
 fn submitted(managed: bool) -> Store {
     let mut s = store();
@@ -71,12 +85,44 @@ fn change(project: &str) -> Value {
 }
 
 #[test]
+fn requests_for_report_information_never_create_an_order_or_a_review() {
+    let mut unexpected = vec![];
+    for managed in [false, true] {
+        for prompt in QUESTIONS {
+            let s = reviewed(managed);
+            ask(&s.db, "long", prompt);
+            check(&s, "delta");
+            let pending = count(&s.db, "SELECT count(*) FROM chat_requests");
+            let p = propose(&s.db, "long", change("delta"));
+            if p["state"] == "waiting" {
+                let t = stop(&s.db, "long");
+                unexpected.push((prompt, managed, t["manager_consultation"].is_string()));
+                continue;
+            }
+            assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), pending);
+            assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_actions"), 0);
+            assert_eq!(current(&s, "delta").orders.len(), 1);
+            assert!(
+                !intent::report_instruction(&receipt(&s.db, "long").unwrap()),
+                "{prompt}"
+            );
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected (request, managed, auto-dispatch): {unexpected:?}"
+    );
+}
+
+#[test]
 fn just_reviewed_report_plus_an_instruction_dispatches_once() {
     for managed in [false, true] {
         for prompt in [
             REPAIR,
             "根据这份排查报告调整一下，补充回归验证。",
             "Based on the last report, please resolve the defect and add a regression test.",
+            "按刚才的报告改一下，补上估算逻辑的回归测试。",
+            "Based on that report, please patch the risk overview page.",
         ] {
             let mut s = reviewed(managed);
             ask(&s.db, "long", prompt);
