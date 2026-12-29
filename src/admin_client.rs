@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 mod upgrade;
-use crate::admin::{build_router, ADMIN_SOCK_FILE};
+use crate::admin::{activity, build_router, ADMIN_SOCK_FILE};
 use crate::control_plane::{
     FireAgentResult, HireAgentRequest, HireAgentResult, ProjectEvent, SpawnAgentResult,
 };
@@ -41,6 +41,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
 use tower::ServiceExt;
 
 /// One immutable form selection. Keep the same value (including its client
@@ -158,9 +159,124 @@ enum Transport {
 pub struct AdminClient {
     transport: Transport,
     concurrent_probes: Arc<AtomicBool>,
+    service_wait: Option<watch::Sender<bool>>,
+}
+
+// An interrupted request can be dropped mid-await. Resume the client's
+// local action timer on every exit, including cancellation.
+struct ServiceWait(watch::Sender<bool>);
+
+impl Drop for ServiceWait {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+type CallHeader<'a> = Option<(&'static str, &'a str)>;
+
+fn still_active(header: CallHeader<'_>, response: &http::HeaderMap) -> bool {
+    header.is_some_and(|(name, id)| {
+        name == activity::PROBE
+            && response
+                .get(activity::ACTIVE)
+                .is_some_and(|value| value == id)
+    })
+}
+
+// A successful health response, another turn's receipt or a pending
+// reservation cannot stand in for the original model response.
+fn completed(request: &Value, read: &Value, reply: Value) -> Option<Value> {
+    let key = request["request_id"].as_str()?;
+    if read["action"] == "inbox" {
+        if request["expected_instance"].is_string()
+            && reply["board"]["instance"] != request["expected_instance"]
+        {
+            return None;
+        }
+        // Select by the durable request key. A replay with a different
+        // payload must not borrow the first submission's receipt.
+        let digest = crate::store::sha256_bytes(&request.to_string());
+        let row = reply["entries"].as_array()?.iter().find(|row| {
+            row["input"]["request_id"] == key
+                && row["input"]["action"] == request["action"]
+                && row["input"]["project"] == request["project"]
+                && crate::store::sha256_bytes(&row["input"].to_string()) == digest
+                && row["seq"].is_u64()
+                && row["reply"].is_object()
+                && matches!(
+                    row["status"].as_str(),
+                    Some("pending" | "report" | "observation" | "delegated" | "stale")
+                )
+        })?;
+        if matches!(row["status"].as_str(), Some("delegated" | "stale")) {
+            let mut decision = row["decision"].clone();
+            if !matches!(request["action"].as_str(), Some("advise" | "refresh"))
+                || decision["status"] != row["status"]
+                || decision["seq"] != row["seq"]
+            {
+                return None;
+            }
+            if row["status"] == "delegated" {
+                if decision["applied"].is_null() || !decision["version"].is_u64() {
+                    return None;
+                }
+            } else if decision["reply"] != row["reply"]
+                || decision["refresh"]["seq"] != row["seq"]
+                || decision["refresh"]["project"] != request["project"]
+                || decision["refresh"]["expected_instance"] != reply["board"]["instance"]
+                || !decision["observed_version"].is_u64()
+                || !decision["current_version"].is_u64()
+            {
+                return None;
+            }
+            decision["ok"] = json!(true);
+            return Some(decision);
+        }
+        return Some(
+            json!({"ok":true,"seq":row["seq"],"status":row["status"],"reply":row["reply"]}),
+        );
+    }
+    if request["expected_instance"].is_string() && reply["instance"] != request["expected_instance"]
+        || request["project"].is_string()
+            && reply["project"] != request["project"]
+            && (read["action"] == "receipt" || reply["project"].is_string())
+        || reply["request_id"] != key
+    {
+        return None;
+    }
+    let status = reply["status"].as_str()?;
+    let done = match read["action"].as_str()? {
+        "receipt" => matches!(
+            status,
+            "done" | "interrupted" | "confirm" | "waiting" | "clarify"
+        ),
+        "draft" => {
+            request["project"].is_string()
+                && request["expected_instance"].is_string()
+                && (matches!(status, "answer" | "interrupted" | "discarded")
+                    || reply["draft_id"].is_string()
+                        && reply["origin"] == "interpreted"
+                        && matches!(status, "choose" | "review" | "cancelled"))
+        }
+        "staffing" => {
+            request["project"].is_string()
+                && request["expected_instance"].is_string()
+                && reply["kind"] == "advice"
+                && matches!(status, "done" | "stale" | "invalid")
+        }
+        _ => false,
+    };
+    done.then_some(reply)
 }
 
 impl AdminClient {
+    /// Observe a single foreground operation, including model calls
+    /// made conditionally after its local preview.
+    pub fn watch_service_wait(mut self, sender: watch::Sender<bool>) -> Self {
+        self.service_wait = Some(sender);
+        self
+    }
+
     pub fn connect_http(
         base_url: impl Into<String>,
         token: Option<String>,
@@ -172,7 +288,7 @@ impl AdminClient {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|err| err.to_string())?;
         let stream_client = reqwest::Client::builder()
@@ -181,6 +297,7 @@ impl AdminClient {
             .map_err(|err| err.to_string())?;
         Ok(Self {
             concurrent_probes: Default::default(),
+            service_wait: None,
             transport: Transport::Http {
                 base_url,
                 token: token.filter(|t| !t.trim().is_empty()),
@@ -193,6 +310,7 @@ impl AdminClient {
     pub fn connect_unix(socket_path: PathBuf) -> Self {
         Self {
             concurrent_probes: Default::default(),
+            service_wait: None,
             transport: Transport::Unix { socket_path },
         }
     }
@@ -361,6 +479,7 @@ impl AdminClient {
         let router = build_router(memory, "standalone", None);
         Ok(Self {
             concurrent_probes: Default::default(),
+            service_wait: None,
             transport: Transport::Standalone {
                 router,
                 _storage: std::sync::Arc::new(storage),
@@ -385,6 +504,67 @@ impl AdminClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        let Some((request, read)) = body
+            .as_ref()
+            .and_then(|input| activity::read_for(path, input).map(|read| (input, read)))
+        else {
+            return self
+                .send_json(method, path, body.as_ref(), None)
+                .await
+                .map(|(value, _)| value);
+        };
+        let id = crate::store::mint_random_hex(16).map_err(|error| error.to_string())?;
+        let _waiting = self.service_wait.clone().map(|tx| {
+            tx.send_replace(true);
+            ServiceWait(tx)
+        });
+        // Probe only the original, authenticated read. A second read closes
+        // the race between a still-pending snapshot and the call finishing.
+        // Legacy servers can supply a final receipt but cannot prove that a
+        // missing response is still in flight. Never replay the model call.
+        let observe = async {
+            loop {
+                tokio::time::sleep(crate::secretary::PROBE_AFTER).await;
+                for attempt in 0..2 {
+                    let check = self.send_json(
+                        Method::POST,
+                        path,
+                        Some(&read),
+                        Some((activity::PROBE, &id)),
+                    );
+                    if let Ok(Ok((receipt, active))) =
+                        tokio::time::timeout(Duration::from_secs(3), check).await
+                    {
+                        if receipt["ok"] == true {
+                            if let Some(done) = completed(request, &read, receipt) {
+                                return Ok(done);
+                            }
+                            if active {
+                                break;
+                            }
+                        }
+                    }
+                    if attempt == 1 {
+                        return Err("service_unreachable_check_receipt".into());
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            result = self.send_json(method, path, Some(request), Some((activity::CALL, &id))) => result.map(|(value,_)|value),
+            result = observe => result,
+        }
+    }
+
+    async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        header: CallHeader<'_>,
+    ) -> Result<(Value, bool), String> {
+        let service = header.is_some_and(|(name, _)| name == activity::CALL);
         match &self.transport {
             Transport::Http {
                 base_url,
@@ -396,22 +576,27 @@ impl AdminClient {
                 let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut builder = client.request(req_method, &url);
-                if matches!(path, "/api/v1/director" | "/api/v1/conversation") {
-                    builder = builder.timeout(Duration::from_secs(150));
-                } else if path == "/api/v1/config/test" {
-                    // Do not let reqwest's general 60s limit pre-empt a legacy batch.
-                    builder = builder.timeout(Self::LEGACY_TEST_BUDGET);
+                if let Some((name, id)) = header {
+                    builder = builder.header(name, id);
+                }
+                if !service {
+                    builder = builder.timeout(match path {
+                        "/api/v1/director" | "/api/v1/conversation" => Duration::from_secs(150),
+                        "/api/v1/config/test" => Self::LEGACY_TEST_BUDGET,
+                        _ => Duration::from_secs(60),
+                    });
                 }
                 if let Some(tok) = token {
                     builder = builder.bearer_auth(tok);
                 }
                 if let Some(json_body) = body {
-                    builder = builder.json(&json_body);
+                    builder = builder.json(json_body);
                 }
                 let resp = builder
                     .send()
                     .await
                     .map_err(|e| format!("HTTP error: {e}"))?;
+                let active = still_active(header, resp.headers());
                 let status = resp.status();
                 let text = resp
                     .text()
@@ -427,19 +612,28 @@ impl AdminClient {
                         .unwrap_or("request failed");
                     return Err(format!("HTTP {}: {msg}", status.as_u16()));
                 }
-                Ok(parsed)
+                Ok((parsed, active))
             }
             Transport::Unix { socket_path } => {
-                let stream = UnixStream::connect(socket_path)
-                    .await
-                    .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
-                Self::request_unix(stream, method, path, body).await
+                let connect = UnixStream::connect(socket_path);
+                let stream = if service {
+                    tokio::time::timeout(Duration::from_secs(10), connect)
+                        .await
+                        .map_err(|_| "timed out connecting to service".to_owned())?
+                } else {
+                    connect.await
+                }
+                .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
+                Self::send_unix(stream, method, path, body, header).await
             }
             Transport::Standalone { router, .. } => {
                 let mut builder = Request::builder()
                     .method(method)
                     .uri(path)
                     .header("accept", "application/json");
+                if let Some((name, id)) = header {
+                    builder = builder.header(name, id);
+                }
                 let req_body = match body {
                     Some(v) => {
                         builder = builder.header("content-type", "application/json");
@@ -455,6 +649,7 @@ impl AdminClient {
                     .oneshot(req)
                     .await
                     .map_err(|e| format!("standalone router error: {e}"))?;
+                let active = still_active(header, resp.headers());
                 let status = resp.status();
                 let raw = resp
                     .into_body()
@@ -476,23 +671,37 @@ impl AdminClient {
                         .unwrap_or("request failed");
                     return Err(format!("HTTP {}: {msg}", status.as_u16()));
                 }
-                Ok(parsed)
+                Ok((parsed, active))
             }
         }
     }
 
     // An installer can send a pause through the exact socket whose peer it verified.
+    #[cfg(target_os = "linux")]
     async fn request_unix(
         stream: UnixStream,
         method: Method,
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        Self::send_unix(stream, method, path, body.as_ref(), None)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    async fn send_unix(
+        stream: UnixStream,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        header: CallHeader<'_>,
+    ) -> Result<(Value, bool), String> {
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
             .map_err(|e| format!("UDS HTTP handshake failed: {e}"))?;
-        tokio::spawn(async move {
+        let mut connection = tokio::task::JoinSet::new();
+        connection.spawn(async move {
             let _ = conn.await;
         });
 
@@ -505,6 +714,9 @@ impl AdminClient {
             .uri(path)
             .header("host", "localhost")
             .header("accept", "application/json");
+        if let Some((name, id)) = header {
+            builder = builder.header(name, id);
+        }
         if !bytes.is_empty() {
             builder = builder.header("content-type", "application/json");
         }
@@ -515,6 +727,7 @@ impl AdminClient {
             .send_request(req)
             .await
             .map_err(|e| format!("UDS request failed: {e}"))?;
+        let active = still_active(header, resp.headers());
         let status = resp.status();
         let raw = resp
             .into_body()
@@ -536,7 +749,7 @@ impl AdminClient {
                 .unwrap_or("request failed");
             return Err(format!("HTTP {}: {msg}", status.as_u16()));
         }
-        Ok(parsed)
+        Ok((parsed, active))
     }
 
     pub async fn health(&self) -> Result<HealthInfo, String> {
@@ -1066,8 +1279,12 @@ impl AdminClient {
             .await
     }
 
-    pub async fn secretary(&self, request: Value) -> Result<Value, String> {
-        let request = crate::secretary::intent::require_support(request);
+    pub async fn secretary(&self, mut request: Value) -> Result<Value, String> {
+        // Legacy sends always require the same protocol. Never infer a
+        // transport capability from a user's punctuation or body.
+        if request["action"] == "send" && request.get("requires").is_none() {
+            request["requires"] = json!("secretary.followups.v1");
+        }
         self.request_json(Method::POST, "/api/v1/secretary", Some(request))
             .await
     }
@@ -1790,6 +2007,299 @@ fn url_encode(raw: &str) -> String {
 #[cfg(test)]
 mod probe_tests {
     use super::*;
+
+    #[test]
+    fn only_model_requests_suspend_the_console_timer() {
+        let service_request = |path: &str, req: &Value| activity::read_for(path, req).is_some();
+        let path = "/api/v1/secretary";
+        for step in [
+            "interrupt",
+            "recover_interpretation",
+            "receipt",
+            "current",
+            "edit",
+        ] {
+            assert!(!service_request(
+                path,
+                &json!({"action":"draft","step":step})
+            ));
+        }
+        assert!(service_request(
+            path,
+            &json!({"action":"draft","step":"interpret"})
+        ));
+        for (kind, expected) in [("team", false), ("advice", true)] {
+            assert_eq!(
+                service_request(
+                    path,
+                    &json!({"action":"staffing","step":"apply","plan":{"kind":kind}})
+                ),
+                expected
+            );
+        }
+        assert!(!service_request(
+            "/api/v1/conversation",
+            &json!({"action":"chat"})
+        ));
+        assert!(!service_request(
+            "/api/v1/director",
+            &json!({"action":"inbox"})
+        ));
+    }
+
+    #[tokio::test]
+    async fn legacy_capability_is_independent_of_input_and_never_added_to_structured_calls() {
+        use axum::{routing::post, Json};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("call.sock");
+        let socket = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = Router::new().route(
+            "/api/v1/secretary",
+            post(|Json(req): Json<Value>| async move { Json(req) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        for body in ["x", "x。y", "x\ny"] {
+            let reply = client
+                .secretary(json!({"action":"send","request_id":"k","text":body}))
+                .await
+                .unwrap();
+            assert_eq!(reply["text"], body);
+            assert_eq!(reply["requires"], "secretary.followups.v1");
+        }
+        for req in [
+            json!({"action":"send","request_id":"k","requires":"other"}),
+            json!({"action":"status"}),
+            json!({"action":"work.submit","request_id":"k"}),
+        ] {
+            assert_eq!(client.secretary(req.clone()).await.unwrap(), req);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn half_open_chat_returns_only_the_original_completed_receipt() {
+        use axum::{routing::post, Json};
+        use tokio::time::{advance, pause, resume, timeout};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route(
+            "/api/v1/conversation",
+            post(move |Json(req): Json<Value>| {
+                tx.send(req.clone()).unwrap();
+                async move {
+                    match req["action"].as_str() {
+                        // The provider finished but the original HTTP response was lost.
+                        Some("chat") => std::future::pending().await,
+                        Some("receipt") => Json(json!({"ok":true,"status":"done","project":"demo",
+                        "instance":"original","request_id":"once","summary":"verified"})),
+                        _ => Json(json!({"ok":true})),
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = AdminClient::connect_http(url, Some("loopback-device".into())).unwrap();
+        let turn = tokio::spawn(async move {
+            client
+                .conversation(
+                    json!({"action":"chat","project":"demo","expected_instance":"original",
+                "request_id":"once","text":"hello","use_host":true}),
+                )
+                .await
+        });
+        let bound = Duration::from_secs(2);
+        assert_eq!(
+            timeout(bound, seen.recv()).await.unwrap().unwrap()["action"],
+            "chat"
+        );
+        pause();
+        advance(crate::secretary::PROBE_AFTER).await;
+        resume();
+        let result = timeout(bound, turn)
+            .await
+            .expect("completed receipt must release the original waiter")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["summary"], "verified");
+        assert_eq!(
+            seen.try_recv().unwrap(),
+            json!({"action":"receipt","request_id":"once",
+            "project":"demo","expected_instance":"original"})
+        );
+        assert!(seen.try_recv().is_err());
+        server.abort();
+    }
+
+    #[test]
+    fn probes_reject_foreign_or_uncertain_receipts() {
+        let mut request = json!({"project":"demo","expected_instance":"original","request_id":"one",
+            "action":"chat","use_host":true,"text":"question"});
+        let read = activity::read_for("/api/v1/conversation", &request).unwrap();
+        let reply =
+            json!({"instance":"original","request_id":"one","project":"demo","status":"done"});
+        for field in ["request_id", "instance", "project", "status"] {
+            let mut changed = reply.clone();
+            changed[field] = json!("different");
+            assert!(completed(&request, &read, changed).is_none());
+        }
+        for (action, step) in [("draft", "interpret"), ("staffing", "apply")] {
+            request["action"] = json!(action);
+            request["step"] = json!(step);
+            request["plan"] = json!({"kind":"advice"});
+            let check = activity::read_for("/api/v1/secretary", &request).unwrap();
+            assert_eq!(
+                check,
+                json!({"action":action,"step":"receipt","project":"demo",
+                "expected_instance":"original","request_id":"one"})
+            );
+            let mut pending = reply.clone();
+            pending["status"] = json!("unknown");
+            assert!(completed(&request, &check, pending.clone()).is_none());
+            if action == "draft" {
+                pending = json!({"status":"review","draft_id":"verified","origin":"interpreted",
+                    "instance":"original","project":"demo"});
+                assert!(completed(&request, &check, pending.clone()).is_none());
+                let anonymous = json!({"action":"draft","request_id":"one"});
+                assert!(completed(&anonymous, &check, json!({"status":"answer"})).is_none());
+                pending["request_id"] = json!("one");
+            } else {
+                pending["kind"] = json!("advice");
+                pending["status"] = json!("done");
+            }
+            assert_eq!(completed(&request, &check, pending.clone()), Some(pending));
+        }
+        let ask = json!({"action":"ask","request_id":"one","project":"demo",
+            "expected_instance":"original","text":"question"});
+        let check = activity::read_for("/api/v1/director", &ask).unwrap();
+        let mut inbox = json!({"board":{"instance":"original"},"entries":[{
+            "input":ask,"seq":9,"status":"report","reply":{"summary":"ready"}}]});
+        assert_eq!(
+            check["receipt_for"],
+            json!({"action":"ask","request_id":"one"})
+        );
+        assert_eq!(completed(&ask, &check, inbox.clone()).unwrap()["seq"], 9);
+        let mut tampered = ask.clone();
+        tampered["text"] = json!("opaque-payload");
+        assert!(completed(&tampered, &check, inbox.clone()).is_none());
+        inbox["entries"][0]["input"]["request_id"] = json!("another");
+        assert!(completed(&ask, &check, inbox).is_none());
+    }
+
+    #[test]
+    fn probes_recover_only_matching_terminal_manager_decisions() {
+        let ask =
+            json!({"action":"advise","project":"demo","request_id":"one","expected_instance":"i"});
+        let check = activity::read_for("/api/v1/director", &ask).unwrap();
+        for decision in [
+            json!({"seq":42,"status":"delegated","version":12,"applied":{"id":"o"}}),
+            json!({"seq":42,"status":"stale","observed_version":10,"current_version":12,"reply":{},
+                    "refresh":{"seq":42,"action":"refresh","project":"demo","expected_instance":"i"}}),
+        ] {
+            let mut inbox = json!({"board":{"instance":"i"},"entries":[{"seq":42,"input":ask,"reply":{},
+                "status":decision["status"],"decision":decision}]});
+            let mut expected = decision.clone();
+            expected["ok"] = json!(true);
+            assert_eq!(completed(&ask, &check, inbox.clone()), Some(expected));
+            inbox["entries"][0]["decision"]["seq"] = json!(43);
+            assert!(completed(&ask, &check, inbox.clone()).is_none());
+            inbox["entries"][0]["decision"] = Value::Null;
+            assert!(completed(&ask, &check, inbox).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_http_checks_the_same_project_without_resending_the_turn() {
+        use axum::{routing::post, Json};
+        use tokio::sync::{mpsc, Notify};
+        use tokio::time::{advance, pause, resume, timeout};
+        for (path, action, read, server_mode) in [
+            ("/api/v1/conversation", "chat", "receipt", "current"),
+            ("/api/v1/director", "ask", "inbox", "current"),
+            ("/api/v1/conversation", "follow_up", "receipt", "legacy"),
+            ("/api/v1/conversation", "follow_up", "receipt", "failed"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let release = Arc::new(Notify::new());
+            let gate = release.clone();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let router = Router::new().route(
+                path,
+                post(move |headers: http::HeaderMap, Json(req): Json<Value>| {
+                    assert_eq!(headers["authorization"], "Bearer loopback-device");
+                    let gate = gate.clone();
+                    tx.send(req.clone()).unwrap();
+                    async move {
+                        if req["action"] == action {
+                            gate.notified().await;
+                        }
+                        Json(json!({"ok":server_mode!="failed","status":"generating"}))
+                    }
+                }),
+            );
+            let router = if server_mode == "current" {
+                router.layer(axum::middleware::from_fn_with_state(
+                    activity::Calls::default(),
+                    activity::track,
+                ))
+            } else {
+                router
+            };
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let (active, waiting) = watch::channel(false);
+            let client = AdminClient::connect_http(url, Some("loopback-device".into()))
+                .unwrap()
+                .watch_service_wait(active);
+            let mut req = json!({"project":"demo","expected_instance":"original",
+                    "action":action,"request_id":"once","text":"hello"});
+            if action != "ask" {
+                req["use_host"] = json!(true);
+            }
+            let task =
+                tokio::spawn(
+                    async move { client.request_json(Method::POST, path, Some(req)).await },
+                );
+            let limit = Duration::from_secs(3);
+            assert_eq!(
+                timeout(limit, rx.recv()).await.unwrap().unwrap()["request_id"],
+                "once"
+            );
+            assert!(*waiting.borrow());
+            pause();
+            advance(crate::secretary::PROBE_AFTER).await;
+            resume();
+            let mut probe = json!({"project":"demo","expected_instance":"original","action":read});
+            if read == "receipt" {
+                probe["request_id"] = json!("once");
+            } else {
+                probe["receipt_for"] = json!({"action":action,"request_id":"once"});
+            }
+            assert_eq!(timeout(limit, rx.recv()).await.unwrap().unwrap(), probe);
+            if server_mode == "current" {
+                pause();
+                advance(Duration::from_secs(40)).await;
+                resume();
+                release.notify_one();
+                assert_eq!(
+                    timeout(limit, task).await.unwrap().unwrap().unwrap()["ok"],
+                    true
+                );
+            } else {
+                assert_eq!(timeout(limit, rx.recv()).await.unwrap().unwrap(), probe);
+                assert_eq!(
+                    timeout(limit, task).await.unwrap().unwrap().unwrap_err(),
+                    "service_unreachable_check_receipt"
+                );
+                release.notify_one();
+            }
+            assert!(!*waiting.borrow());
+            assert!(rx.try_recv().is_err());
+            server.abort();
+        }
+    }
+
     #[test]
     fn probe_deadline_tracks_capability_across_reloads_and_clones() {
         let client = AdminClient::connect_unix("unused".into());

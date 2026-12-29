@@ -7,7 +7,6 @@ pub(in crate::console) enum Subject {
     Resident,
     Order,
     ReportedOrder(u64),
-    Test,
 }
 
 impl Subject {
@@ -15,10 +14,8 @@ impl Subject {
         match self {
             Self::Resident=>tr("Reply to this leader only. May wake their client. Grants no Git permissions.",
                 "答复当前负责人，可能唤醒其客户端。不授予 Git 权限。"),
-            Self::Order|Self::ReportedOrder(_)=>tr("Returns this order to the queue with its existing permissions.",
-                "原工单按原有权限恢复排队。"),
-            Self::Test=>tr("Review the task or team next. No changes until approval. Enter your own test goal if needed.",
-                "接着核对工单或人员。批准前无变更。也可自填测试目标。"),
+            Self::Order|Self::ReportedOrder(_)=>tr("Returns this order to the queue. Existing scheduling can incur charges. Adds no permissions.",
+                "原工单恢复排队。已有调度可能计费。不会增加授权。"),
         }
     }
 }
@@ -170,16 +167,6 @@ impl App {
         true
     }
 
-    pub(in crate::console) fn clarify_test(&mut self) {
-        self.personal.panel = Some(Panel::workplace(
-            Subject::Test,
-            json!({"id":"local-test","revision":1,"question":tr("Add a test case or a tester?","要加一个测试用例，还是加一名测试人员？")}),
-            &self.project,
-            &json!("0"),
-            &json!({"choices":[tr("Test case","测试用例"),tr("Tester","测试人员")]}),
-        ));
-    }
-
     pub(in crate::console) async fn respond(
         &mut self,
         client: &AdminClient,
@@ -224,17 +211,6 @@ impl App {
                 answer["action"] = json!("answer");
                 answer["id"] = o["id"].clone();
                 edit(client, &self.project, &mut board, answer).await?;
-            }
-            Subject::Test => {
-                if r["choices"][0] == 2 {
-                    let (_, next) = self
-                        .start_staffing(Value::Null)
-                        .ok_or("staffing_unavailable")?;
-                    return self.staffing_action(client, &next).await;
-                }
-                let goal=r["text"].as_str().unwrap_or_else(||tr("Add one regression test for the current requirement and report how to run it and its result.","为当前需求补充一个回归测试用例，给出运行方法和验证结果"));
-                self.dialog = Some(Dialog::Confirm(Op::New, goal.into()));
-                return Ok(());
             }
         }
         self.load_project(client, self.project.clone(), false)

@@ -93,6 +93,9 @@ impl App {
     }
 
     pub(super) fn switch(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.composer.draft.expire_mention();
+        }
         if let Some(i) = self.tab.position() {
             self.nav.positions[i] = self.position();
         }

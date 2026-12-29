@@ -29,6 +29,25 @@ fn runtime_label(v: &Value) -> String {
     s
 }
 
+fn review_key(d: &Value) -> Value {
+    json!({"project":d["project"],"expected_instance":d["instance"],"draft_id":d["draft_id"],
+        "revision":d["revision"],"review_id":d["review_id"]})
+}
+
+fn choice_label(choice: &Value) -> String {
+    if choice["need"].is_object() {
+        staffing::summary(&choice["need"])
+    } else if choice["identity"].is_string() {
+        person_label(choice)
+    } else {
+        format!(
+            "{} · {}",
+            text(&choice["name"]),
+            runtime_label(&choice["runtime"])
+        )
+    }
+}
+
 fn change_line(change: &Value) -> String {
     let field = match text(&change["field"]) {
         "version" => tr("Board revision", "看板版本"),
@@ -71,25 +90,19 @@ fn change_line(change: &Value) -> String {
 fn reason(v: &Value) -> &str {
     match text(&v["reason"]) {
         "missing_leader" => tr(
-            "No leader. Include a leader or use /staff.",
-            "还没有负责人。可补充“安排一位负责人”或用 /staff。",
+            "Use /staff to select a leader.",
+            "还没有负责人。请用 /staff 选人。",
         ),
         "no_staffing_need" | "unknown_staffing_need" | "stale_staffing_need" => tr(
             "No matching live staffing request. Refresh or cancel and open /staff.",
             "缺员申请不存在或已变化。请刷新，或取消后用 /staff 查看。",
         ),
-        "choose_staffing_need" => tr(
-            "Choose the staffing request by number.",
-            "请按序号选择要处理的缺员申请。",
-        ),
+        "choose_staffing_need" => tr("Select a staffing request.", "请选择要处理的缺员申请。"),
         "too_many_staffing_additions" => tr(
             "Choose fewer members than the remaining vacancies or fill them exactly.",
             "增补人数超过剩余缺口，请减少人数。",
         ),
-        "choose_source" => tr(
-            "Choose the login by number.",
-            "请选择登录来源，可回复“第二个”。",
-        ),
+        "choose_source" => tr("Select a login.", "请选择登录来源。"),
         "model_source_unavailable" => tr("Check this login and refresh.", "请核对登录来源后刷新。"),
         "name_required" => tr("Name the new person.", "请说明新成员叫什么。"),
         "insufficient_people" => tr(
@@ -108,7 +121,7 @@ fn reason(v: &Value) -> &str {
             "The Pi model suffix and effort differ. Choose the base model and one level.",
             "Pi 模型后缀与强度不一致。请改选不带后缀的型号，再选一个强度。",
         ),
-        "choose_member" => tr("Choose a person by number.", "请按序号选择人选。"),
+        "choose_member" => tr("Select a person.", "请选择人选。"),
         "runtime_changed" | "model_unavailable" | "no_compatible_runtime" => tr(
             "No matching configuration. Select another or open /model.",
             "没有匹配的配置，可另选或按 /model 管理。",
@@ -158,57 +171,6 @@ impl App {
         )
     }
 
-    pub(super) fn draft_control(&self, raw: &str) -> bool {
-        !self.project.is_empty() && drafts::matches(raw)
-    }
-
-    pub(super) fn proposal_route(&self, raw: &str) -> bool {
-        // Keep the explicit intake-linked wizard and its scoped receipts.
-        if self.linked_intake().is_some() && staffing::recommend_hint(raw) {
-            return false;
-        }
-        if !self.proposal_active()
-            && (staffing::leader_hint(raw).is_some()
-                || matches!(
-                    raw.trim().trim_end_matches(['?', '？', '。']),
-                    "换模型" | "模型" | "谁有空" | "who is free"
-                )
-                || raw.ends_with("换模型"))
-        {
-            return false;
-        }
-        agent_channel::secretary::proposal::handles(raw, self.proposal_active())
-    }
-
-    pub(super) fn start_proposal(&mut self, raw: String) -> Dispatch {
-        if !items(&self.room.status["capabilities"])
-            .iter()
-            .any(|v| v == "secretary.drafts.v1")
-        {
-            if self.staffing_supported() {
-                return self.start_staffing(Value::Null);
-            }
-            self.dialog = Some(Dialog::Notice(
-                tr(
-                    "Upgrade the daemon for local staffing. Draft retained.",
-                    "请升级服务以便本机组队。原话仍保留。",
-                )
-                .into(),
-            ));
-            return None;
-        }
-        if self.proposal_active()
-            && matches!(
-                raw.trim_end_matches(['。', '.']),
-                "就按这个办" | "确认" | "好" | "核对" | "review" | "ok"
-            )
-        {
-            self.composer.draft.sent(Action::Write, &raw);
-            return self.review_proposal();
-        }
-        Some((Op::Proposal, raw))
-    }
-
     pub(super) fn review_proposal(&mut self) -> Dispatch {
         if self.data["local_answer"]["status"] == "drafts" {
             // The visible rows are choices, never an approval of a hidden draft.
@@ -217,9 +179,10 @@ impl App {
         }
         let d = &self.data["proposal"];
         if d["status"] == "review" && d["review_id"].is_string() {
+            self.composer.reviewed_proposal = Some(review_key(d));
             self.dialog = Some(Dialog::Confirm(Op::ApplyProposal, self.proposal_text(d)));
         } else if d["status"] == "created" {
-            return Some((Op::Proposal, "resume".into()));
+            return Some((Op::Proposal, json!({"step":"refresh","project":self.project,"expected_instance":self.data["board"]["instance"],"draft_id":d["draft_id"],"revision":d["revision"]}).to_string()));
         } else if d.is_object() {
             self.dialog = Some(Dialog::Notice(self.proposal_text(d)));
         }
@@ -295,24 +258,10 @@ impl App {
             lines.push(format!(
                 "{} · {}",
                 reason(d),
-                tr("Type a change or cancel", "可直接修改或说“取消”")
+                tr("Ctrl+K · Choose or refresh", "Ctrl+K · 选择或复核")
             ));
             for (i, choice) in items(&d["choices"]).iter().enumerate() {
-                lines.push(format!(
-                    "{}. {}",
-                    i + 1,
-                    if choice["need"].is_object() {
-                        staffing::summary(&choice["need"])
-                    } else if choice["id"].is_string() {
-                        person_label(choice)
-                    } else {
-                        format!(
-                            "{} · {}",
-                            text(&choice["name"]),
-                            runtime_label(&choice["runtime"])
-                        )
-                    }
-                ));
+                lines.push(format!("{}. {}", i + 1, choice_label(choice)));
             }
         }
         if d["status"] == "choose" && !items(&d["available_levels"]).is_empty() {
@@ -491,10 +440,7 @@ impl App {
         if answer.is_object() {
             let choose = answer["reason"] == "choose_member" && self.capability("work.links.v1");
             let heading = if choose {
-                tr(
-                    "Repeat the question using #number.",
-                    "请带 #编号 重新提问。",
-                )
+                tr("Open the member from related work.", "从关联工作打开成员。")
             } else {
                 reason(answer)
             };
@@ -531,8 +477,8 @@ impl App {
         let mut summary = self.proposal_text(d);
         if d["status"] == "review" {
             summary.push_str(tr(
-                "\nCtrl+Y Review · type to revise or cancel",
-                "\nCtrl+Y 核对 · 输入修改或取消",
+                "\nCtrl+Y Review · Ctrl+K Draft controls",
+                "\nCtrl+Y 核对 · Ctrl+K 草案操作",
             ));
         }
         if d["status"] == "choose" {
@@ -546,8 +492,8 @@ impl App {
         }
         if self.capability("secretary.drafts.multiple.v1") && self.proposal_active() {
             summary.push_str(tr(
-                "\ndefer draft · list drafts · new draft …",
-                "\n暂缓草案 · 列出草案 · 另起草案 …",
+                "\nCtrl+K · Defer or resume a draft",
+                "\nCtrl+K · 暂缓或恢复草案",
             ));
         }
         Some(summary)
@@ -572,13 +518,51 @@ impl App {
                 request["revision"] = current["revision"].clone();
             }
             if op == Op::ApplyProposal {
-                if current["status"] != "review" || self.proposal_text(current) != raw {
+                if current["status"] != "review"
+                    || self.composer.reviewed_proposal.take() != Some(review_key(current))
+                    || current["instance"] != request["expected_instance"]
+                    || current["project"] != request["project"]
+                {
                     return Err("stale_draft_revision".into());
                 }
                 request["step"] = json!("apply");
                 request["review_id"] = current["review_id"].clone();
             } else {
-                drafts::request(self, &raw, &mut request)?;
+                let pick: Value =
+                    serde_json::from_str(&raw).map_err(|_| "invalid_draft_selection")?;
+                if pick["project"] != request["project"]
+                    || pick["expected_instance"] != request["expected_instance"]
+                {
+                    return Err("stale_project_instance".into());
+                }
+                if pick["step"] == "list" {
+                    request = json!({"action":"draft","step":"list","project":self.project,"expected_instance":request["expected_instance"],"offset":pick["offset"]});
+                } else {
+                    if pick["draft_id"] != request["draft_id"]
+                        || pick["revision"] != request["revision"]
+                        || !matches!(
+                            text(&pick["step"]),
+                            "defer" | "refresh" | "select" | "cancel" | "undo" | "pick"
+                        )
+                    {
+                        return Err("stale_draft_revision".into());
+                    }
+                    request["step"] = pick["step"].clone();
+                    if pick["step"] == "pick" {
+                        if current["status"] != "choose"
+                            || !pick["candidate_ref"].is_string()
+                            || !items(&current["choices"])
+                                .iter()
+                                .any(|v| v["candidate_ref"] == pick["candidate_ref"])
+                        {
+                            return Err("stale_draft_candidate".into());
+                        }
+                        request["candidate_ref"] = pick["candidate_ref"].clone();
+                    } else if pick["step"] == "select" {
+                        request["selected_id"] = pick["selected_id"].clone();
+                        request["selected_revision"] = pick["selected_revision"].clone();
+                    }
+                }
             }
             if request["step"] != "list" {
                 self.composer.pending_proposal = Some(request.clone());
@@ -592,7 +576,7 @@ impl App {
                     self.composer.pending_proposal = None;
                     return Err(tr(
                         "This person already exists. Continue with them, or cancel this draft before changing the headcount.",
-                        "成员已建，请输入“继续”核对这位成员。要修改人数，请先取消本次办理。",
+                        "成员已建，请通过 Ctrl+Y 核对这位成员。要修改人数，请先取消本次办理。",
                     ).into());
                 }
                 if recovering
@@ -612,7 +596,7 @@ impl App {
                         "{e} · {}",
                         tr(
                             "Recheck with refresh. Draft kept.",
-                            "输入“刷新”重新核对，原稿已保留。"
+                            "请刷新后重新核对，原稿已保留。"
                         )
                     ));
                 }
@@ -622,9 +606,6 @@ impl App {
         self.composer.pending_proposal = None;
         if d["instance"] != request["expected_instance"] {
             return Err("stale_project_instance".into());
-        }
-        if !recovering && op == Op::Proposal && d["reason"] != "not_understood" {
-            self.composer.draft.sent(Action::Write, &raw);
         }
         if d["status"] == "deferred" {
             self.data["proposal"] = Value::Null;
@@ -693,13 +674,16 @@ fn draft_receipt_number_from_the_console_recovers_the_applied_turn_after_reopen(
             .unwrap()
             .value
     };
-    for (kind, raw) in [
-        ("team", "加一名工程成员和负责人，用 Codex"),
-        ("runtime", "给工程成员都换成 Pi，负责人别动"),
+    for (kind, intent) in [
+        ("team", json!({"leader":true,"count":1,"harness":"codex"})),
+        (
+            "runtime",
+            json!({"change":true,"all_members":true,"harness":"pi"}),
+        ),
     ] {
         let review = draft(
             &mut store,
-            json!({"step":"edit","request_id":format!("edit-{kind}"),"text":raw}),
+            json!({"step":"edit","request_id":format!("edit-{kind}"),"text":"opaque","intent":intent}),
         );
         assert_eq!(review["preview"]["kind"], kind, "{}", review["reason"]);
         let apply = json!({"step":"apply","request_id":format!("apply-{kind}"),

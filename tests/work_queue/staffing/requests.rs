@@ -381,18 +381,18 @@ fn a_staffing_draft_links_only_an_explicit_need_and_previews_the_remaining_wait(
     let run = internal(&mut s, W::Next);
     complete(&mut s, &run, need(1));
     let open = needs(&mut s, &q).remove(0);
-    let draft = |text: &str, key: &str| {
+    let draft = |shortage: bool, key: &str| {
         json!({"action":"draft","project":"team","expected_instance":q["expected_instance"],
-        "step":"edit","request_id":key,"text":text})
+        "step":"edit","request_id":key,"text":"opaque","intent":{"count":1,"shortage":shortage}})
     };
-    let normal = staff(&mut s, draft("加一个工程成员", "normal")).unwrap();
+    let normal = staff(&mut s, draft(false, "normal")).unwrap();
     assert_eq!(normal["status"], "review");
     assert!(normal["preview"]["need"].is_null());
-    let mut cancel = draft("取消", "cancel");
+    let mut cancel = json!({"action":"draft","project":"team","expected_instance":q["expected_instance"],"step":"cancel","request_id":"cancel"});
     cancel["draft_id"] = normal["draft_id"].clone();
     cancel["revision"] = normal["revision"].clone();
     staff(&mut s, cancel).unwrap();
-    let d = staff(&mut s, draft("给缺员申请补一名工程成员", "fill")).unwrap();
+    let d = staff(&mut s, draft(true, "fill")).unwrap();
     assert_eq!(d["preview"]["need"]["id"], open["id"]);
     assert_eq!(d["preview"]["remaining_after"], 0);
     assert_eq!(d["may_start"], true);

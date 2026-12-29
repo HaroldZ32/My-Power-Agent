@@ -45,6 +45,10 @@ fn load(tx: &Connection, uid: &str) -> Result<Value> {
     .map(Option::unwrap_or_default)
 }
 
+fn candidate_ref(d: &Value, choice: &Value) -> String {
+    sha256_hex(&json!([d["instance"], d["draft_id"], d["revision"], choice]).to_string())
+}
+
 fn public(d: &Value) -> Value {
     let mut reply = d.clone();
     if let Some(o) = reply.as_object_mut() {
@@ -58,6 +62,21 @@ fn public(d: &Value) -> Value {
             "pinned_need",
         ] {
             o.remove(key);
+        }
+    }
+    if active(d)
+        && !rows(&d["undo"]).is_empty()
+        && !d["created"].is_object()
+        && d["status"] != "created"
+    {
+        reply["can_undo"] = json!(true);
+    }
+    if d["status"] == "choose" {
+        if let Some(choices) = reply.get_mut("choices").and_then(Value::as_array_mut) {
+            for choice in choices {
+                let key = candidate_ref(d, choice);
+                choice["candidate_ref"] = json!(key);
+            }
         }
     }
     // Only expose the identity and display name frozen by this review.
@@ -121,51 +140,34 @@ fn active(d: &Value) -> bool {
     d.is_object() && d["status"] != "cancelled" && d["status"] != "done"
 }
 
-fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
+fn merge(d: &mut Value, next: Intent) -> Result<()> {
     if next.count.is_some_and(|n| i64::try_from(n).is_err()) {
         return invalid("invalid_member_count");
     }
     let mut current: Intent = serde_json::from_value(d["intent"].clone()).unwrap_or_default();
-    // Keep the original utterance for display. Recheck an explicit list
-    // even when the number of seats did not change. Retain the latest
-    // request across refresh, retries and settings-only revisions.
-    let raw = field(d, "last")?;
-    let list = !next.change
-        && !next.create
-        && !next.leader
-        && next.name.is_none()
-        && next
-            .count
-            .is_some_and(|n| n > 1 && resolve::member_list(raw, n).1);
-    let changed_selector = next.name.as_deref().is_some_and(|name| {
-        let previous = d["selection_text"]
-            .as_str()
-            .or_else(|| d["original"].as_str())
-            .unwrap_or_default();
-        next.name != current.name
-            || resolve::numeric_mention(raw, name) != resolve::numeric_mention(previous, name)
-    });
-    if list || changed_selector {
-        d["selection_text"] = d["last"].clone();
-    }
-    if next.create && !current.create || list || changed_selector {
+    let selector = next.agent_id.is_some() || next.name.is_some() || next.names.is_some();
+    if next.create && !current.create || selector {
         if d["created"].is_object() {
             return conflict("identity_already_created");
         }
         d["binding"] = Value::Null;
+        d["selection_text"] = Value::Null;
         current.name = None;
+        current.names = None;
+        current.agent_id = None;
     }
     if next.all_members {
         if d["created"].is_object() || current.create {
             return conflict("conflicting_request");
         }
-        // A frozen person (including an indexed choice) is not the member
-        // set. Rebuild the whole selection with the role filter.
+        // An explicit change to all members requires a fresh roster.
         d["binding"] = Value::Null;
         current.name = None;
-        next.name = None;
+        current.agent_id = None;
+        current.names = None;
+        d["selection_text"] = Value::Null;
         current.all_members = true;
-    } else if next.name.is_some() {
+    } else if selector {
         current.all_members = false;
     }
     if next.count.is_some() && next.count != current.count {
@@ -190,11 +192,16 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
     current.shortage |= next.shortage;
     current.leader |= next.leader;
     current.change |= next.change;
-    current.name = next.name.take().or(current.name);
+    current.name = next.name.or(current.name);
+    current.names = next.names.or(current.names);
+    current.agent_id = next.agent_id.or(current.agent_id);
     current.model = next.model.or(current.model);
     current.harness = next.harness.or(current.harness);
     current.source = next.source.or(current.source);
     current.effort = next.effort.or(current.effort);
+    if !current.valid() {
+        return invalid("invalid_staffing_constraints");
+    }
     d["intent"] = json!(current);
     Ok(())
 }
@@ -225,15 +232,7 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         }
         match turn {
             Turn::Edit(next) => merge(d, next)?,
-            Turn::Pick(index, effort) => {
-                if let Some(level) = effort {
-                    d["intent"]["effort"] = json!(level);
-                }
-                let choice = index
-                    .checked_sub(1)
-                    .and_then(|i| rows(&d["choices"]).get(i))
-                    .ok_or_else(|| Error::Conflict("choose_current_candidate".into()))?
-                    .clone();
+            Turn::Pick(choice) => {
                 if choice["need"].is_object() && d["intent"]["shortage"] == true {
                     d["pinned_need"] = choice["need"].clone();
                 } else if choice["identity"].is_string() {
@@ -242,6 +241,9 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     }
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
+                    d["intent"]["names"] = Value::Null;
+                    d["intent"]["agent_id"] = Value::Null;
+                    d["selection_text"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
                 } else if d["intent"]["all_members"] == true
                     && d["intent"]["source"].is_null()
@@ -403,7 +405,12 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     match step {
         "current" => {}
         "list" => allowed.push("offset"),
-        "defer" => allowed.extend(["request_id", "draft_id", "revision"]),
+        "defer" | "refresh" | "cancel" | "undo" => {
+            allowed.extend(["request_id", "draft_id", "revision"])
+        }
+        "pick" => allowed.extend(["request_id", "draft_id", "revision", "candidate_ref"]),
+        "progress" => allowed.extend(["request_id", "agent_id", "name", "attention"]),
+        "inspect" => allowed.push("request_id"),
         "select" => allowed.extend([
             "request_id",
             "draft_id",
@@ -419,8 +426,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "text",
             "expected_policy_version",
             "permit",
+            "mention",
         ]),
-        "edit" | "new" => allowed.extend(["request_id", "draft_id", "revision", "text"]),
+        "edit" | "new" => allowed.extend(["request_id", "draft_id", "revision", "text", "intent"]),
         "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
         _ => return invalid("invalid_draft_step"),
     }
@@ -461,15 +469,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     let mut interpreted = None;
     if matches!(step, "interpret" | "interrupt") {
-        match interpret::process(
-            tx,
-            service,
-            &uid,
-            &d,
-            r,
-            cached,
-            p.status == "active" && p.members.is_empty(),
-        )? {
+        match interpret::process(tx, service, &uid, &d, r, cached, &p)? {
             interpret::Next::Return(value) => return Ok(ControlOutcome::plain(value)),
             interpret::Next::Extract(turn) => interpreted = Some(turn),
         }
@@ -483,8 +483,10 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return not_found("draft_receipt_not_found");
     }
     let continuing = active(&d);
-    let scoped = continuing
-        || step == "apply"
+    // These reads target the current project instance, irrespective of
+    // the operator's unfinished draft. Mutations still bind its revision.
+    let scoped = (continuing && !matches!(step, "progress" | "inspect"))
+        || matches!(step, "apply" | "refresh" | "cancel" | "pick" | "undo")
         || input.get("draft_id").is_some()
         || input.get("revision").is_some();
     if scoped
@@ -535,33 +537,73 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         d = deferred::selected(tx, &uid, input)?;
     }
     let continuing = active(&d);
-    let raw = if step == "select" {
-        "refresh"
-    } else {
-        field(input, "text")?.trim()
+    let raw = input["text"].as_str().unwrap_or_default();
+    let turn = match step {
+        "cancel" => Turn::Cancel,
+        "undo" if d["created"].is_null() && d["status"] != "created" => Turn::Undo,
+        "select" | "refresh" => Turn::Refresh,
+        "pick" => {
+            if d["status"] != "choose"
+                || d["policy_version"] != service.version
+                || p.status != "active"
+                || !p.members.is_empty()
+            {
+                return conflict("stale_draft_candidate");
+            }
+            let reference = field(input, "candidate_ref")?;
+            let choice = rows(&d["choices"])
+                .iter()
+                .find(|choice| candidate_ref(&d, choice) == reference)
+                .ok_or_else(|| Error::Conflict("stale_draft_candidate".into()))?;
+            Turn::Pick(choice.clone())
+        }
+        "interpret" => interpreted
+            .ok_or_else(|| Error::Conflict("missing_interpretation_reservation".into()))?,
+        "edit" | "new" => {
+            // Historical text-only calls may replay the receipt above. A fresh
+            // request must supply structured constraints before any mutation.
+            let Ok(intent) = serde_json::from_value::<Intent>(input["intent"].clone()) else {
+                return invalid("structured_draft_required");
+            };
+            if !intent.valid()
+                || intent == Intent::default()
+                || raw.trim().is_empty()
+                || raw.len() > 4096
+            {
+                return invalid("invalid_staffing_constraints");
+            }
+            Turn::Edit(intent)
+        }
+        "inspect" => Turn::Inspect,
+        "progress" => {
+            let name = input["name"].as_str().map(str::to_owned);
+            let agent_id = input["agent_id"].as_str().map(str::to_owned);
+            if name.is_some() == agent_id.is_some()
+                || input.get("agent_id").is_some_and(|id| !id.is_string())
+                || input.get("name").is_some_and(|s| !s.is_string())
+                || input.get("attention").is_some_and(|v| !v.is_boolean())
+            {
+                return invalid("invalid_member_selector");
+            }
+            Turn::Progress {
+                name,
+                agent_id,
+                attention: input["attention"] == true,
+            }
+        }
+        _ => return invalid("invalid_draft_step"),
     };
-    if raw.len() > 4096 || raw.is_empty() {
-        return invalid("invalid_utterance");
-    }
-    let turn = if step == "select" {
-        Turn::Refresh
-    } else {
-        interpreted.unwrap_or_else(|| proposal::parse(raw, continuing))
-    };
-    if step == "new" && !matches!(turn, Turn::Edit(_)) {
-        return invalid("invalid_new_draft");
-    }
-    if turn == Turn::Review {
-        return Ok(ControlOutcome::plain(public(&d)));
-    }
     let installed: Vec<_> = rows(&r["installed"])
         .iter()
         .filter_map(Value::as_str)
         .collect();
     let review = Review::load(tx, &p, &uid, service, &installed)?;
     let b = Board::load(tx, &p)?;
-    if matches!(turn, Turn::Progress | Turn::Inspect | Turn::Other) {
-        let answer = review.answer(&b, raw, turn)?;
+    if step == "pick" && d["version"] != b.version {
+        return conflict("stale_draft_candidate");
+    }
+    if matches!(turn, Turn::Progress { .. } | Turn::Inspect) {
+        let answer = review.answer(&b, turn)?;
         if step == "interpret" {
             record_reply(tx, &uid, input, &answer)?;
         }
@@ -572,7 +614,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "revision":0,"original":raw,"steps":[]});
     }
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
-    if step != "select" {
+    if !raw.is_empty() {
         d["last"] = json!(raw);
     }
     if step == "interpret" {

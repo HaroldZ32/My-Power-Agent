@@ -138,6 +138,55 @@ fn feed(db: &Connection, p: &str, after: i64) -> Result<Value> {
     Ok(json!(entries))
 }
 
+// A slow request can finish beyond the first inbox page. Look it up by
+// the original unique key and never hydrate unrelated reports or questions.
+fn receipt_feed(
+    db: &Connection,
+    project: &str,
+    author: &str,
+    key: &str,
+    epoch: Option<i64>,
+) -> Result<Value> {
+    let row = db
+        .query_row(
+            "SELECT seq,input,reply,status,version FROM director_entries
+        WHERE project=? AND author=? AND request_id=? AND (?4 IS NULL OR epoch=?4)",
+            params![project, author, key, epoch],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    stored_json(r.get(1)?)?,
+                    stored_json(r.get(2)?)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((seq, input, reply, status, version)) = row else {
+        return Ok(json!([]));
+    };
+    let mut entry = json!({"seq":seq,"input":input,"reply":reply,"status":status});
+    // A proposal is not evidence that it ran. Recover only the decision
+    // written in the same commit by the scoped manager for this entry.
+    if epoch.is_some() {
+        match status.as_str() {
+            "delegated" => {
+                let applied:Option<Value>=db.query_row(
+                    "SELECT response FROM work_log WHERE project=? AND actor=? AND request_id=? AND request=?",
+                    params![project,author,format!("internal:decision-{seq}"),reply.to_string()],
+                    |r|stored_json(r.get(0)?)).optional()?;
+                if let Some(decision) = applied {
+                    entry["decision"] = decision;
+                }
+            }
+            "stale" => entry["decision"] = stale_entry(db, project, seq, version, &reply)?,
+            _ => {}
+        }
+    }
+    Ok(json!([entry]))
+}
+
 fn can_delegate(board: &Board, p: &ProjectRecord, op: &Value) -> bool {
     if p.status != "active" {
         return false;
@@ -498,6 +547,29 @@ impl Store {
                 }
                 ControlOutcome::plain(v)
             }
+            "inbox" if req.get("receipt_for").is_some() => {
+                let read = &req["receipt_for"];
+                let key = field(read, "request_id")?;
+                validate_request_id(key)?;
+                let (author, epoch) =
+                    match field(read, "action")? {
+                        "ask" => ("secretary", None),
+                        "advise" | "refresh" if device.is_none() => {
+                            check_scope(&tx, &m["policy"], &p)?;
+                            (
+                                field(&m, "agent")?,
+                                Some(m["epoch"].as_i64().ok_or_else(|| {
+                                    Error::Conflict("appointment_changed".into())
+                                })?),
+                            )
+                        }
+                        _ => return invalid("invalid_director_receipt"),
+                    };
+                ControlOutcome::plain(json!({
+                    "board":{"instance":knowledge::uid(&tx,project)?},
+                    "entries":receipt_feed(&tx,project,author,key,epoch)?
+                }))
+            }
             "inbox" => {
                 let mut stmt=tx.prepare("SELECT id,sender,payload,created_ms FROM submissions WHERE project_name=? AND destination='0' AND id>? ORDER BY id LIMIT 50")?;
                 let reports=stmt.query_map(params![project,req["after_report"].as_i64().unwrap_or(0)],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"payload":stored_json(r.get(2)?)?,"created_ms":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -525,7 +597,7 @@ impl Store {
                 let (board, view) = if device.is_some() {
                     (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
                 } else {
-                    (b.user_view(&tx, &p)?, HistoryView::Admin)
+                    (b.user_view(&tx, &p, true)?, HistoryView::Admin)
                 };
                 ControlOutcome::plain(
                     json!({"board":board,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req,view)?,
@@ -639,5 +711,39 @@ impl Store {
         };
         tx.commit()?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn v21_service_receipt_crosses_page_without_crossing_author_project_or_term() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects(name TEXT PRIMARY KEY);
+            INSERT INTO projects VALUES('a'),('b');",
+        )
+        .unwrap();
+        initialize(&db).unwrap();
+        for n in 1..=51 {
+            db.execute("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms)
+            VALUES('a','secretary',0,1,?,'{}','{}','report',0)",[n.to_string()]).unwrap();
+        }
+        db.execute_batch("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms)
+            VALUES('b','secretary',0,1,'51','{}','{}','report',0),('a','996',3,1,'51','{}','{}','report',0)").unwrap();
+        assert_eq!(feed(&db, "a", 0).unwrap().as_array().unwrap().len(), 50);
+        let rows = receipt_feed(&db, "a", "secretary", "51", None).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["seq"], 51);
+        assert_eq!(
+            receipt_feed(&db, "a", "996", "51", Some(3)).unwrap()[0]["seq"],
+            53
+        );
+        assert_eq!(
+            receipt_feed(&db, "a", "996", "51", Some(4)).unwrap(),
+            json!([])
+        );
     }
 }

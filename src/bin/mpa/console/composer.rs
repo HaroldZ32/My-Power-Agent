@@ -20,18 +20,72 @@ pub(super) struct Composer {
     pub locating: bool,
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
+    pub(super) reviewed_proposal: Option<Value>,
     pub consent: understanding::Consent,
 }
 
 #[derive(Default)]
 pub(super) struct Draft {
     pub editor: Editor,
+    mention: Option<Mention>,
+    // Clipboard, history, and model suggestions require a fresh preview
+    // before transfer, regardless of the words in the draft.
+    pub(super) review_transfer: bool,
+    // A request follows this instance's draft, including after a project switch.
+    // User text, which may be edited or repeated, is never its receipt key.
+    pub(super) receipt_id: Option<Value>,
+    pub(super) inquiry: Option<(String, Value)>,
     history: VecDeque<String>,
     recalled: Option<(usize, Editor)>,
     mode: Option<Action>,
 }
 
+// Only a menu gesture can produce a binding. Editing the selected span
+// invalidates it, including when the user types the same bytes back.
+enum Mention {
+    Bound { end: usize, reference: Value },
+    Expired,
+}
+
 impl Draft {
+    pub(super) fn expire_mention(&mut self) {
+        if self.mention.is_some() {
+            self.mention = (!self.editor.text.is_empty()).then_some(Mention::Expired);
+        }
+    }
+
+    fn edit(&mut self, apply: impl FnOnce(&mut Editor)) {
+        let old = (self.editor.cursor, self.editor.text.len());
+        apply(&mut self.editor);
+        if old.1 != self.editor.text.len()
+            && matches!(self.mention,
+            Some(Mention::Bound{end,..}) if self.editor.cursor.min(old.0) < end)
+        {
+            self.expire_mention();
+        }
+        if self.editor.text.is_empty() {
+            self.mention = None;
+        }
+    }
+
+    pub(super) fn mention(&self, board: &Value) -> Result<Option<Value>> {
+        match &self.mention {
+            None => Ok(None),
+            Some(Mention::Bound { reference, .. })
+                if reference["agent_id"].is_string()
+                    && reference["member_ref"].is_string()
+                    && board["member_refs"][text(&reference["agent_id"])] == *reference =>
+            {
+                Ok(Some(reference.clone()))
+            }
+            _ => Err(tr(
+                "Select one current team member again, or clear the draft.",
+                "请重新选择一位在任成员，或清空草稿。",
+            )
+            .into()),
+        }
+    }
+
     pub fn action(&self) -> Action {
         self.mode.unwrap_or(Action::Write)
     }
@@ -40,6 +94,7 @@ impl Draft {
         if self.history.is_empty() {
             return;
         }
+        self.expire_mention();
         let (index, original) = self
             .recalled
             .take()
@@ -57,6 +112,7 @@ impl Draft {
                 cursor: text.len(),
                 text,
             };
+            self.review_transfer = true;
             self.recalled = Some((next, original));
         }
     }
@@ -68,7 +124,9 @@ impl Draft {
                 self.history.truncate(50);
             }
             self.editor = Editor::default();
+            self.mention = None;
             self.mode = None;
+            self.review_transfer = false;
             self.recalled = None;
         }
     }
@@ -80,7 +138,7 @@ pub(super) enum Choice {
     Personal(personal::Operation, Value),
     Related(Op, Value),
     Suggestion(String),
-    Mention(String),
+    Mention(String, Value),
     Perform(Op),
     Settings,
     Help,
@@ -144,10 +202,12 @@ impl App {
             return;
         }
         self.composer.menu = None;
+        self.composer.draft.expire_mention();
         self.composer.reading = reading::Viewport::default();
         self.clear_dialogue();
         self.nav.reset_conversation();
         self.composer.pending_proposal = None;
+        self.composer.reviewed_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
         if std::mem::take(&mut self.composer.locating)
@@ -156,6 +216,7 @@ impl App {
         {
             if current.editor.text.is_empty() {
                 current.editor = std::mem::take(&mut leaving.editor);
+                current.review_transfer = std::mem::take(&mut leaving.review_transfer);
                 current.mode = leaving.mode.take();
                 leaving.recalled = None;
             } else {
@@ -190,7 +251,10 @@ impl App {
                 }
             }
             for (id, name) in names {
-                options.push((format!("@{id}  {name}"), Choice::Mention(id)));
+                options.push((
+                    format!("@{id}  {name}"),
+                    Choice::Mention(id.clone(), self.data["board"]["member_refs"][&id].clone()),
+                ));
             }
         } else if self.direct.open() {
             use direct::Operation::*;
@@ -294,6 +358,10 @@ impl App {
                 add("status", Op::Refresh);
             }
             add("briefing", Op::Briefing);
+            if !self.project.is_empty() {
+                add("briefing-on", Op::BriefingPick(briefing::Pick::Set(true)));
+                add("briefing-off", Op::BriefingPick(briefing::Pick::Set(false)));
+            }
             add("coordinate", Op::Coordination);
             add("scope", Op::ScopeMenu);
             add("dm", Op::Direct(direct::Operation::Contacts));
@@ -303,6 +371,9 @@ impl App {
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
+            if !self.project.is_empty() && self.capability("secretary.inquiries.v1") {
+                add("inquiry", Op::Inquiry(false));
+            }
             add("local", Op::Local);
             add("track", Op::Talk(Action::Track));
             if !self.project.is_empty() {
@@ -328,6 +399,11 @@ impl App {
             add("availability", Op::Availability);
             add("model", Op::Models);
             add("theme", Op::Theme);
+            if !self.personal_home() {
+                options.extend(self.suggestion_choices());
+                options.extend(self.work_choices());
+                options.extend(self.draft_choices());
+            }
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
@@ -415,7 +491,9 @@ impl App {
                     && menu.query.is_empty()
                     && c == (if menu.mention { '@' } else { '/' }) =>
             {
-                self.composer.draft.editor.insert(&c.to_string());
+                self.composer
+                    .draft
+                    .edit(|editor| editor.insert(&c.to_string()));
                 return None;
             }
             Char(c) => {
@@ -452,10 +530,25 @@ impl App {
                         }
                         Choice::Related(op, target) => return Some((op, target.to_string())),
                         Choice::Suggestion(value) => {
-                            self.composer.draft.editor.insert(&value);
+                            self.composer.draft.review_transfer = true;
+                            self.composer.draft.edit(|editor| editor.insert(&value));
                         }
-                        Choice::Mention(id) => {
-                            self.composer.draft.editor.insert(&format!("@{id} "))
+                        Choice::Mention(id, reference) => {
+                            let draft = &mut self.composer.draft;
+                            draft.editor.insert(&format!("@{id} "));
+                            draft.mention = Some(
+                                if matches!(draft.mention, Some(Mention::Bound { .. }))
+                                    || reference["agent_id"] != id
+                                    || self.data["board"]["member_refs"][&id] != reference
+                                {
+                                    Mention::Expired
+                                } else {
+                                    Mention::Bound {
+                                        end: draft.editor.cursor - 1,
+                                        reference,
+                                    }
+                                },
+                            );
                         }
                         Choice::Perform(Op::Talk(
                             a @ (Action::Write
@@ -523,13 +616,13 @@ impl App {
             Esc => {
                 self.composer.browsing = true;
             }
-            Char('n' | 'j') if ctrl => draft.editor.multiline("\n"),
+            Char('n' | 'j') if ctrl => draft.edit(|editor| editor.multiline("\n")),
             Enter
                 if key
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
             {
-                draft.editor.multiline("\n")
+                draft.edit(|editor| editor.multiline("\n"))
             }
             Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
             Char('o') if ctrl && home => {
@@ -597,31 +690,6 @@ impl App {
                 if home && action == Action::Write {
                     return self.send_personal(value);
                 }
-                if action == Action::Write {
-                    if self.draft_control(&value) {
-                        return self.start_proposal(value);
-                    }
-                    if self.briefing_command(&value) {
-                        return Some((Op::Briefing, value));
-                    }
-                    if let Some(control) = self.dialogue_control(&value) {
-                        return control;
-                    }
-                    if let Some(question) = self.work_question(&value) {
-                        return Some(question);
-                    }
-                }
-                if action == Action::Write
-                    && matches!(
-                        value.as_str(),
-                        "/delegate" | "补员委托" | "staffing delegation"
-                    )
-                {
-                    return self.begin(Op::Delegations);
-                }
-                if action == Action::Write && intake::explicit(&value) {
-                    return self.start_intake(&value);
-                }
                 if self.project.is_empty() {
                     self.composer.locating = true;
                     if self.projects.is_empty() {
@@ -630,18 +698,6 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
-                } else if action == Action::Write && self.proposal_route(&value) {
-                    return self.start_proposal(value);
-                } else if action == Action::Write
-                    && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
-                {
-                    return self.lead_by_name(&value);
-                } else if action == Action::Write
-                    && staffing::goal_hint(&value)
-                    && self.linked_intake().is_some()
-                    && self.staffing_supported()
-                {
-                    return self.open_import_goal(&value);
                 } else if action == Action::Write {
                     return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
@@ -650,7 +706,7 @@ impl App {
                     self.dialog = Some(Dialog::Confirm(Op::Talk(action), value));
                 }
             }
-            code => draft.editor.edit(code),
+            code => draft.edit(|editor| editor.edit(code)),
         }
         None
     }
@@ -691,7 +747,10 @@ impl App {
                 None if self.conference.is_some() => self.conference_paste(value),
                 None if self.tab == Tab::Work => self.work_paste(value),
                 None if self.tab == Tab::People => self.people_paste(value),
-                None if editing => self.composer.draft.editor.multiline(value),
+                None if editing => {
+                    self.composer.draft.review_transfer = true;
+                    self.composer.draft.edit(|editor| editor.multiline(value));
+                }
                 _ => {}
             }
         }
@@ -803,24 +862,19 @@ mod tests {
     }
 
     #[test]
-    fn staffing_utterances_never_fall_through_to_a_work_order_or_model_chat() {
-        for raw in [
-            "看看谁有空，给我安排一个负责人和两名工程成员。",
-            "看看谁有空，给我安排一个负责人和一名工程成员。",
-            "先把用 Codex 的 3 个 Agent 加上，模型用 X",
-            "先看看谁能接，不要加人。",
-        ] {
+    fn freeform_draft_never_selects_an_operation() {
+        for raw in ["opaque-input", "/delegate", "3", "/tmp/local-draft"] {
             let mut app = app();
-            app.data["cards_supported"] = json!(true);
             app.room.status["capabilities"] = json!([
                 "secretary.staffing.v1",
                 "staffing.recommend.v1",
-                "secretary.drafts.v1"
+                "secretary.drafts.v1",
+                "secretary.intake.v1"
             ]);
             app.paste(raw);
-            let (op, _) = app.key(KeyEvent::from(Enter)).expect(raw);
-            assert!(!matches!(op, Op::Preview | Op::Talk(_)), "{raw}");
+            assert!(matches!(app.key(KeyEvent::from(Enter)), Some((Op::Preview, v)) if v==raw));
             assert_eq!(app.composer.draft.editor.text, raw);
+            assert!(app.dialog.is_none() && app.staffing.is_none() && app.intake.is_none());
         }
     }
 

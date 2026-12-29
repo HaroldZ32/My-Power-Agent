@@ -740,3 +740,38 @@ fn v26_reviewed_timing_and_reserved_decision_are_persisted_on_the_actual_root() 
     assert_eq!(order["meeting_after"], true);
     assert_eq!(order["meeting_decision"], true);
 }
+
+#[test]
+fn inquiry_recovery_fences_a_delayed_send_and_replays_an_issued_receipt() {
+    let (f, mut s, mut scope) = setup();
+    allow(&mut s, &mut scope);
+    let recover = |q: &Value| {
+        json!({"action":"inquiry.recover","project":"app",
+        "expected_instance":scope["expected_instance"],"request_id":q["request_id"]})
+    };
+    let late = inquiry(&mut s, &scope, "early-recovery");
+    let mut foreign = recover(&late);
+    foreign["expected_instance"] = json!("recreated");
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(foreign)))
+        .is_err());
+    let retired = internal(&mut s, delegation(recover(&late)));
+    assert_eq!(retired["reason"], "inquiry_not_reserved");
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(internal(&mut s, delegation(recover(&late))), retired);
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(late)))
+        .is_err());
+    let issued = inquiry(&mut s, &scope, "late-recovery");
+    let receipt = internal(&mut s, delegation(issued.clone()));
+    assert_eq!(internal(&mut s, delegation(recover(&issued))), receipt);
+    assert_eq!(internal(&mut s, delegation(issued)), receipt);
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
