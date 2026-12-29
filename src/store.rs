@@ -1994,6 +1994,9 @@ impl Store {
             ));
         }
 
+        if kind == "git_push" {
+            Self::check_git_delivery(&tx, &project_name, "push_remote")?;
+        }
         if explicit_qid.is_some() {
             let qid_exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM human_questions WHERE id = ?1)",
@@ -5071,6 +5074,22 @@ impl Store {
         }
     }
 
+    // Legacy branch grants name no order or verified artifact. They cannot
+    // prove a remote push excludes local-only work from this instance.
+    fn check_git_delivery(conn: &Connection, project: &str, operation: &str) -> Result<()> {
+        if matches!(operation, "push_remote" | "all")
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_instances i JOIN order_dispatch d USING(uid)
+                    WHERE i.project=? AND d.constraints_json->>'$.create.delivery'='local_only')",
+                [project],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return conflict("local_delivery_only");
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_git_grant(
         conn: &Connection,
@@ -5086,6 +5105,7 @@ impl Store {
             return invalid("invalid_grant_scope");
         }
         let operation = Self::normalize_git_grant_operation(operation)?;
+        Self::check_git_delivery(conn, project_name, operation)?;
         if scope == "branch" && branch.is_none_or(str::is_empty) {
             return invalid("branch_required_for_branch_grant");
         }
@@ -5129,6 +5149,7 @@ impl Store {
         branch: Option<&str>,
     ) -> Result<Option<GitGrantRecord>> {
         let operation = Self::normalize_git_grant_operation(operation)?;
+        Self::check_git_delivery(conn, project_name, operation)?;
         conn.query_row(
             "SELECT id, project_name, scope, branch, operation, granted_by, question_id, used, revoked, created_ms, used_ms
              FROM git_grants
