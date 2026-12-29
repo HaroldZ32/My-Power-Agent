@@ -2,7 +2,7 @@
 //! A heartbeat, a stream delta or a repeated read never renews it.
 use super::*;
 use tokio::sync::watch;
-use tokio::time::{sleep_until, timeout};
+use tokio::time::{sleep_until, timeout_at};
 
 use crate::secretary::{PROBE_AFTER as SLOW, STALL_AFTER as STALLED};
 
@@ -36,6 +36,24 @@ impl Scope {
 }
 
 impl Services {
+    /// A tool-free legacy proposal can only complete or remain in the
+    /// same thinking phase. Probe the original authority without opening
+    /// another session, publishing a partial answer or renewing on bytes.
+    pub(crate) async fn proposal_stall<F, Fut>(probe: F) -> ControlError
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<(), ControlError>>,
+    {
+        let (clock, rx) = watch::channel(Window::thinking());
+        let reason = monitor(rx, probe).await;
+        drop(clock);
+        if reason.code() == "service_timeout" {
+            ControlError::Internal("director_timeout".into())
+        } else {
+            reason
+        }
+    }
+
     // An interrupt removes the scope under this same lock. No delayed tool
     // response can reinsert a token or renew an expired attempt.
     pub(super) fn advance(&self, key: &TokenDigest) -> Result<(), ControlError> {
@@ -65,15 +83,26 @@ where
     loop {
         let window = *clock.borrow_and_update();
         let observe = async {
-            if let Some(slow) = window.probe {
-                sleep_until(slow).await;
-                for attempt in 0..2 {
-                    match timeout(Duration::from_secs(3), probe()).await {
-                        Ok(Ok(())) => break,
-                        Ok(Err(e)) => return e,
-                        Err(_) if attempt == 0 => continue,
-                        Err(_) => return invalid("service_probe_failed"),
+            if let Some(mut due) = window.probe {
+                // A successful probe confirms liveness and authority, never
+                // progress. Check again before the same expiry. Use the time
+                // of each observation to avoid a burst after a suspended host.
+                while due < window.end {
+                    sleep_until(due).await;
+                    if Instant::now() >= window.end {
+                        break;
                     }
+                    for attempt in 0..2 {
+                        let limit = window.end.min(Instant::now() + Duration::from_secs(3));
+                        match timeout_at(limit, probe()).await {
+                            Ok(Ok(())) => break,
+                            Ok(Err(e)) => return e,
+                            Err(_) if limit == window.end => return invalid("service_timeout"),
+                            Err(_) if attempt == 0 => continue,
+                            Err(_) => return invalid("service_probe_failed"),
+                        }
+                    }
+                    due = Instant::now() + SLOW;
                 }
             }
             sleep_until(window.end).await;
@@ -92,6 +121,20 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn v21_read_only_proposal_probes_twice_without_resending() {
+        let start = Instant::now();
+        let mut probes = vec![];
+        let reason = Services::proposal_stall(|| {
+            probes.push(start.elapsed());
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(probes, [SLOW, SLOW * 2]);
+        assert_eq!(start.elapsed(), STALLED);
+        assert!(matches!(reason, ControlError::Internal(text) if text == "director_timeout"));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn slow_first_tool_renews_the_same_lease_past_five_minutes() {
@@ -118,7 +161,9 @@ mod tests {
         let cutoff = clock.borrow().end;
         assert_eq!(watch.await.unwrap().code(), "service_timeout");
         assert_eq!(Instant::now(), cutoff);
-        assert_eq!(observed.load(Ordering::Relaxed), 2);
+        // Two checks of the last window. A live process alone cannot
+        // extend the original deadline past the lack of new evidence.
+        assert_eq!(observed.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -152,6 +197,28 @@ mod tests {
         services.interrupt_personal("t");
         assert!(services.lookup(&key).is_none());
         assert!(services.advance(&key).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn v21_service_observes_revocation_on_the_next_probe_without_renewal() {
+        let clock = Window::fixed(SLOW);
+        clock.send_replace(Window::thinking());
+        let mut first = true;
+        let start = Instant::now();
+        let reason = monitor(clock.subscribe(), || {
+            let authorized = std::mem::take(&mut first);
+            async move {
+                if authorized {
+                    Ok(())
+                } else {
+                    Err(invalid("appointment_changed"))
+                }
+            }
+        })
+        .await;
+        assert_eq!(reason.code(), "appointment_changed");
+        assert_eq!(start.elapsed(), SLOW * 2);
+        assert!(Instant::now() < clock.borrow().end);
     }
 
     #[tokio::test(start_paused = true)]

@@ -347,9 +347,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         "turn_intent": turn_intent,
     });
     let time = now_ms();
-    if selected["origin"] == "secretary" {
-        body["progress"] = progress::initial(time);
-    }
+    body["progress"] = progress::initial(time);
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
          VALUES(?,?,?,'queued',?,?,?) ON CONFLICT DO NOTHING",
@@ -1096,17 +1094,14 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     }
     let mut turn = receipt(db, key)?;
     current(db, &turn)?;
-    if progress::queue_expired(&turn["progress"]["wait"], now_ms()) {
-        return conflict("personal_queue_timeout");
-    }
     if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
     turn["starts"] = json!(turn["starts"].as_u64().unwrap_or(0) + 1);
     turn["status"] = json!("generating");
+    progress::launched(db, &mut turn)?;
     if turn["model"]["origin"] == "secretary" {
-        progress::launched(db, &mut turn)?;
         let (history, recent_references, name_digests) = secretary_history(db, &turn)?;
         if turn["starts"] == 1 {
             turn["prior_failure"] = requests::prior_failure(db, &turn, &history)?;

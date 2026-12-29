@@ -744,7 +744,7 @@ fn tools_for_env(
             ) || (member && !snapshot_run && !verification_run && t["name"] == "mpa_git_sync")
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
-        available.push(tool("project_context","Read continuation, skills (query/offset) or private recall (query). Authorized reader/reviewer: pass request_id, question and a read-only project_candidate request in source. Consumes one assistant budget unit.", &["action"],json!({
+        available.push(tool("project_context","Read continuation, skills (query/offset) or private recall (query). Authorized reader/reviewer: pass request_id, question and a read-only project_candidate request in source. When running, repeat the exact request with its original request_id to wait for the same ticket.", &["action"],json!({
           "action":{"enum":["continuation","skills","recall","reader","reviewer"]},
           "query":{"type":"string","maxLength":512},"offset":{"type":"integer","minimum":0,"maximum":10000},
           "question":{"type":"string","minLength":1,"maxLength":1024},"request_id":id,

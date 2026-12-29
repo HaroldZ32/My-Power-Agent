@@ -1014,11 +1014,17 @@ impl Board {
                 return conflict("inactive_parent");
             }
         }
-        if self.orders.iter().any(|o| {
-            (affected.contains(&o.id) || o.parent.as_ref().is_some_and(|p| affected.contains(p)))
-                && o.state == "RUNNING"
+        for order in self.orders.iter().filter(|o| {
+            affected.contains(&o.id) || o.parent.as_ref().is_some_and(|p| affected.contains(p))
         }) {
-            return conflict("active_work_run");
+            if order.state == "RUNNING" {
+                return conflict("active_work_run");
+            }
+            // Reopening an upstream delivery must not turn an unanswered
+            // receipt back into READY or change the work it refers to.
+            if order.state != "CANCELLED" && order.reconciliation.is_some() {
+                return conflict("work_receipt_requires_reconciliation");
+            }
         }
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
@@ -2028,6 +2034,8 @@ impl Store {
             scope::decide(tx, &p, &mut b, actor, req)?
         } else if action == "integration.retry" && actor == "0" {
             composition::retry(tx, &p, &mut b, field(req, "id")?)?
+        } else if action == "run.reconcile" && actor == "0" {
+            liveness::reconcile(tx, &p, &mut b, req)?
         } else if action.starts_with("knowledge.") {
             knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
@@ -2444,7 +2452,10 @@ impl Store {
         };
         liveness::finish(&tx, run, &reply, &mut b.orders[i])?;
         res["state"] = json!(b.orders[i].state);
-        if res["error"].is_string() && res["state"] != "READY" {
+        if res["error"].is_string()
+            && res["state"] != "READY"
+            && b.orders[i].reconciliation.is_none()
+        {
             if let Some(parent) = b.orders[i].parent.clone() {
                 b.wake_parent(&parent);
             }

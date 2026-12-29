@@ -165,27 +165,22 @@ fn validate(
     checked
 }
 
-pub(super) fn handle(
-    db: &mut Connection,
+pub(super) fn assignment(
+    tx: &Connection,
     run: &str,
     actor: &str,
-    r: &Value,
-    observed: &Value,
-) -> Result<ControlOutcome> {
-    if r.to_string().len() > 65536 {
-        return invalid("request_too_large");
-    }
-    let tx = db.transaction()?;
+) -> Result<(ProjectRecord, Board, String, Value)> {
     let (project,id,claim):(String,String,Value)=tx.query_row(
         "SELECT w.project,w.order_id,e.claim FROM work_runs w JOIN run_environments e ON e.run=w.id
          JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
          JOIN person_profiles a ON a.agent=w.owner AND a.identity=e.claim->>'owner_identity'
-         WHERE w.id=? AND w.owner=? AND w.ended_ms IS NULL AND w.result IS NULL AND e.claim->>'meeting' IS NULL",
+         WHERE w.id=? AND w.owner=? AND w.ended_ms IS NULL AND w.result IS NULL AND e.claim->>'meeting' IS NULL
+           AND NOT EXISTS(SELECT 1 FROM order_attempts a WHERE a.run=w.id AND a.ended_ms IS NOT NULL)",
         params![run,actor],|r|Ok((r.get(0)?,r.get(1)?,stored_json(r.get(2)?)?))).optional()?
         .ok_or_else(||Error::Conflict("stale_run".into()))?;
     let p =
-        Store::query_project(&tx, &project)?.ok_or_else(|| Error::Conflict("stale_run".into()))?;
-    let b = Board::load(&tx, &p)?;
+        Store::query_project(tx, &project)?.ok_or_else(|| Error::Conflict("stale_run".into()))?;
+    let b = Board::load(tx, &p)?;
     let o = &b.orders[b.index(&id)?];
     if !b.enabled
         || !matches!(p.status.as_str(), "active" | "paused")
@@ -197,9 +192,36 @@ pub(super) fn handle(
     {
         return conflict("stale_run");
     }
-    if !b.dispatch.permits(o) {
+    if !b.dispatch.permits(o) || !admission::active(tx, run)? {
         return conflict("write_permission_changed");
     }
+    Ok((p, b, id, claim))
+}
+
+pub(super) fn handle(
+    db: &mut Connection,
+    run: &str,
+    actor: &str,
+    r: &Value,
+    observed: &Value,
+) -> Result<ControlOutcome> {
+    if r.to_string().len() > 65536 {
+        return invalid("request_too_large");
+    }
+    let tx = db.transaction()?;
+    let (p, b, id, claim) = assignment(&tx, run, actor)?;
+    // A failed transport can still deliver a buffered frame before staging.
+    // Only the durable receipt already in the ledger may be used from here.
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE run=? AND
+        waiting_for IS NOT NULL AND waiting_for!='active_command')",
+        [run],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return conflict("stale_run");
+    }
+    let project = p.name.clone();
+    let o = &b.orders[b.index(&id)?];
     let action = field(r, "action")?;
     match action {
         "assistant.reserve" | "assistant.finish" => {
@@ -281,6 +303,7 @@ pub(super) fn handle(
         if text.len() > 2048 {
             return invalid("progress_too_long");
         }
+        liveness::checkpoint(&tx, run, text)?;
         receipt["status"] = json!("recorded");
         receipt["text"] = json!(text);
         json!({"text":text})

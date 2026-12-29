@@ -226,7 +226,7 @@ impl ControlPlaneHandle {
         let mut result = {
             let result = self.launch_work(request, local);
             tokio::pin!(result);
-            let timer = tokio::time::sleep(Duration::from_secs(3600));
+            let timer = tokio::time::sleep(Duration::ZERO);
             // Give the tool transport time to deliver the receipt. Once the
             // request is durable, the writer cannot keep the seat indefinitely.
             let mut accepted = false;
@@ -237,21 +237,41 @@ impl ControlPlaneHandle {
                 }
                 tokio::select! {
                     value=&mut result=>break value,
-                    _=&mut timer=>break Err("run timed out".into()),
+                    _=&mut timer, if accepted=>break Err("receipt_delivery_complete".into()),
                     _=stop.changed()=>break Err("daemon stopping".into()),
                     ev=events.recv()=>{
-                        if !accepted && ev.as_ref().map_or(true,|e|e.kind=="work_changed" && job["project"]==e.project_name) &&
-                           self.work(W::InteractionDecision{run:run.clone()}).await.is_ok_and(|v|v["confirmed"]==true) {
-                            accepted=true;
-                            timer.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(3));
+                        let relevant = ev.as_ref().map_or(true, |e|
+                            job["project"] == e.project_name &&
+                            matches!(e.kind.as_str(), "project_status"|"project_deleted"|"leader_changed"|"work_changed"));
+                        if !relevant {
+                            continue;
                         }
-                        if (ev.is_err() || ev.is_ok_and(|e|e.kind=="project_status" || e.kind=="project_deleted" || (e.kind=="work_changed" && job["project"]==e.project_name)))
-                            && self.work(W::Active{run:run.clone()}).await.ok()!=Some(json!(true)){break Err("run cancelled".into());}
+                        match self.check_run(&run).await {
+                            Ok(true) => (),
+                            Ok(false) => break Err("run cancelled".into()),
+                            Err(fault) => break Err(self.attempt_failure(&run, fault).await),
+                        }
+                        if !accepted && ev.as_ref().map_or(true, |e| e.kind == "work_changed") {
+                            // The final selection reads the durable receipt even
+                            // when this optional early wakeup missed its window.
+                            let receipt = timeout(PROBE_TIMEOUT,
+                                self.work(W::InteractionDecision { run:run.clone() })).await;
+                            if matches!(receipt, Ok(Ok(ref v)) if v["confirmed"] == true) {
+                                accepted = true;
+                                timer.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(3));
+                            }
+                        }
                     }
                 }
             }
         };
-        self.run_tokens.write().await.retain(|_, v| v["run"] != run);
+        if result.as_ref().is_err_and(|e| e == "daemon stopping") {
+            self.attempt_failure(&run, AttemptFault::Shutdown).await;
+        }
+        self.run_tokens
+            .write()
+            .await
+            .retain(|_, v| v.job["run"] != run);
         let mut unconfirmed = false;
         result = self
             .selected_result(job, &mut local.host, &mut unconfirmed, result)
@@ -394,10 +414,11 @@ impl ControlPlaneHandle {
             context["branch_name"] = json!(ManagedPaths::agent_branch_name(owner));
         }
         context["memory"] = json!(self.work_memory(job, None).await.unwrap_or_default());
+        let lease = WorkLease::new(context.clone());
         self.run_tokens
             .write()
             .await
-            .insert(sha256_bytes(&token), context.clone());
+            .insert(sha256_bytes(&token), lease.clone());
         let model = job["seat"]["model"].as_str().map(String::from);
         let mut cfg = HostConfig {
             harness,
@@ -474,10 +495,18 @@ impl ControlPlaneHandle {
         let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
         *handle = Some(host.clone());
         let mut rx = host.subscribe_events();
-        let started = host
-            .start_host(&cfg)
-            .await
-            .map_err(|e| cfg.launch_error(&e))?;
+        let started = match timeout(crate::secretary::PROBE_AFTER, host.start_host(&cfg)).await {
+            Ok(Ok(started)) => started,
+            Ok(Err(e)) => {
+                self.attempt_failure(run, AttemptFault::Startup).await;
+                return Err(cfg.launch_error(&e));
+            }
+            Err(_) => return Err(self.attempt_failure(run, AttemptFault::Startup).await),
+        };
+        if let Some(pid) = host.pid() {
+            self.observe_attempt(run, AttemptUpdate::Prepared(pid))
+                .await?;
+        }
         let probe = host.runtime_probe().ok_or("missing_work_host_probe")?;
         let report = probe.host(
             harness,
@@ -543,7 +572,18 @@ impl ControlPlaneHandle {
             working_dir: workspace.clone(),
             resume_from: None,
         };
-        let opened = host.start_session(&spec).await;
+        let mut commands = commands::Commands::new(host.pid()).await;
+        if let Err(error) = self
+            .observe_attempt(run, AttemptUpdate::Sending(host.pid()))
+            .await
+        {
+            self.attempt_failure(run, AttemptFault::Startup).await;
+            return Err(error);
+        }
+        let opened = match timeout(crate::secretary::PROBE_AFTER, host.start_session(&spec)).await {
+            Ok(result) => result,
+            Err(_) => return Err(self.attempt_failure(run, AttemptFault::Probe).await),
+        };
         if opened.is_ok() || probe.observed() {
             self.work(W::ObserveRun {
                 run: run.into(),
@@ -552,10 +592,65 @@ impl ControlPlaneHandle {
             .await
             .map_err(|e| e.to_string())?;
         }
-        opened.map_err(|e| cfg.launch_error(&e))?;
+        if let Err(e) = opened {
+            if !probe.configuration_rejected() {
+                self.attempt_failure(run, liveness::fault(&e.to_string()))
+                    .await;
+            }
+            return Err(cfg.launch_error(&e));
+        }
+        self.observe_attempt(run, AttemptUpdate::Connected(host.pid()))
+            .await?;
+        lease.renew()?;
+        let mut window = liveness::Window::new();
         loop {
-            match rx.recv().await.map_err(|e| e.to_string())? {
-                HostEvent::Completed { output, .. } => {
+            let event = tokio::select! {
+                biased;
+                _=tokio::time::sleep_until(window.due())=>{
+                    if !host.is_alive(){
+                        return Err(self.attempt_failure(run,AttemptFault::Lost).await);
+                    }
+                    let busy=commands.busy(host.pid()).await;
+                    if busy {window.active_command();}
+                    let Ok(checkpoint)=self.observe_attempt(run,AttemptUpdate::Probe(busy)).await else{
+                        return Err(self.attempt_failure(run,AttemptFault::Probe).await);
+                    };
+                    if let Err(reason)=window.checked(checkpoint.as_str()){
+                        return Err(self.attempt_failure(run,reason).await);
+                    }
+                    lease.renew()?;
+                    continue;
+                },
+                result=rx.recv()=>match result{
+                    Ok(event)=>event,
+                    Err(broadcast::error::RecvError::Lagged(_))=>continue,
+                    Err(_)=>return Err(self.attempt_failure(run,AttemptFault::Lost).await),
+                }
+            };
+            match event {
+                HostEvent::ToolCall {
+                    session_id,
+                    tool_name,
+                    call_id,
+                } if session_id == run => {
+                    commands.started(&tool_name, call_id);
+                }
+                HostEvent::ToolUpdate {
+                    session_id,
+                    tool_name,
+                    status,
+                    observation,
+                    call_id,
+                } if session_id == run => {
+                    commands.update(&tool_name, call_id.as_deref(), &status);
+                    if let Some(key) = liveness::evidence(&tool_name, &status, &observation) {
+                        self.observe_attempt(run, AttemptUpdate::Evidence(key))
+                            .await?;
+                    }
+                }
+                HostEvent::Completed {
+                    session_id, output, ..
+                } if session_id == run => {
                     let text = super::super::turn_memory::final_text(&output);
                     let mut reply = parse_work_result(&text)?;
                     if snapshot {
@@ -594,8 +689,15 @@ impl ControlPlaneHandle {
                     }
                     return Ok(reply);
                 }
-                HostEvent::HostExited { .. } => return Err("host exited before delivery".into()),
-                HostEvent::Failed { error, .. } => return Err(cfg.launch_error(&error)),
+                HostEvent::HostExited { .. } => {
+                    return Err(self.attempt_failure(run, AttemptFault::Lost).await)
+                }
+                HostEvent::Failed {
+                    session_id, error, ..
+                } if session_id == run => {
+                    self.attempt_failure(run, liveness::fault(&error)).await;
+                    return Err(cfg.launch_error(&error));
+                }
                 _ => {}
             }
         }

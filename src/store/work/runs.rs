@@ -410,6 +410,18 @@ pub(super) fn interrupt(db: &mut Connection) -> Result<()> {
 
 pub(super) fn pending(db: &Connection, mut rows: Vec<Value>) -> Result<Value> {
     for job in &mut rows {
+        if let Some(group) = db
+            .query_row(
+                "SELECT host_group FROM order_attempts WHERE run=?1 AND host_group IS NOT NULL
+                 UNION ALL SELECT e.host->>'_group' FROM run_environments e JOIN meeting_runs m ON m.run=e.run
+                 WHERE m.run=?1 AND e.host->>'_group' IS NOT NULL",
+                [field(job, "run")?],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            job["host_group"] = json!(group);
+        }
         if let Some(claim) = db
             .query_row(
                 "SELECT claim FROM snapshot_runs WHERE run=?",

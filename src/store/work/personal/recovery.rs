@@ -118,7 +118,16 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     if turn["reply_protocol"] != 1 {
         return stop("review_required_after_upgrade");
     }
-    if p["rebuilt"] == true
+    // A repeating fault without new evidence is a dependency, including
+    // A -> B -> A. Independent failures after progress can always recover.
+    let mut recovered = p["recovered_causes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if recovered.is_empty() && p["rebuilt"] == true {
+        recovered.push(p["blocker"].clone());
+    }
+    if recovered.iter().any(|code| code == reason)
         || p["failed"] == true
         || intent::turn_holds_reply(turn)
         || turn["continuation"]["reconcile_required"] == true
@@ -133,14 +142,15 @@ pub(super) fn failed(db: &Connection, turn: &Value, reason: &str) -> Result<Opti
     if restricted {
         return stop(reason);
     }
+    recovered.push(json!(reason));
     let now = now_ms();
     let wait = json!({"kind":"backoff","since_ms":now,"check_ms":now+BACKOFF_MS});
     if db.execute("UPDATE personal_turns SET status='queued',updated_ms=?1,
        body=json_set(body,'$.round',coalesce(body->>'round',0)+1,'$.progress.rebuilt',json('true'),
        '$.progress.stage','rebuilding','$.progress.wake','turn','$.progress.wait',json(?2),
-       '$.progress.blocker',?3)
+       '$.progress.blocker',?3,'$.progress.recovered_causes',json(?6))
        WHERE request_id=?4 AND status='generating' AND body->>'starts'=?5 AND coalesce(body->>'cancelling',0)=0",
-       params![now,wait.to_string(),reason,key,turn["starts"].as_i64()])?!=1{
+       params![now,wait.to_string(),reason,key,turn["starts"].as_i64(),json!(recovered).to_string()])?!=1{
         return conflict("personal_turn_inactive");
     }
     Ok(Some(receipt(db, key)?))
@@ -315,7 +325,7 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
             }
             continue;
         }
-        if p["protocol"] != 1 || t["model"]["origin"] != "secretary" {
+        if p["protocol"] != 1 {
             db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
                 WHERE request_id=? AND status IN ('queued','generating')",params![now_ms(),key])?;
             continue;
@@ -344,8 +354,6 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
             report(db, key, e.code())?;
         } else if confirmed(db, &t)? {
             complete_locally(db, key)?;
-        } else if progress::queue_expired(&p["wait"], now_ms()) {
-            report(db, key, "personal_queue_timeout")?;
         } else if p["wake"] != "turn" {
             db.execute("UPDATE personal_turns SET body=json_set(body,'$.progress.wake','turn') WHERE request_id=?",[key])?;
         }
@@ -386,11 +394,6 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
                 }
                 orders::Check::Done => changed = true,
             }
-            continue;
-        }
-        if wake == "turn" && progress::queue_expired(wait, now) {
-            report(db, key, "personal_queue_timeout")?;
-            changed = true;
             continue;
         }
         let due = if wait["kind"] == "queue" {
@@ -451,7 +454,7 @@ pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
         )? == 1
         {
             if wake == "turn" {
-                if wait["kind"] != "queue" {
+                if wait["kind"] != "queue" || wait["check_ms"].is_number() {
                     db.execute("UPDATE personal_turns SET body=json_set(body,'$.progress.wait',json(?)) WHERE request_id=?",
                         params![progress::initial(wait["since_ms"].as_i64().unwrap_or(now))["wait"].to_string(),key])?;
                 }

@@ -1,0 +1,344 @@
+"""M77 V20–V22. Real Pi, private daemons and authenticated work checkpoints.
+
+The --short path exercises the same protocol without claiming hour-long coverage.
+Only --legacy uses M71's explicit queue switch.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+import signal
+from contextlib import closing, ExitStack
+import json
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+import threading
+import time
+
+from roadmap_lab import Lab
+from harness_profiles import pi_events
+from run_tool_profiles import RunTools
+
+
+def checkpoint(api, request, turns):
+    previous = str(turns[-1]).replace("\\", "")
+    result = dict(action="submit", evidence="Checked each batch in the isolated reader.")
+    if "preflight" in previous:
+        review = re.search(r"""review_id["']\s*:\s*["']([a-f0-9]+)""", previous)
+        assert review
+        return "project_work", dict(action="confirm", request_id="seal", result=result,
+                                    review_id=review.group(1))
+    if "accepted" in previous:
+        assert "ticket" in previous
+        api.received.set()
+        return dict(action="wait", note="must never override the confirmed submission")
+    if len(turns) == 1:
+        assert "agent_id" in previous
+        api.started = time.monotonic()
+    else:
+        assert "recorded" in previous
+        api.acknowledged += 1
+        remaining = api.duration - (time.monotonic() - api.started)
+        if remaining > 0:
+            api.stop.wait(min(remaining, api.interval))
+        if time.monotonic() - api.started >= api.duration:
+            return "project_work", dict(action="preview", result=result)
+    return "project_work", dict(action="progress", request_id=f"batch-{len(turns)}",
+                                text=f"Completed controlled test batch {len(turns)}")
+
+
+def start_run(lab, stack, api, legacy=False):
+    api.process = stack.enter_context(lab.serve())
+    stack.callback(api.stop.set)
+    lab.new_project("a")
+    lab.spawn(api.owner)
+    lab.write(action="join", agent=api.owner, harness="pi")
+    lab.write(action="leader", agent=api.owner)
+    lab.profile("reader")
+    lab.batch([dict(agent=api.owner, profile_id="reader", revision=1)])
+    cfg = {} if legacy else dict(dispatch_intent="execute", work_kind="read_only")
+    item = lab.write(action="create", scope="read", outcome="Inspect assigned source",
+                     acceptance="Record every completed batch", **cfg)
+    if legacy:
+        lab.write(action="automatic", on=True)
+    return item
+
+
+def long_run(lab, duration, legacy):
+    with ExitStack() as stack:
+        api = lab.account(stack, "reader", "8167", "pi")
+        api.RequestHandlerClass = RunTools
+        api.required, api.script = "project_work", checkpoint
+        api.duration = duration
+        api.interval = 150 if duration > 3600 else 1
+        api.stop, api.received = threading.Event(), threading.Event()
+        api.acknowledged = 0
+        item = start_run(lab, stack, api, legacy)
+        start = time.monotonic()
+        deadline = start + duration + 90
+        phase = ""
+        while time.monotonic() < deadline:
+            board = lab.board()
+            state = board["orders"][0]["state"]
+            assert not api.error, api.error
+            if phase != state:
+                print("V20", round(time.monotonic() - start, 2), state, flush=True)
+                phase = state
+            if state in ("FAILED", "SUBMITTED", "WAITING", "CANCELLED"):
+                break
+            if api.received.is_set():
+                api.stop.wait(.1)
+            else:
+                api.received.wait(15 if duration > 3600 else .25)
+        dbpath = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(dbpath, uri=True)) as db:
+            runs = db.execute("SELECT id,started_ms,ended_ms FROM work_runs WHERE order_id=?",
+                              [item["id"]]).fetchall()
+            assert len(runs) == 1 and runs[0][2] is not None, runs
+            run, begin, end = runs[0]
+            counts = dict(db.execute("SELECT kind,count(*) FROM work_interactions WHERE run=? GROUP BY kind",
+                                     [run]))
+            observed = dict(run=run, elapsed_seconds=(end - begin) / 1000, state=phase, **counts)
+            approvals, = db.execute("SELECT count(*) FROM chat_requests").fetchone()
+            assert approvals == 0
+            dispatches = None
+            if not legacy:
+                dispatches, = db.execute("SELECT count(*) FROM order_dispatch").fetchone()
+                assert dispatches == 1
+                row = db.execute("""SELECT state,heartbeat_ms,progress_ms FROM order_attempts
+                    WHERE run=? AND ended_ms IS NOT NULL""", [run]).fetchone()
+                assert row and row[0] == "completed" and row[1] and row[2], row
+                observed.update(heartbeat_ms=row[1], progress_ms=row[2])
+                if duration > 3600:
+                    assert max(row[1:]) - begin > 3600000
+        print("V20", json.dumps(observed), flush=True)
+        if legacy and duration > 3600:
+            assert 3595 <= observed["elapsed_seconds"] < duration and phase == "FAILED", observed
+            assert counts.get("confirm", 0) == 0
+        else:
+            assert observed["elapsed_seconds"] >= duration and phase == "SUBMITTED", observed
+            assert counts["progress"] == api.acknowledged and counts["confirm"] == 1
+            assert board["orders"][0]["result"] == "Checked each batch in the isolated reader."
+        print("AUTONOMY " + json.dumps(dict(user_actions=2 if legacy else 1,
+            model_requests=api.posts, roots=len(board["orders"]), runs=len(runs),
+            approvals=approvals, dispatches=dispatches,
+            intervals=[[begin * 1_000_000, end * 1_000_000]])), flush=True)
+
+
+class Faults(RunTools):
+    """The fault starts only after a real authenticated whoami reply."""
+
+    def do_POST(self):
+        api = self.server
+        if not api.posts or api.mode == "lookup":
+            try:
+                return super().do_POST()
+            except ConnectionError:
+                return
+        try:
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert api.secret in str(self.headers)
+            assert "project_work" in str(req["tools"])
+            assert api.owner in str([m for m in req["messages"] if m["role"] == "tool"])
+            api.posts += 1
+            api.accepted.set()
+            if api.mode == "limit":
+                api.retry_at.append(time.monotonic())
+                body = json.dumps(dict(error=dict(message="429 Rate limit exceeded",
+                                                  type="rate_limit_error"))).encode()
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            pulse = (pi_events(None, "waiting ").split("\n\n", 1)[0] + "\n\n").encode()
+            while not api.stop.is_set():
+                self.wfile.write(pulse)
+                self.wfile.flush()
+                api.frames += 1
+                api.stop.wait(12)
+        except ConnectionError:
+            pass
+        except (AssertionError, KeyError, ValueError) as err:
+            api.error = type(err).__name__
+
+
+def repeated_lookup(api, request, turns):
+    assert "agent_id" in str(turns[0])
+    api.accepted.set()
+    if len(turns) > 1:
+        assert "assigned_order" in str(turns[-1])
+        api.stop.wait(15)
+    return "project_work", dict(action="read")
+
+
+def attempt(lab):
+    path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(path, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = list(db.execute("""SELECT state,started_ms,ended_ms,heartbeat_ms,progress_ms,
+            waiting_for,host_group FROM order_attempts"""))
+        assert len(rows) == 1, len(rows)
+        return dict(rows[0])
+
+
+def dependency_experiment():
+    """A sleeping root holds no execution seat and wakes on acceptance."""
+    with tempfile.TemporaryDirectory(prefix="waiting-run-") as folder, ExitStack() as stack:
+        lab = Lab(Path(folder))
+        api = lab.account(stack, "reader", "8167", "pi")
+        api.RequestHandlerClass = RunTools
+        api.required, api.stop = "project_work", threading.Event()
+
+        def reply(api, request, turns):
+            if len(turns) == 1:
+                return "project_work", dict(action="read")
+            assert len(turns) == 2 and "assigned_order" in str(turns[-1])
+            return dict(action="submit", evidence="Verified the assigned source.")
+
+        def submitted(order):
+            return lab.until(lab.board, lambda b: not b["active_runs"] and any(
+                o["id"] == order and o["state"] == "SUBMITTED" for o in b["orders"]), timeout=40)
+
+        api.script = reply
+        first = start_run(lab, stack, api)["id"]
+        submitted(first)
+        create = dict(action="create", scope="read", acceptance="Check source", work_kind="read_only",
+                      dispatch_intent="execute")
+        waiting = lab.write(outcome="Depends on accepted source", depends_on=[first], **create)["id"]
+        side = lab.write(outcome="Independent check", **create)["id"]
+        submitted(side)
+        before = api.posts
+        api.process.terminate()
+        api.process.wait(15)
+        stack.enter_context(lab.serve())
+        board = lab.board()
+        item, = [o for o in board["orders"] if o["id"] == waiting]
+        assert not board["active_runs"] and f"dependency:{first}" in item["blockers"]
+        assert api.posts == before and not lab.work(action="run.history", order_id=waiting)["items"]
+        lab.write(action="accept", id=first, note="Reviewed and accepted the source")
+        submitted(waiting)
+        rows = lab.work(action="run.history")["items"]
+        assert [row["order_id"] for row in rows] == [first, side, waiting]
+        assert all(r["attempt"]["state"] == "completed" and r["owner"] == api.owner for r in rows)
+        assert api.posts == 9 and not api.error, (api.posts, api.error)
+        path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM order_dispatch").fetchone() == (3,)
+            assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
+        print(json.dumps(dict(mode="dependency", requests=api.posts, blocked_runs=0,
+                              independent_completions=1, resumed_runs=1)), flush=True)
+        return api.posts, [[r["started_ms"] * 1_000_000, r["ended_ms"] * 1_000_000] for r in rows]
+
+
+def experiment(mode):
+    with tempfile.TemporaryDirectory(prefix="mpa-run-") as folder, ExitStack() as stack:
+        lab = Lab(Path(folder))
+        api = lab.account(stack, "reader", "8167", "pi")
+        api.RequestHandlerClass = Faults
+        api.required, api.script = "project_work", repeated_lookup
+        api.mode, api.frames, api.retry_at = mode, 0, []
+        api.stop, api.accepted = threading.Event(), threading.Event()
+        start_run(lab, stack, api)
+        assert api.accepted.wait(35), api.error
+        if mode == "crash":
+            api.process.kill()
+            api.process.wait(15)
+            api.stop.set()
+            api.process = stack.enter_context(lab.serve())
+        elif mode == "exit":
+            # Signal only the process spawned by this disposable daemon,
+            # after checking group ownership under a pinned pidfd.
+            pid = attempt(lab)["host_group"]
+            assert pid and pid > 1
+            fd = os.pidfd_open(pid)
+            try:
+                parent = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1]
+                assert int(parent) == api.process.pid and os.getpgid(pid) == pid
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
+        if mode in ("stream", "lookup"):
+            # Two probes occur without holding or querying the board.
+            api.stop.wait(251)
+            live = attempt(lab)
+            assert live["state"] == "running" and live["progress_ms"] is None
+            assert live["heartbeat_ms"] - live["started_ms"] >= 239000
+            api.stop.wait(52)
+        limit = time.monotonic() + 75
+        while time.monotonic() < limit:
+            row = attempt(lab)
+            if row["ended_ms"]:
+                break
+            assert not api.error, api.error
+            time.sleep(.3)
+        api.stop.set()
+        elapsed = (row["ended_ms"] - row["started_ms"]) / 1000 if row["ended_ms"] else None
+        expected = {"stream": "no_verified_progress", "lookup": "no_verified_progress",
+                    "limit": "provider_rate_limited", "exit": "host_lost",
+                    "crash": "delivery_unknown_verify_receipt"}[mode]
+        observed = dict(mode=mode, elapsed_seconds=elapsed, state=row["state"],
+                        reason=row["waiting_for"], requests=api.posts, frames=api.frames,
+                        retry_seconds=[round(b-a, 2) for a, b in zip(api.retry_at, api.retry_at[1:])])
+        print(json.dumps(observed), flush=True)
+        assert row["state"] == "unknown" and row["waiting_for"] == expected, observed
+        if mode in ("stream", "lookup"):
+            assert 299 <= elapsed < 335 and row["progress_ms"] is None
+            assert api.frames >= 23 if mode == "stream" else api.posts >= 18
+        if mode == "limit":
+            delays = observed["retry_seconds"]
+            assert delays and all(d > .1 for d in delays)
+        before = api.posts
+        api.process.terminate()
+        api.process.wait(15)
+        stack.enter_context(lab.serve())
+        assert lab.board()["orders"][0]["state"] == "WAITING"
+        assert api.posts == before and attempt(lab) == row
+        assert not api.error, api.error
+        path = (lab.root / "state/mailbox.sqlite3").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(path, uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM order_dispatch").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
+        return before, [row["started_ms"] * 1_000_000, row["ended_ms"] * 1_000_000]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", choices=["V20", "V21", "V22"], default="V20")
+    parser.add_argument("--legacy", action="store_true", help="old executable, reproduce interruption")
+    parser.add_argument("--short", action="store_true", help="V20 protocol smoke only")
+    parser.add_argument("--native", action="store_true", help="Linux V20 silent test and cancellation")
+    parser.add_argument("--assistant", action="store_true", help="V20 long excerpt helpers and cancellation")
+    args = parser.parse_args()
+    if args.assistant:
+        assert args.case == "V20" and not args.native and not args.legacy
+        from work_readers import readers
+        readers(start_run, attempt, args.short)
+    elif args.native:
+        assert args.case == "V20" and not args.short and not args.legacy
+        from work_native_test import native_test
+        native_test()
+    elif args.case == "V20":
+        with tempfile.TemporaryDirectory(prefix="v20-") as folder:
+            long_run(Lab(Path(folder)), 3 if args.short else 3660, args.legacy)
+    else:
+        assert not args.legacy and not args.short
+        modes = ["stream", "lookup", "exit", "limit"] if args.case == "V21" else ["crash"]
+        with ThreadPoolExecutor(len(modes)) as pool:
+            results = list(pool.map(experiment, modes))
+        posts = sum(n for n, _ in results)
+        intervals = [span for _, span in results]
+        actions = len(modes)
+        if args.case == "V21":
+            dependency_posts, dependency_intervals = dependency_experiment()
+            posts += dependency_posts
+            intervals.extend(dependency_intervals)
+            actions += 4  # three assignments and the explicit upstream acceptance
+        print("AUTONOMY " + json.dumps(dict(user_actions=actions, roots=len(intervals), runs=len(intervals),
+            approvals=0, dispatches=len(intervals), model_requests=posts, intervals=intervals)), flush=True)

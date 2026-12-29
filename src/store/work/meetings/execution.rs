@@ -550,7 +550,16 @@ pub(in crate::store::work) fn recover(db: &mut Connection) -> Result<()> {
             "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL",
             params![json!({"error":"interrupted"}).to_string(), run],
         )?;
-        finish(&tx, &run)?;
+        // Group ownership survives a restart. Return this staged Run to the
+        // scheduler until all members of its previous writer group are gone.
+        let draining: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_environments WHERE run=? AND host->>'_group'>1)",
+            [&run],
+            |r| r.get(0),
+        )?;
+        if !draining {
+            finish(&tx, &run)?;
+        }
     }
     tx.commit()?;
     Ok(())

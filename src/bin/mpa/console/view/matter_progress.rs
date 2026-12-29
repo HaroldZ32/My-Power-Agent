@@ -216,10 +216,7 @@ pub(super) fn details(t: &Value, now: i64) -> String {
     let s = until(now, &wait["check_ms"]);
     let next = match kind {
         "backoff" => msg!("Retry in {s}s after checks", "核对后 {s} 秒再试"),
-        "queue" => msg!(
-            "Start when available · queue limit in {s}s",
-            "空闲后开始 · 排队还剩 {s} 秒"
-        ),
+        "queue" => tr("Start when available", "空闲后自动开始").to_owned(),
         "manager" if stage == "reconcile" => msg!(
             "Waiting for manager reply · recheck in {s}s",
             "等待总经理原答复 · {s} 秒后核对"
@@ -284,8 +281,8 @@ pub(super) fn reason(code: &str) -> &str {
             "宿主无响应，请核对已有回执。",
         ),
         "personal_queue_timeout" => tr(
-            "This queued attempt expired before starting.",
-            "本次排队超时，未启动这次尝试。",
+            "An earlier client stopped this request while queued.",
+            "旧版本在排队期间停止了这次请求。",
         ),
         "appointment_changed" | "outside_appointment" | "manager_request_expired" => tr(
             "Check the current manager, term and project permissions.",
@@ -368,8 +365,9 @@ mod tests {
         assert!(reason("empty_service_reply").contains(tr("No retry", "未重发")));
         assert_ne!(reason("denied"), "denied");
         let expired = reason("personal_queue_timeout");
-        assert!(expired.contains(tr("queued attempt", "本次排队")));
-        assert!(expired.contains(tr("before starting", "未启动")));
+        assert!(expired.contains(tr("while queued", "排队期间")));
+        let queued = json!({"status":"queued","progress":{"wait":{"kind":"queue","check_ms":1}}});
+        assert!(details(&queued, 90_000).contains(tr("Start when available", "空闲后自动开始")));
         t["reason"] = json!("secretary_no_progress_loop");
         t["progress"]["failure_code"] = json!("outside_appointment");
         let report = details(&t, 61_000);
