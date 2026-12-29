@@ -307,6 +307,15 @@ mod v25_memory_initialization {
     }
 
     #[test]
+    fn a_truncated_file_is_not_a_rolled_back_first_page() {
+        for relative in ["agents/801/memory.sqlite3", "shared/kb.sqlite3"] {
+            let f = Fixture::new();
+            fs::write(f.memory.join(relative), []).unwrap();
+            rejected(&f, "unsupported_storage_format");
+        }
+    }
+
+    #[test]
     fn partial_legacy_memory_is_rejected_even_without_rows() {
         let f = Fixture::new();
         let db = Connection::open(f.memory.join("agents/801/memory.sqlite3")).unwrap();

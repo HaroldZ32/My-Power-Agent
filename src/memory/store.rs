@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) mod batches;
 pub mod embeddings;
 pub mod episodes;
+#[cfg(test)]
+mod initialization;
 
 pub const AGENT_DB_FILE: &str = "memory.sqlite3";
 pub const SHARED_KB_DB_FILE: &str = "kb.sqlite3";
@@ -1141,6 +1143,18 @@ pub struct AgentMemoryStore {
     db: Connection,
 }
 
+fn initialize(db: &Connection, kind: Kind, schema: &str) -> MemoryResult<()> {
+    database::before_write(db, kind)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;",
+    )?;
+    database::finish_with_schema(db, kind, schema)?;
+    Ok(())
+}
+
 impl AgentMemoryStore {
     pub fn open(agent_id: String, agent_dir: PathBuf) -> MemoryResult<Self> {
         validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
@@ -1148,14 +1162,15 @@ impl AgentMemoryStore {
         ensure_private_dir(&agent_dir.join("skills"))
             .map_err(|e| MemoryError::Config(e.to_string()))?;
         let db = Connection::open(agent_dir.join(AGENT_DB_FILE))?;
-        database::before_write(&db, Kind::Memory)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA foreign_keys=ON;
+        initialize(&db, Kind::Memory, Self::SCHEMA)?;
+        Ok(Self {
+            agent_id,
+            agent_dir,
+            db,
+        })
+    }
 
-             CREATE TABLE IF NOT EXISTS memories (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS memories (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  agent_id TEXT NOT NULL,
                  tier TEXT NOT NULL CHECK(tier IN ('l1', 'l2', 'l3')),
@@ -1296,15 +1311,7 @@ impl AgentMemoryStore {
                  VALUES('delete', old.id, old.name, old.description, old.invocation_guide, old.tags);
                  INSERT INTO skills_fts(rowid, name, description, invocation_guide, tags)
                  VALUES (new.id, new.name, new.description, new.invocation_guide, new.tags);
-             END;",
-        )?;
-        database::finish(&db, Kind::Memory)?;
-        Ok(Self {
-            agent_id,
-            agent_dir,
-            db,
-        })
-    }
+             END;";
 
     pub fn find_exact_duplicate(
         &self,
@@ -2703,14 +2710,11 @@ pub struct SharedKbStore {
 impl SharedKbStore {
     pub fn open(path: &Path) -> MemoryResult<Self> {
         let db = Connection::open(path)?;
-        database::before_write(&db, Kind::Knowledge)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=FULL;
-             PRAGMA foreign_keys=ON;
+        initialize(&db, Kind::Knowledge, Self::SCHEMA)?;
+        Ok(Self { db })
+    }
 
-             CREATE TABLE IF NOT EXISTS kb_documents (
+    const SCHEMA: &'static str = "CREATE TABLE IF NOT EXISTS kb_documents (
                  doc_id TEXT PRIMARY KEY,
                  title TEXT NOT NULL,
                  source TEXT NOT NULL DEFAULT '',
@@ -2745,11 +2749,7 @@ impl SharedKbStore {
                  content,
                  tags,
                  tokenize='unicode61'
-             );",
-        )?;
-        database::finish(&db, Kind::Knowledge)?;
-        Ok(Self { db })
-    }
+             );";
 
     pub fn upsert_document(
         &mut self,

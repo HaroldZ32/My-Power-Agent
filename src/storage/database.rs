@@ -213,6 +213,19 @@ impl Database {
                 )))
             }
         };
+        let info = Self {
+            path: path.to_owned(),
+            kind,
+            format,
+            min_reader,
+            min_writer,
+        };
+        // Enabling WAL commits an empty first page before memory setup can
+        // start its transaction. A rollback leaves exactly that page. Never
+        // infer a fresh store from a truncated file or a dropped schema.
+        if kind != Kind::Mailbox && format == 0 && pristine_pages(db)? == Some(1) {
+            return Ok(info);
+        }
         for (name, columns) in kind.anchors() {
             if !has_table(db, name)?
                 || db
@@ -573,13 +586,7 @@ impl Database {
                 return Err(incompatible("missing conversation visibility rules"));
             }
         }
-        Ok(Self {
-            path: path.to_owned(),
-            kind,
-            format,
-            min_reader,
-            min_writer,
-        })
+        Ok(info)
     }
 
     fn writer(&self) -> i64 {
@@ -602,17 +609,24 @@ impl Database {
 // ASCII "MPA1". A nonzero unknown application_id never denotes a legacy store.
 const APPLICATION_ID: i64 = 0x4d504131;
 
-/// Repeat compatibility checks on the actual connection before any DDL.
-/// A brand-new SQLite file has no schema objects or version markers.
-pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
-    let empty: bool = db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)
+fn pristine_pages(db: &Connection) -> rusqlite::Result<Option<u32>> {
+    db.query_row(
+        "SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_schema)
             AND (SELECT user_version FROM pragma_user_version)=0
-            AND (SELECT application_id FROM pragma_application_id)=0",
+            AND (SELECT application_id FROM pragma_application_id)=0
+            AND (SELECT schema_version FROM pragma_schema_version)=0
+            THEN (SELECT page_count FROM pragma_page_count) END",
         [],
         |r| r.get(0),
-    )?;
-    if !empty && !Database::inspect(db, Path::new(""), kind)?.writable() {
+    )
+}
+
+/// Repeat compatibility checks on the actual connection before any DDL.
+/// A new file can still be zero bytes before SQLite writes its first page.
+pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    if !matches!(pristine_pages(db)?, Some(0 | 1))
+        && !Database::inspect(db, Path::new(""), kind)?.writable()
+    {
         return Err(incompatible("newer writer required"));
     }
     Ok(())
@@ -621,7 +635,18 @@ pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> 
 /// Advance the marker only after the existing idempotent schema initialization
 /// finishes. Each database commits independently and can be retried after exit.
 pub(crate) fn finish(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    finish_with_schema(db, kind, "")
+}
+
+/// Memory stores must publish their base tables, vector columns, journals
+/// and version markers together, including on the first open after a crash.
+pub(crate) fn finish_with_schema(
+    db: &Connection,
+    kind: Kind,
+    schema: &str,
+) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
+    tx.execute_batch(schema)?;
     if !has_table(&tx, "mpa_format")? {
         tx.execute_batch(
             "CREATE TABLE mpa_format(
