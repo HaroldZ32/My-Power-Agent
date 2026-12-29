@@ -41,6 +41,7 @@ pub(super) fn task(req: &Value) -> Result<Value> {
     if read_only {
         input["work_kind"] = json!("read_only");
     }
+    personal::meeting_constraints(field(req, "outcome")?, &mut input);
     if req.get("scope").is_none() || req.get("acceptance").is_none() || req["planning"] == true {
         input["planning"] = json!(true);
         if input.get("work_kind").is_none() {

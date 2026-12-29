@@ -209,6 +209,65 @@ fn v13_shared_decisions_reach_both_roots_but_local_or_quoted_ones_do_not_spread(
 }
 
 #[test]
+fn v05_reports_and_plural_objects_with_a_single_project_without_a_manager() {
+    let mut unexpected = vec![];
+    for (text, direct) in [
+        ("Tests failed in project alpha.", false),
+        ("Tests failed in alpha.", false),
+        ("Unit tests failed in project alpha.", false),
+        ("Regression tests are failing in alpha.", false),
+        ("Tests are failing in project alpha.", false),
+        ("Export works in project alpha.", false),
+        ("Do not add tests for project alpha.", false),
+        ("They said 'Add tests for alpha.'", false),
+        ("Add tests for alpha.", true),
+        ("Add tests for project alpha.", true),
+        ("Update docs in the alpha project.", true),
+        ("Repair export for project alpha.", true),
+        ("修复 alpha 工程的登录问题。", true),
+    ] {
+        let mut s = store();
+        team(&mut s, "alpha");
+        ask(&s.db, "long", text);
+        let p = propose(
+            &s.db,
+            "long",
+            json!({"action":"create","project":"alpha",
+            "work_kind":"change","write_paths":["src"],"outcome":"Login checks",
+            "acceptance":"No regressions","scope":"login","verification":"Unit tests"}),
+        );
+        let dispatched =
+            p["state"] == "waiting" && stop(&s.db, "long")["manager_consultation"].is_string();
+        if dispatched != direct {
+            unexpected.push((text, dispatched));
+            continue;
+        }
+        if dispatched {
+            let run = json!({"action":"personal.perform","id":p["request"],"resume":true});
+            let done = s.secretary(&run).unwrap().value;
+            assert!(done["result"]["goal"].is_string(), "{text}");
+            assert_eq!(s.secretary(&run).unwrap().value["result"], done["result"]);
+        }
+        assert_eq!(
+            current(&s, "alpha").orders.len(),
+            usize::from(direct),
+            "{text}"
+        );
+        assert_eq!(
+            count(
+                &s.db,
+                "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
+            ),
+            0
+        );
+    }
+    assert!(
+        unexpected.is_empty(),
+        "Unexpected dispatch choices {unexpected:?}"
+    );
+}
+
+#[test]
 fn v05_short_imperatives_match_each_resolved_project_with_or_without_the_article() {
     for text in [
         "Fix the login bug in delta. Stabilize the flaky tests for omega.",
