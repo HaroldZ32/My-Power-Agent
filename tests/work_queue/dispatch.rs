@@ -458,11 +458,21 @@ fn v25_writer56_registered_receipts_are_normalized_without_rebinding_the_source(
             } else {
                 "resume"
             };
-            write(
-                &mut s,
-                "a",
-                json!({"action":action,"expected_instance":uid,"id":id,"note":"reviewed explicitly"}),
-            );
+            let mut decision = json!({"action":action,"expected_instance":uid,"id":id,"note":"reviewed explicitly"});
+            if expected == "reconcile" {
+                let before = board(&mut s);
+                let mut missing = decision.clone();
+                missing["version"] = before["version"].clone();
+                missing["request_id"] = json!("missing-reconciliation");
+                assert_eq!(
+                    call(&mut s, missing).unwrap_err(),
+                    "check_prior_receipts_before_resume"
+                );
+                assert_eq!(board(&mut s)["version"], before["version"]);
+                assert!(next(&mut s).is_null());
+                decision["reconciled"] = json!(true);
+            }
+            write(&mut s, "a", decision);
         }
         let job = next(&mut s);
         assert_eq!(job["order_id"], id, "{expected}");
