@@ -196,7 +196,14 @@ fn card(item: &Value) -> String {
     for (key, name) in [
         ("scope", tr("Scope", "范围")),
         ("acceptance", tr("Acceptance criteria", "验收标准")),
-        ("note", tr("Note", "说明")),
+        (
+            "note",
+            if item["state"] == "SUBMITTED" {
+                tr("Earlier note", "此前记录")
+            } else {
+                tr("Note", "说明")
+            },
+        ),
         ("evidence", tr("Evidence", "交付证据")),
         ("commit", tr("Commit", "提交版本")),
         ("artifact_id", tr("Artifact", "制品")),

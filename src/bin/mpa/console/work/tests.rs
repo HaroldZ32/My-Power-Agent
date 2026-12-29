@@ -327,6 +327,21 @@ fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() 
 }
 
 #[test]
+fn a_submitted_order_distinguishes_earlier_waits_from_delivery_evidence() {
+    let mut state = app();
+    state.work = panel("order");
+    state.work.snapshot["order"] = json!({"id":"goal","state":"SUBMITTED","phase":"user_review",
+        "note":"Waiting for verification","evidence":"Verified all 8 cases"});
+    let entries = state.work.entries(&state);
+    let detail = &entries[0].row.detail;
+    assert!(detail.contains(tr(
+        "Earlier note  Waiting for verification",
+        "此前记录  Waiting for verification",
+    )));
+    assert!(detail.contains("Verified all 8 cases"));
+}
+
+#[test]
 fn aborted_project_shows_history_without_live_actions() {
     let mut state = app();
     state.work = panel("order");

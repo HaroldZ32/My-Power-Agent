@@ -659,7 +659,16 @@ fn v25_legacy_wait_upgrades_without_replaying_or_losing_the_leaders_question() {
         assert!(qid.is_string());
         for _ in 0..2 {
             let mut s = f.open();
-            assert_eq!(board(&mut s)["orders"][0]["state"], "WAITING");
+            let current = board(&mut s);
+            assert_eq!(current["orders"][0]["state"], "WAITING");
+            let view = super::overview::overview(
+                &mut s,
+                json!({"view":"order","project":"a","instance":current["instance"],"order_id":root["id"]}),
+            );
+            let item = &view["order"];
+            let question = kind != "child";
+            assert_eq!(item["decision"], question, "{kind} {item}");
+            assert_eq!(item["attention"], question, "{kind} {item}");
             assert_eq!(read(), original);
             assert_eq!(
                 count(

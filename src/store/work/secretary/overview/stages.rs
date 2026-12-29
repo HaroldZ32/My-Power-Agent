@@ -212,7 +212,10 @@ impl Project<'_> {
             || next == "add_member"
             || (o.approval && phase == "queued")
             || (phase == "waiting" && actor == "user" && matches!(next, "answer" | "scope_review"));
-        let attention = matches!(phase, "failed" | "waiting" | "unverified")
+        // An ordinary wait for children is progress, not an alert. A real
+        // question, an interrupted project or a blocked child stays visible.
+        let attention = matches!(phase, "failed" | "unverified")
+            || (phase == "waiting" && next != "children")
             || blockers.iter().any(|v| {
                 !matches!(
                     v.as_str(),
