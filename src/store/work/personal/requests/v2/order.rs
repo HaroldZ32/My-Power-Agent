@@ -46,6 +46,7 @@ pub(super) fn preview(db: &Connection, t: &Value, spec: &Value) -> Result<Value>
             outcome,
             scope,
             acceptance,
+            work_kind,
             write_scope,
             ..
         } => {
@@ -57,8 +58,14 @@ pub(super) fn preview(db: &Connection, t: &Value, spec: &Value) -> Result<Value>
             }) {
                 return conflict("outside_dispatch_write_scope");
             }
-            json!({"action":"create","parent":parent,"parent_version":parent_version,
-                "owner":member["agent"],"scope":scope,"outcome":outcome,"acceptance":acceptance,"write_paths":write_scope.allow})
+            let mut input = json!({"action":"create","parent":parent,"parent_version":parent_version,
+                "owner":member["agent"],"scope":scope,"outcome":outcome,"acceptance":acceptance,"write_paths":write_scope.allow});
+            // An empty initial grant does not prohibit later scope requests.
+            // Persist the child's explicit ceiling in the reviewed work input.
+            if work_kind == action::WorkKind::ReadOnly {
+                input["work_kind"] = json!(work_kind);
+            }
+            input
         }
     };
     let before_priority = b.priority;

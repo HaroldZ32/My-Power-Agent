@@ -1003,8 +1003,8 @@ impl Board {
                     && self.dispatch.allowed.is_some()
                     && (planning || !write_paths.is_empty())
             },
-            // A read-only child can later receive paths through scope.decide.
-            // Revocation must still fence that child and its immutable Run claim.
+            // A child without an initial grant can later request paths unless
+            // explicitly read-only. Keep the parent's policy binding on all children.
             |parent| parent.bound_to_policy,
         );
         if bound_to_policy && planning && write_paths.is_empty() {

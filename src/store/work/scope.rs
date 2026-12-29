@@ -41,7 +41,7 @@ pub(super) fn request(
         .clone()
         .ok_or_else(|| Error::Request("scope_request_requires_member".into()))?;
     let root = &b.orders[b.index(&parent)?];
-    if root.read_only || root.planning {
+    if o.read_only || root.read_only || root.planning {
         return conflict("read_only_assignment");
     }
     let paths = runs::grants(reply, None)?;
@@ -98,7 +98,8 @@ pub(in crate::store::work) fn current(
     o: &Order,
 ) -> Result<bool> {
     let req = &o.scope_request;
-    if req["instance"] != knowledge::uid(db, &p.name)?
+    if o.read_only
+        || req["instance"] != knowledge::uid(db, &p.name)?
         || req["owner"] != o.owner
         || !o.owner_verified
         || req["appointment"] != json!(b.appointments.get(&o.owner))
@@ -159,6 +160,10 @@ pub(in crate::store::work) fn decide(
         return conflict("scope_requires_user");
     }
     if approve {
+        // Existing pending requests must also respect the current ceilings.
+        if o.read_only || root.read_only || root.planning {
+            return conflict("read_only_assignment");
+        }
         if !current(db, p, b, o)?
             || prompt["root_revision"] != meetings::requirement(root)["revision"]
             || !o.meeting_waits.is_empty()
