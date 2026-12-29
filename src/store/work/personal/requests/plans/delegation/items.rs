@@ -316,6 +316,31 @@ fn variants(text: &str) -> usize {
     1
 }
 
+// Only a reference to the preceding delivery carries this timing limit.
+fn user_acceptance(text: &str) -> bool {
+    let prefix = text.split([',', '，']).next().unwrap_or_default().trim();
+    [
+        "after i accept ",
+        "once i accept ",
+        "after i have accepted ",
+        "once i've accepted ",
+    ]
+    .iter()
+    .filter_map(|start| prefix.strip_prefix(start))
+    .any(|object| {
+        matches!(
+            object,
+            "it" | "the first"
+                | "the first one"
+                | "the first item"
+                | "the first order"
+                | "the first assignment"
+                | "the first result"
+                | "the previous item"
+        )
+    })
+}
+
 // Keep byte offsets into the original instruction, including punctuation.
 // A period between words can separate two explicit assignments. Dots in
 // paths, project names, versions and quoted examples cannot start a new one.
@@ -343,19 +368,21 @@ fn clauses(original: &str) -> Vec<(usize, &str)> {
         } else if matches!(ch, '，' | ',') {
             // A leading timing phrase travels with the second brief.
             let prefix = plain[start..offset].trim().to_ascii_lowercase();
-            if matches!(
-                prefix.as_str(),
-                "after acceptance"
-                    | "after approval"
-                    | "once accepted"
-                    | "once complete"
-                    | "after the first is accepted"
-                    | "then"
-                    | "完成后"
-                    | "验收后"
-                    | "通过后"
-                    | "然后"
-            ) {
+            if user_acceptance(&prefix)
+                || matches!(
+                    prefix.as_str(),
+                    "after acceptance"
+                        | "after approval"
+                        | "once accepted"
+                        | "once complete"
+                        | "after the first is accepted"
+                        | "then"
+                        | "完成后"
+                        | "验收后"
+                        | "通过后"
+                        | "然后"
+                )
+            {
                 continue;
             }
         } else if !matches!(ch, '；' | ';' | '。' | '！' | '!' | '\n') {
@@ -447,7 +474,8 @@ fn between_projects(previous: &str, instruction: &str, project: &str) -> bool {
             "once complete",
             "once accepted",
         ],
-    ) || intent::contains_target_token(before, "then")
+    ) || user_acceptance(before)
+        || intent::contains_target_token(before, "then")
         || (any(instruction, &["前一项", "上一项", "第一项"])
             && any(instruction, &["后", "依赖", "等", "基于"]))
         || any(

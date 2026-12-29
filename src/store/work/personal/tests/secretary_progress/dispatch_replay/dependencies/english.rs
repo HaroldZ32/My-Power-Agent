@@ -81,25 +81,32 @@ fn v02_english_sentences_preserve_independent_deadlines_and_the_original_replies
 
 #[test]
 fn v02_english_after_acceptance_attaches_to_the_later_assignment() {
-    let mut s = store();
-    projects(&mut s);
-    ask(&s.db, "long", "Please assign export to project delta. After acceptance, please assign import to project omega.");
-    let early = propose(&s.db, "long", create(2, "omega"));
-    assert_eq!(early["reason"], "dispatch_dependency_pending", "{early}");
-    let first = next(&mut s, "long", create(1, "delta"));
-    assert!(first["resume"].is_null());
-    let brief = orders::leader_brief(&s.db, "delta", field(&first["result"], "goal").unwrap())
-        .unwrap()
-        .unwrap();
-    assert!(!field(&brief, "user").unwrap().contains("After acceptance"));
-    submit(&mut s);
-    decide(&mut s, &first, "accept").unwrap();
-    resume_once(&mut s);
-    let order = &current(&s, "omega").orders[0].id;
-    let last = orders::leader_brief(&s.db, "omega", order)
-        .unwrap()
-        .unwrap();
-    assert!(field(&last, "user").unwrap().contains("After acceptance"));
+    for timing in [
+        "After acceptance",
+        "After I accept it",
+        "Once I accept the first",
+        "Once I've accepted the first item",
+    ] {
+        let mut s = store();
+        projects(&mut s);
+        ask(&s.db, "long", &format!("Please assign export to project delta. {timing}, please assign import to project omega."));
+        let early = propose(&s.db, "long", create(2, "omega"));
+        assert_eq!(early["reason"], "dispatch_dependency_pending", "{early}");
+        let first = next(&mut s, "long", create(1, "delta"));
+        assert!(first["resume"].is_null());
+        let brief = orders::leader_brief(&s.db, "delta", field(&first["result"], "goal").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(!field(&brief, "user").unwrap().contains(timing));
+        submit(&mut s);
+        decide(&mut s, &first, "accept").unwrap();
+        resume_once(&mut s);
+        let order = &current(&s, "omega").orders[0].id;
+        let last = orders::leader_brief(&s.db, "omega", order)
+            .unwrap()
+            .unwrap();
+        assert!(field(&last, "user").unwrap().contains(timing));
+    }
 }
 
 #[test]
