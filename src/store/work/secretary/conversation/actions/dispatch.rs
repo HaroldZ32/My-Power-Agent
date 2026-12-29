@@ -6,6 +6,7 @@ use crate::store::{
     dispatch::{Action, Item},
 };
 mod manager;
+pub(in crate::store::work) use super::grants::blocked_orders;
 pub(super) use manager::decide;
 pub(in crate::store::work) use manager::{check_manager, manager_update};
 
@@ -35,7 +36,7 @@ pub(super) fn bind(
     }
     data["project_ref"] = json!(uid);
     data["device_grant"] =
-        json!(device.map(|d| sha256_hex(&json!([d.id, d.expires, d.permissions]).to_string())));
+        json!(device.map(|d| grants::device_grant(&d.id, d.expires, &d.permissions)));
     data["leader"] = json!(leader);
     data["leader_identity"] = json!(address::person(db, leader)?.address.identity);
     data["appointment"] = term;
@@ -106,7 +107,7 @@ fn blocker(
     device: Option<&Device>,
 ) -> Result<Option<&'static str>> {
     let manager = saved["manager"].is_string();
-    if manager && saved["manager_configured"] != true {
+    if manager && Service::load(db)?.policy.manager.is_none() {
         return Ok(Some("manager_authorization_required"));
     }
     if (manager || spec.dispatch == Dispatch::Execute)
@@ -169,8 +170,8 @@ struct Verified {
 }
 
 // Recover the authenticated client from the sealed source, never from a tool
-// argument. The only gate which may open later is project execution. A new
-// device, appointment, model policy or write grant cannot expand the request.
+// argument. Project execution and a previously missing manager model can
+// become available later. Never retarget an existing manager or grant.
 fn verify(db: &Connection, operation: &str) -> Result<Verified> {
     let (source,mut req,limits,receipt) = db.query_row(
         "SELECT s.id,a.input,i.constraints_json,a.body->'receipt' FROM dispatch_call_items m
@@ -202,7 +203,8 @@ fn verify(db: &Connection, operation: &str) -> Result<Verified> {
     } else {
         None
     };
-    let (p, op) = authorize(db, &req, device.as_ref())?;
+    validate_fields(&req)?;
+    let (p, op) = authorize(db, &req, device.as_ref(), Some(&req))?;
     if op.requires_confirmation()
         && (req["approve"] != true
             || receipt["approved"] != true
@@ -215,6 +217,18 @@ fn verify(db: &Connection, operation: &str) -> Result<Verified> {
     let board = Board::load(db, &p)?;
     let mut live = constraints(db, &req, &op, &p, &board, device.as_ref())?;
     live["execution_authorized"] = limits["execution_authorized"].clone();
+    if limits["manager"].is_string() {
+        let service = Service::load(db)?;
+        if !limits["manager_version"]
+            .as_i64()
+            .is_some_and(|v| v >= service.manager_since())
+        {
+            return conflict("manager_service_changed");
+        }
+        if limits["manager_configured"] == false && live["manager_configured"] == true {
+            live["manager_configured"] = json!(false);
+        }
+    }
     if live != limits {
         return conflict("dispatch_item_changed");
     }

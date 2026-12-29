@@ -8,6 +8,7 @@ use crate::store::action::{
 use crate::store::dispatch::Source;
 
 pub(in crate::store::work) mod dispatch;
+mod grants;
 pub(super) mod review;
 pub(super) mod roster;
 
@@ -40,15 +41,29 @@ fn authorize(
     tx: &Connection,
     req: &Value,
     device: Option<&Device>,
+    original: Option<&Value>,
 ) -> Result<(ProjectRecord, Operation)> {
-    validate_fields(req)?;
     let project = field(req, "project")?;
     let instance = field(req, "expected_instance")?;
     if resolve(tx, project)? != instance || device.is_some_and(|d| d.instance != instance) {
         return conflict("secretary_project_changed");
     }
     let service = Service::load(tx)?;
-    if req["expected_policy_version"] != service.version {
+    let op = Operation::decode(&req["operation"], instance)?;
+    // A new operation (including the first submit of a preview) must use
+    // today's policy version. Only a persisted request may replay its own
+    // version or refresh the envelope against an uninterrupted grant.
+    if let Some(input) = original {
+        let valid = service.work_since(project, op.kind())..=service.version;
+        if !input["expected_policy_version"]
+            .as_i64()
+            .is_some_and(|v| valid.contains(&v))
+            || (req["expected_policy_version"] != input["expected_policy_version"]
+                && req["expected_policy_version"] != service.version)
+        {
+            return conflict("secretary_policy_changed");
+        }
+    } else if req["expected_policy_version"] != service.version {
         return conflict("secretary_policy_changed");
     }
     let p = Store::query_project(tx, project)?
@@ -63,7 +78,6 @@ fn authorize(
     {
         return deny();
     }
-    let op = Operation::decode(&req["operation"], instance)?;
     if op.kind() != "query" {
         if !service.policy.allow.contains(op.kind()) {
             return invalid("secretary_action_not_granted");
@@ -237,17 +251,20 @@ pub(super) fn request(
     mut req: Value,
     device: Option<&Device>,
 ) -> Result<ControlOutcome> {
-    let (p, op) = authorize(tx, &req, device)?;
+    validate_fields(&req)?;
     let preview = req["action"] == "work.preview";
     let key = request_key(device, field(&req, "request_id")?);
+    let previous = lookup(tx, &key)?;
+    let (p, op) = authorize(tx, &req, device, previous.as_ref().map(|(input, _)| input))?;
     let origin = device.map_or("local-admin", |d| d.id.as_str());
     if device.is_some() {
         req["_device"] = json!(origin);
     }
-    if let Some((input, body)) = lookup(tx, &key)? {
+    if let Some((mut input, body)) = previous {
         if body["dispatch_protocol"] != 2 || body["device"] != origin {
             return conflict("request_id_conflict");
         }
+        input["expected_policy_version"] = req["expected_policy_version"].clone();
         if req["revision"] == 2 || preview && body["receipt"]["status"] == "needs_review" {
             return dispatch::decide(tx, &input, &body, &req, device);
         }
