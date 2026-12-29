@@ -63,11 +63,7 @@ fn resume(
     }
     let t = receipt(tx, parent)?;
     current(tx, &t)?;
-    if t["cancelling"] == true
-        || t["reason"] == "cancelled"
-        || t["dispatch_protocol"] != 2
-        || (t["review_required"] == true && saved["reviewed"] != true)
-    {
+    if t["cancelling"] == true || t["reason"] == "cancelled" || t["dispatch_protocol"] != 2 {
         return conflict("dispatch_authority_changed");
     }
     let fresh = if saved["reviewed"] == true {
@@ -90,12 +86,76 @@ fn resume(
         items::check(tx, &q, &t)?;
         approved_constraints(tx, &t, &q)?
     } else {
-        constraints(tx, &t, &spec)?
+        let mut fresh = constraints(tx, &t, &spec)?;
+        if t["review_required"] == true {
+            // Only the later disclosure can differ. Never offer approval
+            // for a changed project, recipient, appointment or write grant.
+            fresh["review_sources"] = saved["review_sources"].clone();
+            if fresh != *saved {
+                return conflict("dispatch_item_changed");
+            }
+            return manager::waiting_review(tx, op, saved).map(Some);
+        }
+        fresh
     };
     if fresh != *saved {
         return conflict("dispatch_item_changed");
     }
     start(tx, source, op, saved, &spec).map(Some)
+}
+
+// This item was bound before disclosure. Update its original ledger row in
+// place; bind() would try to insert the same source and slot a second time.
+pub(super) fn approve(
+    tx: &Transaction<'_>,
+    parent: &Value,
+    q: &Value,
+    limits: &Value,
+) -> Result<ControlOutcome> {
+    let op = field(q, "operation_id")?;
+    let spec: Create = decode(limits["create"].to_string())?;
+    if spec.after.is_empty() || parent["reason"] == "cancelled" {
+        return conflict("dispatch_authority_changed");
+    }
+    let (source,raw) = tx.query_row(
+        "SELECT i.source,i.constraints_json FROM dispatch_items i
+         JOIN dispatch_call_items m ON m.operation_id=i.evidence AND m.source_id=i.source AND m.item=i.slot+1
+         JOIN dispatch_sources s ON s.id=i.source AND s.sealed=1 AND s.issuer='0' AND s.device='local'
+         JOIN chat_calls c ON c.id=m.call_id AND c.session=s.session AND c.tool='chat_goal'
+         WHERE m.operation_id=? AND m.op_kind='root' AND m.protocol=2 AND m.item=? AND m.call_id=?
+           AND s.request=? AND s.session=? AND s.audience=? AND s.original=? AND i.uid=?
+           AND NOT EXISTS(SELECT 1 FROM dispatch_actions a WHERE a.source=i.source AND a.slot=i.slot)",
+        params![op, spec.item, field(q,"call_id")?, field(parent,"request_id")?, field(parent,"session")?,
+            field(&parent["to"],"identity")?,field(parent,"text")?,field(limits,"project_ref")?],
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))
+    ).optional()?.ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
+    let mut saved: Value = decode(raw.clone())?;
+    if q["effect"]["waiting_constraints"] != sha256_hex(&saved.to_string())
+        || saved["reviewed"] != false
+    {
+        return conflict("stale_review");
+    }
+    saved["reviewed"] = json!(true);
+    saved["review_sources"] = limits["review_sources"].clone();
+    if saved != *limits || tx.execute(
+        "UPDATE dispatch_items SET constraints_json=? WHERE source=? AND slot=? AND evidence=? AND constraints_json=?",
+        params![limits.to_string(),source,spec.item-1,op,raw],
+    )? != 1 {
+        return conflict("dispatch_item_changed");
+    }
+    // The prerequisite may have been returned for rework during review.
+    let mut out = if ready(tx, &source, &spec.after)? {
+        start(tx, &source, op, limits, &spec)?
+    } else {
+        ControlOutcome::plain(
+            json!({"operation_id":op,"item":spec.item,"state":"blocked","reason":"waiting_for_dependency"}),
+        )
+    };
+    let key = field(parent, "request_id")?;
+    if record_dispatch_update(tx, &source, key, op, &out.value)? {
+        out.events.push(dispatch_update_event(key, op));
+    }
+    Ok(out)
 }
 
 // Called at the event boundary and on recovery. A recoverable failure for
@@ -110,6 +170,8 @@ pub(in crate::store::work) fn advance_dependencies(
          WHERE m.call_id IS NOT NULL AND m.op_kind='root' AND i.constraints_json->>'dispatch_protocol'=2
            AND json_array_length(i.constraints_json,'$.create.after')>0
            AND NOT EXISTS(SELECT 1 FROM dispatch_actions a WHERE a.source=i.source AND a.slot=i.slot AND a.uid=i.uid)
+           AND NOT EXISTS(SELECT 1 FROM chat_requests q WHERE q.turn=s.request AND q.kind='plan'
+               AND q.body->>'operation_id'=m.operation_id AND q.state!='done')
          ORDER BY i.rowid")?;
     let blocked = stmt
         .query_map([], |r| {

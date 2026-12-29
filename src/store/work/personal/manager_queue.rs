@@ -27,11 +27,13 @@ struct Job {
 }
 
 pub(super) fn last_update(db: &Connection, operation: &str) -> Result<Option<Value>> {
-    let update=db.query_row("SELECT u.value FROM dispatch_actions a
-        JOIN dispatch_sources s ON s.id=a.source
+    // A dependency review can predate any manager or root reservation.
+    let update=db.query_row("SELECT u.value FROM dispatch_call_items m
+        JOIN dispatch_sources s ON s.id=m.source_id AND s.sealed=1
         JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience AND p.body->>'session'=s.session
         JOIN json_each(p.body,'$.dispatch_updates') u
-        WHERE a.action='manager' AND a.operation=? AND u.value->>'operation_id'=a.operation
+        WHERE m.protocol=2 AND m.op_kind='root' AND m.call_id IS NOT NULL
+          AND m.operation_id=? AND u.value->>'operation_id'=m.operation_id
         ORDER BY u.key DESC LIMIT 1",[operation],|r|stored_json(r.get(0)?)).optional()?;
     if update.is_some() {
         return Ok(update);
@@ -73,6 +75,26 @@ fn pending(db: &Connection, after: i64) -> Result<Value> {
 // The caller has already persisted the terminal decision in this
 // transaction. A prior approval cannot override a later declined review.
 pub(super) fn cancel_declined(db: &Connection) -> Result<()> {
+    // A disclosure may have required approval before a manager reservation
+    // existed. Close that item's visible receipt without creating an attempt.
+    let waiting = db.prepare(
+        "SELECT s.id,s.request,m.operation_id,q.state FROM chat_requests q
+         JOIN dispatch_call_items m ON m.operation_id=q.body->>'operation_id' AND m.call_id=q.call_id
+         JOIN dispatch_sources s ON s.id=m.source_id AND s.request=q.turn AND s.audience=q.identity AND s.session=q.session
+         WHERE q.kind='plan' AND q.state IN ('denied','cancelled','revoked','expired')
+           AND q.body->>'$.effect.waiting_constraints' IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM dispatch_actions a WHERE a.operation=m.operation_id)"
+    )?.query_map([],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (source, parent, op, state) in waiting {
+        record_dispatch_update(
+            db,
+            &source,
+            &parent,
+            &op,
+            &json!({"operation_id":op,"state":state}),
+        )?;
+    }
     let declined = db
         .prepare(&format!(
             "SELECT a.operation,a.attempt{QUEUE} AND t.state IN ('reserved','completed')

@@ -685,6 +685,8 @@ pub(in crate::store::work) fn approve_tx(
         let limits = approved_constraints(tx, &parent, &q)?;
         if q["manager_attempt"].is_string() {
             manager::approve(tx, &q, &limits)?
+        } else if q["effect"]["waiting_constraints"].is_string() {
+            dependencies::approve(tx, &parent, &q, &limits)?
         } else {
             bind(tx, &parent, op, &limits)?
         }
