@@ -766,6 +766,45 @@ pub(super) fn proposal_block(turn: &Value, creating_goal: bool) -> Option<TurnDi
     None
 }
 
+// A request to assess feasibility can itself be imperative. Its embedded
+// verb describes an option, not permission to move or reassign the order.
+fn explores_option(clause: &str) -> bool {
+    let mut question = clause;
+    for prefix in [
+        "could you ",
+        "would you ",
+        "can you ",
+        "please ",
+        "麻烦",
+        "请你",
+        "请",
+        "帮我",
+        "先",
+    ] {
+        question = question
+            .strip_prefix(prefix)
+            .unwrap_or(question)
+            .trim_start();
+    }
+    ["看看", "看一下", "看下", "评估一下", "评估", "确认一下"]
+        .iter()
+        .filter_map(|verb| question.strip_prefix(verb))
+        .any(|rest| {
+            ["能不能", "能否", "可不可以", "是否"]
+                .iter()
+                .any(|probe| rest.trim_start().starts_with(probe))
+        })
+        || [
+            "see if ",
+            "see whether ",
+            "check whether ",
+            "check if ",
+            "is it possible to ",
+        ]
+        .iter()
+        .any(|probe| question.starts_with(probe))
+}
+
 pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bool)>) -> bool {
     if turn["source"] != "local_human_composer" || !matches!(kind, "goal" | "order") {
         return false;
@@ -778,7 +817,10 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
     if creating_goal && turn["dispatch_evidence"].is_string() {
         requests.retain(|c| !completion_report(c));
     }
-    if outside.trim().is_empty() || reserved(&lower, &requests) {
+    if outside.trim().is_empty()
+        || reserved(&lower, &requests)
+        || kind == "order" && requests.iter().any(|s| explores_option(s))
+    {
         return false;
     }
     let investigation =
@@ -802,6 +844,29 @@ pub(super) fn permitted_for(turn: &Value, kind: &str, creation: Option<(&str, bo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn checking_a_scheduling_option_does_not_delegate_the_move() {
+        let local = |text: &str| json!({"source":"local_human_composer","prompt":text});
+        for text in [
+            "看看能不能把 b 里不用等他的工作提到前面。",
+            "帮我看看能否让乙项目另一个人先做。",
+            "请先看一下可不可以把 b 的独立任务提前。",
+            "Please see if we can move the independent work in b up.",
+            "Check whether b can go first.",
+            "Could you check if we can advance the next b order?",
+        ] {
+            assert!(!permitted(&local(text), "order"), "{text}");
+        }
+        for text in [
+            "现在让 b 里另一个人先做能做的。",
+            "请把 b 里不依赖他的下一项提前。",
+            "Please move the ready task in project b first.",
+            "Can you move the ready task in b up?",
+        ] {
+            assert!(permitted(&local(text), "order"), "{text}");
+        }
+    }
 
     #[test]
     fn document_grant_cannot_turn_a_reference_or_a_hold_into_a_write() {

@@ -175,6 +175,20 @@ class AutonomyFixtures(unittest.TestCase):
         rows.add(("old", "chat_goal", "run", "direct", "e"))
         self.assertFalse(check()["chat_goal.run"]["passed"])
 
+    def test_direct_coordination_still_requires_the_user_requested_review_path(self):
+        key = ("O39.cross_project_worker_conflict", "chat_coordination", "move")
+        rows = {(*key, "direct", "a")}
+
+        def passed():
+            proof = {"coordination_chat": distinct_checks(rows)}
+            return compare_operations(proof, set())["chat_coordination.move"]["passed"]
+
+        self.assertFalse(passed())
+        rows.update((*key, op, "b") for op in ("review", "deny_replay", "replay"))
+        self.assertTrue(passed())
+        rows.remove((*key, "direct", "a"))
+        self.assertFalse(passed())
+
     def test_failed_runs_and_untrusted_metrics(self):
         for malformed in ({"roots": -1}, {"runs": False}, {"token": "leak"}, {"intervals": [[2, 1]]}):
             with self.assertRaises(ValueError):

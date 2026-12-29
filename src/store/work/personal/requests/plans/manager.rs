@@ -255,6 +255,7 @@ fn applies(c: &Call<'_>) -> bool {
                     && c.turn["continuation"]["result"]["project"].is_string())
         }
         "chat_goal" => c.args["action"] == "create",
+        "chat_coordination" => c.args["action"] == "move" && c.args["project"].is_string(),
         "chat_order" => matches!(
             c.args["action"].as_str(),
             Some("create" | "reassign" | "move" | "priority")
@@ -348,7 +349,15 @@ fn pool(db: &Connection, env: &Value, name: &str, uid: &str, args: &Value) -> Re
 }
 
 pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -> Result<Preview> {
-    if !matches!(c.tool, "chat_staffing" | "chat_order" | "chat_goal") {
+    let contention = c.tool == "chat_coordination";
+    if contention {
+        // The owner picker is also used for inquiries and explicit reviews.
+        // Route only a named, delegated move of an existing order.
+        if !applies(c) || !intent::delegated_change(c.turn, "order") {
+            return ordinary(c, env, prior, capacity);
+        }
+        models::check_fields(c.args, &["action", "person", "project"])?;
+    } else if !matches!(c.tool, "chat_staffing" | "chat_order" | "chat_goal") {
         return ordinary(c, env, prior, capacity);
     }
     let mut args = c.args.clone();
@@ -541,7 +550,7 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     }
     let kind = match c.tool {
         "chat_staffing" => "staffing",
-        "chat_order" => "order",
+        "chat_order" | "chat_coordination" => "order",
         _ => "goal",
     };
     let action = "consult_manager";
@@ -560,7 +569,24 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
     } else {
         context["members"] = roster(c.db, &b, &uid)?;
     }
-    if kind == "order" {
+    let mut contention_review = None;
+    if contention {
+        // Resolve the one runnable alternative on the live boards. Bind the
+        // complete observation locally, but send only the selected project's
+        // order to its Manager. Other projects may be outside their mandate.
+        let plan = match coordination::preview(&clean, env, prior)? {
+            Preview::Plan(plan) => plan,
+            need => return Ok(need),
+        };
+        let review = &plan["review"];
+        let candidate = &review["candidate"];
+        if plan["target"]["instance"] != uid || candidate["project"] != name {
+            return conflict("manager_context_changed");
+        }
+        contention_review = Some(field(review, "review_id")?.to_owned());
+        context["selected_order"] = json!({"id":candidate["order"],"owner":candidate["owner"],
+            "position":candidate["position"],"before":candidate["before"]});
+    } else if kind == "order" {
         context["selected_order"] = selected;
         context["assigned_member"] = input["owner"].clone();
         if matches!(args["action"].as_str(), Some("priority" | "move")) {
@@ -626,6 +652,9 @@ pub(super) fn preview(c: &Call<'_>, env: &Value, prior: &Value, capacity: i64) -
         ]);
         effect["goal_binding"] = json!(sha256_hex(&guard.to_string()));
     }
+    if let Some(id) = contention_review {
+        effect["contention_review"] = json!(id);
+    }
     if let Some(binding) = candidate_binding {
         effect["candidate_binding"] = json!(binding);
     }
@@ -666,7 +695,15 @@ fn proposed_args(e: &Value, raw: &Value, answer: &Value) -> Result<Value> {
         return Ok(a);
     }
     if e["kind"] == "order" {
-        return brief::order(&e["context"], &a, answer).map_err(|why| Error::Request(why.into()));
+        let proposed =
+            brief::order(&e["context"], &a, answer).map_err(|why| Error::Request(why.into()))?;
+        // Advice cannot select a different order, person or index. The
+        // coordination picker resolves the candidate afresh below.
+        return Ok(if e["contention_review"].is_string() {
+            a
+        } else {
+            proposed
+        });
     }
     if e["kind"] != "staffing" {
         return invalid("unknown_manager_task");
@@ -907,6 +944,14 @@ pub(super) fn advance(
         }
         _ => return conflict("review_project_inputs_first"),
     };
+    if next.tool == "chat_coordination"
+        && (plan["kind"] != "coordination"
+            || plan["action"] != "move"
+            || !e["contention_review"].is_string()
+            || plan["review"]["review_id"] != e["contention_review"])
+    {
+        return conflict("coordination_changed");
+    }
     if plan["target"]["instance"] != e["target"]["instance"]
         || plan["target"]["project"] != e["target"]["project"]
     {
@@ -960,6 +1005,7 @@ pub(super) fn advance(
         let mut result = match next.tool {
             "chat_goal" => goal::apply(tx, &child, req)?,
             "chat_order" => order::apply(tx, &child, req)?,
+            "chat_coordination" => coordination::apply(tx, &child, req)?,
             _ => return conflict("outside_delegation"),
         };
         if result.value["kind"] != child["effect"]["kind"] {

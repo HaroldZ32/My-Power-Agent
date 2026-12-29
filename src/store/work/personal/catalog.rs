@@ -565,7 +565,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_coordination",
-                "Propose a human decision about a current conflict for a shared worker. Match by worker name and/or project if ambiguous. wait keeps the current queue, move advances one verified ready order for another owner within the specified project with no priority or authorization change, staff adds one available or new member to an explicitly selected project after a complete staffing review. For staff, use profile to select an account the human chose. For other staffing constraints use chat_staffing. A manager is optional. No decision is applied until approved.",
+                "Coordinate a current conflict for a shared worker. Match by worker name and/or project if ambiguous. wait keeps the current queue, move advances one verified ready order for another owner within the specified project with no priority or authorization change, staff adds one available or new member to an explicitly selected project after a complete staffing review. For staff, use profile to select an account the human chose. For other staffing constraints use chat_staffing. A manager is optional. Only an explicit scheduling instruction naming the project may advance existing work directly. Keep requested reviews and never use move to change membership.",
                 &["action"],
                 json!({
                     "action":{"type":"string","enum":["wait","move","staff"]},
@@ -947,7 +947,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         queryable_fields: &["order_id", "version", "queue_position", "state"],
         parameters: &["project", "order", "position"],
         constraints: "open non-running order, no pending scope_request; general reordering with before/after order revalidation",
-        permission: "local user plan approval",
+        permission: "direct scheduling on human instruction or explicit review",
         preview_fn: "plans::order::preview(move) / plans::coordination::preview",
         execute_fn: "Store::work_tx(move)",
         receipt: "chat_requests.receipt / work_log",
@@ -1907,7 +1907,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         queryable_fields: &["person", "projects", "orders", "manager_epoch"],
         parameters: &["action", "person", "project", "profile"],
         constraints: "works under user-0 authority when no manager appointed; never borrows expired manager delegation",
-        permission: "scoped coordination read + local user plan approval",
+        permission: "scoped coordination read; direct named move on human instruction, review for other changes",
         preview_fn: "plans::coordination::preview",
         execute_fn: "plans::coordination::apply",
         receipt: "chat_requests.receipt / work_log",

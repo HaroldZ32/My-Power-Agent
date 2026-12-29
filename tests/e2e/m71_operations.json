@@ -13,7 +13,7 @@
   "chat_briefing.subscribe": {"m71": ["O38.briefing_and_tracking_rules"], "cases": ["briefing_rules_chat", "communication_parity"], "expected": "review"},
   "chat_briefing.track": {"m71": ["O38.briefing_and_tracking_rules"], "cases": ["briefing_rules_chat", "communication_parity"], "expected": "review"},
   "chat_briefing.track_order": {"m71": ["O38.briefing_and_tracking_rules"], "cases": ["communication_parity"], "expected": "review"},
-  "chat_coordination.move": {"m71": ["O39.cross_project_worker_conflict"], "cases": ["communication_parity", "coordination_chat"], "expected": "review"},
+  "chat_coordination.move": {"m71": ["O39.cross_project_worker_conflict"], "cases": ["communication_parity", "coordination_chat"], "expected": "direct", "also_reviewed": true},
   "chat_coordination.staff": {"m71": ["O39.cross_project_worker_conflict"], "cases": ["communication_parity", "coordination_chat"], "expected": "review"},
   "chat_coordination.wait": {"m71": ["O39.cross_project_worker_conflict"], "cases": ["communication_parity", "coordination_chat"], "expected": "review"},
   "chat_delivery.cancel": {"m71": ["O42.delivery_lifecycle"], "cases": ["delivery_chat"], "expected": "review"},
