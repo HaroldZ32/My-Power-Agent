@@ -8,6 +8,7 @@ use crate::store::action::{
 use crate::store::dispatch::Source;
 
 pub(super) mod review;
+pub(super) mod roster;
 
 fn validate_fields(req: &Value) -> Result<()> {
     models::check_fields(
@@ -92,6 +93,7 @@ fn constraints(
     op: &Operation,
     p: &ProjectRecord,
     b: &Board,
+    device: Option<&Device>,
 ) -> Result<Value> {
     let project = field(req, "project")?;
     let uid = field(req, "expected_instance")?;
@@ -120,6 +122,9 @@ fn constraints(
                 data["manager_epoch"] = office["epoch"].clone();
             } else {
                 data["manager"] = Value::Null;
+            }
+            if let Some(reference) = &create.assignee_ref {
+                data["resolved_assignee"] = roster::resolve(tx, p, b, req, device, reference)?;
             }
             data["create"] = json!(create);
             data["create"]["project_ref"] = json!(uid);
@@ -225,7 +230,7 @@ pub(super) fn request(
         return Ok(ControlOutcome::plain(body["receipt"].clone()));
     }
     let b = Board::load(tx, &p)?;
-    let expected = constraints(tx, &req, &op, &p, &b)?;
+    let expected = constraints(tx, &req, &op, &p, &b, device)?;
     let binding = json!([
         origin,
         device.map(|d| &d.permissions),
@@ -240,12 +245,15 @@ pub(super) fn request(
     if preview {
         let mut card = req["operation"].clone();
         card["action"] = json!(op.kind());
+        if let Some(name) = expected["resolved_assignee"]["name"].as_str() {
+            card["assignee_name"] = json!(name);
+        }
         card["automatic"] = json!(b.automatic);
         card["may_start"] = json!(
             expected["execution_authorized"] == true
                 && expected["manager"].is_null()
                 && expected["execution_blocker"].is_null()
-                && matches!(&op,Operation::Create(c) if c.dispatch==Dispatch::Execute && c.after.is_empty() && c.assignee_ref.is_none())
+                && matches!(&op,Operation::Create(c) if c.dispatch==Dispatch::Execute && c.after.is_empty())
         );
         if expected["execution_blocker"].is_string() {
             card["blocked"] = expected["execution_blocker"].clone();
@@ -261,7 +269,16 @@ pub(super) fn request(
         return Ok(ControlOutcome::plain(ticket));
     }
     if matches!(op, Operation::Query {}) {
-        return Ok(ControlOutcome::plain(progress(&b, &req)));
+        let mut response = progress(&b, &req);
+        if device.is_none_or(|d| d.permissions.contains("create"))
+            && Service::load(tx)?.policy.allow.contains("create")
+        {
+            response["candidates"] = json!(roster::visible(tx, &p, &b, &req, device, true)?
+                .into_iter()
+                .filter(|row| row["assignee_ref"].is_string())
+                .collect::<Vec<_>>());
+        }
+        return Ok(ControlOutcome::plain(response));
     }
     let operation = field(&ticket, "operation_id")?;
     let uid = field(&req, "expected_instance")?;
@@ -316,8 +333,6 @@ pub(super) fn request(
             Some("manager_authorization_required")
         } else if !c.after.is_empty() {
             Some("dependency_receipt_required")
-        } else if c.assignee_ref.is_some() {
-            Some("assignee_verification_required")
         } else if c.dispatch == Dispatch::Execute && expected["execution_authorized"] != true {
             Some("project_execution_authorization_required")
         } else {

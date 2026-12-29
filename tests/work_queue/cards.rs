@@ -45,6 +45,68 @@ fn denied(s: &mut Store, r: Value) {
         .is_err());
 }
 #[test]
+fn v26_project_assignee_is_client_scoped_and_binds_one_live_appointment() {
+    let (fixture, mut s, mut req) = setup();
+    allow(&mut s, &mut req);
+    let mut query = req.clone();
+    query["request_id"] = json!("scope-query");
+    query["action"] = json!("work.submit");
+    query["operation"] = json!({"kind":"query"});
+    let mut pair = |label, permissions| {
+        let d = internal(
+            &mut s,
+            conversation(
+                json!({"action":"pair","project":"app","label":label,"permissions":permissions}),
+            ),
+        );
+        sha256_hex(d["token"].as_str().unwrap())
+    };
+    let a = pair("a", json!(["read", "create", "confirm"]));
+    let b = pair("b", json!(["read", "create", "confirm"]));
+    let reader = pair("r", json!(["read"]));
+    let send = |request: Value, device: &str| W::Conversation {
+        request,
+        device: Some(device.to_owned()),
+    };
+    assert!(internal(&mut s, send(query.clone(), &reader))
+        .get("candidates")
+        .is_none());
+    let roster = internal(&mut s, send(query.clone(), &a));
+    let rows = roster["candidates"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["identity"].is_null() && rows[0]["agent"].is_null());
+    req["operation"]["assignee_ref"] = rows[0]["assignee_ref"].clone();
+    assert!(req["operation"]["assignee_ref"].is_string());
+    assert!(s
+        .execute_control(ControlCommand::Work(send(req.clone(), &b)))
+        .is_err());
+    let review = internal(&mut s, send(req.clone(), &a));
+    assert_eq!(review["card"]["assignee_name"], rows[0]["name"]);
+    write(&mut s, "app", json!({"action":"leave","agent":"2"}));
+    write(
+        &mut s,
+        "app",
+        json!({"action":"join","agent":"2","harness":"codex"}),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(send(approved(&req, &review), &a)))
+        .is_err());
+    assert!(s
+        .execute_control(ControlCommand::Work(send(req.clone(), &a)))
+        .is_err());
+    let fresh = internal(&mut s, send(query, &a));
+    req["operation"]["assignee_ref"] = fresh["candidates"][0]["assignee_ref"].clone();
+    let review = internal(&mut s, send(req.clone(), &a));
+    let commit = approved(&req, &review);
+    let issued = internal(&mut s, send(commit.clone(), &a));
+    assert_eq!(issued["status"], "done");
+    assert_eq!(internal(&mut s, send(commit, &a)), issued);
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+    let id:String=fixture.db().query_row("SELECT constraints_json->>'$.resolved_assignee.agent' FROM order_dispatch WHERE order_id=?", [issued["order_id"].as_str().unwrap()],|r|r.get(0)).unwrap();
+    assert_eq!(id, "2");
+}
+
+#[test]
 fn v26_preview_is_private_and_checks_the_reviewed_operation_board_and_policy() {
     let (f, mut s, mut r) = setup();
     denied(&mut s, r.clone());
