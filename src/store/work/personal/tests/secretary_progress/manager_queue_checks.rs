@@ -585,6 +585,10 @@ fn manager_queue_managed_submission_wakes_dependent_reservation_after_chat_finis
         "outcome":mint_random_hex(8).unwrap()});
     req["args"] = json!({"action":"create","items":[direct,delegated]});
     let first = s.secretary(&req).unwrap().value;
+    assert_eq!(first["items"][0]["state"], "needs_review");
+    assert_eq!(orders(&s), 0);
+    let issued = dispatch_v2::approve_dispatch(&mut s, &first["items"][0]);
+    assert!(issued["goal"].is_string());
     let dependent = &first["items"][1];
     assert_eq!(dependent["state"], "blocked", "{first}");
     assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
@@ -794,4 +798,160 @@ fn project_api_manager_review_rejects_changed_grants_and_reappointments() {
         );
         assert_eq!(orders(&s), 0);
     }
+}
+
+fn ungranted(level: Option<i64>) -> (Store, Value) {
+    let mut s = appointment_store();
+    s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
+    if let Some(level) = level {
+        s.director(&json!({"action":"appoint","agent":"8921","scope":"organization","epoch":0,"level":level}),None,None).unwrap();
+    }
+    let mut msg = message(&s.db, "mq-parent");
+    msg["dispatch_protocol"] = json!(2);
+    msg["text"] = json!(mint_random_hex(16).unwrap());
+    begin_with_read_policy(&s.db, &msg, true).unwrap();
+    let t = launch(&s.db, "mq-parent").unwrap();
+    assert_eq!(t["project_refs"], json!([]));
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    assert_eq!(t["goal_refs"][0]["project_ref"], uid);
+    let req = json!({"action":"personal.tool","request_id":"mq-parent","actor":t["to"]["id"],
+        "attempt":t["starts"],"tool":"chat_goal","args":{"action":"create","project_ref":uid,
+            "outcome":mint_random_hex(12).unwrap(),"work_kind":"change"}});
+    (s, req)
+}
+
+#[test]
+fn manager_queue_organization_handoff_needs_no_secretary_grant() {
+    for review in [false, true] {
+        let (mut s, req) = ungranted(Some(2));
+        if review {
+            new_read(&s);
+        }
+        let result = s.secretary(&req).unwrap().value;
+        let dispatch = if review {
+            assert_eq!(result["state"], "needs_review");
+            let q = review_card(&s);
+            assert_eq!(q["effect"]["dispatcher"], "8921");
+            assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+            dispatch_v2::approve_dispatch(&mut s, &result)
+        } else {
+            result
+        };
+        assert_eq!(dispatch["state"], "dispatched_to_manager", "{dispatch}");
+        assert_eq!(orders(&s), 0);
+        let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+        let context = phase(&mut s, "inspect", &pending[0]).unwrap();
+        let ticket = &context["ticket"];
+        assert_eq!(ticket["manager"], "8921", "{context}");
+        phase(&mut s, "send", ticket).unwrap();
+        let mut advice = submit(ticket);
+        if review {
+            advice["recommendation"] = json!("needs_review");
+        }
+        tool(&mut s, ticket, "manager_submit", &advice).unwrap();
+        let done = phase(&mut s, "finish", ticket).unwrap();
+        assert!(done["update"]["goal"].is_string(), "{done}");
+        assert_eq!(orders(&s), 1);
+        assert_eq!(
+            s.secretary(&req).unwrap().value["goal"],
+            done["update"]["goal"]
+        );
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM chat_requests", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            i64::from(review)
+        );
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let uid = field(&req["args"], "project_ref").unwrap();
+        assert_eq!(
+            secretary::dispatch_access(&s.db, "delta", uid).unwrap(),
+            None
+        );
+        assert!(!secretary::report_access(&s.db, "delta", uid).unwrap());
+    }
+}
+
+#[test]
+fn secretary_direct_always_requires_one_review_and_never_grants_project_access() {
+    for manager in [false, true] {
+        for grant in [false, true] {
+            for decision in ["approve", "deny", "change"] {
+                let (mut s, mut req) = if grant && manager {
+                    prepare(false)
+                } else if grant {
+                    let (s, t, spec) = dispatch_v2::setup();
+                    (s, dispatch_v2::tool(&t, &spec))
+                } else {
+                    ungranted(manager.then_some(2))
+                };
+                if manager {
+                    req["args"]["route"] = json!("leader");
+                }
+                let result = s.secretary(&req).unwrap().value;
+                assert_eq!(result["state"], "needs_review", "{result}");
+                assert_eq!(
+                    s.secretary(&req).unwrap().value["request"],
+                    result["request"]
+                );
+                let card = review_card(&s);
+                assert_eq!(card["effect"]["secretary_direct"], true);
+                assert_eq!(card["effect"]["leader"], "8381");
+                assert!(card["effect"]["dispatcher"].is_null());
+                assert_eq!(orders(&s), 0);
+                assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+                let mut approval = json!({"action":"personal.decide","id":card["id"],"decision":"approve","revision":card["revision"],"review_id":card["review_id"]});
+                match decision {
+                    "approve" => {
+                        let goal = s.secretary(&approval).unwrap().value["goal"].clone();
+                        assert!(goal.is_string());
+                        assert_eq!(s.secretary(&approval).unwrap().value["goal"], goal);
+                    }
+                    "deny" => {
+                        approval["decision"] = json!("deny");
+                        approval.as_object_mut().unwrap().remove("review_id");
+                        s.secretary(&approval).unwrap();
+                        assert_eq!(s.secretary(&req).unwrap().value["state"], "denied");
+                    }
+                    _ => {
+                        s.db.execute(
+                            "UPDATE work_boards SET body=json_set(body,'$.leader','8382')",
+                            [],
+                        )
+                        .unwrap();
+                        assert!(s.secretary(&approval).is_err());
+                    }
+                }
+                assert_eq!(orders(&s), i64::from(decision == "approve"));
+                assert_eq!(
+                    secretary::dispatch_access(
+                        &s.db,
+                        "delta",
+                        field(&req["args"], "project_ref").unwrap()
+                    )
+                    .unwrap()
+                    .is_some(),
+                    grant
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unauthorized_office_cannot_silently_redirect_a_goal_or_authorize_order_controls() {
+    let (mut s, mut req) = ungranted(Some(1));
+    let denied = s.secretary(&req).unwrap().value;
+    assert_eq!(denied["reason"], "manager_not_authorized_for_project");
+    req["tool"] = json!("chat_order");
+    req["args"] = json!({"action":"priority","priority":77,"board_version":manager_routing::board(&s.db).version,
+        "project_ref":knowledge::uid(&s.db,"delta").unwrap()});
+    assert!(s.secretary(&req).is_err());
+    assert_eq!(orders(&s), 0);
+    assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
 }

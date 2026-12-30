@@ -5,7 +5,7 @@ mod managed;
 mod office;
 mod offline;
 
-fn setup() -> (Store, Value, Value) {
+pub(super) fn setup() -> (Store, Value, Value) {
     let mut s = store();
     team(&mut s, "delta");
     let uid = knowledge::uid(&s.db, "delta").unwrap();
@@ -23,7 +23,32 @@ fn setup() -> (Store, Value, Value) {
     (s, t, spec)
 }
 
-fn tool(t: &Value, args: &Value) -> Value {
+// Protocol cases requiring unreviewed issuance use an actual human turn
+// addressed to the L2 office, which does not act as the secretary.
+fn manager_setup() -> (Store, Value, Value) {
+    use secretary_progress::manager_routing::{direct::open_direct, officer};
+    let mut s = officer(2);
+    let t = open_direct(&mut s, "p-root", "manager", None);
+    let spec = json!({"action":"create","project_ref":knowledge::uid(&s.db,"delta").unwrap(),
+        "outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only"});
+    (s, t, spec)
+}
+
+pub(super) fn approve_dispatch(s: &mut Store, proposal: &Value) -> Value {
+    assert_eq!(proposal["state"], "needs_review", "{proposal}");
+    let q = requests::get(&s.db, field(proposal, "request").unwrap()).unwrap();
+    assert_eq!(q["operation_id"], proposal["operation_id"]);
+    let req = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],
+        "decision":"approve","review_id":q["review_id"]});
+    s.secretary(&req).unwrap().value
+}
+
+fn reviewed_goal(s: &mut Store, req: &Value) -> Value {
+    let card = s.secretary(req).unwrap().value;
+    approve_dispatch(s, &card)
+}
+
+pub(super) fn tool(t: &Value, args: &Value) -> Value {
     json!({"action":"personal.tool","tool":"chat_goal","request_id":t["request_id"],"attempt":t["starts"],"actor":t["to"]["id"],"args":args})
 }
 fn count(db: &Connection, table: &str) -> i64 {
@@ -66,7 +91,7 @@ fn dispatch_v2_root_survives_flip_reask_and_lost_reply() {
     let last = resume(&mut s, &first, &next);
     assert_eq!(count(&s.db, "dispatch_sources"), 0);
     let req = tool(&last, &spec);
-    let a = s.secretary(&req).unwrap().value;
+    let a = reviewed_goal(&mut s, &req);
     assert!(a["goal"].is_string(), "{a}");
     let b = s.secretary(&req).unwrap().value;
     assert_eq!(a["goal"], b["goal"]);
@@ -92,7 +117,7 @@ fn dispatch_v2_root_survives_flip_reask_and_lost_reply() {
 
 #[test]
 fn dispatch_v2_atomic_batch_and_replay() {
-    let (mut s, t, mut spec) = setup();
+    let (mut s, t, mut spec) = manager_setup();
     spec.as_object_mut().unwrap().remove("action");
     let req = tool(&t, &json!({"action":"create","items":[spec,spec]}));
     s.db.execute_batch("CREATE TRIGGER fail_second BEFORE INSERT ON dispatch_items WHEN NEW.slot=1 BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
@@ -162,8 +187,11 @@ fn dispatch_v2_two_independent_roots_allocate_distinct_slots() {
     assert_eq!(work.as_array().unwrap().len(), 2);
     for (i, (q, r)) in [(&b, r1), (&a, r2)].into_iter().enumerate() {
         let job = launch(&s.db, field(&r, "resume_id").unwrap()).unwrap();
-        let reply = s.secretary(&tool(&job, &spec)).unwrap().value;
-        assert_eq!(reply["item"], i + 1);
+        let reply = reviewed_goal(&mut s, &tool(&job, &spec));
+        assert_eq!(
+            s.secretary(&tool(&job, &spec)).unwrap().value["item"],
+            i + 1
+        );
         assert!(reply["goal"].is_string(), "{reply}");
         let slot=s.db.query_row("SELECT i.slot FROM dispatch_items i JOIN dispatch_call_items m ON i.evidence=m.operation_id WHERE m.question_id=?",
             [field(q,"request").unwrap()],|r|r.get::<_,i64>(0)).unwrap();
@@ -190,7 +218,7 @@ fn dispatch_v2_pending_selection_retains_limits_and_rejects_rebinding() {
     let mut changed = spec.clone();
     changed["project_ref"] = json!(mint_random_hex(16).unwrap());
     assert!(s.secretary(&tool(&job, &changed)).is_err());
-    let reply = s.secretary(&tool(&job, &spec)).unwrap().value;
+    let reply = reviewed_goal(&mut s, &tool(&job, &spec));
     assert_eq!(reply["operation_id"], a["operation_id"]);
     assert!(reply["goal"].is_string(), "{reply}");
     let replay = s.secretary(&tool(&job, &spec)).unwrap().value;
@@ -240,7 +268,7 @@ fn dispatch_v2_revoked_grant_does_not_survive_review_or_enable_siblings() {
 #[test]
 fn dispatch_v2_selected_project_preserves_the_original_batch_dependencies() {
     for explicit in [true, false] {
-        let (mut s, t, mut spec) = setup();
+        let (mut s, t, mut spec) = manager_setup();
         let mut parent = spec.clone();
         parent.as_object_mut().unwrap().remove("action");
         let after = json!([{"item":1,"receipt":"submitted"}]);
@@ -277,7 +305,7 @@ fn dispatch_v2_selected_project_preserves_the_original_batch_dependencies() {
 
 #[test]
 fn dispatch_v2_forward_dependency_waits_for_the_reviewed_effect() {
-    let (mut s, t, mut spec) = setup();
+    let (mut s, t, mut spec) = manager_setup();
     spec.as_object_mut().unwrap().remove("action");
     let mut child = spec.clone();
     child["after"] = json!([{"item":2,"receipt":"approved"}]);
@@ -329,7 +357,7 @@ fn dispatch_v2_named_assignee_binds_the_member_not_the_leader() {
     let seat = &t["project_refs"][0]["candidates"][0];
     assert_eq!(seat["agent"], "8382");
     spec["assignee_ref"] = seat["assignee_ref"].clone();
-    let a = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let a = reviewed_goal(&mut s, &tool(&t, &spec));
     let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
     let b = Board::load(&s.db, &p).unwrap();
     let order = &b.orders[b.index(field(&a, "goal").unwrap()).unwrap()];
@@ -350,7 +378,7 @@ fn dispatch_v2_named_assignee_binds_the_member_not_the_leader() {
 #[test]
 fn dispatch_v2_progress_search_cannot_probe_hidden_outcomes_or_bind_partial_projects() {
     let (mut s, t, spec) = setup();
-    let goal = s.secretary(&tool(&t, &spec)).unwrap().value["goal"].clone();
+    let goal = reviewed_goal(&mut s, &tool(&t, &spec))["goal"].clone();
     let mut read = tool(
         &t,
         &json!({"view":"progress","project":"delt","query":goal}),
@@ -406,7 +434,7 @@ fn local_directory_is_only_hydrated_for_the_same_human_turn() {
 #[test]
 fn dispatch_v2_order_body_disclosed_in_resume_requires_one_bound_review() {
     let (mut s, t, mut spec) = setup();
-    let first = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let first = reviewed_goal(&mut s, &tool(&t, &spec));
     let question = ask(&mut s, &t);
     let job = resume(&mut s, &t, &question);
     let mut lookup = tool(
@@ -447,7 +475,7 @@ fn dispatch_v2_standalone_question_can_need_a_project_then_reask() {
     let follow = ask(&mut s, &job);
     assert_eq!(follow["root_question_id"], first["request"]);
     let job = resume(&mut s, &job, &follow);
-    let effect = s.secretary(&tool(&job, &spec)).unwrap().value;
+    let effect = reviewed_goal(&mut s, &tool(&job, &spec));
     assert_eq!(effect["operation_id"], pick["operation_id"]);
     assert!(effect["goal"].is_string(), "{effect}");
     assert_eq!(count(&s.db, "order_dispatch"), 1);
@@ -461,7 +489,7 @@ fn dispatch_v2_timing_and_reservation_are_independent() {
         let (mut s, t, mut spec) = setup();
         spec["meeting_when"] = json!(when);
         spec["reserve_decision"] = json!(reserved);
-        let r = s.secretary(&tool(&t, &spec)).unwrap().value;
+        let r = reviewed_goal(&mut s, &tool(&t, &spec));
         let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
         let b = Board::load(&s.db, &p).unwrap();
         let o = &b.orders[b.index(field(&r, "goal").unwrap()).unwrap()];
@@ -475,7 +503,7 @@ fn dispatch_v2_timing_and_reservation_are_independent() {
 fn dispatch_v2_existing_goal_replay_preserves_the_exact_pending_review() {
     let (mut s, t, mut spec) = setup();
     spec["dispatch"] = json!("register");
-    let r = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let r = reviewed_goal(&mut s, &tool(&t, &spec));
     let mut publish = json!({"action":"publish","project_ref":spec["project_ref"],"order_id":r["goal"],"revision":r["version"]});
     let mut stale = publish.clone();
     stale["revision"] = json!(9999);
@@ -502,10 +530,10 @@ fn dispatch_v2_existing_goal_replay_preserves_the_exact_pending_review() {
 fn dispatch_v2_approved_dependency_accepts_only_later_authenticated_disclosures() {
     for replace in [false, true] {
         let (mut s, t, mut spec) = setup();
-        let first = s.secretary(&tool(&t, &spec)).unwrap().value;
+        let first = reviewed_goal(&mut s, &tool(&t, &spec));
         let mut other = spec.clone();
         other["item"] = json!(4);
-        let sibling = s.secretary(&tool(&t, &other)).unwrap().value;
+        let sibling = reviewed_goal(&mut s, &tool(&t, &other));
         let mut detail = tool(
             &t,
             &json!({"project":"delta","view":"progress","order_id":first["goal"]}),
@@ -571,7 +599,7 @@ fn disclose_order_body(s: &mut Store, t: &Value, id: &Value) {
 
 #[test]
 fn dispatch_v2_schedule_existing_members_without_review_or_repeated_writes() {
-    let (mut s, t, spec) = setup();
+    let (mut s, t, spec) = manager_setup();
     let root = s.secretary(&tool(&t, &spec)).unwrap().value;
     let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
     let board = |s: &Store| Board::load(&s.db, &project).unwrap();
@@ -648,7 +676,7 @@ fn dispatch_v2_clean_schedule_can_reserve_a_human_decision() {
 #[test]
 fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() {
     let (mut s, t, spec) = setup();
-    let r = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let r = reviewed_goal(&mut s, &tool(&t, &spec));
     let board = |s: &Store| {
         Board::load(
             &s.db,
@@ -733,7 +761,7 @@ fn dispatch_v2_resume_hides_an_instance_revoked_while_queued() {
 // actual admission and review transactions, without simulating a host.
 #[test]
 fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
-    let (mut s, t, spec) = setup();
+    let (mut s, t, spec) = manager_setup();
     let mut decisions = Vec::new();
     let mut goals = std::collections::BTreeSet::new();
     let mut item = 0;
@@ -790,6 +818,8 @@ fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
         let mut msg = message(&s.db, &id);
         msg["text"] = json!(mint_random_hex(16).unwrap());
         msg["dispatch_protocol"] = json!(2);
+        msg["to"] = t["to"].clone();
+        msg["fingerprint"] = t["model"]["fingerprint"].clone();
         s.secretary(&msg).unwrap();
         let next = launch(&s.db, &id).unwrap();
         assert_eq!(next["session"], t["session"]);
@@ -816,7 +846,7 @@ fn dispatch_v2_review_after_reask_uses_the_first_question_and_only_one_action() 
     for order in [true, false] {
         let (mut s, t, mut spec) = setup();
         spec["dispatch"] = json!("register");
-        let created = s.secretary(&tool(&t, &spec)).unwrap().value;
+        let created = reviewed_goal(&mut s, &tool(&t, &spec));
         let question = ask(&mut s, &t);
         let first = resume(&mut s, &t, &question);
         let repeated = ask(&mut s, &first);
@@ -997,7 +1027,7 @@ fn dispatch_v2_missing_scope_keeps_one_item_through_repeated_clarification() {
     assert_eq!(count(&s.db, "dispatch_items"), 0);
     let next = answer(&mut s, &first, &again);
     spec["write_scope"] = json!({"mode":"restricted","allow":["src"]});
-    let receipt = s.secretary(&tool(&next, &spec)).unwrap().value;
+    let receipt = reviewed_goal(&mut s, &tool(&next, &spec));
     assert!(receipt["goal"].is_string(), "{receipt}");
     assert_eq!(receipt["operation_id"], q["operation_id"]);
     assert_eq!(count(&s.db, "dispatch_call_items"), 1);
@@ -1024,7 +1054,7 @@ fn dispatch_v2_empty_intersection_is_still_denied() {
 
 #[test]
 fn final_handoff_commits_before_host_exit_and_survives_restart() {
-    let (mut s, t, mut spec) = setup();
+    let (mut s, t, mut spec) = manager_setup();
     spec.as_object_mut().unwrap().remove("action");
     let mut req = tool(&t, &json!({"action":"create","items":[spec,spec]}));
     req["finish_handoff"] = json!(true);
@@ -1055,7 +1085,7 @@ fn final_handoff_commits_before_host_exit_and_survives_restart() {
 #[test]
 fn final_handoff_keeps_partial_reviews_and_independent_work_open() {
     let (mut s, t, mut spec) = setup();
-    let a = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let a = reviewed_goal(&mut s, &tool(&t, &spec));
     assert!(a["goal"].is_string());
     assert_eq!(receipt(&s.db, "p-root").unwrap()["status"], "generating");
     spec["review"] = json!("before_dispatch");

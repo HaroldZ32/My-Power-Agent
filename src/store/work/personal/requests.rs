@@ -1404,7 +1404,11 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                             .get(index - 1)
                             .ok_or_else(|| Error::Request("invalid_choice".into()))?;
                         if item {
-                            v2::check_choice(db, &turn, selected)?;
+                            if request["tool"] == "chat_goal" {
+                                v2::check_goal_choice(db, &turn, selected)?;
+                            } else {
+                                v2::check_choice(db, &turn, selected)?;
+                            }
                         } else {
                             call.check_project_choice(selected)?;
                         }
@@ -1504,6 +1508,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             "local_sources",
             "source",
             "project_refs",
+            "goal_refs",
             "model",
             "name",
             "manager",
@@ -2283,7 +2288,11 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             .find(|o| o["project"] == c["project"] && o["instance"] == c["instance"])
             .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
         if turn["dispatch_protocol"] == 2 {
-            v2::check_choice(db, turn, selected)?;
+            if r["tool"] == "chat_goal" {
+                v2::check_goal_choice(db, turn, selected)?;
+            } else {
+                v2::check_choice(db, turn, selected)?;
+            }
         } else {
             call()?.check_project_choice(selected)?;
         }

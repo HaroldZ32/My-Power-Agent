@@ -87,7 +87,7 @@ fn resume(
         approved_constraints(tx, &t, &q)?
     } else {
         let mut fresh = constraints(tx, &t, &spec)?;
-        if t["review_required"] == true {
+        if secretary_direct(&t, saved) || t["review_required"] == true {
             // Only the later disclosure can differ. Never offer approval
             // for a changed project, recipient, appointment or write grant.
             fresh["review_sources"] = saved["review_sources"].clone();

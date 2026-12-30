@@ -467,7 +467,16 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     }
     if req["dispatch_protocol"] == 2 {
         body["dispatch_protocol"] = json!(2);
-        body["project_refs"] = requests::v2::snapshot(db, &body)?;
+        let refs = requests::v2::goal_snapshot(db, &body)?;
+        let (extra, regular): (Vec<_>, Vec<_>) = refs
+            .as_array()
+            .unwrap()
+            .iter()
+            .partition(|r| r["goal_only"] == true);
+        body["project_refs"] = json!(regular);
+        if !extra.is_empty() {
+            body["goal_refs"] = json!(extra);
+        }
         body["project_set_ref"] = json!(mint_random_hex(16)?);
     }
     body["progress"] = progress::initial(time);
@@ -654,23 +663,19 @@ fn inspect_person_reference_drift(
     }
     let mut clean = p.clone();
     if p["assignee_ref"].is_string()
-        && !turn["project_refs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|project| {
-                project["project_ref"] == p["instance"]
-                    && project["project"] == p["project"]
-                    && project["candidates"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|c| {
-                            c["agent"] == p["id"]
-                                && c["identity"] == p["identity"]
-                                && c["assignee_ref"] == p["assignee_ref"]
-                        })
-            })
+        && !requests::v2::goal_projects(turn).any(|project| {
+            project["project_ref"] == p["instance"]
+                && project["project"] == p["project"]
+                && project["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| {
+                        c["agent"] == p["id"]
+                            && c["identity"] == p["identity"]
+                            && c["assignee_ref"] == p["assignee_ref"]
+                    })
+        })
     {
         appointment_changed = true;
         clean.as_object_mut().unwrap().remove("assignee_ref");
@@ -944,8 +949,11 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     if turn["dispatch_protocol"] == 2 {
         // The assignment ceiling remains immutable. Restrict the directory
         // exported to a new host to still-current appointments at launch.
-        let live = requests::v2::snapshot(db, &turn)?;
-        if let Some(captured) = turn["project_refs"].as_array_mut() {
+        let live = requests::v2::goal_snapshot(db, &turn)?;
+        for key in ["project_refs", "goal_refs"] {
+            let Some(captured) = turn.get_mut(key).and_then(Value::as_array_mut) else {
+                continue;
+            };
             captured.retain_mut(|r| {
                 let Some(current) = live.as_array().and_then(|refs| {
                     refs.iter().find(|cur| {
@@ -954,6 +962,8 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
                             "project_ref",
                             "manager_version",
                             "manager_epoch",
+                            "ineligible_manager_epoch",
+                            "goal_only",
                             "leader",
                             "appointment",
                         ]

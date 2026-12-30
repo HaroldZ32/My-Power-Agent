@@ -6,7 +6,12 @@ fn open(s: &mut Store) -> Value {
     open_direct(s, "direct-v2", "manager", None)
 }
 
-fn open_direct(s: &mut Store, key: &str, role: &str, project: Option<&str>) -> Value {
+pub(in crate::store::work::personal::tests) fn open_direct(
+    s: &mut Store,
+    key: &str,
+    role: &str,
+    project: Option<&str>,
+) -> Value {
     let addr = address::role(&s.db, "0", role, project).unwrap().address;
     let page = list(&s.db, &json!({"to":addr})).unwrap();
     s.secretary(&json!({"action":"personal.send","request_id":key,

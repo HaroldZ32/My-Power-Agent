@@ -37,7 +37,7 @@ async fn exercise() {
         memory,
         std::sync::Arc::new(OrchestratorState::new(paths)),
     );
-    let (mut s, turn, spec) = setup();
+    let (mut s, turn, spec) = manager_setup();
     let mut call = tool(&turn, &spec);
     call["finish_handoff"] = json!(true);
     let goal = s.secretary(&call).unwrap().value;

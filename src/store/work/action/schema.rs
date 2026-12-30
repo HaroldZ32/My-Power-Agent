@@ -50,6 +50,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["work_kind"]["description"] = json!("read_only requests a report or investigation without edits and omits write_scope. change requests modifications. Keep explicit file limits in write_scope.");
     properties["dispatch"]["default"] = json!(Dispatch::Execute);
     properties["route"]["default"] = json!(Route::Appointed);
+    properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");
     properties["review"]["default"] = json!(Review::Policy);
     properties["delivery"]["default"] = json!(Delivery::Policy);
     properties["meeting_when"]["default"] = json!(MeetingWhen::None);

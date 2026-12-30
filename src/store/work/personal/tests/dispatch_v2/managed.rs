@@ -3,7 +3,7 @@ use super::*;
 // Stage a managed submission while two sibling operations wait for distinct
 // receipts of the same root. Staging alone must never release either one.
 fn staged_dispatch(valid: bool) -> (Store, Value, Value, String) {
-    let (mut s, t, mut spec) = setup();
+    let (mut s, t, mut spec) = manager_setup();
     spec.as_object_mut().unwrap().remove("action");
     let waiting = |kind: &str| {
         let mut next = spec.clone();
@@ -116,10 +116,14 @@ fn waiting_review() -> (Store, Value, Value, Value) {
     let (mut s, req, original, run) = staged_dispatch(true);
     let mut read = req.clone();
     read["tool"] = json!("chat_lookup");
-    read["args"] =
-        json!({"project":"delta","view":"progress","order_id":original["items"][0]["goal"]});
+    read["args"] = json!({"project_ref":knowledge::uid(&s.db,"delta").unwrap(),"view":"progress"});
     let source = s.secretary(&read).unwrap().value;
     assert_eq!(source["state"], "verified");
+    // Manager progress contains only metadata. Exercise the subsequent
+    // disclosure boundary against this actual logged call.
+    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.review_required',json('true'),
+        '$.review_sources',json_array(json_object('call_id',?, 'audience',identity))) WHERE request_id='p-root'",
+        [field(&source,"call_id").unwrap()]).unwrap();
     let out = s.work_control(WorkCommand::Finish { run }).unwrap();
     assert_eq!(out.value["state"], "SUBMITTED");
     let reply = s.secretary(&req).unwrap().value;
