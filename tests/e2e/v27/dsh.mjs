@@ -15,19 +15,25 @@ async function check(ctx) {
       .getAll(agent)
       .filter((tool) => tool.name.startsWith("mcp__agent_channel__"));
     if (tools.some((tool) => tool.name === name)) {
-      return agent.runMaintenance(async (signal) => {
+      const call = (id, tool, args) => agent.runMaintenance(async (signal) => {
         const batch = await ctx.agents.withInitiator(agent, () =>
           ctx.tools.execute({
-            calls: [{ type: "tool-call", id: "v27", name, arguments: "{}" }],
+            calls: [{ type: "tool-call", id, name: tool, arguments: JSON.stringify(args) }],
             agent,
             signal,
           }),
         );
-        const result = batch.results[0].result;
-        if (result.isError) throw new Error("call failed");
-        const reply = JSON.parse(result.content.find((x) => x.type === "text").text);
-        return { tools: tools.map((t) => t.name), name, ok: reply.ok, agent_id: reply.agent_id };
+        return batch.results[0].result;
       });
+      const names = tools.map((t) => t.name);
+      if (process.env.V27_SESSION_SOCKET) {
+        const { session } = await import("./session.mjs");
+        return session(names, call);
+      }
+      const result = await call("v27", name, {});
+      if (result.isError) throw new Error("call failed");
+      const reply = JSON.parse(result.content.find((x) => x.type === "text").text);
+      return { tools: names, name, ok: reply.ok, agent_id: reply.agent_id };
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
   }
