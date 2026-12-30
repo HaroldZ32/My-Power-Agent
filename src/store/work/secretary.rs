@@ -718,7 +718,9 @@ impl Store {
         } else if req["action"] == "manager.queue" {
             personal::manager_queue::handle(&tx, req)?
         } else if req["action"] == "personal.tool" {
-            personal::tool_tx(&tx, req, self.capacity)?
+            let mut result = personal::tool_tx(&tx, req, self.capacity)?;
+            personal::finalize_card(&tx, req, &mut result.value)?;
+            result
         } else if req["action"] == "personal.decide" && req["decision"] == "approve" {
             personal::approve_tx(&tx, req)?
         } else if req["action"] == "personal.perform" {

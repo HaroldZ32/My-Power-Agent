@@ -46,6 +46,15 @@ fn channel_tool_flags(
     )
 }
 
+/// Hold the graceful stop until the current socket write finishes or fails.
+/// The token is already closed to subsequent calls.
+pub struct ServiceReceipt(tokio::sync::watch::Sender<Option<&'static str>>);
+impl Drop for ServiceReceipt {
+    fn drop(&mut self) {
+        self.0.send_replace(Some("resume_completed"));
+    }
+}
+
 #[derive(Clone)]
 struct Scope {
     recommendation: Option<Recommendation>,
@@ -304,6 +313,7 @@ impl ControlPlaneHandle {
         agent: &str,
         token: &TokenDigest,
         req: &Value,
+        receipt: &mut Option<ServiceReceipt>,
     ) -> Option<Value> {
         let scope = self.services.lookup(token)?;
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
@@ -345,6 +355,24 @@ impl ControlPlaneHandle {
             .as_str()
             .filter(|_| req["op"] != "whoami")
         {
+            let mut args = req.as_object()?.clone();
+            for name in ["op", "token", "agent_id"] {
+                args.remove(name);
+            }
+            let staffing = scope.context["staffing_resume"].is_object();
+            let write = staffing
+                && req["op"] != "chat_lookup"
+                && (req["op"] != "chat_follow" || req["action"] == "dismiss");
+            let rejected = if staffing {
+                staffing_protocol::check_resume(
+                    &scope.context["staffing_resume"],
+                    req["op"].as_str()?,
+                    &Value::Object(args.clone()),
+                )
+                .err()
+            } else {
+                None
+            };
             let planning = req["op"]
                 .as_str()
                 .is_some_and(|op| crate::store::is_personal_plan_tool(op) || op == "chat_follow")
@@ -363,14 +391,12 @@ impl ControlPlaneHandle {
                             matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))
                         }))
                 && personal::enabled("MPA_CHAT_PLANS");
-            if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
+            if rejected.is_none()
+                && !planning
+                && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
             {
                 return Some(denied());
-            }
-            let mut args = req.as_object()?.clone();
-            for name in ["op", "token", "agent_id"] {
-                args.remove(name);
             }
             let needs_platform = (planning
                 && (scope.context["dispatch_protocol"] != 2
@@ -385,7 +411,7 @@ impl ControlPlaneHandle {
                         args.get("view").and_then(Value::as_str),
                         Some("models" | "people" | "staff_config" | "candidates" | "residents")
                     ));
-            let platform = if needs_platform {
+            let platform = if rejected.is_none() && needs_platform {
                 self.plan_platform().await
             } else {
                 Value::Null
@@ -393,7 +419,8 @@ impl ControlPlaneHandle {
             if !self.services.live(token) {
                 return Some(denied());
             }
-            let finish_handoff = if scope.context["dispatch_protocol"] == 2
+            let finish_handoff = if rejected.is_none()
+                && scope.context["dispatch_protocol"] == 2
                 && req["op"] == "chat_goal"
                 && req["action"] == "create"
             {
@@ -410,7 +437,7 @@ impl ControlPlaneHandle {
             if scope.context["personal_attempt"].is_number() {
                 call["attempt"] = scope.context["personal_attempt"].clone();
             }
-            if req["op"] == "chat_lookup" {
+            if rejected.is_none() && req["op"] == "chat_lookup" {
                 if let Some((sid, live)) = &scope.native {
                     if let Some(id) = live.take_lookup(sid, &args) {
                         call["native_grant"] = json!({"id":id,"session":sid});
@@ -419,12 +446,33 @@ impl ControlPlaneHandle {
             }
             call["monitor"] = json!(true);
             call["finish_handoff"] = json!(finish_handoff);
-            let result = self.personal_tool_call(token, call).await;
-            if !self.services.live(token) {
+            let result = match rejected {
+                Some(code) => Err(invalid(code)),
+                None => self.personal_tool_call(token, call).await,
+            }
+            .map_err(|err| {
+                if staffing
+                    && matches!(
+                        err.code(),
+                        "dispatch_item_changed" | "resume_requires_bound_item" | "choice_changed"
+                    )
+                {
+                    invalid("choice_conflict")
+                } else {
+                    err
+                }
+            });
+            let committed = staffing
+                && result.as_ref().is_ok_and(|v| {
+                    v["_resume_done"]["attempt"] == scope.context["personal_attempt"]
+                        && v["_resume_done"]["request"].is_string()
+                        && v["_resume_done"]["request"] == v["request"]
+                });
+            if !committed && !self.services.live(token) {
                 return Some(denied());
             }
             let failed = if let Err(error) = &result {
-                let retryable = req["op"] == "chat_lookup"
+                let retryable = (staffing || req["op"] == "chat_lookup")
                     && matches!(
                         error.code(),
                         "chat_page_changed"
@@ -433,7 +481,7 @@ impl ControlPlaneHandle {
                             | "internal_error"
                     );
                 self.secretary_store(json!({"action":"personal.activity","request_id":key,
-                    "attempt":scope.context["personal_attempt"],"failed":true,"retryable":retryable,
+                    "attempt":scope.context["personal_attempt"],"failed":true,"retryable":retryable,"write":write,
                     "code":error.code()}))
                     .await
                     .ok()
@@ -442,6 +490,17 @@ impl ControlPlaneHandle {
             };
             let mut output = result.unwrap_or_else(|e| {
                 let mut err = json!({"ok":false,"error":e.code()});
+                if staffing {
+                    err["allowed_tools"]=json!(["chat_staffing","chat_question","chat_lookup","chat_follow(status)"]);
+                    err["recovery_hint"]=json!(match e.code(){
+                        "resume_item_forbidden"=>{
+                            err["forbidden_fields"]=json!(["item","items"]);
+                            "Remove item and items. This operation is already selected."
+                        }
+                        "choice_conflict"=>"Keep the approved constraints and selected candidate_ref and choice_list_version. Ask for a missing choice with chat_question.",
+                        _=>"Use only the current staffing draft and project. Check the draft revision and correct the rejected fields."
+                    });
+                }
                 if e.code() == "chat_page_changed" {
                     err["recovery_hint"] = json!(
                         "re-run chat_lookup or chat_follow without cursor to load page 1 of the updated revision"
@@ -455,6 +514,16 @@ impl ControlPlaneHandle {
                 .and_then(|v| v.remove("_monitor"))
                 .or(failed)
                 .unwrap_or_default();
+            if committed {
+                output.as_object_mut()?.remove("_resume_done");
+                if let Ok(mut sessions) = self.services.0.lock() {
+                    sessions.remove(token);
+                }
+                *receipt = Some(ServiceReceipt(scope.stop.clone()));
+                self.event_bus()
+                    .personal_event(json!({"request_id":scope.context["resume_parent"]}));
+                return Some(output);
+            }
             if output["handoff_finished"] == true
                 || output["state"] == "waiting"
                 || output["hard_stop_loop"] == true
@@ -474,7 +543,7 @@ impl ControlPlaneHandle {
                     .progress
                     .lock()
                     .is_ok_and(|mut p| p.observe(&req["op"], &args, &mut output));
-                if progress::correct(&signal, &mut output) || cycle {
+                if progress::correct(&signal, &mut output) || (cycle && !write) {
                     scope.stop.send_replace(Some("secretary_no_progress_loop"));
                 }
             }
@@ -823,6 +892,15 @@ impl ControlPlaneHandle {
                     }
                     .into(),
                 ),
+                (
+                    "MPA_CHAT_SCOPE".into(),
+                    if context["staffing_resume"].is_object() {
+                        "staffing_resume"
+                    } else {
+                        ""
+                    }
+                    .into(),
+                ),
                 ("MPA_CHAT_TOOLS".into(), tools.into()),
                 ("MPA_CHAT_PLANS".into(), plans.into()),
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),
@@ -837,6 +915,10 @@ impl ControlPlaneHandle {
         let mut wire_context = context.clone();
         if let Some(obj) = wire_context.as_object_mut() {
             obj.remove("personal_attempt");
+            obj.remove("resume_parent");
+            if obj.contains_key("staffing_resume") {
+                obj.remove("personal_turn");
+            }
             obj.remove("manager_attempt");
             obj.remove("manager_queue");
             obj.remove("workbench_dispatch");
@@ -1101,7 +1183,10 @@ impl ControlPlaneHandle {
         };
         let outcome = tokio::select! {
             biased;
-            _=interrupted.changed()=>Err(ControlError::Conflict(interrupted.borrow().unwrap_or("service_interrupted").into())),
+            _=interrupted.changed()=>match *interrupted.borrow(){
+                Some("resume_completed")=>Ok(String::new()),
+                reason=>Err(ControlError::Conflict(reason.unwrap_or("service_interrupted").into())),
+            },
             _=async {
                 if let Some(owner)=&binding{
                     self.native_events(host.subscribe_events(),&lease,owner,&sid).await;
@@ -1138,6 +1223,15 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, ControlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staffing_resume_signal_waits_for_transport() {
+        let (tx, mut rx) = tokio::sync::watch::channel(None);
+        let receipt = ServiceReceipt(tx);
+        assert_eq!(*rx.borrow(), None);
+        drop(receipt);
+        assert_eq!(*rx.borrow_and_update(), Some("resume_completed"));
+    }
 
     #[test]
     fn project_api_manager_flags_only_enable_the_delegated_catalog() {

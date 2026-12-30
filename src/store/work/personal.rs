@@ -16,6 +16,7 @@ mod recovery;
 pub(super) mod reports;
 pub(super) use recovery::recover_pending;
 mod requests;
+pub(super) use requests::items::finalize_card;
 pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
@@ -495,6 +496,7 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
         reports::validate(db, turn)?;
     }
     requests::check_continuation(db, turn)?;
+    requests::items::staffing::current_project(db, turn)?;
     let office = director::appointment(db)?;
     if (office["agent"] == contact.address.id) != (turn["manager"] == true)
         || turn

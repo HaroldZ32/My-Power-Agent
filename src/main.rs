@@ -149,7 +149,11 @@ fn optional_positive_usize_arg(request: &Value, key: &str) -> Result<Option<usiz
 }
 
 impl Channel {
-    async fn request(&self, request: Value) -> Value {
+    async fn request(
+        &self,
+        request: Value,
+        receipt: &mut Option<agent_channel::secretary::ServiceReceipt>,
+    ) -> Value {
         let Some(agent) = request["agent_id"].as_str() else {
             return failure("unauthorized");
         };
@@ -183,7 +187,7 @@ impl Channel {
         if !authorized {
             if let Some(mut response) = self
                 .control
-                .scoped_service_call(agent, &provided_digest, &request)
+                .scoped_service_call(agent, &provided_digest, &request, receipt)
                 .await
             {
                 if response["ok"] != false {
@@ -480,13 +484,14 @@ impl Channel {
             if size == 0 {
                 return Ok(());
             }
+            let mut receipt = None;
             let response = if size > FRAME {
                 failure("frame_too_large")
             } else if !frame.ends_with(b"\n") {
                 return Ok(());
             } else {
                 match serde_json::from_slice(&frame) {
-                    Ok(request) => self.request(request).await,
+                    Ok(request) => self.request(request, &mut receipt).await,
                     Err(_) => failure("invalid_json"),
                 }
             };
@@ -496,6 +501,7 @@ impl Channel {
                 Ok(result) => result?,
                 Err(_) => return Ok(()),
             }
+            drop(receipt);
             if size > FRAME {
                 return Ok(());
             }
