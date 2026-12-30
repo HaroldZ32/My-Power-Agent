@@ -726,9 +726,9 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
         }
     }
     if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
-        order["description"]=json!("Propose a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
+        order["description"]=json!("Create a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. For human review first, set review=before_dispatch. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
         order["inputSchema"] = if role == "personal_secretary" {
-            order["description"]=json!("Propose a child order, reassignment, queue change, or reviewed control. Bind project_ref, current board_version and the exact order or decision ID. Changes require the displayed review unless the assignment receipt explicitly says otherwise.");
+            order["description"]=json!("Create a child order, reassign an existing member, move an order or set board priority under current authority. Bind project_ref, current revisions and appointment references. For human review first, set review=before_dispatch. External content requires review, as do all other controls. Check the receipt before claiming a change.");
             agent_channel::store::action::reviewed_order_schema(&order["inputSchema"])
         } else {
             agent_channel::store::action::order_schema(if protocol == "2-bound" {

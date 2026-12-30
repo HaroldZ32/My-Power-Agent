@@ -254,6 +254,61 @@ pub(super) fn root_replays(db: &mut Connection, results: &mut Vec<Value>) {
     }
 }
 
+pub(super) fn order_replays(db: &mut Connection, results: &mut Vec<Value>) {
+    let tx = db.transaction().unwrap();
+    let changes = tx.total_changes();
+    let mut stmt = tx.prepare(
+        "SELECT m.operation_id,c.args->>'action',l.project,l.request,c.result
+         FROM dispatch_call_items m
+         JOIN dispatch_sources s ON m.source_id=s.id AND s.sealed=1
+         JOIN chat_calls c ON c.id=m.call_id AND c.session=s.session AND c.tool='chat_order'
+         JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience AND p.body->>'session'=s.session
+         JOIN personal_turns u ON u.request_id=c.turn AND u.identity=s.audience AND u.body->>'session'=s.session
+              AND coalesce(u.body->>'parent_turn',u.request_id)=s.request
+         JOIN work_log l ON l.actor='0' AND l.request_id='dispatch-'||m.operation_id
+              AND l.request->>'action'=c.args->>'action'
+         JOIN project_instances i ON i.project=l.project AND i.uid=l.request->>'expected_instance'
+         WHERE c.result->>'state'='done' AND c.result->>'operation_id'=m.operation_id
+           AND m.protocol=2 AND m.api_ref IS NULL AND m.op_kind IN ('child','reassign','move','priority')
+           AND NOT EXISTS(SELECT 1 FROM chat_requests q WHERE q.kind='plan'
+                          AND q.body->>'operation_id'=m.operation_id)").unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        let operation: String = r.get(0).unwrap();
+        let action: String = r.get(1).unwrap();
+        let project: String = r.get(2).unwrap();
+        let input = stored_json(r.get(3).unwrap()).unwrap();
+        let receipt = stored_json(r.get(4).unwrap()).unwrap();
+        let prior = crate::store::work::replay(
+            &tx,
+            &project,
+            "0",
+            &format!("dispatch-{operation}"),
+            &input,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(prior, receipt["result"]);
+        assert_eq!(tx.total_changes(), changes);
+        let route = rows_for_order(&action);
+        results.push(json!([
+            route.codes,
+            "chat_order",
+            action,
+            "direct_replay",
+            operation
+        ]));
+    }
+}
+
+fn rows_for_order(action: &str) -> Row {
+    rows()
+        .find(|row| {
+            row.path == "direct" && row.operation.strip_prefix("chat_order.") == Some(action)
+        })
+        .unwrap()
+}
+
 #[test]
 fn v26_root_snapshot_requires_the_original_session_and_actual_order() {
     use crate::store::dispatch::{Action, Item, Source};

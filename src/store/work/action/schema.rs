@@ -135,7 +135,7 @@ pub fn goal_schema(entry: Entry<'_>, technical: bool) -> Value {
 
 pub fn order_schema(entry: Entry<'_>) -> Value {
     let mut properties = json!({"action":{"type":"string","enum":["create","reassign","move","priority"]},
-        "item":number(),"project_ref":reference(),"parent":reference(),"parent_version":number(),
+        "item":number(),"review":Review::schema(),"project_ref":reference(),"parent":reference(),"parent_version":number(),
         "assignee_ref":reference(),"order_id":reference(),"revision":number(),"board_version":number(),
         "position":number(),"priority":{"type":"integer","minimum":0,"maximum":100},
         "outcome":text(),"scope":text(),"acceptance":text(),"work_kind":WorkKind::schema(),
@@ -170,7 +170,7 @@ pub fn order_schema(entry: Entry<'_>) -> Value {
         if matches!(entry, Entry::Directory) {
             required.push("project_ref");
         }
-        let mut keys = json!({"item":{},"project_ref":{}});
+        let mut keys = json!({"item":{},"project_ref":{},"review":{}});
         for k in &required {
             keys[*k] = json!({});
         }

@@ -1,10 +1,10 @@
 operation	evidence
 chat_goal.create	direct_replay
-chat_order.create	review_replay
+chat_order.create	direct_replay
 chat_goal.publish	review_replay
 chat_goal.accept	review_replay
 chat_goal.rework	review_replay
-chat_order.move	review_replay
+chat_order.move	direct_replay
 chat_order.hold	review_replay
 chat_order.release	review_replay
 chat_order.answer	review_replay
@@ -18,9 +18,9 @@ chat_goal.run	retired:invalid_goal_fields
 chat_order.grant_pause	retired:invalid_goal_fields
 chat_order.grant_stop	retired:invalid_goal_fields
 chat_order.enable	review_replay
-chat_order.priority	review_replay
+chat_order.priority	direct_replay
 chat_order.automatic	review_replay
-chat_order.reassign	review_replay
+chat_order.reassign	direct_replay
 chat_order.revise	review_replay
 chat_order.integration_retry	unavailable:requires_snapshot_work_project
 chat_order.scope_decide	unavailable:stale_scope_request

@@ -1,4 +1,4 @@
-//! Reviewed actions on a specific existing object. No title, ordinal or
+//! Scheduling and reviewed actions on a specific existing object. No title, ordinal or
 //! conversation text is a selector. Only the operator receives the preview.
 use super::*;
 use action::ExistingGoal;
@@ -55,6 +55,7 @@ fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value
 }
 
 pub(super) fn propose(
+    tx: &Transaction<'_>,
     call: &Call<'_>,
     source: &str,
     spec: &Value,
@@ -76,24 +77,55 @@ pub(super) fn propose(
     } else {
         name
     };
-    if let Some((op,prior,id))=db.query_row(
-        "SELECT m.operation_id,m.op_kind,q.id FROM dispatch_call_items m LEFT JOIN chat_requests q ON q.call_id=m.call_id
+    let prior = db.query_row(
+        "SELECT m.operation_id,m.op_kind,c.id,q.id FROM dispatch_call_items m
+         JOIN chat_calls c ON c.id=m.call_id LEFT JOIN chat_requests q ON q.call_id=m.call_id
          AND q.body->>'operation_id'=m.operation_id AND q.kind='plan'
          WHERE m.source_id=?1 AND (m.question_id=?2 OR (?2 IS NULL AND m.question_id IS NULL AND m.op_kind=?3 AND m.item=?4))",
-        params![source,root,kind,item],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()? {
-        if prior!=kind {return conflict("resume_already_consumed");}
-        let id=id.ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
-        let q=get(db,&id)?;
-        let mut result=if &q["input"]!=spec {
-            json!({"state":"conflict","reason":"dispatch_item_changed"})
-        } else if q["receipt"].is_object() {
-            q["receipt"].clone()
-        } else if matches!(q["state"].as_str(),Some("pending"|"deferred")){
-            json!({"state":"needs_review","request":id,"revision":q["revision"],"root_question_id":q["root_question_id"]})
-        } else {json!({"state":q["state"]})};
-        result["operation_id"]=json!(op);
-        result["replay"]=json!(true);
-        return Ok(ControlOutcome::plain(call.record(&json!({"kind":if dismiss {"open_matters"} else {"goal"}}),result)?));
+        params![source,root,kind,item],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()?;
+    if let Some((op, previous, original_call, request)) = prior {
+        if previous != kind {
+            return conflict("resume_already_consumed");
+        }
+        let mut result = if let Some(id) = request {
+            let q = get(db, &id)?;
+            if &q["input"] != spec {
+                json!({"state":"conflict","reason":"dispatch_item_changed"})
+            } else if q["receipt"].is_object() {
+                q["receipt"].clone()
+            } else if matches!(
+                q["state"].as_str(),
+                Some("pending" | "deferred" | "item_pending" | "item_deferred")
+            ) {
+                json!({"state":"needs_review","request":id,"revision":q["revision"],"root_question_id":q["root_question_id"]})
+            } else {
+                json!({"state":q["state"]})
+            }
+        } else {
+            // Direct operations own a receipt, not a review card. Never execute
+            // again against a newer board or accept a different operation.
+            let (input, receipt) = db
+                .query_row(
+                    "SELECT args,result FROM chat_calls WHERE id=? AND tool='chat_order'
+                 AND result->>'operation_id'=? AND result->>'state'='done'",
+                    params![original_call, op],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| Error::Conflict("unbound_dispatch_item".into()))?;
+            let (_, saved) = action::decode_order(&stored_json(input)?, entry(call.turn)?)?;
+            if call.tool != "chat_order" || json!(saved) != *spec {
+                json!({"state":"conflict","reason":"dispatch_item_changed"})
+            } else {
+                stored_json(receipt)?
+            }
+        };
+        result["operation_id"] = json!(op);
+        result["replay"] = json!(true);
+        return Ok(ControlOutcome::plain(call.record(
+            &json!({"kind":if dismiss {"open_matters"} else {"goal"}}),
+            result,
+        )?));
     }
     if let Some(root) = root {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE body->>'call_turn'=? AND body->>'root_question_id'=? AND kind='question')",
@@ -117,6 +149,18 @@ pub(super) fn propose(
         return conflict("item_request_pending");
     }
     let op = mint_random_hex(16)?;
+    // Only the four typed scheduling operations arrive here as chat_order.
+    // preview validates the original grant, live appointment, board and scope.
+    // receipt() has inherited any disclosures from the parent turn.
+    if call.tool == "chat_order"
+        && call.turn["review_required"] != true
+        && spec["review"] != "before_dispatch"
+    {
+        let mut out = commit_order(tx, &op, &effect, spec)?;
+        out.value = call.record(&json!({"kind":"goal"}), out.value)?;
+        map_call(call, source, kind, item, &op)?;
+        return Ok(out);
+    }
     let mut envelope = json!({"identity":call.turn["to"]["identity"],"session":call.session(),"source_turn":items::parent(call.turn)?});
     if call.turn["review_required"] == true {
         envelope["review"] = json!("before_dispatch");
@@ -156,13 +200,22 @@ pub(super) fn apply(
     if q["matter_dismiss"] == true {
         return follow::apply(tx, parent, op, &effect);
     }
+    commit_order(tx, op, &effect, &q["input"])
+}
+
+fn commit_order(
+    tx: &Transaction<'_>,
+    op: &str,
+    effect: &Value,
+    spec: &Value,
+) -> Result<ControlOutcome> {
     let project = field(&effect["target"], "project")?;
     let mut input = effect["input"].clone();
     input["request_id"] = json!(format!("dispatch-{op}"));
     input["version"] = effect["target"]["version"].clone();
     input["expected_instance"] = effect["target"]["instance"].clone();
     let mut out = Store::work_tx(tx, project, "0", &input, None)?;
-    out.value = json!({"state":"done","operation_id":op,"order_id":out.value.get("id").unwrap_or(&q["input"]["order_id"]),
+    out.value = json!({"state":"done","operation_id":op,"order_id":out.value.get("id").unwrap_or(&spec["order_id"]),
         "order_state":effect["order"]["next_state"],"result":out.value});
     Ok(out)
 }

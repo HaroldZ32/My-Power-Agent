@@ -607,6 +607,20 @@ fn exercise(row: &Row) -> String {
         assert_eq!(results[0][4], ticket["operation_id"]);
         return "direct_replay".to_owned();
     }
+    if row.path == "direct" {
+        assert_eq!(ticket["state"], "done");
+        assert_eq!(replay["replay"], true);
+        assert_eq!(replay["result"], ticket["result"]);
+        assert_eq!(board(&s).version, before.version + 1);
+        assert_eq!(board(&s).appointments, before.appointments);
+        assert!(ticket["request"].is_null());
+        let mut results = Vec::new();
+        order_replays(&mut s.db, &mut results);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0][0], row.codes);
+        assert_eq!(results[0][4], ticket["operation_id"]);
+        return "direct_replay".to_owned();
+    }
     assert_eq!(ticket["state"], "needs_review");
     assert_eq!(replay["request"], ticket["request"]);
     assert_eq!(before.version, board(&s).version);
