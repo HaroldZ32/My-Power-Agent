@@ -1,6 +1,6 @@
 # MPA 优化方案 · 按人配队、修改审批与秘书续办
 
-**第三稿，2026-12-30，待实施。** 对照 `develop@a8381691` 和它的直接子提交 `ecdf3395`。本稿补充 [M72–M78 逐项办理与授权设计](plan-m72-m78-agent-tools.zh-CN.md)，保留[联合验收未完成的结论](verification-m78-reaudit.zh-CN.md)。
+**第三稿，2026-12-30，P0 已进入[联调与实机验收](verification-staffing-recovery.zh-CN.md)。** 对照 `develop@a8381691` 和它的直接子提交 `ecdf3395`。本稿补充 [M72–M78 逐项办理与授权设计](plan-m72-m78-agent-tools.zh-CN.md)，保留[联合验收未完成的结论](verification-m78-reaudit.zh-CN.md)。
 
 **交付标准**是用户在首页改一次配队要求，就能核对每个人的实际配置。缺一项只补一项。最终方案只批准一次，任职记录和实际启动参数都与卡片一致。等待人决定时秘书可继续接收其他消息。
 
