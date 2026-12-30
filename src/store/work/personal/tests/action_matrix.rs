@@ -125,6 +125,8 @@ fn snapshot_review() {
     for id in ids {
         let r = requests::get(&db, &id).unwrap();
         assert_eq!(r["kind"], "plan");
+        // requests::read projects item_pending to pending. Keep the
+        // collector on raw DB states and dispatch on the public state.
         let check = match r["state"].as_str().unwrap() {
             "pending" => check_pending(&mut db, &r),
             "done"
