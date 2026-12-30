@@ -121,11 +121,13 @@ pub(crate) fn permits_issue(policy: &Value, issue: &Value, provider: &str, now: 
 /// An omitted end date on a scoped appointment means the human assigned an
 /// ongoing role. Malformed explicit dates and expired roles never qualify.
 pub(crate) fn in_term(policy: &Value, now: i64) -> bool {
+    let organization = policy["scope"] == "organization";
+    if organization && !matches!(policy["level"].as_u64(), Some(0..=2)) {
+        return false;
+    }
     match policy.get("expires_ms") {
         Some(expiry) => expiry.as_i64().is_some_and(|v| v > now),
-        None if policy["scope"] == "organization" => {
-            matches!(policy["level"].as_u64(), Some(0..=2))
-        }
+        None if organization => true,
         None => {
             policy["projects"]
                 .as_object()
@@ -402,6 +404,21 @@ mod tests {
         assert_eq!(choose(&user, &m), Ok(Route::ManagerChat));
         m["agent"] = json!("1272");
         assert_eq!(choose(&user, &m), Err("appointment_changed"));
+    }
+
+    #[test]
+    fn organization_terms_allow_observation_advice_and_dispatch_only() {
+        for level in 0..=4 {
+            let mut policy = json!({"scope":"organization","level":level});
+            assert_eq!(in_term(&policy, 100), level <= 2);
+            policy["expires_ms"] = json!(101);
+            assert_eq!(in_term(&policy, 100), level <= 2);
+            assert!(!in_term(&policy, 101));
+        }
+        assert!(!in_term(
+            &json!({"scope":"organization","expires_ms":101}),
+            100
+        ));
     }
 
     #[test]

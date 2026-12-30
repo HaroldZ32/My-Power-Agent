@@ -49,7 +49,7 @@ pub(super) fn appointment_terms(db: &Connection) -> Result<Value> {
 fn organization_projects(db: &Connection) -> Result<Value> {
     Ok(db.query_row(
         "SELECT json_group_object(i.project,i.uid) FROM project_instances i
-         JOIN projects p ON p.name=i.project WHERE p.status!='aborted'",
+         JOIN projects p ON p.name=i.project WHERE p.status IN ('active','paused')",
         [],
         |row| stored_json(row.get(0)?),
     )?)
@@ -478,10 +478,10 @@ impl Store {
             let level = authority::proposed_level(req, m, agent)
                 .map_err(|reason| Error::Request(reason.into()))?;
             policy = json!({"level":level,"watch":flag(req,"watch")?});
-            if req.get("scope").is_some() {
+            if !req["scope"].is_null() {
                 if req["scope"] != "organization"
-                    || req.get("projects").is_some()
-                    || req.get("project").is_some()
+                    || !req["projects"].is_null()
+                    || !req["project"].is_null()
                     || level == 3
                 {
                     return invalid("invalid_manager_scope");
@@ -505,7 +505,7 @@ impl Store {
             {
                 policy["expires_ms"] = json!(expiry);
             }
-            if level != 3 && req.get("delegation").is_some() {
+            if level != 3 && !req["delegation"].is_null() {
                 return invalid("unexpected_delegation");
             }
             if flag(req, "contact")? {
@@ -519,6 +519,9 @@ impl Store {
             }
             id = Some(agent);
             if level == 3 {
+                if req["delegation"].is_null() {
+                    return invalid("explicit_delegation_required");
+                }
                 let grant = &req["delegation"];
                 let provider = field(grant, "provider")?;
                 let scope = field(&policy["projects"], provider)?;

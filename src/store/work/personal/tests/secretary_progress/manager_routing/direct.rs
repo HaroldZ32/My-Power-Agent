@@ -1,5 +1,6 @@
 //! Real mailbox transitions with opaque test data. No host is started.
 use super::*;
+mod organization;
 
 fn open(s: &mut Store) -> Value {
     open_direct(s, "direct-v2", "manager", None)
@@ -48,6 +49,7 @@ fn organization_manager_can_be_appointed_before_any_project() {
         .value;
     assert_eq!(done["state"], "done", "{done}");
     assert_eq!(done["result"]["scope"], "organization");
+    assert_eq!(done["receipt_summary"]["after"]["scope"], "organization");
     let office = director::appointment(&s.db).unwrap();
     assert_eq!(office["policy"]["projects"], json!({}));
     assert!(director::authority::in_term(&office["policy"], now_ms()));
@@ -433,6 +435,47 @@ fn change(s: &mut Store, project: &str, mut req: Value) -> Value {
     value
 }
 
+fn create_project(s: &mut Store, name: &str) {
+    s.execute_control(ControlCommand::CreateProject {
+        name: name.into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+}
+
+fn add_project(s: &mut Store, name: &str) {
+    create_project(s, name);
+    for op in [
+        json!({"action":"enable"}),
+        json!({"action":"join","agent":"8381","harness":"codex"}),
+        json!({"action":"join","agent":"8382","harness":"codex"}),
+        json!({"action":"leader","agent":"8381"}),
+    ] {
+        change(s, name, op);
+    }
+}
+
+fn competing_goals(s: &mut Store, projects: &[&str], alternative: bool) -> String {
+    let text = mint_random_hex(16).unwrap();
+    for &name in projects {
+        change(s, name, json!({"action":"automatic","on":true}));
+        let root = change(
+            s,
+            name,
+            json!({"action":"create","outcome":text,"scope":"S","acceptance":"A"}),
+        );
+        if alternative && name == "delta" {
+            change(
+                s,
+                name,
+                json!({"action":"create","outcome":text,"scope":"S","acceptance":"A","parent":root["id"],"owner":"8382"}),
+            );
+        }
+    }
+    text
+}
+
 #[test]
 fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchanged_boards() {
     check_coordination(true);
@@ -449,36 +492,8 @@ fn check_coordination(organization: bool) {
         )
         .unwrap();
     }
-    s.execute_control(ControlCommand::CreateProject {
-        name: "omega".into(),
-        location: "/unused".into(),
-        hub_git_path: "/unused".into(),
-    })
-    .unwrap();
-    for op in [
-        json!({"action":"enable"}),
-        json!({"action":"join","agent":"8381","harness":"codex"}),
-        json!({"action":"join","agent":"8382","harness":"codex"}),
-        json!({"action":"leader","agent":"8381"}),
-    ] {
-        change(&mut s, "omega", op);
-    }
-    let text = mint_random_hex(16).unwrap();
-    for name in ["delta", "omega"] {
-        change(&mut s, name, json!({"action":"automatic","on":true}));
-        let root = change(
-            &mut s,
-            name,
-            json!({"action":"create","outcome":text,"scope":"S","acceptance":"A"}),
-        );
-        if name == "delta" {
-            change(
-                &mut s,
-                name,
-                json!({"action":"create","outcome":text,"scope":"S","acceptance":"A","parent":root["id"],"owner":"8382"}),
-            );
-        }
-    }
+    add_project(&mut s, "omega");
+    let text = competing_goals(&mut s, &["delta", "omega"], true);
     if !organization {
         s.director(
             &json!({"action":"appoint","agent":"8921","epoch":0,"projects":["delta","omega"]}),
@@ -536,6 +551,10 @@ fn check_coordination(organization: bool) {
     change(&mut s, "omega", json!({"action":"priority","priority":5}));
     assert!(invoke(&mut s, &t, "chat_coordination", op(&again)).is_err());
     let live = overview(&mut s);
+    if organization {
+        create_project(&mut s, "unrelated");
+        assert_eq!(overview(&mut s)["items"], live["items"]);
+    }
     let before = board(&s.db);
     let mut wait = op(&live);
     wait["action"] = json!("wait");
@@ -543,6 +562,13 @@ fn check_coordination(organization: bool) {
     let waiting = invoke(&mut s, &t, "chat_coordination", wait).unwrap();
     assert_eq!(waiting["decision"], "wait");
     assert_eq!(board(&s.db).version, before.version);
+    if organization {
+        s.db.execute(
+            "UPDATE projects SET status='aborted' WHERE name='unrelated'",
+            [],
+        )
+        .unwrap();
+    }
     let receipt = invoke(&mut s, &t, "chat_coordination", op(&live)).unwrap();
     assert_eq!(receipt["state"], "applied", "{receipt}");
     assert_eq!(

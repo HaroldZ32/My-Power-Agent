@@ -402,9 +402,20 @@ fn service_roles(
             json!({"model_state":"unconfigured"})
         };
         let load = loads.entry(id.to_owned()).or_default();
-        load.appointments.push(
-            json!({"mode":"service","role":role,"runtime":runtime,"version":config["version"]}),
-        );
+        let mut seat =
+            json!({"mode":"service","role":role,"runtime":runtime,"version":config["version"]});
+        if role == "manager" {
+            let policy = &manager["policy"];
+            seat["scope"] = json!(if policy["scope"] == "organization" {
+                "organization"
+            } else {
+                "projects"
+            });
+            seat["level"] = policy["level"].clone();
+            seat["expires_ms"] = policy["expires_ms"].clone();
+            seat["epoch"] = manager["epoch"].clone();
+        }
+        load.appointments.push(seat);
     }
     Ok(())
 }
@@ -580,7 +591,7 @@ pub(in crate::store) fn snapshot(
     {
         return conflict("stale_project_instance");
     }
-    let manager = director::appointment(db)?;
+    let manager = director::appointment_terms(db)?;
     let secretary = secretary_id(db)?;
     service_roles(db, &manager, &secretary, &mut loads, &mut evidence)?;
     let runtime = if req.get("harness").is_some() {

@@ -2009,6 +2009,9 @@ fn build_receipt_summary(
             after.insert(k.into(), result_val[k].clone());
         }
     }
+    if e["kind"] == "assignment" && e["action"] == "appoint" && result_val["scope"].is_string() {
+        after.insert("scope".into(), result_val["scope"].clone());
+    }
     after.insert("completed_steps".into(), json!(completed.len()));
     after.insert("confirmed".into(), json!(confirmed));
     if reconcile_required {

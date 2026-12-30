@@ -211,7 +211,8 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
         let policy = &old["policy"];
         let renewal =
             old["agent"] == person["id"] && director::authority::in_term(policy, now_ms());
-        match (a.get("days"), a.get("until")) {
+        let optional = |key: &str| a.get(key).filter(|v| !v.is_null());
+        match (optional("days"), optional("until")) {
             (Some(n), None) => {
                 let days = integer(Some(n), 1, i64::MAX, "invalid_expiry")?;
                 let expiry = days
@@ -230,12 +231,12 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             _ => return invalid("ambiguous_expiry"),
         }
         req["agent"] = person["id"].clone();
-        if let Some(scope) = a.get("scope") {
-            if a.get("projects").is_some() {
+        if let Some(scope) = optional("scope") {
+            if optional("projects").is_some() {
                 return invalid("invalid_manager_scope");
             }
             req["scope"] = scope.clone();
-        } else if let Some(projects) = a.get("projects") {
+        } else if let Some(projects) = optional("projects") {
             req["projects"] = projects.clone();
         } else if old["agent"] != person["id"] || policy["scope"] == "organization" {
             // Only a reviewed new appointment defaults to organization-wide.
@@ -246,22 +247,22 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 return invalid("projects_required");
             };
             for (project, instance) in projects {
-                if *instance != knowledge::uid(db, project)? {
-                    return conflict("stale_project_instance");
-                }
+                let uid = instance
+                    .as_str()
+                    .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
+                Store::require_current_project(db, project, uid)?;
             }
             req["projects"] = json!(projects.keys().collect::<Vec<_>>());
         }
-        for k in ["level", "watch", "contact", "delegation"] {
-            if let Some(value) = a.get(k).or_else(|| policy.get(k).filter(|_| renewal)) {
+        for k in ["level", "watch", "contact"] {
+            let inherit = renewal && !(k == "contact" && req["level"] == 0);
+            if let Some(value) = optional(k).or_else(|| policy.get(k).filter(|_| inherit)) {
                 req[k] = value.clone()
             }
         }
-        if req["level"] != 3 && a.get("delegation").is_some() {
-            return invalid("unexpected_delegation");
-        }
-        if req["level"] == 3 && a.get("delegation").is_none() {
-            return invalid("explicit_delegation_required");
+        // A relation mandate is only valid for an explicitly reviewed L3 term.
+        if let Some(grant) = optional("delegation") {
+            req["delegation"] = grant.clone();
         }
         person
     };
