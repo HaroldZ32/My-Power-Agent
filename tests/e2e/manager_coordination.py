@@ -93,11 +93,23 @@ def competing(lab, advice):
                 resume_worker.set()
 
 
-def exercise(lab):
-    def advice(*_args):
-        return dict(choice="move", ask=True)
+def recommend_move(api, request, identity):
+    """Exercise the authenticated recommendation, then end the Pi turn."""
+    calls = [m for m in request["messages"] if m["role"] == "tool"]
+    assert calls[0]["content"] == identity
+    if len(calls) == 1:
+        name, = [t["function"]["name"] for t in request["tools"]
+                 if t["function"]["name"].split("__")[-1] == "manager_submit"]
+        return dict(tool=name, args=dict(choice="move"))
+    assert len(calls) == 2
+    receipt = json.loads(calls[-1]["content"])
+    assert receipt["ok"] and receipt["status"] == "recommended" and receipt["choice"] == "move"
+    api.recommendations = getattr(api, "recommendations", 0) + 1
+    return dict(status="done")
 
-    with competing(lab, advice) as (manager, alternate, resume):
+
+def exercise(lab):
+    with competing(lab, recommend_move) as (manager, alternate, resume):
         appoint(lab, 0, contact=True)
         initial = view(lab)
         row = conflict(lab)
@@ -116,20 +128,25 @@ def exercise(lab):
             assert not manager.calls
             tty.type("请总经理核对")
             tty.keys("Enter")
-            tty.wait("本人意愿未知", absent=["可能消耗额度"], timeout=45)
-        assert manager.checked == 1
+            tty.wait("等待你确认", also=["排期依据看板和领取记录"], absent=["可能消耗额度"], timeout=25)
+        assert manager.recommendations == 1 and manager.checked == 2
         reviewed = conflict(lab)["review"]
-        assert reviewed["choice"] == "move" and reviewed["contact"]["status"] == "unknown"
+        assert reviewed["choice"] == "move" and reviewed["status"] == "pending"
+        assert not reviewed.get("contact")
+        loads, = [r["assignments"] for r in view(lab)["loads"] if r["agent"] == BUSY]
+        assert {r["project"] for r in loads} == {"a", "b"}
+        assert all(r["willingness"] == "unknown" and r["runtime"] == "unknown" for r in loads)
         assert lab.api("direct", action="inbox")["pending"] == 0
         appoint(lab, 1, watch=True)
         assert not view(lab)["contact"]
         watched = lab.until(lambda: conflict(lab), lambda r: (r["review"] or {}).get("choice"), timeout=40)
-        assert watched["review"]["contact"]["status"] == "unknown"
-        assert manager.checked == 2
+        assert watched["review"]["status"] == "pending" and not watched["review"].get("contact")
+        assert lab.api("direct", action="inbox")["pending"] == 0
+        assert manager.recommendations == 2 and manager.checked == 4
         task(lab, "b", "Unrelated hold", hold=True)
         time.sleep(1)
         assert conflict(lab)["problem"] == watched["problem"]
-        assert manager.checked == 2 and not manager.error
+        assert manager.recommendations == 2 and manager.checked == 4 and not manager.error
         lab.api("director", action="dismiss", epoch=2)
         lab.write("b", action="automatic", on=False)
         resume.set()
