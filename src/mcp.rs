@@ -740,7 +740,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
     }
     if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
         let bound = protocol == "2-bound";
-        goal["description"]=json!("Register independent work items using authenticated project references. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
+        goal["description"]=json!("Register work with action=create. Use project_ref, outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
         let schema = if role == "personal_secretary" {
             goal_schema
         } else {
@@ -1840,6 +1840,27 @@ mod tests {
                 configure_personal_v2(&mut list, role, "2");
                 let offered = names(&list);
                 assert!(offered.iter().all(|name| before.iter().any(|n| n == name)));
+                if let Some(goal) = list.iter().find(|t| t["name"] == "chat_goal") {
+                    let desc = goal["description"].as_str().unwrap();
+                    for fields in [
+                        &goal["inputSchema"]["properties"],
+                        &goal["inputSchema"]["properties"]["items"]["items"]["properties"],
+                    ] {
+                        let scope = &fields["write_scope"];
+                        assert_eq!(scope["required"], json!(["mode"]));
+                        for name in ["allow", "exclude"] {
+                            assert!(scope["properties"][name]["items"].is_object());
+                            assert!(desc.contains(name));
+                        }
+                        for (field, value) in [
+                            (&scope["properties"]["mode"], "restricted"),
+                            (&fields["delivery"], "local_only"),
+                        ] {
+                            assert!(field["enum"].as_array().unwrap().contains(&json!(value)));
+                            assert!(desc.contains(value));
+                        }
+                    }
+                }
                 let follow = list.iter().find(|t| t["name"] == "chat_follow");
                 assert_eq!(follow.is_some(), role == "personal_secretary" && enabled);
                 if let Some(tool) = follow {
