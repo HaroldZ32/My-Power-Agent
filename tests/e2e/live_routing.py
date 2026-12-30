@@ -99,6 +99,7 @@ def trial(lab, folder, utterance, scenario):
     roots = [dict(id=oid, constraints=json.loads(bounds)) for oid, bounds in issued]
     board = lab.board()
     evidence = dict(request_id=key, status=result["status"], answer=result.get("answer"),
+                    reason=result.get("reason"), failure_code=result.get("progress", {}).get("failure_code"),
                     calls=calls, decisions=decisions, issued=roots,
                     orders=[(o["id"], o["outcome"], o["state"]) for o in board["orders"]])
     record(folder / "result.json", evidence)
