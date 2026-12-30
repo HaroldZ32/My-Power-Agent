@@ -200,13 +200,38 @@ fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
         assert_eq!(first["state"], "needs_input", "{first}");
         let q = requests::get(&s.db, field(&first, "request").unwrap()).unwrap();
         assert_eq!(q["choice_options"].as_array().unwrap().len(), 2);
-        let job = resume(&mut s, &t, &first);
+        let levels = s
+            .secretary(&json!({"action":"personal.decide","decision":"answer",
+            "id":q["id"],"revision":q["revision"],"choices":[1]}))
+            .unwrap()
+            .value;
+        assert_eq!(levels["state"], "paged");
+        assert_eq!(count(&s.db, "personal_turns"), 1);
+        let q = &levels["next_request"];
+        assert_eq!(q["choice_options"][1]["effort"], "low");
+        let index = usize::from(flag.is_some());
+        let selected = &q["choice_options"][index];
+        let next = s
+            .secretary(&json!({"action":"personal.decide","decision":"answer",
+            "id":q["id"],"revision":q["revision"],"choices":[index+1]}))
+            .unwrap()
+            .value;
+        finish(
+            &s.db,
+            &json!({"request_id":t["request_id"],"attempt":t["starts"],"answer":"R"}),
+        )
+        .unwrap();
+        let job = launch(&s.db, field(&next, "resume_id").unwrap()).unwrap();
+        assert_eq!(
+            job["continuation"]["prior_input"]["effort"],
+            selected["effort"]
+        );
         let mut args = req["args"].take();
         args.as_object_mut().unwrap().remove("choose_model");
         if let Some(v) = flag {
             args["choose_model"] = json!(v);
         }
-        args["candidate_ref"] = q["choice_options"][0]["candidate_ref"].clone();
+        args["candidate_ref"] = selected["candidate_ref"].clone();
         args["choice_list_version"] = q["list_version"].clone();
         let mut answer = tool(&job, &args);
         answer["tool"] = req["tool"].clone();
@@ -215,9 +240,10 @@ fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
             ("count", json!(2)),
             (
                 "candidate_ref",
-                q["choice_options"][1]["candidate_ref"].clone(),
+                q["choice_options"][1 - index]["candidate_ref"].clone(),
             ),
             ("choice_list_version", json!("stale")),
+            ("effort", json!("high")),
         ] {
             let mut wrong = answer.clone();
             wrong["args"][key] = v;
@@ -228,6 +254,11 @@ fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
         }
         let card = s.secretary(&answer).unwrap().value;
         assert_eq!(card["state"], "needs_review", "{card}");
+        let plan = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+        assert_eq!(
+            plan["effect"]["people"][0]["runtime"]["effort"],
+            selected["effort"]
+        );
         assert_eq!(card["operation_id"], first["operation_id"]);
         assert_eq!(card["root_question_id"], first["request"]);
         assert_eq!(

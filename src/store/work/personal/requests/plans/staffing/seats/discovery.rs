@@ -177,8 +177,7 @@ pub(super) fn resolve(
                 || input.model.is_none())
     {
         return Ok(Err(clarify_model_choices(
-            call.session(),
-            call.key(),
+            call,
             &options,
             input.model.as_deref(),
             effort,

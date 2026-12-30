@@ -207,14 +207,34 @@ pub(in crate::store::work::personal) fn authorize(
 
 pub(in crate::store::work::personal) fn current_project(db: &Connection, t: &Value) -> Result<()> {
     let scope = &t["staffing_resume"];
-    if scope["project"].is_string() {
-        v2::check_choice(
-            db,
-            t,
-            &json!({"project":scope["project"],"instance":scope["project_ref"]}),
-        )?;
+    let Some(project) = scope["project"].as_str() else {
+        return Ok(());
+    };
+    // A batch staffing question pins its own project instance, even when
+    // the secretary cannot create work orders there. Keep the original
+    // grant check for drafts and for any captured dispatch appointment.
+    if scope["draft_ref"].is_null()
+        && t["project_refs"]
+            .as_array()
+            .is_some_and(|refs| !refs.iter().any(|r| r["project"] == project))
+    {
+        let Some(uid) = scope["project_ref"].as_str() else {
+            return conflict("stale_project_instance");
+        };
+        lookup::project_ref(db, project, uid)?;
+        if !db
+            .prepare("SELECT 1 FROM projects WHERE name=? AND status='active'")?
+            .exists([project])?
+        {
+            return conflict("stale_project_instance");
+        }
+        return Ok(());
     }
-    Ok(())
+    v2::check_choice(
+        db,
+        t,
+        &json!({"project":project,"instance":scope["project_ref"]}),
+    )
 }
 
 pub(in crate::store::work::personal) fn read(call: &Call<'_>) -> Result<Value> {
@@ -253,7 +273,19 @@ pub(in crate::store::work::personal) fn replay(
         params![t["resume_card"]["request"].as_str(),t["resume_id"].as_str(),t["session"].as_str(),req["tool"].as_str(),t["operation_id"].as_str()],
         |r|Ok((stored_json(r.get(0)?)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?
         .ok_or_else(||Error::Conflict("personal_turn_inactive".into()))?;
-    if req["args"] != args {
+    // The original proposal filled an omitted effort from this exact
+    // candidate. Apply the same normalization to a retry of that call.
+    let mut sent = req["args"].clone();
+    let selected = &t.get("staffing_answer").unwrap_or(&t["continuation"])["selected_option"];
+    if req["tool"] == "chat_staffing"
+        && sent.get("effort").is_none()
+        && selected["effort"].is_string()
+        && selected["candidate_ref"].is_string()
+        && selected["candidate_ref"] == sent["candidate_ref"]
+    {
+        sent["effort"] = selected["effort"].clone();
+    }
+    if sent != args {
         return conflict("personal_turn_inactive");
     }
     let mut result = t["resume_card"].clone();

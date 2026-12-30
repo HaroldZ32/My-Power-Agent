@@ -31,6 +31,16 @@ fn origin(v: &Value) -> &'static str {
     }
 }
 
+fn effort(v: &Value) -> String {
+    if let Some(level) = v["effort"].as_str() {
+        return view::visible(level);
+    }
+    if v["harness"] == "agy" && v["model"].is_string() {
+        return tr("Native model ID", "按完整型号运行").into();
+    }
+    tr("default effort", "默认档位").into()
+}
+
 fn runtime(v: &Value) -> String {
     format!(
         "{} · {} · {} · {} · {} / {} v{}",
@@ -40,14 +50,52 @@ fn runtime(v: &Value) -> String {
             .as_str()
             .map(view::visible)
             .unwrap_or_else(|| tr("default", "默认模型").into()),
-        v["effort"]
-            .as_str()
-            .map(view::visible)
-            .unwrap_or_else(|| tr("default effort", "默认档位").into()),
+        effort(v),
         origin(&v["origin"]),
         label(&v["binding"]["profile_id"]),
         v["binding"]["revision"]
     )
+}
+
+fn title(v: &Value) -> &'static str {
+    match v.as_str() {
+        Some("leader") => tr("Leader", "负责人"),
+        Some("person" | "contact") => tr("Personal", "个人"),
+        Some("member") => tr("Member", "成员"),
+        _ => tr("No appointment", "未任职"),
+    }
+}
+
+pub(super) fn picker_roster(rows: &[Value]) -> String {
+    let mut lines = vec![if rows.len() > 1 {
+        crate::language::msg!(
+            "Shared settings for all {} people",
+            "以下 {} 人共用本次选择",
+            rows.len()
+        )
+    } else {
+        tr("Settings for", "本次配置对象").to_owned()
+    }];
+    for p in rows {
+        let mut line = format!(
+            "{} · {} · {}",
+            title(&p["role"]),
+            label(&p["name"]),
+            if p["create"] == true {
+                tr("New hire", "新招")
+            } else {
+                tr("Transfer", "调入")
+            }
+        );
+        if p["position"].is_string()
+            && p["position"] != p["role"]
+            && !(p["role"] == "person" && p["position"] == "member")
+        {
+            line.push_str(&format!(" · {}", label(&p["position"])));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 fn staffing(e: &Value, lines: &mut Vec<String>) {
@@ -56,12 +104,6 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         .iter()
         .filter_map(|change| Some((change["id"].as_str()?, change)))
         .collect::<std::collections::BTreeMap<_, _>>();
-    let title = |v: &Value| match v.as_str() {
-        Some("leader") => tr("Leader", "负责人"),
-        Some("person" | "contact") => tr("Personal", "个人"),
-        Some("member") => tr("Member", "成员"),
-        _ => tr("No appointment", "未任职"),
-    };
     let role_change = |change: &Value| {
         let before = title(&change["before"]["role"]);
         let after = title(&change["after"]["role"]);
@@ -157,10 +199,7 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             label(&prof["harness"]),
             label(&prof["account"]),
             label(&prof["model"]),
-            prof["effort"]
-                .as_str()
-                .map(view::visible)
-                .unwrap_or_else(|| tr("default effort", "默认档位").into()),
+            effort(prof),
         ));
     }
     if t.is_object() {

@@ -811,6 +811,12 @@ impl Panel {
         } else {
             body
         };
+        let roster = items(&r["staffing_people"]);
+        let body = if !roster.is_empty() && self.transfer != Transfer::Review {
+            format!("{}\n{body}", plans::picker_roster(roster))
+        } else {
+            body
+        };
         let paragraph = Paragraph::new(body).wrap(Wrap { trim: false });
         let max = paragraph
             .line_count(content.width)
@@ -1099,4 +1105,38 @@ fn seat_format_acknowledges_only_a_drawn_card_and_current_option_list() {
         .draw(|frame| question.draw(frame, &pointer::Pointer::default()))
         .unwrap();
     assert!(decision(&question, "answer")["presented_format"].is_null());
+}
+
+#[test]
+fn staffing_picker_shows_assignments_before_the_first_selection() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut panel = Panel::new(
+        json!({"kind":"question","tool":"chat_staffing","question":"Q","choices":["AGY","Pi"],
+        "staffing_people":[{"name":"Lin","role":"leader","position":"P1","create":true},
+                           {"name":"Sam","role":"member","position":"P2","create":true}]}),
+    );
+    terminal
+        .draw(|f| panel.draw(f, &pointer::Pointer::default()))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    for label in [
+        "Lin",
+        "Sam",
+        "P1",
+        "P2",
+        "AGY",
+        tr("Leader", "负责人"),
+        tr("Member", "成员"),
+        tr("Shared settings", "共用本次选择"),
+    ] {
+        assert!(screen.contains(label), "{label} {screen}");
+    }
+    assert!(panel.selection.is_none());
 }

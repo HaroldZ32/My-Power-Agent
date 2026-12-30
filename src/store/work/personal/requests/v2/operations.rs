@@ -49,6 +49,7 @@ pub(super) fn propose(
         params![items::parent(call.turn)?,call.session(),field(&origin["to"],"identity")?,root,root,kind,item],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,stored_json(r.get(3)?)?))).optional()?;
     let bound = call.turn["operation_id"].as_str();
+    let mut roster = None;
     let operation = if let Some((op, old_kind, slot, original)) = prior {
         if bound.is_some_and(|id| id != op || (call.args.get("item").is_some() && item != slot)) {
             return conflict("resume_requires_bound_item");
@@ -80,6 +81,9 @@ pub(super) fn propose(
         } else {
             latest
         };
+        if answering && call.tool == "chat_staffing" {
+            roster = latest.get("staffing_people").cloned();
+        }
         let editing = edited(&latest);
         if latest["tool"] != call.tool {
             return conflict("resume_requires_bound_item");
@@ -135,15 +139,19 @@ pub(super) fn propose(
                     .as_u64()
                     .and_then(|i| i.checked_sub(1))
                     .and_then(|i| latest["choice_options"].get(i as usize))
-                    .and_then(|option| option["candidate_ref"].as_str());
-                if selected.is_none()
-                    || args["candidate_ref"].as_str() != selected
+                    .ok_or_else(|| Error::Conflict("dispatch_item_changed".into()))?;
+                if !selected["candidate_ref"].is_string()
+                    || args["candidate_ref"] != selected["candidate_ref"]
+                    || args.get("effort").is_some_and(|v| *v != selected["effort"])
                     || args
                         .get("choice_list_version")
                         .is_some_and(|v| *v != latest["list_version"])
                     || args.get("choose_model").is_some_and(|v| *v != false)
                 {
                     return conflict("dispatch_item_changed");
+                }
+                if selected["effort"].is_string() {
+                    args["effort"] = selected["effort"].clone();
                 }
             }
             // A clarification fills gaps. It cannot silently replace a supplied target.
@@ -196,6 +204,9 @@ pub(super) fn propose(
         mint_random_hex(16)?
     };
     let mut t = call.turn.clone();
+    if let Some(rows) = roster {
+        t["staffing_people"] = rows;
+    }
     t["review_operation"] = json!(operation);
     t["text"] = origin["text"].clone();
     let proposal = Call {
