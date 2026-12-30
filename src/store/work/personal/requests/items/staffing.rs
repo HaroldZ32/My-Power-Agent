@@ -1,0 +1,208 @@
+//! Project only the original staffing operation and the current draft.
+// A draft reference alone never grants access to a roster.
+use super::*;
+
+fn seat(row: &Value) -> Value {
+    let mut out = json!({});
+    for key in [
+        "seat_ref",
+        "person_ref",
+        "name",
+        "role",
+        "title",
+        "position",
+        "source",
+    ] {
+        if let Some(v) = row[key].as_str() {
+            out[key] = json!(v);
+        }
+    }
+    let runtime = &row["runtime"];
+    for key in [
+        "harness",
+        "policy",
+        "model",
+        "effort",
+        "profile_id",
+        "revision",
+    ] {
+        if runtime[key].is_string() || runtime[key].is_number() {
+            out[key] = runtime[key].clone()
+        }
+    }
+    if let Some(alias) = runtime["account_alias"]
+        .as_str()
+        .or_else(|| runtime["account"].as_str())
+    {
+        out["account_alias"] = json!(alias);
+    }
+    out
+}
+
+fn page(db: &Connection, t: &Value, reference: &str, offset: usize) -> Result<Value> {
+    let (rev, phase, seats) = db
+        .query_row(
+            "SELECT d.draft_revision,d.phase,d.seats FROM staffing_drafts d
+        JOIN dispatch_call_items m ON m.source_id=d.source_id AND m.operation_id=d.operation_id
+        AND m.item=d.item AND m.op_kind=d.op_kind AND m.question_id=?1
+        WHERE d.draft_ref=?2 AND d.identity=?3 AND d.session=?4 AND d.operation_id=?5
+        AND d.parent_turn=?6 AND (d.root_question_id IS NULL OR d.root_question_id=?1)
+        ORDER BY d.draft_revision DESC LIMIT 1",
+            params![
+                t["root_question_id"].as_str(),
+                reference,
+                t["to"]["identity"].as_str(),
+                t["session"].as_str(),
+                t["operation_id"].as_str(),
+                t["parent_turn"].as_str()
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    stored_json(r.get(2)?)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("stale_draft".into()))?;
+    let roster = seats
+        .as_array()
+        .ok_or_else(|| Error::Conflict("stale_draft".into()))?;
+    if offset > roster.len() {
+        return invalid("invalid_offset");
+    }
+    let rows: Vec<_> = roster.iter().skip(offset).take(16).map(seat).collect();
+    let next = offset + rows.len();
+    Ok(
+        json!({"draft_revision":rev,"draft_ref":reference,"phase":phase,"seats":rows,"offset":offset,
+        "total":roster.len(),"next_offset":(next<roster.len()).then_some(next)}),
+    )
+}
+
+pub(super) fn scope(db: &Connection, t: &Value, answer: &Value) -> Result<Value> {
+    let q=db.query_row("SELECT body FROM chat_requests WHERE turn=? AND identity=? AND session=?
+        AND body->>'operation_id'=? AND body->>'root_question_id'=? AND body->>'tool'='chat_staffing'
+        AND seq<=(SELECT seq FROM chat_requests WHERE id=?) ORDER BY seq DESC LIMIT 1",
+        params![t["parent_turn"].as_str(),t["to"]["identity"].as_str(),t["session"].as_str(),
+             t["operation_id"].as_str(),t["root_question_id"].as_str(),t["resume_decision_id"].as_str()],|r|stored_json(r.get(0)?))?;
+    let input = &answer["prior_input"];
+    let project = q["resource"]["topic_project"]
+        .as_str()
+        .or_else(|| q["effect"]["target"]["project"].as_str())
+        .or_else(|| input["project"].as_str());
+    let uid = q["resource"]["topic_instance"]
+        .as_str()
+        .or_else(|| q["effect"]["target"]["instance"].as_str())
+        .or_else(|| {
+            t["project_refs"]
+                .as_array()?
+                .iter()
+                .find(|r| r["project"].as_str() == project)?["project_ref"]
+                .as_str()
+        });
+    let mut out =
+        if let Some(reference) = t["draft_ref"].as_str().or_else(|| q["draft_ref"].as_str()) {
+            page(db, t, reference, 0)?
+        } else {
+            let rows: Vec<_> = q["effect"]["people"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(16)
+                .map(seat)
+                .collect();
+            json!({"seats":rows})
+        };
+    out["project"] = json!(project);
+    out["project_ref"] = json!(uid);
+    out["standalone"] = json!(input["standalone"] == true);
+    if let Some(code) = t["progress"]["last_write_error"].as_str() {
+        out["blocker"] = json!(code)
+    }
+    Ok(out)
+}
+
+pub(in crate::store::work::personal) fn authorize(
+    db: &Connection,
+    t: &Value,
+    req: &Value,
+) -> Result<()> {
+    let scope = &t["staffing_resume"];
+    if !scope.is_object() {
+        return Ok(());
+    }
+    if t["runner"] == "platform"
+        || !req["attempt"].is_number()
+        || t["starts"] != req["attempt"]
+        || !(t["status"] == "generating" || (t["status"] == "done" && t["resume_card"].is_object()))
+        || t["cancelling"] == true
+        || t["to"]["id"] != req["actor"]
+    {
+        return conflict("personal_turn_inactive");
+    }
+    crate::secretary::staffing_protocol::check_resume(scope, field(req, "tool")?, &req["args"])
+        .map_err(|e| Error::Conflict(e.into()))?;
+    current_project(db, t)
+}
+
+pub(in crate::store::work::personal) fn current_project(db: &Connection, t: &Value) -> Result<()> {
+    let scope = &t["staffing_resume"];
+    if scope["project"].is_string() {
+        v2::check_choice(
+            db,
+            t,
+            &json!({"project":scope["project"],"instance":scope["project_ref"]}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(in crate::store::work::personal) fn read(call: &Call<'_>) -> Result<Value> {
+    let args = call.args;
+    let mut result = if call.tool == "chat_follow" {
+        call.turn["staffing_resume"].clone()
+    } else {
+        let offset = match args.get("offset") {
+            Some(v) => integer(Some(v), 0, i64::MAX, "invalid_offset")? as usize,
+            None => 0,
+        };
+        let view = page(call.db, call.turn, field(args, "draft_ref")?, offset)?;
+        if args["draft_revision"] != view["draft_revision"] {
+            return conflict("stale_draft");
+        }
+        view
+    };
+    result["state"] = json!("verified");
+    call.record(&json!({"kind":"staffing"}), result)
+}
+
+// A retried request can read its own committed card, never start a second
+// proposal or read an answer that arrived after the first call.
+pub(in crate::store::work::personal) fn replay(
+    db: &Connection,
+    t: &Value,
+    req: &Value,
+) -> Result<Value> {
+    current(db, t)?;
+    let (args,id,state,kind)=db.query_row("SELECT c.args,c.id,q.state,q.kind FROM chat_calls c
+        JOIN chat_requests q ON q.call_id=c.id AND q.session=c.session AND q.body->>'call_turn'=c.turn
+        WHERE q.id=? AND c.turn=? AND c.session=? AND c.tool=? AND q.body->>'operation_id'=?",
+        params![t["resume_card"]["request"].as_str(),t["resume_id"].as_str(),t["session"].as_str(),req["tool"].as_str(),t["operation_id"].as_str()],
+        |r|Ok((stored_json(r.get(0)?)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?
+        .ok_or_else(||Error::Conflict("personal_turn_inactive".into()))?;
+    if req["args"] != args {
+        return conflict("personal_turn_inactive");
+    }
+    let mut result = t["resume_card"].clone();
+    if !matches!(state.as_str(), "item_pending" | "item_deferred") {
+        result["state"] = json!(state);
+    }
+    result["replay"] = json!(true);
+    result["operation_id"] = t["operation_id"].clone();
+    result["root_question_id"] = t["root_question_id"].clone();
+    result["tool"] = req["tool"].clone();
+    result["call_id"] = json!(id);
+    result["source"] = json!({"kind":kind});
+    Ok(result)
+}

@@ -782,6 +782,7 @@ pub(in crate::store::work) fn tool_with_capacity(
     {
         return conflict("personal_turn_inactive");
     }
+    items::staffing::authorize(db, &turn, req)?;
     if turn["loop_stop_reason"].is_string() && turn["model"]["origin"] != "secretary" {
         return conflict("lookup_no_progress_loop");
     }
@@ -805,7 +806,11 @@ pub(in crate::store::work) fn tool_with_capacity(
         tool,
         id: mint_random_hex(16)?,
     };
-    let mut result = if tool == "chat_lookup" && req["native_grant"].is_object() {
+    let mut result = if turn["staffing_resume"].is_object()
+        && (tool == "chat_follow" || tool == "chat_lookup" && args["view"] == "staffing")
+    {
+        items::staffing::read(&call)?
+    } else if tool == "chat_lookup" && req["native_grant"].is_object() {
         native::read_once(&call, &req["native_grant"], &req["platform"])?
     } else {
         call.run(&req["platform"], capacity)?
