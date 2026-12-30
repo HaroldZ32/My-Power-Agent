@@ -258,13 +258,13 @@ mpa_project director '{"action":"inbox","project":"demo","after":0,"after_entry"
 mpa_project director '{"action":"decide","project":"demo","seq":2,"approve":true}'
 ```
 
-总经理使用单独的空闲 Agent。先查询当前任期 `epoch`，任免时必须匹配。新任默认提议授予所选项目的日常调度权。指定期限时使用 Unix 毫秒。下面的示例使用一天有效期，任期从 0 开始。
+总经理使用单独的空闲 Agent。先查询当前任期 `epoch`，任免时必须匹配。秘书新任命默认提议全组织协调。管理接口用 `scope` 明确覆盖现有和后续项目，也可改用 `projects` 限定到指定项目实例。指定期限时使用 Unix 毫秒。下面的示例使用一天有效期，任期从 0 开始。
 
 ```bash
 mpa_agent spawn --id 73 --name manager
 mpa_project director '{"action":"manager"}'
 until_ms=$(( ($(date +%s) + 86400) * 1000 ))
-mpa_project director "{\"action\":\"appoint\",\"agent\":\"73\",\"epoch\":0,\"projects\":[\"demo\"],\"expires_ms\":$until_ms,\"level\":1,\"watch\":true}"
+mpa_project director "{\"action\":\"appoint\",\"agent\":\"73\",\"epoch\":0,\"scope\":\"organization\",\"expires_ms\":$until_ms,\"level\":1,\"watch\":true}"
 mpa_project director '{"action":"coordination.list"}'
 mpa_project director '{"action":"dismiss","epoch":1}'
 ```

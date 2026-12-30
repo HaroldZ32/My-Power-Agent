@@ -171,7 +171,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_assignment",
-                "Propose a decision for the local user (O25, O26, O31, O48). For action=appoint the general manager must be free of project seats. To hire a new candidate first use chat_staffing(mode=hire, standalone=true, count=1) and wait for the approved receipt. For appointing or renewing the general manager use person, project names in projects, optional days or inclusive local until YYYY-MM-DD when the user sets a term, level 0 (observe), 1 (advise), 2 (daily project dispatch, default for new appointments), 3 (specified cross-project issues only). Preserve existing levels and terms when renewing. Dismiss only the general manager. For a project leader (action=leader) specify project and person, plus optional transfers ([{order, owner}]) to reassign open non-SUBMITTED child subtasks owned by the incoming leader in the same handover transaction (SUBMITTED subtasks go to user review and never self-review; also supports resident project leader handover). For ongoing staffing recommendations under an active general manager (O48), use action=staffing_delegate (with project, idle candidate pool in people and optional roles, no hiring authority), action=staffing_delegate_stop (with project and optional delegation_id), or action=shortage_decline (with project and optional need_id). For runtime changes (action=runtime) specify project and either people or role and optional exclude; only set requested model, effort, harness, base profile or new_profile name and preserve all unspecified settings. Return the review to the human.",
+                "Propose a decision for the local user (O25, O26, O31, O48). For action=appoint the general manager must be free of project seats. To hire a new candidate first use chat_staffing(mode=hire, standalone=true, count=1) and wait for the approved receipt. The general manager coordinates across the organization, even before any project exists. Use person without a project list for a new appointment. Never infer a restriction from the current project. Renewals preserve scope by default. Use optional days or inclusive local until YYYY-MM-DD when the user sets a term, level 0 (observe), 1 (advise), 2 (daily project dispatch, default for new appointments), 3 (specified cross-project issues only). Preserve existing levels and terms when renewing. Dismiss only the general manager. For a project leader (action=leader) specify project and person, plus optional transfers ([{order, owner}]) to reassign open non-SUBMITTED child subtasks owned by the incoming leader in the same handover transaction (SUBMITTED subtasks go to user review and never self-review; also supports resident project leader handover). For ongoing staffing recommendations under an active general manager (O48), use action=staffing_delegate (with project, idle candidate pool in people and optional roles, no hiring authority), action=staffing_delegate_stop (with project and optional delegation_id), or action=shortage_decline (with project and optional need_id). For runtime changes (action=runtime) specify project and either people or role and optional exclude; only set requested model, effort, harness, base profile or new_profile name and preserve all unspecified settings. Return the review to the human.",
                 &["action"],
                 json!({
                     "action":{
@@ -188,10 +188,11 @@ pub fn personal_chat_tools(
                     },
                     "person":{"type":"string"},
                     "project":{"type":"string"},
-                    "projects":{"type":"array","items":{"type":"string"}},
+                    "scope":{"type":"string","enum":["organization"],"description":"All current and future projects. Default for new appointments. On renewal set only for an explicit organization-wide mandate. Omit projects."},
+                    "projects":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Only for an explicit restriction to these project instances or a level 3 delegation. Omit scope."},
                     "days":{"type":"integer","minimum":1},
                     "until":{"type":"string"},
-                    "level":{"type":"integer","minimum":0,"maximum":3,"description":"0 observes, 1 advises, 2 manages project scheduling and task allocation within the appointed team, 3 delegates specified cross-project issues."},
+                    "level":{"type":"integer","minimum":0,"maximum":3,"description":"0 observes, 1 advises, 2 coordinates scheduling across authorized projects and assigns work to existing members, 3 delegates specified cross-project issues."},
                     "contact":{"type":"boolean"},
                     "watch":{"type":"boolean"},
                     "delegation":{"type":"object","properties":{"relation":{"type":"string"},"provider":{"type":"string"},"category":{"type":"string"}},"required":["relation","provider","category"],"additionalProperties":false},
@@ -1465,9 +1466,9 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         actor: ActorScope::User0,
         entrypoints: &["POST /api/v1/director action=appoint|dismiss", "chat_assignment action=appoint|dismiss"],
         object: "director_manager",
-        queryable_fields: &["agent", "identity", "epoch", "projects", "until_ms", "level", "delegation"],
-        parameters: &["action", "person", "projects", "days", "until", "level", "contact", "watch", "delegation"],
-        constraints: "pins manager epoch and project instance UIDs; expired/revoked term invalidates old decisions",
+        queryable_fields: &["agent", "identity", "epoch", "scope", "projects", "until_ms", "level", "delegation"],
+        parameters: &["action", "person", "scope", "projects", "days", "until", "level", "contact", "watch", "delegation"],
+        constraints: "organization-wide or explicitly restricted appointment. Operations pin manager epoch and project instance UIDs",
         permission: "local user governance approval",
         preview_fn: "plans::assignment::preview(appoint | dismiss)",
         execute_fn: "director::replace_appointment",

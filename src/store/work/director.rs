@@ -38,9 +38,29 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
           label TEXT NOT NULL, UNIQUE(project,label));")
 }
 
-pub(super) fn appointment(db: &Connection) -> Result<Value> {
+// Keep the reviewed office independent of the changing project directory.
+// Only the effective policy gets a live map, so all existing instance checks
+// (including checks against a turn's saved references) remain mandatory.
+pub(super) fn appointment_terms(db: &Connection) -> Result<Value> {
     Ok(db.query_row("SELECT epoch,agent,policy FROM director_manager WHERE slot=1",[],|r|
         Ok(json!({"epoch":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<String>>(1)?,"policy":authority::active_policy(stored_json(r.get(2)?)?)})))?)
+}
+
+fn organization_projects(db: &Connection) -> Result<Value> {
+    Ok(db.query_row(
+        "SELECT json_group_object(i.project,i.uid) FROM project_instances i
+         JOIN projects p ON p.name=i.project WHERE p.status IN ('active','paused')",
+        [],
+        |row| stored_json(row.get(0)?),
+    )?)
+}
+
+pub(super) fn appointment(db: &Connection) -> Result<Value> {
+    let mut office = appointment_terms(db)?;
+    if office["policy"]["scope"] == "organization" {
+        office["policy"]["projects"] = organization_projects(db)?;
+    }
+    Ok(office)
 }
 
 pub(super) fn check_scope(db: &Connection, policy: &Value, project: &ProjectRecord) -> Result<()> {
@@ -457,23 +477,35 @@ impl Store {
             }
             let level = authority::proposed_level(req, m, agent)
                 .map_err(|reason| Error::Request(reason.into()))?;
-            let mut projects = json!({});
-            for item in req["projects"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| Error::Request("projects_required".into()))?
-            {
-                let p = Self::query_project(tx, item.as_str().unwrap_or(""))?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                projects[&p.name] = json!(knowledge::uid(tx, &p.name)?);
+            policy = json!({"level":level,"watch":flag(req,"watch")?});
+            if !req["scope"].is_null() {
+                if req["scope"] != "organization"
+                    || !req["projects"].is_null()
+                    || !req["project"].is_null()
+                    || level == 3
+                {
+                    return invalid("invalid_manager_scope");
+                }
+                policy["scope"] = json!("organization");
+            } else {
+                let mut projects = json!({});
+                for item in req["projects"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .ok_or_else(|| Error::Request("projects_required".into()))?
+                {
+                    let p = Self::query_project(tx, item.as_str().unwrap_or(""))?
+                        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                    projects[&p.name] = json!(knowledge::uid(tx, &p.name)?);
+                }
+                policy["projects"] = projects;
             }
-            policy = json!({"level":level,"projects":projects,"watch":flag(req,"watch")?});
             if let Some(expiry) = authority::proposed_expiry(req, m, agent, now_ms())
                 .map_err(|reason| Error::Request(reason.into()))?
             {
                 policy["expires_ms"] = json!(expiry);
             }
-            if level != 3 && req.get("delegation").is_some() {
+            if level != 3 && !req["delegation"].is_null() {
                 return invalid("unexpected_delegation");
             }
             if flag(req, "contact")? {
@@ -487,6 +519,9 @@ impl Store {
             }
             id = Some(agent);
             if level == 3 {
+                if req["delegation"].is_null() {
+                    return invalid("explicit_delegation_required");
+                }
                 let grant = &req["delegation"];
                 let provider = field(grant, "provider")?;
                 let scope = field(&policy["projects"], provider)?;

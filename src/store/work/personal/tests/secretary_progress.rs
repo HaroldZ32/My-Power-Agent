@@ -220,8 +220,13 @@ fn business_deadline_count_and_version_rows_survive_selector_normalization() {
 }
 
 fn appointment_store() -> Store {
-    let mut s = store();
+    let mut s = manager_candidate();
     team(&mut s, "delta");
+    s
+}
+
+fn manager_candidate() -> Store {
+    let mut s = store();
     s.execute_control(ControlCommand::SpawnAgent {
         id: "8921".into(),
         name: "Alex".into(),

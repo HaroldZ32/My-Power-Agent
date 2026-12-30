@@ -21,25 +21,34 @@ fn name(action: &Value) -> &'static str {
 }
 
 fn policy(policy: &Value, lines: &mut Vec<String>) {
-    let Some(projects) = policy["projects"].as_object() else {
+    let scope = if policy["scope"] == "organization" {
+        tr(
+            "Organization · all current and future projects",
+            "全组织 · 所有现有及后续接入的项目",
+        )
+        .to_owned()
+    } else if let Some(projects) = policy["projects"].as_object() {
+        let names = projects
+            .keys()
+            .map(|s| view::visible(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{} {names}", tr("Limited to", "仅限"))
+    } else {
         return;
     };
-    let scope = projects
-        .keys()
-        .map(|s| view::visible(s))
-        .collect::<Vec<_>>()
-        .join(", ");
     let level = match policy["level"].as_u64() {
         Some(0) => tr("observe only", "仅观察"),
         Some(1) => tr("advise", "建议"),
         Some(2) => tr(
             "schedule and assign work to current members",
-            "项目内排期并给现有成员派单",
+            "统筹排期并给现有成员派单",
         ),
         _ => tr("limited issue delegation", "限定议题委托"),
     };
+    lines.push(format!("  {scope}"));
     lines.push(format!(
-        "  {scope} · L{} {level} · {}",
+        "  L{} {level} · {}",
         policy["level"],
         policy["expires_ms"]
             .as_i64()
@@ -99,7 +108,11 @@ fn seat(v: &Value, account: &Value) -> String {
 pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     let t = &e["target"];
     let act = text(&e["action"]);
-    lines.push(format!("{}  {}", name(&e["action"]), label(&t["project"])));
+    if matches!(act, "appoint" | "dismiss") {
+        lines.push(name(&e["action"]).into());
+    } else {
+        lines.push(format!("{}  {}", name(&e["action"]), label(&t["project"])));
+    }
     if act == "staffing_delegate" {
         let d = &e["delegation"];
         lines.push(format!(
@@ -371,7 +384,20 @@ pub(super) fn receipt(v: &Value) -> String {
             label(&v["need_id"])
         );
     }
-    let mut result = format!("{action} {} #{}", label(&v["project"]), label(&v["agent"]));
+    let mut result = if v["action"] == "appoint" {
+        let scope = if v["scope"] == "organization" {
+            tr("Organization", "全组织")
+        } else {
+            tr("Selected projects", "限定项目")
+        };
+        format!(
+            "{action} #{} · {scope} · v{}",
+            label(&v["agent"]),
+            v["epoch"]
+        )
+    } else {
+        format!("{action} {} #{}", label(&v["project"]), label(&v["agent"]))
+    };
     if v["transferred_subtasks"].as_u64().unwrap_or(0) > 0 {
         result.push_str(&format!(
             " · {} {}",
@@ -387,4 +413,24 @@ pub(super) fn receipt(v: &Value) -> String {
         ));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manager_review_shows_future_projects_before_approval() {
+        let mut lines = Vec::new();
+        policy(
+            &serde_json::json!({"scope":"organization","level":2}),
+            &mut lines,
+        );
+        assert!(lines[0].contains(tr("future projects", "后续接入")));
+        let result = receipt(
+            &serde_json::json!({"action":"appoint","scope":"organization","epoch":2,"agent":"8921"}),
+        );
+        assert!(result.contains(tr("Organization", "全组织")));
+        assert!(result.contains("#8921"));
+    }
 }

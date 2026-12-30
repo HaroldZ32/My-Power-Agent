@@ -164,12 +164,7 @@ pub(super) fn snapshot(db: &Connection, m: &Value) -> Result<Value> {
 // Called only for an explicit operator read or an owner decision. This list
 // is never used to broaden an appointed manager's scope or contact policy.
 pub(super) fn owner(db: &Connection, m: &Value) -> Result<Value> {
-    let mut projects = json!({});
-    for p in Store::query_all_projects(db)? {
-        if p.status != "aborted" {
-            projects[&p.name] = json!(knowledge::uid(db, &p.name)?);
-        }
-    }
+    let projects = director::organization_projects(db)?;
     let mut page = collect(db, m, &projects)?;
     let manager = m["agent"].is_string() && director::authority::in_term(&m["policy"], now_ms());
     if !manager {

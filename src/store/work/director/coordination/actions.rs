@@ -59,7 +59,14 @@ pub(super) fn observation(
     };
     let m = manager_scope.unwrap_or(&Value::Null);
     let candidate = &row["options"]["move"]["candidate"];
-    let mut state = json!({"manager":manager,"epoch":m["epoch"],"authority":digest(m),
+    // The live organization directory changes independently of the mandate.
+    // Each affected instance is checked below and pinned in boards.
+    let authority = if m["policy"]["scope"] == "organization" {
+        digest(&appointment_terms(db)?)
+    } else {
+        digest(m)
+    };
+    let mut state = json!({"manager":manager,"epoch":m["epoch"],"authority":authority,
         "available":ready,"boards":{},"leaders":{},"people":{},"mandates":{},"candidate":candidate});
     let mut relevant = BTreeSet::from([field(row, "agent")?.to_owned()]);
     if let Some(owner) = candidate["owner"].as_str() {

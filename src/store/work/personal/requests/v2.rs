@@ -13,8 +13,11 @@ use action::{Create, Entry, Review, Route, WriteLimits};
 pub(in crate::store::work::personal) use manager::manager_review;
 
 pub(in crate::store::work::personal) fn snapshot(db: &Connection, turn: &Value) -> Result<Value> {
+    snapshot_with_office(db, turn, &director::appointment(db)?)
+}
+
+fn snapshot_with_office(db: &Connection, turn: &Value, office: &Value) -> Result<Value> {
     let mut refs = Vec::new();
-    let office = director::appointment(db)?;
     let mut names=db.prepare("SELECT i.project,i.uid FROM project_instances i JOIN projects p ON p.name=i.project WHERE p.status='active' ORDER BY i.project")?;
     for pair in names.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (project, uid) = pair?;

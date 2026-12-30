@@ -7,7 +7,7 @@ mod runtime;
 pub(super) fn roster(db: &Connection, board: Option<&Board>) -> Result<Vec<Value>> {
     let mut people = Vec::new();
     let secret = secretary_id(db)?;
-    let manager = director::appointment(db)?;
+    let manager = director::appointment_terms(db)?;
     let mut stmt =
         db.prepare("SELECT agent,identity,display_name FROM contact_directory ORDER BY agent")?;
     let mut rows = stmt.query([])?;
@@ -167,7 +167,7 @@ pub(super) fn select_for_turn(
 fn manager(call: &Call<'_>) -> Result<Preview> {
     let db = call.db;
     let a = call.args;
-    let old = director::appointment(db)?;
+    let old = director::appointment_terms(db)?;
     let mut req = json!({"action":a["action"],"epoch":old["epoch"]});
     let directory = roster(db, None)?;
     let current = directory.iter().find(|p| p["id"] == old["agent"]);
@@ -192,6 +192,7 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             &[
                 "action",
                 "person",
+                "scope",
                 "projects",
                 "days",
                 "until",
@@ -210,7 +211,8 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
         let policy = &old["policy"];
         let renewal =
             old["agent"] == person["id"] && director::authority::in_term(policy, now_ms());
-        match (a.get("days"), a.get("until")) {
+        let optional = |key: &str| a.get(key).filter(|v| !v.is_null());
+        match (optional("days"), optional("until")) {
             (Some(n), None) => {
                 let days = integer(Some(n), 1, i64::MAX, "invalid_expiry")?;
                 let expiry = days
@@ -229,34 +231,38 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             _ => return invalid("ambiguous_expiry"),
         }
         req["agent"] = person["id"].clone();
-        if let Some(projects) = a.get("projects") {
-            if projects.as_array().is_none_or(Vec::is_empty) {
-                return invalid("projects_required");
+        if let Some(scope) = optional("scope") {
+            if optional("projects").is_some() {
+                return invalid("invalid_manager_scope");
             }
+            req["scope"] = scope.clone();
+        } else if let Some(projects) = optional("projects") {
             req["projects"] = projects.clone();
-        } else if renewal {
+        } else if old["agent"] != person["id"] || policy["scope"] == "organization" {
+            // Only a reviewed new appointment defaults to organization-wide.
+            // Even an expired restricted term cannot expand by omission.
+            req["scope"] = json!("organization");
+        } else {
             let Some(projects) = policy["projects"].as_object() else {
                 return invalid("projects_required");
             };
             for (project, instance) in projects {
-                if *instance != knowledge::uid(db, project)? {
-                    return conflict("stale_project_instance");
-                }
+                let uid = instance
+                    .as_str()
+                    .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
+                Store::require_current_project(db, project, uid)?;
             }
             req["projects"] = json!(projects.keys().collect::<Vec<_>>());
-        } else {
-            return Ok(Preview::Unavailable("projects_required"));
         }
-        for k in ["level", "watch", "contact", "delegation"] {
-            if let Some(value) = a.get(k).or_else(|| policy.get(k).filter(|_| renewal)) {
+        for k in ["level", "watch", "contact"] {
+            let inherit = renewal && !(k == "contact" && req["level"] == 0);
+            if let Some(value) = optional(k).or_else(|| policy.get(k).filter(|_| inherit)) {
                 req[k] = value.clone()
             }
         }
-        if req["level"] != 3 && a.get("delegation").is_some() {
-            return invalid("unexpected_delegation");
-        }
-        if req["level"] == 3 && a.get("delegation").is_none() {
-            return invalid("explicit_delegation_required");
+        // A relation mandate is only valid for an explicitly reviewed L3 term.
+        if let Some(grant) = optional("delegation") {
+            req["delegation"] = grant.clone();
         }
         person
     };
@@ -1328,6 +1334,13 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         "created_profiles": entries(&e["create"]).len(),
         "after_run": entries(&e["seats"]).iter().filter(|s| s["after_run"].is_string()).count(),
     });
+    if act == "appoint" {
+        outcome.value["scope"] = json!(if e["policy"]["scope"] == "organization" {
+            "organization"
+        } else {
+            "projects"
+        });
+    }
     register(tx, id, "assignment", &outcome.value)?;
     Ok(outcome)
 }

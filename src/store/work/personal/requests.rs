@@ -1714,6 +1714,7 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
             "action",
             "person",
             "project",
+            "scope",
             "projects",
             "days",
             "until",

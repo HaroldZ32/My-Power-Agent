@@ -1236,6 +1236,7 @@ impl Call<'_> {
                     })),
                     "observed": describe_observation(rt),
                 });
+                manager_brief(a, &mut row);
                 if let Some(uid) = a["instance"].as_str() {
                     row["groups"] = json!(groups
                         .get(&(id.to_owned(), uid.to_owned()))
@@ -3341,7 +3342,13 @@ fn versions_fingerprint(
 
 fn delegations_fingerprint(db: &Connection, uid: &str, board_ver: u64) -> Result<String> {
     let now = now_ms();
-    let mgr = director::appointment(db)?;
+    let mut mgr = director::appointment(db)?;
+    // Include only this delegation's effective instance in a dynamic scope.
+    if mgr["policy"]["scope"] == "organization" {
+        if let Some(projects) = mgr["policy"]["projects"].as_object_mut() {
+            projects.retain(|_, instance| *instance == uid);
+        }
+    }
     let mgr_live = mgr["agent"].is_string() && director::authority::in_term(&mgr["policy"], now);
     let svc_ver: i64 = db.query_row(
         "SELECT version FROM secretary_service WHERE slot=1",
@@ -3747,6 +3754,14 @@ fn personal_chat_observation(
     }))
 }
 
+fn manager_brief(appt: &Value, out: &mut Value) {
+    if appt["mode"] == "service" && appt["role"] == "manager" {
+        for key in ["scope", "level", "expires_ms", "epoch"] {
+            out[key] = appt[key].clone();
+        }
+    }
+}
+
 fn format_appointment_brief(
     id: &str,
     appt: &Value,
@@ -3766,6 +3781,7 @@ fn format_appointment_brief(
         "observed": describe_observation(rt),
         "pending_change": appt["pending_change"] == true,
     });
+    manager_brief(appt, &mut out);
     if appt["pending_runtime"].is_object() {
         out["pending_runtime"] = json!({
             "harness": appt["pending_runtime"]["harness"],

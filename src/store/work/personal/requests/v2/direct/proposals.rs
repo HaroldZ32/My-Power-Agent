@@ -42,7 +42,12 @@ fn preview(db: &Connection, turn: &Value, tool: &str, a: &Value) -> Result<Value
             {
                 return invalid("invalid_meeting_options");
             }
-            if !scope.board.seats.keys().all(|id| scope.visible_member(id)) {
+            if !scope
+                .board
+                .seats
+                .keys()
+                .all(|id| visible_member(&scope.target, id))
+            {
                 return conflict("appointment_changed");
             }
             let mut input = json!({"action":"meeting.open","expected_instance":uid,"version":scope.board.version,
@@ -58,7 +63,7 @@ fn preview(db: &Connection, turn: &Value, tool: &str, a: &Value) -> Result<Value
             models::check_fields(a, &["action", "project_ref", "conflict_ref", "item"])?;
             let key = field(a, "conflict_ref")?;
             let mut row = scope
-                .conflicts(db, uid)?
+                .rows(db, uid, "coordination")?
                 .into_iter()
                 .find(|row| row["conflict_ref"] == key)
                 .ok_or_else(|| Error::Conflict("coordination_changed".into()))?;
