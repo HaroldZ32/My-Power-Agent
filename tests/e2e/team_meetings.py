@@ -12,9 +12,25 @@ import tempfile
 import threading
 import time
 
+from harness_profiles import Model
 from roadmap_lab import Lab, nonce
 
 LEAD, MEMBER, MANAGER = "8771", "8772", "8780"
+
+
+class InterruptedAttendance(Exception):
+    """The disposable daemon was killed before this one response."""
+
+
+class MeetingProvider(Model):
+    def do_POST(self):
+        try:
+            super().do_POST()
+        except InterruptedAttendance:
+            # No reply exists after the deliberately lost attendance call.
+            # All other errors, including socket errors, remain observable.
+            self.close_connection = True
+            self.server.dropped_attendance.set()
 
 
 def data(lab, sql, *params):
@@ -55,6 +71,8 @@ def fixture(lab, stack, people, workflow, manager):
     for key, person in names:
         api = lab.account(stack, key, person, "pi")
         api.workflow = workflow
+        api.dropped_attendance = threading.Event()
+        api.RequestHandlerClass = MeetingProvider
     process = stack.enter_context(lab.serve())
     lab.new_project("a")
     for key, person in names:
@@ -117,6 +135,8 @@ def exercise(case, has_manager, short):
                     if current == 2 and api.owner == MEMBER and stage == "ready" and not interrupted.is_set():
                         interrupted.set()
                         assert unblock.wait(50), "test restart did not happen"
+                        assert process.returncode is not None and process.returncode < 0
+                        raise InterruptedAttendance
                 if stage == "ready":
                     assert not m["opinions"] and not m.get("draft")
                     return dict(action="ready")
@@ -170,6 +190,7 @@ def exercise(case, has_manager, short):
             process.kill()
             process.wait(15)
             unblock.set()
+            assert lab.apis["seat1"].dropped_attendance.wait(5)
             stack.enter_context(lab.serve())
             ref = lab.board()["instance"]
             entry, = lab.work(action="meeting.list", expected_instance=ref)["items"]
@@ -211,6 +232,8 @@ def exercise(case, has_manager, short):
         repeated = data(lab, """SELECT cell,stage FROM meeting_runs WHERE receipt->>'state'='recorded'
             GROUP BY cell,stage HAVING count(*)>1""")
         assert not repeated, repeated
+        dropped = [a.owner for a in lab.apis.values() if a.dropped_attendance.is_set()]
+        assert dropped == ([MEMBER] if case == "V14" else []), dropped
         first = [r for r in turns if r[1] == 1]
         cycle = (first[-1][3] - first[0][2]) / 1000
         longest = max(end - start for stage, _, start, end in first if stage == "opinion") / 1000
@@ -220,7 +243,7 @@ def exercise(case, has_manager, short):
             assert lab.apis["coordinator"].posts == 0
         print(case, json.dumps(dict(elapsed_seconds=round(time.monotonic()-start, 3), manager=has_manager,
               first_round_seconds=cycle, longest_opinion_seconds=longest, meeting_attempts=len(turns),
-              rounds=rounds, user_invites=0, user_decisions=0, real_pi=True)), flush=True)
+              rounds=rounds, dropped_attendance=len(dropped), user_invites=0, user_decisions=0, real_pi=True)), flush=True)
         assert count(lab, "SELECT count(*) FROM order_dispatch") == 1
         assert count(lab, "SELECT count(*) FROM chat_requests") == 0
         return dict(user_actions=actions, model_requests=sum(api.posts for api in lab.apis.values()),
