@@ -945,7 +945,7 @@ pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "id"])?;
     expire(db)?;
     let mut request = get(db, field(req, "id")?)?;
-    if seat_decision::formatted(&request) {
+    if seat_decision::formatted(&request) || request["staffing_people"].is_array() {
         seat_decision::visible(&mut request);
     }
     if request["dispatch_protocol"] == 2 || request["effect"]["dispatch_item"].is_object() {
@@ -1237,42 +1237,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                             .and_then(|a| a[0].as_u64())
                             .map(|n| n as usize)
                         {
-                            if let Some(target_offset) = request["paged_nav"]
-                                .as_array()
-                                .and_then(|nav| nav.get(picked_idx.saturating_sub(1)))
-                                .and_then(Value::as_u64)
-                                .map(|n| n as usize)
+                            if let Some((target_offset, mut next_details)) =
+                                choice_page(&call, &request, picked_idx, key)?
                             {
-                                let all_choices: Vec<String> = request["paged_all_choices"]
-                                    .as_array()
-                                    .ok_or_else(|| Error::Request("invalid_choice".into()))?
-                                    .iter()
-                                    .filter_map(|v| v.as_str().map(str::to_owned))
-                                    .collect();
-                                let all_objects = request["paged_all_objects"].as_array().cloned();
-                                let all_choice_opts =
-                                    request["paged_all_choice_options"].as_array().cloned();
-                                let base_q = request["base_question"]
-                                    .as_str()
-                                    .or_else(|| request["question"].as_str())
-                                    .unwrap_or_default();
-                                let allow_text = request["allow_text"] == true;
-                                let mut next_details = build_paged_question(
-                                    base_q,
-                                    all_choices,
-                                    all_objects,
-                                    target_offset,
-                                    allow_text,
-                                )?;
-                                if let Some(full_opts) = all_choice_opts {
-                                    attach_paged_choice_options(
-                                        &mut next_details,
-                                        full_opts,
-                                        target_offset,
-                                        call.session(),
-                                        key,
-                                    )?;
-                                }
                                 for carry in [
                                     "requester",
                                     "name",
@@ -1290,6 +1257,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "remaining",
                                     "missing",
                                     "seat_name",
+                                    "staffing_people",
                                     "repreview_card",
                                     "local_choices",
                                     "root_question_id",
@@ -1413,6 +1381,13 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                             .and_then(Value::as_u64)
                         {
                             if let Some(opt) = opts.get(idx.saturating_sub(1) as usize) {
+                                if item
+                                    && request["tool"] == "chat_staffing"
+                                    && opt["effort"].is_string()
+                                    && !seat_decision::formatted(&request)
+                                {
+                                    reply["prior_input"]["effort"] = opt["effort"].clone();
+                                }
                                 reply["selected_option"] = opt.clone();
                             }
                         }
@@ -2340,12 +2315,130 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
     Ok(())
 }
 
+// Moving between models and effort uses the same atomic page transition as
+// a long list. Only a concrete choice enqueues a continuation.
+fn choice_page(
+    call: &Call<'_>,
+    request: &Value,
+    picked: usize,
+    key: &str,
+) -> Result<Option<(usize, Value)>> {
+    let Some(index) = picked.checked_sub(1) else {
+        return invalid("invalid_choice");
+    };
+    let row = &request["choice_options"][index];
+    if call.tool == "chat_staffing" {
+        if let Some(levels) = row["effort_options"].as_array() {
+            let question = format!(
+                "Choose effort · 选择推理强度 · {} · {} · {}",
+                field(row, "selection")?,
+                field(row, "harness")?,
+                field(row, "account")?
+            );
+            let labels = levels
+                .iter()
+                .map(|o| {
+                    let level = o["effort"]
+                        .as_str()
+                        .or_else(|| o["native_level"].as_str())
+                        .unwrap_or("Host default · 宿主默认");
+                    format!("{level} · {}", o["selection"].as_str().unwrap_or_default())
+                })
+                .collect::<Vec<_>>();
+            let page = json!({"question":question, "choices":labels, "choice_options":levels,
+                "effort_parent":request["id"]});
+            return page_at(call, &page, 0, key).map(Some);
+        }
+        if let Some(id) = row["back_to_models"].as_str() {
+            let original = get(call.db, id)?;
+            if original["call_id"] != request["call_id"]
+                || original["turn"] != request["turn"]
+                || original["session"] != request["session"]
+                || original["state"] != "superseded"
+            {
+                return conflict("choice_conflict");
+            }
+            let offset = original["paged_offset"].as_u64().unwrap_or(0) as usize;
+            return page_at(call, &original, offset, key).map(Some);
+        }
+    }
+    request["paged_nav"][index]
+        .as_u64()
+        .map(|n| page_at(call, request, n as usize, key))
+        .transpose()
+}
+
+fn page_at(call: &Call<'_>, request: &Value, offset: usize, key: &str) -> Result<(usize, Value)> {
+    let labels = request
+        .get("paged_all_choices")
+        .unwrap_or(&request["choices"])
+        .as_array()
+        .ok_or_else(|| Error::Request("invalid_choice".into()))?
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let base = request["base_question"]
+        .as_str()
+        .or_else(|| request["question"].as_str())
+        .unwrap_or_default();
+    // Keep one slot for returning to the model list on every effort page.
+    let parent = request["effort_parent"].as_str();
+    let mut q = build_question_page(
+        base,
+        labels,
+        request["paged_all_objects"].as_array().cloned(),
+        offset,
+        request["allow_text"] == true,
+        if parent.is_some() { 7 } else { 8 },
+    )?;
+    q["allow_text"] = json!(request["allow_text"] == true);
+    if let Some(opts) = request
+        .get("paged_all_choice_options")
+        .unwrap_or(&request["choice_options"])
+        .as_array()
+    {
+        attach_paged_choice_options(&mut q, opts.clone(), offset, call.session(), key)?;
+    }
+    if let Some(id) = parent {
+        q["effort_parent"] = json!(id);
+        let options = q["choice_options"].as_array_mut().unwrap();
+        let index = options.len();
+        options.push(json!({"back_to_models":id}));
+        q["choices"]
+            .as_array_mut()
+            .unwrap()
+            .insert(index, json!("‹ Back to models · 返回型号列表"));
+        if let Some(nav) = q["paged_nav"].as_array_mut() {
+            nav.insert(index, Value::Null);
+        }
+    }
+    Ok((offset, q))
+}
+
 pub(super) fn build_paged_question(
     base_question: &str,
     all_choices: Vec<String>,
     all_objects: Option<Vec<Value>>,
     offset: usize,
     allow_text_when_paged: bool,
+) -> Result<Value> {
+    build_question_page(
+        base_question,
+        all_choices,
+        all_objects,
+        offset,
+        allow_text_when_paged,
+        8,
+    )
+}
+
+fn build_question_page(
+    base_question: &str,
+    all_choices: Vec<String>,
+    all_objects: Option<Vec<Value>>,
+    offset: usize,
+    allow_text_when_paged: bool,
+    limit: usize,
 ) -> Result<Value> {
     if all_choices.is_empty() {
         return invalid("narrow_the_selection");
@@ -2356,7 +2449,7 @@ pub(super) fn build_paged_question(
         }
     }
     let total = all_choices.len();
-    if total <= 8 && offset == 0 {
+    if total <= limit && offset == 0 {
         let mut q = json!({
             "question": base_question,
             "choices": all_choices,
@@ -2372,7 +2465,7 @@ pub(super) fn build_paged_question(
         return invalid("invalid_choice");
     }
     let has_prev = offset > 0;
-    let cap_if_last = 8 - usize::from(has_prev);
+    let cap_if_last = limit - usize::from(has_prev);
     let remaining = total - offset;
     let (item_count, has_next) = if remaining <= cap_if_last {
         (remaining, false)
@@ -2383,10 +2476,10 @@ pub(super) fn build_paged_question(
     let mut page_choices: Vec<String> = all_choices[offset..end].to_vec();
     let mut nav_targets: Vec<Value> = vec![Value::Null; item_count];
     if has_prev {
-        let prev_offset = if offset <= 7 {
+        let prev_offset = if offset < limit {
             0
         } else {
-            offset.saturating_sub(6)
+            offset.saturating_sub(limit - 2)
         };
         page_choices.push(format!(
             "Previous page · 上一页 ({}–{offset} / {total})",
@@ -2397,7 +2490,11 @@ pub(super) fn build_paged_question(
     if has_next {
         let next_offset = end;
         let next_rem = total - next_offset;
-        let next_span = if next_rem <= 7 { next_rem } else { 6 };
+        let next_span = if next_rem < limit {
+            next_rem
+        } else {
+            limit - 2
+        };
         let next_end = (next_offset + next_span).min(total);
         page_choices.push(format!(
             "Next page · 下一页 ({}–{next_end} / {total})",
@@ -2460,7 +2557,7 @@ pub(super) fn attach_paged_choice_options(
         &sha256_hex(&json!([session, turn_id, nonce, offset, canonical]).to_string())[..12]
     );
     q["choice_options"] = Value::Array(page_opts);
-    if all_choice_options.len() > 8 || offset > 0 {
+    if q["paged_all_choices"].is_array() {
         q["paged_all_choice_options"] = Value::Array(all_choice_options);
     }
     q["list_version"] = json!(lv);

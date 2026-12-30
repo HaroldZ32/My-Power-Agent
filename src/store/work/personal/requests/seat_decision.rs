@@ -78,6 +78,18 @@ pub(super) fn visible(card: &mut Value) {
         ] {
             obj.remove(key);
         }
+        for person in obj
+            .get_mut("staffing_people")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(row) = person.as_object_mut() {
+                row.retain(|key, _| {
+                    matches!(key.as_str(), "name" | "role" | "position" | "create")
+                });
+            }
+        }
         if obj.get("format").is_some_and(|f| f == FORMAT) {
             obj.remove("paged_nav");
             obj.remove("choice_options");

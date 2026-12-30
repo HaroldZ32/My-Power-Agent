@@ -34,12 +34,12 @@ fn draft(db: &Connection, t: &Value) -> Result<Option<Value>> {
     let Some(op) = t["operation_id"].as_str() else {
         return Ok(None);
     };
-    Ok(db.query_row("SELECT draft_ref,draft_revision,phase,seats,instance,coalesce(selections->'pins','{}') FROM staffing_drafts
+    Ok(db.query_row("SELECT draft_ref,draft_revision,phase,seats,instance,coalesce(selections->'pins','{}'),op_kind,selections->>'project' FROM staffing_drafts
         WHERE identity=? AND session=? AND parent_turn=? AND operation_id=? AND audience='human:0'
           AND (?5 IS NULL OR draft_ref=?5)
         ORDER BY draft_revision DESC LIMIT 1",params![t["to"]["identity"].as_str(),t["session"].as_str(),t["parent_turn"].as_str(),op,t["draft_ref"].as_str()],
         |r| Ok(json!({"draft_ref":r.get::<_,String>(0)?,"draft_revision":r.get::<_,i64>(1)?,
-            "phase":r.get::<_,String>(2)?,"seats":seats(&r.get::<_,String>(3)?,stored_json(r.get(5)?)?)?,"instance":r.get::<_,String>(4)?}))).optional()?)
+            "phase":r.get::<_,String>(2)?,"seats":seats(&r.get::<_,String>(3)?,stored_json(r.get(5)?)?)?,"instance":r.get::<_,String>(4)?,"op_kind":r.get::<_,String>(6)?,"project":r.get::<_,Option<String>>(7)?}))).optional()?)
 }
 
 fn available(db: &Connection, t: &Value, d: &Value) -> Result<bool> {
@@ -251,28 +251,36 @@ fn resume(db: &Connection, t: &Value, control_id: &str) -> Result<String> {
         return conflict("activity_changed");
     }
     let uid = field(&d, "instance")?;
-    let live = requests::v2::snapshot(db, &turn)?;
-    if !turn["project_refs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|saved| {
-            saved["project_ref"] == uid
-                && live.as_array().into_iter().flatten().any(|candidate| {
-                    [
-                        "project",
-                        "project_ref",
-                        "manager_version",
-                        "manager_epoch",
-                        "leader",
-                        "appointment",
-                    ]
-                    .iter()
-                    .all(|k| candidate[*k] == saved[*k])
-                })
-        })
-    {
-        return conflict("outside_appointment");
+    let local = match d["project"].as_str() {
+        Some(project) if requests::items::staffing::batch_operation(field(&d, "op_kind")?) => {
+            requests::items::staffing::batch_instance(db, &turn, project, uid)?
+        }
+        _ => false,
+    };
+    if !local {
+        let live = requests::v2::snapshot(db, &turn)?;
+        if !turn["project_refs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|saved| {
+                saved["project_ref"] == uid
+                    && live.as_array().into_iter().flatten().any(|candidate| {
+                        [
+                            "project",
+                            "project_ref",
+                            "manager_version",
+                            "manager_epoch",
+                            "leader",
+                            "appointment",
+                        ]
+                        .iter()
+                        .all(|k| candidate[*k] == saved[*k])
+                    })
+            })
+        {
+            return conflict("outside_appointment");
+        }
     }
     let round = t["round"].as_i64().unwrap_or(0);
     let now = now_ms();

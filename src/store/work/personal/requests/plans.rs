@@ -840,7 +840,11 @@ fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result
                 question["allow_text"] = json!(false);
             }
             question["input"] = call.args.clone();
-            let topic = effective_plan_topic(call);
+            let topic = if call.tool == "chat_staffing" && question["office_options"][0]["field"] == "project" {
+                None
+            } else {
+                effective_plan_topic(call)
+            };
             let mut resource = json!({"kind":"plan_details"});
             if let Some((ref p, ref u)) = topic {
                 resource["topic_project"] = json!(p);

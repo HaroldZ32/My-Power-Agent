@@ -116,11 +116,12 @@ pub(super) fn scope(db: &Connection, t: &Value, answer: &mut Value) -> Result<Va
     // A generic clarification owns its answer, not the original staffing
     // constraints. Re-read the last resolved business input (which includes
     // choices applied by the store), even for receipts from older writers.
-    let (q,prior,visible_question) = db.query_row(
+    let (q,prior,visible_question,decision,kind) = db.query_row(
         "SELECT q.body,c.result,coalesce(leaf.body->>'conversation_clarification'=1
-            AND leaf.body->>'$.resource.kind'='clarification' AND leaf.body->>'local_choices' IS NOT 1,0)
+            AND leaf.body->>'$.resource.kind'='clarification' AND leaf.body->>'local_choices' IS NOT 1,0),q.decision,m.op_kind
          FROM chat_requests q JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session
            AND c.turn=q.body->>'call_turn' AND c.tool='chat_staffing'
+         JOIN dispatch_call_items m ON m.operation_id=q.body->>'operation_id' AND m.question_id=?5
          JOIN chat_requests leaf ON leaf.id=?6 AND q.seq<=leaf.seq
          WHERE q.turn=?1 AND q.identity=?2 AND q.session=?3 AND q.body->>'$.requester.identity'=?2
            AND q.body->>'operation_id'=?4 AND q.body->>'root_question_id'=?5
@@ -131,7 +132,7 @@ pub(super) fn scope(db: &Connection, t: &Value, answer: &mut Value) -> Result<Va
          ORDER BY q.seq DESC LIMIT 1",
         params![t["parent_turn"].as_str(),t["to"]["identity"].as_str(),t["session"].as_str(),
              t["operation_id"].as_str(),t["root_question_id"].as_str(),t["resume_decision_id"].as_str()],
-        |r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?,r.get::<_,bool>(2)?)))?;
+        |r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?,r.get::<_,bool>(2)?,stored_json(r.get(3)?)?,r.get::<_,String>(4)?)))?;
     if answer["tool"] == "chat_question" {
         for key in ["prior_input", "selected_option", "list_version", "change"] {
             if let Some(v) = prior.get(key) {
@@ -146,20 +147,33 @@ pub(super) fn scope(db: &Connection, t: &Value, answer: &mut Value) -> Result<Va
         answer["prior_input"] = q["input"].clone();
     }
     let input = &answer["prior_input"];
-    let project = q["resource"]["topic_project"]
-        .as_str()
-        .or_else(|| q["effect"]["target"]["project"].as_str())
-        .or_else(|| input["project"].as_str());
-    let uid = q["resource"]["topic_instance"]
-        .as_str()
-        .or_else(|| q["effect"]["target"]["instance"].as_str())
-        .or_else(|| {
-            t["project_refs"]
-                .as_array()?
-                .iter()
-                .find(|r| r["project"].as_str() == project)?["project_ref"]
+    let selected = plans::choices::selected(&q, &decision)?.filter(|o| o["field"] == "project");
+    let (project, instance) = if let Some(option) = selected {
+        if option["value"] != input["project"] {
+            return conflict("choice_conflict");
+        }
+        (
+            Some(field(option, "value")?),
+            Some(field(option, "instance")?),
+        )
+    } else {
+        (
+            q["resource"]["topic_project"]
                 .as_str()
-        });
+                .or_else(|| q["effect"]["target"]["project"].as_str())
+                .or_else(|| input["project"].as_str()),
+            q["resource"]["topic_instance"]
+                .as_str()
+                .or_else(|| q["effect"]["target"]["instance"].as_str()),
+        )
+    };
+    let uid = instance.or_else(|| {
+        t["project_refs"]
+            .as_array()?
+            .iter()
+            .find(|r| r["project"].as_str() == project)?["project_ref"]
+            .as_str()
+    });
     let mut out =
         if let Some(reference) = t["draft_ref"].as_str().or_else(|| q["draft_ref"].as_str()) {
             page(db, t, reference, 0)?
@@ -173,6 +187,7 @@ pub(super) fn scope(db: &Connection, t: &Value, answer: &mut Value) -> Result<Va
                 .collect();
             json!({"seats":rows})
         };
+    out["batch"] = json!(batch_operation(&kind));
     out["project"] = json!(project);
     out["project_ref"] = json!(uid);
     out["standalone"] = json!(input["standalone"] == true);
@@ -205,16 +220,59 @@ pub(in crate::store::work::personal) fn authorize(
     current_project(db, t)
 }
 
+pub(in crate::store::work::personal) fn batch_operation(kind: &str) -> bool {
+    matches!(
+        kind,
+        "chat_staffing:hire"
+            | "chat_staffing:transfer"
+            | "chat_staffing:fill"
+            | "chat_staffing:mixed"
+    )
+}
+
+// A local batch can be revised under the same sealed operation without
+// creating a dispatch grant. A captured appointment must still be live.
+pub(in crate::store::work::personal) fn batch_instance(
+    db: &Connection,
+    t: &Value,
+    project: &str,
+    uid: &str,
+) -> Result<bool> {
+    if t["model"]["origin"] != "secretary"
+        || !t["project_refs"].as_array().is_some_and(|refs| {
+            !refs
+                .iter()
+                .any(|r| r["project"] == project || r["project_ref"] == uid)
+        })
+    {
+        return Ok(false);
+    }
+    lookup::project_ref(db, project, uid)?;
+    if !db
+        .prepare("SELECT 1 FROM projects WHERE name=? AND status='active'")?
+        .exists([project])?
+    {
+        return conflict("stale_project_instance");
+    }
+    Ok(true)
+}
+
 pub(in crate::store::work::personal) fn current_project(db: &Connection, t: &Value) -> Result<()> {
     let scope = &t["staffing_resume"];
-    if scope["project"].is_string() {
-        v2::check_choice(
-            db,
-            t,
-            &json!({"project":scope["project"],"instance":scope["project_ref"]}),
-        )?;
+    let Some(project) = scope["project"].as_str() else {
+        return Ok(());
+    };
+    let Some(uid) = scope["project_ref"].as_str() else {
+        return conflict("stale_project_instance");
+    };
+    if scope["batch"] == true && batch_instance(db, t, project, uid)? {
+        return Ok(());
     }
-    Ok(())
+    v2::check_choice(
+        db,
+        t,
+        &json!({"project":project,"instance":scope["project_ref"]}),
+    )
 }
 
 pub(in crate::store::work::personal) fn read(call: &Call<'_>) -> Result<Value> {
@@ -253,7 +311,19 @@ pub(in crate::store::work::personal) fn replay(
         params![t["resume_card"]["request"].as_str(),t["resume_id"].as_str(),t["session"].as_str(),req["tool"].as_str(),t["operation_id"].as_str()],
         |r|Ok((stored_json(r.get(0)?)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?
         .ok_or_else(||Error::Conflict("personal_turn_inactive".into()))?;
-    if req["args"] != args {
+    // The original proposal filled an omitted effort from this exact
+    // candidate. Apply the same normalization to a retry of that call.
+    let mut sent = req["args"].clone();
+    let selected = &t.get("staffing_answer").unwrap_or(&t["continuation"])["selected_option"];
+    if req["tool"] == "chat_staffing"
+        && sent["effort"].is_null()
+        && selected["effort"].is_string()
+        && selected["candidate_ref"].is_string()
+        && selected["candidate_ref"] == sent["candidate_ref"]
+    {
+        sent["effort"] = selected["effort"].clone();
+    }
+    if sent != args {
         return conflict("personal_turn_inactive");
     }
     let mut result = t["resume_card"].clone();

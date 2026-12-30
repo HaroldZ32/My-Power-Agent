@@ -305,8 +305,8 @@ fn model_reply(s: &mut Store, step: &Value) -> Value {
     let mut answer = batch["reservation"].clone();
     answer["action"] = json!("personal.platform.step");
     answer["platform"] = env();
-    let models = (0..10)
-        .map(|i| json!({"selection":format!("fixture/live{i}")}))
+    let models = (0..10).chain([7])
+        .map(|i| json!({"selection":format!("fixture/live{i}"),"effort":{"kind":"parameter","levels":["low","high"]}}))
         .collect::<Vec<_>>();
     answer["platform"]["discovery"] = json!({"entries":[{"harness":target["harness"],"source_ref":target["source_ref"],
         "target_ref":target["target_ref"],"alias":target["alias"],"response":{"scope":"complete","models":models}}]});
@@ -338,13 +338,30 @@ fn platform_seats_model_page_binds_current_seat_and_new_profile() {
     let second = requests::get(&s.db, field(&flip, "next_id").unwrap()).unwrap();
     assert_ne!(second["list_version"], first["list_version"]);
     assert!(flip["next_request"].get("choice_options").is_none());
-    let a = s.secretary(&choice(&second, 1)).unwrap().value;
+    let next = s.secretary(&choice(&second, 1)).unwrap().value;
+    let effort = &next["next_request"];
+    assert_eq!(effort["seat_ref"], q["seat_ref"]);
+    assert_eq!(effort["staffing_people"][0]["role"], "member");
+    assert_ne!(effort["list_version"], second["list_version"]);
+    let back = s.secretary(&choice(effort, 4)).unwrap().value;
+    let again = &back["next_request"];
+    assert_eq!(again["choices"], second["choices"]);
+    assert_eq!(again["paged_offset"], 7);
+    assert_ne!(again["list_version"], second["list_version"]);
+    assert!(s.secretary(&choice(effort, 3)).is_err());
+    let next = s.secretary(&choice(again, 1)).unwrap().value;
+    let a = s
+        .secretary(&choice(&next["next_request"], 3))
+        .unwrap()
+        .value;
     let step = acquire(&mut s, &a);
     let answer = model_reply(&mut s, &step);
     let plan = advance(&mut s, &answer);
     let expected = &second["choice_options"][0]["selection"];
     assert_eq!(plan["effect"]["people"][0]["runtime"]["model"], *expected);
     assert_eq!(plan["effect"]["create_profiles"][0]["model"], *expected);
+    assert_eq!(plan["effect"]["create_profiles"][0]["effort"], "high");
+    assert_eq!(plan["effect"]["people"][0]["runtime"]["effort"], "high");
     let view = s
         .secretary(&json!({"action":"personal.request","id":plan["id"]}))
         .unwrap()

@@ -5,6 +5,25 @@
 //! or auto-executing unconfirmed plans.
 use super::*;
 
+// The request owns the full tree. Only the current rows belong in turn context.
+fn option_order(opts: &[Value]) -> Value {
+    let rows = opts
+        .iter()
+        .filter(|o| !o["back_to_models"].is_string())
+        .map(|o| {
+            let Some(row) = o.as_object().filter(|r| r.contains_key("effort_options")) else {
+                return o.clone();
+            };
+            Value::Object(
+                row.iter()
+                    .filter(|(k, _)| *k != "effort_options")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        });
+    Value::Array(rows.collect())
+}
+
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "chat_open_matters")? {
         return Ok(());
@@ -509,7 +528,7 @@ pub(super) fn record_proposal_outcome(
             body["question"] = question["question"].clone();
             let local_only = tool == "chat_import" || question["local_choices"] == true;
             if let Some(opts) = question["choice_options"].as_array() {
-                body["option_order"] = Value::Array(opts.clone());
+                body["option_order"] = option_order(opts);
             } else if let Some(choices) = question["choices"].as_array() {
                 let ordered: Vec<Value> = choices
                     .iter()
@@ -1035,8 +1054,8 @@ pub(super) fn format_for_model(db: &Connection, m: &Value) -> Value {
     if !m["selected"].is_null() {
         item["selected"] = m["selected"].clone();
     }
-    if m["option_order"].as_array().is_some_and(|a| !a.is_empty()) {
-        item["option_order"] = m["option_order"].clone();
+    if let Some(opts) = m["option_order"].as_array().filter(|a| !a.is_empty()) {
+        item["option_order"] = option_order(opts);
         item["list_version"] = m["list_version"].clone();
     }
     if !m["effect_summary"].is_null() {
@@ -1553,7 +1572,7 @@ pub(super) fn record_page_flip(
         |r| r.get::<_, String>(0),
     )?)?;
     if let Some(opts) = next_details["choice_options"].as_array() {
-        body["option_order"] = Value::Array(opts.clone());
+        body["option_order"] = option_order(opts);
     } else if let Some(choices) = next_details["choices"].as_array() {
         let local_only =
             next_details["tool"] == "chat_import" || next_details["local_choices"] == true;

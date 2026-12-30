@@ -253,9 +253,15 @@ pub(super) fn build(
                     Preview::Clarify(q) => (
                         "model",
                         "select_model",
-                        q.get("paged_all_choice_options")
-                            .unwrap_or(&q["choice_options"])
-                            .clone(),
+                        json!(entries(
+                            q.get("paged_all_choice_options")
+                                .unwrap_or(&q["choice_options"])
+                        )
+                        .iter()
+                        .flat_map(|row| row["effort_options"]
+                            .as_array()
+                            .map_or_else(|| std::slice::from_ref(row), Vec::as_slice))
+                        .collect::<Vec<_>>()),
                     ),
                     Preview::Unavailable(reason) => ("runtime", *reason, json!([])),
                     _ => return Ok(stop),
@@ -295,6 +301,11 @@ pub(super) fn build(
             q["format"] = json!(FORMAT);
             q["seat_ref"] = missing[0]["seat_ref"].clone();
             q["seat_name"] = missing[0]["name"].clone();
+            q["staffing_people"] = json!(people
+                .iter()
+                .filter(|p| p["seat_ref"] == missing[0]["seat_ref"])
+                .map(picker_person)
+                .collect::<Vec<_>>());
             q["field"] = missing[0]["field"].clone();
             q["remaining"] = json!(missing.len() - 1);
             q["allow_text"] = json!(false);

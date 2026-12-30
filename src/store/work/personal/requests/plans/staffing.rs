@@ -5,6 +5,7 @@ use super::super::lookup::models_view::{
     normalize_reason, platform_sources, source_incomplete, source_still_available, EffortCheck,
 };
 use super::*;
+mod picker;
 pub(in crate::store::work::personal) mod seats;
 use crate::orchestrator::{environment, HarnessKind};
 
@@ -201,7 +202,13 @@ impl Profiles<'_> {
                 alias(self.env, p).unwrap_or_default(),
                 p["harness"].as_str().unwrap_or_default(),
                 p["model"].as_str().unwrap_or("default"),
-                p["effort"].as_str().unwrap_or("default effort"),
+                p["effort"].as_str().unwrap_or(
+                    if p["harness"] == "agy" && p["model"].is_string() {
+                        "Native model ID · 按完整型号运行"
+                    } else {
+                        "default effort"
+                    }
+                ),
             ));
             options.push(choices::staffing_profile(p));
         }
@@ -760,6 +767,11 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
     Ok(Ok(target))
 }
 
+fn picker_person(p: &Value) -> Value {
+    json!({"name":p["name"],"role":p["role"],"position":p["position"],"create":p["create"],
+        "reference":p["reference"],"generated":p["generated"],"identity":p["identity"]})
+}
+
 fn proposed(
     db: &Connection,
     input: &Input,
@@ -847,6 +859,7 @@ struct DiscoveredOption {
     display_name: Option<String>,
     selection: String,
     current: bool,
+    cap: Value,
 }
 
 struct DiscoveryScan {
@@ -867,8 +880,7 @@ impl DiscoveryScan {
             }));
         }
         clarify_model_choices(
-            call.session(),
-            call.key(),
+            call,
             &self.options,
             input.model.as_deref(),
             input.effort.as_deref(),
@@ -967,6 +979,7 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
                 display_name: m["display_name"].as_str().map(str::to_owned),
                 selection: selection.to_owned(),
                 current: m["current"] == true,
+                cap: m["effort"].clone(),
             };
             raw_options.push(raw_opt.clone());
             let effort_cap = m["effort"].clone();
@@ -993,8 +1006,7 @@ fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<Discovery
 }
 
 fn clarify_model_choices(
-    session: &str,
-    turn_id: &str,
+    call: &Call<'_>,
     options: &[DiscoveredOption],
     mentioned_model: Option<&str>,
     requested_effort: Option<&str>,
@@ -1026,27 +1038,24 @@ fn clarify_model_choices(
     let mut seen_labels = BTreeSet::new();
     for (not_mentioned, _, _, o) in ranked {
         let mentioned = !not_mentioned;
-        let mut label = format!("{} · {} · {}", o.selection, o.harness, o.account);
-        if let Some(eff) = requested_effort {
-            label.push_str(&format!(" · {eff}"));
+        let (mut label, mut row) = picker::row(call, options, o, requested_effort, mentioned);
+        if !seen_labels.insert(
+            json!([
+                o.harness,
+                o.provider,
+                o.account,
+                o.source_ref,
+                row["selection"]
+            ])
+            .to_string(),
+        ) {
+            continue;
         }
         if mentioned {
             label.push_str("（上次提及）");
         }
-        if !seen_labels.insert(people::fold(&label)) {
-            continue;
-        }
-        let ordinal = choices.len() + 1;
-        all_choice_options.push(json!({
-            "ordinal": ordinal,
-            "candidate_ref": o.candidate_ref,
-            "harness": o.harness,
-            "account": o.account,
-            "selection": o.selection,
-            "display_name": o.display_name,
-            "effort": requested_effort,
-            "mentioned": mentioned,
-        }));
+        row["ordinal"] = json!(choices.len() + 1);
+        all_choice_options.push(row);
         choices.push(label);
     }
     if choices.is_empty() {
@@ -1059,7 +1068,13 @@ fn clarify_model_choices(
     };
     let mut q = super::super::build_paged_question(question, choices, None, 0, true)?;
     q["allow_text"] = json!(true);
-    super::super::attach_paged_choice_options(&mut q, all_choice_options, 0, session, turn_id)?;
+    super::super::attach_paged_choice_options(
+        &mut q,
+        all_choice_options,
+        0,
+        call.session(),
+        call.key(),
+    )?;
     Ok(Preview::Clarify(q))
 }
 
@@ -1293,6 +1308,25 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             input.project = Some(imp_proj.to_owned());
         }
     }
+    if call.turn["dispatch_protocol"] == 2
+        && call.tool == "chat_staffing"
+        && !input.standalone
+        && input.project.is_none()
+        && prior.is_null()
+    {
+        let mut stmt = db.prepare("SELECT i.project,i.uid FROM project_instances i JOIN projects p ON p.name=i.project WHERE p.status='active' ORDER BY i.project")?;
+        let targets = stmt
+            .query_map([], |r| {
+                Ok(json!({"project":r.get::<_,String>(0)?,"instance":r.get::<_,String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if targets.len() > 1
+            || (!targets.is_empty()
+                && (input.mode != "hire" || input.leader.is_some() || input.group.is_some()))
+        {
+            return choices::project(&targets);
+        }
+    }
     if input.choice_list_version.is_some() && input.candidate_ref.is_none() && !input.choose_model {
         return invalid("candidate_ref_required_for_choice_list_version");
     }
@@ -1358,7 +1392,17 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         "availability":r["availability"],"observation":r["review"],"appointments":entries(&r["appointments"]).len(),"queued":r["queued"]})
         })
         .collect::<Vec<_>>();
-    people.extend(proposed(db, &input, prior, &available, n - existing.len())?);
+    // Reuse only the identities proposed on this operation's answered card.
+    // proposed() rechecks availability and collisions on each pass.
+    let pinned = &call.turn["staffing_people"];
+    let previous;
+    let hires = if pinned.is_array() && prior.is_null() {
+        previous = json!({"effect":{"people":pinned}});
+        &previous
+    } else {
+        prior
+    };
+    people.extend(proposed(db, &input, hires, &available, n - existing.len())?);
     if target.is_object() && target["leader"].is_null() {
         let leader = if input.leader.as_deref() == Some("first_hire") {
             let Some(hire) = people.iter().find(|p| p["create"] == true) else {
@@ -1371,6 +1415,32 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         target["leader"] = leader["id"].clone();
         target["appoint"] = json!({"name":leader["name"],"id":leader["id"]})
     }
+
+    for (index, person) in people.iter_mut().enumerate() {
+        let role = if target["leader"] == person["id"] {
+            "leader"
+        } else {
+            "member"
+        };
+        person["role"] = json!(if target.is_null() { "person" } else { role });
+        // Position is display text. Only the reviewed seat and a separate
+        // director appointment can establish the respective authorities.
+        person["position"] = json!(input
+            .positions
+            .get(index)
+            .or(input.position.as_ref())
+            .map_or(role, String::as_str));
+    }
+    let roster: Vec<_> = people.iter().map(picker_person).collect();
+    if pinned.as_array().is_some_and(|rows| rows != &roster) {
+        return Ok(Preview::Unavailable("staffing_roster_changed"));
+    }
+    let picker = |mut preview: Preview| {
+        if let Preview::Clarify(q) = &mut preview {
+            q["staffing_people"] = json!(roster);
+        }
+        preview
+    };
 
     let scene = if target["snapshot"] == true {
         "snapshot"
@@ -1448,43 +1518,40 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         }
         let scan = scan_discovery(call.session(), env, &input)?;
         if input.choose_model {
-            return scan.ask(call, &input);
+            return scan.ask(call, &input).map(picker);
         }
         if stale_list {
             if scan.options.is_empty() {
                 return Ok(Preview::Unavailable("stale_model_choice"));
             }
             return clarify_model_choices(
-                call.session(),
-                call.key(),
+                call,
                 &scan.options,
                 input.model.as_deref(),
                 input.effort.as_deref(),
                 true,
-            );
+            )
+            .map(picker);
         }
         let want_ref = input.candidate_ref.as_deref().unwrap_or_default();
+        let selected = &call
+            .turn
+            .get("staffing_answer")
+            .unwrap_or(&call.turn["continuation"])["selected_option"];
         let chosen = scan.options.iter().find(|o| {
             o.candidate_ref == want_ref
-                || (input.effort.is_none()
-                    && candidate_ref(
-                        call.session(),
-                        &o.harness,
-                        &o.source_ref,
-                        &o.selection,
-                        None,
-                    ) == want_ref)
+                && (selected["candidate_ref"] != want_ref || picker::matches_login(o, selected))
         });
         let Some(opt) = chosen else {
             if !scan.options.is_empty() {
                 return clarify_model_choices(
-                    call.session(),
-                    call.key(),
+                    call,
                     &scan.options,
                     input.model.as_deref(),
                     input.effort.as_deref(),
                     true,
-                );
+                )
+                .map(picker);
             }
             return Ok(Preview::Unavailable(
                 scan.first_reason.unwrap_or("stale_model_choice"),
@@ -1511,7 +1578,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         discovered_runtime = Some(rt);
     }
 
-    for (index, person) in people.iter_mut().enumerate() {
+    for person in &mut people {
         let role = if target["leader"] == person["id"] {
             "leader"
         } else {
@@ -1550,7 +1617,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     }
                     let scan = scan_discovery(call.session(), env, &input)?;
                     let Some(q) = input.model.as_deref() else {
-                        return scan.ask(call, &input);
+                        return scan.ask(call, &input).map(picker);
                     };
                     if scan.any_incomplete {
                         return Ok(Preview::Unavailable(
@@ -1610,13 +1677,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         let opts: Vec<DiscoveredOption> =
                             matched.into_iter().map(|(_, o)| o.clone()).collect();
                         return clarify_model_choices(
-                            call.session(),
-                            call.key(),
+                            call,
                             &opts,
                             Some(q),
                             input.effort.as_deref(),
                             false,
-                        );
+                        )
+                        .map(picker);
                     }
                     let opt = matched[0].1;
                     let rt = match plan_new_profile(
@@ -1634,17 +1701,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     discovered_runtime = Some(rt.clone());
                     rt
                 }
-                Err(choice) => return Ok(choice),
+                Err(choice) => return Ok(picker(choice)),
             }
         };
-        person["role"] = json!(if target.is_null() { "person" } else { role });
-        // Position is display text. Only the reviewed seat and a separate
-        // director appointment can establish the respective authorities.
-        person["position"] = json!(input
-            .positions
-            .get(index)
-            .or(input.position.as_ref())
-            .map_or(role, String::as_str));
         if person["create"] == true {
             let mut chat = if target.is_null() {
                 let mut c = runtime.clone();

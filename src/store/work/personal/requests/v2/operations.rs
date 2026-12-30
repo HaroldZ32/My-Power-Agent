@@ -7,6 +7,46 @@ pub(super) fn handles(tool: &str) -> bool {
         && super::super::super::catalog::PlanTool::parse(tool).is_some()
 }
 
+// A follow-up may supply missing display details. Apply them to the
+// expected roster before the usual equality check. Identity, role and
+// order remain pinned, and explicit names/titles remain frozen.
+fn fill_staffing_details(card: &mut Value, args: &Value) {
+    let empty = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let input = &mut card["input"];
+    let names = empty(&input["names"]) && args["names"].is_array();
+    let titles = input["position"].is_null()
+        && empty(&input["positions"])
+        && (args["position"].is_string() || !empty(&args["positions"]));
+    for (key, permitted) in [
+        ("names", names),
+        ("position", titles),
+        ("positions", titles),
+    ] {
+        if permitted && args.get(key).is_some() {
+            input[key] = args[key].clone();
+        }
+    }
+    let mut hires = args["names"].as_array().into_iter().flatten();
+    for (i, person) in card["staffing_people"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if names && person["create"] == true {
+            if let Some(name) = hires.next().filter(|_| person["generated"] == true) {
+                person["name"] = name.clone();
+                person["generated"] = json!(false);
+            }
+        }
+        if titles {
+            if let Some(title) = args["positions"].get(i).or_else(|| args.get("position")) {
+                person["position"] = title.clone();
+            }
+        }
+    }
+}
+
 pub(super) fn propose(
     call: &Call<'_>,
     origin: &Value,
@@ -49,6 +89,7 @@ pub(super) fn propose(
         params![items::parent(call.turn)?,call.session(),field(&origin["to"],"identity")?,root,root,kind,item],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,stored_json(r.get(3)?)?))).optional()?;
     let bound = call.turn["operation_id"].as_str();
+    let mut roster = None;
     let operation = if let Some((op, old_kind, slot, original)) = prior {
         if bound.is_some_and(|id| id != op || (call.args.get("item").is_some() && item != slot)) {
             return conflict("resume_requires_bound_item");
@@ -73,13 +114,20 @@ pub(super) fn propose(
             && latest["receipt"]["resume_id"] == call.turn["request_id"];
         // A generic question owns its answer but does not replace the
         // authenticated tool, frozen arguments or the user's edit.
-        let latest = if answering && latest["tool"] == "chat_question" {
+        let clarified = answering && latest["tool"] == "chat_question";
+        let mut latest = if clarified {
             db.query_row(&format!("{REQUEST} WHERE turn=? AND session=? AND body->>'root_question_id'=? AND body->>'operation_id'=? AND body->>'tool'!='chat_question' ORDER BY seq DESC LIMIT 1"),
                 params![items::parent(call.turn)?,call.session(),root,op], read)
                 .optional()?.ok_or_else(||Error::Conflict("resume_requires_bound_item".into()))?
         } else {
             latest
         };
+        if answering && call.tool == "chat_staffing" {
+            if clarified && latest["staffing_people"].is_array() {
+                fill_staffing_details(&mut latest, &args);
+            }
+            roster = latest.get("staffing_people").cloned();
+        }
         let editing = edited(&latest);
         if latest["tool"] != call.tool {
             return conflict("resume_requires_bound_item");
@@ -135,15 +183,19 @@ pub(super) fn propose(
                     .as_u64()
                     .and_then(|i| i.checked_sub(1))
                     .and_then(|i| latest["choice_options"].get(i as usize))
-                    .and_then(|option| option["candidate_ref"].as_str());
-                if selected.is_none()
-                    || args["candidate_ref"].as_str() != selected
+                    .ok_or_else(|| Error::Conflict("dispatch_item_changed".into()))?;
+                if !selected["candidate_ref"].is_string()
+                    || args["candidate_ref"] != selected["candidate_ref"]
+                    || !args["effort"].is_null() && args["effort"] != selected["effort"]
                     || args
                         .get("choice_list_version")
                         .is_some_and(|v| *v != latest["list_version"])
                     || args.get("choose_model").is_some_and(|v| *v != false)
                 {
                     return conflict("dispatch_item_changed");
+                }
+                if selected["effort"].is_string() {
+                    args["effort"] = selected["effort"].clone();
                 }
             }
             // A clarification fills gaps. It cannot silently replace a supplied target.
@@ -196,6 +248,9 @@ pub(super) fn propose(
         mint_random_hex(16)?
     };
     let mut t = call.turn.clone();
+    if let Some(rows) = roster {
+        t["staffing_people"] = rows;
+    }
     t["review_operation"] = json!(operation);
     t["text"] = origin["text"].clone();
     let proposal = Call {
