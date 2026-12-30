@@ -304,7 +304,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
     if t["request_id"] != id {
         return conflict("invalid_resume");
     }
-    let (parent, answer) = if t["trigger_kind"] == "repreview" {
+    let (parent, mut answer) = if t["trigger_kind"] == "repreview" {
         platform::check_repreview(db, t)?;
         let parent = db.query_row(
             "SELECT body FROM personal_turns WHERE request_id=? AND identity=?
@@ -359,7 +359,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
         && parent["model"]["origin"] == "secretary"
         && completion::binding(db, t)?
     {
-        t["staffing_resume"] = staffing::scope(db, t, &answer)?;
+        t["staffing_resume"] = staffing::scope(db, t, &mut answer)?;
         if t["decision_id"] != t["resume_decision_id"] {
             t["staffing_answer"] = answer.clone();
         }

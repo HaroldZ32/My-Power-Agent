@@ -80,12 +80,39 @@ fn page(db: &Connection, t: &Value, reference: &str, offset: usize) -> Result<Va
     )
 }
 
-pub(super) fn scope(db: &Connection, t: &Value, answer: &Value) -> Result<Value> {
-    let q=db.query_row("SELECT body FROM chat_requests WHERE turn=? AND identity=? AND session=?
-        AND body->>'operation_id'=? AND body->>'root_question_id'=? AND body->>'tool'='chat_staffing'
-        AND seq<=(SELECT seq FROM chat_requests WHERE id=?) ORDER BY seq DESC LIMIT 1",
+pub(super) fn scope(db: &Connection, t: &Value, answer: &mut Value) -> Result<Value> {
+    // A generic clarification owns its answer, not the original staffing
+    // constraints. Re-read the last resolved business input (which includes
+    // choices applied by the store), even for receipts from older writers.
+    let (q,prior,visible_question) = db.query_row(
+        "SELECT q.body,c.result,coalesce(leaf.body->>'conversation_clarification'=1
+            AND leaf.body->>'$.resource.kind'='clarification' AND leaf.body->>'local_choices' IS NOT 1,0)
+         FROM chat_requests q JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session
+           AND c.turn=q.body->>'call_turn' AND c.tool='chat_staffing'
+         JOIN chat_requests leaf ON leaf.id=?6 AND q.seq<=leaf.seq
+         WHERE q.turn=?1 AND q.identity=?2 AND q.session=?3 AND q.body->>'$.requester.identity'=?2
+           AND q.body->>'operation_id'=?4 AND q.body->>'root_question_id'=?5
+           AND q.body->>'tool'='chat_staffing' AND q.body->>'audience'='human:0'
+           AND ((q.state='answered' AND q.decision->>'decision'='answer')
+             OR (q.state='superseded' AND q.decision->>'decision'='edit'))
+           AND c.result->>'state'='answered'
+         ORDER BY q.seq DESC LIMIT 1",
         params![t["parent_turn"].as_str(),t["to"]["identity"].as_str(),t["session"].as_str(),
-             t["operation_id"].as_str(),t["root_question_id"].as_str(),t["resume_decision_id"].as_str()],|r|stored_json(r.get(0)?))?;
+             t["operation_id"].as_str(),t["root_question_id"].as_str(),t["resume_decision_id"].as_str()],
+        |r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?,r.get::<_,bool>(2)?)))?;
+    if answer["tool"] == "chat_question" {
+        for key in ["prior_input", "selected_option", "list_version", "change"] {
+            if let Some(v) = prior.get(key) {
+                answer[key] = v.clone();
+            }
+        }
+        if !visible_question {
+            answer.as_object_mut().unwrap().remove("question");
+        }
+    }
+    if !answer["prior_input"].is_object() {
+        answer["prior_input"] = q["input"].clone();
+    }
     let input = &answer["prior_input"];
     let project = q["resource"]["topic_project"]
         .as_str()
