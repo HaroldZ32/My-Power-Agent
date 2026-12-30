@@ -85,14 +85,38 @@ def run(lab):
         git(workspace, "branch", "-m", "kept-invalid")
         git(workspace, "switch", "-qc", branch, prior)
         (workspace / "src/a").write_text("v1")
-        git(workspace, "add", "src/a")
-        git(workspace, "commit", "-qm", "inside")
+        # A sandboxed resident can edit assigned files without being able
+        # to create a local commit. The gateway needs the live claim.
+        (workspace / "src/future").write_text("excluded")
+        git(workspace, "add", "src/future")
+        sync = partial(channel, member, "mpa_git_sync")
+        live = active["attempt"]
+        for invalid_request in (
+            dict(action="push"),
+            dict(action="push", paths=["src/a"]),
+            dict(action="push", attempt=attempt, paths=["src/a"]),
+            dict(action="fetch", attempt=live, paths=["src/a"]),
+            dict(action="push", attempt=live, paths=["src/a", "src/future"]),
+            dict(action="push", attempt=live, paths=["src/a"], branch="other"),
+        ):
+            sync(**invalid_request, fail=True)
+            assert git(workspace, "rev-parse", "HEAD") == prior
+            assert git(hub, "show-ref") == refs
+        pushed = sync(action="push", attempt=live, paths=["src/a"])
         candidate = git(workspace, "rev-parse", "HEAD")
-        channel(member, "mpa_git_sync", action="push")
+        assert pushed["head_sha"] == candidate and candidate != prior
+        assert git(workspace, "diff", "--name-only", prior, candidate) == "src/a"
+        assert git(workspace, "diff", "--cached", "--name-only") == "src/future"
+        assert git(hub, "show", candidate + ":src/a") == "v1"
+        assert sync(action="push", attempt=live)["head_sha"] == candidate
         assert git(hub, "rev-parse", f"refs/heads/{branch}") == candidate
 
     with lab.serve():
         work(member, "submit", id=child, attempt=active["attempt"], commit=candidate, evidence="e")
+        (workspace / "src/a").write_text("late")
+        sync(action="push", attempt=live, paths=["src/a"], fail=True)
+        assert git(workspace, "rev-parse", "HEAD") == candidate
+        assert git(hub, "rev-parse", f"refs/heads/{branch}") == candidate
         claim = work(lead, "start", id=order)
         work(lead, "accept", id=child, note="n2")
         work(lead, "submit", id=order, attempt=claim["attempt"], evidence="e2")

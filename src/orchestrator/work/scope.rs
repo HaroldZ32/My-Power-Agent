@@ -216,11 +216,34 @@ async fn verify(
     Ok(json!(names))
 }
 
+async fn commit_selected(
+    job: &Value,
+    workspace: &Path,
+    branch: &str,
+    paths: &EffectiveScope,
+    files: &Value,
+) -> Result<String, String> {
+    if files.as_array().is_none_or(|a| {
+        a.iter()
+            .any(|f| !f.as_str().is_some_and(|s| paths.allows(s)))
+    }) {
+        return Err("outside_write_paths".into());
+    }
+    Ok(commit_work_files(
+        workspace,
+        branch,
+        job["order_id"].as_str().ok_or("invalid_order")?,
+        files,
+    )
+    .await?)
+}
+
 pub(super) async fn resident_head(
     job: &Value,
     workspace: &Path,
     hub: &Path,
     branch: &str,
+    files: Option<&Value>,
 ) -> Result<(String, String), String> {
     let paths = grants(job)?;
     if job.get("branch").is_some_and(|assigned| assigned != branch) {
@@ -235,6 +258,13 @@ pub(super) async fn resident_head(
     }
     let sha = branch_head(&repo, &assigned).await?;
     verify(job, &repo, &base, &sha, &paths).await?;
+    if let Some(files) = files {
+        // Check the existing history before touching the index and verify
+        // the exact resulting object before the publication checkpoint.
+        let committed = commit_selected(job, workspace, branch, &paths, files).await?;
+        verify(job, &repo, &base, &committed, &paths).await?;
+        return Ok((base, committed));
+    }
     Ok((base, sha))
 }
 
@@ -260,19 +290,7 @@ pub(super) async fn push(
     let reference = format!("refs/heads/{branch}");
     let repo = workspace.join(".git");
     let sha = if let Some(files) = req.get("paths") {
-        if files.as_array().is_none_or(|a| {
-            a.iter()
-                .any(|f| !f.as_str().is_some_and(|s| paths.allows(s)))
-        }) {
-            return Err("outside_write_paths".into());
-        }
-        commit_work_files(
-            workspace,
-            branch,
-            job["order_id"].as_str().ok_or("invalid_order")?,
-            files,
-        )
-        .await?
+        commit_selected(job, workspace, branch, &paths, files).await?
     } else {
         branch_head(&repo, &reference).await?
     };
