@@ -2974,7 +2974,7 @@ pub(in crate::store::work) fn perform(
         }
         return conflict("inactive_plan");
     }
-    let turn = receipt(tx, field(&r, "turn")?)?;
+    let mut turn = receipt(tx, field(&r, "turn")?)?;
     provenance::check_review(tx, &turn, &r, &r["decision"])?;
     if turn["reply_protocol"] != 1 {
         return conflict("review_required_after_upgrade");
