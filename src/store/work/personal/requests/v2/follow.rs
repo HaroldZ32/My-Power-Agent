@@ -2,7 +2,11 @@
 //! A dismissal may close only the reviewed revision of that private record.
 use super::*;
 
-pub(super) fn propose(call: &Call<'_>, origin: &Value) -> Result<ControlOutcome> {
+pub(super) fn propose(
+    tx: &Transaction<'_>,
+    call: &Call<'_>,
+    origin: &Value,
+) -> Result<ControlOutcome> {
     if !call.secretary() {
         return conflict("secretary_required");
     }
@@ -13,7 +17,7 @@ pub(super) fn propose(call: &Call<'_>, origin: &Value) -> Result<ControlOutcome>
     };
     expire(call.db)?;
     let source = source(call.db, origin)?;
-    existing::propose(call, &source, &spec, item)
+    existing::propose(tx, call, &source, &spec, item)
 }
 
 pub(super) fn preview(db: &Connection, turn: &Value, args: &Value) -> Result<Value> {

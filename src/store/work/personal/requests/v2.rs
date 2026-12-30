@@ -675,7 +675,7 @@ pub(in crate::store::work) fn tool_tx(
         return conflict("office_dispatch_not_authorized");
     }
     if dismiss {
-        return follow::propose(&call, &origin);
+        return follow::propose(tx, &call, &origin);
     }
     if office_action {
         return operations::propose(&call, &origin, &req["platform"], capacity);
@@ -686,12 +686,14 @@ pub(in crate::store::work) fn tool_tx(
     let source = source(tx, &origin)?;
     if call.tool == "chat_order" {
         let (item, op) = action::decode_order(args, entry(&t)?)?;
-        return existing::propose(&call, &source, &json!(op), item);
+        return existing::propose(tx, &call, &source, &json!(op), item);
     }
     let goal = decode_goal_for_turn(tx, &t, &source, args)?;
     let specs = match goal {
         action::Goal::Create(items) => items,
-        action::Goal::Existing(spec) => return existing::propose(&call, &source, &json!(spec), 1),
+        action::Goal::Existing(spec) => {
+            return existing::propose(tx, &call, &source, &json!(spec), 1)
+        }
     };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,'chat_goal','',?,'{\"state\":\"accepting\"}',?)",
          params![call.id,call.session(),call.key(),args.to_string(),now_ms()])?;

@@ -7,6 +7,8 @@ use super::*;
 pub enum OrderAction {
     Create {
         project_ref: String,
+        #[serde(default = "policy", skip_serializing_if = "is_policy")]
+        review: Review,
         parent: String,
         parent_version: u64,
         assignee_ref: String,
@@ -19,12 +21,16 @@ pub enum OrderAction {
     },
     Reassign {
         project_ref: String,
+        #[serde(default = "policy", skip_serializing_if = "is_policy")]
+        review: Review,
         order_id: String,
         revision: u64,
         assignee_ref: String,
     },
     Move {
         project_ref: String,
+        #[serde(default = "policy", skip_serializing_if = "is_policy")]
+        review: Review,
         order_id: String,
         revision: u64,
         board_version: u64,
@@ -32,9 +38,19 @@ pub enum OrderAction {
     },
     Priority {
         project_ref: String,
+        #[serde(default = "policy", skip_serializing_if = "is_policy")]
+        review: Review,
         board_version: u64,
         priority: u64,
     },
+}
+
+fn policy() -> Review {
+    Review::Policy
+}
+
+fn is_policy(review: &Review) -> bool {
+    *review == Review::Policy
 }
 
 pub fn decode_order(args: &Value, entry: Entry<'_>) -> Result<(i64, OrderAction)> {

@@ -1,5 +1,6 @@
 use super::*;
 mod manager_queue_checks;
+mod manager_routing;
 
 fn call(db: &Connection, tool: &str, args: Value) -> Value {
     requests::tool(

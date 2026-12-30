@@ -120,6 +120,7 @@ fn snapshot_review() {
     let mut results = Vec::new();
     if root.join("check-roots").is_file() {
         v26::root_replays(&mut db, &mut results);
+        v26::order_replays(&mut db, &mut results);
     }
     for id in ids {
         let r = requests::get(&db, &id).unwrap();
