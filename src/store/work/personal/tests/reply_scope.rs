@@ -154,7 +154,7 @@ fn member_can_complete_distinct_calls_and_decisions_in_one_turn() {
 }
 
 #[test]
-fn permission_decision_after_upgrade_is_explicit_and_revocable() {
+fn permission_after_upgrade_can_be_denied_but_cannot_resume_the_host() {
     for allow in [false, true] {
         let mut s = store();
         team(&mut s, "delta");
@@ -171,18 +171,17 @@ fn permission_decision_after_upgrade_is_explicit_and_revocable() {
         assert_eq!(recovery::tick(db, now_ms()).unwrap()["jobs"], json!([]));
         let req =
             json!({"id":waiting["request"],"revision":1,"decision":if allow{"once"}else{"deny"}});
-        let result = requests::decide(db, &req).unwrap();
-        assert_eq!(requests::decide(db, &req).unwrap()["replay"], true);
         if allow {
-            assert_eq!(result["state"], "allowed_once");
-            let continued = launch(db, "lookup").unwrap();
-            assert_eq!(continued["starts"], 2);
-            requests::revoke(db,&json!({"action":"personal.revoke","session":continued["session"],"to":continued["to"]})).unwrap();
-            assert!(current(db, &continued).is_err());
+            assert_eq!(
+                requests::decide(db, &req).unwrap_err().code(),
+                "review_required_after_upgrade"
+            );
         } else {
+            let result = requests::decide(db, &req).unwrap();
             assert_eq!(result["state"], "denied");
-            assert!(launch(db, "lookup").is_err());
+            assert_eq!(requests::decide(db, &req).unwrap()["replay"], true);
         }
+        assert!(launch(db, "lookup").is_err());
     }
 }
 
@@ -268,7 +267,7 @@ fn verified_business_receipt_survives_upgrade_without_another_invocation() {
     let run = json!({"action":"personal.perform","id":id,"resume":true});
     let done = s.secretary(&run).unwrap().value;
     assert_eq!(done["state"], "done");
-    assert_eq!(done["resume"]["status"], "queued");
+    assert!(done["resume"].is_null());
     before_upgrade(&s.db);
     recovery::recover_pending(&s.db).unwrap();
     assert_eq!(recovery::tick(&s.db, now_ms()).unwrap()["jobs"], json!([]));
@@ -279,7 +278,7 @@ fn verified_business_receipt_survives_upgrade_without_another_invocation() {
 }
 
 #[test]
-fn explicit_reply_hold_keeps_the_receipt_without_queuing_another_prompt() {
+fn legacy_approved_operation_only_returns_a_local_receipt() {
     let mut s = store();
     people::insert(&s.db, "8141", "Alex").unwrap();
     director::replace_appointment(&s.db, Some("8141"), &json!({"level":1})).unwrap();
@@ -290,7 +289,6 @@ fn explicit_reply_hold_keeps_the_receipt_without_queuing_another_prompt() {
         &json!({"action":"dismiss"}),
     );
     let id = &plan["request"];
-    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.prompt','Dismiss the manager. Do not reply.') WHERE request_id='held'",[]).unwrap();
     s.secretary(&json!({"action":"personal.decide","id":id,"revision":1,"decision":"approve"}))
         .unwrap();
     let run = json!({"action":"personal.perform","id":id,"resume":true});
@@ -303,4 +301,69 @@ fn explicit_reply_hold_keeps_the_receipt_without_queuing_another_prompt() {
         s.secretary(&run).unwrap().value["receipt_ref"],
         done["receipt_ref"]
     );
+}
+
+#[test]
+fn legacy_mailbox_only_replays_the_original_receipt_or_rejects_the_action() {
+    let mut s = store();
+    let mut req = message(&s.db, "old");
+    req["text"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(
+        s.secretary(&req).err().unwrap().code(),
+        "upgrade_required_dispatch_v2"
+    );
+    begin(&s.db, &req).unwrap();
+    let t = launch(&s.db, "old").unwrap();
+    let old = json!({"action":"personal.tool","tool":"chat_goal","request_id":"old","actor":t["to"]["id"],"attempt":t["starts"],"args":{"action":"create","project":"delta","outcome":mint_random_hex(16).unwrap()}});
+    assert_eq!(
+        s.secretary(&old).err().unwrap().code(),
+        "upgrade_required_dispatch_v2"
+    );
+    recovery::recover_pending(&s.db).unwrap();
+    assert_eq!(recovery::tick(&s.db, i64::MAX).unwrap()["jobs"], json!([]));
+    let replay = s.secretary(&req).unwrap().value;
+    assert_eq!(replay["replay"], true);
+    assert_eq!(replay["reason"], "review_required_after_upgrade");
+    req["text"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(
+        s.secretary(&req).err().unwrap().code(),
+        "request_id_conflict"
+    );
+    assert_eq!(
+        s.db.query_row("SELECT count(*) FROM dispatch_sources", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn current_reply_protocol_does_not_authorize_an_unversioned_plan_after_restart() {
+    for recovery_enabled in [false, true] {
+        let mut s = store();
+        people::insert(&s.db, "8141", "Alex").unwrap();
+        director::replace_appointment(&s.db, Some("8141"), &json!({"level":1})).unwrap();
+        let proposal = tool_request(
+            &s.db,
+            "old-plan",
+            "chat_assignment",
+            &json!({"action":"dismiss"}),
+        );
+        let id = field(&proposal, "request").unwrap();
+        let q = requests::get(&s.db, id).unwrap();
+        if recovery_enabled {
+            recovery::recover_pending(&s.db).unwrap();
+        } else {
+            recover(&s.db).unwrap();
+        }
+        let mut req = json!({"action":"personal.decide","decision":"approve","revision":q["revision"],"id":id,"review_id":q["review_id"]});
+        assert_eq!(
+            s.secretary(&req).err().unwrap().code(),
+            "review_required_after_upgrade"
+        );
+        req.as_object_mut().unwrap().remove("review_id");
+        req["decision"] = json!("deny");
+        assert_eq!(s.secretary(&req).unwrap().value["state"], "denied");
+        assert_eq!(director::appointment(&s.db).unwrap()["agent"], "8141");
+    }
 }

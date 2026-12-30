@@ -52,81 +52,19 @@ pub(crate) fn goal(context: &Value, advice: &Value) -> Result<Value, &'static st
     Ok(handoff)
 }
 
-/// A scheduler selects an existing seat and may explain timing. A child
-/// task inherits its already reviewed parent plan when details are absent.
-pub(crate) fn order(context: &Value, raw: &Value, advice: &Value) -> Result<Value, &'static str> {
-    let reply = advice.as_object().ok_or("invalid_manager_advice")?;
-    let mut input = raw.clone();
-    let action = text(&raw["action"])?;
-    let allocate = matches!(action, "create" | "reassign");
-    for (key, value) in reply {
-        match key.as_str() {
-            "note" | "schedule" => {
-                text(value)?;
-            }
-            "owner" if allocate => {
-                text(value)?;
-            }
-            "outcome" | "scope" | "acceptance" if action == "create" => {
-                text(value)?;
-            }
-            _ => return Err("invalid_manager_advice"),
-        }
-    }
-    if allocate {
-        let pinned = context["assigned_member"].as_str();
-        let selected = advice
-            .get("owner")
-            .map(text)
-            .transpose()?
-            .or(pinned)
-            .ok_or("invalid_manager_owner")?;
-        if pinned.is_some_and(|v| v != selected)
-            || !context["members"].as_array().is_some_and(|members| {
-                members
-                    .iter()
-                    .any(|member| member["role"] == "member" && member["id"] == selected)
-            })
-        {
-            return Err("invalid_manager_owner");
-        }
-        input["owner"] = json!(selected);
-    }
-    let parent = &context["selected_order"];
-    if action == "create" {
-        input["parent"] = json!(text(&parent["id"])?);
-        if let Some(outcome) = advice.get("outcome") {
-            input["outcome"] = json!(text(outcome)?);
-        }
-        for key in ["scope", "acceptance"] {
-            if input.get(key).is_none() {
-                input[key] = json!(text(&parent[key])?);
-            }
-        }
-    } else if action != "priority" {
-        input["order"] = json!(text(&parent["id"])?);
-    }
-    if action != "create" && !input["note"].is_string() {
-        if let Some(note) = advice.get("note").or_else(|| advice.get("schedule")) {
-            input["note"] = json!(text(note)?);
-        }
-    }
-    Ok(input)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn context() -> Value {
-        json!({"project":"delta","leader":"3021","user":"请查明导出失败的原因，别改文件",
+        json!({"project":"delta","leader":"3021","user":"frozen-user-reference",
             "constraints":constraints(&json!({"dispatch":"queue"}),true,false)})
     }
 
     #[test]
     fn outcome_alone_keeps_the_human_constraints_and_current_leader() {
         let ctx = context();
-        let handoff = goal(&ctx, &json!({"outcome":"导出故障调查"})).unwrap();
+        let handoff = goal(&ctx, &json!({"outcome":"scope-A"})).unwrap();
         assert_eq!(handoff["recipient"], "3021");
         assert_eq!(handoff["constraints"]["read_only"], true);
         assert_eq!(handoff["user"], ctx["user"]);
@@ -170,27 +108,5 @@ mod tests {
                 .extend(extra.as_object().unwrap().clone());
             assert!(goal(&context(), &proposal).is_err(), "{proposal}");
         }
-    }
-
-    #[test]
-    fn named_order_owner_is_not_a_suggestion() {
-        let context = json!({"assigned_member":"101","members":[
-            {"id":"100","role":"leader"},{"id":"101","role":"member"},{"id":"102","role":"member"}],
-            "selected_order":{"id":"WO-1","scope":"export","acceptance":"no regression"}});
-        let input = json!({"action":"create","project":"delta","outcome":"Verify"});
-        let task = order(&context, &input, &json!({"owner":"101"})).unwrap();
-        assert_eq!(task["parent"], "WO-1");
-        assert_eq!(task["acceptance"], "no regression");
-        assert_eq!(task["scope"], "export");
-        for owner in ["100", "102", "outside"] {
-            assert!(order(&context, &input, &json!({"owner":owner})).is_err());
-        }
-        assert!(order(&context, &input, &json!({"write_paths":["."]})).is_err());
-        let moving = json!({"action":"move","order":"WO-1","position":2});
-        assert!(order(&context, &moving, &json!({"position":1})).is_err());
-        assert_eq!(
-            order(&context, &moving, &json!({"note":"urgent"})).unwrap()["position"],
-            2
-        );
     }
 }

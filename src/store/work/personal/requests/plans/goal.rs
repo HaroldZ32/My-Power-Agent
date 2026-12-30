@@ -57,12 +57,12 @@ pub(in crate::store::work::personal::requests) fn review_order(o: &Order) -> Val
     review
 }
 
-fn create(a: &Value, dispatch: &str, readonly: bool) -> Result<Value> {
+fn create(a: &Value, dispatch: &str) -> Result<Value> {
     let paths = runs::grants(a, None)?;
-    if (readonly || a["work_kind"] == "read_only") && !paths.is_empty() {
+    if a["work_kind"] == "read_only" && !paths.is_empty() {
         return invalid("read_only_goal_has_writes");
     }
-    let kind = if readonly || a["work_kind"] == "read_only" {
+    let kind = if a["work_kind"] == "read_only" {
         "read_only"
     } else {
         "change"
@@ -161,21 +161,15 @@ fn checked_dispatch(a: &Value) -> Result<&str> {
     Ok(dispatch)
 }
 
-pub(super) fn preflight(a: &Value, _consulting: bool) -> Result<Option<Preview>> {
-    checked_dispatch(a)?;
-    let paths = runs::grants(a, None)?;
-    flag(a, "require_independent")?;
-    if a["work_kind"] == "read_only" && !paths.is_empty() {
-        return Ok(Some(Preview::Unavailable("read_only_goal_has_writes")));
-    }
-    Ok(None)
-}
-
 pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let a = call.args;
     let db = call.db;
     let op = field(a, "action")?;
     let dispatch = checked_dispatch(a)?;
+    flag(a, "require_independent")?;
+    if a["work_kind"] == "read_only" && !runs::grants(a, None)?.is_empty() {
+        return Ok(Preview::Unavailable("read_only_goal_has_writes"));
+    }
     let mut refs = call.targets()?;
     if lookup::needs_project_clarification(&refs) {
         return clarify(
@@ -229,7 +223,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     let mut input;
     let mut result;
     if op == "create" {
-        input = create(a, dispatch, intent::investigation::read_only(call.turn))?;
+        input = create(a, dispatch)?;
         b.apply(&p, "0", &input)?;
         // A disposable ID makes the preview stable. The actual
         // work order ID is allocated only in the final write transaction.
@@ -268,15 +262,6 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
                 b.apply(&p, "0", &input)?;
             }
         }
-    }
-    if op == "create"
-        && intent::investigation::read_only(call.turn)
-        && (a["work_kind"] == "change"
-            || !input["write_paths"].as_array().is_some_and(Vec::is_empty))
-    {
-        return Ok(Preview::BlockedByIntent(
-            intent::TurnDisposition::ExplicitHold,
-        ));
     }
     let goal = field(&result, "id")?.to_owned();
     let o = &b.orders[b.index(&goal)?];

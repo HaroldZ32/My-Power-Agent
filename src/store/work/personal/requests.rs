@@ -206,12 +206,8 @@ pub(super) fn revoke(db: &Connection, req: &Value) -> Result<Value> {
             |r| r.get::<_, String>(0),
         )
         .optional()?;
-    let mut stmt=db.prepare("SELECT id FROM chat_requests WHERE identity=? AND state='executing' AND body->>'$.effect.action'='consult_manager'")?;
-    let managers = stmt
-        .query_map([&identity], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     revoke_identity(db, &identity)?;
-    Ok(json!({"revoked":true,"interrupt":active,"stop_managers":managers}))
+    Ok(json!({"revoked":true,"interrupt":active}))
 }
 
 pub(super) fn expire(db: &Connection) -> Result<()> {
@@ -465,17 +461,6 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
             obj.remove("office_options");
             obj.remove("paged_all_objects");
             obj.remove("paged_all_choice_options");
-        }
-    }
-    if let Some(turns) = view["items"].as_array_mut() {
-        for turn in turns {
-            if pending.iter().any(|r| {
-                r["turn"] == turn["request_id"]
-                    && r["state"] == "executing"
-                    && r["decision"]["decision"] == "manager_advice"
-            }) {
-                turn["manager_consulting"] = json!(true);
-            }
         }
     }
     view["pending"] = json!(pending);
@@ -765,75 +750,13 @@ impl Call<'_> {
             Some(PersonalTool::Question) => self.question(),
             Some(PersonalTool::Lookup) => self.lookup(None, platform),
             Some(PersonalTool::Plan(_) | PersonalTool::Follow) => {
-                if !self.secretary()
-                    && !plans::manager::routing::direct_tool(self.turn, self.tool, self.args)
-                {
-                    return self.record(
-                        &json!({"kind":"plan_guard"}),
-                        json!({"state":"unavailable","reason":"office_dispatch_not_authorized"}),
-                    );
+                if !self.secretary() {
+                    return invalid("office_dispatch_not_authorized");
                 }
-                let mut args = self.args.clone();
-                let purpose = args.as_object_mut().unwrap().remove("after_failure");
-                let reading = self.tool == "chat_follow"
-                    && matches!(args["action"].as_str(), Some("status" | "matters"));
-                if reading && self.turn["dispatch_protocol"] == 2 {
-                    return plans::follow(self);
-                }
-                if !reading && !plans::manager::remaining::permitted(self)? {
-                    return self.record(
-                        &json!({"kind":"plan_guard"}),
-                        json!({"state":"unavailable","reason":"declined_personnel_change"}),
-                    );
-                }
-                if self.turn["continuation"]["state"] == "denied"
-                    && !self.turn["remaining_scope"].is_array()
-                    && !reading
-                    && !(self.tool == "chat_goal" && args["action"] == "create")
-                {
-                    return self.record(
-                        &json!({"kind":"plan_guard"}),
-                        json!({
-                            "state":"unavailable","reason":"only_remaining_dispatch_items"
-                        }),
-                    );
-                }
-                let previous = &self.turn["prior_failure"];
-                if !reading && (previous.is_object() || purpose.is_some()) {
-                    // The agent, not the user's phrasing, distinguishes a
-                    // question from an explicit retry or a different task.
-                    // This never substitutes for a policy or approval check.
-                    let settings = self.tool == "chat_model_config";
-                    let actionable = match purpose.as_ref().and_then(Value::as_str) {
-                        Some("retry") => {
-                            previous["tool"] == self.tool && previous["action"] == args["action"]
-                        }
-                        Some("change_settings") => settings,
-                        Some("new_request") => !settings,
-                        _ => false,
-                    };
-                    if !actionable {
-                        return self.record(&json!({"kind":"plan_guard"}), json!({
-                            "state":"blocked_by_turn_intent","blocked_by_intent":true,
-                            "reason":"clarify_current_request","prior_failure":previous,
-                            "next_steps":["Explain the failure using the receipt and read tools. Only if the current user requested action, identify its purpose with after_failure. Do not ask the user for tool parameters."]
-                        }));
-                    }
-                }
-                if purpose.as_ref().is_some_and(|v| v == "retry") {
-                    if let Some(result) = plans::delegation::prior(self, previous)? {
-                        return Ok(result);
-                    }
-                }
-                let call = Call {
-                    args: &args,
-                    id: self.id.clone(),
-                    ..*self
-                };
                 if self.tool == "chat_follow" {
-                    plans::follow(&call)
+                    plans::follow(self)
                 } else {
-                    plans::propose(&call, platform, capacity)
+                    plans::propose(self, platform, capacity)
                 }
             }
             None => invalid("tool_not_available"),
@@ -1195,9 +1118,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if !item && (turn["waiting"] != id || turn["status"] != "waiting") {
         return conflict("chat_request_not_ready");
     }
-    if turn["reply_protocol"] != 1
-        && request["kind"] == "plan"
-        && matches!(action, "approve" | "edit")
+    if (turn["reply_protocol"] != 1 || turn["reason"] == "review_required_after_upgrade")
+        && matches!(action, "approve" | "edit" | "answer" | "once" | "session")
     {
         return conflict("review_required_after_upgrade");
     }
@@ -1210,7 +1132,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
     }
-    let mut reply = match (field(&request, "kind")?, action) {
+    let reply = match (field(&request, "kind")?, action) {
         _ if expired => json!({"state":"expired"}),
         (_, "cancel") => json!({"state":"cancelled"}),
         ("permission" | "plan", "deny") => json!({"state":"denied"}),
@@ -1491,25 +1413,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         result["updated_ms"] = json!(now_ms());
         return items::enqueue(db, &request, &turn, req, &reply, result);
     }
-    let independent = if !item && reply["state"] == "denied" {
-        plans::manager::remaining::instruction(db, &request)?
-    } else {
-        None
-    };
-    let pending = if independent.is_some() {
-        vec![1]
-    } else if !item && reply["state"] == "denied" {
-        plans::delegation::decline(db, &request)?
-    } else {
-        Vec::new()
-    };
-    let resume =
-        matches!(reply["state"].as_str(), Some("answered" | "verified")) || !pending.is_empty();
-    if !pending.is_empty() {
-        reply["remaining_items"] = json!(pending);
-        reply["tool"] = request["tool"].clone();
-        reply["request"] = request["id"].clone();
-    }
+    let resume = matches!(reply["state"].as_str(), Some("answered" | "verified"));
     let state = match (action, resume) {
         ("edit", true) => "superseded",
         ("once", true) => "allowed_once",
@@ -1557,13 +1461,6 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         // A current answer or explicit read decision may resume this exact
         // question. It cannot reauthorize a prior plan or any other turn.
         body["reply_protocol"] = json!(1);
-        if let Some(remaining) = independent {
-            body["remaining_scope"] = remaining["scope"].clone();
-            body["prompt"] = remaining["instruction"].clone();
-            let raw = field(&body, "prompt")?;
-            body["turn_intent"] =
-                intent::classify_utterance(raw).to_json(raw, "local_human_composer");
-        }
         body["continuation"] = reply;
         body["decision_id"] = json!(id);
         body["round"] = json!(body["round"].as_u64().unwrap_or_default() + 1);
@@ -1605,26 +1502,31 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     Ok(result)
 }
 
-pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
-    let mut stmt = db.prepare("SELECT r.id,coalesce(t.body->>'$.reply_protocol'=1,0)
-        FROM chat_requests r LEFT JOIN personal_turns t ON t.request_id=r.turn
-        WHERE r.state='executing' AND
-        (r.decision->>'decision'='manager_advice' OR (r.body->>'$.effect.action'='consult_manager' AND
-            EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=r.id AND step='manager_dispatch')))
-        AND NOT (?1 AND coalesce(t.status='waiting' AND t.body->>'waiting'=r.id
-            AND t.body->>'$.progress.protocol'=1 AND t.body->>'$.reply_protocol'=1,0))")?;
+pub(super) fn recover(db: &Connection) -> Result<()> {
+    // Automatic v1 dispatch depended on text classification. A restart is
+    // never evidence of consent. Retain all attempts for reconciliation.
+    let mut stmt = db.prepare(
+        "SELECT id FROM chat_requests WHERE state='executing'
+        AND body->>'dispatch_protocol' IS NOT 2 AND
+        (decision->>'decision' IN ('dispatch','manager_advice') OR
+         body->>'$.effect.action' IN ('consult_manager','confirm_secretary'))",
+    )?;
     let interrupted = stmt
-        .query_map([resume], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
-        })?
+        .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, current) in interrupted {
-        let reason = if current {
-            "manager_consultation_interrupted"
-        } else {
-            "review_required_after_upgrade"
-        };
-        plans::pause(db, &json!({"id":id,"reason":reason}))?;
+    for id in interrupted {
+        let request = get(db, &id)?;
+        if plans::step(db, &id, "manager_sent")?.is_none() {
+            plans::delegation::interrupt(
+                db,
+                &request,
+                plans::delegation::Interruption::BeforeSend,
+            )?;
+        }
+        plans::pause(
+            db,
+            &json!({"id":id,"reason":"review_required_after_upgrade"}),
+        )?;
     }
     // Model processes may die between creating a decision and closing
     // the host. Recover the business question, never the old invocation.
@@ -1634,6 +1536,13 @@ pub(super) fn recover(db: &Connection, resume: bool) -> Result<()> {
     }
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
         EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred','item_pending','item_deferred'))",[])?;
+    // Older pending cards may still be dismissed. An explicit approval,
+    // edit or read grant here would start a retired model conversation.
+    // Keep the original data, frozen items and already executing steps.
+    db.execute("UPDATE personal_turns SET body=json_set(json_remove(body,'$.progress.wake'),'$.reason','review_required_after_upgrade')
+        WHERE status='waiting' AND body->>'dispatch_protocol' IS NOT 2 AND body->>'resume_id' IS NULL
+          AND EXISTS(SELECT 1 FROM chat_requests r WHERE r.turn=personal_turns.request_id
+          AND r.id=personal_turns.body->>'waiting' AND r.state IN ('pending','deferred'))",[])?;
     db.execute(
         "UPDATE chat_requests SET state='expired',receipt=NULL WHERE state IN ('native_live','native_held','native_dispatch')",
         [],
@@ -2279,15 +2188,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
                     | "superseded"
                     | "obsolete"
             )
-        ) || r["state"] == "denied"
-            && (r["effect"]["dispatch_item"].is_object()
-                || r["effect"]["personnel_changes"].is_array()
-                    && turn["remaining_scope"].as_array().is_some_and(|list| {
-                        !list.is_empty() && list.iter().all(|g| g["denied"] == r["id"])
-                    }))
-            && turn["continuation"]["remaining_items"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty()))
+        ))
         || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
         return conflict("stale_chat_decision");

@@ -4,8 +4,8 @@ use super::*;
 fn parent(db: &Connection) -> Value {
     let mut seed = message(db, "queue-parent");
     seed["text"] = json!(mint_random_hex(16).unwrap());
+    seed["dispatch_protocol"] = json!(2);
     begin(db, &seed).unwrap();
-    db.execute("UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2) WHERE request_id='queue-parent'",[]).unwrap();
     launch(db, "queue-parent").unwrap()
 }
 

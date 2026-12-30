@@ -5,6 +5,7 @@ use super::*;
 fn open(s: &Store, key: &str) -> Value {
     let mut req = message(&s.db, key);
     req["text"] = json!(mint_random_hex(16).unwrap());
+    req["dispatch_protocol"] = json!(2);
     begin_with_read_policy(&s.db, &req, true).unwrap();
     launch(&s.db, key).unwrap()
 }
@@ -55,7 +56,7 @@ fn disclosure_delivered_report_requires_one_version_bound_review() {
     let proposal = s
         .secretary(&json!({"action":"personal.tool","tool":"chat_goal",
         "request_id":turn["request_id"],"actor":turn["to"]["id"],"attempt":1,
-        "args":{"action":"rework","project":"delta","goal":order,"note":"fix-01"}}))
+        "args":{"action":"rework","project_ref":knowledge::uid(&s.db,"delta").unwrap(),"order_id":order,"revision":board(&s.db).orders[0].version,"note":"fix-01"}}))
         .unwrap()
         .value;
     let id = field(&proposal, "request").unwrap();
@@ -135,7 +136,6 @@ fn disclosure_parent_and_queued_siblings_share_the_authentication_boundary() {
     let mut s = store();
     let order = dispatch(&mut s, 1).pop().unwrap();
     let parent = open(&s, "parent-request");
-    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2) WHERE request_id='parent-request'",[]).unwrap();
     let mut ask = || {
         s.secretary(&json!({"action":"personal.tool","tool":"chat_question",
             "request_id":parent["request_id"],"actor":parent["to"]["id"],"attempt":1,
@@ -187,13 +187,8 @@ fn disclosure_v2_permission_does_not_include_legacy_queue_titles() {
     dispatch(&mut s, 1);
     let mut req = message(&s.db, "queue-only");
     req["text"] = json!(mint_random_hex(16).unwrap());
+    req["dispatch_protocol"] = json!(2);
     begin_with_read_policy(&s.db, &req, false).unwrap();
-    s.db.execute(
-        "UPDATE personal_turns SET body=json_set(body,'$.dispatch_protocol',2)
-        WHERE request_id='queue-only'",
-        [],
-    )
-    .unwrap();
     let turn = launch(&s.db, "queue-only").unwrap();
     let page = lookup(&mut s, &turn, json!({"view":"progress","project":"delta"})).unwrap();
     assert_eq!(page["state"], "waiting");
@@ -222,11 +217,6 @@ fn disclosure_frozen_plan_survives_a_later_sibling_read_before_or_after_approval
         consume(&mut s, false).unwrap();
         let report = reports(&s).pop().unwrap();
         let uid = knowledge::uid(&s.db, "delta").unwrap();
-        let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
-        s.secretary(
-            &json!({"action":"access","version":v,"project":"delta","instance":uid,"enabled":true}),
-        )
-        .unwrap();
         let mut msg = message(&s.db, "pending-review");
         msg["text"] = json!(mint_random_hex(16).unwrap());
         msg["dispatch_protocol"] = json!(2);
