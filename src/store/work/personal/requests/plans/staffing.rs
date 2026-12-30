@@ -5,6 +5,7 @@ use super::super::lookup::models_view::{
     normalize_reason, platform_sources, source_incomplete, source_still_available, EffortCheck,
 };
 use super::*;
+pub(in crate::store::work::personal) mod seats;
 use crate::orchestrator::{environment, HarnessKind};
 
 // Group long, scrollable appointment lists for review. This is only a
@@ -1205,7 +1206,7 @@ fn revalidate_executing_profiles(
     snapshot: bool,
     prior: &Value,
 ) -> Result<std::result::Result<Vec<Value>, Preview>> {
-    let prior_id = field(prior, "id")?;
+    let prior_id = prior["id"].as_str();
     let planned = entries(&prior["effect"]["create_profiles"]);
     let mut verified = Vec::new();
     let mut pending_specs = Vec::new();
@@ -1221,7 +1222,12 @@ fn revalidate_executing_profiles(
             return Ok(Err(Preview::Unavailable("model_source_unavailable")));
         }
         let step_key = format!("profile:{profile_id}");
-        if step(db, prior_id, &step_key)?.is_some() {
+        if prior_id
+            .map(|id| step(db, id, &step_key))
+            .transpose()?
+            .flatten()
+            .is_some()
+        {
             // Already committed in an earlier execution pass: verify the saved
             // revision 1 still exists and matches the reviewed specification.
             let seat =
@@ -1268,6 +1274,9 @@ fn revalidate_executing_profiles(
 
 pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Preview> {
     let db = call.db;
+    if prior["format"] == seats::FORMAT {
+        return seats::execute(call, env, prior);
+    }
     let mut input: Input = serde_json::from_value(call.args.clone())
         .map_err(|_| Error::Request("invalid_staffing_fields".into()))?;
     if let Some(id) = input.profile.as_deref() {
@@ -1508,31 +1517,15 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         } else {
             "member"
         };
-        let runtime = if executing_with_new_profiles {
-            entries(&prior["effect"]["people"])
+        let runtime = if executing_with_new_profiles || executing_with_candidate_saved {
+            let old = entries(&prior["effect"]["people"])
                 .iter()
                 .find(|old| old["id"] == person["id"])
-                .map(|old| old["runtime"].clone())
-                .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?
-        } else if executing_with_candidate_saved {
-            let old_rt = entries(&prior["effect"]["people"])
-                .iter()
-                .find(|old| old["id"] == person["id"])
-                .map(|old| &old["runtime"])
                 .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?;
-            let Some(seat) = profiles.resolve(&old_rt["binding"])? else {
-                return Ok(Preview::Unavailable("no_compatible_profile"));
-            };
-            let mut evidence = availability::Evidence::load(db, Some(&profiles.installed))?;
-            if seat.harness != old_rt["harness"].as_str().unwrap_or_default()
-                || seat.model.as_deref() != old_rt["model"].as_str()
-                || seat.effort.as_deref() != old_rt["effort"].as_str()
-                || alias(env, &json!(seat)) != old_rt["account"].as_str()
-                || evidence.error(&seat, profiles.snapshot).is_some()
-            {
-                return Ok(Preview::Unavailable("no_compatible_profile"));
+            match seats::verify(&profiles, &old["runtime"], &create_profiles)? {
+                Ok(rt) => rt,
+                Err(stop) => return Ok(stop),
             }
-            old_rt.clone()
         } else if let Some(rt) = &discovered_runtime {
             rt.clone()
         } else {
@@ -1653,13 +1646,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             .or(input.position.as_ref())
             .map_or(role, String::as_str));
         if person["create"] == true {
-            let mut chat = if executing_with_new_profiles {
-                entries(&prior["effect"]["people"])
-                    .iter()
-                    .find(|old| old["id"] == person["id"])
-                    .map(|old| old["chat"].clone())
-                    .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?
-            } else if target.is_null() {
+            let mut chat = if target.is_null() {
                 let mut c = runtime.clone();
                 c["origin"] = json!("person");
                 c

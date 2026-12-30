@@ -184,6 +184,7 @@ pub(super) fn enqueue(
         {
             return conflict("stale_review");
         }
+        plans::seats::edit(db, request, &mut body)?;
         result["state"] = json!("superseded");
     }
     if db.is_autocommit()

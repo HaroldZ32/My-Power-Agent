@@ -21,6 +21,7 @@ mod personnel;
 pub(in crate::store) mod project;
 mod staffing;
 mod staffing_history;
+pub(in crate::store::work::personal) use staffing::seats;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "chat_plan_steps")? {
@@ -638,6 +639,11 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         "input": call.args,
         "original": call.turn["text"],
     });
+    if effect["format"] == seats::FORMAT {
+        for k in ["format", "draft_ref", "draft_revision"] {
+            details[k] = effect[k].clone();
+        }
+    }
     if effective_prior.is_object() {
         details["replaces"] = effective_prior["id"].clone();
         details["previous_effect"] = effective_prior["effect"].clone();
@@ -2845,6 +2851,22 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
     }
     result["receipt_ref"] = receipt_ref;
     result["receipt_summary"] = receipt_summary;
+    if r["format"] == seats::FORMAT
+        && matches!(raw_state.as_str(), "done" | "obsolete" | "cancelled")
+    {
+        db.execute(
+            "UPDATE staffing_drafts SET phase=? WHERE draft_ref=? AND draft_revision=?",
+            params![
+                if raw_state == "done" {
+                    "applied"
+                } else {
+                    raw_state.as_str()
+                },
+                field(r, "draft_ref")?,
+                r["draft_revision"].as_i64()
+            ],
+        )?;
+    }
     let value = result.to_string();
     db.execute(
         "UPDATE chat_requests SET state=?,receipt=? WHERE id=?",
@@ -3080,7 +3102,18 @@ pub(in crate::store::work) fn perform(
         }
         return Ok(result);
     }
-    let effect = match preview(&call, &req["platform"], &r, capacity)? {
+    let checked = match preview(&call, &req["platform"], &r, capacity) {
+        Err(e @ Error::Storage(_)) => return Err(e),
+        Err(_) if r["format"] == seats::FORMAT => {
+            return seats::obsolete(tx, &r, "plan_conditions_changed", &Value::Null)
+        }
+        other => other?,
+    };
+    let effect = match checked {
+        Preview::Unavailable(reason) if r["format"] == seats::FORMAT => {
+            return seats::obsolete(tx, &r, reason, &Value::Null)
+        }
+
         Preview::Plan(e) => e,
         Preview::Inspect(request) => {
             return Ok(ControlOutcome::plain(json!({"local_inspection":request})))
@@ -3196,6 +3229,9 @@ pub(in crate::store::work) fn perform(
     }
     let envelope_changed = r["envelope"].is_object() && fresh_envelope != r["envelope"];
     if effect != r["effect"] || envelope_changed {
+        if r["format"] == seats::FORMAT {
+            return seats::obsolete(tx, &r, "plan_conditions_changed", &effect);
+        }
         if r["reviewed_operation"] == true {
             let result = publish(
                 tx,

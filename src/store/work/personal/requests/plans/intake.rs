@@ -63,6 +63,9 @@ fn source(call: &Call<'_>, sources: &[String]) -> Result<Value> {
 pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
     models::check_fields(call.args, &["project", "source", "staffing"])?;
     if let Some(st) = call.args.get("staffing").filter(|v| !v.is_null()) {
+        if st["mode"] == "seats" {
+            return invalid("seats_requires_existing_project");
+        }
         models::check_fields(
             st,
             &[

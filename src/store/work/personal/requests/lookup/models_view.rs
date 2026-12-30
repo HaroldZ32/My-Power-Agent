@@ -1634,7 +1634,7 @@ impl Call<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(in crate::store::work::personal) fn build_discovery_plan_for(
+pub(in crate::store::work::personal) fn discovery_targets_for(
     platform: &Value,
     harness_filter: Option<&str>,
     account_filter: Option<&str>,
@@ -1643,7 +1643,7 @@ pub(in crate::store::work::personal) fn build_discovery_plan_for(
     project: Option<&str>,
     instance: Option<&str>,
     refresh: bool,
-) -> Value {
+) -> Vec<Value> {
     let harnesses: Vec<String> = if let Some(h) = harness_filter {
         vec![h.to_owned()]
     } else if let Some(acc) = account_filter {
@@ -1792,6 +1792,30 @@ pub(in crate::store::work::personal) fn build_discovery_plan_for(
         }
     }
 
+    all_targets
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::store::work::personal) fn build_discovery_plan_for(
+    platform: &Value,
+    harness_filter: Option<&str>,
+    account_filter: Option<&str>,
+    role: &str,
+    scene: &str,
+    project: Option<&str>,
+    instance: Option<&str>,
+    refresh: bool,
+) -> Value {
+    let mut all_targets = discovery_targets_for(
+        platform,
+        harness_filter,
+        account_filter,
+        role,
+        scene,
+        project,
+        instance,
+        refresh,
+    );
     let omitted_targets = all_targets.len().saturating_sub(MAX_TARGETS);
     all_targets.truncate(MAX_TARGETS);
 

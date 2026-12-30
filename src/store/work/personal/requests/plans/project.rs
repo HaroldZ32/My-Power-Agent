@@ -215,6 +215,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 }
             }
             if let Some(st) = a.get("staffing").filter(|v| !v.is_null()) {
+                if st["mode"] == "seats" {
+                    return invalid("seats_requires_existing_project");
+                }
                 models::check_fields(st, STAFFING_FIELDS)?;
             }
             let snapshot = flag(a, "snapshot")?;

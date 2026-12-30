@@ -602,6 +602,7 @@ impl ControlPlaneHandle {
             async move {
                 if let Some(reason) = target["unavailable"].as_str() {
                     return json!({
+                        "target_ref": target["target_ref"],
                         "alias": target["alias"],
                         "harness": target["harness"],
                         "source_ref": target["source_ref"],
@@ -611,12 +612,14 @@ impl ControlPlaneHandle {
                 match crate::orchestrator::discovery::discover(&cp, target["request"].clone()).await
                 {
                     Ok(resp) => json!({
+                        "target_ref": target["target_ref"],
                         "alias": target["alias"],
                         "harness": target["harness"],
                         "source_ref": target["source_ref"],
                         "response": resp,
                     }),
                     Err(e) => json!({
+                        "target_ref": target["target_ref"],
                         "alias": target["alias"],
                         "harness": target["harness"],
                         "source_ref": target["source_ref"],
