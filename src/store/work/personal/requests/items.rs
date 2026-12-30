@@ -1,7 +1,10 @@
 //! An item card belongs to the original human turn. A continuation is a
 //! queue entry for one decided leaf, never another authenticated instruction.
 use super::*;
+mod completion;
+pub(in crate::store::work::personal) mod staffing;
 use crate::secretary::staffing_protocol::{Runner, TriggerKind};
+pub(in crate::store::work) use completion::finalize_card;
 
 pub(super) fn parent(turn: &Value) -> Result<&str> {
     field(
@@ -87,11 +90,15 @@ pub(super) fn ask(
     call.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
         VALUES(?,?,?,?,?,?,?,?,'item_pending',?,?,?)",
         params![id,identity,call.session(),key,call.id,kind,revision,call.scope(resource),now,now+WAIT_MS,details.to_string()])?;
-    call.record(
+    let mut result = call.record(
         &json!({"kind":kind}),
         json!({"state":if kind=="question" {"needs_input"}else{"needs_review"},
         "request":id,"revision":revision,"root_question_id":root}),
-    )
+    )?;
+    if call.turn["staffing_resume"].is_object() || call.turn["runner"] == "platform" {
+        result["_card_commit"] = json!(call.id);
+    }
+    Ok(result)
 }
 
 pub(super) fn check(db: &Connection, request: &Value, turn: &Value) -> Result<()> {
@@ -302,6 +309,12 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
     edit_sources(db, t, &link)?;
     // A subsequent read permit belongs to this execution, not the
     // original user turn. Preserve its payload until the next launch.
+    if parent["model"]["origin"] == "secretary" && completion::binding(db, t)? {
+        t["staffing_resume"] = staffing::scope(db, t, &answer)?;
+        if t["decision_id"] != t["resume_decision_id"] {
+            t["staffing_answer"] = answer.clone();
+        }
+    }
     if t["decision_id"] == t["resume_decision_id"] {
         t["continuation"] = answer;
     }
@@ -310,13 +323,19 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
 }
 
 pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> Result<()> {
+    if db.is_autocommit() {
+        let tx = db.unchecked_transaction()?;
+        recover(&tx, arm)?;
+        return Ok(tx.commit()?);
+    }
+    completion::recover(db)?;
     // The persisted sent marker is written before the host can see a
     // prompt. A reservation that never reached it can safely rejoin FIFO.
     db.execute("UPDATE personal_turns SET status='queued',body=json_set(body,'$.progress.wake',?1)
         WHERE body->>'resume_id'=request_id AND status IN ('queued','generating')
-          AND coalesce(body->>'cancelling',0)=0
+          AND coalesce(body->>'cancelling',0)=0 AND body->>'runner' IS NOT 'platform'
           AND ((status='queued' AND body->>'$.progress.dispatch.phase' IS NULL
-                AND (coalesce(body->>'starts',0)=0 OR body->>'decision_id'!=body->>'resume_decision_id'))
+                AND (coalesce(body->>'starts',0)=0 OR body->>'decision_id'!=body->>'resume_decision_id' OR body->>'resume_rearmed'=body->>'round'))
              OR (body->>'$.progress.dispatch.phase'='reserved' AND body->>'$.progress.dispatch.attempt'=body->>'starts'))
           AND EXISTS(SELECT 1 FROM chat_requests q WHERE q.id=personal_turns.body->>'resume_decision_id'
            AND q.turn=personal_turns.body->>'parent_turn' AND q.identity=personal_turns.identity
@@ -324,7 +343,7 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
            AND q.receipt->>'resume_id'=personal_turns.request_id)",[if arm {"turn"}else{"unsent"}])?;
     let mut interrupted=db.prepare("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','service_restarted')
         WHERE body->>'resume_id' IS NOT NULL AND status IN ('queued','generating')
-          AND (status='generating' OR body->>'$.progress.wake' IS NOT ?) RETURNING body")?;
+          AND body->>'runner' IS NOT 'platform' AND (status='generating' OR body->>'$.progress.wake' IS NOT ?) RETURNING body")?;
     let turns = interrupted
         .query_map(
             params![now_ms(), if arm { "turn" } else { "unsent" }],
@@ -338,7 +357,7 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
 }
 
 pub(in crate::store::work::personal) fn unsent(db: &Connection) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY queue_seq")?;
+    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'runner' IS NOT 'platform' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY queue_seq")?;
     let keys = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -360,10 +379,46 @@ pub(in crate::store::work::personal) fn project(db: &Connection, turn: &Value) -
         return Ok(());
     };
     let decision = field(turn, "resume_decision_id")?;
-    let result = json!({"request":decision,"answer":turn["answer"],"reason":turn["reason"]});
-    db.execute("UPDATE personal_turns SET body=json_insert(json_insert(body,'$.followups',json('[]')),'$.followups[#]',json(?)),
-        updated_ms=?,seen_ms=NULL WHERE request_id=? AND identity=? AND body->>'session'=?
-        AND NOT EXISTS(SELECT 1 FROM json_each(personal_turns.body,'$.followups') WHERE value->>'request'=?)",
-        params![result.to_string(),now_ms(),parent,field(&turn["to"],"identity")?,field(turn,"session")?,decision])?;
+    let mut result = json!({"request":decision,"answer":turn["answer"],"reason":turn["reason"]});
+    if turn["resume_card"].is_object() {
+        result["card"] = turn["resume_card"].clone();
+    }
+    let existing = db
+        .query_row(
+            "SELECT coalesce(body->'followups','[]') FROM personal_turns
+        WHERE request_id=? AND identity=? AND body->>'session'=?",
+            params![
+                parent,
+                field(&turn["to"], "identity")?,
+                field(turn, "session")?
+            ],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?;
+    let Some(mut rows) = existing else {
+        if result["card"].is_object() {
+            return conflict("invalid_resume");
+        }
+        return Ok(());
+    };
+    let rows = rows
+        .as_array_mut()
+        .ok_or_else(|| Error::Conflict("invalid_resume".into()))?;
+    if let Some(prior) = rows.iter_mut().find(|row| row["request"] == decision) {
+        if prior == &result || prior["card"].is_object() {
+            return Ok(());
+        }
+        *prior = result;
+    } else {
+        rows.push(result);
+    }
+    if db.execute(
+        "UPDATE personal_turns SET body=json_set(body,'$.followups',json(?)),
+        updated_ms=?,seen_ms=NULL WHERE request_id=?",
+        params![json!(rows).to_string(), now_ms(), parent],
+    )? != 1
+    {
+        return conflict("invalid_resume");
+    }
     Ok(())
 }

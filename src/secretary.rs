@@ -18,6 +18,7 @@ use crate::orchestrator::{git::import::Source, HarnessKind};
 use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub use service::ServiceReceipt;
 pub(crate) use service::Services;
 
 /// Shared by the service deadline and the home screen's local countdown.

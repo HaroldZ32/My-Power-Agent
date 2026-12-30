@@ -204,12 +204,18 @@ pub(super) fn propose(
                     params![field(&result,"root_question_id")?,operation])?;
             }
         }
-        result["item"] = json!(item);
+        let marker = result.as_object_mut().unwrap().remove("_card_commit");
+        if marker.is_none() {
+            result["item"] = json!(item);
+        }
         result["operation_id"] = json!(operation);
         db.execute(
             "UPDATE chat_calls SET result=? WHERE id=? AND turn=?",
             params![result.to_string(), call.id, call.key()],
         )?;
+        if let Some(marker) = marker {
+            result["_card_commit"] = marker;
+        }
     }
     Ok(ControlOutcome::plain(result))
 }
