@@ -2,15 +2,22 @@
 
 This drives the local order API directly. The integrated Home journey also
 checks that a natural-language message reaches this boundary exactly once.
+
+V12 defaults to the original short protocol. --history-only adds a disposable
+archive, candidate reviews, rework and recovery. --endurance also waits for
+35 live progress submissions, taking over an hour. Neither flag uses a
+simulated clock or contacts an external model.
 """
 import argparse
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 
 from autonomy_lab import Gate
 from harness_profiles import MODELS
@@ -408,6 +415,208 @@ def repeated():
         return result
 
 
+def archive(lab):
+    """Seed only closed rows in this disposable board, never claims or receipts."""
+    key = lab.write(action="create", dispatch_intent="hold", scope="archive",
+                    outcome="archive", acceptance="fixture")["id"]
+    lab.write(action="cancel", id=key)
+    with closing(sqlite3.connect(lab.root / "state/mailbox.sqlite3")) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        raw, uid = db.execute("SELECT body,uid FROM work_boards JOIN project_instances "
+                              "USING(project) WHERE project='a'").fetchone()
+        board = json.loads(raw)
+        seed, = board["orders"]
+        assert seed["id"] == key and seed["state"] == "CANCELLED"
+        # Model a pre-existing archive as in the Rust V12 migration fixture.
+        # Preserve the actual seed and all user/audit records unmodified.
+        ids = [f"WO-legacy-{n}" for n in range(1024)]
+        board["orders"].extend(dict(seed, id=i) for i in ids)
+        db.execute("UPDATE work_boards SET body=? WHERE project='a'", (json.dumps(board),))
+        db.executemany("""INSERT INTO order_dispatch(uid,order_id,intent,reason,created_ms,updated_ms)
+                        VALUES(?,?,'historical','v12-archive-fixture',1,1)""", ((uid, i) for i in ids))
+        baseline, = db.execute("SELECT max(seq) FROM work_log").fetchone()
+    history = {key, *ids}
+    assert {o["id"] for o in lab.board()["orders"] if o["state"] == "CANCELLED"} == history
+    print("V12 archive", len(history), "queryable orders (1 API cancellation, 1024 seeded copies)", flush=True)
+    return history, baseline
+
+
+def current_orders(lab):
+    # Poll only the live family. Prove archive visibility separately via the API.
+    return [json.loads(row) for row, in dbrows(lab, """
+        SELECT value FROM work_boards,json_each(body,'$.orders') WHERE project='a'
+        AND value->>'state'!='CANCELLED' ORDER BY json_each.key""")]
+
+
+def verify_family(lab, root, history, baseline, endurance, elapsed):
+    board = lab.board()
+    archived = {o["id"] for o in board["orders"] if o["state"] == "CANCELLED"}
+    assert archived == history and len(history) > 1024
+    family = [o for o in board["orders"] if o["id"] not in history]
+    assert len(family) == 7 and family[0]["id"] == root and family[0]["state"] == "SUBMITTED"
+    children = {o["id"] for o in family[1:] if o["parent"] == root and o["state"] == "ACCEPTED"}
+    assert len(children) == 6
+    # No human edits, project-wide enable, or continuation grants after issue.
+    user = dbrows(lab, "SELECT request->>'action',response->>'id' FROM work_log WHERE actor='0' AND seq>?", baseline)
+    assert user == [("create", root)], user
+    assert dbrows(lab, "SELECT order_id FROM order_dispatch WHERE intent='execute'") == [(root,)]
+    assert dbrows(lab, "SELECT count(*) FROM chat_requests") == [(0,)]
+    rows = dbrows(lab, """SELECT w.id,w.order_id,w.owner,w.started_ms,w.ended_ms,l.response->>'state',
+        w.result,a.progress_ms,a.host_group FROM work_runs w JOIN order_attempts a ON w.id=a.run
+        JOIN work_log l ON l.request_id='internal:finish-'||w.id AND l.actor=w.owner AND l.project=w.project
+        WHERE w.project='a' AND a.ended_ms IS NOT NULL ORDER BY w.rowid""")
+    assert len(rows) == 17 and dbrows(lab, "SELECT count(*) FROM work_runs") == [(len(rows),)]
+    assert rows[0][1] == rows[-1][1] == root and rows[-1][5] == "SUBMITTED"
+    progress, changes, spans, checkpoints = 0, [], [], []
+    for run, oid, owner, begin, end, state, result, last, pid in rows:
+        assert end and ((oid == root and owner == LEAD) or (oid in children and owner == AUTHOR))
+        assert pid and pid > 1 and last and begin <= last <= end
+        if oid == root:
+            assert state == ("SUBMITTED" if run == rows[-1][0] else "WAITING")
+        times = [t for t, in dbrows(lab, "SELECT created_ms FROM work_interactions "
+                                    "WHERE run=? AND kind='progress' ORDER BY rowid", run)]
+        assert len(times) >= 2
+        checkpoints.extend(times)
+        progress += len(times)
+        result = json.loads(result)
+        if state == "FAILED":
+            assert result["error"] == "interactive_result_not_confirmed"
+        changes.extend(result.get("actions", []))
+        spans.append([begin * 1_000_000, end * 1_000_000])
+    assert progress == 35
+    assert dbrows(lab, "SELECT count(*) FROM order_checkpoints") == [(progress,)]
+    assert dbrows(lab, "SELECT count(*) FROM work_interactions WHERE kind='confirm'") == [(16,)]
+    assert {a["id"] for a in changes if a["action"] == "accept" and a["review_ref"]} == children
+    for action, first in [("rework", "SUBMITTED"), ("retry", "FAILED")]:
+        child, = [a["id"] for a in changes if a["action"] == action]
+        assert [row[5] for row in rows if row[1] == child] == [first, "SUBMITTED"]
+    begin, end = rows[0][3], rows[-1][4]
+    seconds = (end - begin) / 1000
+    longest = max(b - a for a, b in zip([begin, *checkpoints], [*checkpoints, end]))
+    assert not endurance or (seconds > 3600 and elapsed > 3600 and longest <= 110_000), (seconds, longest)
+    counts = {key: api.posts for key, api in lab.apis.items()}
+    assert all(n < 64 for n in counts.values()) and not any(api.error for api in lab.apis.values())
+    print("V12", json.dumps(dict(mode="endurance" if endurance else "history-only",
+          root=root, started_ms=begin, ended_ms=end, sql_seconds=seconds, monotonic_seconds=elapsed,
+          history=len(archived), runs=len(rows), accepted=len(children), reworks=1, retries=1,
+          progress=progress, max_checkpoint_gap_ms=longest, host_groups=[r[8] for r in rows],
+          posts=counts, manual_interventions=0)), flush=True)
+    return dict(user_actions=1, model_requests=sum(counts.values()), roots=1, runs=len(rows),
+                approvals=0, dispatches=1, intervals=spans)
+
+
+def historical(endurance):
+    """One root, six accepted children, one rework, one failed member and one retry."""
+    from repair_recovery import field
+    with ExitStack() as stack:
+        lab = sandbox(stack)
+        stop = threading.Event()
+        wake = threading.Event()
+        injected = set()
+        pending = {}
+
+        def respond(api, request, turns):
+            orders = current_orders(lab)
+            child = orders[-1] if len(orders) > 1 else None
+            worker = api.owner == AUTHOR
+            running = child if worker else orders[0]
+            assert running["state"] == "RUNNING" and running["owner"] == api.owner
+            run = running["run"]
+            if run in pending:
+                if "preflight" in str(turns[-1]):
+                    return "project_work", dict(action="confirm", request_id="seal",
+                        result=pending[run], review_id=field(turns[-1], "review_id"))
+                assert "accepted" in str(turns[-1]) and "ticket" in str(turns[-1])
+                return dict(action="wait", note="sealed by ticket")
+
+            def seal(result):
+                pending[run] = result
+                return "project_work", dict(action="preview", result=result)
+
+            review = not worker and child and child["state"] == "SUBMITTED"
+            if len(turns) == 1:
+                if worker:
+                    return "project_candidate", dict(action="file", path="README.md")
+                if review:
+                    return "project_candidate", dict(action="evidence", order_id=child["id"])
+            if worker:
+                assert "Isolated a" in str(turns[1])
+            if review:
+                assert child["result"] in str(turns[1])
+            n = len(turns) - (1 if worker or review else 0)
+            if n > 1:
+                assert "recorded" in str(turns[-1])
+            # 17 runs x 2 checkpoints plus the initial Leader's extra phase
+            # gives 3675 real seconds. No changes to the product clock.
+            if n <= (3 if child is None else 2):
+                if endurance and stop.wait(105):
+                    raise AssertionError("V12 cancelled")
+                if worker:
+                    steps = ["opened pinned README.md", "verified isolated input"]
+                elif review:
+                    steps = [f"opened {child['id']}", f"verified delivery {child['delivery_run']}"]
+                elif child:
+                    steps = [f"diagnosed {child['id']}", "checked missing confirmation"]
+                else:
+                    steps = ["verified assignment", "checked current orders", "planned six checks"]
+                wake.set()
+                return "project_work", dict(action="progress", request_id=f"checkpoint-{n}",
+                    text=f"V12 {running['id']} version {running['version']} {steps[n - 1]}")
+            if worker:
+                if len(orders) == 4 and "failure" not in injected:
+                    injected.add("failure")
+                    # Deliberately exit the interaction without confirmation.
+                    return dict(action="submit", evidence="")
+                return seal(dict(action="submit", evidence="verified-" + run))
+            actions = []
+            if child:
+                if child["state"] == "FAILED":
+                    assert "failure" in injected
+                    return seal(dict(action="wait", note="recover",
+                                     actions=[dict(action="retry", id=child["id"])]))
+                assert review
+                verified = dict(id=child["id"], review_ref=field(turns[1], "review_ref"))
+                if "rework" not in injected:
+                    injected.add("rework")
+                    return seal(dict(action="wait", note="recheck", actions=[
+                        dict(verified, action="rework", note="repeat on pinned input")]))
+                actions.append(dict(verified, action="accept", note="checked delivery evidence"))
+            if len(orders) == 7:
+                return seal(dict(action="submit", actions=actions, evidence="six verified"))
+            actions.append(dict(action="create", owner=AUTHOR, scope=f"case-{len(orders)}",
+                                outcome="verify", acceptance="report"))
+            return seal(dict(action="wait", actions=actions, note="collect evidence"))
+
+        setup(lab, stack, dict(lead=LEAD, author=AUTHOR), respond)
+        # Each Run authenticates, inspects, records progress and seals a
+        # preview. Keep the default limit for all other fixtures.
+        for api in lab.apis.values():
+            api.post_limit = 64  # at most nine Runs, seven requests per Run
+        stack.callback(stop.set)
+        project(lab, "a", [LEAD, AUTHOR])
+        history, baseline = archive(lab)
+        print("V12 Pi", subprocess.check_output([lab.env["MPA_PI_BIN"], "--version"], env=lab.env,
+              cwd=lab.home, text=True, timeout=10).strip(), "isolated model stream", flush=True)
+        start = time.monotonic()
+        root = issue(lab, "a", "V12")
+        deadline = start + (3975 if endurance else 180)
+        seen = 0
+        while time.monotonic() < deadline:
+            assert not any(api.error for api in lab.apis.values()), [api.error for api in lab.apis.values()]
+            done = dbrows(lab, "SELECT order_id,ended_ms FROM work_runs WHERE ended_ms IS NOT NULL ORDER BY rowid")
+            if len(done) != seen:
+                seen = len(done)
+                print("V12 completed", seen, done[-1], flush=True)
+                orders = current_orders(lab)
+                assert orders[0]["id"] == root and orders[0]["state"] != "FAILED", orders[0]["note"]
+                if orders[0]["state"] == "SUBMITTED":
+                    assert injected == {"failure", "rework"}
+                    return verify_family(lab, root, history, baseline, endurance, time.monotonic() - start)
+            wake.wait(10 if endurance else .25)
+            wake.clear()
+        raise AssertionError(("V12 timeout", seen))
+
+
 CASES = {"V09": [lambda: deliver(True), lambda: deliver(False), resident],
          "V10": [controls], "V11": [parallel, lambda: parallel(True), waiting], "V12": [repeated]}
 
@@ -416,8 +625,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", required=True, choices=CASES)
     parser.add_argument("--mode", choices=("git", "snapshot", "resident"))
+    length = parser.add_mutually_exclusive_group()
+    length.add_argument("--history-only", action="store_true", help="V12 with history and recovery, no timed pauses")
+    length.add_argument("--endurance", action="store_true", help="V12 with history and >60 real minutes of ongoing work")
     args = parser.parse_args()
+    if (args.history_only or args.endurance) and not __debug__:
+        parser.error("V12 requires enabled assertions")
+    if (args.history_only or args.endurance) and (args.case != "V12" or args.mode):
+        parser.error("history and endurance options require --case V12 without --mode")
     tests = CASES[args.case]
+    if args.history_only or args.endurance:
+        tests = [lambda: historical(args.endurance)]
     if args.mode:
         assert args.case == "V09"
         tests = [tests[("git", "snapshot", "resident").index(args.mode)]]
