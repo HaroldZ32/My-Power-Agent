@@ -54,6 +54,17 @@ class LiveChecks(unittest.TestCase):
         params.update(toolCall=dict(name="whoami"), options=params["options"][:1])
         self.assertEqual(permission(params, "s", False), dict(outcome="cancelled"))
 
+    def test_denial_evidence_keeps_only_fixed_categories(self):
+        secret = secrets.token_hex(32)
+        counts = {}
+        for sid, used, tool in ((secret, False, {}), ("s", True, {}),
+                                ("s", False, dict(name=secret)),
+                                ("s", False, dict(name="whoami"))):
+            params = dict(sessionId=sid, toolCall=tool, options=[dict(kind="allow_always", optionId=secret)])
+            self.assertEqual(permission(params, "s", used, counts), dict(outcome="cancelled"))
+        self.assertEqual(counts, dict(different_session=1, already_used=1,
+                                      unrecognized_identity_call=1, one_time_option_missing=1))
+
     def test_relay_rejects_other_calls_even_without_acp_permission(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -74,6 +85,17 @@ class LiveChecks(unittest.TestCase):
             authorize(home, call)
             with self.assertRaises(FileExistsError):
                 authorize(home, {**call, "id": 2})
+
+    def test_rotation_requires_an_explicit_unauthorized_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            for body in ({}, dict(error="unauthorized"), dict(ok=False, error="unavailable"),
+                         dict(ok=False, error="unauthorized", agent_id="4")):
+                record(home, "tools/call", dict(structuredContent=body, isError=True))
+                self.assertFalse((home / "denied").exists())
+            record(home, "tools/call", dict(structuredContent=dict(ok=False, error="unauthorized"), isError=True))
+            self.assertTrue((home / "denied").exists())
+            self.assertFalse((home / "who").exists())
 
     def test_only_channel_receipt_identity_fields_are_retained(self):
         with tempfile.TemporaryDirectory() as directory:

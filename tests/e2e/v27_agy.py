@@ -34,15 +34,25 @@ def identity_call(call):
     return server == v.SERVER and tool == "whoami"
 
 
-def permission(params, session, used):
-    if not used and params.get("sessionId") == session and identity_call(params.get("toolCall", {})):
+def permission(params, session, used, counts=None):
+    if params.get("sessionId") != session:
+        reason = "different_session"
+    elif used:
+        reason = "already_used"
+    elif not identity_call(params.get("toolCall", {})):
+        reason = "unrecognized_identity_call"
+    else:
         for option in params.get("options", []):
             if option.get("kind") == "allow_once" and option.get("optionId"):
                 return dict(outcome="selected", optionId=option["optionId"])
+        reason = "one_time_option_missing"
+    if counts is not None:
+        counts[reason] = counts.get(reason, 0) + 1
     return dict(outcome="cancelled")
 
 
-async def prompt(proc, session, text, home):
+async def prompt(proc, session, text, home, report):
+    counts = report["permission_denials"] = {}
     async def send(**packet):
         proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **packet)) + "\n").encode())
         await proc.stdin.drain()
@@ -62,7 +72,7 @@ async def prompt(proc, session, text, home):
                       "AGY turn did not finish")
             return denied
         if method == "session/request_permission":
-            outcome = permission(msg["params"], session, used or (home / "claimed").exists())
+            outcome = permission(msg["params"], session, used or (home / "claimed").exists(), counts)
             await send(id=msg["id"], result=dict(outcome=outcome))
             if outcome["outcome"] == "selected":
                 used = True
@@ -76,7 +86,7 @@ async def prompt(proc, session, text, home):
 async def verify(args, report):
     report["live"] = True
     text = utterance(sys.stdin.read(8194))
-    async with v.disposable_channel(args, report) as (home, settings, agent):
+    async with v.disposable_channel(args, report) as (home, settings, agent, rotate):
         work = home / "workspace"
         work.mkdir()
         (home / "settings").write_text(json.dumps(settings))
@@ -109,10 +119,23 @@ async def verify(args, report):
             names = v.tool_names(json.loads(catalog.read_text()))
             v.check_catalog(args.role, names)
             report.update(tools=len(names), catalog_match=True)
+            if args.rotate:
+                await rotate()
             (home / "armed").touch()
-            report["denied_permissions"] = await prompt(proc, sid, text, home)
+            try:
+                report["denied_permissions"] = await prompt(proc, sid, text, home, report)
+            finally:
+                # Retain the protocol boundary even if the turn times out.
+                # Never persist prompt text, permission titles or IDs.
+                report["identity_call_claimed"] = (home / "claimed").exists()
+                report["identity_reply_recorded"] = (home / "who").exists()
+                report["unexpected_request_or_reply"] = (home / "unexpected").exists()
         v.require(not (home / "unexpected").exists(), "unexpected MCP request or response")
         proof = home / "who"
+        if args.rotate:
+            v.require((home / "denied").is_file() and not proof.exists(), "missing explicit identity rejection")
+            report["revoked_identity_denied"] = True
+            return
         v.require(proof.exists(), "missing whoami receipt")
         reply = json.loads(proof.read_text())
         v.require(reply["ok"] is True and reply["agent_id"] == agent, "identity mismatch")
@@ -126,6 +149,8 @@ def main():
     parser.add_argument("--host", type=v.executable, required=True)
     parser.add_argument("--channel", type=v.executable, required=True)
     parser.add_argument("--role", choices=(*v.ORDINARY, *v.CATALOGS), default="personal_secretary")
+    parser.add_argument("--rotate", action="store_true",
+                        help="replace a disposable credential after discovery and require an explicit rejection")
     parser.set_defaults(kind="agy", node=None)
     return v.run(parser.parse_args(), verify, 55)
 

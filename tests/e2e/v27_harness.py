@@ -5,7 +5,7 @@ remains a normal roster identity without a work seat or service grant.
 """
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -297,14 +297,37 @@ async def disposable_channel(args, report):
             report["chat_protocol"] = 2
         daemon = [args.channel, "--state-dir", home / "s", "serve", "--roster", home / "roster",
                   "--memory-dir", home / "mem", "--data-dir", home / "data"]
-        async with process(home, daemon) as proc:
-            ready = await asyncio.wait_for(proc.stderr.readline(), 5)
-            require(ready.startswith(b"Listening"), "temporary daemon did not start")
-            yield home, settings, agent
+        async with AsyncExitStack() as daemon_stack:
+            async def start():
+                proc = await daemon_stack.enter_async_context(process(home, daemon))
+                ready = await asyncio.wait_for(proc.stderr.readline(), 5)
+                require(ready.startswith(b"Listening"), "temporary daemon did not start")
+
+            async def rotate():
+                # Only the temporary roster changes. The already connected
+                # host retains its original credential across this restart.
+                await daemon_stack.aclose()
+                replacement = secrets.token_hex(32)
+                (home / "roster").write_text(json.dumps({agent: replacement}))
+                fresh = home / "replacement"
+                fresh.write_text(json.dumps(dict(agent_id=agent, token=replacement)))
+                await start()
+                extra = dict(settings, AGENT_CHANNEL_CREDENTIALS_FILE=str(fresh))
+                async with process(home, [args.channel, "mcp"], extra) as probe:
+                    await rpc(probe, "initialize", dict(protocolVersion="2024-11-05",
+                              capabilities={}, clientInfo=dict(name="v27", version="1")))
+                    await rpc(probe, "notifications/initialized", {}, notify=True)
+                    result = await rpc(probe, "tools/call", dict(name="whoami", arguments={}))
+                    body = result["structuredContent"]
+                    require(body["ok"] is True and body["agent_id"] == agent, "replacement unavailable")
+                    report["replacement_authenticated"] = True
+
+            await start()
+            yield home, settings, agent, rotate
 
 
 async def check(args, report):
-    async with disposable_channel(args, report) as (home, settings, agent):
+    async with disposable_channel(args, report) as (home, settings, agent, _):
         names, reply = await PROBES[args.kind](home, args, settings)
         require(reply.get("ok") is True and reply.get("agent_id") == agent,
                 "authenticated identity did not match")
@@ -341,7 +364,9 @@ def run(args, verify, timeout):
         report["error"] = type(error).__name__
     report["elapsed_s"] = round(time.monotonic() - start, 2)
     print(json.dumps(report))
-    return 0 if "error" not in report and report.get("whoami_match") and report.get("catalog_match") else 1
+    proof = (report.get("replacement_authenticated") and report.get("revoked_identity_denied")
+             if getattr(args, "rotate", False) else report.get("whoami_match"))
+    return 0 if "error" not in report and proof and report.get("catalog_match") else 1
 
 
 if __name__ == "__main__":
