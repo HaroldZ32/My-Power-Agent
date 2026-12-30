@@ -147,6 +147,37 @@ impl ControlPlaneHandle {
                 self.event_bus().personal_event(json!({"settings":true}));
                 Ok(changed)
             }
+            Some("personal.control") => {
+                if matches!(
+                    req["action_kind"].as_str(),
+                    Some("resume_draft" | "repreview")
+                ) && (!enabled("MPA_PERSONAL_CHAT")
+                    || !enabled("MPA_CHAT_TOOLS")
+                    || !enabled("MPA_CHAT_PLANS")
+                    || is_host_mode_off_env())
+                {
+                    return Err(invalid("chat_resume_disabled"));
+                }
+                let mut reply = self.secretary_store(req).await?;
+                if let Some(obj) = reply.as_object_mut() {
+                    if let Some(signal) = obj.remove("_interrupt") {
+                        if let (Some(id), Some(attempt)) =
+                            (signal["request_id"].as_str(), signal["attempt"].as_u64())
+                        {
+                            self.services.interrupt_attempt(id, Some(attempt));
+                        }
+                    }
+                    if let Some(turn) = obj.remove("_resume") {
+                        self.start_personal(turn);
+                    }
+                    if obj.remove("_changed").is_some() {
+                        self.event_bus().personal_event(
+                            json!({"request_id":reply["parent_turn"],"activity_changed":true}),
+                        );
+                    }
+                }
+                Ok(reply)
+            }
             Some("personal.interrupt") => {
                 let reply = self.secretary_store(req).await?;
                 if let Some(key) = reply["request_id"].as_str() {

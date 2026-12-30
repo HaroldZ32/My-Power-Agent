@@ -37,6 +37,7 @@ pub(super) fn label(turn: &Value, active: bool, secretary: bool) -> &'static str
             "已读 · 正在回复 · Esc 中断",
         ),
         "generating" => tr("Read · Responding", "已读 · 正在回复"),
+        "interrupted" if turn["reason"] == "message_withdrawn" => tr("Withdrawn", "已撤回"),
         "interrupted" => tr("Interrupted", "已中断"),
         _ if secretary => tr("Secretary", "秘书"),
         _ => tr("Reply", "回复"),
@@ -294,6 +295,11 @@ pub(super) fn reason(code: &str) -> &str {
         "chat_session_revoked" | "revoked" => tr(
             "Access revoked. Automatic work stopped.",
             "授权已撤销，自动办理已停止。",
+        ),
+        "message_withdrawn" => tr("Withdrawn before dispatch", "已在派发前撤回"),
+        "resume_reconcile" => tr(
+            "Check the saved receipt · no automatic replay",
+            "请核实已存回执，不会自动重发",
         ),
         "cancelled" | "service_interrupted" => tr("Stopped", "已停止"),
         _ => code,
