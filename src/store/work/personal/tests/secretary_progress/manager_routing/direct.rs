@@ -432,16 +432,8 @@ fn direct_manager_order_changes_use_the_revision_observed_without_a_conflict() {
     let item = &progress["items"][1];
     let moved=invoke(&mut s,&t,"chat_order",json!({"action":"move","project_ref":uid,
         "order_id":item["order_id"],"revision":item["revision"],"position":1,"board_version":progress["board_version"]})).unwrap();
-    let approve = |s: &mut Store, q: &Value| {
-        assert_eq!(q["state"], "needs_review");
-        let card = requests::get(&s.db, field(q, "request").unwrap()).unwrap();
-        s.secretary(
-            &json!({"action":"personal.decide","decision":"approve","id":card["id"],
-            "revision":card["revision"],"review_id":card["review_id"]}),
-        )
-        .unwrap();
-    };
-    approve(&mut s, &moved);
+    assert_eq!(moved["state"], "done");
+    assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
     assert_eq!(board(&s.db).orders[0].id, item["order_id"]);
     let mut priority = json!({"action":"priority","project_ref":uid,"priority":77,"board_version":progress["board_version"]});
     let before = board(&s.db);
@@ -456,8 +448,9 @@ fn direct_manager_order_changes_use_the_revision_observed_without_a_conflict() {
     assert_eq!(current["board_version"], before.version);
     priority["board_version"] = current["board_version"].clone();
     let proposed = invoke(&mut s, &t, "chat_order", priority).unwrap();
-    assert_eq!(board(&s.db).priority, before.priority);
-    approve(&mut s, &proposed);
+    assert_eq!(proposed["state"], "done");
+    assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    assert_eq!(board(&s.db).version, before.version + 1);
     assert_eq!(board(&s.db).priority, 77);
 }
 
