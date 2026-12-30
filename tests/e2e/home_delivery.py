@@ -1,0 +1,180 @@
+"""V09, one opt-in default-terminal handoff to a real, isolated Codex team.
+
+A separate generator sees the project's facts and provides a new single line.
+The operator checks the line and intended facts before sending it. The fixture
+has no automatic start, review, retry or fallback action after the keyboard
+input. An incomplete run fails and preserves its structured trace.
+"""
+import argparse
+import ast
+import hashlib
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+from harness_profiles import REPO
+from order_dispatch import AUTHOR, LEAD, PEER, sandbox
+from project_protocol import records
+from roadmap_lab import nonce
+from terminal_lab import Terminal
+
+
+def prepare(lab, mode, model):
+    files = {"answer.py": "value = 0\n",
+             "check.py": "import answer\nassert answer.value == 42\nprint('verified')\n"}
+    git = mode == "git"
+    source = lab.home / ("source-a" if git else "input-a")
+    if git:
+        source.mkdir()
+        for name, body in files.items():
+            (source / name).write_text(body)
+        for args in (["init", "-q", "-b", "develop"], ["add", "."], ["commit", "-qm", "input"]):
+            subprocess.run(["git", *args], cwd=source, env=lab.env, check=True, timeout=10)
+        lab.cli("mpa_project", "--no-auto-launch", "--json", "new", "--name", "a", "--location", str(source))
+    else:
+        lab.new_project("a", files)
+        files["README.md"] = (source / "README.md").read_text()
+    if not lab.board()["enabled"]:
+        lab.write(action="enable")
+    lab.api("models", action="create", request_id=nonce(), version=lab.api("models", action="list")["version"],
+            name="trial", profile_id="trial", harness="codex", model=model)
+    for agent in (LEAD, AUTHOR, PEER):
+        lab.spawn(agent)
+        lab.write(action="join", agent=agent, harness="codex", profile_id="trial", revision=1)
+    lab.write(action="leader", agent=LEAD)
+    lab.api("secretary", action="access", version=lab.api("secretary", action="status")["version"],
+            project="a", instance=lab.board()["instance"], enabled=True)
+    lab.api("secretary", action="profile", version=lab.api("secretary", action="status")["version"],
+            role="secretary", profile=dict(harness="codex", model=model))
+    assert not lab.board()["stopped"] and not lab.board()["orders"]
+    return source, files
+
+
+def observe(lab):
+    board = lab.board()
+    return dict(turns=records(lab, """SELECT status,body->>'reason',body->>'starts',body->>'$.progress.failure_code'
+                 FROM personal_turns WHERE body->>'resume_id' IS NULL ORDER BY seq"""),
+                calls=records(lab, "SELECT tool,result->>'state',result->>'reason' FROM chat_calls ORDER BY seq"),
+                decisions=records(lab, "SELECT kind,state FROM chat_requests ORDER BY seq"),
+                orders=[(o["id"], o["state"], o.get("owner")) for o in board["orders"]],
+                runs=records(lab, "SELECT owner,order_id,ended_ms IS NOT NULL FROM work_runs ORDER BY started_ms"),
+                dispatches=records(lab, "SELECT order_id FROM order_dispatch"),
+                events=records(lab, "SELECT kind,state,visible_ref IS NOT NULL FROM order_events"))
+
+
+def watch(lab, log, start):
+    previous = None
+    while time.monotonic() - start < 230:
+        state = observe(lab)
+        if state != previous:
+            print(json.dumps(dict(elapsed=round(time.monotonic()-start, 2), **state)), file=log, flush=True)
+            print(round(time.monotonic()-start, 2), state["turns"], state["orders"], len(state["runs"]),
+                  state["decisions"], state["events"], state["calls"][-3:], flush=True)
+            previous = state
+        if state["decisions"] or any(t[0] == "interrupted" for t in state["turns"]):
+            raise AssertionError("handoff requires an unexpected decision or is interrupted")
+        if state["turns"] and state["turns"][0][0] == "done" and not state["dispatches"]:
+            raise AssertionError("turn completed without dispatch")
+        if state["orders"] and state["orders"][0][1] in ("CANCELLED", "FAILED"):
+            raise AssertionError("root did not complete")
+        if any(k.startswith("root_") and k != "root_submitted" for k, _, _ in state["events"]):
+            raise AssertionError("task needs further input or recovery before delivery")
+        if any(k == "root_submitted" and visible and status == "acked"
+               for k, status, visible in state["events"]):
+            return state
+        time.sleep(.5)
+    raise AssertionError("observation budget reached before a submission notice")
+
+
+def verify_artifact(lab, mode, candidate, files):
+    """Read the submitted tree independently. Never execute the submitted code."""
+    if mode == "git":
+        [(repo,)] = records(lab, "SELECT hub_git_path FROM projects WHERE name='a'")
+        ref = candidate["commit"]
+        assert len(ref) in (40, 64) and all(c in "0123456789abcdef" for c in ref)
+    else:
+        repo = lab.root / "data" / "snapshots" / (lab.board()["instance"] + ".git")
+        ref = "refs/mpa/snapshots/" + candidate["snapshot_id"]
+
+    def git(*args):
+        return subprocess.check_output(["git", "--git-dir", str(repo), *args],
+                                       env=lab.env, timeout=8)
+
+    def read(name):
+        return git("show", ref + ":" + name)
+
+    if mode == "git":
+        assert set(git("ls-tree", "-r", "--name-only", ref).decode().splitlines()) == set(files)
+        data = {name: read(name) for name in files}
+    else:
+        meta = json.loads(read("snapshot.json"))
+        assert meta["id"] == candidate["snapshot_id"]
+        _, entries = json.loads(read("trees/" + meta["root"]))
+        assert {e[0] for e in entries} == set(files)
+        data = {}
+        for name, kind, key in entries:
+            assert kind == "f"
+            data[name] = read("objects/" + key[:2] + "/" + key[2:])
+    for name, original in files.items():
+        if name != "answer.py":
+            assert data[name] == original.encode()
+    assignment, = ast.parse(data["answer.py"]).body
+    assert isinstance(assignment, ast.Assign) and len(assignment.targets) == 1
+    target = assignment.targets[0]
+    assert isinstance(target, ast.Name) and target.id == "value"
+    assert ast.literal_eval(assignment.value) == 42
+    return {name: hashlib.sha256(body).hexdigest() for name, body in data.items()}
+
+
+def run(args):
+    with ExitStack() as stack:
+        log = stack.enter_context(args.report.open("x", encoding="utf-8"))
+        args.report.chmod(0o600)
+        lab = sandbox(stack)
+        lab.env.update(MPA_CODEX_BIN=shutil.which("codex"), MPA_CODEX_SOURCE_HOME=str(args.product_home.resolve()),
+                       MPA_CODEX_HOOK_SCRIPT=str(REPO / "plugins/codex/hooks/mpa-hook.mjs"))
+        stack.enter_context(lab.serve())
+        source, files = prepare(lab, args.mode, args.model)
+        with Terminal(lab).open("en", width=112, height=36) as tty:
+            text = input("Reviewed, independently generated turn > ")
+            if not text.strip() or text != text.strip() or text.startswith("/") or not text.isprintable():
+                raise ValueError("a single printable line is required")
+            start = time.monotonic()
+            tty.say(text)
+            state = watch(lab, log, start)
+            [root] = state["dispatches"]
+            assert any(c[0] == "chat_goal" for c in state["calls"])
+            assert state["orders"][0][:2] == (root[0], "SUBMITTED")
+            assert len(state["orders"]) >= 2 and all(row[1] == "ACCEPTED" for row in state["orders"][1:])
+            assert len(state["runs"]) >= 3 and all(row[2] for row in state["runs"])
+            assert sum(k == "root_submitted" for k, _, _ in state["events"]) == 1
+            [(constraints,)] = records(lab, "SELECT constraints_json FROM order_dispatch")
+            creation = json.loads(constraints)["create"]
+            assert creation["delivery"] == "local_only"
+            assert creation["write_scope"]["allow"] == ["answer.py"]
+            assert records(lab, "SELECT count(*) FROM delivery_publications") == [(0,)]
+            assert records(lab, "SELECT count(*) FROM git_grants") == [(0,)]
+            candidate = lab.board()["orders"][0]
+            assert candidate["commit"] if args.mode == "git" else candidate["snapshot_id"]
+            assert all((source / k).read_text() == v for k, v in files.items())
+            digests = verify_artifact(lab, args.mode, candidate, files)
+            print(json.dumps(dict(artifact=digests, mode=args.mode)), file=log, flush=True)
+            print("Submitted exactly once. Original source unchanged.", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", required=True)
+    parser.add_argument("--reviewed", action="store_true", required=True)
+    parser.add_argument("--product-home", type=Path, required=True)
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--mode", choices=["git", "snapshot"], required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    if not __debug__ or not sys.stdin.isatty():
+        parser.error("run interactively with assertions enabled")
+    run(args)
