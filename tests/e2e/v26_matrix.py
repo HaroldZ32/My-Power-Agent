@@ -10,8 +10,10 @@ BASELINE = "8043ec699e7129e37070b96ee3a65233f8aa861b2972566fdebba54073867d87"
 
 
 def manifest():
-    with Path(__file__).with_name("m71_actions.tsv").open(encoding="utf-8") as stream:
-        rows = list(csv.DictReader(stream, delimiter="\t"))
+    text = Path(__file__).with_name("m71_actions.tsv").read_text(encoding="utf-8")
+    if hashlib.sha256(text.encode()).hexdigest() != "33efa7cd11f6571e4da7068c1c847893e933d202cb90c6d418da13f757e063d3":
+        raise ValueError("unexpected M71 manifest digest")
+    rows = list(csv.DictReader(text.splitlines(), delimiter="\t"))
     expected = {}
     for row in rows:
         op = row["operation"]
@@ -21,18 +23,54 @@ def manifest():
     return expected
 
 
+def keyed_checks(report, errors):
+    """Derive the paired checks from original receipt IDs, before aggregation."""
+    evidence = report.get("receipts", {})
+    if set(evidence) != set(report["cases"]):
+        errors.append("missing or unexpected receipt groups")
+    owners = {}
+    for name, summary in report["cases"].items():
+        checks = set()
+        for code, tool, selector, check, key in evidence.get(name, ()):
+            op = tool if not selector else f"{tool}.{selector}"
+            if not isinstance(key, str) or not key.strip() or check not in {
+                "review", "replay", "denied_replay", "direct_replay", "invalidated"
+            }:
+                errors.append(f"{name} {op}: malformed evidence")
+                continue
+            # Multiple catalog codes may share one transport (O31).
+            if owners.setdefault(key, (name, op)) != (name, op):
+                errors.append(f"{name} {op}: receipt reused across cases or actions")
+                continue
+            checks.add((code, tool, selector, check, key))
+        derived = {row[:-1] for row in checks}
+        for code, tool, selector, check, key in checks:
+            prefix = code, tool, selector
+            if check == "replay" and (*prefix, "review", key) in checks:
+                derived.add((*prefix, "both"))
+            if check in {"replay", "direct_replay"} and (*prefix, "denied_replay", key) in checks:
+                errors.append(f"{name} {tool}: denied receipt marked successful")
+        if derived != {tuple(row) for row in summary}:
+            errors.append(f"{name}: summary differs from keyed receipts")
+        yield name, derived
+
+
 def compare(expected, report, *, baseline=False):
     cases = {name for _, names, _ in expected.values() for name in names}
     observed, denied, unlisted = set(), set(), set()
     errors = [f"failed {name}" for name in report["failures"]]
     for name in sorted(cases.symmetric_difference(report["cases"])):
         errors.append(f"unexpected or missing case {name}")
-    for name, checks in report["cases"].items():
+    groups = report["cases"].items() if baseline else keyed_checks(report, errors)
+    for name, checks in groups:
         marks = defaultdict(set)
         for code, tool, selector, check in checks:
             op = tool if not selector else f"{tool}.{selector}"
             marks[op, code].add(check)
         for (op, code), checks in marks.items():
+            if not baseline and op in expected and expected[op][0] == "retired" and checks - {"denied_replay"}:
+                errors.append(f"{name} {op}: retired operation offered or executed")
+                continue
             if "denied_replay" in checks:
                 denied.add((name, op))
             if "both" in checks and not {"review", "replay"} <= checks:
@@ -48,8 +86,7 @@ def compare(expected, report, *, baseline=False):
             route, assigned, codes = expected[op]
             if code not in codes:
                 errors.append(f"{name} {op}: unknown code {code}")
-            if not baseline and route == "retired":
-                errors.append(f"{name} {op}: retired operation executed")
+                continue
             if "direct_replay" in checks and (baseline or route != "direct"):
                 errors.append(f"{name} {op}: unexpected direct receipt")
             if name not in assigned:
@@ -69,6 +106,8 @@ def compare(expected, report, *, baseline=False):
     covered = {op for _, op, _ in observed}
     return dict(cases=len(report["cases"]), observed_operations=len(covered),
                 observed_memberships=len({(case, op) for case, op, _ in observed}),
+                direct_memberships=len({(case, op) for case, op, _ in observed
+                                        if not baseline and expected[op][0] == "direct"}),
                 denied_replays=len(denied), missing=missing, errors=sorted(errors),
                 extra=sorted(unlisted))
 
