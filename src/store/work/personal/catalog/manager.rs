@@ -75,10 +75,5 @@ pub(super) fn tools(role: &str, enabled: bool, plans: bool) -> Vec<Value> {
                 json!({"action":{"type":"string","enum":["recommend"]},"project_ref":reference,"candidate_ref":reference,"item":item}),false)
         ]);
     }
-    for tool in &mut tools {
-        if let Some(obj) = tool["inputSchema"]["properties"].as_object_mut() {
-            obj.remove("after_failure");
-        }
-    }
     tools
 }

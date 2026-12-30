@@ -920,14 +920,6 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     }
                 }
                 let may_start_work = wakes_automatic || !active_dispatches.is_empty();
-                if may_start_work
-                    && call.turn["dispatch_protocol"] != 2
-                    && crate::store::work::personal::intent::turn_holds_execution(call.turn)
-                {
-                    return Ok(Preview::BlockedByIntent(
-                        crate::store::work::personal::intent::TurnDisposition::ExplicitHold,
-                    ));
-                }
                 execution_impact = json!({
                     "automatic_projects": wakes_automatic,
                     "active_dispatches": active_dispatches,

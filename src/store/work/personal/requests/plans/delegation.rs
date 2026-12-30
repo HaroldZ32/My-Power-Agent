@@ -1,12 +1,7 @@
-//! A creation belongs to a frozen item of the authenticated human instruction.
-//! Tool arguments select existing items. They never mint an additional one.
-//! Keep the raw evidence local and send only the path-redacted project brief.
+//! Reconcile previously frozen operations by durable identity only. No
+//! incoming text, model proposal or retry can create a new legacy item.
 use super::*;
-use crate::store::dispatch::{self, Action, FrozenItem, Item, Source};
-
-mod items;
-pub(super) use items::shadowed;
-pub(super) use items::{chosen, clarify_alias, joint_brief};
+use crate::store::dispatch::{self, Action, Item};
 
 fn write<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
     // Recovery can also be entered during startup outside the request worker.
@@ -19,187 +14,82 @@ fn write<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
     Ok(result)
 }
 
-fn create(call: &Call<'_>) -> bool {
-    call.tool == "chat_goal" && call.args["action"] == "create"
-}
-
-fn source<'a>(call: &'a Call<'_>) -> Result<Source<'a>> {
-    if call.turn["source"] != "local_human_composer" {
-        return conflict("missing_authenticated_instruction");
+/// Revalidate a single frozen local source. Older composite instructions
+/// and manager handoffs cannot be recovered without another review.
+pub(super) fn restore(call: &Call<'_>, effect: &mut Value) -> Result<()> {
+    if effect["kind"] != "goal" || effect["action"] != "create" {
+        return Ok(());
     }
-    Ok(Source {
-        issuer: "0",
-        device: "local",
-        request: call.key(),
-        audience: field(&call.turn["to"], "identity")?,
-        session: call.session(),
-        original: field(call.turn, "text")?,
-    })
-}
-
-fn select<'a>(items: &'a [FrozenItem], uid: &str, args: &Value) -> Result<Option<&'a FrozenItem>> {
-    let slot = args
-        .get("item")
-        .map(|value| {
-            value
-                .as_u64()
-                .and_then(|v| v.checked_sub(1))
-                .ok_or_else(|| Error::Request("invalid_dispatch_item".into()))
-        })
-        .transpose()?;
-    Ok(items
-        .iter()
-        .find(|i| i.uid == uid && slot.is_none_or(|n| i.slot == n)))
-}
-
-fn frozen(call: &Call<'_>, name: &str, uid: &str) -> Result<(String, Vec<FrozenItem>)> {
-    write(call.db, || {
-        let origin = source(call)?;
-        let id = origin.record(call.db)?;
-        let mut list = dispatch::items(call.db, &id)?;
-        if list.is_empty() {
-            list = items::identify(call, name, uid)?;
-            for i in &list {
-                Item {
-                    uid: &i.uid,
-                    source: &id,
-                    slot: i.slot,
-                }
-                .freeze(call.db, &i.evidence, &i.constraints)?;
-            }
-            dispatch::seal(call.db, &id)?;
-        }
-        Ok((id, list))
-    })
-}
-
-fn recorded(call: &Call<'_>) -> Result<Option<String>> {
-    let origin = source(call)?;
-    Ok(call
+    if call.turn["source"] != "local_human_composer"
+        || call.args.get("item").is_some_and(|item| item != 1)
+    {
+        return conflict("legacy_goal_requires_review");
+    }
+    let uid = field(&effect["target"], "instance")?;
+    let frozen: Option<(String,Value)> = call
         .db
         .query_row(
-            "SELECT id FROM dispatch_sources WHERE issuer=? AND device=? AND request=?
-         AND audience=? AND session=? AND original=? AND sealed=1",
+            "SELECT s.id,i.constraints_json FROM dispatch_sources s JOIN dispatch_items i ON i.source=s.id
+       WHERE s.issuer='0' AND s.device='local' AND s.request=? AND s.session=? AND s.audience=?
+       AND s.sealed=1 AND s.original=? AND i.uid=? AND i.slot=0
+       AND NOT EXISTS(SELECT 1 FROM dispatch_items other WHERE other.source=s.id AND other.slot<>0)
+       AND NOT EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.source_id=s.id)",
             params![
-                origin.issuer,
-                origin.device,
-                origin.request,
-                origin.audience,
-                origin.session,
-                origin.original
+                call.key(),
+                call.session(),
+                field(&call.turn["to"], "identity")?,
+                field(call.turn, "text")?,
+                uid
             ],
-            |row| row.get::<_, String>(0),
+            |r| Ok((r.get(0)?,stored_json(r.get(1)?)?)),
         )
-        .optional()?)
-}
-
-/// Check the same per-item restrictions at preview, launch and commit.
-/// Before the first review this is a read-only projection. Only an accepted
-/// plan can seal the source. Never accept the model's copy of a restriction.
-pub(super) fn scoped_turn(
-    call: &Call<'_>,
-    target: Option<&(String, String)>,
-) -> Result<Option<Value>> {
-    let Some((name, uid)) = target.filter(|_| create(call)) else {
-        return Ok(None);
-    };
-    let items = if let Some(id) = recorded(call)? {
-        dispatch::items(call.db, &id)?
-    } else {
-        items::identify(call, name, uid)?
-    };
-    if items.len() < 2 {
-        return Ok(None);
-    }
-    let Some(selected) = select(&items, uid, call.args)? else {
-        return Ok(None);
-    };
-    let mut turn = call.turn.clone();
-    turn["dispatch_constraints"] = selected.constraints.clone();
-    turn["dispatch_evidence"] = json!(external_text(&selected.evidence)?);
-    Ok(Some(turn))
-}
-
-pub(super) fn constrain(db: &Connection, turn: &mut Value, effect: &Value) -> Result<()> {
-    if !effect["dispatch_item"].is_object() {
-        return Ok(());
-    }
-    let Some(item) = item(effect)? else {
+        .optional()?;
+    let Some((source, limits)) = frozen else {
         return Ok(());
     };
-    let list = dispatch::items(db, item.source)?;
-    let selected = list
-        .iter()
-        .find(|part| part.uid == item.uid && part.slot == item.slot)
-        .ok_or_else(|| Error::Conflict("invalid_dispatch_item".into()))?;
-    if list.len() > 1 {
-        turn["dispatch_constraints"] = selected.constraints.clone();
-        turn["dispatch_evidence"] = json!(external_text(&selected.evidence)?);
+    let target = &effect["target"];
+    let project = field(target, "project")?;
+    let leadership = director::appointment(call.db)?;
+    if limits["project"] != project
+        || !limits["hold"].is_boolean()
+        || !limits["read_only"].is_boolean()
+        || limits["clause"].as_u64().is_none()
+        || !limits.as_object().is_some_and(|l| {
+            l.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "project"
+                        | "hold"
+                        | "read_only"
+                        | "clause"
+                        | "meeting_first"
+                        | "meeting_decision"
+                )
+            })
+        })
+        || (limits["hold"] == true
+            && !matches!(effect["dispatch"].as_str(), Some("hold" | "register")))
+        || (limits["read_only"] == true && effect["input"]["work_kind"] != "read_only")
+        || director::authority::permits_dispatch(&leadership["policy"], project, uid, now_ms())
+    {
+        return conflict("legacy_goal_requires_review");
     }
+    let mut item = json!({"source":source,"slot":0});
+    for flag in ["meeting_first", "meeting_decision"] {
+        if let Some(value) = limits.get(flag) {
+            if !value.is_boolean() {
+                return conflict("legacy_goal_requires_review");
+            }
+            item[flag] = value.clone();
+        }
+    }
+    let leader = field(target, "leader")?;
+    let identity = address::person(call.db, leader)?.address.identity;
+    let binding = json!({"source":"leader","dispatcher":leader,"target":{"project":project,"instance":uid,"version":target["version"]},
+        "leader":{"agent":leader,"identity":identity,"appointment":target["appointment"]}});
+    effect["coordination"] = json!({"source":"leader","binding":binding});
+    effect["dispatch_item"] = item;
     Ok(())
-}
-
-/// Recompute the binding at approval too. A new board version, a new host or
-/// a different plan id cannot create another item or change its incarnation.
-pub(super) fn attach(call: &Call<'_>, mut preview: Preview) -> Result<Preview> {
-    let Preview::Plan(ref mut effect) = preview else {
-        return Ok(preview);
-    };
-    if !create(call) {
-        return Ok(preview);
-    }
-    let name = field(&effect["target"], "project")?;
-    let uid = field(&effect["target"], "instance")?;
-    let (origin, list) = frozen(call, name, uid)?;
-    let Some(selected) = select(&list, uid, call.args)? else {
-        return Ok(Preview::Unavailable("outside_dispatch_items"));
-    };
-    let mut binding = json!({"source":origin,"slot":selected.slot});
-    if let Some(prev) = selected.constraints["after"].as_u64() {
-        let dependency = list
-            .get(prev as usize)
-            .filter(|item| item.slot == prev && prev < selected.slot)
-            .ok_or_else(|| Error::Conflict("invalid_dispatch_dependency".into()))?;
-        let item = Item {
-            uid: &dependency.uid,
-            source: &origin,
-            slot: prev,
-        };
-        let Some(order) = item
-            .lookup(call.db, Action::Root)?
-            .filter(|r| r.state == "completed")
-            .and_then(|r| r.receipt)
-        else {
-            return Ok(Preview::Unavailable("dispatch_dependency_pending"));
-        };
-        let goal = field(&order, "goal")?;
-        if uid == dependency.uid {
-            binding["depends_on"] = json!([goal]);
-        } else {
-            let project = field(&order, "project")?;
-            lookup::project_ref(call.db, project, &dependency.uid)?;
-            let p = Store::query_project(call.db, project)?
-                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-            let b = Board::load(call.db, &p)?;
-            if b.orders[b.index(goal)?].state != "ACCEPTED" {
-                return Ok(Preview::Unavailable("dispatch_dependency_pending"));
-            }
-        }
-    }
-    for key in ["meeting_first", "meeting_decision"] {
-        if let Some(confirmed) = selected.constraints[key].as_bool() {
-            binding[key] = json!(confirmed);
-            if effect["action"] == "consult_manager" {
-                effect["context"]["constraints"][key] = json!(confirmed);
-            }
-        }
-    }
-    if effect["action"] == "consult_manager" && list.len() > 1 {
-        effect["context"]["user"] = json!(external_text(&selected.evidence)?);
-        effect["context"]["item"] = json!(selected.slot + 1);
-    }
-    effect["dispatch_item"] = binding;
-    Ok(preview)
 }
 
 fn item(effect: &Value) -> Result<Option<Item<'_>>> {
@@ -241,180 +131,6 @@ fn completed(db: &Connection, item: Item<'_>) -> Result<Option<Value>> {
     Ok(Some(request))
 }
 
-fn replay_receipt(old: &Value, args: &Value) -> Value {
-    let mut changes = serde_json::Map::new();
-    for k in [
-        "dispatch",
-        "work_kind",
-        "write_paths",
-        "require_independent",
-        "children",
-        "meetings",
-        "scope",
-        "goal",
-        "outcome",
-        "acceptance",
-        "verification",
-        "secretary_selection",
-    ] {
-        if let Some(v) = args.get(k) {
-            if *v != old["input"][k] {
-                changes.insert(
-                    k.to_owned(),
-                    json!({"original":old["input"][k],"ignored":v}),
-                );
-            }
-        }
-    }
-    json!({"state":"done","confirmed":true,"replay":true,"completed_action":"create",
-        "request":old["id"],"result":old["receipt"]["result"],"receipt_ref":old["receipt"]["receipt_ref"],
-        "scope_changes":changes,"no_new_information":true})
-}
-
-/// A retry referring to an interrupted manager dispatch must reconcile
-/// the original operation. A fresh user request has no such reference.
-pub(in crate::store::work::personal) fn prior(
-    call: &Call<'_>,
-    previous: &Value,
-) -> Result<Option<Value>> {
-    if !create(call) || !previous["request"].is_string() {
-        return Ok(None);
-    }
-    let r = get(call.db, field(previous, "request")?)?;
-    if !r["effect"]["dispatch_item"].is_object() {
-        return Ok(None);
-    }
-    let Some(i) = item(&r["effect"])? else {
-        return Ok(None);
-    };
-    if r["session"] != call.session() || r["requester"]["identity"] != call.turn["to"]["identity"] {
-        return conflict("receipt_recipient_changed");
-    }
-    let project = field(&r["effect"]["target"], "project")?;
-    lookup::project_ref(call.db, project, i.uid)?;
-    let Some(manager) = i.lookup(call.db, Action::Manager)? else {
-        return Ok(None);
-    };
-
-    let reply = if let Some(old) = completed(call.db, i)? {
-        replay_receipt(&old, call.args)
-    } else {
-        json!({"state":"unavailable","reason":"existing_manager_dispatch","request":manager.operation,
-            "dispatch_state":manager.state,"replay":true})
-    };
-    call.record(
-        &json!({"kind":"plan_guard","project":project,"instance":i.uid}),
-        reply,
-    )
-    .map(Some)
-}
-
-/// A human may edit the uncommitted child of a completed consultation.
-/// This never authorizes a new dispatch. The replacement must pass through
-/// the original office binding and a new concrete review.
-pub(super) fn revising(call: &Call<'_>, prior: &Value) -> bool {
-    create(call)
-        && prior["kind"] == "plan"
-        && prior["state"] == "superseded"
-        && prior["decision"]["decision"] == "edit"
-        && prior["effect"]["kind"] == "goal"
-        && prior["effect"]["action"] == "create"
-        && prior["effect"]["coordination"]["source"] == "manager"
-        && prior["effect"]["coordination"]["request"].is_string()
-}
-
-/// Check before constructing any new plan, even if its current manager,
-/// host, or scope would now fail preflight. Only current turn owners enter.
-pub(super) fn replay(
-    call: &Call<'_>,
-    project: Option<&(String, String)>,
-    prior: &Value,
-) -> Result<Option<Value>> {
-    if !create(call) {
-        return Ok(None);
-    }
-    let resolved;
-    let (name, uid) = if let Some(target) = project {
-        target
-    } else {
-        let refs = call.targets()?;
-        if refs.len() != 1 || lookup::needs_project_clarification(&refs) {
-            return Ok(None);
-        }
-        resolved = (
-            field(&refs[0], "project")?.to_owned(),
-            field(&refs[0], "instance")?.to_owned(),
-        );
-        &resolved
-    };
-    let id = recorded(call)?;
-    let Some(id) = id else {
-        return Ok(None);
-    };
-    let list = dispatch::items(call.db, &id)?;
-    let resource = json!({"kind":"plan_guard","project":name,"instance":uid});
-    let Some(selected) = select(&list, uid, call.args)? else {
-        return call
-            .record(
-                &resource,
-                json!({"state":"unavailable","reason":"outside_dispatch_items"}),
-            )
-            .map(Some);
-    };
-    let i = Item {
-        uid,
-        source: &id,
-        slot: selected.slot,
-    };
-    if i.lookup(call.db, Action::Root)?
-        .is_some_and(|record| record.state == "cancelled")
-    {
-        return call
-            .record(
-                &resource,
-                json!({"state":"unavailable","reason":"declined_dispatch_item","replay":true}),
-            )
-            .map(Some);
-    }
-    if let Some(old) = completed(call.db, i)? {
-        return call
-            .record(&resource, replay_receipt(&old, call.args))
-            .map(Some);
-    }
-    let manager = i.lookup(call.db, Action::Manager)?;
-    if revising(call, prior) {
-        let e = &prior["effect"];
-        if prior["turn"] != call.key()
-            || prior["session"] != call.session()
-            || prior["requester"]["identity"] != call.turn["to"]["identity"]
-            || prior["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
-            || e["target"]["instance"] != uid.as_str()
-            || e["dispatch_item"]["source"] != id
-            || e["dispatch_item"]["slot"] != selected.slot
-            || !manager.as_ref().is_some_and(|r| {
-                r.state == "completed"
-                    && e["coordination"]["request"] == r.operation
-                    && r.receipt.is_some()
-            })
-        {
-            return conflict("stale_manager_revision");
-        }
-        return Ok(None);
-    }
-    if let Some(manager) = manager {
-        // Approval, refusal and reconciliation all stay with the same
-        // consultation. A changed route cannot skip a pending decision.
-        return call
-            .record(
-                &resource,
-                json!({"state":"unavailable","reason":"existing_manager_dispatch",
-            "request":manager.operation,"dispatch_state":manager.state,"replay":true}),
-            )
-            .map(Some);
-    }
-    Ok(None)
-}
-
 /// A delayed approval or perform callback may arrive after the manager and
 /// the root have both committed. Resolve the original receipt without granting
 /// a new authorization or waking the secretary a second time.
@@ -438,52 +154,6 @@ pub(in crate::store::work::personal) fn saved(db: &Connection, r: &Value) -> Res
     }
     lookup::project_ref(db, field(&e["target"], "project")?, i.uid)?;
     Ok(Some(old["receipt"].clone()))
-}
-
-pub(super) fn reserve_manager(db: &Connection, r: &Value) -> Result<String> {
-    let id = field(r, "id")?;
-    let Some(i) = item(&r["effect"])? else {
-        return Ok(id.into());
-    };
-    if i.lookup(db, Action::Root)?.is_some() {
-        return conflict("root_already_created");
-    }
-    match i.reserve(db, Action::Manager, id, id)? {
-        None => Ok(id.into()),
-        Some(prev) if prev.operation == id && prev.state == "unsent" => {
-            let attempt = mint_random_hex(16)?;
-            i.retry(db, Action::Manager, &prev.attempt, &attempt)?;
-            Ok(attempt)
-        }
-        Some(_) => conflict("manager_already_started"),
-    }
-}
-
-pub(super) fn sent(db: &Connection, r: &Value, attempt: &str) -> Result<()> {
-    if let Some(i) = item(&r["effect"])? {
-        if i.lookup(db, Action::Root)?.is_some() {
-            return conflict("root_already_created");
-        }
-        i.sent(db, Action::Manager, attempt)?;
-    }
-    Ok(())
-}
-
-pub(super) fn received(db: &Connection, r: &Value, attempt: &str, result: &Value) -> Result<()> {
-    if let Some(i) = item(&r["effect"])? {
-        i.record_reply(db, Action::Manager, attempt, result)?;
-    }
-    Ok(())
-}
-
-pub(super) fn finish_manager(db: &Connection, r: &Value, result: &Value) -> Result<()> {
-    if let Some(i) = item(&r["effect"])? {
-        if i.lookup(db, Action::Root)?.is_some() {
-            return conflict("root_already_created");
-        }
-        i.complete(db, Action::Manager, field(result, "attempt")?, result)?;
-    }
-    Ok(())
 }
 
 pub(in crate::store::work::personal) enum Interruption {
@@ -511,7 +181,9 @@ pub(in crate::store::work::personal) fn interrupt(
         return conflict("stale_dispatch_attempt");
     }
     write(db, || match why {
-        Interruption::BeforeSend => i.unsent(db, Action::Manager, &record.attempt),
+        Interruption::BeforeSend if record.state == "reserved" => {
+            i.unsent(db, Action::Manager, &record.attempt)
+        }
         Interruption::Unknown if record.state == "sent" => {
             i.unknown(db, Action::Manager, &record.attempt)
         }
@@ -552,37 +224,4 @@ pub(super) fn finish_root(db: &Connection, r: &Value, result: &mut Value) -> Res
         result["items"] = json!(all.len());
     }
     i.complete(db, Action::Root, field(r, "id")?, result)
-}
-
-/// Rejecting one of several explicitly independent items cannot authorize the
-/// refused item under a different tool proposal. Keep the other items visible.
-pub(in crate::store::work::personal) fn decline(db: &Connection, r: &Value) -> Result<Vec<u64>> {
-    if !r["effect"]["dispatch_item"].is_object() {
-        return Ok(vec![]);
-    }
-    let Some(i) = item(&r["effect"])? else {
-        return Ok(vec![]);
-    };
-    let id = field(r, "id")?;
-    write(db, || {
-        if i.reserve(db, Action::Root, id, id)?.is_some() {
-            return conflict("root_already_created");
-        }
-        i.cancel(db, Action::Root, id)?;
-        let mut pending = Vec::new();
-        for part in dispatch::items(db, i.source)? {
-            let item = Item {
-                source: i.source,
-                uid: &part.uid,
-                slot: part.slot,
-            };
-            if part.constraints["after"].is_null()
-                && item.lookup(db, Action::Root)?.is_none()
-                && item.lookup(db, Action::Manager)?.is_none()
-            {
-                pending.push(part.slot + 1);
-            }
-        }
-        Ok(pending)
-    })
 }

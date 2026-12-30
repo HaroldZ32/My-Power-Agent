@@ -60,14 +60,6 @@ impl ControlPlaneHandle {
                 if let Some(key) = reply["interrupt"].as_str() {
                     self.services.interrupt_personal(key)
                 }
-                for id in reply["stop_managers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    self.services.interrupt_manager_request(id);
-                }
                 self.event_bus().personal_event(json!({"revoked":true}));
                 Ok(reply)
             }
@@ -101,11 +93,6 @@ impl ControlPlaneHandle {
                 } else {
                     self.secretary_store(req).await?
                 };
-                if reply["state"] == "cancelled" {
-                    if let Some(id) = reply["id"].as_str() {
-                        self.services.interrupt_manager_request(id);
-                    }
-                }
                 if let Some(dispatch) = reply
                     .as_object_mut()
                     .and_then(|v| v.remove("native_dispatch"))
@@ -155,9 +142,6 @@ impl ControlPlaneHandle {
             }
             Some("personal.interrupt") => {
                 let reply = self.secretary_store(req).await?;
-                if let Some(id) = reply["stop_manager"].as_str() {
-                    self.services.interrupt_manager_request(id);
-                }
                 if let Some(key) = reply["request_id"].as_str() {
                     self.services.interrupt_personal(key);
                     self.event_bus().personal_event(json!({"request_id":key}));
@@ -253,31 +237,6 @@ impl ControlPlaneHandle {
                 // Revalidate the candidate with the manager's actual selection.
                 // Never repeat the consultation or hold the lock during I/O.
                 discovery = Some(self.run_chat_model_discovery(plan).await);
-                continue;
-            }
-            if result["manager_job"].is_object() {
-                drop(guard);
-                let _manager = queue::acquire(
-                    &self.manager_lock,
-                    self.event_bus().subscribe_personal(),
-                    || async {
-                        let current = self
-                            .secretary_store(json!({"action":"personal.request","id":id}))
-                            .await?;
-                        Ok::<_, ControlError>(current["state"] == "executing")
-                    },
-                )
-                .await?
-                .ok_or_else(|| invalid("manager_request_expired"))?;
-                let job = &result["manager_job"];
-                let status = self.secretary_store(json!({"action":"status"})).await?;
-                if status["version"] != job["version"] {
-                    return Err(invalid("manager_service_changed"));
-                }
-                let prompt = json!({"context":job["context"],"reviewed_manager_request":id,"manager_attempt":job["attempt"],
-                    "instructions":prompts::manager(&job["context"])});
-                self.service_turn(ServiceRole::Manager, &status, prompt, None)
-                    .await?;
                 continue;
             }
             if result["project_job"].is_object() {
@@ -391,10 +350,6 @@ impl ControlPlaneHandle {
                 Err(error) => store["reason"] = json!(error.code()),
             }
             if let Ok(done) = cp.secretary_store(store).await {
-                if let Some(id) = done.get("manager_consultation") {
-                    cp.event_bus().personal_event(json!({"request_id":visible}));
-                    cp.continue_plan(id).await;
-                }
                 cp.event_bus().personal_event(
                     json!({"request_id":visible,"recover":done["progress"]["wake"].is_string()}),
                 );
@@ -465,6 +420,9 @@ impl ControlPlaneHandle {
         // Waiting owns no host. Completion, cancellation, contact changes
         // and mailbox activity wake the same reservation for revalidation.
         let (turn, _guard) = wait.await?;
+        if turn["dispatch_protocol"] != 2 && !turn["order_report"].is_object() {
+            return Err(invalid("review_required_after_upgrade"));
+        }
         self.event_bus()
             .personal_event(json!({"request_id":turn.get("parent_turn").unwrap_or(key)}));
         let mut preserve_original_turn_seat = false;
@@ -559,22 +517,13 @@ impl ControlPlaneHandle {
             if turn["prior_failure"].is_object() {
                 input["prior_failure"] = context::failure(&turn["prior_failure"]);
             }
-            if turn["dispatch_protocol"] != 2 && turn["prior_failure"].is_object() {
-                input["follow_up_guidance"] = json!(
-                    "Interpret the current message in context, in the user's language. The prior consultation ended before project work. Explain questions about the failure from the receipt and read tools only. A previous task, suggestion, read permission or failure is not a new instruction. If the user requests action now, mark its purpose with after_failure on the relevant proposal. Change settings only when requested. Ask only if the user's intended action remains unclear."
-                );
-            }
             if preserve_original_turn_seat {
                 input["preserve_original_turn_seat"] = json!(true);
             }
         }
         if !secretary && turn["dispatch_role"].is_string() {
             input["dispatch_role"] = turn["dispatch_role"].clone();
-            if turn["dispatch_protocol"] == 2 {
-                input["instructions"] = json!(prompts::DIRECT);
-            } else {
-                input["instructions"] = json!(format!("{} {}", prompts::DIRECT, prompts::DISPATCH));
-            }
+            input["instructions"] = json!(prompts::DIRECT);
         } else if !secretary && turn["manager"] == true {
             input["instructions"]=json!("Answer in the user's language. You have no current project dispatch authority in this office. Explain this boundary on assignment requests. Never claim to have dispatched work.");
         }
@@ -596,7 +545,11 @@ impl ControlPlaneHandle {
                     .as_array()
                     .is_some_and(|a| a.len() > 64));
             }
-            input["planning_guidance"]=json!("Use the authenticated project references. Preserve each independent item's number across retries. A resumed answer may resolve only its question and uses no item number. Treat review and manager reservations as pending. Only a receipt containing a goal establishes creation.");
+            if secretary || turn["dispatch_role"].is_string() {
+                input["planning_guidance"] = json!(prompts::dispatch_v2(secretary));
+            } else {
+                input.as_object_mut().unwrap().remove("planning_guidance");
+            }
             if turn["resume_id"].is_string() {
                 input["answer_to"] = turn["root_question_id"].clone();
             }
@@ -719,9 +672,6 @@ impl ControlPlaneHandle {
             Ok(mut reply) if reply["resume"].is_object() => {
                 self.start_personal(reply["resume"].take())
             }
-            Ok(reply) if reply["manager_service"]==true=>{
-                self.event_bus().personal_event(json!({"recover":true,"request_id":reply["turn"]}));
-            }
             Ok(_) => (),
             Err(error) => {
                 if let Ok(out)=self.secretary_store(
@@ -800,7 +750,6 @@ impl ControlPlaneHandle {
                     },
                     ev=events.recv()=>match ev{
                         Ok(v) if v["recover"]==true=>{dispatch=true;break;},
-                        Ok(v) if v["manager_receipt"].is_string()=>break,
                         Ok(_)=>(),
                         Err(RecvError::Closed)=>return,
                         Err(RecvError::Lagged(_))=>{dispatch=true;break},

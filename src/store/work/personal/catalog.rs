@@ -9,15 +9,9 @@ fn mcp_tool(
     name: &str,
     description: &str,
     required: &[&str],
-    mut properties: Value,
+    properties: Value,
     read_only: bool,
 ) -> Value {
-    if PlanTool::parse(name).is_some() || name == "chat_follow" {
-        properties["after_failure"] = json!({
-            "type":"string","enum":["explain","retry","change_settings","new_request"],
-            "description":"When prior_failure is present, interpret the CURRENT user message in context. Questions need only read tools and an explanation. For an explicit request to act, identify its purpose before proposing. A failure alone never requests settings changes or retries. This is not approval."
-        });
-    }
     json!({
         "name": name,
         "description": description,

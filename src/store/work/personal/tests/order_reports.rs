@@ -35,10 +35,10 @@ fn create(b: &mut Board, parent: Option<&str>, scope: &str) -> String {
 
 // Exercise the same sealed item and root transaction as the issuing path,
 // with no dependency on the model's chosen wording or the daemon.
-fn dispatch(s: &mut Store, items: u64) -> Vec<String> {
+fn legacy_dispatch(s: &mut Store, items: u64) -> Vec<String> {
     team(s, "delta");
     let mut user = message(&s.db, "issue");
-    user["text"] = json!("Private original instruction. Export JSON. Export CSV.");
+    user["text"] = json!(mint_random_hex(16).unwrap());
     begin_with_read_policy(&s.db, &user, true).unwrap();
     let t = launch(&s.db, "issue").unwrap();
     let tx = s.db.transaction().unwrap();
@@ -60,15 +60,7 @@ fn dispatch(s: &mut Store, items: u64) -> Vec<String> {
     };
     for slot in 0..items {
         item(slot)
-            .freeze(
-                &tx,
-                if slot == 0 {
-                    "Export JSON"
-                } else {
-                    "Export CSV"
-                },
-                &json!({}),
-            )
+            .freeze(&tx, field(&user, "text").unwrap(), &json!({}))
             .unwrap();
     }
     seal(&tx, &src).unwrap();
@@ -100,6 +92,44 @@ fn dispatch(s: &mut Store, items: u64) -> Vec<String> {
     .unwrap();
     assert_eq!(receipt(&s.db, "issue").unwrap()["status"], "done");
     ids
+}
+
+fn dispatch(s: &mut Store, items: u64) -> Vec<String> {
+    team(s, "delta");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+    s.secretary(
+        &json!({"action":"access","version":v,"project":"delta","instance":uid,"enabled":true}),
+    )
+    .unwrap();
+    let mut user = message(&s.db, "issue");
+    user["dispatch_protocol"] = json!(2);
+    user["text"] = json!(mint_random_hex(16).unwrap());
+    s.secretary(&user).unwrap();
+    let turn = launch(&s.db, "issue").unwrap();
+    let spec =
+        json!({"project_ref":uid,"work_kind":"change","outcome":mint_random_hex(16).unwrap()});
+    let mut args = json!({"action":"create"});
+    if items == 1 {
+        args.as_object_mut()
+            .unwrap()
+            .extend(spec.as_object().unwrap().clone());
+    } else {
+        args["items"] = json!(vec![spec; items as usize]);
+    }
+    let reply=s.secretary(&json!({"action":"personal.tool","request_id":"issue","tool":"chat_goal","actor":turn["to"]["id"],"attempt":turn["starts"],"args":args})).unwrap().value;
+    let roots = if items == 1 {
+        vec![field(&reply, "goal").unwrap().to_owned()]
+    } else {
+        reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| field(r, "goal").unwrap().to_owned())
+            .collect()
+    };
+    finish(&s.db,&json!({"action":"personal.finish","request_id":"issue","answer":mint_random_hex(8).unwrap()})).unwrap();
+    roots
 }
 
 fn submit(o: &mut Order, evidence: &str) {
@@ -226,7 +256,9 @@ fn v17_replay_after_transaction_faults_delivers_once_and_only_sends_verified_con
     assert_eq!(recovery::tick(&s.db, now_ms()).unwrap()["jobs"], json!([]));
     let turn = launch(&s.db, key).unwrap();
     assert_eq!(turn["order_report"]["evidence"], "passed checks");
-    assert!(!turn.to_string().contains("Private original instruction"));
+    assert!(!turn
+        .to_string()
+        .contains(field(&receipt(&s.db, "issue").unwrap(), "text").unwrap()));
     for key in ["history", "open_matters", "continuation", "earlier_answers"] {
         assert!(turn[key].is_null());
     }

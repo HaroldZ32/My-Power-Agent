@@ -1,7 +1,5 @@
 use super::*;
-mod dispatch_replay;
 mod manager_queue_checks;
-mod manager_routing;
 
 fn call(db: &Connection, tool: &str, args: Value) -> Value {
     requests::tool(
@@ -14,7 +12,7 @@ fn call(db: &Connection, tool: &str, args: Value) -> Value {
 
 fn start(db: &Connection) {
     let mut msg = message(db, "long");
-    msg["text"] = json!("给 delta 建一个任务，做一个导出功能");
+    msg["text"] = json!(mint_random_hex(16).unwrap());
     begin(db, &msg).unwrap();
     launch(db, "long").unwrap();
 }
@@ -31,74 +29,6 @@ fn resume(db: &Connection, request: &Value, decision: Value) -> Value {
     req["revision"] = request["revision"].clone();
     requests::decide(db, &req).unwrap();
     launch(db, "long").unwrap()
-}
-
-fn dispatch_receipt(db: &Connection) -> Value {
-    let turn = receipt(db, "long").unwrap();
-    assert_eq!(turn["status"], "done");
-    assert_eq!(turn["starts"], 1);
-    assert_eq!(turn["continuation"]["confirmed"], true);
-    assert_eq!(turn["progress"]["attempt"], 1);
-    assert_eq!(turn["progress"]["last_kind"], "receipt");
-    assert!(turn["progress"]["wait"].is_null());
-    assert!(turn["progress"]["wake"].is_null());
-    assert_eq!(
-        launch(db, "long").unwrap_err().code(),
-        "personal_turn_inactive"
-    );
-    turn
-}
-
-#[test]
-fn secretary_can_propose_after_many_lookups_and_keep_the_latest_evidence() {
-    let mut s = store();
-    team(&mut s, "delta");
-    start(&s.db);
-    for n in 0..24 {
-        let r = call(
-            &s.db,
-            "chat_lookup",
-            json!({"view":"history","query":format!("item {n}")}),
-        );
-        assert_eq!(r["state"], "verified");
-    }
-    let goal = call(
-        &s.db,
-        "chat_goal",
-        json!({"action":"create","project":"delta",
-        "work_kind":"change","write_paths":["src"],"outcome":"Report export",
-        "scope":"reports","acceptance":"CSV opens","verification":"test quoting"}),
-    );
-    assert_eq!(goal["state"], "waiting");
-    let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
-    assert!(Board::load(&s.db, &project).unwrap().orders.is_empty());
-    let waiting = finish(
-        &s.db,
-        &json!({"action":"personal.finish","request_id":"long","reason":"service_interrupted"}),
-    )
-    .unwrap();
-    assert_eq!(waiting["status"], "waiting");
-    let pending = requests::get(&s.db, goal["request"].as_str().unwrap()).unwrap();
-    assert_eq!(pending["state"], "executing");
-    assert_eq!(pending["decision"]["decision"], "dispatch");
-    assert_eq!(pending["decision"]["source"], "leader");
-    let run = json!({"action":"personal.perform","id":goal["request"],"resume":true});
-    let done = s.secretary(&run).unwrap().value;
-    assert_eq!(done["state"], "done");
-    let replay = s.secretary(&run).unwrap().value;
-    assert_eq!(replay["result"], done["result"]);
-    assert!(replay.get("resume").is_none());
-    assert_eq!(Board::load(&s.db, &project).unwrap().orders.len(), 1);
-    assert!(done["resume"].is_null());
-    let turn = dispatch_receipt(&s.db);
-    let (_, checked) = requests::turn_evidence(&s.db, &turn).unwrap();
-    assert_eq!(checked.last().unwrap()["call_id"], goal["call_id"]);
-    begin(&s.db, &message(&s.db, "next")).unwrap();
-    let history = launch(&s.db, "next").unwrap()["history"].clone();
-    assert_eq!(
-        history[0]["evidence"].as_array().unwrap().last().unwrap()["call_id"],
-        goal["call_id"]
-    );
 }
 
 #[test]
@@ -181,228 +111,6 @@ fn business_views_require_no_new_host_or_grant_and_memory_stays_out_of_lookup() 
     );
     assert_eq!(p["state"], "waiting");
     assert_eq!(p["revision"], 1);
-}
-
-fn manager(store: &mut Store, name: &str) {
-    team(store, name);
-    store.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":1})).unwrap();
-    people::insert(&store.db, "8921", "Alex").unwrap();
-    let uid = knowledge::uid(&store.db, name).unwrap();
-    director::replace_appointment(
-        &store.db,
-        Some("8921"),
-        &json!({"level":2,"projects":{(name):uid},"expires_ms":now_ms()+60000,"advice_calls":4}),
-    )
-    .unwrap();
-}
-
-fn delegate(s: &mut Store, text: &str, args: Value) -> Value {
-    let mut msg = message(&s.db, "long");
-    msg["text"] = json!(text);
-    begin(&s.db, &msg).unwrap();
-    launch(&s.db, "long").unwrap();
-    let p = requests::tool(
-        &s.db,
-        &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
-        "tool":"chat_goal","args":args,"platform":{"installed":["pi","codex"]}}),
-    )
-    .unwrap();
-    assert_eq!(p["state"], "waiting", "{p}");
-    let turn = finish(
-        &s.db,
-        &json!({"action":"personal.finish","request_id":"long","reason":"service_interrupted"}),
-    )
-    .unwrap();
-    if turn["manager_consultation"].is_null() {
-        return p;
-    }
-    let mut run = json!({"action":"personal.perform","id":p["request"],"platform":{"installed":["pi","codex"]},"resume":true});
-    let first = s.secretary(&run).unwrap().value;
-    if first["manager_job"].is_null() {
-        assert_eq!(first["state"], "done", "{first}");
-        let replay = s.secretary(&run).unwrap().value;
-        assert!(replay["resume"].is_null());
-        assert_eq!(replay["result"], first["result"]);
-        return first;
-    }
-    run["phase"] = json!("manager_check");
-    assert_eq!(s.secretary(&run).unwrap().value["valid"], true);
-    run.as_object_mut().unwrap().remove("phase");
-    s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show local date","scope":"Clock","acceptance":"Correct date","verification":"Unit test"}})).unwrap();
-    let done = s.secretary(&run).unwrap().value;
-    let replay = s.secretary(&run).unwrap().value;
-    assert!(replay["resume"].is_null());
-    done
-}
-
-#[test]
-fn manager_routes_one_scoped_goal_and_keeps_the_original_dispatch_intent() {
-    let name = "My-Power-Agent";
-    for mode in ["queue", "execute", "hold", "register"] {
-        let mut s = store();
-        manager(&mut s, name);
-        let done = delegate(
-            &mut s,
-            "给MPA工程下个指令，让AGENT能看见日期",
-            json!({
-            "action":"create","project":name,"work_kind":"change","write_paths":["src"],"dispatch":mode}),
-        );
-        assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
-        let p = Store::query_project(&s.db, name).unwrap().unwrap();
-        let b = Board::load(&s.db, &p).unwrap();
-        assert_eq!(b.orders.len(), 1);
-        assert_eq!(b.orders[0].write_paths, ["src"]);
-        assert_eq!(b.orders[0].state == "DRAFT", mode == "register");
-        let effect: Value=s.db.query_row("SELECT body->'effect' FROM chat_requests WHERE decision->>'decision'='manager_execute'",[],|r|stored_json(r.get(0)?)).unwrap();
-        if mode == "register" {
-            assert_eq!(done["resume"]["status"], "queued");
-            let turn = receipt(&s.db, "long").unwrap();
-            assert_eq!(turn["status"], "queued");
-            assert_eq!(turn["starts"], 1);
-            assert_eq!(turn["continuation"]["confirmed"], true);
-        } else {
-            assert!(done["resume"].is_null(), "{mode} {done}");
-            dispatch_receipt(&s.db);
-        }
-        assert_eq!(effect["dispatch"], mode);
-        assert_eq!(effect["input"]["planning"], true);
-        assert_eq!(effect["input"]["work_kind"], "change");
-        assert!(effect["grant"].is_null());
-        if matches!(mode, "execute" | "hold") {
-            assert_eq!(effect["input"]["dispatch_intent"], mode);
-        }
-        assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
-        assert!(!b.automatic);
-    }
-}
-
-#[test]
-fn secretary_selection_cannot_override_a_scoped_dispatcher_or_force_an_approval() {
-    for appointed in [true, false] {
-        let mut s = store();
-        if appointed {
-            manager(&mut s, "delta")
-        } else {
-            team(&mut s, "delta")
-        }
-        let applied = delegate(
-            &mut s,
-            "请秘书给 delta 登记一个任务",
-            json!({
-            "action":"create","project":"delta","dispatch":"register","secretary_selection":true,
-            "outcome":"Export","scope":"Reports","acceptance":"CSV","verification":"Run tests"}),
-        );
-        assert_eq!(applied["result"]["state"], "DRAFT", "{applied}");
-        assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
-        let (source, decision): (String, String) =
-            s.db.query_row(
-                "SELECT body->>'$.effect.coordination.source',decision->>'decision'
-          FROM chat_requests WHERE body->>'$.effect.action'='create'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(source, if appointed { "manager" } else { "leader" });
-        assert_eq!(
-            decision,
-            if appointed {
-                "manager_execute"
-            } else {
-                "dispatch"
-            }
-        );
-        assert!(director::appointment(&s.db).unwrap()["policy"]
-            .get("advice_used")
-            .is_none());
-    }
-}
-
-fn seed_history(db: &Connection) {
-    let m = message(db, "seed");
-    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
-      INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
-      SELECT ?1,'previous-'||i,'seed','done',json_object('prompt','entry '||i,'answer','ok'),i,i FROM n",
-      [m["to"]["identity"].as_str()]).unwrap();
-}
-
-fn hundred_pages(db: &Connection) {
-    let mut args = json!({"view":"history"});
-    for page in 1..=100 {
-        let r = call(db, "chat_lookup", args.clone());
-        assert_eq!(r["items"].as_array().unwrap().len(), 10);
-        let p = receipt(db, "long").unwrap()["progress"].clone();
-        assert_eq!(p["version"], page);
-        assert_eq!(p["stalls"], 0);
-        assert_eq!(p["attempt"], 1);
-        assert_eq!(r["cursor"].is_object(), page < 100);
-        args["cursor"] = r["cursor"].clone();
-    }
-    assert!(receipt(db, "long").unwrap()["progress"].to_string().len() < 512);
-}
-
-#[test]
-fn hundred_valid_pages_then_one_goal_with_or_without_a_manager() {
-    for appointed in [false, true] {
-        let mut s = store();
-        if appointed {
-            manager(&mut s, "delta")
-        } else {
-            team(&mut s, "delta")
-        }
-        seed_history(&s.db);
-        let mut msg = message(&s.db, "long");
-        msg["text"] = json!("给 delta 工程登记一个任务，让 Agent 能看到当前日期");
-        begin(&s.db, &msg).unwrap();
-        launch(&s.db, "long").unwrap();
-        hundred_pages(&s.db);
-        let platform = json!({"installed":["pi","codex"]});
-        let proposal=requests::tool(&s.db,&json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),"tool":"chat_goal",
-            "args":{"action":"create","project":"delta","dispatch":"queue","work_kind":"change","write_paths":["src"],
-             "outcome":"Show date","scope":"clock","acceptance":"Correct date","verification":"Test clock"},
-            "platform":platform})).unwrap();
-        let waiting = finish(
-            &s.db,
-            &json!({"action":"personal.finish","request_id":"long","reason":"service_interrupted"}),
-        )
-        .unwrap();
-        let id = &proposal["request"];
-        assert_eq!(waiting["progress"]["wait"]["id"], *id);
-        let mut run =
-            json!({"action":"personal.perform","id":id,"platform":platform,"resume":true});
-        if appointed {
-            assert_eq!(waiting["progress"]["wait"]["kind"], "manager");
-            assert_eq!(waiting["manager_consultation"], *id);
-            assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
-            run["phase"] = json!("manager_check");
-            s.secretary(&run).unwrap();
-            run.as_object_mut().unwrap().remove("phase");
-            s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"}})).unwrap();
-        } else {
-            assert_eq!(waiting["progress"]["wait"]["kind"], "operation");
-            let r = requests::get(&s.db, id.as_str().unwrap()).unwrap();
-            assert_eq!(r["decision"]["decision"], "dispatch");
-            assert_eq!(r["decision"]["source"], "leader");
-            assert_eq!(r["state"], "executing");
-        }
-        let result = s.secretary(&run).unwrap().value;
-        assert_eq!(result["state"], "done", "{result}");
-        assert!(s.secretary(&run).unwrap().value["resume"].is_null());
-        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
-        let b = Board::load(&s.db, &p).unwrap();
-        assert!(!b.automatic);
-        assert_eq!(b.orders.len(), 1);
-        let approvals: i64 =
-            s.db.query_row(
-                "SELECT count(*) FROM chat_requests WHERE decision->>'decision'='approve'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(approvals, 0);
-        assert!(result["resume"].is_null());
-        let turn = dispatch_receipt(&s.db);
-        assert_eq!(turn["continuation"]["result"]["goal"], b.orders[0].id);
-    }
 }
 
 #[test]
@@ -590,42 +298,6 @@ fn a_reviewed_new_appointment_permits_duty_without_new_endorsement() {
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["result"], end["result"]);
     assert_eq!(db.total_changes(), changes);
-    let mut input = message(db, "task");
-    input["text"] = json!("给 delta 工程登记一个任务，让 Agent 能看到当前日期");
-    begin(db, &input).unwrap();
-    launch(db, "task").unwrap();
-    let propose = |db: &Connection, tool: &str, args: Value| {
-        let ask = requests::tool(
-            db,
-            &json!({"request_id":"task","actor":secretary_id(db).unwrap(),"tool":tool,
-        "args":args,
-        "platform":{"installed":["pi","codex"]}}),
-        )
-        .unwrap();
-        assert_eq!(ask["state"], "waiting", "{ask}");
-        finish(
-            db,
-            &json!({"action":"personal.finish","request_id":"task","reason":"service_interrupted"}),
-        )
-        .unwrap()
-    };
-    let first = propose(
-        db,
-        "chat_goal",
-        json!({"action":"create","project":"delta","dispatch":"register"}),
-    );
-    let id = &first["manager_consultation"];
-    assert!(id.is_string(), "{first}");
-    let mut run = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi","codex"]},"resume":true});
-    assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
-    run["phase"] = json!("manager_check");
-    s.secretary(&run).unwrap();
-    assert!(s.secretary(&run).is_err());
-    run.as_object_mut().unwrap().remove("phase");
-    s.secretary(&json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock","acceptance":"Correct date","verification":"Test clock"}})).unwrap();
-    let applied = s.secretary(&run).unwrap().value;
-    assert_eq!(applied["resume"]["status"], "queued", "{applied}");
-    assert_eq!(applied["result"]["state"], "DRAFT");
     let policy = &director::appointment(&s.db).unwrap()["policy"];
     assert!(!director::authority::retired_parameters(policy));
     assert_eq!(policy["level"], 2);
@@ -653,81 +325,14 @@ fn repeated_page(db: &Connection) {
 }
 
 #[test]
-fn v20_independent_failures_after_verified_progress_can_recover_again() {
-    let s = store();
-    let db = &s.db;
-    start(db);
-    for attempt in 1..=4 {
-        dispatch(db, attempt);
-        let evidence = json!({"state":"verified","source":{"view":"progress","instance":"uid"},
-            "orders":[{"id":format!("new-{attempt}"),"state":"ready"}]});
-        let p = progress::observe(db, "long", &evidence).unwrap();
-        assert!(p["recovered_causes"].is_null());
-        assert_eq!(p["stalls"], 0);
-        repeated_page(db);
-        let pause = fail(db, attempt, "secretary_no_progress_loop");
-        assert_eq!(pause["status"], "queued", "{pause}");
-        let due = pause["progress"]["wait"]["check_ms"].as_i64().unwrap();
-        assert_eq!(
-            recovery::tick(db, due).unwrap()["jobs"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        let fresh = launch(db, "long").unwrap();
-        assert_eq!(fresh["starts"], attempt + 1);
-    }
-}
-
-#[test]
-fn stall_survives_restart_with_one_rebuild_and_no_duplicate_wakeup() {
-    let s = store();
-    let db = &s.db;
-    start(db);
-    dispatch(db, 1);
-    repeated_page(db);
-    let first = fail(db, 1, "secretary_no_progress_loop");
-    assert_eq!(first["status"], "queued", "{first}");
-    assert_eq!(first["progress"]["stage"], "rebuilding");
-    assert_eq!(first["round"], 1);
-    assert!(ready_round(db, "long", Some(1)).is_err());
-    recovery::recover_pending(db).unwrap();
-    let due = first["progress"]["wait"]["check_ms"].as_i64().unwrap();
-    assert_eq!(recovery::tick(db, due - 1).unwrap()["jobs"], json!([]));
-    let job = recovery::tick(db, due).unwrap();
-    assert_eq!(job["jobs"][0]["turn"]["request_id"], "long");
-    assert_eq!(recovery::tick(db, due).unwrap()["jobs"], json!([]));
-    let fresh = launch_round(db, "long", Some(1)).unwrap();
-    assert_eq!(fresh["starts"], 2);
-    assert_eq!(fresh["progress"]["rebuilt"], true);
-    assert_eq!(fresh["prompt"], first["prompt"]);
-    assert!(!fresh["checked_scopes"].as_array().unwrap().is_empty());
-    assert!(recovery::dispatch(db, &json!({"request_id":"long","attempt":1})).is_err());
-    dispatch(db, 2);
-    assert_eq!(
-        fail(db, 1, "secretary_no_progress_loop")["status"],
-        "generating"
-    );
-    call(
-        db,
-        "chat_lookup",
-        json!({"view":"history","query":"unknown again"}),
-    );
-    let stopped = fail(db, 2, "secretary_no_progress_loop");
-    assert_eq!(stopped["status"], "interrupted");
-    assert_eq!(stopped["progress"]["stage"], "reported");
-    recovery::recover_pending(db).unwrap();
-    assert_eq!(recovery::tick(db, i64::MAX).unwrap()["jobs"], json!([]));
-    assert!(launch(db, "long").is_err());
-}
-
-#[test]
 fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
     for phase in ["reserved", "sent", "empty", "cancelled", "invalid"] {
         let s = store();
         let db = &s.db;
-        start(db);
+        let mut input = message(db, "long");
+        input["dispatch_protocol"] = json!(2);
+        begin(db, &input).unwrap();
+        launch(db, "long").unwrap();
         if phase != "reserved" {
             dispatch(db, 1);
         }
@@ -779,197 +384,16 @@ fn reserved_sent_and_cancelled_turns_have_distinct_outcomes() {
     }
 }
 
-fn pending_manager(s: &mut Store) -> Value {
-    manager(s, "delta");
-    start(&s.db);
-    dispatch(&s.db, 1);
-    let ask = requests::tool(
-        &s.db,
-        &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
-        "tool":"chat_goal","args":{"project":"delta","action":"create","dispatch":"register"},
-        "platform":{"installed":["pi","codex"]}}),
-    )
-    .unwrap();
-    assert_eq!(ask["state"], "waiting", "{ask}");
-    let t = fail(&s.db, 1, "service_interrupted");
-    assert_eq!(t["manager_consultation"], ask["request"], "{t}");
-    json!({"action":"personal.perform","id":ask["request"],"resume":true,"platform":{"installed":["pi","codex"]}})
-}
-
-fn send_manager(s: &mut Store, run: &Value) -> Value {
-    let job = s.secretary(run).unwrap().value;
-    assert!(job["manager_job"].is_object(), "{job}");
-    let mut check = run.clone();
-    check["phase"] = json!("manager_check");
-    check["manager_attempt"] = job["manager_job"]["attempt"].clone();
-    if check["manager_attempt"] != run["id"] {
-        let mut stale = check.clone();
-        stale["manager_attempt"] = run["id"].clone();
-        assert_eq!(
-            s.secretary(&stale).unwrap_err().code(),
-            "stale_dispatch_attempt"
-        );
-    }
-    assert_eq!(s.secretary(&check).unwrap().value["valid"], true);
-    assert!(s.secretary(&check).is_err());
-    check["manager_attempt"].take()
-}
-
-fn advice_receipt(run: &Value) -> Value {
-    json!({"action":"personal.manager_receipt","id":run["id"],"reply":{"outcome":"Show date","scope":"Clock",
-        "acceptance":"Correct date","verification":"Test clock"}})
-}
-
-#[test]
-fn old_consultations_keep_their_step_records_and_cannot_relaunch() {
-    for dispatched in [false, true] {
-        let mut s = store();
-        let run = pending_manager(&mut s);
-        if dispatched {
-            send_manager(&mut s, &run);
-        }
-        let count = |s: &Store| {
-            s.db.query_row(
-                "SELECT count(*) FROM chat_plan_steps WHERE request=?",
-                [run["id"].as_str().unwrap()],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap()
-        };
-        let steps = count(&s);
-        s.db.execute(
-            "UPDATE personal_turns SET body=json_remove(body,'$.reply_protocol')",
-            [],
-        )
-        .unwrap();
-        for _ in 0..2 {
-            recovery::recover_pending(&s.db).unwrap();
-            assert_eq!(
-                recovery::tick(&s.db, now_ms() + 2000).unwrap()["jobs"],
-                json!([])
-            );
-            assert_eq!(
-                receipt(&s.db, "long").unwrap()["reason"],
-                "review_required_after_upgrade"
-            );
-            assert!(s.secretary(&run).is_err());
-            assert_eq!(count(&s), steps);
-        }
-    }
-}
-
-#[test]
-fn manager_reconciles_once_before_or_after_wakeup_and_keeps_unknown_receipts() {
-    for phase in [
-        "before_send",
-        "missing",
-        "before_restart",
-        "after_restart",
-        "cancelled",
-        "revoked",
-    ] {
-        let mut s = store();
-        let run = pending_manager(&mut s);
-        let mut reply = advice_receipt(&run);
-        assert!(s.secretary(&reply).is_err());
-        if phase == "before_send" {
-            assert!(s.secretary(&run).unwrap().value["manager_job"].is_object());
-            recovery::recover_pending(&s.db).unwrap();
-            assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-            assert_eq!(
-                recovery::tick(&s.db, now_ms() + 2000).unwrap()["jobs"][0]["plan"],
-                run["id"]
-            );
-        }
-        let attempt = send_manager(&mut s, &run);
-        if phase == "before_send" {
-            assert_ne!(attempt, run["id"]);
-            assert_eq!(
-                s.secretary(&reply).unwrap_err().code(),
-                "stale_dispatch_attempt"
-            );
-        }
-        reply["manager_attempt"] = attempt;
-        if phase == "before_restart" || phase == "before_send" {
-            s.secretary(&reply).unwrap();
-        }
-        recovery::recover_pending(&s.db).unwrap();
-        let wait = receipt(&s.db, "long").unwrap()["progress"]["wait"].clone();
-        let due = wait["check_ms"].as_i64().unwrap();
-        if matches!(phase, "missing" | "after_restart" | "cancelled" | "revoked") {
-            assert_eq!(recovery::tick(&s.db, due - 1).unwrap()["jobs"], json!([]));
-            recovery::recover_pending(&s.db).unwrap();
-            assert_eq!(
-                receipt(&s.db, "long").unwrap()["progress"]["wait"]["check_ms"],
-                due
-            );
-            if phase == "cancelled" {
-                finish(
-                    &s.db,
-                    &json!({"action":"personal.interrupt","request_id":"long"}),
-                )
-                .unwrap();
-            }
-            if phase == "revoked" {
-                director::replace_appointment(&s.db, None, &json!({})).unwrap();
-            }
-            if phase != "missing" {
-                s.secretary(&reply).unwrap();
-            }
-        }
-        let batch = recovery::tick(&s.db, due).unwrap();
-        assert_eq!(recovery::tick(&s.db, due + 1).unwrap()["jobs"], json!([]));
-        if phase == "missing" || phase == "cancelled" {
-            assert_eq!(batch["jobs"], json!([]));
-            let t = receipt(&s.db, "long").unwrap();
-            assert_eq!(t["status"], "interrupted");
-            if phase == "missing" {
-                assert_eq!(t["reason"], "manager_result_unknown");
-                s.secretary(&reply).unwrap();
-            }
-            assert!(s.secretary(&run).is_err());
-        } else if phase == "revoked" {
-            assert!(s.secretary(&run).is_err());
-        } else {
-            assert_eq!(batch["jobs"][0]["plan"], run["id"], "{phase}: {batch}");
-            assert_eq!(s.secretary(&reply).unwrap().value["replay"], true);
-            let mut other = reply.clone();
-            other["reply"]["scope"] = json!("Other");
-            assert!(s.secretary(&other).is_err());
-            let done = s.secretary(&run).unwrap().value;
-            assert_eq!(done["result"]["managed_by"]["agent"], "8921", "{done}");
-            assert!(!done["completed"].to_string().contains("Test clock"));
-            assert!(s.secretary(&run).unwrap().value["resume"].is_null());
-            recovery::recover_pending(&s.db).unwrap();
-            assert_eq!(
-                receipt(&s.db, "long").unwrap()["progress"]["local_report"],
-                true
-            );
-        }
-        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
-        let count = usize::from(!matches!(phase, "cancelled" | "missing" | "revoked"));
-        assert_eq!(
-            Board::load(&s.db, &p).unwrap().orders.len(),
-            count,
-            "{phase}"
-        );
-        if phase != "revoked" {
-            assert!(!director::authority::retired_parameters(
-                &director::appointment(&s.db).unwrap()["policy"]
-            ));
-        }
-    }
-}
-
 #[test]
 fn recovery_rechecks_local_approval_and_does_not_skip_a_deferred_decision() {
     for state in ["pending", "deferred", "approve", "deny", "revoke"] {
         let mut s = store();
         team(&mut s, "delta");
         let mut msg = message(&s.db, "long");
-        msg["text"] = json!("给 delta 建一个导出任务，先给我看方案。");
+        msg["text"] = json!(mint_random_hex(16).unwrap());
         begin(&s.db, &msg).unwrap();
         launch(&s.db, "long").unwrap();
+        historical_root(&s.db, "long", "delta");
         let ask = call(
             &s.db,
             "chat_goal",
@@ -1024,43 +448,6 @@ fn recovery_rechecks_local_approval_and_does_not_skip_a_deferred_decision() {
     }
 }
 
-#[test]
-fn manager_before_send_and_timeout_reconcile_under_the_original_id() {
-    let mut s = store();
-    manager(&mut s, "delta");
-    start(&s.db);
-    let ask = requests::tool(
-        &s.db,
-        &json!({"request_id":"long","actor":secretary_id(&s.db).unwrap(),
-        "tool":"chat_goal","args":{"project":"delta","action":"create","dispatch":"register"},
-        "platform":{"installed":["pi","codex"]}}),
-    )
-    .unwrap();
-    let id = ask["request"].as_str().unwrap();
-    recovery::recover_pending(&s.db).unwrap();
-    assert!(director::appointment(&s.db).unwrap()["policy"]["advice_used"].is_null());
-    let batch = recovery::tick(&s.db, now_ms() + 2000).unwrap();
-    assert_eq!(batch["jobs"][0]["plan"], id);
-    let run = json!({"action":"personal.perform","id":id,"platform":{"installed":["pi","codex"]}});
-    send_manager(&mut s, &run);
-    let pause = s
-        .secretary(
-            &json!({"action":"personal.pause","reason":"service_timeout","id":id,"recovery":true}),
-        )
-        .unwrap()
-        .value;
-    assert_eq!(pause["recover"], true);
-    assert_eq!(recovery::tick(&s.db, now_ms()).unwrap()["jobs"], json!([]));
-    assert_eq!(s.secretary(&run).unwrap().value["replay"], true);
-    s.secretary(&advice_receipt(&run)).unwrap();
-    let batch = recovery::tick(&s.db, now_ms()).unwrap();
-    assert_eq!(batch["jobs"][0]["plan"], id);
-    assert_eq!(s.secretary(&run).unwrap().value["result"]["state"], "DRAFT");
-    assert!(!director::authority::retired_parameters(
-        &director::appointment(&s.db).unwrap()["policy"]
-    ));
-}
-
 fn change_order(s: &mut Store, mut action: Value) {
     let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
     action["version"] = json!(Board::load(&s.db, &p).unwrap().version);
@@ -1077,7 +464,9 @@ fn queued_and_backoff_recover_after_three_days_without_expiring() {
     for phase in ["queue", "legacy", "backoff"] {
         let s = store();
         let db = &s.db;
-        let original = begin(db, &message(db, "long")).unwrap();
+        let mut input = message(db, "long");
+        input["dispatch_protocol"] = json!(2);
+        let original = begin(db, &input).unwrap();
         assert!(original["progress"]["wait"]["check_ms"].is_null());
         if phase == "legacy" {
             db.execute(
