@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 
-from manager_coordination import BUSY, LEAD, appoint, competing, conflict, task, view
+from manager_coordination import BUSY, LEAD, appoint, competing, conflict, recommend_move, task, view
 from roadmap_lab import Lab
 from terminal_lab import Terminal
 
@@ -26,10 +26,7 @@ def decide(lab, req, plan, *, yes=True, code=200):
 
 
 def check(lab, case):
-    def advice(*_args):
-        return dict(choice="move", ask=False)
-
-    with competing(lab, advice) as (manager, alternate, resume):
+    with competing(lab, recommend_move) as (manager, alternate, resume):
         start, old = queue(lab)
         assert old[2] == alternate
         appoint(lab, 0, level=0)
@@ -38,7 +35,7 @@ def check(lab, case):
         appoint(lab, 1, level=2 if case == "automatic" else 1)
         req, plan = request(lab)
         assert plan.get("candidate", {}).get("before") == old[1] and plan["candidate"]["order"] == alternate, plan
-        assert manager.checked == 2
+        assert manager.recommendations == 2 and manager.checked == 4
         if case == "automatic":
             assert plan["mode"] == "automatic" and plan["status"] == "applied"
             assert queue(lab) == (start+1, [old[0], alternate, old[1]])
@@ -79,7 +76,7 @@ def check(lab, case):
             appoint(lab, current["epoch"])
             _, missing = request(lab)
             assert missing["status"] == "unavailable" and missing["next"] == "user_or_leader"
-            assert queue(lab) == (start, old) and manager.checked == 2
+            assert queue(lab) == (start, old) and manager.recommendations == 2 and manager.checked == 4
             lab.write("b", action="move", id=alternate, position=2)
             assert queue(lab) == (start+1, [old[0], alternate, old[1]])
         elif case == "reassigned":
@@ -98,7 +95,7 @@ def check(lab, case):
         lab.write("b", action="automatic", on=False)
         resume.set()
         lab.until(lab.board, lambda v: v["orders"][0]["state"] == "SUBMITTED")
-        assert manager.checked == 2 and not manager.error
+        assert manager.recommendations == 2 and manager.checked == 4 and not manager.error
         assert lab.board("a")["orders"][0]["owner"] == BUSY
         print("J4", case, "verified. One observation, one manager choice, two real project hosts.")
 

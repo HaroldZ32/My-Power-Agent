@@ -13,6 +13,7 @@ import threading
 import time
 
 from harness_profiles import Model
+from manager_coordination import recommend_move
 from roadmap_lab import Lab, nonce
 
 LEAD, MEMBER, MANAGER = "8771", "8772", "8780"
@@ -340,7 +341,7 @@ def simultaneous():
                 prompt = json.dumps(request)
                 assert "resource_conflict" in prompt and "advance_other_ready_owner" in prompt
                 assert "direction-not-for-manager" not in prompt
-                return dict(choice="move", ask=False)
+                return recommend_move(api, request, identity)
             if api.owner == busy:
                 if api.checked == 1:
                     hold("busy")
@@ -427,9 +428,11 @@ def simultaneous():
         row, = view["conflicts"]
         assert row["agent"] == busy and row["options"]["move"]["candidate"]["order"] == alternate["id"]
         review = lab.api("director", action="coordination.review", epoch=view["epoch"], problem=row["problem"])
-        assert review["status"] == "applied" and review["mode"] == "automatic"
+        manager = lab.apis[profiles[MANAGER]]
+        assert not manager.error, manager.error
+        assert review["status"] == "applied" and review["mode"] == "automatic", review
         assert lab.api("director", action="coordination.receipt", problem=row["problem"]) == review
-        assert lab.apis[profiles[MANAGER]].checked == 1
+        assert manager.recommendations == 1 and manager.checked == 2
         wait["c"][1].set()
         until(lab, lambda: lab.board("c")["orders"][0]["state"] == "SUBMITTED")
         until(lab, lambda: any(o["id"] == alternate["id"] and o["state"] == "SUBMITTED"
