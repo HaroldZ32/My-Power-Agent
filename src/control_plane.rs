@@ -2432,6 +2432,23 @@ impl ControlPlaneHandle {
         action: GitSyncAction,
         target_branch: Option<&str>,
     ) -> Result<GitSyncResult, ControlError> {
+        self.mpa_git_sync_with_files(agent_id, action, target_branch, None, None)
+            .await
+    }
+
+    pub async fn mpa_git_sync_with_files(
+        &self,
+        agent_id: &str,
+        action: GitSyncAction,
+        target_branch: Option<&str>,
+        attempt: Option<&str>,
+        files: Option<&Value>,
+    ) -> Result<GitSyncResult, ControlError> {
+        if (files.is_some() && attempt.is_none())
+            || (attempt.is_some() && action != GitSyncAction::Push)
+        {
+            return Err(ControlError::Invalid("invalid_order_attempt".into()));
+        }
         validate_ai_agent_id(agent_id)?;
         if let Some(tb) = target_branch {
             validate_git_branch_name(tb).map_err(ControlError::Invalid)?;
@@ -2458,12 +2475,19 @@ impl ControlPlaneHandle {
                 project: project_name.clone(),
             })
             .await?;
+        // Long-lived residents must bind any new commit to this live
+        // assignment. Never fall through to unrestricted repository sync.
+        if let Some(run) = attempt {
+            if scope["run"] != run || !scope["order"]["dispatch_scope"].is_object() {
+                return Err(ControlError::Conflict("stale_order_attempt".into()));
+            }
+        }
         let res = if !scope.is_null() && action != GitSyncAction::Fetch {
             if action != GitSyncAction::Push || target_branch.is_some_and(|b| b != assigned_branch)
             {
                 return Err(ControlError::Conflict("order_branch_only".into()));
             }
-            self.push_resident_work(scope, &project_name, &ws, &hub, &assigned_branch)
+            self.push_resident_work(scope, &project_name, &ws, &hub, &assigned_branch, files)
                 .await
                 .map_err(ControlError::Conflict)?
         } else {

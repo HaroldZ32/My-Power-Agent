@@ -70,12 +70,13 @@ impl ControlPlaneHandle {
         workspace: &Path,
         hub: &Path,
         branch: &str,
+        files: Option<&Value>,
     ) -> Result<GitSyncResult, String> {
         let owner = job["owner"]
             .as_str()
             .ok_or("read_only_assignment")?
             .to_owned();
-        let (base, head) = scope::resident_head(&job, workspace, hub, branch).await?;
+        let (base, head) = scope::resident_head(&job, workspace, hub, branch, files).await?;
         let current = self
             .work(W::ResidentScope {
                 agent: owner,

@@ -855,6 +855,16 @@ fn tools_for_env(
     }
     if matches!(role, Some("leader" | "member")) && !work_run {
         available.extend(resident_meeting_tools());
+        if let Some(sync) = available
+            .iter_mut()
+            .find(|tool| tool["name"] == "mpa_git_sync")
+        {
+            sync["description"] = json!("Fetch, push or merge with the local project hub. For a writable dispatched child, push with attempt from start and paths listing only the edited files. This commits those files on the assigned branch and returns head_sha for submit. Omit paths when already committed or retrying publication. Never push externally.");
+            let fields = &mut sync["inputSchema"]["properties"];
+            fields["attempt"] = json!({"type":"string","minLength":1});
+            fields["paths"] = json!({"type":"array","minItems":1,"maxItems":32,
+                "items":{"type":"string","minLength":1,"maxLength":4096}});
+        }
     }
     if role == Some("leader") {
         available.retain(|t| t["name"] != "mpa_git_sync");
@@ -1946,6 +1956,29 @@ mod tests {
                 } else {
                     assert!(!offered.contains(&"chat_project"));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn resident_commit_fields_are_scoped_to_resident_members() {
+        for (role, run, grant) in [
+            ("member", false, true),
+            ("member", true, false),
+            ("leader", false, false),
+            ("personal", false, false),
+        ] {
+            let tools = tools_for_env(Some(role), true, true, true, run, false, false);
+            let sync = tools.iter().find(|t| t["name"] == "mpa_git_sync");
+            assert_eq!(
+                sync.is_some_and(|t| t["inputSchema"]["properties"]["attempt"].is_object()),
+                grant
+            );
+            if grant {
+                assert_eq!(
+                    sync.unwrap()["inputSchema"]["properties"]["paths"]["type"],
+                    "array"
+                );
             }
         }
     }

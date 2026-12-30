@@ -235,9 +235,20 @@ impl Channel {
                         (Ok(None), Ok(None)) => None,
                         _ => return failure("invalid_branch_name"),
                     };
+                    let attempt = match request.get("attempt") {
+                        None => None,
+                        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+                        _ => return failure("invalid_order_attempt"),
+                    };
                     return match self
                         .control
-                        .mpa_git_sync(agent, action, target_branch)
+                        .mpa_git_sync_with_files(
+                            agent,
+                            action,
+                            target_branch,
+                            attempt,
+                            request.get("paths"),
+                        )
                         .await
                     {
                         Ok(res) => match serde_json::to_value(res) {
