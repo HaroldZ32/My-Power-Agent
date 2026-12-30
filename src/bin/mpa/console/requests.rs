@@ -3,6 +3,7 @@
 use super::*;
 mod plans;
 mod workplace;
+use agent_channel::secretary::staffing_protocol::FORMAT as SEAT_FORMAT;
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
 pub(super) use plans::{receipt, recorded_plan};
 use ratatui::{
@@ -23,6 +24,7 @@ enum Transfer {
 }
 
 pub(super) struct Panel {
+    presented: Option<Value>,
     transfer: Transfer,
     subject: Option<Subject>,
     pub request: Value,
@@ -314,6 +316,7 @@ impl Panel {
     pub fn new(request: Value) -> Self {
         Self {
             request,
+            presented: None,
             transfer: Transfer::Typed,
             subject: None,
             selection: None,
@@ -325,6 +328,44 @@ impl Panel {
             offset: 0,
             footer: Rect::default(),
         }
+    }
+
+    // Only this version has a renderer. Tie the declaration to what was
+    // actually drawn, including the leaf id and the particular choice list.
+    fn seat_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        if self.subject.is_some()
+            || r["native"] == true
+            || r["format"] != SEAT_FORMAT
+            || !r["draft_ref"].is_string()
+            || !r["draft_revision"].is_u64()
+        {
+            return None;
+        }
+        if self.plan() {
+            if !self.item_review()
+                || !r["review_id"].is_string()
+                || !r["effect"]["people"].is_array()
+            {
+                return None;
+            }
+        } else if r["kind"] != "question"
+            || !r["seat_ref"].is_string()
+            || !r["field"].is_string()
+            || (!items(&r["choices"]).is_empty() && r["list_version"].is_null())
+        {
+            return None;
+        }
+        Some(json!([
+            r["id"],
+            r["revision"],
+            r["review_id"],
+            r["draft_ref"],
+            r["draft_revision"],
+            r["seat_ref"],
+            r["field"],
+            r["list_version"]
+        ]))
     }
 
     fn plan(&self) -> bool {
@@ -346,10 +387,13 @@ impl Panel {
         !self.fixed_review()
             && !self.executing()
             && !self.permission()
+            && (self.request["format"] != SEAT_FORMAT
+                || self.plan()
+                || items(&self.request["choices"]).is_empty())
             && self.request["allow_text"] != false
     }
     fn multiple(&self) -> bool {
-        self.request["multiple"] == true
+        self.request["format"] != SEAT_FORMAT && self.request["multiple"] == true
     }
 
     fn options(&self) -> Vec<String> {
@@ -430,6 +474,21 @@ impl Panel {
             req["choices"] = json!(self.picked.iter().map(|i| i + 1).collect::<Vec<_>>());
             if let Some(editor) = &self.custom {
                 req["text"] = json!(editor.text.trim())
+            }
+        }
+        if matches!(choice, "approve" | "edit" | "answer")
+            && self.presented.is_some()
+            && self.presented == self.seat_binding()
+        {
+            req["presented_format"] = json!(SEAT_FORMAT);
+            if choice == "answer" {
+                req["seat_ref"] = self.request["seat_ref"].clone();
+                req["field"] = self.request["field"].clone();
+                if self.custom.is_some() {
+                    req.as_object_mut().unwrap().remove("choices");
+                } else {
+                    req["list_version"] = self.request["list_version"].clone();
+                }
             }
         }
         if let Some(subject) = self.subject {
@@ -600,6 +659,7 @@ impl Panel {
     }
 
     pub fn draw(&mut self, f: &mut Frame, pointer: &pointer::Pointer) {
+        let prior = self.presented.take();
         let screen = f.area();
         if screen.width < 32 || screen.height < 12 {
             return;
@@ -719,6 +779,38 @@ impl Panel {
                 tr("An answer grants no authority.", "回答不代表授权。")
             )
         };
+        let binding = self.seat_binding();
+        let body = if self.transfer == Transfer::Review {
+            body
+        } else if binding.is_some() && !self.plan() {
+            let mut summary = format!(
+                "{} · {} · {} {}",
+                view::visible(
+                    r["seat_name"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| text(&r["seat_ref"]))
+                ),
+                view::visible(text(&r["field"])),
+                tr("Remaining", "剩余缺项"),
+                r["remaining"]
+            );
+            if !r["list_version"].is_null() {
+                summary.push_str(&format!(
+                    " · {} {}",
+                    tr("Options", "选项版本"),
+                    view::visible(&r["list_version"].to_string())
+                ));
+            }
+            format!("{summary}\n{body}")
+        } else if !r["format"].is_null() && binding.is_none() && r["draft_ref"].is_string() {
+            format!(
+                "{}\n{body}",
+                tr("Upgrade to review this version", "请升级客户端核对本版")
+            )
+        } else {
+            body
+        };
         let paragraph = Paragraph::new(body).wrap(Wrap { trim: false });
         let max = paragraph
             .line_count(content.width)
@@ -726,6 +818,12 @@ impl Panel {
             .min(u16::MAX as usize) as u16;
         self.scroll = self.scroll.min(max);
         f.render_widget(paragraph.scroll((self.scroll, 0)), content);
+        if content.width > 0
+            && content.height > 0
+            && (self.transfer != Transfer::Review || prior == binding)
+        {
+            self.presented = binding;
+        }
         if let Some(editor) = &self.custom {
             f.render_widget(
                 Paragraph::new(format!(
@@ -942,4 +1040,63 @@ fn active_item_offers_resume_and_stop_instead_of_a_second_decision() {
         serde_json::from_str::<Value>(&data).unwrap()["decision"],
         "cancel"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn seat_format_acknowledges_only_a_drawn_card_and_current_option_list() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(88, 32)).unwrap();
+    let decision = |p: &Panel, kind: &str| serde_json::from_str::<Value>(&p.send(kind).1).unwrap();
+    let mut panel = Panel::new(
+        json!({"id":"P","kind":"plan","dispatch_protocol":2,"revision":3,"review_id":"V",
+        "reviewed_operation":true,"format":SEAT_FORMAT,"draft_ref":"D","draft_revision":4,
+        "effect":{"people":[],"seat_changes":[{"seat_ref":"S","name":"N","field":"model","op":"set","before":"M1","after":"M2"}]}}),
+    );
+    assert!(decision(&panel, "approve")["presented_format"].is_null());
+    assert!(plans::review(&panel.request).contains("M1 → M2"));
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    for kind in ["approve", "edit"] {
+        let sent = decision(&panel, kind);
+        assert_eq!(sent["presented_format"], SEAT_FORMAT);
+        assert_eq!(sent["review_id"], "V");
+    }
+    panel.request["format"] = json!("unknown");
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert!(decision(&panel, "approve")["presented_format"].is_null());
+    let mut question = Panel::new(
+        json!({"id":"Q","revision":3,"kind":"question","format":SEAT_FORMAT,"draft_ref":"D","draft_revision":4,
+        "seat_ref":"S","seat_name":"N","field":"model","remaining":1,"list_version":"L","choices":["A","B"]}),
+    );
+    terminal
+        .draw(|frame| question.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    question.selection = Some(1);
+    let sent: Value = serde_json::from_str(&question.commit_choice().unwrap().1).unwrap();
+    assert_eq!(
+        sent,
+        json!({"action":"personal.decide","decision":"answer","id":"Q","revision":3,"presented_format":SEAT_FORMAT,
+        "seat_ref":"S","field":"model","list_version":"L","choices":[2]})
+    );
+    question.request["list_version"] = json!("other");
+    assert!(decision(&question, "answer")["presented_format"].is_null());
+    question.request["choices"] = json!([]);
+    question.request["list_version"] = Value::Null;
+    question.custom = Some(Editor::default());
+    question.custom.as_mut().unwrap().insert("X");
+    terminal
+        .draw(|frame| question.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    let sent = decision(&question, "answer");
+    assert_eq!(sent["text"], "X");
+    assert!(sent.get("choices").is_none() && sent.get("list_version").is_none());
+    let mut small = Terminal::new(TestBackend::new(31, 11)).unwrap();
+    small
+        .draw(|frame| question.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert!(decision(&question, "answer")["presented_format"].is_null());
 }

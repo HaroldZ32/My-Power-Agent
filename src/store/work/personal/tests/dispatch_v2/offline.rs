@@ -64,7 +64,11 @@ async fn exercise() {
             assert!(
                 matches!(
                     action.as_str(),
-                    "tick" | "personal.reconcile" | "manager.queue" | "dispatch.resume"
+                    "tick"
+                        | "personal.reconcile"
+                        | "manager.queue"
+                        | "dispatch.resume"
+                        | "personal.host_pending"
                 ),
                 "{action}"
             );

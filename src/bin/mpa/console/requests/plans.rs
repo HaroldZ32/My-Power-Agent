@@ -35,7 +35,7 @@ fn runtime(v: &Value) -> String {
     format!(
         "{} · {} · {} · {} · {} / {} v{}",
         label(&v["harness"]),
-        label(&v["account"]),
+        label(v.get("account_alias").unwrap_or(&v["account"])),
         v["model"]
             .as_str()
             .map(view::visible)
@@ -81,6 +81,46 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
         tr("Transfer", "调入"),
         e["transfer"]
     ));
+    for change in items(&e["seat_changes"])
+        .iter()
+        .chain(items(&e["drift_diff"]))
+    {
+        let display = |v: &Value| match v {
+            Value::Object(_) if v["profile_id"].is_string() => format!(
+                "{} v{}",
+                label(&v["profile_id"]),
+                v["revision"].as_u64().unwrap_or_default()
+            ),
+            Value::Object(_) => [
+                "name",
+                "role",
+                "title",
+                "policy",
+                "harness",
+                "account_alias",
+                "model",
+                "effort",
+                "profile_id",
+            ]
+            .iter()
+            .filter_map(|k| v[*k].as_str())
+            .map(view::visible)
+            .collect::<Vec<_>>()
+            .join(" · "),
+            Value::String(_) => label(v),
+            Value::Number(_) | Value::Bool(_) => v.to_string(),
+            _ => "—".into(),
+        };
+        lines.push(format!(
+            "{} · {} {} · {} {} → {}",
+            label(&change["name"]),
+            label(&change["seat_ref"]),
+            label(&change["op"]),
+            label(&change["field"]),
+            display(&change["before"]),
+            display(&change["after"])
+        ));
+    }
     let pages = items(&e["review_pages"]);
     if !pages.is_empty() {
         let total = items(&e["people"]).len();
