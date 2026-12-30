@@ -3756,8 +3756,11 @@ fn personal_chat_observation(
 
 fn manager_brief(appt: &Value, out: &mut Value) {
     if appt["mode"] == "service" && appt["role"] == "manager" {
-        for key in ["scope", "level", "expires_ms", "epoch"] {
+        for key in ["scope", "level", "expires_ms", "epoch", "in_term"] {
             out[key] = appt[key].clone();
+        }
+        if appt["scope"] == "projects" {
+            out["projects"] = appt["projects"].clone();
         }
     }
 }

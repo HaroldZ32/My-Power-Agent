@@ -131,6 +131,9 @@ fn organization_manager_rejects_ambiguous_or_relation_only_mandates() {
     let mut s = appointment_store();
     for mut req in [
         json!({"scope":"organization","projects":["delta"]}),
+        json!({"scope":"organization","project":"delta"}),
+        json!({"projects":["delta"],"project":"delta"}),
+        json!({"projects":["delta"],"project":null}),
         json!({"scope":"organization","level":3}),
         json!({"scope":"other"}),
         json!({"projects":[]}),

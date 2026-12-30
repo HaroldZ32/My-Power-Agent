@@ -466,6 +466,9 @@ impl Store {
         if authority::retired_parameters(req) {
             return invalid("retired_manager_limits_upgrade_client");
         }
+        if req.get("project").is_some() {
+            return invalid("invalid_manager_scope");
+        }
         let mut policy = json!({});
         let mut id = None;
         if action == "appoint" {
@@ -479,11 +482,7 @@ impl Store {
                 .map_err(|reason| Error::Request(reason.into()))?;
             policy = json!({"level":level,"watch":flag(req,"watch")?});
             if !req["scope"].is_null() {
-                if req["scope"] != "organization"
-                    || !req["projects"].is_null()
-                    || !req["project"].is_null()
-                    || level == 3
-                {
+                if req["scope"] != "organization" || !req["projects"].is_null() || level == 3 {
                     return invalid("invalid_manager_scope");
                 }
                 policy["scope"] = json!("organization");
@@ -496,6 +495,9 @@ impl Store {
                 {
                     let p = Self::query_project(tx, item.as_str().unwrap_or(""))?
                         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                    if !matches!(p.status.as_str(), "active" | "paused") {
+                        return conflict("stale_project_instance");
+                    }
                     projects[&p.name] = json!(knowledge::uid(tx, &p.name)?);
                 }
                 policy["projects"] = projects;

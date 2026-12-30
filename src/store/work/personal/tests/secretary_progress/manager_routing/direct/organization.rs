@@ -10,6 +10,46 @@ fn appoint_organization(s: &mut Store, level: u8) {
 }
 
 #[test]
+fn restricted_appointment_requires_every_project_to_be_current() {
+    let mut s = appointment_store();
+    create_project(&mut s, "omega");
+    let mut req = json!({"action":"appoint","agent":"8921","epoch":0,"projects":["delta","omega"]});
+    for status in ["aborted", "deleted", "paused", "active"] {
+        s.db.execute("UPDATE projects SET status=? WHERE name='omega'", [status])
+            .unwrap();
+        let before = director::appointment_terms(&s.db).unwrap();
+        req["epoch"] = before["epoch"].clone();
+        let result = s.director(&req, None, None);
+        if matches!(status, "aborted" | "deleted") {
+            assert_eq!(result.err().unwrap().code(), "stale_project_instance");
+            assert_eq!(director::appointment_terms(&s.db).unwrap(), before);
+        } else {
+            let office = result.unwrap().value;
+            assert_eq!(
+                office["policy"]["projects"]["omega"],
+                knowledge::uid(&s.db, "omega").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn organization_observation_uses_the_supplied_term_without_the_directory() {
+    let mut s = configured_manager();
+    appoint_organization(&mut s, 1);
+    let mut manager = director::appointment(&s.db).unwrap();
+    let row = json!({"agent":"8381"});
+    let observe = |m: &Value| {
+        director::coordination::scoped_observation(&s.db, m, &row).unwrap()["authority"].clone()
+    };
+    let original = observe(&manager);
+    manager["policy"]["projects"] = json!({});
+    assert_eq!(observe(&manager), original);
+    manager["policy"]["level"] = json!(2);
+    assert_ne!(observe(&manager), original);
+}
+
+#[test]
 fn unrelated_projects_preserve_a_pending_move_and_delegation_history() {
     let mut s = configured_manager();
     appoint_organization(&mut s, 1);
@@ -73,12 +113,29 @@ fn empty_views_require_the_same_live_dispatch_term() {
         });
         match edit {
             "renew" => {
+                let done = finish(
+                    &s.db,
+                    &json!({"action":"personal.finish","request_id":t["request_id"],
+                        "attempt":t["starts"],"answer":mint_random_hex(8).unwrap()}),
+                )
+                .unwrap();
+                assert_eq!(done["status"], "done");
                 s.director(
                     &json!({"action":"appoint","agent":"8921","epoch":1,"scope":"organization"}),
                     None,
                     None,
                 )
                 .unwrap();
+                let next = open_direct(&mut s, "new-term", "manager", None);
+                for old in &pages {
+                    let fresh =
+                        invoke(&mut s, &next, "chat_lookup", json!({"view":old["view"]})).unwrap();
+                    assert_eq!(fresh["total"], 0);
+                    assert_eq!(old["source"]["manager_epoch"], 1);
+                    assert_eq!(fresh["source"]["manager_epoch"], 2);
+                    assert!(requests::lookup_reusable(&s.db, &next, &fresh).unwrap());
+                    assert!(!requests::lookup_reusable(&s.db, &next, old).unwrap());
+                }
             }
             "dismiss" => {
                 s.director(&json!({"action":"dismiss","epoch":1}), None, None)
@@ -218,6 +275,40 @@ fn expired_restricted_renewal_never_rebinds_a_removed_project() {
 }
 
 #[test]
+fn restricted_directory_returns_fixed_names_and_term_status_in_both_views() {
+    let mut s = appointment_store();
+    create_project(&mut s, "omega");
+    s.director(
+        &json!({"action":"appoint","agent":"8921","projects":["omega","delta"],"epoch":0}),
+        None,
+        None,
+    )
+    .unwrap();
+    create_project(&mut s, "unrelated");
+    start(&s.db);
+    for in_term in [true, false] {
+        if !in_term {
+            s.db.execute(
+                "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',1)",
+                [],
+            )
+            .unwrap();
+        }
+        for view in ["people", "staff_config"] {
+            let page = call(&s.db, "chat_lookup", json!({"view":view,"role":"manager"}));
+            let seat = if view == "people" {
+                &page["items"][0]["appointments"][0]
+            } else {
+                &page["items"][0]
+            };
+            assert_eq!(seat["scope"], "projects", "{page}");
+            assert_eq!(seat["projects"], json!(["delta", "omega"]));
+            assert_eq!(seat["in_term"], in_term);
+        }
+    }
+}
+
+#[test]
 fn directory_reports_only_term_metadata_and_organization_excludes_retired_instances() {
     let mut s = appointment_store();
     s.director(&json!({"action":"appoint","agent":"8921","scope":"organization","projects":null,"epoch":0}),None,None).unwrap();
@@ -231,6 +322,7 @@ fn directory_reports_only_term_metadata_and_organization_excludes_retired_instan
     assert_eq!(seat["scope"], "organization", "{people}");
     assert_eq!(seat["epoch"], 1);
     assert_eq!(seat["level"], 2);
+    assert_eq!(seat["in_term"], true);
     assert_eq!(seat.get("expires_ms"), Some(&Value::Null));
     assert!(seat.get("projects").is_none());
     let settings = call(
@@ -244,7 +336,8 @@ fn directory_reports_only_term_metadata_and_organization_excludes_retired_instan
         .iter()
         .find(|a| a["mode"] == "service")
         .unwrap();
-    for key in ["scope", "epoch", "level", "expires_ms"] {
+    assert!(role.get("projects").is_none());
+    for key in ["scope", "epoch", "level", "expires_ms", "in_term"] {
         assert_eq!(role.get(key), seat.get(key));
     }
     for (state, covered) in [

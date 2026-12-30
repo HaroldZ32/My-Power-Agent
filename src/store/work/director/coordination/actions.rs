@@ -62,7 +62,13 @@ pub(super) fn observation(
     // The live organization directory changes independently of the mandate.
     // Each affected instance is checked below and pinned in boards.
     let authority = if m["policy"]["scope"] == "organization" {
-        digest(&appointment_terms(db)?)
+        let policy: BTreeMap<_, _> = m["policy"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| *key != "projects")
+            .collect();
+        digest(&json!({"agent":m["agent"],"epoch":m["epoch"],"policy":policy}))
     } else {
         digest(m)
     };

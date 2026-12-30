@@ -420,6 +420,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dismissal_receipt_shows_the_new_epoch_without_a_project_or_agent() {
+        let result =
+            receipt(&serde_json::json!({"action":"dismiss","epoch":3,"agent":null,"project":null}));
+        assert_eq!(
+            result,
+            format!("{} · v3", tr("Dismiss manager", "解除总经理"))
+        );
+    }
+
+    #[test]
     fn manager_review_shows_future_projects_before_approval() {
         let mut lines = Vec::new();
         policy(

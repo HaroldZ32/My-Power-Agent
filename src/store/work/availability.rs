@@ -377,6 +377,7 @@ fn residents(
 fn service_roles(
     db: &Connection,
     manager: &Value,
+    manager_in_term: bool,
     secretary: &str,
     loads: &mut Loads,
     evidence: &mut Evidence<'_>,
@@ -406,11 +407,17 @@ fn service_roles(
             json!({"mode":"service","role":role,"runtime":runtime,"version":config["version"]});
         if role == "manager" {
             let policy = &manager["policy"];
-            seat["scope"] = json!(if policy["scope"] == "organization" {
-                "organization"
+            if policy["scope"] == "organization" {
+                seat["scope"] = json!("organization");
             } else {
-                "projects"
-            });
+                seat["scope"] = json!("projects");
+                seat["projects"] = json!(policy["projects"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|projects| projects.keys())
+                    .collect::<Vec<_>>());
+            }
+            seat["in_term"] = json!(manager_in_term);
             seat["level"] = policy["level"].clone();
             seat["expires_ms"] = policy["expires_ms"].clone();
             seat["epoch"] = manager["epoch"].clone();
@@ -592,8 +599,16 @@ pub(in crate::store) fn snapshot(
         return conflict("stale_project_instance");
     }
     let manager = director::appointment_terms(db)?;
+    let manager_in_term = director::authority::in_term(&manager["policy"], now);
     let secretary = secretary_id(db)?;
-    service_roles(db, &manager, &secretary, &mut loads, &mut evidence)?;
+    service_roles(
+        db,
+        &manager,
+        manager_in_term,
+        &secretary,
+        &mut loads,
+        &mut evidence,
+    )?;
     let runtime = if req.get("harness").is_some() {
         let h = models::harness(req)?;
         let seat = if req.get("profile_id").is_some() {
@@ -634,7 +649,7 @@ pub(in crate::store) fn snapshot(
         let rejection = if id == secretary {
             Some("reserved_secretary")
         } else if manager["agent"] == id {
-            Some(if director::authority::in_term(&manager["policy"], now) {
+            Some(if manager_in_term {
                 "manager_appointment"
             } else {
                 "manager_release_required"

@@ -72,7 +72,9 @@ pub(super) const SECRETARY: &str = concat!(
     "Never make a second assignment when the manager is temporarily unavailable. ",
     "After a rejected appointment, honor that decision and continue only independent instructions ",
     "for existing members. Keep private memory with its owner. Never request a fresh user message ",
-    "to reset available tools."
+    "to reset available tools. ",
+    "For factual questions, stop looking up information once verified facts answer the question. ",
+    "Respect the requested level of detail and omit unrelated fields from the reply."
 );
 
 pub(super) fn office(manager: bool) -> String {
