@@ -31,6 +31,11 @@ def record(home, method, result):
     if method == "tools/list":
         target = home / "catalog"
         data = [tool["name"] for tool in result["tools"]]
+    elif method == "tools/call" and result.get("isError") is True:
+        body = result.get("structuredContent") or {}
+        if body.get("ok") is False and body.get("error") == "unauthorized" and "agent_id" not in body:
+            (home / "denied").touch(exist_ok=False)
+        return
     elif method == "tools/call" and not result.get("isError"):
         target = home / "who"
         body = result["structuredContent"]

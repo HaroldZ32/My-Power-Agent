@@ -86,6 +86,17 @@ class LiveChecks(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 authorize(home, {**call, "id": 2})
 
+    def test_rotation_requires_an_explicit_unauthorized_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            for body in ({}, dict(error="unauthorized"), dict(ok=False, error="unavailable"),
+                         dict(ok=False, error="unauthorized", agent_id="4")):
+                record(home, "tools/call", dict(structuredContent=body, isError=True))
+                self.assertFalse((home / "denied").exists())
+            record(home, "tools/call", dict(structuredContent=dict(ok=False, error="unauthorized"), isError=True))
+            self.assertTrue((home / "denied").exists())
+            self.assertFalse((home / "who").exists())
+
     def test_only_channel_receipt_identity_fields_are_retained(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
