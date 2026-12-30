@@ -3135,6 +3135,9 @@ pub(in crate::store::work) fn perform(
     }
     current(tx, &turn)?;
     check_plan_turn(tx, &turn, &r)?;
+    if r["reviewed_operation"] == true {
+        items::edit_sources(tx, &mut turn, &r)?;
+    }
     let call = Call {
         db: tx,
         turn: &turn,

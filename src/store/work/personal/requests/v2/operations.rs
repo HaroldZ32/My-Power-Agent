@@ -50,13 +50,26 @@ pub(super) fn propose(
             params![items::parent(call.turn)?, op],
             read,
         )?;
-        let editing = latest["kind"] == "plan"
-            && latest["state"] == "superseded"
-            && latest["decision"]["decision"] == "edit";
+        let edited = |r: &Value| {
+            r["kind"] == "plan"
+                && r["state"] == "superseded"
+                && r["decision"]["decision"] == "edit"
+                && r["reviewed_operation"] == true
+        };
         let answering = bound.is_some()
-            && (editing || (latest["kind"] == "question" && latest["state"] == "answered"))
+            && (edited(&latest) || (latest["kind"] == "question" && latest["state"] == "answered"))
             && latest["id"] == call.turn["resume_decision_id"]
             && latest["receipt"]["resume_id"] == call.turn["request_id"];
+        // A generic question owns its answer but does not replace the
+        // authenticated tool, frozen arguments or the user's edit.
+        let latest = if answering && latest["tool"] == "chat_question" {
+            db.query_row(&format!("{REQUEST} WHERE turn=? AND session=? AND body->>'root_question_id'=? AND body->>'operation_id'=? AND body->>'tool'!='chat_question' ORDER BY seq DESC LIMIT 1"),
+                params![items::parent(call.turn)?,call.session(),root,op], read)
+                .optional()?.ok_or_else(||Error::Conflict("resume_requires_bound_item".into()))?
+        } else {
+            latest
+        };
+        let editing = edited(&latest);
         if latest["tool"] != call.tool {
             return conflict("resume_requires_bound_item");
         }
@@ -74,7 +87,8 @@ pub(super) fn propose(
             {
                 return conflict("resume_requires_bound_item");
             }
-            if let Some(option) = plans::choices::selected(&question, &question["decision"])? {
+            let question = if answering { &latest } else { &question };
+            if let Some(option) = plans::choices::selected(question, &question["decision"])? {
                 plans::choices::resolve(&question["input"], option, &mut args)?;
                 revised_mode = option["field"] == "mode";
             }

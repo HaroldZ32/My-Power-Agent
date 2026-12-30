@@ -40,6 +40,19 @@ fn dispatch_v2_office_edit_supersedes_exactly_one_review_and_restarts() {
         assert_eq!(job["continuation"]["change"], edit["text"]);
         assert_eq!(job["continuation"]["prior_input"], proposal["args"]);
         assert!(s.secretary(&tool(&job, &spec)).is_err());
+        let job = if after_question {
+            let more = ask(&mut s, &job);
+            let next = resume(&mut s, &job, &more);
+            assert_eq!(next["root_question_id"], first["root_question_id"]);
+            assert_eq!(next["operation_id"], first["operation_id"]);
+            assert_eq!(next["continuation"]["prior_input"], proposal["args"]);
+            assert_eq!(next["continuation"]["change"], edit["text"]);
+            assert_eq!(next["continuation"]["resume_tool"], proposal["tool"]);
+            assert!(s.secretary(&tool(&next, &spec)).is_err());
+            next
+        } else {
+            job
+        };
         let mut next = tool(&job, &proposal["args"]);
         next["tool"] = proposal["tool"].clone();
         next["args"]["enabled"] = json!(true);
@@ -67,4 +80,62 @@ fn dispatch_v2_office_edit_supersedes_exactly_one_review_and_restarts() {
             true
         );
     }
+}
+
+#[test]
+fn dispatch_v2_office_edit_uses_replaced_sources_only_for_the_edited_plan() {
+    let mut s = store();
+    let mut user = message(&s.db, "edit-import");
+    user["dispatch_protocol"] = json!(2);
+    user["text"] = json!(mint_random_hex(12).unwrap());
+    user["local_sources"] = json!(["/tmp/initial"]);
+    s.secretary(&user).unwrap();
+    let turn = launch(&s.db, "edit-import").unwrap();
+    let mut proposal = tool(&turn, &json!({"project":"portal"}));
+    proposal["tool"] = json!("chat_import");
+    let inspect = |s: &mut Store, call: &Value, location: &str| {
+        let target = s.secretary(call).unwrap().value["local_inspection"].clone();
+        assert_eq!(target["location"], location);
+        let mut inspected = call.clone();
+        inspected["platform"] = json!({"inspection":{"request":target,"source":{"kind":"directory","digest":"fixture","location":location}}});
+        s.secretary(&inspected).unwrap().value
+    };
+    let first = inspect(&mut s, &proposal, "/tmp/initial");
+    let q = requests::get(&s.db, field(&first, "request").unwrap()).unwrap();
+    let edit = json!({"action":"personal.decide","decision":"edit","id":q["id"],"revision":q["revision"],"review_id":q["review_id"],
+        "text":mint_random_hex(12).unwrap(),"local_sources":["/tmp/replacement","/tmp/alternate"]});
+    let update = s.secretary(&edit).unwrap().value;
+    let mut sibling = proposal.clone();
+    sibling["args"]["item"] = json!(2);
+    assert_eq!(
+        s.secretary(&sibling).unwrap().value["local_inspection"]["location"],
+        "/tmp/initial"
+    );
+    finish(&s.db,&json!({"request_id":turn["request_id"],"attempt":turn["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
+    let job = launch(&s.db, field(&update, "resume_id").unwrap()).unwrap();
+    assert_eq!(job["local_sources"], edit["local_sources"]);
+    assert!(!job["continuation"].to_string().contains("/tmp/"));
+    let mut request = tool(&job, &proposal["args"]);
+    request["tool"] = proposal["tool"].clone();
+    let choose = s.secretary(&request).unwrap().value;
+    assert_eq!(choose["state"], "needs_input", "{choose}");
+    let chosen = resume(&mut s, &job, &choose);
+    assert_eq!(chosen["local_sources"], edit["local_sources"]);
+    assert!(!chosen["continuation"].to_string().contains("/tmp/"));
+    let mut next = tool(&chosen, &proposal["args"]);
+    next["tool"] = proposal["tool"].clone();
+    next["args"]["source"] = json!(1);
+    let card = inspect(&mut s, &next, "/tmp/replacement");
+    assert_eq!(card["state"], "needs_review");
+    assert_eq!(card["operation_id"], first["operation_id"]);
+    let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    s.secretary(&json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],"decision":"approve","review_id":q["review_id"]})).unwrap();
+    let out = s
+        .secretary(&json!({"action":"personal.perform","id":q["id"],"resume":true}))
+        .unwrap()
+        .value;
+    assert_eq!(
+        out["local_inspection"]["location"], "/tmp/replacement",
+        "{out}"
+    );
 }

@@ -172,6 +172,26 @@ pub(super) fn enqueue(
     let mut recorded = reply.clone();
     recorded["call_id"] = request["call_id"].clone();
     recorded["tool"] = request["tool"].clone();
+    // A generic clarification on an edited office plan should retain the
+    // business input, but never forward the human decision's local paths.
+    if request["tool"] == "chat_question" && request["operation_id"].is_string() {
+        let prior=db.query_row("SELECT c.result FROM chat_requests q
+            JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
+            WHERE q.turn=? AND q.session=? AND q.identity=? AND q.body->>'operation_id'=?
+            AND q.body->>'root_question_id'=? AND q.body->>'reviewed_operation'=1
+            AND q.state IN ('answered','superseded') AND c.result->>'state'='answered'
+            ORDER BY q.seq DESC LIMIT 1",
+            params![key,field(request,"session")?,field(&turn["to"],"identity")?,field(request,"operation_id")?,field(request,"root_question_id")?],
+            |row|stored_json(row.get(0)?)).optional()?;
+        if let Some(value) = prior {
+            for k in ["prior_input", "change"] {
+                if let Some(v) = value.get(k) {
+                    recorded[k] = v.clone();
+                }
+            }
+            recorded["resume_tool"] = value["tool"].clone();
+        }
+    }
     if db.execute(
         "UPDATE chat_calls SET result=? WHERE id=? AND session=? AND turn=? AND result->>'state'=?",
         params![
@@ -204,6 +224,36 @@ pub(super) fn enqueue(
     matters::sync_decision(db, request, field(decision, "decision")?, reply)?;
     result["resume"] = receipt(db, &resume_id)?;
     Ok(result)
+}
+
+// Resolve the last explicit replacement from this operation's human edits.
+// An intervening question or an edit of a different field must not revert
+// the source. Paths remain local, outside the host-facing continuation.
+pub(super) fn edit_sources(db: &Connection, turn: &mut Value, request: &Value) -> Result<()> {
+    let Some(op) = request["operation_id"].as_str() else {
+        return Ok(());
+    };
+    let decision = db
+        .query_row(
+            "SELECT decision FROM chat_requests WHERE turn=? AND session=? AND identity=?
+         AND body->>'operation_id'=? AND body->>'root_question_id'=?
+         AND body->>'reviewed_operation'=1 AND body->>'tool' IN ('chat_import','chat_project')
+         AND kind='plan' AND state='superseded' AND decision->>'decision'='edit'
+         AND decision->'local_sources' IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            params![
+                parent(turn)?,
+                field(turn, "session")?,
+                field(&turn["to"], "identity")?,
+                op,
+                field(request, "root_question_id")?
+            ],
+            |row| stored_json(row.get(0)?),
+        )
+        .optional()?;
+    if let Some(decision) = decision {
+        turn["local_sources"] = json!(selected_sources(&decision)?);
+    }
+    Ok(())
 }
 
 pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) -> Result<()> {
@@ -245,6 +295,8 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
             t[k] = v.clone();
         }
     }
+    let link = json!({"operation_id":t["operation_id"],"root_question_id":t["root_question_id"]});
+    edit_sources(db, t, &link)?;
     // A subsequent read permit belongs to this execution, not the
     // original user turn. Preserve its payload until the next launch.
     if t["decision_id"] == t["resume_decision_id"] {
