@@ -740,7 +740,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
     }
     if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
         let bound = protocol == "2-bound";
-        goal["description"]=json!("Register work with action=create. Use project_ref, outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order.");
+        goal["description"]=json!("Register work with action=create. Use project_ref, outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later.");
         let schema = if role == "personal_secretary" {
             goal_schema
         } else {
@@ -754,6 +754,16 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
             },
             bound,
         );
+        // Turn control belongs to the MCP envelope, never to a work item,
+        // the portable action contract, or a device's dispatch authority.
+        let schema = &mut goal["inputSchema"];
+        schema["properties"]["finish_handoff"] = json!({"type":"boolean","description":
+            "True on the final create when no independent action or answer remains. Do not wait for project work."});
+        for branch in schema["oneOf"].as_array_mut().unwrap().iter_mut() {
+            if branch["properties"]["action"]["enum"] == json!(["create"]) {
+                branch["properties"]["finish_handoff"] = json!({});
+            }
+        }
     }
 }
 
@@ -1842,6 +1852,17 @@ mod tests {
                 assert!(offered.iter().all(|name| before.iter().any(|n| n == name)));
                 if let Some(goal) = list.iter().find(|t| t["name"] == "chat_goal") {
                     let desc = goal["description"].as_str().unwrap();
+                    let schema = &goal["inputSchema"];
+                    assert_eq!(schema["properties"]["finish_handoff"]["type"], "boolean");
+                    assert!(schema["properties"]["items"]["items"]["properties"]
+                        .get("finish_handoff")
+                        .is_none());
+                    for variant in schema["oneOf"].as_array().unwrap() {
+                        assert_eq!(
+                            variant["properties"].get("finish_handoff").is_some(),
+                            variant["properties"]["action"]["enum"] == json!(["create"])
+                        );
+                    }
                     for fields in [
                         &goal["inputSchema"]["properties"],
                         &goal["inputSchema"]["properties"]["items"]["items"]["properties"],

@@ -38,9 +38,12 @@ async fn exercise() {
         std::sync::Arc::new(OrchestratorState::new(paths)),
     );
     let (mut s, turn, spec) = setup();
-    let goal = s.secretary(&tool(&turn, &spec)).unwrap().value;
+    let mut call = tool(&turn, &spec);
+    call["finish_handoff"] = json!(true);
+    let goal = s.secretary(&call).unwrap().value;
     let root = field(&goal, "goal").unwrap();
-    finish(&s.db,&json!({"request_id":turn["request_id"],"attempt":turn["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
+    assert_eq!(goal["handoff_finished"], true);
+    assert_eq!(receipt(&s.db, "p-root").unwrap()["status"], "done");
     let before = count(&s.db, "chat_calls");
     let (stop, rx_stop) = watch::channel(false);
     let watch = cp.secretary_watch(rx_stop);

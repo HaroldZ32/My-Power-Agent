@@ -607,6 +607,28 @@ fn register(
     Ok(Ok(operation))
 }
 
+// A partial batch, clarification, denial or review still needs the host.
+// Use only server-generated identifiers and states, never user or model text.
+fn handoff_receipt(result: &Value) -> Option<String> {
+    let items = result["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(result));
+    let lines = items
+        .iter()
+        .map(|item| {
+            let state = item["state"].as_str()?;
+            let id = if state == "dispatched_to_manager" {
+                item["operation_id"].as_str()?
+            } else {
+                item["goal"].as_str()?
+            };
+            Some(format!("{id} · {state}"))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub(in crate::store::work) fn tool_tx(
     tx: &Transaction<'_>,
     req: &Value,
@@ -749,6 +771,21 @@ pub(in crate::store::work) fn tool_tx(
         replies.remove(0)
     };
     out.value = call.record(&json!({"kind":"goal"}), result)?;
+    if req["finish_handoff"] == true {
+        if let Some(answer) = handoff_receipt(&out.value) {
+            // Commit the local receipt with the orders. A late host exit,
+            // callback or restart must never replace it with an interruption.
+            let done = finish(
+                tx,
+                &json!({"action":"personal.finish","request_id":call.key(),
+                "attempt":t["starts"],"answer":answer}),
+            )?;
+            if done["status"] != "done" {
+                return conflict("personal_turn_inactive");
+            }
+            out.value["handoff_finished"] = json!(true);
+        }
+    }
     Ok(out)
 }
 

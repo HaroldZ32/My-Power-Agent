@@ -1021,3 +1021,50 @@ fn dispatch_v2_empty_intersection_is_still_denied() {
     assert_eq!(count(&s.db, "dispatch_items"), 0);
     assert_eq!(count(&s.db, "chat_requests"), 0);
 }
+
+#[test]
+fn final_handoff_commits_before_host_exit_and_survives_restart() {
+    let (mut s, t, mut spec) = setup();
+    spec.as_object_mut().unwrap().remove("action");
+    let mut req = tool(&t, &json!({"action":"create","items":[spec,spec]}));
+    req["finish_handoff"] = json!(true);
+    let batch = s.secretary(&req).unwrap().value;
+    assert_eq!(batch["handoff_finished"], true);
+    let before = receipt(&s.db, "p-root").unwrap();
+    assert_eq!(before["status"], "done");
+    for item in batch["items"].as_array().unwrap() {
+        assert!(before["answer"]
+            .as_str()
+            .unwrap()
+            .contains(item["goal"].as_str().unwrap()));
+    }
+    assert!(s.secretary(&req).is_err());
+    let late = finish(
+        &s.db,
+        &json!({"action":"personal.finish","request_id":"p-root","attempt":1,
+        "reason":"service_interrupted","recovery":true}),
+    )
+    .unwrap();
+    assert_eq!(late["answer"], before["answer"]);
+    recover(&s.db).unwrap();
+    assert_eq!(receipt(&s.db, "p-root").unwrap()["status"], "done");
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+    assert_eq!(count(&s.db, "chat_calls"), 1);
+}
+
+#[test]
+fn final_handoff_keeps_partial_reviews_and_independent_work_open() {
+    let (mut s, t, mut spec) = setup();
+    let a = s.secretary(&tool(&t, &spec)).unwrap().value;
+    assert!(a["goal"].is_string());
+    assert_eq!(receipt(&s.db, "p-root").unwrap()["status"], "generating");
+    spec["review"] = json!("before_dispatch");
+    spec["item"] = json!(2);
+    let mut req = tool(&t, &spec);
+    req["finish_handoff"] = json!(true);
+    let review = s.secretary(&req).unwrap().value;
+    assert_eq!(review["state"], "needs_review");
+    assert!(review["handoff_finished"].is_null());
+    assert_eq!(receipt(&s.db, "p-root").unwrap()["status"], "generating");
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+}
