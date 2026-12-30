@@ -1,4 +1,5 @@
 use super::*;
+mod seats;
 
 fn staffing(t: &Value, args: &Value) -> Value {
     let mut req = tool(t, args);
@@ -450,4 +451,3 @@ fn staffing_resume_sent_without_a_card_is_never_relaunched() {
     assert_eq!(t["progress"]["stage"], "reconcile");
     assert_eq!(requests::items::unsent(&s.db).unwrap(), json!([]));
 }
-mod seats;
