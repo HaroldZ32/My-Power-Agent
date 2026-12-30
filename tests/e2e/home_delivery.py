@@ -37,6 +37,7 @@ def prepare(lab, mode, model):
         lab.cli("mpa_project", "--no-auto-launch", "--json", "new", "--name", "a", "--location", str(source))
     else:
         lab.new_project("a", files)
+        files["README.md"] = (source / "README.md").read_text()
     if not lab.board()["enabled"]:
         lab.write(action="enable")
     lab.api("models", action="create", request_id=nonce(), version=lab.api("models", action="list")["version"],
@@ -118,7 +119,9 @@ def verify_artifact(lab, mode, candidate, files):
         for name, kind, key in entries:
             assert kind == "f"
             data[name] = read("objects/" + key[:2] + "/" + key[2:])
-    assert data["check.py"] == files["check.py"].encode()
+    for name, original in files.items():
+        if name != "answer.py":
+            assert data[name] == original.encode()
     assignment, = ast.parse(data["answer.py"]).body
     assert isinstance(assignment, ast.Assign) and len(assignment.targets) == 1
     target = assignment.targets[0]
