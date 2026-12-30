@@ -47,6 +47,9 @@ pub(super) fn dispatch_v2(secretary: bool) -> String {
         "For explicit path limits, write_scope is an object with mode=restricted and allow and/or exclude ",
         "arrays of relative paths. Forbid publication with delivery=local_only when requested. ",
         "Keep each independent item's number across retries. A resumed answer resolves only its question and omits item. ",
+        "Group independent goals in items. Set finish_handoff=true on the final create when no other independent ",
+        "instruction needs attention. The local receipt closes this turn. The system delivers results separately. ",
+        "Do not wait, poll, or schedule a follow-up for dispatched work. ",
         "Review and manager reservations are pending. Only a receipt containing a goal establishes creation."
     ))
 }

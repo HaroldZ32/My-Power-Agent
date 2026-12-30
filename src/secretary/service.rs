@@ -386,6 +386,18 @@ impl ControlPlaneHandle {
             if !self.services.live(token) {
                 return Some(denied());
             }
+            let finish_handoff = if scope.context["dispatch_protocol"] == 2
+                && req["op"] == "chat_goal"
+                && req["action"] == "create"
+            {
+                match args.remove("finish_handoff") {
+                    Some(Value::Bool(done)) => done,
+                    None => false,
+                    _ => return Some(json!({"ok":false,"error":"invalid_handoff_flag"})),
+                }
+            } else {
+                false
+            };
             let args = Value::Object(args);
             let mut call = json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":&args,"platform":platform});
             if scope.context["personal_attempt"].is_number() {
@@ -399,6 +411,7 @@ impl ControlPlaneHandle {
                 }
             }
             call["monitor"] = json!(true);
+            call["finish_handoff"] = json!(finish_handoff);
             let result = self.personal_tool_call(token, call).await;
             if !self.services.live(token) {
                 return Some(denied());
@@ -435,7 +448,10 @@ impl ControlPlaneHandle {
                 .and_then(|v| v.remove("_monitor"))
                 .or(failed)
                 .unwrap_or_default();
-            if output["state"] == "waiting" || output["hard_stop_loop"] == true {
+            if output["handoff_finished"] == true
+                || output["state"] == "waiting"
+                || output["hard_stop_loop"] == true
+            {
                 scope.stop.send_replace(Some("service_interrupted"));
             } else if signal["advanced"] == true {
                 // The mailbox validated identity, seat, grants and attempt
