@@ -2,9 +2,10 @@
 //! catalogue and transactional team writer as the manual workflow.
 use super::super::lookup::models_view::{
     build_discovery_plan_for, candidate_ref, check_effort, is_installed, match_tier,
-    normalize_reason, source_incomplete, source_still_available, EffortCheck,
+    normalize_reason, platform_sources, source_incomplete, source_still_available, EffortCheck,
 };
 use super::*;
+use crate::orchestrator::{environment, HarnessKind};
 
 // Group long, scrollable appointment lists for review. This is only a
 // display unit. It never determines how many people the human can approve.
@@ -125,6 +126,7 @@ struct Profiles<'a> {
     uid: &'a str,
     directory: Value,
     installed: Vec<&'a str>,
+    browse_hosts: bool,
     snapshot: bool,
 }
 
@@ -137,6 +139,74 @@ fn same(p: &Value, b: &Value) -> bool {
 }
 
 impl Profiles<'_> {
+    // A saved profile is a shortcut, not the inventory of installed hosts.
+    // Check only local constraints here. Model discovery runs after the pick.
+    fn hosts(&self) -> Vec<HarnessKind> {
+        if !self.browse_hosts {
+            return vec![];
+        }
+        self.installed
+            .iter()
+            .filter_map(|h| HarnessKind::parse(h).ok())
+            .filter(|h| {
+                self.input
+                    .harness
+                    .as_deref()
+                    .is_none_or(|want| want == h.as_str())
+            })
+            .filter(|h| {
+                self.input
+                    .effort
+                    .as_deref()
+                    .is_none_or(|level| environment::valid_effort(*h, level))
+            })
+            .filter(|h| {
+                self.input.account.as_deref().is_none_or(|want| {
+                    people::fold(want) == "host login"
+                        || platform_sources(self.env).iter().any(|s| {
+                            s["harness"] == h.as_str()
+                                && s["available"] == true
+                                && s["alias"]
+                                    .as_str()
+                                    .is_some_and(|a| people::fold(a) == people::fold(want))
+                        })
+                })
+            })
+            .collect()
+    }
+
+    fn pick_runtime(
+        &self,
+        hosts: &[HarnessKind],
+        saved: &[&Value],
+        prompt: &str,
+    ) -> Result<Preview> {
+        let mut labels = Vec::new();
+        let mut options = Vec::new();
+        for h in hosts {
+            let name = match h {
+                HarnessKind::Codex => "Codex",
+                HarnessKind::Dsh => "DSH",
+                HarnessKind::Agy => "AGY",
+                HarnessKind::Pi => "Pi",
+            };
+            labels.push(format!("{name} · Browse models · 查看可选模型"));
+            options.push(json!({"field":"harness","value":h.as_str(),"choose_model":true}));
+        }
+        for p in saved {
+            labels.push(format!(
+                "{} · {} · {} · {} · {}",
+                p["profile_id"].as_str().unwrap_or_default(),
+                alias(self.env, p).unwrap_or_default(),
+                p["harness"].as_str().unwrap_or_default(),
+                p["model"].as_str().unwrap_or("default"),
+                p["effort"].as_str().unwrap_or("default effort"),
+            ));
+            options.push(choices::staffing_profile(p));
+        }
+        choices::pick(prompt, labels, options)
+    }
+
     // The profile catalogue contains only heads. Resolve a configured
     // revision through the same head, source and availability checks as
     // a live appointment, including older revisions that are still valid.
@@ -228,6 +298,14 @@ impl Profiles<'_> {
             candidates.push((tier, json!(seat)));
         }
         if candidates.is_empty() {
+            let hosts = self.hosts();
+            if hosts.len() > 1 {
+                return Ok(Err(self.pick_runtime(
+                    &hosts,
+                    &[],
+                    "Choose a harness to browse models · 请选择宿主，再选模型",
+                )?));
+            }
             return Ok(Err(Preview::Unavailable("no_compatible_profile")));
         }
         let best_tier = candidates.iter().map(|(t, _)| *t).min().unwrap_or(0);
@@ -292,33 +370,18 @@ impl Profiles<'_> {
         });
         let effort_conflict =
             x.effort.is_none() && options.iter().any(|other| other["effort"] != p["effort"]);
-        if source_conflict || effort_conflict {
-            let choices = options
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{} · {} · {} · {} · {}",
-                        v["profile_id"].as_str().unwrap_or_default(),
-                        alias(self.env, v).unwrap_or_default(),
-                        v["harness"].as_str().unwrap_or_default(),
-                        v["model"].as_str().unwrap_or("default"),
-                        v["effort"].as_str().unwrap_or("default effort"),
-                    )
-                })
-                .collect();
-            let prompt = if source_conflict {
+        let hosts = self.hosts();
+        let offer_hosts =
+            !hosts.is_empty() && rank == 4 && (x.harness.is_none() || options.len() > 1);
+        if source_conflict || effort_conflict || offer_hosts {
+            let prompt = if !hosts.is_empty() {
+                "Choose a harness or a saved profile · 选宿主后再选模型，或直接复用已有实例"
+            } else if source_conflict {
                 "Which account and model profile? · 请选用哪个账号和模型实例"
             } else {
                 "Which effort profile? · 请选用哪个档位的模型实例"
             };
-            return Ok(Err(choices::pick(
-                prompt,
-                choices,
-                options
-                    .iter()
-                    .map(|p| choices::staffing_profile(p))
-                    .collect(),
-            )?));
+            return Ok(Err(self.pick_runtime(&hosts, &options, prompt)?));
         }
         Ok(Ok(
             json!({"binding":binding(p),"harness":p["harness"],"model":p["model"],"effort":p["effort"],
@@ -793,6 +856,26 @@ struct DiscoveryScan {
     effort_rejected: usize,
 }
 
+impl DiscoveryScan {
+    fn ask(&self, call: &Call<'_>, input: &Input) -> Result<Preview> {
+        if self.options.is_empty() {
+            return Ok(Preview::Unavailable(if self.effort_rejected > 0 {
+                "effort_unsupported"
+            } else {
+                self.first_reason.unwrap_or("no_compatible_profile")
+            }));
+        }
+        clarify_model_choices(
+            call.session(),
+            call.key(),
+            &self.options,
+            input.model.as_deref(),
+            input.effort.as_deref(),
+            false,
+        )
+    }
+}
+
 fn scan_discovery(session: &str, env: &Value, input: &Input) -> Result<DiscoveryScan> {
     let mut options = Vec::new();
     let mut raw_options = Vec::new();
@@ -1229,6 +1312,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             .iter()
             .filter_map(Value::as_str)
             .collect(),
+        browse_hosts: call.tool == "chat_staffing"
+            && call.turn["dispatch_protocol"] == 2
+            && prior["state"] != "executing"
+            && input.profile.is_none()
+            && input.model.is_none(),
         snapshot: target["snapshot"] == true,
     };
     let report = availability::snapshot(db, &query, Some(&profiles.installed))?;
@@ -1337,10 +1425,10 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 env,
                 input.harness.as_deref(),
                 input.account.as_deref(),
-                if target["leader"].is_string() {
-                    "member"
-                } else {
+                if people.iter().any(|p| p["id"] == target["leader"]) {
                     "leader"
+                } else {
+                    "member"
                 },
                 scene,
                 proj_name,
@@ -1351,22 +1439,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         }
         let scan = scan_discovery(call.session(), env, &input)?;
         if input.choose_model {
-            if scan.options.is_empty() {
-                if scan.effort_rejected > 0 {
-                    return Ok(Preview::Unavailable("effort_unsupported"));
-                }
-                return Ok(Preview::Unavailable(
-                    scan.first_reason.unwrap_or("no_compatible_profile"),
-                ));
-            }
-            return clarify_model_choices(
-                call.session(),
-                call.key(),
-                &scan.options,
-                input.model.as_deref(),
-                input.effort.as_deref(),
-                false,
-            );
+            return scan.ask(call, &input);
         }
         if stale_list {
             if scan.options.is_empty() {
@@ -1466,7 +1539,8 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             match profiles.find(role, person)? {
                 Ok(config) => config,
                 Err(Preview::Unavailable("no_compatible_profile"))
-                    if input.profile.is_none() && input.model.is_some() =>
+                    if input.profile.is_none()
+                        && (input.model.is_some() || profiles.browse_hosts) =>
                 {
                     if env.get("discovery").is_none() {
                         let plan = build_discovery_plan_for(
@@ -1482,12 +1556,14 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                         return Ok(Preview::Discover(plan));
                     }
                     let scan = scan_discovery(call.session(), env, &input)?;
+                    let Some(q) = input.model.as_deref() else {
+                        return scan.ask(call, &input);
+                    };
                     if scan.any_incomplete {
                         return Ok(Preview::Unavailable(
                             scan.first_reason.unwrap_or("discovery_failed"),
                         ));
                     }
-                    let q = input.model.as_deref().unwrap_or_default();
                     let raw_tier4_sels: BTreeSet<&str> = scan
                         .raw_options
                         .iter()
@@ -1944,6 +2020,7 @@ mod tests {
             uid: "project-a",
             directory: models::list(db, models::version(db).unwrap()).unwrap(),
             installed: vec!["pi"],
+            browse_hosts: false,
             snapshot: false,
         }
     }

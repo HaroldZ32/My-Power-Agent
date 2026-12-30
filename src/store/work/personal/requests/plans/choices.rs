@@ -204,6 +204,15 @@ pub(in crate::store::work::personal::requests) fn resolve(
         expected[key] = value.clone();
         args[key] = value.clone();
     }
+    // A harness row requests its live model list, even when that host also
+    // has a saved profile. It never selects a model or grants approval.
+    if option["field"] == "harness" && option["choose_model"] == true {
+        if args["choose_model"] != input["choose_model"] && args["choose_model"] != true {
+            return conflict("dispatch_item_changed");
+        }
+        expected["choose_model"] = json!(true);
+        args["choose_model"] = json!(true);
+    }
     if option["field"] == "mode" {
         if input["mode"] != "transfer"
             || (args["people"] != input["people"] && args["people"] != option["people"])
