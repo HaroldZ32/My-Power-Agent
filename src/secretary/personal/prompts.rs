@@ -43,7 +43,9 @@ pub(super) fn dispatch_v2(secretary: bool) -> String {
         "Use project_ref from the authenticated project_refs directory, not a display name. ",
         "Use chat_question for a genuinely missing decision. Leave technical planning to the leader. ",
         "Preserve the requested deliverable in outcome. Select work_kind=read_only for work without edits or change for edits, ",
-        "and preserve any explicit path limits in write_scope. Preserve holds, dependencies and delivery restrictions. ",
+        "and keep verification requirements in the outcome. Preserve holds and dependencies. ",
+        "For explicit path limits, write_scope is an object with mode=restricted and allow and/or exclude ",
+        "arrays of relative paths. Forbid publication with delivery=local_only when requested. ",
         "Keep each independent item's number across retries. A resumed answer resolves only its question and omits item. ",
         "Review and manager reservations are pending. Only a receipt containing a goal establishes creation."
     ))
