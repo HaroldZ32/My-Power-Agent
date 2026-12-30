@@ -767,6 +767,34 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
     }
 }
 
+// V2 adds item routing and dismissal fields. Narrow the published schema
+// only after those additions. Authorization is enforced at both boundaries.
+fn configure_staffing_resume(available: &mut Vec<Value>) {
+    available.retain_mut(|tool|{
+        match tool["name"].as_str(){
+          Some("whoami"|"chat_question")=>{},
+          Some("chat_staffing")=>{
+            tool["description"]=json!("Continue the current staffing operation only. Preserve the project, choices and unaffected seats. Use the selected candidate_ref and choice_list_version for an answered picker. For a draft use mode=seats with its draft_ref and base_revision, sending only changed seats. Submit for human review when complete.");
+            let props=tool["inputSchema"]["properties"].as_object_mut().unwrap();
+            props.retain(|field,_|!matches!(field.as_str(),"item"|"items"|"action"|"new_project"));
+          }
+          Some("chat_follow")=>{
+            tool["description"]=json!("Read the current staffing status.");
+            tool["inputSchema"]=json!({"type":"object","properties":{"action":{"type":"string","enum":["status"]}},"required":["action"],"additionalProperties":false});
+          }
+          Some("chat_lookup")=>{
+            tool["description"]=json!("Read a staffing draft page with draft_ref, draft_revision and offset, or candidates for this project using project and optional cursor.");
+            let cursor=tool["inputSchema"]["properties"]["cursor"].clone();
+            tool["inputSchema"]=json!({"type":"object","required":["view"],"additionalProperties":false,"properties":{
+                "view":{"type":"string","enum":["staffing","candidates"]},"project":{"type":"string"},"cursor":cursor,
+                "draft_ref":{"type":"string"},"draft_revision":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}});
+          }
+          _=>return false,
+        }
+        true
+    });
+}
+
 fn tools_for_env(
     role: Option<&str>,
     chat_tools_enabled: bool,
@@ -803,6 +831,12 @@ fn tools_for_env(
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
                 if role != "delegated_manager" && matches!(protocol.as_str(), "2" | "2-bound") {
                     configure_personal_v2(&mut available, role, &protocol);
+                    if role == "personal_secretary"
+                        && protocol == "2"
+                        && std::env::var("MPA_CHAT_SCOPE").as_deref() == Ok("staffing_resume")
+                    {
+                        configure_staffing_resume(&mut available);
+                    }
                 }
             }
             return available;
@@ -1841,6 +1875,27 @@ mod tests {
 
     fn names(list: &[Value]) -> Vec<&str> {
         list.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    #[test]
+    fn staffing_resume_tools_are_trimmed_after_personal_v2() {
+        let role = "personal_secretary";
+        let mut available = tools_for_env(Some(role), true, true, false, false, false, false);
+        configure_personal_v2(&mut available, role, "2");
+        configure_staffing_resume(&mut available);
+        assert_eq!(available.len(), 5);
+        let schema = |name: &str| {
+            &available.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"]
+                ["properties"]
+        };
+        assert!(schema("chat_staffing").get("item").is_none());
+        assert!(schema("chat_staffing").get("items").is_none());
+        assert_eq!(schema("chat_follow")["action"]["enum"], json!(["status"]));
+        assert_eq!(
+            schema("chat_lookup")["view"]["enum"],
+            json!(["staffing", "candidates"])
+        );
+        assert!(schema("chat_lookup")["cursor"].is_object());
     }
 
     #[test]

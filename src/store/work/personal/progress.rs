@@ -209,7 +209,13 @@ pub(super) fn observe(db: &Connection, key: &str, result: &Value) -> Result<Valu
     let now = now_ms();
     p["last_activity_ms"] = json!(now);
     let n = new_facts(db, key, result)?;
-    if result["state"] == "waiting" {
+    if matches!(result["state"].as_str(),Some("needs_input"|"needs_review"))
+        && result["replay"]!=true && db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests
+          WHERE id=? AND call_id=? AND revision=? AND body->>'call_turn'=? AND state='item_pending')",
+          params![result["request"].as_str(),result["call_id"].as_str(),result["revision"].as_i64(),key],|r|r.get::<_,bool>(0))? {
+        advance(&mut p,now,"submitted",&result["call_id"]);
+        clear_writes(&mut p);
+    } else if result["state"] == "waiting" {
         let request = requests::get(db, field(result, "request")?)?;
         advance(&mut p, now, "submitted", &result["call_id"]);
         p["wait"] = json!({"kind":request["kind"],"id":request["id"],"revision":request["revision"],
@@ -262,7 +268,17 @@ pub(super) fn activity(db: &Connection, req: &Value) -> Result<Value> {
         return conflict("personal_turn_inactive");
     }
     if req["failed"] == true {
-        let mut p = observe(db, key, &Value::Null)?;
+        let mut p = if turn["staffing_resume"].is_object()
+            && req["write"] == true
+            && req["retryable"] != true
+        {
+            let mut p = turn["progress"].clone();
+            p["last_activity_ms"] = json!(now_ms());
+            rejected(&mut p, &req["code"]);
+            p
+        } else {
+            observe(db, key, &Value::Null)?
+        };
         if req["retryable"] != true {
             p["failed"] = json!(true);
             if let Some(code) = req["code"]
@@ -291,4 +307,80 @@ pub(super) fn waiting(db: &Connection, request: &Value, kind: &str) -> Result<()
     p["wait"] = json!({"kind":kind,"id":request["id"],"revision":request["revision"],
         "since_ms":now,"check_ms":request["expires_ms"]});
     save(db, key, &p)
+}
+
+fn clear_writes(p: &mut Value) {
+    if let Some(obj) = p.as_object_mut() {
+        obj.remove("write_rejections");
+        obj.remove("last_write_error");
+    }
+}
+
+fn rejected(p: &mut Value, code: &Value) {
+    let count = p["write_rejections"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(1);
+    p["write_rejections"] = json!(count);
+    p["last_write_error"] = json!(code
+        .as_str()
+        .filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .unwrap_or("invalid_tool_arguments"));
+    p["stage"] = json!(match count {
+        1..=2 => "observing",
+        3..=4 => "remind",
+        5..=7 => "correct",
+        _ => "rebuild",
+    });
+}
+
+pub(super) fn monitor(db: &Connection, req: &Value, t: &Value, out: &mut Value) -> Result<()> {
+    if !out.is_object() || out["local_inspection"].is_object() || out["model_discovery"].is_object()
+    {
+        return Ok(());
+    }
+    let key = field(t, "request_id")?;
+    let mut p = db
+        .query_row(
+            "SELECT body->'progress' FROM personal_turns WHERE request_id=?",
+            [key],
+            |r| r.get::<_, Option<String>>(0),
+        )?
+        .map(stored_json)
+        .transpose()?
+        .unwrap_or_default();
+    if !p.is_object() {
+        return Ok(());
+    }
+    if t["staffing_resume"].is_object() {
+        out.as_object_mut().unwrap().remove("item");
+        if req["tool"] == "chat_staffing" && out["replay"] != true {
+            if out["draft_changed"] == true {
+                clear_writes(&mut p);
+                if p["version"] == t["progress"]["version"] {
+                    advance(&mut p, now_ms(), "draft", &out["draft_ref"]);
+                }
+            }
+            if out["state"] == "discovery_pending"
+                && out["completed_targets"].as_u64().unwrap_or_default()
+                    > p["completed_targets"].as_u64().unwrap_or_default()
+            {
+                p["completed_targets"] = out["completed_targets"].clone();
+                advance(&mut p, now_ms(), "discovery", &out["draft_ref"]);
+            }
+            if matches!(
+                out["state"].as_str(),
+                Some("unavailable" | "conflict" | "denied" | "blocked")
+            ) {
+                p["stalls"] = t["progress"]["stalls"].clone();
+                rejected(&mut p, &out["reason"]);
+            }
+            save(db, key, &p)?;
+        }
+    }
+    if req["monitor"] == true {
+        out["_monitor"] = json!({"advanced":p["version"].is_number() && p["version"]!=t["progress"]["version"],
+        "stage":p["stage"],"reference":p["reference"],"step":p["step"],"write_rejections":p["write_rejections"].as_u64().unwrap_or_default()});
+    }
+    Ok(())
 }

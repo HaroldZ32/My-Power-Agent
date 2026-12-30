@@ -187,6 +187,53 @@ pub struct Monitor {
     pub write_rejections: u64,
 }
 
+use serde_json::Value;
+
+/// Shared by the service token and by the transaction that re-derives the
+/// binding. Neither the tool list nor an environment variable grants access.
+pub(crate) fn check_resume(scope: &Value, tool: &str, args: &Value) -> Result<(), &'static str> {
+    if args.get("item").is_some() || args.get("items").is_some() {
+        return Err("resume_item_forbidden");
+    }
+    let Some(fields) = args.as_object() else {
+        return Err("invalid_tool_arguments");
+    };
+    let only = |allowed: &[&str]| fields.keys().all(|k| allowed.contains(&k.as_str()));
+    let same_project = scope["project"].is_string() && args["project"] == scope["project"];
+    let same_draft = scope["draft_ref"].is_string() && args["draft_ref"] == scope["draft_ref"];
+    let allowed = match tool {
+        "chat_staffing" => {
+            (args.get("draft_ref").is_none() || same_draft)
+                && (args.get("project_ref").is_none()
+                    || args["project_ref"] == scope["project_ref"])
+                && (if scope["project"].is_string() {
+                    (same_project || (same_draft && args["project"].is_null()))
+                        && args["standalone"] != true
+                } else {
+                    args["project"].is_null()
+                        && (scope["standalone"] != true || args["standalone"] == true || same_draft)
+                })
+        }
+        "chat_question" => only(&[
+            "question",
+            "choices",
+            "recommended",
+            "multiple",
+            "allow_text",
+        ]),
+        "chat_follow" => args["action"] == "status" && only(&["action"]),
+        "chat_lookup" => match args["view"].as_str() {
+            Some("staffing") => {
+                same_draft && only(&["view", "draft_ref", "draft_revision", "offset"])
+            }
+            Some("candidates") => same_project && only(&["view", "project", "cursor"]),
+            _ => false,
+        },
+        _ => false,
+    };
+    allowed.then_some(()).ok_or("resume_operation_mismatch")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

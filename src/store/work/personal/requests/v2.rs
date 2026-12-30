@@ -645,7 +645,22 @@ pub(in crate::store::work) fn tool_tx(
     if t["dispatch_protocol"] != 2 {
         return conflict("upgrade_required_dispatch_v2");
     }
-    let manager_action = direct::is_direct(&t)
+    items::staffing::authorize(tx, &t, req)?;
+    if t["staffing_resume"].is_object() && t["status"] == "done" {
+        return items::staffing::replay(tx, &t, req).map(ControlOutcome::plain);
+    }
+    let mut outcome = tool_inner(tx, req, capacity, &t)?;
+    progress::monitor(tx, req, &t, &mut outcome.value)?;
+    Ok(outcome)
+}
+
+fn tool_inner(
+    tx: &Transaction<'_>,
+    req: &Value,
+    capacity: i64,
+    t: &Value,
+) -> Result<ControlOutcome> {
+    let manager_action = direct::is_direct(t)
         && matches!(
             req["tool"].as_str(),
             Some("chat_staffing" | "chat_meeting" | "chat_coordination")
@@ -664,7 +679,7 @@ pub(in crate::store::work) fn tool_tx(
     {
         return tool_with_capacity(tx, req, capacity).map(ControlOutcome::plain);
     }
-    current(tx, &t)?;
+    current(tx, t)?;
     if t["status"] != "generating"
         || t["to"]["id"] != req["actor"]
         || t["result_event"].is_number()
@@ -675,7 +690,7 @@ pub(in crate::store::work) fn tool_tx(
     {
         return conflict("personal_turn_inactive");
     }
-    let origin = receipt(tx, items::parent(&t)?)?;
+    let origin = receipt(tx, items::parent(t)?)?;
     current(tx, &origin)?;
     if origin["source"] != "local_human_composer"
         || origin["dispatch_protocol"] != 2
@@ -698,7 +713,7 @@ pub(in crate::store::work) fn tool_tx(
     }
     let call = Call {
         db: tx,
-        turn: &t,
+        turn: t,
         args,
         tool: field(req, "tool")?,
         id: mint_random_hex(16)?,
@@ -717,10 +732,10 @@ pub(in crate::store::work) fn tool_tx(
     }
     let source = source(tx, &origin)?;
     if call.tool == "chat_order" {
-        let (item, op) = action::decode_order(args, entry(&t)?)?;
+        let (item, op) = action::decode_order(args, entry(t)?)?;
         return existing::propose(tx, &call, &source, &json!(op), item);
     }
-    let goal = decode_goal_for_turn(tx, &t, &source, args)?;
+    let goal = decode_goal_for_turn(tx, t, &source, args)?;
     let specs = match goal {
         action::Goal::Create(items) => items,
         action::Goal::Existing(spec) => {
