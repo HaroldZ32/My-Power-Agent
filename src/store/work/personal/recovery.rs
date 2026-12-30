@@ -238,7 +238,7 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
     requests::recover(db)?;
     requests::items::recover(db, true)?;
     let mut stmt = db.prepare(&format!(
-        "{SELECT} WHERE status IN ('queued','generating','waiting') AND body->>'resume_id' IS NULL ORDER BY seq"
+        "{SELECT} WHERE status IN ('queued','generating','waiting') AND body->>'resume_id' IS NULL ORDER BY queue_seq"
     ))?;
     let turns = stmt
         .query_map([], row)?
@@ -298,7 +298,7 @@ pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
 pub(super) fn tick(db: &Connection, now: i64) -> Result<Value> {
     let mut stmt = db.prepare(&format!(
         "{SELECT} WHERE status IN ('queued','waiting')
-        AND body->>'$.reply_protocol'=1 AND body->>'$.progress.wake' IS NOT NULL ORDER BY seq"
+        AND body->>'$.reply_protocol'=1 AND body->>'$.progress.wake' IS NOT NULL ORDER BY queue_seq"
     ))?;
     let turns = stmt
         .query_map([], row)?

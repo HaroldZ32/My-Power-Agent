@@ -794,6 +794,7 @@ pub(in crate::store::work) fn approve_tx(
     req: &Value,
 ) -> Result<ControlOutcome> {
     let q = get(tx, field(req, "id")?)?;
+    check_presentation(&q, req)?;
     if q["dispatch_protocol"] != 2 || q["kind"] != "plan" || q["reviewed_operation"] == true {
         return decide(tx, req).map(ControlOutcome::plain);
     }

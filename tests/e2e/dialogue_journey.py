@@ -292,7 +292,7 @@ def restore_chat(lab, process, pending_id):
     assert not any((state / "credentials").glob("agent-*.json"))
     assert not any((state / "model-sources").glob("*"))
     box = state / "mailbox.sqlite3"
-    assert writer(box) == 59
+    assert writer(box) == 60
     with readonly(original / "state/mailbox.sqlite3") as source, readonly(box) as copy:
         assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         for table in ["personal_turns", "chat_profiles", "chat_sessions", "chat_calls",
@@ -313,7 +313,7 @@ def restore_chat(lab, process, pending_id):
     assert b"maintenance_active" in lab.invoke("agent-channel", "serve", fail=True, timeout=10)
     lab.roots(original)
     doctor(lab, "--resume", pause["id"])
-    print("V12 writer 59 backup restored in isolation, private turns, steps and deferred question preserved")
+    print("V12 writer 60 backup restored in isolation, private turns, steps and deferred question preserved")
 
 
 def journey(lab, old=None):
@@ -326,7 +326,7 @@ def journey(lab, old=None):
         assert writer(box) == 47
     lab.select(BINS)
     if old:
-        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 59
+        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 60
         lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
     with ExitStack() as stack:
         source = lab.home / ("input-" + PROJECT)

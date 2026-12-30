@@ -466,15 +466,16 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     }
     body["progress"] = progress::initial(time);
     if db.execute(
-        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
-         VALUES(?,?,?,'queued',?,?,?) ON CONFLICT DO NOTHING",
+        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms,queue_seq)
+         VALUES(?,?,?,'queued',?,?,?,?) ON CONFLICT DO NOTHING",
         params![
             contact.address.identity,
             key,
             digest,
             body.to_string(),
             time,
-            time
+            time,
+            next_queue_seq(db)?
         ],
     )? != 1
     {
@@ -511,6 +512,14 @@ fn current(db: &Connection, turn: &Value) -> Result<()> {
     Ok(())
 }
 
+fn next_queue_seq(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "UPDATE personal_queue_clock SET last_seq=last_seq+1 WHERE slot=1 RETURNING last_seq",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 #[cfg(test)]
 fn ready(db: &Connection, key: &str) -> Result<bool> {
     ready_round(db, key, None)
@@ -528,14 +537,19 @@ fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resul
         return conflict("personal_turn_inactive");
     }
     db.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM personal_turns
-        WHERE identity=?1 AND ((seq<?2 AND status='queued') OR status='generating'))
+        "SELECT EXISTS(SELECT 1 FROM personal_turns t
+            WHERE t.request_id=?2 AND t.identity=?1 AND t.status='queued' AND t.queue_seq>0
+            AND coalesce(t.body->>'runner','host')='host'
+            AND NOT EXISTS(SELECT 1 FROM personal_turns q WHERE q.identity=?1
+                AND q.status='queued' AND q.queue_seq<t.queue_seq))
+        AND NOT EXISTS(SELECT 1 FROM personal_turns WHERE identity=?1 AND status='generating')
+        AND NOT EXISTS(SELECT 1 FROM personal_host_slots WHERE identity=?1)
         AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=?3 AND ended_ms IS NULL)
         AND NOT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?3)
         AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
             JOIN json_each(b.body,'$.orders') o
             WHERE m.agent_id=?3 AND o.value->>'owner'=?3 AND o.value->>'state'='RUNNING')",
-        params![turn["to"]["identity"].as_str(), turn["seq"].as_i64(),turn["to"]["id"].as_str()],
+        params![turn["to"]["identity"].as_str(), key,turn["to"]["id"].as_str()],
         |r| r.get(0),
     )
     .map_err(Into::into)

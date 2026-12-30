@@ -74,7 +74,7 @@ def exercise(lab, old, stack, expected_writer=None):
     result = doctor(lab, *restore)
     assert result["phase"] == "isolated" and doctor(lab, *restore) == result
     restored = dest / "copy/state/mailbox.sqlite3"
-    assert writer(restored) == 59
+    assert writer(restored) == 60
     with readonly(restored) as db:
         unchanged(db, expected)
     lab.roots(original)

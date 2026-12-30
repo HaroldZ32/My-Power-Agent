@@ -91,6 +91,7 @@ const MIGRATION_SECTIONS: &[(&str, &[&str])] = &[
     ("migration_counts_v56", database::dispatch::TABLES),
     ("migration_counts_v57", &["direct_reply_scopes"]),
     ("migration_counts_v59", &["dispatch_call_items"]),
+    ("migration_counts_v60", database::staffing::TABLES),
 ];
 
 impl Facts {

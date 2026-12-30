@@ -979,7 +979,26 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
     Ok(json!({"state":"answered","question":body["question"],"choices":picked,"text":free}))
 }
 
+// Gate both decision paths before replay. Until a seat-aware executor is
+// installed, even a format-aware client must not reach the batch executor.
+fn check_presentation(card: &Value, req: &Value) -> Result<()> {
+    use crate::secretary::staffing_protocol::FORMAT;
+    if matches!(
+        req["decision"].as_str(),
+        Some("approve" | "edit" | "answer")
+    ) && (card["format"] == FORMAT || card["draft_ref"].is_string())
+    {
+        if card["format"] != FORMAT || req["presented_format"] != FORMAT {
+            return conflict("upgrade_client_to_review_plan");
+        }
+        return conflict("staffing_seats_unavailable");
+    }
+    Ok(())
+}
+
 pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
+    let request = get(db, field(req, "id")?)?;
+    check_presentation(&request, req)?;
     // The public channel always supplies this field (null for legacy clients).
     // Keep decision identity stable for replay of already completed requests.
     let mut decision;
@@ -1020,7 +1039,6 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     } else {
         models::check_fields(req, &["action", "id", "revision", "decision"])?;
     }
-    let request = get(db, id)?;
     if req.get("local_sources").is_some() {
         if action != "edit"
             || request["kind"] != "plan"

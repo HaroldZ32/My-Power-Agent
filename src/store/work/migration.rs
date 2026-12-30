@@ -303,21 +303,30 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
     let writer: i64 = tx.query_row("SELECT min_writer FROM mpa_format WHERE slot=1", [], |r| {
         r.get(0)
     })?;
-    if writer == database::AUTONOMY_WRITER {
+    if writer == database::STAFFING_SEATS_WRITER {
         // The common before_write check has already verified the live schema.
         return Ok(());
     }
-    if writer != database::REPLY_SCOPE_WRITER {
+    if writer == database::REPLY_SCOPE_WRITER {
+        tx.execute(database::dispatch::CALL_ITEMS, [])?;
+        for (project, uid, _, board) in boards(&tx)? {
+            Inventory::read(&tx, &project, &uid, &board)?.persist(&tx, &uid)?;
+        }
+        database::dispatch::verify(&tx, database::AUTONOMY_WRITER)?;
+        if tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
+            params![database::AUTONOMY_WRITER, database::REPLY_SCOPE_WRITER],
+        )? != 1
+        {
+            return conflict("unexpected_mailbox_writer");
+        }
+    } else if writer != database::AUTONOMY_WRITER {
         return conflict("unexpected_mailbox_writer");
     }
-    tx.execute(database::dispatch::CALL_ITEMS, [])?;
-    for (project, uid, _, board) in boards(&tx)? {
-        Inventory::read(&tx, &project, &uid, &board)?.persist(&tx, &uid)?;
-    }
-    database::dispatch::verify(&tx, database::AUTONOMY_WRITER)?;
+    database::staffing::install(&tx)?;
     if tx.execute(
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
-        params![database::AUTONOMY_WRITER, database::REPLY_SCOPE_WRITER],
+        params![database::STAFFING_SEATS_WRITER, database::AUTONOMY_WRITER],
     )? != 1
     {
         return conflict("unexpected_mailbox_writer");

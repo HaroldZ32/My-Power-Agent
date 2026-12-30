@@ -275,3 +275,80 @@ fn item_queue_permission_preserves_answer_and_restarts_only_the_new_round() {
     assert_eq!(second["root_question_id"], q["request"]);
     assert_eq!(second["earlier_answers"][0]["choices"], json!(["A"]));
 }
+
+#[test]
+fn queue_order_is_independent_of_history_and_respects_unreleased_hosts() {
+    let mut s = store();
+    let tx = s.db.transaction().unwrap();
+    let db = &*tx;
+    for key in ["a", "b", "c"] {
+        let mut seed = message(db, key);
+        seed["text"] = json!(mint_random_hex(16).unwrap());
+        seed["dispatch_protocol"] = json!(2);
+        begin(db, &seed).unwrap();
+        begin(db, &seed).unwrap();
+    }
+    assert_eq!(next_queue_seq(db).unwrap(), 4);
+    db.execute(
+        "UPDATE personal_turns SET queue_seq=4 WHERE request_id='a'",
+        [],
+    )
+    .unwrap();
+    assert!(!ready(db, "a").unwrap());
+    assert!(ready(db, "b").unwrap());
+    assert!(!ready(db, "c").unwrap());
+    let b = launch(db, "b").unwrap();
+    finish(
+        db,
+        &json!({"action":"personal.finish","request_id":"b","attempt":b["starts"],"answer":"P"}),
+    )
+    .unwrap();
+    db.execute("INSERT INTO personal_host_slots(identity,request_id,round,attempt,phase,host_ref)
+        SELECT identity,request_id,coalesce(body->>'round',0),body->>'starts','stopping','h' FROM personal_turns WHERE request_id='b'",[]).unwrap();
+    assert!(!ready(db, "c").unwrap());
+    assert_eq!(receipt(db, "a").unwrap()["seq"], 1);
+    database::staffing::verify(db, 60).unwrap();
+    db.execute("DELETE FROM personal_host_slots WHERE host_ref='h'", [])
+        .unwrap();
+    assert!(ready(db, "c").unwrap());
+    db.execute(
+        "UPDATE personal_turns SET body=json_set(body,'$.runner','platform') WHERE request_id='c'",
+        [],
+    )
+    .unwrap();
+    assert!(!ready(db, "c").unwrap());
+    assert!(!ready(db, "a").unwrap());
+}
+
+#[test]
+fn seat_cards_cannot_fall_through_to_legacy_decision_or_replay() {
+    let mut s = store();
+    let tx = s.db.transaction().unwrap();
+    let t = parent(&tx);
+    let q = ask(&tx, &t);
+    let mut req = choose(&q, 1);
+    let id = field(&q, "request").unwrap();
+    tx.execute(
+        "UPDATE chat_requests SET body=json_set(body,'$.format','staffing.seats.v1') WHERE id=?",
+        [id],
+    )
+    .unwrap();
+    for action in ["approve", "edit", "answer"] {
+        req["decision"] = json!(action);
+        assert_eq!(
+            requests::decide(&tx, &req).unwrap_err().code(),
+            "upgrade_client_to_review_plan"
+        );
+    }
+    req["decision"] = json!("approve");
+    assert_eq!(
+        approve_tx(&tx, &req).err().unwrap().code(),
+        "upgrade_client_to_review_plan"
+    );
+    req["presented_format"] = json!("staffing.seats.v1");
+    assert_eq!(
+        requests::decide(&tx, &req).unwrap_err().code(),
+        "staffing_seats_unavailable"
+    );
+    assert_eq!(requests::get(&tx, id).unwrap()["state"], "pending");
+}

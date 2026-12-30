@@ -397,6 +397,7 @@ impl Report {
         for &table in database::dispatch::TABLES
             .iter()
             .chain(["dispatch_call_items"].iter())
+            .chain(database::staffing::TABLES)
         {
             let count = if has_table(db, table)? {
                 let filter = if matches!(table, "order_dispatch" | "project_pauses") {
@@ -410,7 +411,15 @@ impl Report {
             } else {
                 0
             };
-            counts.insert(table, count);
+            // A new clock always has one reserved row, including on empty mailboxes.
+            counts.insert(
+                table,
+                if table == "personal_queue_clock" {
+                    1
+                } else {
+                    count
+                },
+            );
         }
         // Count the same logical identities on both sides of the upgrade.
         // Every state database also owns one reserved secretary identity.
