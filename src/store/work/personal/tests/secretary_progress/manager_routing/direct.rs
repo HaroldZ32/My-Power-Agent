@@ -24,6 +24,124 @@ fn invoke(s: &mut Store, t: &Value, tool: &str, args: Value) -> Result<Value> {
 }
 
 #[test]
+fn organization_manager_can_be_appointed_before_any_project() {
+    let mut s = manager_candidate();
+    start(&s.db);
+    let offer = call(
+        &s.db,
+        "chat_assignment",
+        json!({"action":"appoint","person":"8921"}),
+    );
+    assert!(offer["request"].is_string(), "{offer}");
+    let r = requests::get(&s.db, offer["request"].as_str().unwrap()).unwrap();
+    assert_eq!(r["effect"]["policy"]["scope"], "organization");
+    assert!(director::appointment(&s.db).unwrap()["agent"].is_null());
+    end_chat(&s.db, "long");
+    s.secretary(
+        &json!({"action":"personal.decide","id":r["id"],"revision":r["revision"],
+        "decision":"approve","review_id":r["review_id"]}),
+    )
+    .unwrap();
+    let done = s
+        .secretary(&json!({"action":"personal.perform","id":r["id"]}))
+        .unwrap()
+        .value;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["result"]["scope"], "organization");
+    let office = director::appointment(&s.db).unwrap();
+    assert_eq!(office["policy"]["projects"], json!({}));
+    assert!(director::authority::in_term(&office["policy"], now_ms()));
+    bind_chat(&s.db);
+    let t = open(&mut s);
+    team(&mut s, "delta");
+    let refs = invoke(&mut s, &t, "chat_lookup", json!({"view":"projects"})).unwrap();
+    assert_eq!(refs["total"], 0);
+    let current = director::appointment(&s.db).unwrap();
+    assert_eq!(current["epoch"], office["epoch"]);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    assert!(director::authority::permits_dispatch(
+        &current["policy"],
+        "delta",
+        &uid,
+        now_ms()
+    ));
+    assert!(!director::authority::permits_dispatch(
+        &current["policy"],
+        "delta",
+        "old",
+        now_ms()
+    ));
+    finish(&s.db, &json!({"action":"personal.finish","request_id":"direct-v2","reason":"service_interrupted"})).unwrap();
+    let next = open_direct(&mut s, "next", "manager", None);
+    let refs = invoke(&mut s, &next, "chat_lookup", json!({"view":"projects"})).unwrap();
+    assert_eq!(refs["items"][0]["project_ref"], uid);
+}
+
+#[test]
+fn organization_manager_renewal_preserves_the_reviewed_scope() {
+    for organization in [false, true] {
+        let mut s = appointment_store();
+        let mut req = json!({"action":"appoint","agent":"8921","epoch":0,"level":1});
+        if organization {
+            req["scope"] = json!("organization");
+        } else {
+            req["projects"] = json!(["delta"]);
+        }
+        s.director(&req, None, None).unwrap();
+        let terms = director::appointment_terms(&s.db).unwrap();
+        start(&s.db);
+        let offer = call(
+            &s.db,
+            "chat_assignment",
+            json!({"action":"appoint","person":"8921","days":7}),
+        );
+        let r = requests::get(&s.db, offer["request"].as_str().unwrap()).unwrap();
+        let mut proposed = r["effect"]["policy"].clone();
+        assert!(proposed
+            .as_object_mut()
+            .unwrap()
+            .remove("expires_ms")
+            .unwrap()
+            .is_number());
+        assert_eq!(proposed, terms["policy"]);
+    }
+}
+
+#[test]
+fn organization_manager_expansion_is_explicit_and_pending_review() {
+    let s = officer(2);
+    let original = director::appointment(&s.db).unwrap();
+    start(&s.db);
+    let args = json!({"action":"appoint","person":"8921","scope":"organization"});
+    assert_eq!(
+        requests::safe_args("chat_assignment", &args),
+        Some(args.clone())
+    );
+    let offer = call(&s.db, "chat_assignment", args);
+    let r = requests::get(&s.db, offer["request"].as_str().unwrap()).unwrap();
+    assert_eq!(r["effect"]["before"], original);
+    assert_eq!(r["effect"]["policy"]["scope"], "organization");
+    assert_eq!(director::appointment(&s.db).unwrap(), original);
+}
+
+#[test]
+fn organization_manager_rejects_ambiguous_or_relation_only_mandates() {
+    let mut s = appointment_store();
+    for mut req in [
+        json!({"scope":"organization","projects":["delta"]}),
+        json!({"scope":"organization","level":3}),
+        json!({"scope":"other"}),
+        json!({"projects":[]}),
+    ] {
+        req["action"] = json!("appoint");
+        req["agent"] = json!("8921");
+        req["epoch"] = json!(0);
+        assert!(s.director(&req, None, None).is_err());
+        assert_eq!(director::appointment(&s.db).unwrap()["epoch"], 0);
+    }
+}
+
+#[test]
 fn direct_manager_directory_only_includes_in_term_instances_and_members() {
     let mut s = officer(2);
     s.execute_control(ControlCommand::CreateProject {
@@ -317,7 +435,20 @@ fn change(s: &mut Store, project: &str, mut req: Value) -> Value {
 
 #[test]
 fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchanged_boards() {
+    check_coordination(true);
+    check_coordination(false);
+}
+
+fn check_coordination(organization: bool) {
     let mut s = configured_manager();
+    if organization {
+        s.director(
+            &json!({"action":"appoint","agent":"8921","epoch":0,"scope":"organization"}),
+            None,
+            None,
+        )
+        .unwrap();
+    }
     s.execute_control(ControlCommand::CreateProject {
         name: "omega".into(),
         location: "/unused".into(),
@@ -348,9 +479,14 @@ fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchan
             );
         }
     }
-    let old = director::appointment(&s.db).unwrap();
-    let (id,policy)=Store::manager_policy(&s.db,&json!({"action":"appoint","agent":"8921","epoch":old["epoch"],"level":2,"projects":["delta","omega"]}),&old).unwrap();
-    director::replace_appointment(&s.db, id.as_deref(), &policy).unwrap();
+    if !organization {
+        s.director(
+            &json!({"action":"appoint","agent":"8921","epoch":0,"projects":["delta","omega"]}),
+            None,
+            None,
+        )
+        .unwrap();
+    }
     let t = open(&mut s);
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     let view = |s: &mut Store| {
@@ -362,7 +498,10 @@ fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchan
         )
         .unwrap()
     };
+    let overview =
+        |s: &mut Store| invoke(s, &t, "chat_lookup", json!({"view":"coordination"})).unwrap();
     let unseen = view(&mut s);
+    assert_eq!(overview(&mut s)["items"], unseen["items"]);
     assert_eq!(unseen["items"][0]["blocked"], true, "{unseen}");
     assert!(!unseen.to_string().contains("omega"));
     let grant = |s: &mut Store| {
@@ -376,6 +515,10 @@ fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchan
     let first = grant(&mut s);
     let related = view(&mut s);
     assert_eq!(related["items"][0]["runnable"], true, "{related}");
+    let all = overview(&mut s);
+    assert_eq!(all["total"], 1);
+    assert_eq!(all["items"], related["items"]);
+    assert_eq!(all["items"][0]["project_ref"], uid);
     assert!(!related.to_string().contains(&text));
     let op = |row: &Value| json!({"action":"move","project_ref":uid,"conflict_ref":row["items"][0]["conflict_ref"]});
     change(
@@ -392,7 +535,7 @@ fn direct_manager_coordination_requires_both_appointments_a_live_link_and_unchan
     );
     change(&mut s, "omega", json!({"action":"priority","priority":5}));
     assert!(invoke(&mut s, &t, "chat_coordination", op(&again)).is_err());
-    let live = view(&mut s);
+    let live = overview(&mut s);
     let before = board(&s.db);
     let mut wait = op(&live);
     wait["action"] = json!("wait");

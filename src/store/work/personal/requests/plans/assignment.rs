@@ -7,7 +7,7 @@ mod runtime;
 pub(super) fn roster(db: &Connection, board: Option<&Board>) -> Result<Vec<Value>> {
     let mut people = Vec::new();
     let secret = secretary_id(db)?;
-    let manager = director::appointment(db)?;
+    let manager = director::appointment_terms(db)?;
     let mut stmt =
         db.prepare("SELECT agent,identity,display_name FROM contact_directory ORDER BY agent")?;
     let mut rows = stmt.query([])?;
@@ -167,7 +167,7 @@ pub(super) fn select_for_turn(
 fn manager(call: &Call<'_>) -> Result<Preview> {
     let db = call.db;
     let a = call.args;
-    let old = director::appointment(db)?;
+    let old = director::appointment_terms(db)?;
     let mut req = json!({"action":a["action"],"epoch":old["epoch"]});
     let directory = roster(db, None)?;
     let current = directory.iter().find(|p| p["id"] == old["agent"]);
@@ -192,6 +192,7 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             &[
                 "action",
                 "person",
+                "scope",
                 "projects",
                 "days",
                 "until",
@@ -229,12 +230,18 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
             _ => return invalid("ambiguous_expiry"),
         }
         req["agent"] = person["id"].clone();
-        if let Some(projects) = a.get("projects") {
-            if projects.as_array().is_none_or(Vec::is_empty) {
-                return invalid("projects_required");
+        if let Some(scope) = a.get("scope") {
+            if a.get("projects").is_some() {
+                return invalid("invalid_manager_scope");
             }
+            req["scope"] = scope.clone();
+        } else if let Some(projects) = a.get("projects") {
             req["projects"] = projects.clone();
-        } else if renewal {
+        } else if old["agent"] != person["id"] || policy["scope"] == "organization" {
+            // Only a reviewed new appointment defaults to organization-wide.
+            // Even an expired restricted term cannot expand by omission.
+            req["scope"] = json!("organization");
+        } else {
             let Some(projects) = policy["projects"].as_object() else {
                 return invalid("projects_required");
             };
@@ -244,8 +251,6 @@ fn manager(call: &Call<'_>) -> Result<Preview> {
                 }
             }
             req["projects"] = json!(projects.keys().collect::<Vec<_>>());
-        } else {
-            return Ok(Preview::Unavailable("projects_required"));
         }
         for k in ["level", "watch", "contact", "delegation"] {
             if let Some(value) = a.get(k).or_else(|| policy.get(k).filter(|_| renewal)) {
@@ -1328,6 +1333,13 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         "created_profiles": entries(&e["create"]).len(),
         "after_run": entries(&e["seats"]).iter().filter(|s| s["after_run"].is_string()).count(),
     });
+    if act == "appoint" {
+        outcome.value["scope"] = json!(if e["policy"]["scope"] == "organization" {
+            "organization"
+        } else {
+            "projects"
+        });
+    }
     register(tx, id, "assignment", &outcome.value)?;
     Ok(outcome)
 }

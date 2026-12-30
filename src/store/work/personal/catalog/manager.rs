@@ -61,7 +61,7 @@ pub(super) fn tools(role: &str, enabled: bool, plans: bool) -> Vec<Value> {
         .iter_mut()
         .find(|t| t["name"] == "chat_lookup")
         .unwrap();
-    *lookup=mcp_tool("chat_lookup","Read scoped project facts. Select project_ref from projects. Project views return board_version for order moves and priority changes. People, approved staffing candidates, and report references are separate views. Coordination returns current conflict references.",&["view"],
+    *lookup=mcp_tool("chat_lookup","Read scoped project facts. Select project_ref from projects. Project views return board_version for order moves and priority changes. People, approved staffing candidates, and report references are separate views. For coordination omit project_ref to see conflicts across authorized projects, or supply it to filter. Use the returned project_ref and conflict_ref together.",&["view"],
         json!({"view":{"type":"string","enum":VIEWS},"project_ref":reference,"offset":{"type":"integer","minimum":0}}),true);
     if plans {
         let item = json!({"type":"integer","minimum":1,"description":"Stable item number for an independent operation. Preserve on retry."});

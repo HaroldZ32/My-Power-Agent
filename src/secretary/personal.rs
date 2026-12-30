@@ -568,9 +568,10 @@ impl ControlPlaneHandle {
                 input["preserve_original_turn_seat"] = json!(true);
             }
         }
+        let office = prompts::office(turn["dispatch_role"] == "manager");
         if !secretary && turn["dispatch_role"].is_string() {
             input["dispatch_role"] = turn["dispatch_role"].clone();
-            input["instructions"] = json!(prompts::DIRECT);
+            input["instructions"] = json!(office);
         } else if !secretary && turn["manager"] == true {
             input["instructions"]=json!("Answer in the user's language. You have no current project dispatch authority in this office. Explain this boundary on assignment requests. Never claim to have dispatched work.");
         }
@@ -593,7 +594,11 @@ impl ControlPlaneHandle {
                     .is_some_and(|a| a.len() > 64));
             }
             if secretary || turn["dispatch_role"].is_string() {
-                input["planning_guidance"] = json!(prompts::dispatch_v2(secretary));
+                input["planning_guidance"] = json!(prompts::dispatch_v2(if secretary {
+                    prompts::SECRETARY
+                } else {
+                    &office
+                }));
             } else {
                 input.as_object_mut().unwrap().remove("planning_guidance");
             }

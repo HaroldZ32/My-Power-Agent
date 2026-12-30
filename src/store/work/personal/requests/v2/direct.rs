@@ -70,6 +70,97 @@ fn projects(db: &Connection, turn: &Value) -> Result<Vec<Value>> {
     Ok(refs)
 }
 
+fn visible_member(target: &Value, id: &str) -> bool {
+    target["leader"] == id
+        || target["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|c| c["agent"] == id)
+}
+
+// The immutable stamp includes both instances, the shared identity and
+// its appointments, each board version, authority and the active links.
+// The model receives only the projected demands and an opaque reference.
+fn conflicts(
+    db: &Connection,
+    manager: &Value,
+    refs: &[Value],
+    filter: Option<&str>,
+) -> Result<Vec<Value>> {
+    let page = director::coordination::scoped_snapshot(db, manager)?;
+    let mut by_project = std::collections::HashMap::new();
+    let mut result = Vec::new();
+    for row in page["conflicts"].as_array().into_iter().flatten() {
+        let requests = row["requests"]
+            .as_array()
+            .ok_or_else(|| Error::Conflict("coordination_changed".into()))?;
+        // In the overview, return each conflict once with the project
+        // reference needed to apply its scheduler-selected alternative.
+        let candidate = &row["options"]["move"]["candidate"]["project"];
+        let Some(target) = refs
+            .iter()
+            .filter(|p| filter.is_none_or(|uid| p["project_ref"] == uid))
+            .filter(|p| requests.iter().any(|r| r["instance"] == p["project_ref"]))
+            .min_by_key(|p| p["project"] != *candidate)
+        else {
+            continue;
+        };
+        let uid = field(target, "project_ref")?;
+        let links = match by_project.entry(uid) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => e.insert(relation::list(db, uid)?),
+        };
+        let mut relations = Vec::new();
+        let covered = requests.iter().all(|r| {
+            let Some(p) = refs
+                .iter()
+                .find(|p| p["project_ref"] == r["instance"] && p["project"] == r["project"])
+            else {
+                return false;
+            };
+            if p["leader"] != row["agent"]
+                && !p["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c["agent"] == row["agent"] && c["identity"] == row["identity"])
+            {
+                return false;
+            }
+            if r["instance"] != uid {
+                let Some(link) = links.iter().find(|l| {
+                    (l["from"] == r["instance"] || l["to"] == r["instance"])
+                        && relation::enabled(l, "report")
+                        && relation::enabled(l, "receipt")
+                }) else {
+                    return false;
+                };
+                relations.push(link);
+            }
+            true
+        });
+        if !covered {
+            if visible_member(target, field(row, "agent")?) {
+                result.push(json!({"agent":row["agent"],"blocked":true}));
+            }
+            continue;
+        }
+        let stamp = director::coordination::scoped_observation(db, manager, row)?;
+        let candidate = &stamp["candidate"];
+        let token = sha256_hex(&json!([uid, row["problem"], stamp, relations]).to_string());
+        let runnable = stamp["available"] == true
+            && candidate["project"] == target["project"]
+            && candidate["owner"]
+                .as_str()
+                .is_some_and(|id| visible_member(target, id));
+        result.push(json!({"agent":row["agent"],"name":row["name"],"requests":requests,
+                "project_ref":uid,"conflict_ref":token,"runnable":runnable,"candidate":if runnable{candidate.clone()}else{Value::Null},
+                "boards":stamp["boards"]}));
+    }
+    Ok(result)
+}
+
 struct Scope {
     manager: Value,
     refs: Vec<Value>,
@@ -109,15 +200,6 @@ impl Scope {
         })
     }
 
-    fn visible_member(&self, id: &str) -> bool {
-        self.target["leader"] == id
-            || self.target["candidates"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|c| c["agent"] == id)
-    }
-
     fn people(&self, db: &Connection) -> Result<Vec<Value>> {
         let mut people = Vec::new();
         for id in self.board.seats.keys() {
@@ -140,80 +222,18 @@ impl Scope {
         Ok(people)
     }
 
-    // The immutable stamp includes both instances, the shared identity and
-    // its appointments, each board version, authority and the active links.
-    // The model receives only the projected demands and an opaque reference.
-    fn conflicts(&self, db: &Connection, uid: &str) -> Result<Vec<Value>> {
-        let page = director::coordination::scoped_snapshot(db, &self.manager)?;
-        let links = relation::list(db, uid)?;
-        let mut result = Vec::new();
-        for row in page["conflicts"].as_array().into_iter().flatten() {
-            let requests = row["requests"]
-                .as_array()
-                .ok_or_else(|| Error::Conflict("coordination_changed".into()))?;
-            if !requests.iter().any(|r| r["instance"] == uid) {
-                continue;
-            }
-            let mut relations = Vec::new();
-            let covered =
-                requests.iter().all(|r| {
-                    let Some(p) = self.refs.iter().find(|p| {
-                        p["project_ref"] == r["instance"] && p["project"] == r["project"]
-                    }) else {
-                        return false;
-                    };
-                    if p["leader"] != row["agent"]
-                        && !p["candidates"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .any(|c| c["agent"] == row["agent"] && c["identity"] == row["identity"])
-                    {
-                        return false;
-                    }
-                    if r["instance"] != uid {
-                        let Some(link) = links.iter().find(|l| {
-                            (l["from"] == r["instance"] || l["to"] == r["instance"])
-                                && relation::enabled(l, "report")
-                                && relation::enabled(l, "receipt")
-                        }) else {
-                            return false;
-                        };
-                        relations.push(link);
-                    }
-                    true
-                });
-            if !covered {
-                result.push(json!({"agent":row["agent"],"blocked":true}));
-                continue;
-            }
-            let stamp = director::coordination::scoped_observation(db, &self.manager, row)?;
-            let candidate = &stamp["candidate"];
-            let token = sha256_hex(&json!([uid, row["problem"], stamp, relations]).to_string());
-            let runnable = stamp["available"] == true
-                && candidate["project"] == self.project.name
-                && candidate["owner"]
-                    .as_str()
-                    .is_some_and(|id| self.visible_member(id));
-            result.push(json!({"agent":row["agent"],"name":row["name"],"requests":requests,
-                "conflict_ref":token,"runnable":runnable,"candidate":if runnable{candidate.clone()}else{Value::Null},
-                "boards":stamp["boards"]}));
-        }
-        Ok(result)
-    }
-
     fn rows(&self, db: &Connection, uid: &str, view: &str) -> Result<Vec<Value>> {
         let b = &self.board;
         match view {
             "people" => self.people(db),
             "candidates" => secretary::nomination_pool(db, uid, b, &self.manager),
-            "coordination" => self.conflicts(db, uid),
+            "coordination" => conflicts(db, &self.manager, &self.refs, Some(uid)),
             "meetings" => meetings::chat::manager_meetings(db, uid, &self.manager),
             "reports" | "progress" => {
                 let gate = admission::Gate::load(db, &self.project.name, b)?;
                 let mut rows = Vec::new();
                 for o in &b.orders {
-                    if !o.owner_verified || !self.visible_member(&o.owner) {
+                    if !o.owner_verified || !visible_member(&self.target, &o.owner) {
                         continue;
                     }
                     if view == "reports" {
@@ -289,6 +309,9 @@ fn projection(db: &Connection, turn: &Value, a: &Value) -> Result<(Value, Value)
             .into_iter()
             .map(|p| json!({"name":p["project"],"project_ref":p["project_ref"]}))
             .collect()
+    } else if view == "coordination" && a.get("project_ref").is_none() {
+        let refs = projects(db, turn)?;
+        conflicts(db, &director::appointment(db)?, &refs, None)?
     } else {
         let uid = field(a, "project_ref")?;
         let scope = Scope::load(db, turn, uid)?;

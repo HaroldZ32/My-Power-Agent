@@ -123,6 +123,9 @@ pub(crate) fn permits_issue(policy: &Value, issue: &Value, provider: &str, now: 
 pub(crate) fn in_term(policy: &Value, now: i64) -> bool {
     match policy.get("expires_ms") {
         Some(expiry) => expiry.as_i64().is_some_and(|v| v > now),
+        None if policy["scope"] == "organization" => {
+            matches!(policy["level"].as_u64(), Some(0..=2))
+        }
         None => {
             policy["projects"]
                 .as_object()
