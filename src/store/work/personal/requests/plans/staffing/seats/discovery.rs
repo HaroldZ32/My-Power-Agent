@@ -133,17 +133,21 @@ pub(super) fn resolve(
             || q["list_version"] != runtime["choice_list_version"]
             || q["state"] != "answered"
             || q["root_question_id"].as_str() != d.root.as_deref()
-            || !entries(&q["choice_options"]).iter().any(|v| {
-                v["candidate_ref"] == *want
-                    && v["selection"] == runtime["model"]
-                    && v["account"] == runtime["account"]
-                    && v["harness"] == runtime["harness"]
-                    && v["effort"] == runtime["effort"]
-            })
         {
             return conflict("choice_conflict");
         }
-        options.retain(|o| &o.candidate_ref == want);
+        let choice = seat_decision::selected(&q, &q["decision"])?;
+        if choice["candidate_ref"] != *want
+            || choice["selection"] != runtime["model"]
+            || choice["account"] != runtime["account"]
+            || choice["harness"] != runtime["harness"]
+            || choice["effort"] != runtime["effort"]
+        {
+            return conflict("choice_conflict");
+        }
+        options.retain(|o| &o.candidate_ref == want && picker::matches_login(o, choice));
+        // Repeated discoveries of the same choice must not reopen the picker.
+        options.truncate(1);
         if options.is_empty() {
             return Ok(Err(Preview::Unavailable("stale_model_choice")));
         }

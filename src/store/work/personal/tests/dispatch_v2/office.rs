@@ -186,7 +186,12 @@ fn dispatch_v2_native_board_control_requires_current_board_and_review() {
 
 #[test]
 fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
-    for flag in [None, Some(false)] {
+    for (flag, null_effort) in [
+        (None, false),
+        (Some(false), false),
+        (Some(false), true),
+        (None, true),
+    ] {
         let (mut s, t, _) = setup();
         models::write_model(&s.db,&json!({"action":"create","request_id":"sample","profile_id":"sample","name":"sample","version":models::version(&s.db).unwrap(),"harness":"pi","model":"fixture/chat"})).unwrap();
         let models=["chat","other"].map(|id|json!({"provider":"fixture","id":id,"display_name":id,"selection":format!("fixture/{id}"),"current":id=="chat","effort":{"kind":"parameter","levels":["low"]}}));
@@ -230,6 +235,9 @@ fn dispatch_v2_staffing_consumes_only_the_answered_model_choice() {
         args.as_object_mut().unwrap().remove("choose_model");
         if let Some(v) = flag {
             args["choose_model"] = json!(v);
+        }
+        if null_effort {
+            args["effort"] = Value::Null;
         }
         args["candidate_ref"] = selected["candidate_ref"].clone();
         args["choice_list_version"] = q["list_version"].clone();

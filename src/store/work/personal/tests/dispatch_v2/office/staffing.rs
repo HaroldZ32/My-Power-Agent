@@ -122,6 +122,23 @@ fn browse_for_project(dispatch: bool) {
     let roster = &q["staffing_people"];
     assert_eq!(roster[0]["role"], "member");
     assert_eq!(roster[1]["role"], "leader");
+    assert!(q["choices"]
+        .to_string()
+        .contains("Native model ID · 按完整型号运行"));
+    assert!(roster[0]["identity"].is_string() && roster[1]["reference"].is_string());
+    s.secretary(&json!({"action":"personal.decide","decision":"defer","id":q["id"],"revision":q["revision"]})).unwrap();
+    let reopened = s
+        .secretary(&json!({"action":"personal.request","id":q["id"]}))
+        .unwrap()
+        .value;
+    assert_eq!(reopened["state"], "deferred");
+    for (i, person) in roster.as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            reopened["staffing_people"][i],
+            json!({"name":person["name"], "role":person["role"],
+            "position":person["position"], "create":person["create"]})
+        );
+    }
     for (option, host) in options.iter().zip(["codex", "dsh", "agy", "pi"]) {
         assert_eq!(
             option,
@@ -643,4 +660,193 @@ fn staffing_picker_uses_native_agy_ids_and_keeps_the_batch_through_review() {
     }
     assert_eq!(count(&s.db, "chat_plan_steps"), 0);
     assert_eq!(count(&s.db, "model_profiles"), 0);
+}
+
+#[test]
+fn staffing_project_choice_and_batch_edit_without_dispatch() {
+    let mut s = store();
+    for name in ["delta", "other"] {
+        s.execute_control(ControlCommand::CreateProject {
+            name: name.into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        s.work_request(
+            name,
+            "0",
+            &json!({"action":"enable","version":0,"request_id":name}),
+        )
+        .unwrap();
+    }
+    saved(&s, "pi", "fixture/a");
+    saved(&s, "codex", "fixture-b");
+    let mut msg = message(&s.db, "projects");
+    msg["text"] = json!(mint_random_hex(16).unwrap());
+    msg["dispatch_protocol"] = json!(2);
+    s.secretary(&msg).unwrap();
+    let t = launch(&s.db, "projects").unwrap();
+    assert_eq!(t["project_refs"], json!([]));
+    let req = staffing(
+        &t,
+        &json!({"mode":"hire","count":2,"profile":"pi","leader":"first"}),
+    );
+    let first = s.secretary(&req).unwrap().value;
+    let q = requests::get(&s.db, field(&first, "request").unwrap()).unwrap();
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    assert_eq!(q["office_options"][0]["instance"], uid);
+    assert!(q["resource"]["topic_instance"].is_null());
+    let job = resume(&mut s, &t, &first);
+    assert_eq!(job["staffing_resume"]["project_ref"], uid);
+    let args = &job["continuation"]["prior_input"];
+    assert_eq!(args["project"], "delta");
+    let card = s.secretary(&staffing(&job, args)).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let old = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    let edit = json!({"action":"personal.decide","decision":"edit","id":old["id"],"revision":old["revision"],"review_id":old["review_id"],"text":mint_random_hex(8).unwrap()});
+    let result = s.secretary(&edit).unwrap().value;
+    let revision = launch(&s.db, field(&result, "resume_id").unwrap()).unwrap();
+    let mut patch = staffing(
+        &revision,
+        &json!({"mode":"seats","draft_ref":revision["draft_ref"],"base_revision":revision["draft_revision"],
+        "seats":[{"op":"update","seat_ref":revision["staffing_resume"]["seats"][1]["seat_ref"],
+        "runtime":{"policy":"set","profile_id":"codex","revision":1}}]}),
+    );
+    patch["args"]["project"] = json!("other");
+    assert!(s.secretary(&patch).is_err());
+    patch["args"].as_object_mut().unwrap().remove("project");
+    let result = s.secretary(&patch).unwrap().value;
+    assert_eq!(result["state"], "needs_review", "{result}");
+    let new = requests::get(&s.db, field(&result, "request").unwrap()).unwrap();
+    assert_eq!(new["operation_id"], old["operation_id"]);
+    assert_eq!(new["effect"]["target"]["instance"], uid);
+    assert_eq!(new["effect"]["people"][1]["runtime"]["model"], "fixture-b");
+    assert_eq!(count(&s.db, "chat_plan_steps"), 0);
+    let approval = json!({"action":"personal.decide","decision":"approve","id":new["id"],"revision":new["revision"],"review_id":new["review_id"],"presented_format":new["format"]});
+    assert_eq!(s.secretary(&approval).unwrap().value["state"], "executing");
+    let run = json!({"action":"personal.perform","id":new["id"],"platform":req["platform"]});
+    let run = s.secretary(&run).unwrap().value;
+    assert!(run["issue"].is_object(), "{run}");
+    assert!(secretary::dispatch_access(&s.db, "delta", &uid)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn staffing_clarification_fills_only_missing_roster_details() {
+    for titles in [
+        json!({"position":null}),
+        json!({"position":"X"}),
+        json!({"positions":["P","Q"]}),
+    ] {
+        let (mut s, t, _) = setup();
+        let mut req = staffing(
+            &t,
+            &json!({"mode":"hire","project":"delta","count":2,"names":[],"positions":[],"harness":"pi","choose_model":true}),
+        );
+        req["platform"]["discovery"] = json!({"entries":[{"alias":"host login","harness":"pi","source_ref":null,
+            "response":{"scope":"complete","models":[{"selection":"fixture/one"}]}}]});
+        let picker = s.secretary(&req).unwrap().value;
+        let q = requests::get(&s.db, field(&picker, "request").unwrap()).unwrap();
+        let selected = resume(&mut s, &t, &picker);
+        let ask = s.secretary(&question(&selected)).unwrap().value;
+        let job = resume(&mut s, &selected, &ask);
+        let mut args = job["continuation"]["prior_input"].clone();
+        args.as_object_mut().unwrap().remove("choose_model");
+        args["candidate_ref"] = job["continuation"]["selected_option"]["candidate_ref"].clone();
+        args["choice_list_version"] = job["continuation"]["list_version"].clone();
+        args["names"] = json!([mint_random_hex(8).unwrap(), mint_random_hex(8).unwrap()]);
+        args.as_object_mut()
+            .unwrap()
+            .extend(titles.as_object().unwrap().clone());
+        let mut review = staffing(&job, &args);
+        review["platform"] = req["platform"].clone();
+        let mut wrong = review.clone();
+        wrong["args"]["count"] = json!(3);
+        assert_eq!(
+            s.secretary(&wrong).err().unwrap().code(),
+            "dispatch_item_changed"
+        );
+        let result = s.secretary(&review).unwrap().value;
+        assert_eq!(result["state"], "needs_review", "{result}");
+        let plan = requests::get(&s.db, field(&result, "request").unwrap()).unwrap();
+        for i in 0..2 {
+            let p = &plan["effect"]["people"][i];
+            assert_eq!(p["name"], args["names"][i]);
+            assert_eq!(p["generated"], false);
+            assert_eq!(
+                &p["position"],
+                if titles["positions"].is_array() {
+                    &titles["positions"][i]
+                } else if titles["position"].is_string() {
+                    &titles["position"]
+                } else {
+                    &q["staffing_people"][i]["position"]
+                }
+            );
+            assert_eq!(p["reference"], q["staffing_people"][i]["reference"]);
+            assert_eq!(p["role"], q["staffing_people"][i]["role"]);
+        }
+    }
+}
+
+#[test]
+fn staffing_long_effort_pages_keep_back_separate_and_matters_small() {
+    for levels in [
+        crate::orchestrator::discovery::effort::PI,
+        crate::orchestrator::discovery::effort::CODEX,
+    ] {
+        let host = if levels.len() == 7 { "pi" } else { "codex" };
+        let (mut s, t, _) = setup();
+        let mut req = staffing(
+            &t,
+            &json!({"mode":"hire","project":"delta","count":1,"harness":host,"choose_model":true}),
+        );
+        let models=(0..10).map(|i|json!({"selection":format!("fixture/live{i}"),"effort":{"kind":"parameter","levels":levels}})).collect::<Vec<_>>();
+        req["platform"]["discovery"] = json!({"entries":[{"alias":"host login","harness":host,"source_ref":null,
+            "response":{"scope":"complete","models":models}}]});
+        let result = s.secretary(&req).unwrap().value;
+        let q = requests::get(&s.db, field(&result, "request").unwrap()).unwrap();
+        let check_summary = |s: &Store, q: &Value| {
+            let m = matters::read_matter_by_request(
+                &s.db,
+                field(&t["to"], "identity").unwrap(),
+                field(q, "id").unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(m["option_order"].as_array().unwrap().len(), 7);
+            assert!(!m["option_order"].to_string().contains("effort_options"));
+            let summary = matters::summary_for_turn(&s.db, &t).unwrap().to_string();
+            assert!(summary.len() <= 4096 && summary.contains("fixture/live0"));
+        };
+        check_summary(&s, &q);
+        let page = |s: &mut Store, q: &Value, n: usize| {
+            let r = s
+                .secretary(&json!({"action":"personal.decide","decision":"answer",
+                "id":q["id"],"revision":q["revision"],"choices":[n]}))
+                .unwrap()
+                .value;
+            assert_eq!(r["state"], "paged");
+            r["next_request"].clone()
+        };
+        let first = page(&mut s, &q, 1);
+        assert_eq!(first["paged_total"], levels.len() + 1);
+        assert_eq!(first["choices"].as_array().unwrap().len(), 8);
+        assert_eq!(first["allow_text"], false);
+        let again = page(&mut s, &first, 7);
+        assert_eq!(again["choices"], q["choices"]);
+        check_summary(&s, &again);
+        let first = page(&mut s, &again, 2);
+        let last = page(&mut s, &first, 8);
+        assert_eq!(last["paged_offset"], 6);
+        assert_eq!(last["choice_options"][0]["effort"], levels[5]);
+        let n = last["choices"].as_array().unwrap().len();
+        let prev = page(&mut s, &last, n);
+        assert_eq!(prev["choices"], first["choices"]);
+        let last = page(&mut s, &prev, 8);
+        let back = page(&mut s, &last, n - 1);
+        assert_eq!(back["choices"], q["choices"]);
+        assert_eq!(count(&s.db, "personal_turns"), 1);
+    }
 }

@@ -305,7 +305,7 @@ fn model_reply(s: &mut Store, step: &Value) -> Value {
     let mut answer = batch["reservation"].clone();
     answer["action"] = json!("personal.platform.step");
     answer["platform"] = env();
-    let models = (0..10)
+    let models = (0..10).chain([7])
         .map(|i| json!({"selection":format!("fixture/live{i}"),"effort":{"kind":"parameter","levels":["low","high"]}}))
         .collect::<Vec<_>>();
     answer["platform"]["discovery"] = json!({"entries":[{"harness":target["harness"],"source_ref":target["source_ref"],
@@ -343,7 +343,17 @@ fn platform_seats_model_page_binds_current_seat_and_new_profile() {
     assert_eq!(effort["seat_ref"], q["seat_ref"]);
     assert_eq!(effort["staffing_people"][0]["role"], "member");
     assert_ne!(effort["list_version"], second["list_version"]);
-    let a = s.secretary(&choice(effort, 3)).unwrap().value;
+    let back = s.secretary(&choice(effort, 4)).unwrap().value;
+    let again = &back["next_request"];
+    assert_eq!(again["choices"], second["choices"]);
+    assert_eq!(again["paged_offset"], 7);
+    assert_ne!(again["list_version"], second["list_version"]);
+    assert!(s.secretary(&choice(effort, 3)).is_err());
+    let next = s.secretary(&choice(again, 1)).unwrap().value;
+    let a = s
+        .secretary(&choice(&next["next_request"], 3))
+        .unwrap()
+        .value;
     let step = acquire(&mut s, &a);
     let answer = model_reply(&mut s, &step);
     let plan = advance(&mut s, &answer);

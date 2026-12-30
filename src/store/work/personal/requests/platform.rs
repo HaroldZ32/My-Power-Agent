@@ -4,8 +4,8 @@ use super::*;
 use crate::secretary::staffing_protocol::FORMAT;
 
 pub(super) fn check_draft(db: &Connection, t: &Value) -> Result<()> {
-    let instance = db.query_row(
-        "SELECT d.instance FROM staffing_drafts d
+    let (instance,project,kind) = db.query_row(
+        "SELECT d.instance,d.selections->>'project',d.op_kind FROM staffing_drafts d
          JOIN dispatch_call_items m ON m.source_id=d.source_id AND m.operation_id=d.operation_id
            AND m.op_kind=d.op_kind AND m.item=d.item AND m.protocol=2
          JOIN dispatch_sources s ON s.id=d.source_id AND s.sealed=1 AND s.issuer='0' AND s.device='local'
@@ -16,25 +16,12 @@ pub(super) fn check_draft(db: &Connection, t: &Value) -> Result<()> {
            AND (m.question_id IS NULL OR m.question_id=d.root_question_id)
            AND NOT EXISTS(SELECT 1 FROM staffing_drafts n WHERE n.draft_ref=d.draft_ref AND n.draft_revision>d.draft_revision)",
         params![field(t,"draft_ref")?,t["draft_revision"].as_i64(),field(t,"operation_id")?,field(&t["to"],"identity")?,
-        field(t,"session")?,items::parent(t)?,field(t,"root_question_id")?],|r|r.get::<_,String>(0)).optional()?
+        field(t,"session")?,items::parent(t)?,field(t,"root_question_id")?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?
         .ok_or_else(||Error::Conflict("draft_changed".into()))?;
-    let live = v2::snapshot(db, t)?;
-    if t["model"]["origin"] != "secretary"
-        || !t["project_refs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|frozen| {
-                frozen["project_ref"] == instance
-                    && live.as_array().into_iter().flatten().any(|p| {
-                        p["project_ref"] == instance
-                            && p["project"] == frozen["project"]
-                            && p["manager_version"] == frozen["manager_version"]
-                    })
-            })
-    {
+    if t["model"]["origin"] != "secretary" {
         return conflict("outside_appointment");
     }
+    plans::seats::authority(db, t, &kind, &project, &instance)?;
     Ok(())
 }
 

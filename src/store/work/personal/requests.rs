@@ -945,7 +945,7 @@ pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "id"])?;
     expire(db)?;
     let mut request = get(db, field(req, "id")?)?;
-    if seat_decision::formatted(&request) {
+    if seat_decision::formatted(&request) || request["staffing_people"].is_array() {
         seat_decision::visible(&mut request);
     }
     if request["dispatch_protocol"] == 2 || request["effect"]["dispatch_item"].is_object() {
@@ -2335,7 +2335,7 @@ fn choice_page(
                 field(row, "harness")?,
                 field(row, "account")?
             );
-            let mut labels = levels
+            let labels = levels
                 .iter()
                 .map(|o| {
                     let level = o["effort"]
@@ -2345,12 +2345,9 @@ fn choice_page(
                     format!("{level} · {}", o["selection"].as_str().unwrap_or_default())
                 })
                 .collect::<Vec<_>>();
-            let mut choices = levels.clone();
-            labels.push("‹ Back to models · 返回型号列表".into());
-            choices.push(json!({"back_to_models":request["id"]}));
-            let mut q = build_paged_question(&question, labels, None, 0, false)?;
-            attach_paged_choice_options(&mut q, choices, 0, call.session(), key)?;
-            return Ok(Some((0, q)));
+            let page = json!({"question":question, "choices":labels, "choice_options":levels,
+                "effort_parent":request["id"]});
+            return page_at(call, &page, 0, key).map(Some);
         }
         if let Some(id) = row["back_to_models"].as_str() {
             let original = get(call.db, id)?;
@@ -2384,20 +2381,36 @@ fn page_at(call: &Call<'_>, request: &Value, offset: usize, key: &str) -> Result
         .as_str()
         .or_else(|| request["question"].as_str())
         .unwrap_or_default();
-    let mut q = build_paged_question(
+    // Keep one slot for returning to the model list on every effort page.
+    let parent = request["effort_parent"].as_str();
+    let mut q = build_question_page(
         base,
         labels,
         request["paged_all_objects"].as_array().cloned(),
         offset,
         request["allow_text"] == true,
+        if parent.is_some() { 7 } else { 8 },
     )?;
-    q["allow_text"] = request["allow_text"].clone();
+    q["allow_text"] = json!(request["allow_text"] == true);
     if let Some(opts) = request
         .get("paged_all_choice_options")
         .unwrap_or(&request["choice_options"])
         .as_array()
     {
         attach_paged_choice_options(&mut q, opts.clone(), offset, call.session(), key)?;
+    }
+    if let Some(id) = parent {
+        q["effort_parent"] = json!(id);
+        let options = q["choice_options"].as_array_mut().unwrap();
+        let index = options.len();
+        options.push(json!({"back_to_models":id}));
+        q["choices"]
+            .as_array_mut()
+            .unwrap()
+            .insert(index, json!("‹ Back to models · 返回型号列表"));
+        if let Some(nav) = q["paged_nav"].as_array_mut() {
+            nav.insert(index, Value::Null);
+        }
     }
     Ok((offset, q))
 }
@@ -2409,6 +2422,24 @@ pub(super) fn build_paged_question(
     offset: usize,
     allow_text_when_paged: bool,
 ) -> Result<Value> {
+    build_question_page(
+        base_question,
+        all_choices,
+        all_objects,
+        offset,
+        allow_text_when_paged,
+        8,
+    )
+}
+
+fn build_question_page(
+    base_question: &str,
+    all_choices: Vec<String>,
+    all_objects: Option<Vec<Value>>,
+    offset: usize,
+    allow_text_when_paged: bool,
+    limit: usize,
+) -> Result<Value> {
     if all_choices.is_empty() {
         return invalid("narrow_the_selection");
     }
@@ -2418,7 +2449,7 @@ pub(super) fn build_paged_question(
         }
     }
     let total = all_choices.len();
-    if total <= 8 && offset == 0 {
+    if total <= limit && offset == 0 {
         let mut q = json!({
             "question": base_question,
             "choices": all_choices,
@@ -2434,7 +2465,7 @@ pub(super) fn build_paged_question(
         return invalid("invalid_choice");
     }
     let has_prev = offset > 0;
-    let cap_if_last = 8 - usize::from(has_prev);
+    let cap_if_last = limit - usize::from(has_prev);
     let remaining = total - offset;
     let (item_count, has_next) = if remaining <= cap_if_last {
         (remaining, false)
@@ -2445,10 +2476,10 @@ pub(super) fn build_paged_question(
     let mut page_choices: Vec<String> = all_choices[offset..end].to_vec();
     let mut nav_targets: Vec<Value> = vec![Value::Null; item_count];
     if has_prev {
-        let prev_offset = if offset <= 7 {
+        let prev_offset = if offset < limit {
             0
         } else {
-            offset.saturating_sub(6)
+            offset.saturating_sub(limit - 2)
         };
         page_choices.push(format!(
             "Previous page · 上一页 ({}–{offset} / {total})",
@@ -2459,7 +2490,11 @@ pub(super) fn build_paged_question(
     if has_next {
         let next_offset = end;
         let next_rem = total - next_offset;
-        let next_span = if next_rem <= 7 { next_rem } else { 6 };
+        let next_span = if next_rem < limit {
+            next_rem
+        } else {
+            limit - 2
+        };
         let next_end = (next_offset + next_span).min(total);
         page_choices.push(format!(
             "Next page · 下一页 ({}–{next_end} / {total})",
@@ -2522,7 +2557,7 @@ pub(super) fn attach_paged_choice_options(
         &sha256_hex(&json!([session, turn_id, nonce, offset, canonical]).to_string())[..12]
     );
     q["choice_options"] = Value::Array(page_opts);
-    if all_choice_options.len() > 8 || offset > 0 {
+    if q["paged_all_choices"].is_array() {
         q["paged_all_choice_options"] = Value::Array(all_choice_options);
     }
     q["list_version"] = json!(lv);

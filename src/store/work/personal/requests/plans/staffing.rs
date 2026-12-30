@@ -202,7 +202,13 @@ impl Profiles<'_> {
                 alias(self.env, p).unwrap_or_default(),
                 p["harness"].as_str().unwrap_or_default(),
                 p["model"].as_str().unwrap_or("default"),
-                p["effort"].as_str().unwrap_or("default effort"),
+                p["effort"].as_str().unwrap_or(
+                    if p["harness"] == "agy" && p["model"].is_string() {
+                        "Native model ID · 按完整型号运行"
+                    } else {
+                        "default effort"
+                    }
+                ),
             ));
             options.push(choices::staffing_profile(p));
         }
@@ -1033,7 +1039,16 @@ fn clarify_model_choices(
     for (not_mentioned, _, _, o) in ranked {
         let mentioned = !not_mentioned;
         let (mut label, mut row) = picker::row(call, options, o, requested_effort, mentioned);
-        if !seen_labels.insert(json!([o.harness, o.source_ref, row["selection"]]).to_string()) {
+        if !seen_labels.insert(
+            json!([
+                o.harness,
+                o.provider,
+                o.account,
+                o.source_ref,
+                row["selection"]
+            ])
+            .to_string(),
+        ) {
             continue;
         }
         if mentioned {
@@ -1293,6 +1308,25 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             input.project = Some(imp_proj.to_owned());
         }
     }
+    if call.turn["dispatch_protocol"] == 2
+        && call.tool == "chat_staffing"
+        && !input.standalone
+        && input.project.is_none()
+        && prior.is_null()
+    {
+        let mut stmt = db.prepare("SELECT i.project,i.uid FROM project_instances i JOIN projects p ON p.name=i.project WHERE p.status='active' ORDER BY i.project")?;
+        let targets = stmt
+            .query_map([], |r| {
+                Ok(json!({"project":r.get::<_,String>(0)?,"instance":r.get::<_,String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if targets.len() > 1
+            || (!targets.is_empty()
+                && (input.mode != "hire" || input.leader.is_some() || input.group.is_some()))
+        {
+            return choices::project(&targets);
+        }
+    }
     if input.choice_list_version.is_some() && input.candidate_ref.is_none() && !input.choose_model {
         return invalid("candidate_ref_required_for_choice_list_version");
     }
@@ -1500,16 +1534,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             .map(picker);
         }
         let want_ref = input.candidate_ref.as_deref().unwrap_or_default();
+        let selected = &call
+            .turn
+            .get("staffing_answer")
+            .unwrap_or(&call.turn["continuation"])["selected_option"];
         let chosen = scan.options.iter().find(|o| {
             o.candidate_ref == want_ref
-                || (input.effort.is_none()
-                    && candidate_ref(
-                        call.session(),
-                        &o.harness,
-                        &o.source_ref,
-                        &o.selection,
-                        None,
-                    ) == want_ref)
+                && (selected["candidate_ref"] != want_ref || picker::matches_login(o, selected))
         });
         let Some(opt) = chosen else {
             if !scan.options.is_empty() {

@@ -188,22 +188,33 @@ pub(in crate::store::work::personal) fn repreview(
     Ok(())
 }
 
-fn authority(db: &Connection, origin: &Value, d: &Draft) -> Result<()> {
-    let live = v2::snapshot(db, origin)?;
+pub(in crate::store::work::personal) fn authority(
+    db: &Connection,
+    origin: &Value,
+    kind: &str,
+    project: &str,
+    uid: &str,
+) -> Result<Value> {
+    if items::staffing::batch_operation(kind)
+        && items::staffing::batch_instance(db, origin, project, uid)?
+    {
+        return Ok(Value::Null);
+    }
     let Some(old) = entries(&origin["project_refs"])
         .iter()
-        .find(|p| p["project_ref"] == d.uid && p["project"] == d.data["project"])
+        .find(|p| p["project_ref"] == uid && p["project"] == project)
     else {
         return conflict("outside_appointment");
     };
+    let live = v2::snapshot(db, origin)?;
     if !entries(&live).iter().any(|p| {
-        p["project_ref"] == d.uid
-            && p["project"] == old["project"]
+        p["project_ref"] == uid
+            && p["project"] == project
             && p["manager_version"] == old["manager_version"]
     }) {
         return conflict("outside_appointment");
     }
-    Ok(())
+    Ok(old["manager_version"].clone())
 }
 
 fn authenticate(call: &Call<'_>, origin: &Value, d: &Draft) -> Result<()> {
@@ -220,7 +231,6 @@ fn authenticate(call: &Call<'_>, origin: &Value, d: &Draft) -> Result<()> {
     {
         return conflict("unbound_staffing_draft");
     }
-    authority(call.db, origin, d)?;
     if !t["resume_id"].is_string() {
         return Ok(());
     }
@@ -363,11 +373,8 @@ pub(in crate::store::work::personal) fn propose(
     }
     let mut d = open(call, origin)?;
     authenticate(call, origin, &d)?;
-    d.data["manager_version"] = entries(&origin["project_refs"])
-        .iter()
-        .find(|p| p["project_ref"] == d.uid)
-        .ok_or_else(|| Error::Conflict("outside_appointment".into()))?["manager_version"]
-        .clone();
+    d.data["manager_version"] =
+        authority(call.db, origin, &d.kind, field(&d.data, "project")?, &d.uid)?;
     let db = call.db;
     let round = if call.turn["runner"] == "platform" {
         call.turn["round"].as_i64()
@@ -519,7 +526,13 @@ pub(super) fn execute(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     {
         return conflict("stale_staffing_draft");
     }
-    authority(call.db, call.turn, &d)?;
+    authority(
+        call.db,
+        call.turn,
+        &d.kind,
+        field(&d.data, "project")?,
+        &d.uid,
+    )?;
     let result = resolve::build(call, env, &mut d, prior, true)?;
     if !entries(&d.missing).is_empty() {
         call.db.execute(
