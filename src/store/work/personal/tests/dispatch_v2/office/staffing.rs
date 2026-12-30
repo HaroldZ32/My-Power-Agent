@@ -1,4 +1,5 @@
 use super::*;
+mod seats;
 
 fn staffing(t: &Value, args: &Value) -> Value {
     let mut req = tool(t, args);

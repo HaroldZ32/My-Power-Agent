@@ -790,6 +790,9 @@ pub(in crate::store::work) fn tool_with_capacity(
     }
     let tool = field(req, "tool")?;
     let args = &req["args"];
+    if args.to_string().len() > 8192 && tool == "chat_staffing" {
+        return Ok(plans::seats::oversized());
+    }
     if !args.is_object() || args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
@@ -1678,6 +1681,11 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "chat_staffing" => &[
             "mode",
+            "draft_ref",
+            "base_revision",
+            "seats",
+            "final",
+            "discovery_cursor",
             "standalone",
             "project",
             "count",

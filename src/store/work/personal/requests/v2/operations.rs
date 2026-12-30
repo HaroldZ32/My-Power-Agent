@@ -13,6 +13,17 @@ pub(super) fn propose(
     platform: &Value,
     capacity: i64,
 ) -> Result<ControlOutcome> {
+    if call.tool == "chat_staffing" {
+        if call.args["mode"] == "seats" {
+            return plans::seats::propose(call, origin, platform);
+        }
+        if call.args["secretary_selection"] == false && call.args["standalone"] != true {
+            return invalid("manager_staffing_unavailable");
+        }
+        if call.turn["draft_ref"].is_string() {
+            return conflict("resume_requires_seats");
+        }
+    }
     let db = call.db;
     let mut args = call.args.clone();
     let input = args

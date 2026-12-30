@@ -206,11 +206,12 @@ pub(in crate::store::work::personal) fn constraints(
     Ok(limits)
 }
 
-fn source(db: &Connection, parent: &Value) -> Result<String> {
+pub(super) fn source(db: &Connection, parent: &Value) -> Result<String> {
     let key = field(parent, "request_id")?;
     let prior = db
         .query_row(
             "SELECT sealed,EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.source_id=s.id)
+                 OR EXISTS(SELECT 1 FROM staffing_drafts d WHERE d.source_id=s.id)
         FROM dispatch_sources s WHERE issuer='0' AND device='local' AND request=?",
             [key],
             |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
@@ -483,7 +484,13 @@ fn strengthen(mut prior: Create, mut next: Create) -> Result<Create> {
 
 // Every v2 writer has the same proof of origin. A resumed call belongs to
 // the answered leaf, but uniqueness is always on its first question.
-fn map_call(call: &Call<'_>, source: &str, kind: &str, item: i64, op: &str) -> Result<()> {
+pub(super) fn map_call(
+    call: &Call<'_>,
+    source: &str,
+    kind: &str,
+    item: i64,
+    op: &str,
+) -> Result<()> {
     let t = call.turn;
     if call.db.execute("INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id,question_id)
        SELECT s.id,2,?1,?2,?3,c.id,?4 FROM dispatch_sources s
@@ -680,6 +687,9 @@ pub(in crate::store::work) fn tool_tx(
         return conflict("missing_authenticated_instruction");
     }
     let args = &req["args"];
+    if args.to_string().len() > 8192 && req["tool"] == "chat_staffing" {
+        return Ok(ControlOutcome::plain(plans::seats::oversized()));
+    }
     if args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
