@@ -234,6 +234,7 @@ fn recover_plan(db: &Connection, t: &Value, r: &Value) -> Result<()> {
 }
 
 pub(in crate::store::work) fn recover_pending(db: &Connection) -> Result<()> {
+    host_slots::recover(db)?;
     orders::retire_legacy(db)?;
     requests::recover(db)?;
     requests::items::recover(db, true)?;

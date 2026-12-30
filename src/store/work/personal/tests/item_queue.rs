@@ -352,3 +352,4 @@ fn seat_cards_cannot_fall_through_to_legacy_decision_or_replay() {
     );
     assert_eq!(requests::get(&tx, id).unwrap()["state"], "pending");
 }
+mod activity;

@@ -347,3 +347,4 @@ fn dispatch_v2_governance_keeps_content_and_protects_knowledge_paths() {
     );
     assert_eq!(reply["items"][0]["entry"]["content"], entry["content"]);
 }
+mod control;

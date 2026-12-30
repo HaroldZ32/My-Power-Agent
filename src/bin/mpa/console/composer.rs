@@ -603,11 +603,9 @@ impl App {
             F(6) if home && self.personal.secretary() && !self.personal.ready.is_empty() => {
                 return Some((Op::Personal(personal::Operation::Ready), String::new()));
             }
-            Esc if home && self.personal.active().is_some() => {
-                return Some((
-                    Op::Personal(personal::Operation::Interrupt),
-                    self.personal.active()?.to_owned(),
-                ))
+            Esc if home && self.personal.interrupt_target().is_some() => {
+                let (op, value) = self.personal.interrupt_target()?;
+                return Some((Op::Personal(op), value));
             }
             Char('l') if ctrl && home => {
                 return Some((Op::Personal(personal::Operation::Clear), String::new()))

@@ -155,6 +155,13 @@ impl App {
         };
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
+        } else if let Some(header) = self
+            .personal_home()
+            .then(|| self.personal.activity_header())
+            .flatten()
+        {
+            other = header;
+            &other
         } else if self.personal_home() && !self.personal.pending.is_empty() {
             tr("Ctrl+O · Pending request", "Ctrl+O · 待处理请求")
         } else if self.personal_home() && !self.personal.other_pending.is_empty() {
@@ -416,6 +423,7 @@ impl App {
         }
         if self.personal_home() {
             let active = self.personal.active();
+            let hint = self.personal.escape_hint();
             let now = matter_progress::now();
             for turn in self.personal.visible() {
                 let id = text(&turn["request_id"]);
@@ -542,13 +550,20 @@ impl App {
                     );
                 }
                 let label =
-                    matter_progress::label(turn, active == Some(id), self.personal.secretary());
+                    matter_progress::label(turn, hint == Some(id), self.personal.secretary());
                 sections.push(Section::new(format!("{id}/status"), label, accent.bold()));
                 if turn["order_receipt"].is_object() {
                     sections.push(Section::new(
                         format!("{id}/order"),
                         requests::order_update(&turn["order_receipt"]),
                         Style::new(),
+                    ));
+                }
+                for (reference, detail) in self.personal.activities(id) {
+                    sections.push(Section::new(
+                        format!("{id}/activity/{reference}"),
+                        detail,
+                        accent,
                     ));
                 }
                 let details = matter_progress::details(turn, now);
@@ -608,6 +623,9 @@ impl App {
                         .as_str()
                         .or_else(|| followup["reason"].as_str().map(matter_progress::reason))
                         .unwrap_or_default();
+                    if reply.is_empty() {
+                        continue;
+                    }
                     sections.push(
                         Section::new(
                             format!("{id}/followup/{}", text(&followup["request"])),

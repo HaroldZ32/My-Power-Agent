@@ -39,6 +39,7 @@ impl ControlPlaneHandle {
         tokio::join!(
             recovery,
             self.watch_manager_queue(stop.clone()),
+            self.watch_personal_teardown(stop.clone()),
             self.watch_timeline(stop.clone())
         );
     }

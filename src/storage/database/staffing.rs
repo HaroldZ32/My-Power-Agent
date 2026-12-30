@@ -128,7 +128,10 @@ fn verify_links(db: &Connection) -> rusqlite::Result<()> {
     for sql in [
         "SELECT 1 FROM personal_host_slots h JOIN personal_turns p USING(request_id)
          WHERE h.identity IS NOT p.identity OR h.attempt IS NOT p.body->>'starts'
-         OR h.round IS NOT coalesce(p.body->>'round',0) OR coalesce(p.body->>'runner','host')!='host'",
+         OR (h.round IS NOT coalesce(p.body->>'round',0) AND NOT (h.phase='reconcile'
+             AND h.round+1 IS p.body->>'round' AND p.body->>'$.progress.dispatch.phase' IS 'reserved'
+             AND p.body->>'$.progress.rebuilt' IS 1))
+         OR coalesce(p.body->>'runner','host')!='host'",
         "SELECT 1 FROM staffing_drafts d JOIN dispatch_sources s ON s.id=d.source_id
          JOIN personal_turns p ON p.request_id=d.parent_turn
          LEFT JOIN staffing_drafts f ON f.draft_ref=d.draft_ref AND f.draft_revision=1

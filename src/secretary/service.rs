@@ -3,6 +3,7 @@
 mod deadline;
 mod native;
 mod progress;
+mod teardown;
 use super::assistant::ProjectScope;
 use super::*;
 use crate::control_plane::TokenDigest;
@@ -67,6 +68,7 @@ struct Scope {
 pub(crate) struct Services(
     Arc<Mutex<BTreeMap<TokenDigest, Scope>>>,
     Arc<std::sync::atomic::AtomicBool>,
+    Arc<teardown::Pending>,
 );
 
 pub(crate) struct Lease {
@@ -168,9 +170,14 @@ impl Services {
         before != sessions.len()
     }
     pub(super) fn interrupt_personal(&self, id: &str) {
+        self.interrupt_attempt(id, None)
+    }
+    pub(super) fn interrupt_attempt(&self, id: &str, attempt: Option<u64>) {
         if let Ok(mut sessions) = self.0.lock() {
             sessions.retain(|_, s| {
-                if s.context["personal_turn"] == id {
+                if s.context["personal_turn"] == id
+                    && attempt.is_none_or(|a| s.context["personal_attempt"] == a)
+                {
                     s.stop.send_replace(Some("service_interrupted"));
                     false
                 } else {
@@ -898,9 +905,31 @@ impl ControlPlaneHandle {
         let mut rx = host.subscribe_events();
         let unavailable =
             || ControlError::Conflict(format!("{name}_{}_host_unavailable", harness.as_str()));
+        let mut host_owner = if personal.is_string() {
+            let slot=self.secretary_store(json!({"action":"personal.host_launch","request_id":personal,"attempt":turn_attempt})).await?;
+            Some(teardown::Owner::launch(
+                self.clone(),
+                slot,
+                host.clone(),
+                config.clone(),
+                sid.clone(),
+                base.clone(),
+            ))
+        } else {
+            None
+        };
         let turn = async {
-            let info = host.start_host(&config).await.map_err(|_| unavailable())?;
-            if info.mode != HostExecutionMode::Multiplexed {
+            if let Some(owner) = host_owner.as_mut() {
+                if !owner.ready().await {
+                    return Err(unavailable());
+                }
+            } else if host
+                .start_host(&config)
+                .await
+                .map_err(|_| unavailable())?
+                .mode
+                != HostExecutionMode::Multiplexed
+            {
                 return Err(unavailable());
             }
             // A queued turn can outlive its device, matter or authority.
@@ -1084,6 +1113,10 @@ impl ControlPlaneHandle {
         };
         drop(binding);
         drop(lease);
+        if let Some(owner) = host_owner {
+            owner.stop(outcome.is_err()).await;
+            return outcome;
+        }
         if outcome.is_err() {
             let _ = tokio::time::timeout(Duration::from_secs(3), host.cancel_session(&sid)).await;
         }

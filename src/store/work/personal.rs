@@ -2,8 +2,10 @@
 //! secretary timeline, a shared project, or a legacy DM is model context.
 use super::*;
 use rusqlite::Transaction;
+mod activity;
 pub(in crate::store) mod catalog;
 pub(super) mod dispatch_brief;
+mod host_slots;
 mod legacy;
 pub(super) mod manager_queue;
 mod matters;
@@ -86,6 +88,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    host_slots::recover(db)?;
     requests::recover(db)?;
     requests::items::recover(db, false)?;
     orders::retire_legacy(db)?;
@@ -149,11 +152,11 @@ fn contacts(db: &Connection, req: &Value) -> Result<Value> {
         .filter(|c| c["address"]["id"] != "0" && c["address"]["id"] != secretary.address.id);
     contacts.extend(people.cloned());
     // A hidden continuation may itself be waiting for permission. Count
-    // that card, while keeping the queue row out of unread and activity.
+    // that card, while keeping the queue row out of unread counts.
     let mut counts=db.prepare("SELECT count(*) FILTER (WHERE seen_ms IS NULL AND status IN ('done','interrupted') AND body->>'resume_id' IS NULL),
          count(*) FILTER (WHERE status='waiting') + (SELECT count(*) FROM chat_requests WHERE identity=?1
              AND (state IN ('item_pending','item_deferred') OR (state='executing' AND body->>'reviewed_operation'=1)) AND expires_ms>?2),
-         count(*) FILTER (WHERE status IN ('queued','generating') AND body->>'resume_id' IS NULL)
+         count(*) FILTER (WHERE status IN ('queued','generating')) + EXISTS(SELECT 1 FROM personal_host_slots WHERE identity=?1)
          FROM personal_turns WHERE identity=?1")?;
     let mut active =
         db.prepare("SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)")?;
@@ -245,6 +248,7 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         Err(e) => view["unavailable"] = json!(e.code()),
     }
     requests::page(db, &mut view)?;
+    activity::page(db, &mut view)?;
     for item in view["items"].as_array_mut().into_iter().flatten() {
         reports::display(db, item)?;
     }
@@ -918,7 +922,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
     }
     let mut turn = receipt(db, key)?;
     current(db, &turn)?;
-    if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
+    if db.execute("UPDATE personal_turns SET status='generating',body=json_set(json_remove(body,'$.resume_rearmed'),'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
@@ -1057,10 +1061,15 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             return Ok(turn);
         }
     }
+    let pending_host = req["action"] == "personal.finish" && host_slots::before_finish(db, &turn)?;
+    if pending_host && turn["cancelling"] == true {
+        return Ok(turn);
+    }
     requests::native::close(db, key)?;
     let mut reason = req["reason"].clone();
     if req["action"] == "personal.interrupt" && turn["status"] == "generating" {
         // The reservation stays held until host teardown has completed.
+        host_slots::stopping(db, key, turn["starts"].as_i64().unwrap_or_default())?;
         db.execute("UPDATE personal_turns SET body=json_set(body,'$.cancelling',json('true')) WHERE request_id=?",[key])?;
         return receipt(db, key);
     }
@@ -1097,7 +1106,8 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
             reason = json!("empty_service_reply");
         }
     }
-    if req["recovery"] == true
+    if !pending_host
+        && req["recovery"] == true
         && turn["resume_id"].is_null()
         && req["action"] == "personal.finish"
         && turn["status"] == "generating"
@@ -1164,6 +1174,13 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             requests::decide(tx, req)
         }
         "personal.revoke" => requests::revoke(tx, req),
+        "personal.control" => activity::control(tx, req),
+        "personal.host_launch"
+        | "personal.host_running"
+        | "personal.host_stopping"
+        | "personal.host_pending"
+        | "personal.host_reconcile"
+        | "personal.host_exit" => host_slots::handle(tx, req),
         "personal.contacts" => contacts(tx, req),
         "personal.profiles" => profile::options(tx, req),
         "personal.bind" => profile::bind(tx, req),
@@ -1186,7 +1203,9 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             let key = field(req, "request_id")?;
             let expected = req.get("round").and_then(Value::as_u64);
             if ready_round(tx, key, expected)? {
-                launch_round(tx, key, expected)
+                let turn = launch_round(tx, key, expected)?;
+                host_slots::reserve(tx, &turn)?;
+                Ok(turn)
             } else {
                 Ok(Value::Null)
             }

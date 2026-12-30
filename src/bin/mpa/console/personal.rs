@@ -3,6 +3,7 @@
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
 use composer::{Choice, Draft, Search};
+mod activity;
 mod evidence;
 pub(super) mod handoff;
 mod pending;
@@ -37,6 +38,7 @@ pub(super) enum Operation {
     Send,
     Update,
     Interrupt,
+    Control,
     Clear,
     Restore,
     Older,
@@ -49,6 +51,9 @@ pub(super) struct Thread {
     pub model: Value,
     pub unavailable: String,
     pub turns: Vec<Value>,
+    activity: Vec<Value>,
+    has_activity: bool,
+    retry_controls: BTreeMap<String, String>,
     pub live: String,
     pub reading: reading::Viewport,
     pub next: Option<i64>,
@@ -231,6 +236,8 @@ impl Thread {
         self.model = page["model"].clone();
         self.unavailable = text(&page["unavailable"]).into();
         self.pending = items(&page["pending"]).to_vec();
+        self.has_activity = page["activity"].is_array();
+        self.activity = items(&page["activity"]).to_vec();
         self.other_pending = items(&page["other_pending"]).to_vec();
         self.session = page["session"].clone();
     }
@@ -512,6 +519,40 @@ impl App {
                 if self.personal.panel.is_some() {
                     return Ok(());
                 }
+                let controls = self.personal.controls();
+                if !controls.is_empty() {
+                    let mut options = self
+                        .personal
+                        .pending
+                        .iter()
+                        .map(|r| {
+                            (
+                                requests::title(r),
+                                Choice::Personal(Operation::Inspect, r["id"].clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    options.extend(controls);
+                    options.extend(self.personal.other_pending.iter().map(|v| {
+                        (
+                            format!(
+                                "{} · {} {}",
+                                Thread::label(&v["peer"]),
+                                v["count"],
+                                tr("pending", "待办")
+                            ),
+                            Choice::Personal(Operation::Open, v["peer"]["address"].clone()),
+                        )
+                    }));
+                    self.composer.menu = Some(Search {
+                        contacts: true,
+                        mention: false,
+                        selected: 0,
+                        query: String::new(),
+                        options,
+                    });
+                    return Ok(());
+                }
                 if self.personal.pending.is_empty() && !self.personal.other_pending.is_empty() {
                     self.composer.menu = Some(Search {
                         contacts: true,
@@ -686,6 +727,34 @@ impl App {
                 .into();
             }
             Operation::Update | Operation::Older => {}
+            Operation::Control => {
+                let mut req: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
+                if req["to"] != self.personal.peer["address"] {
+                    return Err("personal_recipient_changed".into());
+                }
+                let id = self
+                    .personal
+                    .retry_controls
+                    .entry(value.to_owned())
+                    .or_insert(mint_random_hex(16).map_err(|e| e.to_string())?);
+                req["request_id"] = json!(id);
+                let reply = client.secretary(req).await?;
+                self.personal.retry_controls.remove(value);
+                self.notice = match text(&reply["state"]) {
+                    "withdrawn" => tr("Withdrawn", "已撤回"),
+                    "stopping" => tr(
+                        "Stopping · later messages queued",
+                        "正在停止，后续消息已排队",
+                    ),
+                    "stopped" => tr("Stopped", "已停止"),
+                    "queued" => tr("Queued", "已排队"),
+                    _ => tr(
+                        "Activity changed · check current status",
+                        "活动已变化，请核对当前状态",
+                    ),
+                }
+                .into();
+            }
             Operation::Interrupt => {
                 if self.personal.active() != Some(value) {
                     return Ok(());
