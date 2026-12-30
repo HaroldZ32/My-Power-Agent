@@ -46,7 +46,9 @@ def inspect_snapshot(lab, state, seen, binary):
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as src:
-        ids = [i for (i,) in src.execute("SELECT id FROM chat_requests WHERE kind='plan' AND state=?", (state,))
+        states = (state, "item_pending" if state == "pending" else state)
+        ids = [i for (i,) in src.execute(
+            "SELECT id FROM chat_requests WHERE kind='plan' AND state IN (?,?)", states)
                if (i, state) not in seen]
         roots = state == "done" and src.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='dispatch_call_items' AND type='table'"
@@ -95,6 +97,7 @@ def scenario(case, binary, report):
     path = Path(__file__).with_name(case + ".py")
     with patch.object(Terminal, "keys", review), patch.object(Lab, "serve", service), patch.object(sys, "argv", [str(path)]):
         runpy.run_path(str(path), run_name="__main__")
+    report.with_suffix(".receipts.json").write_text(json.dumps(sorted(rows, key=str)))
     # Do not combine an unconfirmed review and a different completed operation.
     pairs = {(code, tool, selector, "both") for code, tool, selector, check, key in rows
              if check == "replay" and (code, tool, selector, "review", key) in rows}
@@ -218,7 +221,9 @@ def collect(args):
     paired = {f"{tool}.{selector}" if selector else tool for rows in complete.values()
               for _, tool, selector, check in rows if check == "both"}
     print(len(paired), "distinct tool operations with review and replay on the same request")
-    summary = dict(cases=complete, failures=failures, paired=sorted(paired))
+    receipts = {case: json.loads((args.report / f"{case}.receipts.json").read_text())
+                for case in complete if (args.report / f"{case}.receipts.json").is_file()}
+    summary = dict(cases=complete, failures=failures, paired=sorted(paired), receipts=receipts)
     (args.report / "summary.json").write_text(json.dumps(summary, indent=2))
     if failures or not paired:
         raise SystemExit("incomplete action matrix")

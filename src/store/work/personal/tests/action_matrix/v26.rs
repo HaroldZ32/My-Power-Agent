@@ -1,6 +1,7 @@
 //! M71's actual paired operations. The independent fixture is deliberately
 //! frozen, so removing a current catalog entry cannot shrink the denominator.
 use super::*;
+mod protocol;
 use catalog::{HomeRoute, USER_ACTION_CATALOG};
 use std::collections::{BTreeMap, BTreeSet};
 

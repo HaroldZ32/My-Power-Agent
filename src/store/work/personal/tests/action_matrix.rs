@@ -26,23 +26,37 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     ControlPlaneHandle::check_plan_decision(&approve, true, true).unwrap();
     // A denial only proves anything if the unaltered review was actionable.
     let tx = db.transaction().unwrap();
-    let valid = requests::decide(&tx, &approve).unwrap();
+    let valid = approve_tx(&tx, &approve).unwrap().value;
     if r["tool"] == "chat_inquiry" && valid["state"] == "obsolete" {
         assert_eq!(valid["reason"], "project_facts_changed");
         tx.rollback().unwrap();
         return "invalidated";
     }
-    assert_eq!(valid["state"], "executing");
+    let immediate = r["dispatch_protocol"] == 2 && r["reviewed_operation"] != true;
+    if immediate {
+        assert_eq!(requests::get(&tx, id).unwrap()["state"], "done");
+        assert_eq!(valid["operation_id"], r["operation_id"]);
+    } else {
+        assert_eq!(valid["state"], "executing");
+    }
     tx.rollback().unwrap();
 
     for (key, value, error) in [
-        ("revision", json!(-1), "stale_chat_request"),
+        (
+            "revision",
+            json!(-1),
+            if immediate {
+                "stale_review"
+            } else {
+                "stale_chat_request"
+            },
+        ),
         ("review_id", json!("unrelated"), "stale_review"),
     ] {
         let mut stale = approve.clone();
         stale[key] = value;
         let tx = db.transaction().unwrap();
-        assert_eq!(requests::decide(&tx, &stale).unwrap_err().code(), error);
+        assert_eq!(approve_tx(&tx, &stale).err().unwrap().code(), error);
         assert_eq!(requests::get(&tx, id).unwrap(), *r);
         tx.rollback().unwrap();
     }
@@ -52,7 +66,7 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
         json!({"action":"personal.decide","id":r["id"],"revision":r["revision"],"decision":"deny"});
     let denied = requests::decide(&tx, &deny).unwrap();
     assert_eq!(denied["state"], "denied");
-    assert!(requests::decide(&tx, &approve).is_err());
+    assert!(approve_tx(&tx, &approve).is_err());
     let replay = requests::decide(&tx, &deny).unwrap();
     assert_eq!(replay["replay"], true);
     assert_eq!(replay["state"], "denied");
@@ -66,18 +80,20 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     )
     .unwrap();
     assert_eq!(requests::get(&tx, id).unwrap()["state"], "revoked");
-    assert_eq!(
-        requests::decide(&tx, &approve).unwrap_err().code(),
-        "inactive_chat_request"
-    );
+    let code = approve_tx(&tx, &approve).err().unwrap().code().to_owned();
+    if r["dispatch_protocol"] != 2 {
+        assert_eq!(code, "inactive_chat_request");
+    }
+    assert_eq!(requests::get(&tx, id).unwrap()["state"], "revoked");
     tx.rollback().unwrap();
 
-    let tx = db.transaction().unwrap();
-    tx.execute("UPDATE chat_requests SET expires_ms=0 WHERE id=?", [id])
-        .unwrap();
-    assert_eq!(requests::decide(&tx, &approve).unwrap()["state"], "expired");
-    assert_eq!(requests::get(&tx, id).unwrap()["state"], "expired");
-    tx.rollback().unwrap();
+    crate::store::test_clock::at(r["expires_ms"].as_i64().unwrap() + 1, || {
+        let tx = db.transaction().unwrap();
+        requests::expire(&tx).unwrap();
+        assert_eq!(requests::get(&tx, id).unwrap()["state"], "expired");
+        assert!(approve_tx(&tx, &approve).is_err());
+        tx.rollback().unwrap();
+    });
     assert_eq!(requests::get(db, id).unwrap(), *r);
     "review"
 }
@@ -157,7 +173,7 @@ fn snapshot_review() {
                 // replay presents the originally reviewed envelope again.
                 let mut decision = r["decision"].clone();
                 decision["review_id"] = r["review_id"].clone();
-                let mut replay = requests::decide(&tx, &decision).unwrap();
+                let mut replay = approve_tx(&tx, &decision).unwrap().value;
                 assert_eq!(replay["replay"], true);
                 replay.as_object_mut().unwrap().remove("replay");
                 assert_eq!(replay, r["receipt"]);
