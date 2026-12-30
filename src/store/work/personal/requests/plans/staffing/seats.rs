@@ -9,8 +9,6 @@ mod resolve;
 pub(super) use resolve::verify;
 mod discovery;
 
-pub(in crate::store::work::personal) const ENABLED: bool = cfg!(test);
-
 pub(in crate::store::work::personal) fn oversized() -> Value {
     json!({"state":"unavailable","reason":"staffing_arguments_too_large","max_bytes":8192,
            "split":{"mode":"seats","base_revision":0,"final":false,"continue_with":["draft_ref","draft_revision"]}})
@@ -49,8 +47,7 @@ pub(in crate::store::work::personal) fn edit(
     body: &mut Value,
 ) -> Result<()> {
     let e = &q["effect"];
-    if !ENABLED
-        || q["tool"] != "chat_staffing"
+    if q["tool"] != "chat_staffing"
         || e["kind"] != "staffing"
         || !e["target"]["instance"].is_string()
     {
@@ -103,8 +100,6 @@ pub(in crate::store::work::personal) fn edit(
     Ok(())
 }
 
-// Connected by the platform decision handler once the format is enabled.
-#[allow(dead_code)]
 pub(in crate::store::work::personal) fn select(
     db: &Connection,
     q: &Value,
@@ -157,7 +152,6 @@ pub(in crate::store::work::personal) fn select(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(in crate::store::work::personal) fn repreview(
     db: &Connection,
     q: &Value,
@@ -312,7 +306,7 @@ pub(in crate::store::work::personal) fn propose(
     origin: &Value,
     platform: &Value,
 ) -> Result<ControlOutcome> {
-    if !ENABLED || !call.secretary() {
+    if !call.secretary() {
         return invalid("seats_unavailable");
     }
     let a = call.args;
@@ -395,7 +389,16 @@ pub(in crate::store::work::personal) fn propose(
         d.data["platform_input"] = a.clone();
     }
     if d.phase == "blocked" && call.turn["resume_control_id"].is_string() {
-        d.discovery = json!({});
+        // An explicit retry can probe failed entries again. A cancellation
+        // during a later batch must not discard earlier verified targets.
+        if let Some(entries) = d.discovery["entries"].as_object_mut() {
+            entries.retain(|_, v| {
+                v["response"]["scope"] == "complete" && v["response"]["truncated"] != true
+            });
+        }
+        if cursor && d.discovery["cursor"] == a["discovery_cursor"] {
+            d.phase = "collecting".into();
+        }
     }
     let mut added = vec![];
     if !repeated {

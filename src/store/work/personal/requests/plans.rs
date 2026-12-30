@@ -20,6 +20,7 @@ mod person;
 mod personnel;
 pub(in crate::store) mod project;
 mod staffing;
+mod staffing_history;
 pub(in crate::store::work::personal) use staffing::seats;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -57,6 +58,9 @@ pub(in crate::store::work::personal) fn step(
     id: &str,
     key: &str,
 ) -> Result<Option<Value>> {
+    if let Some(rows) = staffing_history::facts(db, id, Some(key))? {
+        return Ok(rows.into_iter().next());
+    }
     Ok(db
         .query_row(
             "SELECT body FROM chat_plan_steps WHERE request=? AND step=?",
@@ -75,6 +79,9 @@ fn register(db: &Connection, id: &str, key: &str, body: &Value) -> Result<()> {
 }
 
 fn summary(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    if let Some(rows) = staffing_history::facts(db, id, None)? {
+        return Ok(rows);
+    }
     let mut stmt = db.prepare("SELECT body FROM chat_plan_steps WHERE request=? AND step!='manager_result' ORDER BY rowid")?;
     let rows = stmt.query_map([id], |r| stored_json(r.get(0)?))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -569,7 +576,11 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     envelope
 }
 
-fn review_id_with_envelope(call: &Call<'_>, effect: &Value, envelope: Option<&Value>) -> String {
+pub(super) fn review_id_with_envelope(
+    call: &Call<'_>,
+    effect: &Value,
+    envelope: Option<&Value>,
+) -> String {
     match envelope {
         Some(env) => sha256_hex(
             &json!([
@@ -2912,7 +2923,21 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
             params![req["reason"].as_str(),field(&r,"turn")?,field(&r,"id")?])?;
         return Ok(out);
     }
-    let out = publish(db, &r, json!({"state":"executing","reason":req["reason"]}))?;
+    let mut report = json!({"state":"executing","reason":req["reason"]});
+    if seat_decision::formatted(&r)
+        && matches!(
+            req["reason"].as_str(),
+            Some(
+                "credential_pending_restart"
+                    | "staffing_reconcile_required"
+                    | "internal_error"
+                    | "agent_id_already_exists"
+            )
+        )
+    {
+        report["reconcile_required"] = json!(true);
+    }
+    let out = publish(db, &r, report)?;
     matters::sync_decision(db, &r, "executing", &out)?;
     Ok(out)
 }

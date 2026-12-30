@@ -25,7 +25,7 @@ pub(super) struct Draft {
 impl Draft {
     pub fn load(db: &Connection, source: &str, kind: &str, item: i64) -> Result<Option<Self>> {
         Ok(db.query_row("SELECT draft_ref,draft_revision,identity,session,parent_turn,instance,
-            operation_id,root_question_id,seats,phase,selections,discovery,missing,patch_digest
+            operation_id,root_question_id,seats,phase,selections,discovery,coalesce(missing,'null'),patch_digest
             FROM staffing_drafts WHERE source_id=? AND op_kind=? AND item=? ORDER BY draft_revision DESC LIMIT 1",
             params![source,kind,item], |row| Ok(Self {
                 id:row.get(0)?,rev:row.get(1)?,source:source.into(),kind:kind.into(),item,
@@ -60,7 +60,7 @@ impl Draft {
         if db.execute("INSERT INTO staffing_drafts(draft_ref,draft_revision,source_id,op_kind,item,
             identity,session,audience,parent_turn,instance,operation_id,root_question_id,format,phase,
             seats,missing,selections,discovery,patch_digest,created_ms)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,'human:0',?8,?9,?10,?11,?12,?13,?14,'[]',?15,'{}',?16,?17
+            SELECT ?1,?2,?3,?4,?5,?6,?7,'human:0',?8,?9,?10,?11,?12,?13,?14,NULL,?15,'{}',?16,?17
             WHERE ?2=1+coalesce((SELECT max(draft_revision) FROM staffing_drafts WHERE draft_ref=?1),0)",
             params![self.id,self.rev,self.source,self.kind,self.item,self.identity,self.session,self.parent,
                 self.uid,self.op,self.root,FORMAT,self.phase,json!(self.seats).to_string(),self.data.to_string(),self.digest,now_ms()])?!=1 {
@@ -72,7 +72,7 @@ impl Draft {
     pub fn save(&self, db: &Connection) -> Result<()> {
         if db.execute("UPDATE staffing_drafts SET phase=?,root_question_id=?,missing=?,selections=?,discovery=?
             WHERE draft_ref=? AND draft_revision=? AND patch_digest=?",
-            params![self.phase,self.root,self.missing.to_string(),self.data.to_string(),self.discovery.to_string(),self.id,self.rev,self.digest])?!=1 {
+            params![self.phase,self.root,self.missing.as_array().map(|_|self.missing.to_string()),self.data.to_string(),self.discovery.to_string(),self.id,self.rev,self.digest])?!=1 {
             return conflict("stale_staffing_draft")
         }
         Ok(())

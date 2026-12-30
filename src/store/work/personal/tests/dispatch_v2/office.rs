@@ -2,6 +2,7 @@ use super::*;
 
 mod choices;
 mod edit;
+mod platform;
 mod staffing;
 
 #[test]

@@ -645,6 +645,9 @@ pub(in crate::store::work) fn tool_tx(
     if t["dispatch_protocol"] != 2 {
         return conflict("upgrade_required_dispatch_v2");
     }
+    if t["runner"] == "platform" {
+        return conflict("personal_turn_inactive");
+    }
     items::staffing::authorize(tx, &t, req)?;
     if t["staffing_resume"].is_object() && t["status"] == "done" {
         return items::staffing::replay(tx, &t, req).map(ControlOutcome::plain);
@@ -654,7 +657,7 @@ pub(in crate::store::work) fn tool_tx(
     Ok(outcome)
 }
 
-fn tool_inner(
+pub(super) fn tool_inner(
     tx: &Transaction<'_>,
     req: &Value,
     capacity: i64,
@@ -819,7 +822,7 @@ pub(in crate::store::work) fn approve_tx(
     req: &Value,
 ) -> Result<ControlOutcome> {
     let q = get(tx, field(req, "id")?)?;
-    check_presentation(&q, req)?;
+    seat_decision::check(&q, req)?;
     if q["dispatch_protocol"] != 2 || q["kind"] != "plan" || q["reviewed_operation"] == true {
         return decide(tx, req).map(ControlOutcome::plain);
     }

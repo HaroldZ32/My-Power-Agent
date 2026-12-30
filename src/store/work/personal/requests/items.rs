@@ -64,13 +64,22 @@ pub(super) fn ask(
             WHERE (m.question_id=?1 AND m.operation_id IS NOT ?2)
                OR (m.operation_id=?2 AND (i.uid IS NOT NULL OR EXISTS(
                    SELECT 1 FROM chat_requests q WHERE q.kind='plan' AND q.body->>'operation_id'=?2
-                     AND NOT (q.state='superseded' AND q.decision->>'decision' IS 'edit')))))",
-            params![root, operation],
+                     AND NOT (q.state='superseded' AND q.decision->>'decision' IS 'edit')
+                     AND NOT (q.state='obsolete' AND ?3 IS NOT NULL AND q.body->>'draft_ref' IS ?4
+                         AND q.body->>'root_question_id'=?1 AND EXISTS(
+                           SELECT 1 FROM personal_control_receipts c JOIN personal_turns p ON p.request_id=c.resume_id
+                           WHERE c.card_ref=q.id AND c.draft_ref=?4 AND c.identity=q.identity AND c.session=q.session
+                           AND c.action_kind='repreview' AND c.parent_turn=q.turn AND c.draft_revision=q.body->>'draft_revision'
+                           AND p.body->>'resume_decision_id'=c.control_id AND p.body->>'operation_id'=?2))))))",
+            params![root, operation,call.turn["repreview_card"].as_str(),call.turn["draft_ref"].as_str()],
             |row| row.get::<_, bool>(0),
         )? {
             return conflict("resume_already_consumed");
         }
-        if operation.is_some() && details["create"].is_null() {
+        if operation.is_some()
+            && details["create"].is_null()
+            && call.turn["trigger_kind"] != "repreview"
+        {
             let previous = get(call.db, field(call.turn, "resume_decision_id")?)?;
             details["create"] = previous["create"].clone();
             details["selected_instance"] = previous["selected_instance"].clone();
@@ -79,6 +88,9 @@ pub(super) fn ask(
             }
         }
     }
+    if let Some(card) = call.turn["repreview_card"].as_str() {
+        details["repreview_card"] = json!(card);
+    }
     details["operation_id"] = json!(operation);
     details["root_question_id"] = json!(root);
     details["dispatch_protocol"] = json!(2);
@@ -86,6 +98,7 @@ pub(super) fn ask(
     let revision:i64=call.db.query_row(
         "SELECT coalesce(max(revision),0)+1 FROM chat_requests WHERE turn=? AND body->>'root_question_id'=?",
         params![key, root], |r|r.get(0))?;
+    seat_decision::stamp(&mut details, call.session(), id, revision)?;
     let now = now_ms();
     call.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
         VALUES(?,?,?,?,?,?,?,?,'item_pending',?,?,?)",
@@ -141,6 +154,45 @@ pub(super) fn enqueue(
         "root_question_id":request["root_question_id"],"operation_id":request["operation_id"],
         "dispatch_protocol":2,"reply_protocol":1,"round":request["revision"],
         "to":turn["to"],"session":turn["session"],"progress":progress::initial(now)});
+    if let Some(card) = request["repreview_card"].as_str() {
+        body["repreview_card"] = json!(card);
+    }
+    if seat_decision::formatted(request) && decision["decision"] == "answer" {
+        if decision["choices"].is_array() {
+            let option = seat_decision::selected(request, decision)?;
+            plans::seats::select(db, request, option, &mut body)?;
+            body["runner"] = json!(Runner::Platform);
+        } else {
+            body["draft_ref"] = request["draft_ref"].clone();
+            body["draft_revision"] = request["draft_revision"].clone();
+        }
+    }
+    if request["tool"] == "chat_question" && body["operation_id"].is_string() {
+        // The question has its own call id, but no business input. Preserve
+        // the draft pointer across a clarification on an existing edit.
+        if let Some((reference, revision)) = db
+            .query_row(
+                "SELECT d.draft_ref,d.draft_revision FROM staffing_drafts d JOIN personal_turns p
+             ON p.body->>'draft_ref'=d.draft_ref AND p.body->>'operation_id'=d.operation_id
+             WHERE p.request_id=? AND d.identity=? AND d.session=? AND d.parent_turn=?
+               AND d.operation_id=? AND d.root_question_id=? AND d.audience='human:0'
+             ORDER BY d.draft_revision DESC LIMIT 1",
+                params![
+                    request["call_turn"].as_str(),
+                    turn["to"]["identity"].as_str(),
+                    turn["session"].as_str(),
+                    key,
+                    body["operation_id"].as_str(),
+                    body["root_question_id"].as_str()
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            body["draft_ref"] = json!(reference);
+            body["draft_revision"] = json!(revision);
+        }
+    }
     result["resume_id"] = json!(resume_id);
     let editing = decision["decision"] == "edit";
     if editing {
@@ -180,6 +232,10 @@ pub(super) fn enqueue(
         return conflict("inactive_chat_request");
     }
     let mut recorded = reply.clone();
+    if body["draft_ref"].is_string() {
+        recorded["prior_input"] = json!({"mode":"seats","draft_ref":body["draft_ref"],"base_revision":body["draft_revision"]});
+        recorded.as_object_mut().unwrap().remove("selected_option");
+    }
     recorded["call_id"] = request["call_id"].clone();
     recorded["tool"] = request["tool"].clone();
     // A generic clarification on an edited office plan should retain the
@@ -274,7 +330,21 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
     if t["request_id"] != id {
         return conflict("invalid_resume");
     }
-    let (parent,mut answer)=db.query_row(
+    let (parent, mut answer) = if t["trigger_kind"] == "repreview" {
+        platform::check_repreview(db, t)?;
+        let parent = db.query_row(
+            "SELECT body FROM personal_turns WHERE request_id=? AND identity=?
+            AND body->>'session'=? AND body->>'dispatch_protocol'=2 AND body->>'resume_id' IS NULL",
+            params![
+                field(t, "parent_turn")?,
+                field(&t["to"], "identity")?,
+                field(t, "session")?
+            ],
+            |r| stored_json(r.get(0)?),
+        )?;
+        (parent, Value::Null)
+    } else {
+        db.query_row(
         "SELECT p.body,c.result FROM personal_turns p
          JOIN chat_requests q ON q.turn=p.request_id AND q.identity=p.identity AND q.session=p.body->>'session'
          JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
@@ -286,7 +356,8 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
          params![field(t,"parent_turn")?,field(&t["to"],"identity")?,field(t,"session")?,
              field(t,"resume_decision_id")?,id,field(t,"root_question_id")?],
          |r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?))).optional()?
-         .ok_or_else(|| Error::Conflict("invalid_resume".into()))?;
+         .ok_or_else(|| Error::Conflict("invalid_resume".into()))?
+    };
     for k in [
         "model",
         "manager",
@@ -310,7 +381,10 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
     edit_sources(db, t, &link)?;
     // A subsequent read permit belongs to this execution, not the
     // original user turn. Preserve its payload until the next launch.
-    if parent["model"]["origin"] == "secretary" && completion::binding(db, t)? {
+    if t["runner"] != "platform"
+        && parent["model"]["origin"] == "secretary"
+        && completion::binding(db, t)?
+    {
         t["staffing_resume"] = staffing::scope(db, t, &mut answer)?;
         if t["decision_id"] != t["resume_decision_id"] {
             t["staffing_answer"] = answer.clone();
@@ -330,6 +404,8 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
         return Ok(tx.commit()?);
     }
     completion::recover(db)?;
+    staffing::recover_edits(db)?;
+    platform::recover(db, arm)?;
     // The persisted sent marker is written before the host can see a
     // prompt. A reservation that never reached it can safely rejoin FIFO.
     db.execute("UPDATE personal_turns SET status='queued',body=json_set(body,'$.progress.wake',?1)
@@ -358,7 +434,7 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
 }
 
 pub(in crate::store::work::personal) fn unsent(db: &Connection) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'runner' IS NOT 'platform' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY queue_seq")?;
+    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY queue_seq")?;
     let keys = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -422,4 +498,56 @@ pub(in crate::store::work::personal) fn project(db: &Connection, turn: &Value) -
         return conflict("invalid_resume");
     }
     Ok(())
+}
+
+// The caller saves the control receipt before reading the inserted row back.
+// No approval is copied: this run can only ask another question or present
+// a new review, never dispatch the old effect.
+pub(in crate::store::work::personal) fn repreview(
+    db: &Connection,
+    card: &Value,
+    control_id: &str,
+) -> Result<String> {
+    let key = field(card, "turn")?;
+    let parent = receipt(db, key)?;
+    check(db, card, &parent)?;
+    current(db, &parent)?;
+    staffing::verify_plan(db, &parent, card)?;
+    if db.is_autocommit() || !seat_decision::formatted(card) || card["tool"]!="chat_staffing"
+        || card["decision"]["decision"]!="approve" || card["state"]!="obsolete"
+        || card["receipt"]["reconcile_required"]==true || card["expires_ms"].as_i64().unwrap_or(0)<=now_ms()
+        || !db.prepare("SELECT 1 FROM chat_requests q WHERE q.id=?1 AND q.state='obsolete'
+           AND NOT EXISTS(SELECT 1 FROM chat_requests n WHERE n.turn=q.turn AND n.body->>'operation_id'=q.body->>'operation_id'
+               AND (n.seq>q.seq OR n.state IN ('item_pending','item_deferred','executing')))
+           AND NOT EXISTS(SELECT 1 FROM personal_turns p WHERE p.body->>'parent_turn'=q.turn
+               AND p.body->>'operation_id'=q.body->>'operation_id' AND p.status IN ('queued','generating','waiting'))
+           AND NOT EXISTS(SELECT 1 FROM personal_control_receipts c WHERE c.card_ref=q.id AND c.resume_id IS NOT NULL)")?
+           .exists([field(card,"id")?])? {
+        return conflict("activity_changed");
+    }
+    let now = now_ms();
+    let resume = mint_random_hex(16)?;
+    let mut body = json!({"runner":Runner::Platform,"trigger_kind":TriggerKind::Repreview,
+        "resume_id":resume,"resume_decision_id":control_id,"decision_id":control_id,
+        "parent_turn":key,"root_question_id":card["root_question_id"],"operation_id":card["operation_id"],
+        "repreview_card":card["id"],"dispatch_protocol":2,"reply_protocol":1,"round":card["revision"],
+        "to":parent["to"],"session":parent["session"],"progress":progress::initial(now)});
+    platform::check_card(db, card, &parent)?;
+    if db.execute(
+        "UPDATE dispatch_call_items SET question_id=coalesce(question_id,?1)
+            WHERE operation_id=?2 AND protocol=2 AND (question_id IS NULL OR question_id=?1)",
+        params![
+            field(card, "root_question_id")?,
+            field(card, "operation_id")?
+        ],
+    )? != 1
+    {
+        return conflict("stale_review");
+    }
+    plans::seats::repreview(db, card, &mut body)?;
+    db.execute("INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms,queue_seq)
+        VALUES(?1,?2,?3,'queued',?4,?5,?5,?6)",
+       params![field(&parent["to"],"identity")?,resume,sha256_hex(&json!([key,control_id]).to_string()),
+        body.to_string(),now,next_queue_seq(db)?])?;
+    Ok(resume)
 }

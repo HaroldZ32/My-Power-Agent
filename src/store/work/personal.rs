@@ -22,6 +22,7 @@ pub(in crate::store) use requests::plans::project::{
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::{inquiry, message, perform};
+pub(super) use requests::platform;
 pub(super) use requests::v2::{approve_tx, dependencies::advance_dependencies, tool_tx};
 
 // Dependency and manager callbacks can run after the personal turn ends.
@@ -532,6 +533,15 @@ fn ready(db: &Connection, key: &str) -> Result<bool> {
 }
 
 fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Result<bool> {
+    ready_for(db, key, expected_round, "host")
+}
+
+fn ready_for(
+    db: &Connection,
+    key: &str,
+    expected_round: Option<u64>,
+    runner: &str,
+) -> Result<bool> {
     let turn = receipt(db, key)?;
     if turn["reply_protocol"] != 1 {
         return conflict("review_required_after_upgrade");
@@ -545,7 +555,7 @@ fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resul
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM personal_turns t
             WHERE t.request_id=?2 AND t.identity=?1 AND t.status='queued' AND t.queue_seq>0
-            AND coalesce(t.body->>'runner','host')='host'
+            AND coalesce(t.body->>'runner','host')=?4
             AND NOT EXISTS(SELECT 1 FROM personal_turns q WHERE q.identity=?1
                 AND q.status='queued' AND q.queue_seq<t.queue_seq))
         AND NOT EXISTS(SELECT 1 FROM personal_turns WHERE identity=?1 AND status='generating')
@@ -555,7 +565,7 @@ fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resul
         AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
             JOIN json_each(b.body,'$.orders') o
             WHERE m.agent_id=?3 AND o.value->>'owner'=?3 AND o.value->>'state'='RUNNING')",
-        params![turn["to"]["identity"].as_str(), key,turn["to"]["id"].as_str()],
+        params![turn["to"]["identity"].as_str(), key,turn["to"]["id"].as_str(),runner],
         |r| r.get(0),
     )
     .map_err(Into::into)
@@ -1032,7 +1042,9 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
 fn finish(db: &Connection, req: &Value) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
-    if req["action"] == "personal.interrupt" && turn["resume_id"].is_string() {
+    if turn["runner"] == "platform"
+        || req["action"] == "personal.interrupt" && turn["resume_id"].is_string()
+    {
         return invalid("unknown_personal_turn");
     }
     if req["action"] == "personal.interrupt" && turn["status"] == "waiting" {

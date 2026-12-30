@@ -13,11 +13,16 @@ fn version(facts: Value) -> i64 {
     i64::from_str_radix(&sha256_hex(&facts.to_string())[..13], 16).unwrap()
 }
 
-fn seats(raw: &str) -> rusqlite::Result<Value> {
+fn seats(raw: &str, pins: Value) -> rusqlite::Result<Value> {
     let all = stored_json(raw.to_owned())?;
     let mut visible = Vec::new();
     for seat in all.as_array().into_iter().flatten() {
-        let runtime = &seat["runtime"];
+        let pinned = &pins[seat["seat_ref"].as_str().unwrap_or_default()]["runtime"];
+        let runtime = if pinned.is_object() {
+            pinned
+        } else {
+            &seat["runtime"]
+        };
         visible.push(json!({"seat_ref":seat["seat_ref"],"name":seat["name"],"role":seat["role"],
             "title":seat["title"],"harness":runtime["harness"],"model":runtime["model"],"effort":runtime["effort"],
             "account_alias":runtime.get("account_alias").unwrap_or(&runtime["account"])}));
@@ -29,12 +34,12 @@ fn draft(db: &Connection, t: &Value) -> Result<Option<Value>> {
     let Some(op) = t["operation_id"].as_str() else {
         return Ok(None);
     };
-    Ok(db.query_row("SELECT draft_ref,draft_revision,phase,seats,instance FROM staffing_drafts
+    Ok(db.query_row("SELECT draft_ref,draft_revision,phase,seats,instance,coalesce(selections->'pins','{}') FROM staffing_drafts
         WHERE identity=? AND session=? AND parent_turn=? AND operation_id=? AND audience='human:0'
           AND (?5 IS NULL OR draft_ref=?5)
         ORDER BY draft_revision DESC LIMIT 1",params![t["to"]["identity"].as_str(),t["session"].as_str(),t["parent_turn"].as_str(),op,t["draft_ref"].as_str()],
         |r| Ok(json!({"draft_ref":r.get::<_,String>(0)?,"draft_revision":r.get::<_,i64>(1)?,
-            "phase":r.get::<_,String>(2)?,"seats":seats(&r.get::<_,String>(3)?)?,"instance":r.get::<_,String>(4)?}))).optional()?)
+            "phase":r.get::<_,String>(2)?,"seats":seats(&r.get::<_,String>(3)?,stored_json(r.get(5)?)?)?,"instance":r.get::<_,String>(4)?}))).optional()?)
 }
 
 fn available(db: &Connection, t: &Value, d: &Value) -> Result<bool> {
@@ -62,11 +67,14 @@ fn available(db: &Connection, t: &Value, d: &Value) -> Result<bool> {
     Ok(!db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests q
           WHERE q.turn=?1 AND q.body->>'operation_id'=?2
           AND (q.state IN ('item_pending','item_deferred','pending','deferred','executing','revoked','expired','cancelled','denied','done')
-           OR q.body->>'call_turn'=?3 OR EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=q.id)))
+           OR q.body->>'call_turn'=?3 OR (EXISTS(SELECT 1 FROM chat_plan_steps WHERE request=q.id)
+                AND NOT (q.state='obsolete' AND coalesce(q.receipt->>'reconcile_required',0)=0 AND EXISTS(
+                  SELECT 1 FROM personal_control_receipts c WHERE c.action_kind='repreview' AND c.card_ref=q.id
+                    AND c.parent_turn=?1 AND c.identity=q.identity AND c.session=q.session AND c.draft_ref=?5)))))
         OR EXISTS(SELECT 1 FROM personal_turns p WHERE p.body->>'parent_turn'=?1
             AND p.body->>'operation_id'=?2 AND p.seq>?4)
         OR EXISTS(SELECT 1 FROM personal_host_slots WHERE request_id=?3)",
-        params![parent,op,t["request_id"].as_str(),t["seq"].as_i64()],|r| r.get::<_,bool>(0))?)
+        params![parent,op,t["request_id"].as_str(),t["seq"].as_i64(),d["draft_ref"].as_str()],|r| r.get::<_,bool>(0))?)
 }
 
 fn candidates(db: &Connection, identity: &str, session: &str) -> Result<Vec<Target>> {
@@ -199,21 +207,23 @@ fn candidates(db: &Connection, identity: &str, session: &str) -> Result<Vec<Targ
         }
         targets.push(Target { view, turn: t });
     }
-    let mut obsolete=db.prepare("SELECT d.parent_turn,d.draft_ref,d.draft_revision,q.id,q.created_ms,d.seats
+    let mut obsolete=db.prepare("SELECT d.parent_turn,d.draft_ref,d.draft_revision,q.id,q.created_ms,d.seats,coalesce(d.selections->'pins','{}')
         FROM staffing_drafts d JOIN chat_requests q ON q.identity=d.identity AND q.session=d.session AND q.turn=d.parent_turn
           AND q.body->>'operation_id'=d.operation_id AND q.kind='plan'
           AND q.body->>'draft_ref'=d.draft_ref AND q.body->>'draft_revision'=d.draft_revision
         WHERE d.identity=?1 AND d.session=?2 AND d.audience='human:0' AND d.phase='obsolete' AND q.state='obsolete'
+        AND q.decision->>'decision'='approve' AND q.decision->>'presented_format'=d.format
+        AND coalesce(q.receipt->>'reconcile_required',0)=0 AND q.expires_ms>?3
         AND NOT EXISTS(SELECT 1 FROM staffing_drafts n WHERE n.draft_ref=d.draft_ref AND n.draft_revision>d.draft_revision)
         AND NOT EXISTS(SELECT 1 FROM chat_requests n WHERE n.turn=q.turn AND n.body->>'operation_id'=d.operation_id AND n.seq>q.seq)
         AND NOT EXISTS(SELECT 1 FROM personal_turns p WHERE p.body->>'parent_turn'=q.turn AND p.body->>'operation_id'=d.operation_id
             AND p.status IN ('queued','generating','waiting'))
         ORDER BY q.seq")?;
-    for item in obsolete.query_map(params![identity,session],|r|{
+    for item in obsolete.query_map(params![identity,session,now_ms()],|r|{
         let parent=r.get::<_,String>(0)?;let draft=r.get::<_,String>(1)?;let revision=r.get::<_,i64>(2)?;let card=r.get::<_,String>(3)?;
         let reference=sha256_hex(&json!([identity,session,parent,draft,revision,card]).to_string());
         Ok(json!({"activity_ref":reference,"parent_turn":parent,"version":revision,"draft_ref":draft,"draft_revision":revision,"phase":"stopped","reason":"obsolete",
-            "card_ref":card,"since_ms":r.get::<_,i64>(4)?,"seats":seats(&r.get::<_,String>(5)?)?,"actions":["repreview"]}))
+            "card_ref":card,"since_ms":r.get::<_,i64>(4)?,"seats":seats(&r.get::<_,String>(5)?,stored_json(r.get(6)?)?)?,"actions":["repreview"]}))
     })?{
         let view=item?;
         let turn=receipt(db,field(&view,"parent_turn")?)?;
@@ -230,12 +240,6 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
     let targets = candidates(db, field(&view["peer"]["address"], "identity")?, session)?;
     view["activity"] = Value::Array(targets.into_iter().map(|t| t.view).collect());
     Ok(())
-}
-
-fn repreview(_db: &Connection, _card: &Value, _control_id: &str) -> Result<String> {
-    // The isolated queue change must not reactivate an obsolete plan
-    // before the platform runner is wired in.
-    conflict("staffing_seats_unavailable")
 }
 
 fn resume(db: &Connection, t: &Value, control_id: &str) -> Result<String> {
@@ -457,7 +461,7 @@ pub(super) fn control(db: &Connection, req: &Value) -> Result<Value> {
             Control::Repreview { .. } => {
                 current(db, &original)?;
                 let card = requests::get(db, field(view, "card_ref")?)?;
-                launch = Some(repreview(db, &card, &control_id)?);
+                launch = Some(requests::items::repreview(db, &card, &control_id)?);
                 "queued"
             }
         };
