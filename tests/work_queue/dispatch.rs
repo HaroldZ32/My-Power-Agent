@@ -1021,3 +1021,6 @@ fn v10_cancelling_resident_work_cannot_restore_unrestricted_push() {
 
 #[path = "dispatch/execution_scope.rs"]
 mod execution_scope;
+
+#[path = "dispatch/recovery.rs"]
+mod recovery;
