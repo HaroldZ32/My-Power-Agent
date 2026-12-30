@@ -809,15 +809,19 @@ pub(in crate::store::work) fn tool_with_capacity(
         tool,
         id: mint_random_hex(16)?,
     };
-    let mut result = if turn["staffing_resume"].is_object()
-        && (tool == "chat_follow" || tool == "chat_lookup" && args["view"] == "staffing")
-    {
-        items::staffing::read(&call)?
-    } else if tool == "chat_lookup" && req["native_grant"].is_object() {
-        native::read_once(&call, &req["native_grant"], &req["platform"])?
-    } else {
-        call.run(&req["platform"], capacity)?
-    };
+    let mut result =
+        if tool == "chat_lookup" && args["view"] == "staffing" && turn["staffing_resume"].is_null()
+        {
+            items::staffing::staged(&call)?
+        } else if turn["staffing_resume"].is_object()
+            && (tool == "chat_follow" || tool == "chat_lookup" && args["view"] == "staffing")
+        {
+            items::staffing::read(&call)?
+        } else if tool == "chat_lookup" && req["native_grant"].is_object() {
+            native::read_once(&call, &req["native_grant"], &req["platform"])?
+        } else {
+            call.run(&req["platform"], capacity)?
+        };
     if req["monitor"] == true && result["call_id"].is_string() {
         // This envelope is consumed at the service boundary, never persisted
         // as tool evidence or added to an authorization fingerprint.
@@ -1681,6 +1685,9 @@ pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "chat_lookup" => &[
             "view",
+            "draft_ref",
+            "draft_revision",
+            "offset",
             "report_ref",
             "project",
             "person",

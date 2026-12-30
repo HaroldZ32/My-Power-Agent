@@ -58,6 +58,14 @@ impl Call<'_> {
             // scheduling fields. No meeting text or submitted body is read.
             return Ok(());
         }
+        // Only the store can assign this projection to roster pages of
+        // the same operation. Historical reads remain disclosures.
+        if self.tool == "chat_lookup"
+            && resource["kind"] == "staffing"
+            && resource["view"] == "staffing_draft_metadata"
+        {
+            return Ok(());
+        }
         let view = match self.tool {
             "chat_lookup" => resource["view"].as_str().unwrap_or("unknown"),
             "chat_follow" => resource["kind"].as_str().unwrap_or("open_matters"),

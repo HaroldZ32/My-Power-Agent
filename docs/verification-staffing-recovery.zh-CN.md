@@ -12,7 +12,7 @@
 |---|---|
 | [单项续办](../src/store/work/personal/tests/dispatch_v2/office/staffing.rs) | 出卡和结单一起提交。验证迟到回调、回滚、翻页链、无卡待对账、读写交错及多次澄清后保留 17 人约束 |
 | [队列控制](../src/store/work/personal/tests/dispatch_v2/office/control.rs)和[占位](../src/store/work/personal/tests/item_queue/activity.rs) | 停止后恢复排到新请求后面。两种重启入口按同一决定恢复，完成时更新父消息，旧停止原因保留在尝试记录。无可靠退出证据时继续占位 |
-| [逐席草案](../src/store/work/personal/tests/dispatch_v2/office/staffing/seats.rs) | 旧批量卡修改保留身份和操作。分段重放、分批发现、混合配置失效、三人逐个签发后一次任职及历史中断编辑恢复均有独立断言 |
+| [逐席草案](../src/store/work/personal/tests/dispatch_v2/office/staffing/seats.rs) | 旧批量卡修改保留身份和操作。17 席分页绑定草案版本，中断后新请求只读旧草案且需重新核对。分段重放、分批发现、混合配置失效、三人逐个签发后一次任职及历史中断编辑恢复均有独立断言 |
 | [平台执行](../src/store/work/personal/tests/dispatch_v2/office/platform.rs) | 双席缺项、单页与跨页、返回旧页、版本或席位不符、发现期间停止与重启、旧客户端缺格式确认、部分签发后重新核对。复用原卡已办步骤，无重复签发 |
 
 ## 实机验收单

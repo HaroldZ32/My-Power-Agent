@@ -345,3 +345,66 @@ fn legacy_stopped_edit_recovers_once_without_replaying_authority() {
     assert_eq!(count(&s.db, "chat_plan_steps"), 0);
     database::staffing::verify(&s.db, 60).unwrap();
 }
+
+#[test]
+fn staged_pages_bind_revision_and_new_requests_only_read_unsubmitted_drafts() {
+    let (mut s, t) = fixture();
+    let mut req = create(&t, json!(vec![hire("member", "pi"); 17]));
+    req["args"]["final"] = json!(false);
+    let first = s.secretary(&req).unwrap().value;
+    let mut read = tool(
+        &t,
+        &json!({"view":"staffing","draft_ref":first["draft_ref"],"draft_revision":1}),
+    );
+    read["tool"] = json!("chat_lookup");
+    let page = s.secretary(&read).unwrap().value;
+    assert_eq!(page["next_offset"], 16);
+    assert_eq!(page["seats"][0]["seat_ref"], first["seats"][0]["seat_ref"]);
+    read["args"]["offset"] = page["next_offset"].clone();
+    assert_eq!(
+        s.secretary(&read).unwrap().value["seats"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    read["args"]["draft_revision"] = json!(2);
+    assert!(s.secretary(&read).is_err());
+    assert_ne!(
+        receipt(&s.db, field(&t, "request_id").unwrap()).unwrap()["review_required"],
+        true
+    );
+    finish(
+        &s.db,
+        &json!({"request_id":t["request_id"],"attempt":t["starts"],"reason":"service_restarted"}),
+    )
+    .unwrap();
+    let key = mint_random_hex(16).unwrap();
+    let mut msg = message(&s.db, &key);
+    msg["text"] = json!(mint_random_hex(16).unwrap());
+    msg["dispatch_protocol"] = json!(2);
+    s.secretary(&msg).unwrap();
+    let fresh = launch(&s.db, &key).unwrap();
+    let mut lookup = tool(&fresh, &json!({"view":"staffing","turn":t["request_id"]}));
+    lookup["tool"] = json!("chat_lookup");
+    let prior = s.secretary(&lookup).unwrap().value;
+    assert_eq!(
+        prior["drafts"][0]["draft_ref"], first["draft_ref"],
+        "{prior}"
+    );
+    assert_eq!(receipt(&s.db, &key).unwrap()["review_required"], true);
+    lookup["args"]["draft_ref"] = first["draft_ref"].clone();
+    lookup["args"]["draft_revision"] = json!(1);
+    assert_eq!(s.secretary(&lookup).unwrap().value["read_only"], true);
+    lookup["args"].as_object_mut().unwrap().remove("turn");
+    assert!(s.secretary(&lookup).is_err());
+    let mut denied = staffing(
+        &fresh,
+        &json!({"mode":"seats","draft_ref":first["draft_ref"],"base_revision":1}),
+    );
+    assert!(s.secretary(&denied).is_err());
+    denied["args"]["item"] = json!(1);
+    assert!(s.secretary(&denied).is_err());
+    assert_eq!(count(&s.db, "chat_requests"), 0);
+    assert_eq!(count(&s.db, "personal_turns"), 2);
+}

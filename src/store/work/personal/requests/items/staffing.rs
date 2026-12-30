@@ -67,6 +67,17 @@ fn page(db: &Connection, t: &Value, reference: &str, offset: usize) -> Result<Va
         )
         .optional()?
         .ok_or_else(|| Error::Conflict("stale_draft".into()))?;
+    roster_page(reference, rev, phase, seats, pins, offset)
+}
+
+fn roster_page(
+    reference: &str,
+    rev: i64,
+    phase: String,
+    seats: Value,
+    pins: Value,
+    offset: usize,
+) -> Result<Value> {
     let roster = seats
         .as_array()
         .ok_or_else(|| Error::Conflict("stale_draft".into()))?;
@@ -222,7 +233,10 @@ pub(in crate::store::work::personal) fn read(call: &Call<'_>) -> Result<Value> {
         view
     };
     result["state"] = json!("verified");
-    call.record(&json!({"kind":"staffing"}), result)
+    call.record(
+        &json!({"kind":"staffing","view":"staffing_draft_metadata"}),
+        result,
+    )
 }
 
 // A retried request can read its own committed card, never start a second
@@ -327,4 +341,116 @@ pub(super) fn recover_edits(db: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// A partial first submission has no decision, mapping or resume token.
+// A fresh authenticated request can reference an interrupted draft as
+// evidence only. The old source can never authorize a new card.
+pub(in crate::store::work::personal) fn staged(call: &Call<'_>) -> Result<Value> {
+    let t = call.turn;
+    let args = call.args;
+    if !call.secretary()
+        || t["dispatch_protocol"] != 2
+        || t["source"] != "local_human_composer"
+        || t["resume_id"].is_string()
+        || t["result_event"].is_number()
+    {
+        return conflict("unbound_staffing_draft");
+    }
+    models::check_fields(
+        args,
+        &["view", "turn", "draft_ref", "draft_revision", "offset"],
+    )?;
+    current(call.db, t)?;
+    let parent = match args.get("turn") {
+        Some(_) => field(args, "turn")?,
+        None => call.key(),
+    };
+    if parent != call.key()
+        && !authorized_history(call.db, t)?
+            .0
+            .iter()
+            .any(|r| r["turn"] == parent && r["outcome"]["status"] == "interrupted")
+    {
+        return conflict("unbound_staffing_draft");
+    }
+    let reference = args
+        .get("draft_ref")
+        .map(|_| field(args, "draft_ref"))
+        .transpose()?;
+    if reference.is_none() && (parent == call.key() || args.get("draft_revision").is_some()) {
+        return invalid("invalid_staffing_reference");
+    }
+    let offset = args
+        .get("offset")
+        .map(|v| integer(Some(v), 0, i64::MAX, "invalid_offset"))
+        .transpose()?
+        .unwrap_or(0) as usize;
+    let live = v2::snapshot(call.db, t)?;
+    let mut query=call.db.prepare("SELECT d.draft_ref,d.draft_revision,d.phase,d.instance,
+       d.selections->>'project',d.selections->>'manager_version',json_array_length(d.seats)
+       FROM staffing_drafts d JOIN dispatch_sources s ON s.id=d.source_id
+       JOIN personal_turns p ON p.request_id=d.parent_turn AND p.identity=d.identity
+       WHERE d.parent_turn=?1 AND d.identity=?2 AND d.session=?3 AND d.audience='human:0'
+        AND p.body->>'session'=d.session AND p.body->>'source'='local_human_composer'
+        AND (p.request_id=?4 OR (p.status='interrupted' AND coalesce(p.body->>'review_required',0)=0
+             AND p.body->>'reason' NOT IN ('denied','cancelled','expired','chat_session_revoked')))
+        AND d.created_ms>?5 AND d.root_question_id IS NULL AND d.phase IN ('editing','collecting','blocked')
+        AND s.issuer='0' AND s.device='local' AND s.sealed=1 AND s.audience=d.identity AND s.session=d.session AND s.request=p.request_id
+        AND NOT EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.operation_id=d.operation_id)
+        AND NOT EXISTS(SELECT 1 FROM staffing_drafts n WHERE n.draft_ref=d.draft_ref AND n.draft_revision>d.draft_revision)
+        AND (?6 IS NULL OR d.draft_ref=?6) ORDER BY d.item")?;
+    let mut rows = query.query(params![
+        parent,
+        t["to"]["identity"].as_str(),
+        call.session(),
+        call.key(),
+        now_ms() - WAIT_MS,
+        reference
+    ])?;
+    let mut visible = Vec::new();
+    while let Some(row) = rows.next()? {
+        let uid: String = row.get(3)?;
+        let project: String = row.get(4)?;
+        let version: Option<i64> = row.get(5)?;
+        let allowed = |set: &Value| {
+            set.as_array().into_iter().flatten().any(|v| {
+                v["project_ref"] == uid
+                    && v["project"] == project
+                    && v["manager_version"] == json!(version)
+            })
+        };
+        if !allowed(&live) || !allowed(&t["project_refs"]) {
+            continue;
+        }
+        let rev: i64 = row.get(1)?;
+        let phase: String = row.get(2)?;
+        if let Some(id) = reference {
+            if args["draft_revision"] != rev {
+                return conflict("stale_draft");
+            }
+            let (seats,pins)=call.db.query_row("SELECT seats,coalesce(selections->'pins','{}') FROM staffing_drafts WHERE draft_ref=? AND draft_revision=?",
+                params![id,rev],|r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?)))?;
+            let mut result = roster_page(id, rev, phase, seats, pins, offset)?;
+            result["state"] = json!("verified");
+            result["project"] = json!(project);
+            result["read_only"] = json!(parent != call.key());
+            let view = if parent == call.key() {
+                "staffing_draft_metadata"
+            } else {
+                "staffing_draft_history"
+            };
+            return call.record(&json!({"kind":"staffing","view":view}), result);
+        }
+        visible.push(json!({"draft_ref":row.get::<_,String>(0)?,"draft_revision":rev,"phase":phase,"project":project,"total":row.get::<_,i64>(6)?}));
+    }
+    if reference.is_some() {
+        return conflict("unbound_staffing_draft");
+    }
+    let next = (offset.saturating_add(16) < visible.len()).then(|| offset + 16);
+    call.record(
+        &json!({"kind":"staffing","view":"staffing_draft_history"}),
+        json!({"state":"verified","read_only":true,
+        "drafts":visible.into_iter().skip(offset).take(16).collect::<Vec<_>>(),"next_offset":next}),
+    )
 }
