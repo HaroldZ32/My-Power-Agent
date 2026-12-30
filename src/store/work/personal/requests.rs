@@ -985,7 +985,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let mut decision;
     let review = req
         .get("review_id")
-        .filter(|_| req["decision"] == "approve");
+        .filter(|_| req["decision"] == "approve" || req["decision"] == "edit");
     let req = if review.is_some() {
         decision = req.clone();
         decision.as_object_mut().unwrap().remove("review_id");
@@ -1064,7 +1064,19 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     }
     let item = request["dispatch_protocol"] == 2;
     if item {
-        items::check(db, &request, &receipt(db, field(&request, "turn")?)?)?;
+        let parent = receipt(db, field(&request, "turn")?)?;
+        items::check(db, &request, &parent)?;
+        if action == "edit" {
+            if request["kind"] != "plan" || request["reviewed_operation"] != true {
+                return conflict("item_review_required");
+            }
+            if review != Some(&request["review_id"]) || !request["review_id"].is_string() {
+                return conflict("stale_review");
+            }
+            if !request["decision"].is_object() {
+                plans::check_plan_turn(db, &parent, &request)?;
+            }
+        }
     }
     if request["native"] == true {
         return native::decide(db, &request, req);
@@ -1142,7 +1154,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             }
             return plans::authorize(db, &request, req);
         }
-        ("plan", "approve" | "edit") if item => return conflict("item_review_required"),
+        ("plan", "approve") if item => return conflict("item_review_required"),
         ("plan", "approve") => return plans::authorize(db, &request, req),
         (kind, choice) => {
             current(db, &turn)?;
@@ -1173,20 +1185,24 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if text.len() > 2048 {
                         return invalid("invalid_revision");
                     }
-                    let mut edit_source = json!({"kind":"edit"});
-                    for k in [
-                        "topic_project",
-                        "topic_instance",
-                        "unresolved_topic_project",
-                    ] {
-                        if !request["resource"][k].is_null() {
-                            edit_source[k] = request["resource"][k].clone();
+                    if item {
+                        json!({"state":"answered","change":text,"prior_input":request["input"]})
+                    } else {
+                        let mut edit_source = json!({"kind":"edit"});
+                        for k in [
+                            "topic_project",
+                            "topic_instance",
+                            "unresolved_topic_project",
+                        ] {
+                            if !request["resource"][k].is_null() {
+                                edit_source[k] = request["resource"][k].clone();
+                            }
                         }
-                    }
-                    call.record(
+                        call.record(
                         &edit_source,
                         json!({"state":"answered","change":text,"prior_input":request["input"]}),
                     )?
+                    }
                 }
                 ("question", "answer") => {
                     if req.get("text").is_none() {
@@ -2165,7 +2181,12 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             || original["session"] != turn["session"]
             || original["receipt"]["resume_id"] != turn["resume_id"]
             || original["root_question_id"] != turn["root_question_id"]
-            || original["state"] != "answered"
+            || !(original["state"] == "answered"
+                || (original["kind"] == "plan"
+                    && original["state"] == "superseded"
+                    && original["reviewed_operation"] == true
+                    && original["decision"]["decision"] == "edit"
+                    && original["operation_id"] == turn["operation_id"]))
             || original["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
         {
             return conflict("stale_chat_decision");

@@ -333,6 +333,9 @@ impl Panel {
     fn item_review(&self) -> bool {
         self.plan() && self.request["dispatch_protocol"] == 2
     }
+    fn fixed_review(&self) -> bool {
+        self.item_review() && self.request["reviewed_operation"] != true
+    }
     fn executing(&self) -> bool {
         self.request["state"] == "executing"
     }
@@ -340,7 +343,7 @@ impl Panel {
         self.request["kind"] == "permission"
     }
     fn custom_allowed(&self) -> bool {
-        !self.item_review()
+        !self.fixed_review()
             && !self.executing()
             && !self.permission()
             && self.request["allow_text"] != false
@@ -359,7 +362,7 @@ impl Panel {
             } else {
                 tr("Approve this revision only", "仅批准本版")
             };
-            if self.item_review() && !self.executing() {
+            if self.fixed_review() && !self.executing() {
                 return vec![approval.into(), tr("Decline", "拒绝").into()];
             }
             if self.executing() && self.request["decision"]["decision"] == "manager_advice" {
@@ -412,7 +415,9 @@ impl Panel {
 
     fn send(&self, choice: &str) -> (Op, String) {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
-        if choice == "approve" && (self.request["envelope"].is_object() || self.item_review()) {
+        if (choice == "approve" && (self.request["envelope"].is_object() || self.item_review()))
+            || (choice == "edit" && self.item_review())
+        {
             req["review_id"] = self.request["review_id"].clone();
         }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
@@ -450,7 +455,7 @@ impl Panel {
                 if self.multiple() {
                     self.toggle()
                 }
-                if self.plan() && !self.item_review() && !self.executing() && index == 1
+                if self.plan() && !self.fixed_review() && !self.executing() && index == 1
                     || !self.plan()
                         && self.custom_allowed()
                         && index == items(&self.request["choices"]).len()
@@ -504,7 +509,7 @@ impl Panel {
             if self.executing() {
                 return Some(self.send("cancel"));
             }
-            if index == 1 && !self.item_review() {
+            if index == 1 && !self.fixed_review() {
                 self.custom = Some(Editor::default());
                 return None;
             }
@@ -873,6 +878,14 @@ fn dispatch_v2_console_returns_only_the_presented_review_id() {
     let decision: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(decision["decision"], "deny");
     assert!(decision.get("review_id").is_none());
+    panel.request["reviewed_operation"] = json!(true);
+    assert!(panel.custom_allowed());
+    panel.activate(pointer::Target::Choice(1));
+    assert!(panel.custom.is_some());
+    let (_, raw) = panel.send("edit");
+    let edited: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(edited["decision"], "edit");
+    assert_eq!(edited["review_id"], "V");
 }
 
 #[test]

@@ -155,7 +155,8 @@ async def rpc(proc, method, params, *, notify=False):
         return msg["result"]
 
 
-async def codex(home, args, settings):
+@asynccontextmanager
+async def codex_tools(home, args, settings):
     config = home / ".codex"
     config.mkdir()
     environment = "\n".join(f"{key} = {json.dumps(value)}" for key, value in settings.items())
@@ -188,11 +189,18 @@ enabled = true
         status = await rpc(proc, "mcpServerStatus/list", dict(threadId=thread, serverName=SERVER))
         tools = next(row["tools"] for row in status["data"] if row["name"] == SERVER)
         require("whoami" in tools, "Codex did not discover whoami")
-        result = await rpc(proc, "mcpServer/tool/call", dict(
-            threadId=thread, server=SERVER, tool="whoami", arguments={}))
+        async def call(name, arguments):
+            return await rpc(proc, "mcpServer/tool/call", dict(
+                threadId=thread, server=SERVER, tool=name, arguments=arguments))
+        yield tool_names(tools), call
+
+
+async def codex(home, args, settings):
+    async with codex_tools(home, args, settings) as (tools, call):
+        result = await call("whoami", {})
         require(not result.get("isError"), "Codex tool rejected")
         body = json.loads(next(v["text"] for v in result["content"] if v["type"] == "text"))
-        return tool_names(tools), body
+        return tools, body
 
 
 async def extension_result(proc):
@@ -208,7 +216,8 @@ async def extension_result(proc):
             return tool_names([n.removeprefix(PREFIX) for n in tools]), proof
 
 
-async def dsh(home, args, settings):
+@asynccontextmanager
+async def dsh_tools(home, args, settings, extra=None):
     source = HERE.parents[1] / "plugins/dsh/cordis.patch.yml"
     # Add an observer to a temporary overlay without editing a profile.
     probe = (HERE / "v27/dsh.mjs").as_uri()
@@ -219,12 +228,18 @@ async def dsh(home, args, settings):
             overlay = overlay.replace("        env:\n",
                                       f"        env:\n          {key}: '{settings[key]}'\n", 1)
     patch.write_text(overlay + f"\n    - id: v27-check\n      name: '{probe}'\n")
-    env = dict(settings, AGENT_CHANNEL_BIN=args.channel)
+    env = dict(settings, AGENT_CHANNEL_BIN=args.channel, **(extra or {}))
     async with process(home, [args.host, "--profile", "acp", "--patch", patch], env) as proc:
+        yield proc
+
+
+async def dsh(home, args, settings):
+    async with dsh_tools(home, args, settings) as proc:
         return await extension_result(proc)
 
 
-async def pi(home, args, settings):
+@asynccontextmanager
+async def pi_tools(home, args, settings, extra=None):
     directory = home / ".pi/agent"
     directory.mkdir(parents=True, exist_ok=True)
     server = dict(command=args.channel, args=["mcp"], env=settings, exposure="direct")
@@ -233,9 +248,14 @@ async def pi(home, args, settings):
     tools = next(s["tools"] for s in listing["servers"] if s["name"] == SERVER)
     require(not listing["errors"] and "whoami" in tools, "Pi discovery failed")
     probe = HERE / "v27/pi.mjs"
-    async with process(home, [args.host, "--mode", "rpc", "--no-session", "-e", probe]) as proc:
+    async with process(home, [args.host, "--mode", "rpc", "--no-session", "-e", probe], extra) as proc:
+        yield proc, tool_names(tools)
+
+
+async def pi(home, args, settings):
+    async with pi_tools(home, args, settings) as (proc, tools):
         active, result = await extension_result(proc)
-        require(active == tool_names(tools), "Pi tool names differ between discovery and session")
+        require(active == tools, "Pi tool names differ between discovery and session")
         return active, result
 
 

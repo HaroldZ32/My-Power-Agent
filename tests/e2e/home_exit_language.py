@@ -1,4 +1,9 @@
-"""M78 V23/V24. Real tmux terminals, optional real Pi against a loopback model."""
+"""M78 V23/V24. Real tmux terminals. V23 defaults to Pi with a local model stream.
+
+--offline runs only the isolated terminal matrix and zero-launch checks.
+--live is a separate, billable Codex readback check. Supply one independently
+generated, operator-reviewed short line on stdin. See home_readback.py.
+"""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -7,6 +12,7 @@ from pathlib import Path
 import tempfile
 import threading
 
+from home_readback import check_empty, live, stop_after
 from personal_tools import setup, turns
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
@@ -36,6 +42,9 @@ class Trial:
 
     def frame(self, tty, action, label, **kwargs):
         screen = tty.wait(label, **kwargs)
+        self.capture(screen, action)
+
+    def capture(self, screen, action):
         self.count += 1
         if self.report:
             path = self.report / f"{self.case}-{self.count:03}.txt"
@@ -126,9 +135,13 @@ def reattach(trial, lab, request_id, prompt):
 
 def exits(trial, lab, offline):
     if offline:
-        exit_matrix(trial, lab)
-        print("V23 offline terminals only. Pi and background readback untested.")
-        return {}
+        lab.env["MPA_HOST_MODE"] = "off"
+        with stop_after(85), lab.serve():
+            check_empty(lab)
+            exit_matrix(trial, lab)
+            check_empty(lab)
+        print("V23 offline terminals only. No model or background readback tested.")
+        return dict(exit_requests=0, host_starts=0, background_cancellations=0)
 
     prompt, response = nonce()[:12], nonce()[:12]
     accepted = threading.Event()
@@ -282,18 +295,50 @@ def language(trial, lab):
     return {}
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--case", choices=["V23", "V24"])
-    parser.add_argument("--offline", action="store_true", help="skip Pi, leave V23 readback pending")
-    parser.add_argument("--report", type=Path, help="new directory for terminal frames")
-    args = parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="skip Pi, leave V23 readback pending")
+    mode.add_argument("--live", action="store_true", help="V23 only, one real Codex turn, may incur charges")
+    parser.add_argument("--product-home", type=Path, help="explicit authorized Codex source directory")
+    parser.add_argument("--model", help="explicit Codex model ID")
+    parser.add_argument("--reviewed", action="store_true",
+                        help="operator verified fresh independent generation and approved this line for sending")
+    parser.add_argument("--report", type=Path, help="new private directory for terminal frames")
+    args = parser.parse_args(argv)
+    if not __debug__:
+        parser.error("terminal checks require assertions")
+    if args.live:
+        if not (args.case == "V23" and args.product_home and args.product_home.is_dir()
+                and args.model and args.model.strip() and args.reviewed):
+            parser.error("--live requires --case V23 --product-home DIR --model ID --reviewed")
+    elif args.product_home is not None or args.model is not None or args.reviewed:
+        parser.error("Codex options require explicit --live")
+    return args
+
+
+def main():
+    args = options()
     if args.report:
-        args.report.mkdir(parents=True, exist_ok=False)
+        args.report.mkdir(mode=0o700, parents=True, exist_ok=False)
+    elif args.live:
+        args.report = Path(tempfile.mkdtemp(prefix="mpa-v23-evidence-", dir="/tmp"))
+    if args.live:
+        print("Private terminal evidence:", args.report, flush=True)
     for case in ([args.case] if args.case else ["V23", "V24"]):
         with tempfile.TemporaryDirectory(prefix=f"{case}-") as folder:
             trial = Trial(case, args.report)
             fixture = Lab(Path(folder))
-            metrics = exits(trial, fixture, args.offline) if case == "V23" else language(trial, fixture)
+            if args.live:
+                metrics = live(trial, fixture, args)
+            elif case == "V23":
+                metrics = exits(trial, fixture, args.offline)
+            else:
+                metrics = language(trial, fixture)
             print(case, trial.exits, "clean exits,", trial.count, "checked frames")
             print("AUTONOMY " + json.dumps(metrics))
+
+
+if __name__ == "__main__":
+    main()
