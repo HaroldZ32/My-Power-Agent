@@ -191,12 +191,22 @@ fn verify_mappings(db: &Connection) -> rusqlite::Result<()> {
         return Err(incompatible("invalid dispatch API binding"));
     }
 
-    // A standalone question can have a v2 turn but no source. Once a source
-    // exists its first mapping must also exist, even before a project is bound.
-    let missing = db.prepare(
+    // A segmented proposal has no card or mapped call until final review.
+    // Preserve the previous writer's validation before the table exists.
+    let staged = if has_table(db, "staffing_drafts")? {
+        "AND NOT EXISTS(SELECT 1 FROM staffing_drafts d WHERE d.source_id=s.id
+          AND d.parent_turn=t.request_id AND d.op_kind='chat_staffing:seats'
+          AND d.root_question_id IS NULL AND d.draft_revision=1 AND s.sealed=1
+          AND s.original=t.body->>'text' AND t.body->>'source'='local_human_composer'
+          AND t.body->>'$.to.identity'=s.audience AND t.body->>'parent_turn' IS NULL)"
+    } else {
+        ""
+    };
+    let missing = db.prepare(&format!(
         "SELECT 1 FROM dispatch_sources s JOIN personal_turns t ON t.request_id=s.request
          WHERE s.issuer='0' AND s.device='local' AND t.body->>'dispatch_protocol'=2
          AND NOT EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.source_id=s.id AND m.call_id IS NOT NULL)
+         {staged}
          UNION ALL
          SELECT 1 FROM secretary_requests a WHERE a.body->>'dispatch_protocol'=2
          AND a.body->>'source_id' IS NOT NULL
@@ -208,7 +218,7 @@ fn verify_mappings(db: &Connection) -> rusqlite::Result<()> {
          WHERE (i.constraints_json->>'dispatch_protocol'=2
                 OR EXISTS(SELECT 1 FROM dispatch_call_items x WHERE x.source_id=i.source))
          AND (m.operation_id IS NOT i.evidence OR i.constraints_json->>'dispatch_protocol' IS NOT 2)"
-    )?.exists([])?;
+    ))?.exists([])?;
     if missing {
         return Err(incompatible("missing dispatch item binding"));
     }

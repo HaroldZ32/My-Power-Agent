@@ -240,3 +240,4 @@ fn dispatch_v2_staffing_requested_host_without_profiles_probes_only_that_host() 
     assert_eq!(count(&s.db, "chat_requests"), 0);
     assert_eq!(count(&s.db, "model_profiles"), 1);
 }
+mod seats;

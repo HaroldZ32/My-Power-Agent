@@ -129,7 +129,7 @@ pub(super) fn enqueue(
     let id = field(request, "id")?;
     let now = now_ms();
     let resume_id = mint_random_hex(16)?;
-    let body = json!({"runner":Runner::Host,"trigger_kind":TriggerKind::Leaf,
+    let mut body = json!({"runner":Runner::Host,"trigger_kind":TriggerKind::Leaf,
         "resume_id":resume_id,"resume_decision_id":id,"decision_id":id,"parent_turn":key,
         "root_question_id":request["root_question_id"],"operation_id":request["operation_id"],
         "dispatch_protocol":2,"reply_protocol":1,"round":request["revision"],
@@ -151,6 +151,7 @@ pub(super) fn enqueue(
         {
             return conflict("stale_review");
         }
+        plans::seats::edit(db, request, &mut body)?;
         result["state"] = json!("superseded");
     }
     if db.is_autocommit()

@@ -29,6 +29,36 @@ fn mcp_tool(
     })
 }
 
+fn staffing_properties(mut fields: Value) -> Value {
+    if !super::requests::plans::seats::ENABLED {
+        return fields;
+    }
+    fields["mode"]["enum"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("seats"));
+    fields["draft_ref"] = json!({"type":"string","description":"For mode=seats. Continue this existing draft only. Omit on first creation."});
+    fields["base_revision"] = json!({"type":"integer","minimum":0,"description":"Required for seats. Start with 0. For edits and later segments use the exact draft_revision."});
+    fields["final"] = json!({"type":"boolean","description":"Defaults to true. Split over 8192 bytes using final=false until the last segment. Only the complete proposal goes to review."});
+    fields["discovery_cursor"] = json!({"type":"string","description":"On discovery_pending send only mode, draft_ref, base_revision and this cursor."});
+    fields["seats"] = json!({"type":"array","description":"For mode=seats on an existing project only. Use for independent runtimes or edits. Omitted seats stay unchanged. Never combine with bulk people, count, leader, model or other bulk constraints. Supply project on creation. Use role for authority and title for display only.",
+    "items":{"type":"object","additionalProperties":false,"required":["op"],"properties":{
+        "op":{"type":"string","enum":["keep","update","add","remove"],"description":"add requires source, role, runtime and no seat_ref. keep and remove take only seat_ref. update takes seat_ref and only changed role, title or runtime."},
+        "seat_ref":{"type":"string"},"source":{"type":"string","enum":["hire","transfer"]},
+        "name":{"type":"string","description":"Only for a named new hire."},
+        "person_ref":{"type":"string","description":"Required for transfer. Use only the exact eligible identity from candidate lookup."},
+        "role":{"type":"string","enum":["leader","member"]},"title":{"type":"string"},
+        "runtime":{"type":"object","required":["policy"],"additionalProperties":false,
+            "description":"keep locks the previous version. default resolves anew. choose asks the user. set takes exactly one of profile_id plus revision, candidate_ref plus choice_list_version, or explicit harness/model constraints with optional account alias and effort. Keep the full model selection separate from reasoning effort.",
+            "properties":{"policy":{"type":"string","enum":["keep","default","set","choose"]},
+                "profile_id":{"type":"string"},"revision":{"type":"integer","minimum":1},
+                "candidate_ref":{"type":"string"},"choice_list_version":{"type":"string"},
+                "harness":{"type":"string","enum":["pi","codex","dsh","agy"]},
+                "model":{"type":"string"},"account":{"type":"string"},"effort":{"type":"string"}}}
+    }}});
+    fields
+}
+
 /// Authoritative MCP tool definitions for `MPA_PROJECT_ROLE=personal` and
 /// `MPA_PROJECT_ROLE=personal_secretary` (excluding `whoami`, which `src/mcp.rs`
 /// always retains). Keeping this in the library crate ensures unit/contract
@@ -93,8 +123,8 @@ pub fn personal_chat_tools(
                 "chat_staffing",
                 "Propose one reviewable staffing plan for a direct user request. hire creates new people only. transfer adds existing available people only. fill uses available people first, hiring for any remaining gap. mixed transfers exactly the listed people and hires the rest up to count, even if other colleagues are free. For a choice conditional on availability, verify project candidates first and use the evidence to select the appropriate mode and people. Supply the project as mentioned, total count, exact constraints only. Omit project for standalone hiring and set standalone=true to prevent inheritance after a project creation or import. All project additions take seats. A new general manager (总经理) must be hired separately with mode=hire, standalone=true, count=1 and no project, group or leader. After that receipt, propose chat_assignment(action=appoint) separately if requested. Keep the project team and its Leader separate. Saved profiles are optional. Leave unspecified harness, profile and model fields open. The platform can offer installed harnesses alongside saved profiles. A harness choice supplies prior_input with harness and choose_model=true. Reuse that input to browse that host. Explicit models can be discovered even without saved profiles. Set choose_model=true for user selection. After a model choice, keep the other constraints and replace choose_model with the selected candidate_ref and choice_list_version. Any new profile is part of the staffing review and is created only upon approval. The platform resolves names, defaults, account, workload, availability, leader and group. Every new appointment, including any transfer of an idle candidate, goes to the human for one review of the complete roster change. Assigning a task to somebody already on the team uses chat_order and preserves their appointment. Never ask the human for arbitrary names or technical IDs. After a human edit, propose the revised plan here.",
                 &["mode"],
-                json!({
-                    "secretary_selection":{"type":"boolean","description":"Only if the human explicitly asks the secretary to select candidates or directly specifies the assignment, regardless of wording. The human reviews the entire plan once. Otherwise omit so the appointed manager proposes project staffing and work allocation. If manager service is unavailable, report it and offer to configure it, never silently bypass."},
+                staffing_properties(json!({
+                    "secretary_selection":{"type":"boolean","description":"Local secretary review only. Omission does not delegate. If the human specifically requires a manager, report this limitation and do not submit on the secretary's behalf."},
                     "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
                     "standalone":{"type":"boolean","description":"For independent hires including a general manager candidate. Prevents project inheritance immediately after creation or import. Omit project, group and leader. Does not appoint anyone."},
                     "project":{"type":"string"},
@@ -114,7 +144,7 @@ pub fn personal_chat_tools(
                     "choice_list_version":{"type":"string","description":"Version token (ml-...) from the choice list being answered; refreshed if options changed."},
                     "group":{"type":"string"},
                     "leader":{"type":"string","description":"Only if user specified. Use first for the first addition, first_hire for the first new hire after named transfers, or a current seat name or ID."}
-                }),
+                })),
                 false,
             ));
             available.push(mcp_tool(
@@ -316,7 +346,7 @@ pub fn personal_chat_tools(
                     "project":{"type":"string","maxLength":64},
                     "source":{"type":"integer","minimum":1,"maximum":32},
                     "staffing":{
-                        "type":"object",
+                        "type":"object","description":"Bulk staffing fields only. For per-seat changes wait for the creation receipt and use a separately authorized chat_staffing operation on that existing project.",
                         "additionalProperties":false,
                         "properties":{
                             "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
@@ -369,7 +399,7 @@ pub fn personal_chat_tools(
                     "target_revision":{"type":"integer","minimum":1,"description":"Prior formal snapshot revision to restore for action=version_restore."},
                     "note":{"type":"string","maxLength":500},
                     "staffing":{
-                        "type":"object",
+                        "type":"object","description":"Bulk staffing fields only. For per-seat changes wait for the creation receipt and use a separately authorized chat_staffing operation on that existing project.",
                         "additionalProperties":false,
                         "properties":{
                             "mode":{"type":"string","enum":["hire","transfer","fill","mixed"]},
@@ -1416,13 +1446,13 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         entrypoints: &["POST /api/v1/projects/{name}/work action=join", "secretary team", "chat_staffing"],
         object: "project_seat / person_profile / model_profile",
         queryable_fields: &["agent_id", "identity", "display_name", "role", "harness", "model", "effort", "account"],
-        parameters: &["mode", "project", "count", "names", "people", "positions", "harness", "profile", "model", "effort", "account", "choose_model", "candidate_ref", "choice_list_version", "group", "leader"],
+        parameters: &["mode", "draft_ref","base_revision","seats","final","discovery_cursor","project", "count", "names", "people", "positions", "harness", "profile", "model", "effort", "account", "choose_model", "candidate_ref", "choice_list_version", "group", "leader"],
         constraints: "zero writes before approval, idempotent profile/identity/seat steps, no silent account/model fallback",
         permission: "local user consolidated staffing approval",
         preview_fn: "plans::staffing::preview",
         execute_fn: "plans::staffing::apply + ControlPlaneHandle::perform_plan",
         receipt: "chat_plan_steps + chat_requests.receipt",
-        home_route: HomeRoute::Connected { tool: "chat_staffing", selector_field: Some("mode"), selector_values: &["hire", "transfer", "fill", "mixed"] },
+        home_route: HomeRoute::Connected { tool: "chat_staffing", selector_field: Some("mode"), selector_values: if super::requests::plans::seats::ENABLED {&["hire", "transfer", "fill", "mixed","seats"]}else{&["hire", "transfer", "fill", "mixed"]} },
         positive_case: "tests/e2e/hiring_chat.py & tests/e2e/empty_catalog_hiring.py",
         negative_case: "tests/e2e/empty_catalog_hiring.py (refusal creates 0 profiles/creds/seats)",
     },
