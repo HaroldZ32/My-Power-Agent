@@ -34,15 +34,25 @@ def identity_call(call):
     return server == v.SERVER and tool == "whoami"
 
 
-def permission(params, session, used):
-    if not used and params.get("sessionId") == session and identity_call(params.get("toolCall", {})):
+def permission(params, session, used, counts=None):
+    if params.get("sessionId") != session:
+        reason = "different_session"
+    elif used:
+        reason = "already_used"
+    elif not identity_call(params.get("toolCall", {})):
+        reason = "unrecognized_identity_call"
+    else:
         for option in params.get("options", []):
             if option.get("kind") == "allow_once" and option.get("optionId"):
                 return dict(outcome="selected", optionId=option["optionId"])
+        reason = "one_time_option_missing"
+    if counts is not None:
+        counts[reason] = counts.get(reason, 0) + 1
     return dict(outcome="cancelled")
 
 
-async def prompt(proc, session, text, home):
+async def prompt(proc, session, text, home, report):
+    counts = report["permission_denials"] = {}
     async def send(**packet):
         proc.stdin.write((json.dumps(dict(jsonrpc="2.0", **packet)) + "\n").encode())
         await proc.stdin.drain()
@@ -62,7 +72,7 @@ async def prompt(proc, session, text, home):
                       "AGY turn did not finish")
             return denied
         if method == "session/request_permission":
-            outcome = permission(msg["params"], session, used or (home / "claimed").exists())
+            outcome = permission(msg["params"], session, used or (home / "claimed").exists(), counts)
             await send(id=msg["id"], result=dict(outcome=outcome))
             if outcome["outcome"] == "selected":
                 used = True
@@ -110,7 +120,14 @@ async def verify(args, report):
             v.check_catalog(args.role, names)
             report.update(tools=len(names), catalog_match=True)
             (home / "armed").touch()
-            report["denied_permissions"] = await prompt(proc, sid, text, home)
+            try:
+                report["denied_permissions"] = await prompt(proc, sid, text, home, report)
+            finally:
+                # Retain the protocol boundary even if the turn times out.
+                # Never persist prompt text, permission titles or IDs.
+                report["identity_call_claimed"] = (home / "claimed").exists()
+                report["identity_reply_recorded"] = (home / "who").exists()
+                report["unexpected_request_or_reply"] = (home / "unexpected").exists()
         v.require(not (home / "unexpected").exists(), "unexpected MCP request or response")
         proof = home / "who"
         v.require(proof.exists(), "missing whoami receipt")

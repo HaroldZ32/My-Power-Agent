@@ -54,6 +54,17 @@ class LiveChecks(unittest.TestCase):
         params.update(toolCall=dict(name="whoami"), options=params["options"][:1])
         self.assertEqual(permission(params, "s", False), dict(outcome="cancelled"))
 
+    def test_denial_evidence_keeps_only_fixed_categories(self):
+        secret = secrets.token_hex(32)
+        counts = {}
+        for sid, used, tool in ((secret, False, {}), ("s", True, {}),
+                                ("s", False, dict(name=secret)),
+                                ("s", False, dict(name="whoami"))):
+            params = dict(sessionId=sid, toolCall=tool, options=[dict(kind="allow_always", optionId=secret)])
+            self.assertEqual(permission(params, "s", used, counts), dict(outcome="cancelled"))
+        self.assertEqual(counts, dict(different_session=1, already_used=1,
+                                      unrecognized_identity_call=1, one_time_option_missing=1))
+
     def test_relay_rejects_other_calls_even_without_acp_permission(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
