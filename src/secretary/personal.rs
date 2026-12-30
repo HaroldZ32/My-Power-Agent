@@ -2,6 +2,7 @@
 //! waiting for a host, and can change contacts without owning a model task.
 use super::*;
 mod context;
+mod platform;
 mod prompts;
 pub(super) use prompts::manager as manager_prompt;
 mod queue;
@@ -68,6 +69,12 @@ impl ControlPlaneHandle {
                 // cannot render the effect. Check the presented review in
                 // the same transaction as the approval.
                 let mut req = req;
+                if req["presented_format"] == crate::secretary::staffing_protocol::FORMAT
+                    && req["decision"] == "answer"
+                    && !enabled("MPA_CHAT_PLANS")
+                {
+                    return Err(invalid("chat_plans_disabled"));
+                }
                 if req["decision"] == "approve" && req.get("review_id").is_none() {
                     req["review_id"] = Value::Null;
                 }
@@ -319,6 +326,10 @@ impl ControlPlaneHandle {
     }
 
     pub(super) fn start_personal(&self, turn: Value) {
+        if turn["runner"] == "platform" {
+            self.start_platform(turn);
+            return;
+        }
         let key = turn["request_id"].clone();
         let visible = turn.get("parent_turn").unwrap_or(&key).clone();
         let round = turn["round"].as_u64().unwrap_or(0);

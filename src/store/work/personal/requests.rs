@@ -4,7 +4,9 @@ use super::*;
 
 pub(super) mod items;
 mod lookup;
+pub(in crate::store::work) mod platform;
 mod provenance;
+mod seat_decision;
 pub(super) use provenance::inherit;
 pub(super) mod native;
 pub(in crate::store) mod plans;
@@ -456,12 +458,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         .query_map([&identity], read)?
         .collect::<rusqlite::Result<Vec<Value>>>()?;
     for item in &mut pending {
-        if let Some(obj) = item.as_object_mut() {
-            obj.remove("paged_all_choices");
-            obj.remove("office_options");
-            obj.remove("paged_all_objects");
-            obj.remove("paged_all_choice_options");
-        }
+        seat_decision::visible(item);
     }
     view["pending"] = json!(pending);
     // Only local navigation data crosses thread boundaries. Do not project
@@ -882,7 +879,10 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
         return invalid("unknown_chat_call");
     };
     if let Some(id) = decision.as_str() {
-        let r = get(db, id)?;
+        let mut r = get(db, id)?;
+        if seat_decision::formatted(&r) {
+            seat_decision::visible(&mut r);
+        }
         let native = output["call"]["native"] == true;
         if r["turn"] != key
             || r["session"] != session
@@ -932,7 +932,10 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
 pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "id"])?;
     expire(db)?;
-    let request = get(db, field(req, "id")?)?;
+    let mut request = get(db, field(req, "id")?)?;
+    if seat_decision::formatted(&request) {
+        seat_decision::visible(&mut request);
+    }
     if request["dispatch_protocol"] == 2 || request["effect"]["dispatch_item"].is_object() {
         let turn = receipt(db, field(&request, "turn")?)?;
         if request["requester"]["identity"] != peer(db, &turn)?.address.identity {
@@ -979,26 +982,9 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
     Ok(json!({"state":"answered","question":body["question"],"choices":picked,"text":free}))
 }
 
-// Gate both decision paths before replay. Until a seat-aware executor is
-// installed, even a format-aware client must not reach the batch executor.
-fn check_presentation(card: &Value, req: &Value) -> Result<()> {
-    use crate::secretary::staffing_protocol::FORMAT;
-    if matches!(
-        req["decision"].as_str(),
-        Some("approve" | "edit" | "answer")
-    ) && (card["format"] == FORMAT || card["draft_ref"].is_string())
-    {
-        if card["format"] != FORMAT || req["presented_format"] != FORMAT {
-            return conflict("upgrade_client_to_review_plan");
-        }
-        return conflict("staffing_seats_unavailable");
-    }
-    Ok(())
-}
-
 pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let request = get(db, field(req, "id")?)?;
-    check_presentation(&request, req)?;
+    seat_decision::check(&request, req)?;
     // The public channel always supplies this field (null for legacy clients).
     // Keep decision identity stable for replay of already completed requests.
     let mut decision;
@@ -1015,7 +1001,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let id = field(req, "id")?;
     let action = field(req, "decision")?;
     if action == "edit" {
-        models::check_fields(
+        seat_decision::fields(
+            &request,
             req,
             &[
                 "action",
@@ -1027,17 +1014,19 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             ],
         )?;
     } else if action == "approve" {
-        models::check_fields(
+        seat_decision::fields(
+            &request,
             req,
             &["action", "id", "revision", "decision", "share_project"],
         )?;
     } else if action == "answer" {
-        models::check_fields(
+        seat_decision::fields(
+            &request,
             req,
             &["action", "id", "revision", "decision", "choices", "text"],
         )?;
     } else {
-        models::check_fields(req, &["action", "id", "revision", "decision"])?;
+        seat_decision::fields(&request, req, &["action", "id", "revision", "decision"])?;
     }
     if req.get("local_sources").is_some() {
         if action != "edit"
@@ -1084,6 +1073,12 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if item {
         let parent = receipt(db, field(&request, "turn")?)?;
         items::check(db, &request, &parent)?;
+        if seat_decision::formatted(&request)
+            && !request["decision"].is_object()
+            && matches!(action, "answer" | "edit" | "approve")
+        {
+            platform::check_card(db, &request, &parent)?;
+        }
         if action == "edit" {
             if request["kind"] != "plan" || request["reviewed_operation"] != true {
                 return conflict("item_review_required");
@@ -1275,6 +1270,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                     "tool",
                                     "input",
                                     "office_options",
+                                    "format",
+                                    "seat_ref",
+                                    "field",
+                                    "draft_ref",
+                                    "draft_revision",
+                                    "remaining",
+                                    "missing",
+                                    "seat_name",
+                                    "repreview_card",
                                     "local_choices",
                                     "root_question_id",
                                     "reviewed_operation",
@@ -1293,6 +1297,12 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                 let now = now_ms();
                                 let identity = field(&turn["to"], "identity")?;
                                 let rev = request["revision"].as_i64().unwrap_or(1);
+                                seat_decision::stamp(
+                                    &mut next_details,
+                                    call.session(),
+                                    &next_id,
+                                    rev,
+                                )?;
                                 let scope_str = call.scope(&request["resource"]);
                                 if db.execute(
                                     "UPDATE chat_requests SET state='superseded', decision=?1 WHERE id=?2 AND revision=?3
@@ -1334,12 +1344,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                                 if !item {
                                     progress::waiting(db, &next_req, "question")?;
                                 }
-                                if let Some(obj) = next_req.as_object_mut() {
-                                    obj.remove("paged_all_choices");
-                                    obj.remove("office_options");
-                                    obj.remove("paged_all_objects");
-                                    obj.remove("paged_all_choice_options");
-                                }
+                                seat_decision::visible(&mut next_req);
                                 let paged = json!({
                                     "id": id,
                                     "revision": rev,
@@ -1378,7 +1383,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                     if request["input"].is_object() {
                         reply["prior_input"] = request["input"].clone()
                     }
-                    if item {
+                    if item && !seat_decision::formatted(&request) {
                         if let Some(option) = plans::choices::selected(&request, req)? {
                             if option["stop"] == true {
                                 reply["state"] = json!("denied");
@@ -2191,6 +2196,9 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
     let Some(id) = turn["decision_id"].as_str() else {
         return Ok(());
     };
+    if turn["trigger_kind"] == "repreview" {
+        return platform::check_repreview(db, turn);
+    }
     let r = get(db, id)?;
     let mut owner = field(turn, "request_id")?;
     if turn["resume_id"].is_string() {

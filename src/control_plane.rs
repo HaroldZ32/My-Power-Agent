@@ -524,14 +524,25 @@ impl ControlPlaneHandle {
             "agent_id": id,
             "token": raw_token,
         });
-        let _ = fs::remove_file(&creds_tmp);
+        // A pending reviewed attempt may have committed without delivering
+        // its receipt. Preserve the only recoverable credential until checked.
+        if !reviewed {
+            let _ = fs::remove_file(&creds_tmp);
+        }
         {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&creds_tmp)
+                .map_err(|error| {
+                    if reviewed && error.kind() == std::io::ErrorKind::AlreadyExists {
+                        ControlError::Conflict("staffing_reconcile_required".into())
+                    } else {
+                        ControlError::Internal(format!("failed to create credential file: {error}"))
+                    }
+                })?;
             let write_res = (|| -> Result<(), std::io::Error> {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&creds_tmp)?;
                 writeln!(file, "{creds_body}")?;
                 file.sync_all()?;
                 if reviewed {
@@ -571,6 +582,12 @@ impl ControlPlaneHandle {
             }
         };
 
+        if reviewed && val["state"] == "obsolete" {
+            // Validation ran in the issue transaction. A drift receipt proves
+            // that no record was inserted, so no credential may be published.
+            let _ = fs::remove_file(&creds_tmp);
+            return Err(ControlError::Conflict("plan_conditions_changed".into()));
+        }
         if reviewed {
             if !matches!(finish_credential(&self.state_dir, id, &digest), Ok(true)) {
                 return Err(ControlError::Internal("credential_pending_restart".into()));

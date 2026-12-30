@@ -717,6 +717,16 @@ impl Store {
             inquiries::handle(&tx, req, self.capacity)?
         } else if req["action"] == "manager.queue" {
             personal::manager_queue::handle(&tx, req)?
+        } else if matches!(
+            req["action"].as_str(),
+            Some(
+                "personal.platform.acquire"
+                    | "personal.platform.step"
+                    | "personal.platform.block"
+                    | "personal.platform.live"
+            )
+        ) {
+            ControlOutcome::plain(personal::platform::handle(&tx, req, self.capacity)?)
         } else if req["action"] == "personal.tool" {
             personal::tool_tx(&tx, req, self.capacity)?
         } else if req["action"] == "personal.decide" && req["decision"] == "approve" {
