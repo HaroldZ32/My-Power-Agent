@@ -576,7 +576,11 @@ fn plan_envelope(call: &Call<'_>, effect: &Value) -> Value {
     envelope
 }
 
-fn review_id_with_envelope(call: &Call<'_>, effect: &Value, envelope: Option<&Value>) -> String {
+pub(super) fn review_id_with_envelope(
+    call: &Call<'_>,
+    effect: &Value,
+    envelope: Option<&Value>,
+) -> String {
     match envelope {
         Some(env) => sha256_hex(
             &json!([

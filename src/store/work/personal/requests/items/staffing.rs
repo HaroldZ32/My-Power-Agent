@@ -40,9 +40,9 @@ fn seat(row: &Value) -> Value {
 }
 
 fn page(db: &Connection, t: &Value, reference: &str, offset: usize) -> Result<Value> {
-    let (rev, phase, seats) = db
+    let (rev, phase, seats, pins) = db
         .query_row(
-            "SELECT d.draft_revision,d.phase,d.seats FROM staffing_drafts d
+            "SELECT d.draft_revision,d.phase,d.seats,coalesce(d.selections->'pins','{}') FROM staffing_drafts d
         JOIN dispatch_call_items m ON m.source_id=d.source_id AND m.operation_id=d.operation_id
         AND m.item=d.item AND m.op_kind=d.op_kind AND m.question_id=?1
         WHERE d.draft_ref=?2 AND d.identity=?3 AND d.session=?4 AND d.operation_id=?5
@@ -61,6 +61,7 @@ fn page(db: &Connection, t: &Value, reference: &str, offset: usize) -> Result<Va
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     stored_json(r.get(2)?)?,
+                    stored_json(r.get(3)?)?,
                 ))
             },
         )
@@ -72,7 +73,27 @@ fn page(db: &Connection, t: &Value, reference: &str, offset: usize) -> Result<Va
     if offset > roster.len() {
         return invalid("invalid_offset");
     }
-    let rows: Vec<_> = roster.iter().skip(offset).take(16).map(seat).collect();
+    let rows: Vec<_> = roster
+        .iter()
+        .skip(offset)
+        .take(16)
+        .map(|raw| {
+            let mut view = seat(raw);
+            if let Some(id) = raw["seat_ref"].as_str() {
+                let rt = &pins[id]["runtime"];
+                if rt.is_object() {
+                    let mut pinned = seat(&json!({"runtime":rt}));
+                    for key in ["profile_id", "revision"] {
+                        pinned[key] = rt["binding"][key].clone();
+                    }
+                    view.as_object_mut()
+                        .unwrap()
+                        .extend(pinned.as_object().unwrap().clone());
+                }
+            }
+            view
+        })
+        .collect();
     let next = offset + rows.len();
     Ok(
         json!({"draft_revision":rev,"draft_ref":reference,"phase":phase,"seats":rows,"offset":offset,
@@ -232,4 +253,78 @@ pub(in crate::store::work::personal) fn replay(
     result["call_id"] = json!(id);
     result["source"] = json!({"kind":kind});
     Ok(result)
+}
+
+pub(super) fn verify_plan(db: &Connection, parent: &Value, q: &Value) -> Result<()> {
+    plans::check_plan_turn(db, parent, q)?;
+    let call = Call {
+        db,
+        turn: parent,
+        args: &q["input"],
+        tool: "chat_staffing",
+        id: field(q, "call_id")?.into(),
+    };
+    if q["tool"] != "chat_staffing"
+        || q["reviewed_operation"] != true
+        || !q["envelope"].is_object()
+        || q["review_id"]
+            != plans::review_id_with_envelope(&call, &q["effect"], Some(&q["envelope"]))
+    {
+        return conflict("invalid_review");
+    }
+    Ok(())
+}
+
+// Pre-60 edits had no draft row. Materialize only an authenticated,
+// unconsumed edit. Never infer a roster from a prompt or pick a sibling.
+pub(super) fn recover_edits(db: &Connection) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT p.body,q.id FROM personal_turns p JOIN chat_requests q
+        ON q.id=p.body->>'resume_decision_id' AND q.kind='plan' AND q.body->>'tool'='chat_staffing'
+        WHERE p.status IN ('interrupted','queued') AND p.body->>'resume_id'=p.request_id
+          AND p.body->>'draft_ref' IS NULL AND p.body->>'resume_card' IS NULL
+          AND p.body->>'reason' IS NOT 'resume_reconcile' AND q.body->>'format' IS NULL
+          AND q.body->>'$.effect.target.instance' IS NOT NULL AND q.decision->>'decision'='edit'
+          AND NOT EXISTS(SELECT 1 FROM chat_requests n WHERE n.turn=q.turn AND n.seq>q.seq
+             AND n.body->>'operation_id'=q.body->>'operation_id')",
+    )?;
+    let edits = stmt
+        .query_map([], |r| {
+            Ok((stored_json(r.get(0)?)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (mut t, id) in edits {
+        let q = get(db, &id)?;
+        let checked = (|| {
+            if !completion::binding(db, &t)?
+                || q["receipt"]["resume_id"] != t["resume_id"]
+                || db
+                    .prepare(
+                        "SELECT 1 FROM staffing_drafts WHERE operation_id=? UNION ALL
+                  SELECT 1 FROM chat_plan_steps WHERE request=?",
+                    )?
+                    .exists(params![q["operation_id"].as_str(), id])?
+            {
+                return conflict("resume_reconcile");
+            }
+            let parent = receipt(db, field(&q, "turn")?)?;
+            verify_plan(db, &parent, &q)?;
+            plans::seats::edit(db, &q, &mut t)
+        })();
+        match checked {
+            Err(e @ Error::Storage(_)) => return Err(e),
+            Err(_) => {
+                db.execute("UPDATE personal_turns SET status='interrupted',body=json_set(body,
+                    '$.reason','resume_reconcile','$.progress.stage','reconcile') WHERE request_id=?",
+                    [field(&t,"resume_id")?])?;
+            }
+            Ok(()) => {
+                db.execute(
+                    "UPDATE personal_turns SET body=? WHERE request_id=?",
+                    params![t.to_string(), field(&t, "resume_id")?],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -294,3 +294,67 @@ fn platform_seats_stop_discovery_discards_late_reply() {
     assert!(s.secretary(&late).is_err());
     assert!(s.secretary(&again).unwrap().value["probe"].is_object());
 }
+
+fn model_reply(s: &mut Store, step: &Value) -> Value {
+    let batch = s.secretary(step).unwrap().value;
+    let targets = batch["probe"]["targets"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{batch}"));
+    assert_eq!(targets.len(), 1);
+    let target = &targets[0];
+    let mut answer = batch["reservation"].clone();
+    answer["action"] = json!("personal.platform.step");
+    answer["platform"] = env();
+    let models = (0..10)
+        .map(|i| json!({"selection":format!("fixture/live{i}")}))
+        .collect::<Vec<_>>();
+    answer["platform"]["discovery"] = json!({"entries":[{"harness":target["harness"],"source_ref":target["source_ref"],
+        "target_ref":target["target_ref"],"alias":target["alias"],"response":{"scope":"complete","models":models}}]});
+    answer
+}
+
+#[test]
+fn platform_seats_model_page_binds_current_seat_and_new_profile() {
+    let (mut s, t, _) = setup();
+    let q = create(&mut s, &t, 1, 1, true);
+    let i = q["office_options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|o| o["choose_model"] == true)
+        .unwrap();
+    let r = s.secretary(&choice(&q, i + 1)).unwrap().value;
+    let step = acquire(&mut s, &r);
+    let late = model_reply(&mut s, &step);
+    recovery::recover_pending(&s.db).unwrap();
+    recovery::tick(&s.db, now_ms()).unwrap();
+    assert!(s.secretary(&late).is_err());
+    let reserved = acquire(&mut s, &r);
+    let result = model_reply(&mut s, &reserved);
+    let first = advance(&mut s, &result);
+    assert_eq!(first["field"], "model");
+    assert_eq!(first["seat_ref"], q["seat_ref"]);
+    let flip = s.secretary(&choice(&first, 8)).unwrap().value;
+    let second = requests::get(&s.db, field(&flip, "next_id").unwrap()).unwrap();
+    assert_ne!(second["list_version"], first["list_version"]);
+    assert!(flip["next_request"].get("choice_options").is_none());
+    let a = s.secretary(&choice(&second, 1)).unwrap().value;
+    let step = acquire(&mut s, &a);
+    let answer = model_reply(&mut s, &step);
+    let plan = advance(&mut s, &answer);
+    let expected = &second["choice_options"][0]["selection"];
+    assert_eq!(plan["effect"]["people"][0]["runtime"]["model"], *expected);
+    assert_eq!(plan["effect"]["create_profiles"][0]["model"], *expected);
+    let view = s
+        .secretary(&json!({"action":"personal.request","id":plan["id"]}))
+        .unwrap()
+        .value;
+    assert!(view["effect"]["create_profiles"][0].get("spec").is_none());
+    assert_eq!(count(&s.db, "personal_turns"), 3);
+    let run = approve(&mut s, &plan);
+    let issue = s.secretary(&run).unwrap().value;
+    assert!(issue["issue"].is_object(), "{issue}");
+    assert_eq!(count(&s.db, "chat_plan_steps"), 1);
+    assert_eq!(s.secretary(&run).unwrap().value["issue"], issue["issue"]);
+    assert_eq!(count(&s.db, "chat_plan_steps"), 1);
+}

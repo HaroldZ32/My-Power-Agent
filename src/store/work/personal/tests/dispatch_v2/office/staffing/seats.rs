@@ -262,14 +262,8 @@ fn mixed_planned_and_existing_recheck_all_profiles_before_writes() {
     assert_eq!(card["state"], "needs_review", "{card}");
     let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
     assert_eq!(q["effect"]["create_profiles"].as_array().unwrap().len(), 1);
-    let approved =
-        json!({"decision":"approve","review_id":q["review_id"],"revision":q["revision"]});
-    // Seed an approved fixture so this execution test is independent of the terminal format gate.
-    s.db.execute(
-        "UPDATE chat_requests SET state='executing',decision=? WHERE id=?",
-        params![approved.to_string(), field(&q, "id").unwrap()],
-    )
-    .unwrap();
+    let approved = json!({"action":"personal.decide","id":q["id"],"decision":"approve","review_id":q["review_id"],"revision":q["revision"],"presented_format":"staffing.seats.v1"});
+    assert_eq!(s.secretary(&approved).unwrap().value["state"], "executing");
     let version = models::version(&s.db).unwrap();
     let res=s.secretary(&json!({"action":"personal.perform","id":q["id"],"platform":{"installed":["codex"],"sources":[]}})).unwrap().value;
     assert_eq!(res["state"], "obsolete", "{res}");
@@ -295,13 +289,8 @@ fn execute_mixed_profiles_once_for_the_whole_reviewed_team() {
     req["platform"]["discovery"] = discovered(&batch, "fixture-other");
     let card = s.secretary(&req).unwrap().value;
     let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
-    let approved =
-        json!({"decision":"approve","review_id":q["review_id"],"revision":q["revision"]});
-    s.db.execute(
-        "UPDATE chat_requests SET state='executing',decision=? WHERE id=?",
-        params![approved.to_string(), field(&q, "id").unwrap()],
-    )
-    .unwrap();
+    let approved = json!({"action":"personal.decide","id":q["id"],"decision":"approve","review_id":q["review_id"],"revision":q["revision"],"presented_format":"staffing.seats.v1"});
+    assert_eq!(s.secretary(&approved).unwrap().value["state"], "executing");
     let mut run = json!({"action":"personal.perform","id":q["id"],"platform":{"installed":["codex","agy","pi"],"sources":[]},"confirmed":[]});
     let version = models::version(&s.db).unwrap();
     for person in q["effect"]["people"].as_array().unwrap() {
@@ -325,4 +314,34 @@ fn execute_mixed_profiles_once_for_the_whole_reviewed_team() {
     assert_eq!(s.secretary(&run).unwrap().value["state"], "done");
     assert_eq!(models::version(&s.db).unwrap(), version + 1);
     assert_eq!(count(&s.db, "chat_plan_steps"), 5);
+}
+
+#[test]
+fn legacy_stopped_edit_recovers_once_without_replaying_authority() {
+    let (mut s, t) = fixture();
+    let req = staffing(
+        &t,
+        &json!({"mode":"hire","project":"delta","profile":"pi","count":2,"leader":"first"}),
+    );
+    let r = s.secretary(&req).unwrap().value;
+    let q = requests::get(&s.db, field(&r, "request").unwrap()).unwrap();
+    finish(&s.db,&json!({"request_id":t["request_id"],"attempt":t["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
+    let result=s.secretary(&json!({"action":"personal.decide","decision":"edit","id":q["id"],"revision":q["revision"],"review_id":q["review_id"],"text":mint_random_hex(8).unwrap()})).unwrap().value;
+    let id = field(&result, "resume_id").unwrap();
+    // Historical rows contain a signed plan and decision but no draft.
+    s.db.execute("UPDATE personal_turns SET status='interrupted',body=json_remove(body,'$.draft_ref','$.draft_revision') WHERE request_id=?",[id]).unwrap();
+    s.db.execute("DELETE FROM staffing_drafts", []).unwrap();
+    recover(&s.db).unwrap();
+    let restored = receipt(&s.db, id).unwrap();
+    assert_eq!(restored["status"], "interrupted");
+    assert_eq!(restored["draft_revision"], 1);
+    assert_eq!(restored["staffing_resume"]["seats"][0]["harness"], "pi");
+    assert_eq!(
+        restored["staffing_resume"]["seats"][0]["person_ref"],
+        q["effect"]["people"][0]["reference"]
+    );
+    recovery::recover_pending(&s.db).unwrap();
+    assert_eq!(count(&s.db, "staffing_drafts"), 1);
+    assert_eq!(count(&s.db, "chat_plan_steps"), 0);
+    database::staffing::verify(&s.db, 60).unwrap();
 }

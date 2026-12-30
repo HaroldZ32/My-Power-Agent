@@ -167,6 +167,32 @@ pub(super) fn enqueue(
             body["draft_revision"] = request["draft_revision"].clone();
         }
     }
+    if request["tool"] == "chat_question" && body["operation_id"].is_string() {
+        // The question has its own call id, but no business input. Preserve
+        // the draft pointer across a clarification on an existing edit.
+        if let Some((reference, revision)) = db
+            .query_row(
+                "SELECT d.draft_ref,d.draft_revision FROM staffing_drafts d JOIN personal_turns p
+             ON p.body->>'draft_ref'=d.draft_ref AND p.body->>'operation_id'=d.operation_id
+             WHERE p.request_id=? AND d.identity=? AND d.session=? AND d.parent_turn=?
+               AND d.operation_id=? AND d.root_question_id=? AND d.audience='human:0'
+             ORDER BY d.draft_revision DESC LIMIT 1",
+                params![
+                    request["call_turn"].as_str(),
+                    turn["to"]["identity"].as_str(),
+                    turn["session"].as_str(),
+                    key,
+                    body["operation_id"].as_str(),
+                    body["root_question_id"].as_str()
+                ],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            body["draft_ref"] = json!(reference);
+            body["draft_revision"] = json!(revision);
+        }
+    }
     result["resume_id"] = json!(resume_id);
     let editing = decision["decision"] == "edit";
     if editing {
@@ -378,6 +404,7 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
         return Ok(tx.commit()?);
     }
     completion::recover(db)?;
+    staffing::recover_edits(db)?;
     platform::recover(db, arm)?;
     // The persisted sent marker is written before the host can see a
     // prompt. A reservation that never reached it can safely rejoin FIFO.
@@ -485,7 +512,7 @@ pub(in crate::store::work::personal) fn repreview(
     let parent = receipt(db, key)?;
     check(db, card, &parent)?;
     current(db, &parent)?;
-    plans::check_plan_turn(db, &parent, card)?;
+    staffing::verify_plan(db, &parent, card)?;
     if db.is_autocommit() || !seat_decision::formatted(card) || card["tool"]!="chat_staffing"
         || card["decision"]["decision"]!="approve" || card["state"]!="obsolete"
         || card["receipt"]["reconcile_required"]==true || card["expires_ms"].as_i64().unwrap_or(0)<=now_ms()

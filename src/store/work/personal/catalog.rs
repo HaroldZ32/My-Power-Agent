@@ -30,9 +30,6 @@ fn mcp_tool(
 }
 
 fn staffing_properties(mut fields: Value) -> Value {
-    if !super::requests::plans::seats::ENABLED {
-        return fields;
-    }
     fields["mode"]["enum"]
         .as_array_mut()
         .unwrap()
@@ -1452,7 +1449,7 @@ pub const USER_ACTION_CATALOG: &[UserActionSpec] = &[
         preview_fn: "plans::staffing::preview",
         execute_fn: "plans::staffing::apply + ControlPlaneHandle::perform_plan",
         receipt: "chat_plan_steps + chat_requests.receipt",
-        home_route: HomeRoute::Connected { tool: "chat_staffing", selector_field: Some("mode"), selector_values: if super::requests::plans::seats::ENABLED {&["hire", "transfer", "fill", "mixed","seats"]}else{&["hire", "transfer", "fill", "mixed"]} },
+        home_route: HomeRoute::Connected { tool: "chat_staffing", selector_field: Some("mode"), selector_values: &["hire", "transfer", "fill", "mixed","seats"] },
         positive_case: "tests/e2e/hiring_chat.py & tests/e2e/empty_catalog_hiring.py",
         negative_case: "tests/e2e/empty_catalog_hiring.py (refusal creates 0 profiles/creds/seats)",
     },
