@@ -625,6 +625,15 @@ fn exercise(row: &Row) -> String {
     assert_eq!(replay["request"], ticket["request"]);
     assert_eq!(before.version, board(&s).version);
     let q = requests::get(&s.db, field(&ticket, "request").unwrap()).unwrap();
+    let raw: String =
+        s.db.query_row(
+            "SELECT state FROM chat_requests WHERE id=?",
+            [field(&ticket, "request").unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, "item_pending");
+    assert_eq!(q["state"], "pending");
     assert_eq!(q["dispatch_protocol"], 2);
     assert_eq!(q["tool"], req["tool"]);
     assert_eq!(q["operation_id"], ticket["operation_id"]);
