@@ -2,7 +2,7 @@
 
 **联合验收尚未完成。** 以 `8391c1c4` 为共同基线。每行的修订号和 PR 标明证据来源与责任分支。以下是 2026-12-29 的阶段记录。完整要求见[原验收表](plan-m72-m78.zh-CN.md#verification)和[修订判据](plan-m72-m78-agent-tools.zh-CN.md#verification)。旧候选 `e86b86f5` 用于[差异核对](m72-m78-porting.zh-CN.md)及隔离的格式 58 试验。
 
-请先看[工作台合入后的联合复验](#工作台修订后的联合复验)。四宿主同版身份检查已有通过记录，AGY 首次秘书查询未取得回执。完整对话、真实时长和人员试用仍有缺口。
+最新状态见[第二轮审计后的复验](verification-m78-reaudit.zh-CN.md)和[独立试用记录单](independent-trial-m78.zh-CN.md)。以下历史记录保留当时的候选和待验项。
 
 ## 环境与口径
 
@@ -167,3 +167,38 @@ AGY 的用户原话由独立 Agent 在当次生成，运行前核对语义和可
 | V23–V24 | [终端检查](../tests/e2e/home_exit_language.py)离线 5.66 秒，16 次退出、96 帧。语言和设置 4.18 秒，22 次退出、79 帧 | V23 缺 90 秒离线预验与真实后台补读 |
 | V25 | [旧库演练](v25-writer-rehearsal.zh-CN.md) 8.17 秒。54–57 四档共 40 张旧单无新增执行，回退和隔离还原通过，57 中断可重试，58 被拒 | 未穷尽全部旧库在途状态 |
 | V26、V28 | 保留 [V26 历史映射](verification-actions-m78.zh-CN.md)和本轮结构结果 | 尚缺新版 22 组 108 项实际对话报告、未参与实现人员从首页开始的独立试用及产物核对 |
+
+## 2026-12-30 第二轮审计复核索引
+
+以 `0f290b31` 为复核起点。除明确列出的历史候选外，本表对应 `50465e72` 的程序（合入 `104b8e08`）。承接上表的预期和未覆盖项。环境、实测、失败与时间口径见[复验明细](verification-m78-reaudit.zh-CN.md)。PR 号对应负责分支。下列 Rust 测试名可在发布版套件中定位，共用 396.467 秒，不单计各项。真实时长测试的 SHA 单列，未对后续代码重复实跑一小时。
+
+| 编号 | 本轮核对与证据 | 限制或异常 |
+|---|---|---|
+| V01 | #347、#328 · `dispatch_v2_root_survives_flip_reask_and_lost_reply` 保留一张根单 | 事务层丢回执 |
+| V02 | #347 · `dispatch_v2_atomic_batch_and_replay`、`final_handoff_commits_before_host_exit_and_survives_restart` 既不吞第二项也不重发 | 未遍历同名成果的自然输入 |
+| V03 | #326 · `v02_v03_device_replay_requires_same_audience_and_original_frozen_items` 限制重放受众 | 未穷尽跨设备并发时序 |
+| V04 | #330、#342 · `v04_legacy_outage_holds_original_term_until_the_manager_returns`、`v04_workbench_restart_only_retries_an_unsent_request` | 有经理时的全部入口仍须真实对话 |
+| V05 | #337 · `c05b2ea0` 中英文各两轮，讨论零调用，各一张只读单 | 早期有未知结果和中断，见明细 |
+| V06 | #328、#335、#342 · `dispatch_v2_schedule_existing_members_without_review_or_repeated_writes`、`v06_team_confirmation_checks_exact_identity_at_decision_and_apply` | 真实人事对话未全覆盖 |
+| V07 | #340 · `dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews` | 工作台连续问答未全覆盖 |
+| V08 | #325、#330、#331、#336 · `v08_read_only_assistants_bind_each_source_and_replay_without_a_second_turn` | 旧脚本归档不算通过 |
+| V09 | #343、#347、#348、#349 · [新旧工程](verification-m78-reaudit.zh-CN.md#v09-安装候选复验) | 新建快照最终复测超出观察时限 |
+| V10 | #349 · `v10_revoking_project_scope_fences_a_child_granted_writes_after_inspection` | 取消与放行 2.101 秒，误启动 0 |
+| V11 | #349 · `v11_conflicting_subtrees_queue_while_distinct_members_can_finish_out_of_order` | 交换慢成员 12.824 秒，未穷尽所有资源组合 |
+| V12 | #333 · `c05b2ea0` 17 次运行，3,703.845 秒，返工和重试各一次 | 1,024 条历史为副本 |
+| V13 | #346 · 有、无经理的技术会共 22.101 秒，用户决定 0 | 回环服务 |
+| V14 | #346 · `c05b2ea0` 8 轮、137 次参会尝试，2,004.711 秒 | 断开后回环报错另作短测 |
+| V15 | #350 · 16.259 秒，经理工具提交建议，一份产品待决 | 旧文本建议不能决定排期，首跑失败 |
+| V16 | #334、#347 · `v16_no_secretary_poll_between_board_events_for_72_hours` | 进程内受控时间 |
+| V17 | #344 · `v17_replay_after_transaction_faults_delivers_once_and_only_sends_verified_context` | 未对每个阶段强杀实际宿主 |
+| V18 | #344 · `v18_late_results_never_restore_accepted_cancelled_or_reworked_submissions` | 乱序与退役回归 |
+| V19 | #344 · `v19_distinct_first_revision_requests_and_terminal_failure_are_delivered_once`、`v19_device_grants_are_checked_again_before_acknowledgment_and_display` | 权限与通知按场景核对 |
+| V20 | #332 · `c05b2ea0` 同一运行 3,661.331 秒，三次恢复，提交一次 | 本机 HTTP 503 |
+| V21 | #327 · `c05b2ea0` 存活与静默实耗分别 307.494 和 301.573 秒 | 本机 HTTP 429 |
+| V22 | #344 · `v22_invalid_root_receipt_cannot_leave_a_completed_action`、回执未知及重启检查 | 2.431 秒，回环接收与数据库故障分开注入 |
+| V23 | #339 · `c05b2ea0` 实际退出再补读 4.796 秒，安装后退出 16 次 | 见明细中的离线时限 |
+| V24 | #339 · 安装后语言设置 22 次退出，和 V23 共 9.840 秒 | 临时用户目录 |
+| V25 | #318、#333 · [四档写入器](v25-writer-rehearsal.zh-CN.md)，本次另验 55 到 59 | 未穷尽旧库在途状态 |
+| V26 | #340、#342 · [108 项协议结果](../tests/e2e/v26_protocol.tsv) | 尚缺 22 组新版完整对话 |
+| V27 | #338、#345、#349 · 三宿主 18 项 24.982 秒，AGY 单列 | 一次经理身份查询被拒，全部常驻负例未覆盖 |
+| V28 | [独立试用记录单](independent-trial-m78.zh-CN.md) | 待未参与实现者试用，暂无用时和签收 |
