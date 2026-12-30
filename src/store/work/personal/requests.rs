@@ -1596,7 +1596,13 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
 // Each answer resumes in a fresh host. Reconstruct earlier clarifications
 // from the same turn, never from a previous chat or a read-permission body.
 pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value>> {
-    let Some(latest) = turn["decision_id"].as_str() else {
+    let staffing = turn["staffing_resume"].is_object();
+    let latest = if staffing {
+        &turn["resume_decision_id"]
+    } else {
+        &turn["decision_id"]
+    };
+    let Some(latest) = latest.as_str() else {
         return Ok(vec![]);
     };
     let mut stmt = db.prepare(
@@ -1610,6 +1616,8 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
         AND r.identity=?5 AND r.body->>'$.requester.identity'=?5 AND r.body->>'audience'='human:0'
         AND c.result->>'state'='answered' AND r.decision->>'decision'='answer'
         AND r.body->>'root_question_id' IS ?6
+        AND (?7 IS NULL OR (r.body->>'operation_id'=?7 AND c.tool=r.body->>'tool'
+            AND r.seq<(SELECT seq FROM chat_requests WHERE id=?3)))
         ORDER BY r.seq DESC",
     )?;
     let rows = stmt.query_map(
@@ -1619,7 +1627,12 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
             latest,
             now_ms(),
             field(&turn["to"], "identity")?,
-            turn["root_question_id"].as_str()
+            turn["root_question_id"].as_str(),
+            if staffing {
+                Some(field(turn, "operation_id")?)
+            } else {
+                None
+            }
         ],
         |r| {
             let value = stored_json(r.get(0)?)?;

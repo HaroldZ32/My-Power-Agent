@@ -450,3 +450,55 @@ fn staffing_resume_sent_without_a_card_is_never_relaunched() {
     assert_eq!(t["progress"]["stage"], "reconcile");
     assert_eq!(requests::items::unsent(&s.db).unwrap(), json!([]));
 }
+
+#[test]
+fn staffing_resume_reconstructs_picker_constraints_after_generic_answers() {
+    let (mut s, t, _) = setup();
+    let names: Vec<_> = (0..17).map(|_| mint_random_hex(8).unwrap()).collect();
+    let args = json!({"mode":"hire","count":17,"names":names,"standalone":true,"harness":"pi","choose_model":true});
+    let mut req = staffing(&t, &args);
+    req["platform"]["discovery"] = json!({"entries":[{"alias":"host login","harness":"pi","source_ref":null,
+        "response":{"scope":"complete","models":[{"selection":"fixture/one"},{"selection":"fixture/two"}]}}]});
+    let picker = s.secretary(&req).unwrap().value;
+    assert_eq!(picker["state"], "needs_input");
+    let selected = resume(&mut s, &t, &picker);
+    let option = &selected["continuation"]["selected_option"];
+    assert!(option["candidate_ref"].is_string());
+    let first = question(&selected);
+    let first_card = s.secretary(&first).unwrap().value;
+    let second_job = resume(&mut s, &selected, &first_card);
+    let second = question(&second_job);
+    let card = s.secretary(&second).unwrap().value;
+    let next = s
+        .secretary(
+            &json!({"action":"personal.decide","decision":"answer","id":card["request"],
+        "revision":card["revision"],"choices":[1]}),
+        )
+        .unwrap()
+        .value;
+    // Some stored clarification receipts predate carry-forward of the input.
+    s.db.execute(
+        "UPDATE chat_calls SET result=json_remove(result,'$.prior_input') WHERE id=?",
+        [card["call_id"].as_str()],
+    )
+    .unwrap();
+    let job = launch(&s.db, field(&next, "resume_id").unwrap()).unwrap();
+    let answer = &job["continuation"];
+    assert_eq!(answer["prior_input"], args);
+    assert_eq!(answer["selected_option"], *option);
+    assert_eq!(
+        answer["list_version"],
+        selected["continuation"]["list_version"]
+    );
+    assert_eq!(answer["question"], second["args"]["question"]);
+    assert_eq!(answer["choices"], second["args"]["choices"]);
+    let earlier: Vec<_> = job["earlier_answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["origin"] == "chat_question")
+        .collect();
+    assert_eq!(earlier.len(), 1);
+    assert_eq!(earlier[0]["question"], first["args"]["question"]);
+    assert_eq!(earlier[0]["choices"], first["args"]["choices"]);
+}

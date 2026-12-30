@@ -273,7 +273,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
     if t["request_id"] != id {
         return conflict("invalid_resume");
     }
-    let (parent,answer)=db.query_row(
+    let (parent,mut answer)=db.query_row(
         "SELECT p.body,c.result FROM personal_turns p
          JOIN chat_requests q ON q.turn=p.request_id AND q.identity=p.identity AND q.session=p.body->>'session'
          JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
@@ -310,7 +310,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
     // A subsequent read permit belongs to this execution, not the
     // original user turn. Preserve its payload until the next launch.
     if parent["model"]["origin"] == "secretary" && completion::binding(db, t)? {
-        t["staffing_resume"] = staffing::scope(db, t, &answer)?;
+        t["staffing_resume"] = staffing::scope(db, t, &mut answer)?;
         if t["decision_id"] != t["resume_decision_id"] {
             t["staffing_answer"] = answer.clone();
         }
