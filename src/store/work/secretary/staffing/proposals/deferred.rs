@@ -182,6 +182,13 @@ mod tests {
         // Recreate the v0.7 writer-54 schema in this disposable database.
         store
             .db
+            .execute_batch(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/remove-writer-60.sql"
+            )))
+            .unwrap();
+        store
+            .db
             .execute("DROP TABLE dispatch_call_items", [])
             .unwrap();
         for table in database::dispatch::TABLES.iter().rev() {

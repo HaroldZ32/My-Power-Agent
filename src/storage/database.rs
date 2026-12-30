@@ -101,7 +101,9 @@ pub(crate) const REPLY_SCOPE_SCHEMA: &str = "CREATE TABLE direct_reply_scopes(
 // already contains a different interpretation of legacy admission.
 pub(crate) const EXPERIMENTAL_WRITER: i64 = 58;
 pub(crate) const AUTONOMY_WRITER: i64 = 59;
-pub(crate) const MAILBOX_WRITER: i64 = AUTONOMY_WRITER;
+pub(crate) mod staffing;
+pub(crate) const STAFFING_SEATS_WRITER: i64 = 60;
+pub(crate) const MAILBOX_WRITER: i64 = STAFFING_SEATS_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -381,6 +383,7 @@ impl Database {
             // Validate those schemas first so missing dependencies report
             // an unsupported mailbox format, not a raw SQLite lookup error.
             dispatch::verify(db, min_writer)?;
+            staffing::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.
             if has_table(db, "secretary_deferred_drafts")? && (
                 min_writer < PROPOSAL_WRITER

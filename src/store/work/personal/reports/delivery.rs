@@ -51,15 +51,16 @@ fn publish(db: &Connection, e: &Event, models_enabled: bool) -> Result<()> {
     }
     let key = format!("report-{}", mint_random_hex(16)?);
     db.execute(
-        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
-             VALUES(?1,?2,?3,?4,?5,?6,?6)",
+        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms,queue_seq)
+             VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",
         params![
             identity,
             key,
             sha256_hex(&json!(["order_result", e.seq]).to_string()),
             status,
             body.to_string(),
-            now
+            now,
+            next_queue_seq(db)?
         ],
     )?;
     if db.execute(

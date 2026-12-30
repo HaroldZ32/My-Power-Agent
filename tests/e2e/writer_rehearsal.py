@@ -282,7 +282,7 @@ def rehearse(version, old, candidate, experiment, fresh):
         if version == 57:
             interrupt_57(lab, binary, boards)
         updated = lab.storage(binary, "storage-migrate")
-        assert writer(lab.mailbox) == 59
+        assert writer(lab.mailbox) == 60
         inventory(updated, boards, orders, grant)
         verify_records(lab.mailbox, boards)
         same_schema(lab.mailbox, fresh)
@@ -323,17 +323,17 @@ def rehearse(version, old, candidate, experiment, fresh):
                     (orders["limited"], 3)
                 ]
         restore(lab, old, bundle, checksum, lab.home / "rollback", version, boards)
-        path = restore(lab, candidate, bundle, checksum, lab.home / "forward", 59, boards)
+        path = restore(lab, candidate, bundle, checksum, lab.home / "forward", 60, boards)
         same_schema(path, fresh)
         print(json.dumps(dict(writer=version, orders=sum(len(v["orders"]) for v in boards.values()),
-                              projects=len(boards), legacy_grant=bool(grant), upgrade=59,
-                              historical_runs=0, interrupted=(version == 57), rollback=version, isolated_restore=59)), flush=True)
+                              projects=len(boards), legacy_grant=bool(grant), upgrade=60,
+                              historical_runs=0, interrupted=(version == 57), rollback=version, isolated_restore=60)), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--writer", nargs=2, action="append", metavar=("VERSION", "BIN_DIR"), required=True)
-    parser.add_argument("--candidate", type=Path, required=True, help="Writer 59 binary directory")
+    parser.add_argument("--candidate", type=Path, required=True, help="Writer 60 binary directory")
     parser.add_argument("--experimental", type=Path, required=True, help="Writer 58 agent-channel binary")
     args = parser.parse_args()
     if not __debug__:
@@ -353,7 +353,7 @@ def main():
         lab = Rehearsal(Path(tmp))
         with lab.daemon(candidate / "agent-channel"):
             lab.api("secretary", action="status")
-        assert writer(lab.mailbox) == 59
+        assert writer(lab.mailbox) == 60
         fresh = schema(lab.mailbox)
     with tempfile.TemporaryDirectory(prefix="v25-") as tmp:
         lab = Rehearsal(Path(tmp))
@@ -361,7 +361,7 @@ def main():
             lab.api("secretary", action="status")
         assert writer(lab.mailbox) == 58
         refused(lab, candidate / "agent-channel")
-        print('{"writer":58,"rejected_by":59}', flush=True)
+        print('{"writer":58,"rejected_by":60}', flush=True)
     for version, bins in sorted(old.items()):
         rehearse(version, bins, candidate, experiment, fresh)
 

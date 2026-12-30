@@ -1,6 +1,7 @@
 //! An item card belongs to the original human turn. A continuation is a
 //! queue entry for one decided leaf, never another authenticated instruction.
 use super::*;
+use crate::secretary::staffing_protocol::{Runner, TriggerKind};
 
 pub(super) fn parent(turn: &Value) -> Result<&str> {
     field(
@@ -128,7 +129,8 @@ pub(super) fn enqueue(
     let id = field(request, "id")?;
     let now = now_ms();
     let resume_id = mint_random_hex(16)?;
-    let body = json!({"resume_id":resume_id,"resume_decision_id":id,"decision_id":id,"parent_turn":key,
+    let body = json!({"runner":Runner::Host,"trigger_kind":TriggerKind::Leaf,
+        "resume_id":resume_id,"resume_decision_id":id,"decision_id":id,"parent_turn":key,
         "root_question_id":request["root_question_id"],"operation_id":request["operation_id"],
         "dispatch_protocol":2,"reply_protocol":1,"round":request["revision"],
         "to":turn["to"],"session":turn["session"],"progress":progress::initial(now)});
@@ -210,15 +212,16 @@ pub(super) fn enqueue(
         return conflict("stale_chat_decision");
     }
     db.execute(
-        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
-        VALUES(?,?,?,'queued',?,?,?)",
+        "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms,queue_seq)
+        VALUES(?,?,?,'queued',?,?,?,?)",
         params![
             field(&turn["to"], "identity")?,
             resume_id,
             sha256_hex(&json!([key, id]).to_string()),
             body.to_string(),
             now,
-            now
+            now,
+            next_queue_seq(db)?
         ],
     )?;
     matters::sync_decision(db, request, field(decision, "decision")?, reply)?;
@@ -335,7 +338,7 @@ pub(in crate::store::work::personal) fn recover(db: &Connection, arm: bool) -> R
 }
 
 pub(in crate::store::work::personal) fn unsent(db: &Connection) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY seq")?;
+    let mut stmt=db.prepare("SELECT request_id FROM personal_turns WHERE status='queued' AND body->>'resume_id'=request_id AND body->>'$.progress.wake'='unsent' ORDER BY queue_seq")?;
     let keys = stmt
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

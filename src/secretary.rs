@@ -12,6 +12,7 @@ mod project;
 mod routing;
 mod service;
 mod staffing;
+pub mod staffing_protocol;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
 use crate::orchestrator::{git::import::Source, HarnessKind};
 use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};

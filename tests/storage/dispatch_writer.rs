@@ -422,3 +422,139 @@ fn v25_mapping_is_unique_per_root_and_verified_beyond_foreign_keys() {
         }
     }
 }
+
+#[test]
+fn writer_60_migration_is_atomic_and_does_not_reassign_a_rescheduled_turn() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 59);
+    db.execute_batch("INSERT INTO personal_turns(seq,identity,request_id,digest,status,body,created_ms,updated_ms)
+        VALUES(10,'a','t','d','queued','{}',1,1),(11,'a','u','d','queued','{}',1,1),(12,'a','v','d','queued','{}',1,1);
+        CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=60
+        BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert_eq!(f.report("storage-check")["databases"][0]["min_writer"], 59);
+    assert_eq!(before, f.snapshot());
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        59
+    );
+    assert!(db.prepare("SELECT queue_seq FROM personal_turns").is_err());
+    assert!(db.prepare("SELECT * FROM personal_queue_clock").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    assert_eq!(
+        f.report("storage-migrate")["databases"][0]["min_writer"],
+        60
+    );
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT last_seq FROM personal_queue_clock", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        12
+    );
+    db.execute_batch(
+        "BEGIN; UPDATE personal_queue_clock SET last_seq=13;
+        UPDATE personal_turns SET queue_seq=13 WHERE request_id='t'; COMMIT;",
+    )
+    .unwrap();
+    for (sql,index) in [
+        ("SELECT request_id FROM personal_turns WHERE identity='a' AND status='queued' ORDER BY queue_seq LIMIT 1","personal_queue"),
+        ("SELECT host_ref FROM personal_host_slots WHERE phase='stopping' AND next_check_ms<2","personal_host_checks"),
+        ("SELECT id FROM chat_requests WHERE identity='a' AND session='s' AND turn='t' AND body->>'operation_id'='op' AND kind='plan'","chat_staffing_plan_history")
+    ] {
+        let plan:String=db.query_row(&format!("EXPLAIN QUERY PLAN {sql}"),[],|r|r.get(3)).unwrap();
+        assert!(plan.contains(index),"{plan}");
+    }
+    drop(db);
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT group_concat(seq,',' ORDER BY queue_seq) FROM personal_turns",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "11,12,10"
+    );
+}
+
+#[test]
+fn writer_60_refuses_partial_migration_and_invalid_queue_or_card() {
+    for change in [
+        "UPDATE mpa_format SET min_writer=59",
+        "DROP TABLE personal_host_slots",
+        "DROP INDEX personal_queue; CREATE INDEX personal_queue ON personal_turns(identity,queue_seq) WHERE status='queued'",
+        "DROP INDEX personal_queue; CREATE UNIQUE INDEX personal_queue ON personal_turns(identity,seq) WHERE status='queued'",
+        "DROP INDEX personal_queue; CREATE UNIQUE INDEX personal_queue ON personal_turns(identity,queue_seq) WHERE status='generating'",
+        "DELETE FROM personal_queue_clock",
+        "UPDATE personal_turns SET status='queued' WHERE request_id='t'",
+        "UPDATE personal_turns SET queue_seq=5 WHERE request_id='t'",
+        "UPDATE chat_requests SET body=json_set(body,'$.format','staffing.seats.v1','$.draft_ref','unknown') WHERE id='root'",
+    ] {
+        let f=mapped();
+        Connection::open(&f.mailbox).unwrap().execute_batch(change).unwrap();
+        let before=f.snapshot();
+        for mode in ["storage-check","storage-migrate"] {
+            assert!(!f.run(mode).status.success(),"{change}: {mode}");
+        }
+        assert_eq!(before,f.snapshot(),"{change}");
+    }
+}
+
+#[test]
+fn writer_60_checks_draft_card_and_control_ownership_beyond_foreign_keys() {
+    let f = mapped();
+    let open = || Connection::open(&f.mailbox).unwrap();
+    open().execute_batch(r#"
+        INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms)
+          VALUES('team','ss','t','chat_staffing','k','{}','{}',3);
+        INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+          VALUES('card','a','ss','t','team','plan',1,'k','obsolete',3,5,
+            '{"operation_id":"team-op","root_question_id":"card","audience":"human:0","format":"staffing.seats.v1","draft_ref":"d","draft_revision":1}');
+        INSERT INTO dispatch_call_items VALUES('s',2,'chat_staffing:hire',1,'team-op','team',NULL,'card');
+        INSERT INTO staffing_drafts(draft_ref,draft_revision,source_id,op_kind,item,identity,session,audience,
+          parent_turn,instance,operation_id,root_question_id,format,phase,seats,selections,patch_digest,created_ms)
+          VALUES('d',1,'s','chat_staffing:hire',1,'a','ss','human:0','t','app-instance','team-op','card',
+          'staffing.seats.v1','obsolete','[]','{}','hash',3);
+        INSERT INTO personal_control_receipts(identity,request_id,control_id,session,audience,digest,action_kind,
+          activity_ref,version,parent_turn,draft_ref,draft_revision,card_ref,result,created_ms)
+          VALUES('a','request','control','ss','human:0','digest','repreview','activity',1,'t','d',1,'card','{}',5);
+    "#).unwrap();
+    f.report("storage-check");
+    for (change, undo) in [
+        (
+            "UPDATE staffing_drafts SET session='other'",
+            "UPDATE staffing_drafts SET session='ss'",
+        ),
+        (
+            "UPDATE staffing_drafts SET operation_id='op1'",
+            "UPDATE staffing_drafts SET operation_id='team-op'",
+        ),
+        (
+            "UPDATE personal_control_receipts SET card_ref='root'",
+            "UPDATE personal_control_receipts SET card_ref='card'",
+        ),
+        (
+            "UPDATE personal_control_receipts SET resume_id='u'",
+            "UPDATE personal_control_receipts SET resume_id=NULL",
+        ),
+        (
+            "UPDATE chat_requests SET body=json_set(body,'$.draft_revision',2) WHERE id='card'",
+            "UPDATE chat_requests SET body=json_set(body,'$.draft_revision',1) WHERE id='card'",
+        ),
+    ] {
+        open().execute_batch(change).unwrap();
+        assert!(!f.run("storage-check").status.success(), "{change}");
+        open().execute_batch(undo).unwrap();
+    }
+    f.report("storage-check");
+}

@@ -31,6 +31,7 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v56", "dispatch_actions"),
         ("migration_counts_v57", "direct_reply_scopes"),
         ("migration_counts_v59", "dispatch_call_items"),
+        ("migration_counts_v60", "staffing_drafts"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -422,5 +423,29 @@ fn v25_restore_hashes_original_receipts_across_backfill_and_registered_conversio
             .unwrap()
             .exists([])
             .unwrap());
+    }
+}
+
+#[test]
+fn writer_60_restore_preserves_clock_reordering_and_legacy_history() {
+    for version in [59, 60] {
+        let f = Fixture::new();
+        f.report("storage-migrate");
+        let db = Connection::open(&f.mailbox).unwrap();
+        db.execute_batch("INSERT INTO personal_turns(seq,identity,request_id,digest,status,body,created_ms,updated_ms,queue_seq)
+          VALUES(10,'a','t','d','queued','{}',1,1,13),(11,'a','u','d','queued','{}',1,1,11);
+          UPDATE personal_queue_clock SET last_seq=13;").unwrap();
+        if version == 59 {
+            previous_writer(&db, 59);
+        }
+        drop(db);
+        let saved = save(&f, &f.root.join("bundle"));
+        let dest = f.root.join("other");
+        let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+        assert_eq!(report["audit"]["counts"]["personal_queue_clock"], 1);
+        let copy = target(&dest);
+        let db = Connection::open(&copy.mailbox).unwrap();
+        let actual:(i64,i64)=db.query_row("SELECT queue_seq,last_seq FROM personal_turns,personal_queue_clock WHERE seq=10 AND request_id='t'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(actual, if version == 59 { (10, 11) } else { (13, 13) });
     }
 }

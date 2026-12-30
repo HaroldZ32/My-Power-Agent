@@ -1,4 +1,4 @@
-"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to writer 59."""
+"""M62 V11 (F1/F2): Upgrade and isolated backup/restore from real v0.6.0 (writer 53) to writer 60."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -240,20 +240,20 @@ def exercise(lab, old, stack):
     lab.roots(primary)
     doctor(lab, "--resume", ctx["pause"]["id"])
     lab.select(BINS)
-    # Idempotent upgrade 53 -> 59.
+    # Idempotent upgrade 53 -> 60.
     r1 = lab.cli("agent-channel", "storage-migrate")
     r2 = lab.cli("agent-channel", "storage-migrate")
     assert r1["writable"] and r1["counts"] == r2["counts"]
     assert r1["counts"]["chat_open_matters"] == 0
     box = primary / "state/mailbox.sqlite3"
-    assert writer(box) == 59
-    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 59!
+    assert writer(box) == 60
+    # Old v0.6.0 binary MUST be rejected as writer after upgrade to 60!
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
     verify_upgraded(lab, old, ctx, stack)
     # Restore the pre-upgrade v0.6.0 backup with the current binary.
-    restore_isolated(lab, BINS, ctx, "dispatch-from-v060", 59)
+    restore_isolated(lab, BINS, ctx, "dispatch-from-v060", 60)
 
 
 if __name__ == "__main__":
