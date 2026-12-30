@@ -63,4 +63,33 @@ fn personal_control_resume_draft_goes_to_tail_and_keeps_progress_and_identity() 
     assert_eq!(queue[1]["parent_turn"], "b");
     assert_eq!(queue[2]["activity_ref"], draft["activity_ref"]);
     assert!(!ready(&s.db, key).unwrap());
+
+    // This resume still has starts=1 and no dispatch. Both recovery
+    // modes must retain its explicit rearm and position behind a and b.
+    requests::items::recover(&s.db, false).unwrap();
+    assert_eq!(requests::items::unsent(&s.db).unwrap()[0]["request_id"], id);
+    requests::items::recover(&s.db, true).unwrap();
+    let tasks = recovery::tick(&s.db, now_ms()).unwrap();
+    assert_eq!(tasks["jobs"][0]["turn"]["request_id"], id);
+    assert!(!ready(&s.db, key).unwrap());
+    for other in ["a", "b"] {
+        let launched = launch(&s.db, other).unwrap();
+        finish(&s.db,&json!({"request_id":other,"attempt":launched["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
+    }
+    let rerun = launch(&s.db, key).unwrap();
+    assert_eq!(rerun["starts"], 2);
+    assert!(receipt(&s.db, key).unwrap()["resume_rearmed"].is_null());
+    let response = mint_random_hex(16).unwrap();
+    finish(
+        &s.db,
+        &json!({"action":"personal.finish","request_id":key,"attempt":2,"answer":response}),
+    )
+    .unwrap();
+    let after = receipt(&s.db, field(&t, "request_id").unwrap()).unwrap();
+    let followups = after["followups"].as_array().unwrap();
+    assert_eq!(followups.len(), 1);
+    assert_eq!(followups[0]["request"], q["id"]);
+    assert_eq!(followups[0]["answer"], response);
+    assert!(followups[0]["reason"].is_null());
+    assert!(receipt(&s.db, key).unwrap()["prior_attempts"][0]["reason"].is_string());
 }
