@@ -3,6 +3,11 @@
 use super::*;
 
 pub(super) fn sources(call: &Call<'_>) -> Result<Vec<String>> {
+    if call.turn["dispatch_protocol"] == 2 {
+        // The resume/approval path already resolved this operation's edit.
+        // Sibling cards can share the parent turn and tool.
+        return selected_sources(call.turn);
+    }
     // The newest decision can be a rename, a choice, or a fresh review
     // after source drift. Look back through this turn's own request IDs
     // (at most eight) for the last user edit that supplied local paths.
