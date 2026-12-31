@@ -256,7 +256,8 @@ fn later_read(s: &Store) {
           SELECT 'newer',body->>'session',request_id,'chat_lookup','','{}','{}',? FROM personal_turns WHERE request_id='mq-parent'",
           [now_ms()]).unwrap();
     s.db.execute(
-        "UPDATE personal_turns SET body=json_insert(body,'$.review_sources[#]',
+        "UPDATE personal_turns SET body=json_insert(json_set(body,'$.review_required',json('true'),
+        '$.review_sources',json(coalesce(body->'review_sources','[]'))),'$.review_sources[#]',
         json_object('call_id','newer','audience',identity)) WHERE request_id='mq-parent'",
         [],
     )
@@ -1029,7 +1030,7 @@ fn secretary_direct_rejects_route_flag_unbound_source_and_external_material_befo
 
 #[test]
 fn secretary_direct_rechecks_the_approved_effect_before_resuming_dependencies() {
-    for changed in [true, false] {
+    for mode in ["expired_format", "unchanged", "read_before", "read_after"] {
         let (mut s, mut req) = prepare(false);
         let uid = req["args"]["project_ref"].clone();
         let item = |n: i64| {
@@ -1040,13 +1041,40 @@ fn secretary_direct_rechecks_the_approved_effect_before_resuming_dependencies() 
         second["after"] = json!([{"item":1,"receipt":"approved"}]);
         req["args"] = json!({"action":"create","items":[item(1),second]});
         let first = s.secretary(&req).unwrap().value;
+        if mode == "read_before" {
+            later_read(&s);
+        }
         let delayed = dispatch_v2::approve_dispatch(&mut s, &first["items"][1]);
         assert_eq!(delayed["state"], "blocked");
-        if changed {
+        if mode == "read_after" {
+            later_read(&s);
+        }
+        if mode == "expired_format" {
             s.db.execute("UPDATE chat_requests SET decision=json_remove(decision,'$.presented_format') WHERE state='done'",[]).unwrap();
         }
         dispatch_v2::approve_dispatch(&mut s, &first["items"][0]);
         s.work_control(WorkCommand::Recover).unwrap();
-        assert_eq!(orders(&s), if changed { 1 } else { 2 });
+        assert_eq!(
+            orders(&s),
+            if mode == "expired_format" { 1 } else { 2 },
+            "{mode}"
+        );
     }
+}
+
+#[test]
+fn secretary_direct_stale_disclosure_is_not_a_later_sibling_read() {
+    let (mut s, mut req) = prepare(false);
+    req["args"]["route"] = json!("leader");
+    req["args"]["override_manager"] = json!(true);
+    req["args"]["override_source"] = req["request_id"].clone();
+    let card = s.secretary(&req).unwrap().value;
+    let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    assert_eq!(card["state"], "needs_review");
+    later_read(&s);
+    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.review_sources[0].call_id',?) WHERE request_id='mq-parent'",[field(&q,"call_id").unwrap()]).unwrap();
+    let approval = json!({"action":"personal.decide","decision":"approve","id":q["id"],"revision":q["revision"],
+        "review_id":q["review_id"],"presented_format":q["effect"]["direct_format"]});
+    assert_eq!(s.secretary(&approval).unwrap_err().code(), "stale_review");
+    assert_eq!(orders(&s), 0);
 }

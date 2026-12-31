@@ -1091,14 +1091,23 @@ pub(in crate::store::work::personal) fn check_sources(
 fn approved_constraints(tx: &Transaction<'_>, parent: &Value, q: &Value) -> Result<Value> {
     let op = field(q, "operation_id")?;
     let spec: Create = decode(q["limits"]["create"].to_string())?;
-    let mut limits = constraints(tx, parent, &spec)?;
-    check_sources(
-        tx,
-        parent,
-        field(q, "call_id")?,
-        &q["limits"]["review_sources"],
-    )?;
-    limits["review_sources"] = q["limits"]["review_sources"].clone();
+    let saved = &q["limits"]["review_sources"];
+    check_sources(tx, parent, field(q, "call_id")?, saved)?;
+    // Validate the original proposal, not a later sibling read. Only
+    // authenticated entries strictly after this call may be set aside.
+    // Keep a bare review flag without such evidence fail-closed.
+    let mut frozen = parent.clone();
+    if spec.override_manager == Some(true)
+        && parent["review_sources"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        && (saved.is_null() || saved.as_array().is_some_and(Vec::is_empty))
+    {
+        frozen["review_required"] = json!(false);
+        frozen["review_sources"] = saved.clone();
+    }
+    let mut limits = constraints(tx, &frozen, &spec)?;
+    limits["review_sources"] = saved.clone();
     if limits["bypassed_manager"].is_string()
         && (q["effect"]["bypassed_manager"] != limits["bypassed_manager"]
             || q["effect"]["manager_epoch"] != limits["manager_epoch"]
