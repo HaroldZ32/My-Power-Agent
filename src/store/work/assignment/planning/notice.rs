@@ -112,6 +112,9 @@ pub(in crate::store::work::assignment) fn project(
     if receipt["questions"].is_array() && (f.question || f.question_closed) {
         entry["assigned_to"] = receipt["manager"].clone();
         entry["handoff"] = receipt;
+        // Keep the original attempt immutable. The projected reason follows
+        // the same live evidence as the conversation and the assignment.
+        entry["handoff"]["gap"] = entry["blocked"].clone();
     } else if receipt["accepted"] == true && !receipt["questions"].is_array() && route.is_some() {
         entry["state"] = json!("accepted_by_manager");
         entry["assigned_to"] = receipt["manager"].clone();

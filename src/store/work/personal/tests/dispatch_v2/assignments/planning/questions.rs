@@ -52,6 +52,16 @@ fn blocked(s: &mut Store, id: &Value, reason: &str) {
     drain(s);
     let v = detail(s, id);
     assert_eq!(v["blocked"], reason, "{v}");
+    if matches!(reason, "clarification_closed" | "unanswered") {
+        assert_eq!(v["handoff"]["gap"], reason, "{v}");
+        let saved:String=s.db.query_row("SELECT receipt->>'gap' FROM assignment_attempts WHERE assignment_id=? AND generation=1",[id.as_str().unwrap()],|r|r.get(0)).unwrap();
+        assert_eq!(saved, "unanswered");
+        let rows = list(&s.db, &json!({})).unwrap();
+        assert_eq!(
+            rows["items"][0]["assignment_handoffs"][0]["gap"], reason,
+            "{rows}"
+        );
+    }
     assert!(call(s, "claim", &Value::Null).unwrap().is_null());
     no_work(s);
 }

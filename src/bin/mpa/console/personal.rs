@@ -305,6 +305,43 @@ impl Thread {
     }
 }
 
+fn decision_notice(reply: &Value) -> &'static str {
+    match text(&reply["state"]) {
+        "answered"
+            if reply["assignment_ref"].is_string() && reply["proposal_revision"].is_i64() =>
+        {
+            tr(
+                "Reply recorded for manager · no approval",
+                "已记录给总经理的答复 · 未授权",
+            )
+        }
+        "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
+        "denied" => tr("Declined · no action", "已拒绝 · 未执行"),
+        "done" if reply["next_review"].is_string() => tr(
+            "Target verified · review publication",
+            "已核实目标 · 请核对发布",
+        ),
+        "done" if reply["result"]["kind"] == "delivery" => tr(
+            "Delivery receipt saved · check status",
+            "交付回执已保存 · 请核对状态",
+        ),
+        "done" => tr("Completed · receipt saved", "已办妥 · 回执已保存"),
+        "obsolete" if reply["result"]["kind"] == "order" => tr(
+            "Orders changed · 0 cancelled · verify again",
+            "工单已变化 · 0 张取消，请重新核实",
+        ),
+        "obsolete" => tr(
+            "Project changed · nothing sent · verify again",
+            "项目已变化 · 未投递，请重新核实",
+        ),
+        "replaced" => tr("Review changed details", "前提已变 · 请核对新版"),
+        "executing" => tr("Paused · Ctrl+O for steps", "办理暂停 · Ctrl+O 查看步骤"),
+        "cancelled" => tr("Cancelled", "已取消"),
+        "expired" => tr("Expired", "已过期"),
+        _ => tr("Recorded · resuming", "已登记 · 正在续办"),
+    }
+}
+
 impl App {
     pub(super) fn personal_home(&self) -> bool {
         self.tab == Tab::Conversation
@@ -689,33 +726,7 @@ impl App {
                     self.notice = tr("Page updated", "已切换候选页").into();
                     return Ok(());
                 }
-                self.notice = match text(&reply["state"]) {
-                    "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
-                    "denied" => tr("Declined · no action", "已拒绝 · 未执行"),
-                    "done" if reply["next_review"].is_string() => tr(
-                        "Target verified · review publication",
-                        "已核实目标 · 请核对发布",
-                    ),
-                    "done" if reply["result"]["kind"] == "delivery" => tr(
-                        "Delivery receipt saved · check status",
-                        "交付回执已保存 · 请核对状态",
-                    ),
-                    "done" => tr("Completed · receipt saved", "已办妥 · 回执已保存"),
-                    "obsolete" if reply["result"]["kind"] == "order" => tr(
-                        "Orders changed · 0 cancelled · verify again",
-                        "工单已变化 · 0 张取消，请重新核实",
-                    ),
-                    "obsolete" => tr(
-                        "Project changed · nothing sent · verify again",
-                        "项目已变化 · 未投递，请重新核实",
-                    ),
-                    "replaced" => tr("Review changed details", "前提已变 · 请核对新版"),
-                    "executing" => tr("Paused · Ctrl+O for steps", "办理暂停 · Ctrl+O 查看步骤"),
-                    "cancelled" => tr("Cancelled", "已取消"),
-                    "expired" => tr("Expired", "已过期"),
-                    _ => tr("Recorded · resuming", "已登记 · 正在续办"),
-                }
-                .into();
+                self.notice = decision_notice(&reply).into();
             }
             Operation::Revoke => {
                 if !self.personal.session.is_string() {
@@ -1040,4 +1051,20 @@ mod progress_tests {
         );
         assert!(!thread.ticking() && thread.active().is_none());
     }
+}
+
+#[test]
+fn assignment_questions_reply_does_not_claim_a_resumption() {
+    let reply = json!({"state":"answered","assignment_ref":"q","proposal_revision":4});
+    assert_eq!(
+        decision_notice(&reply),
+        tr(
+            "Reply recorded for manager · no approval",
+            "已记录给总经理的答复 · 未授权"
+        )
+    );
+    assert_eq!(
+        decision_notice(&json!({"state":"answered"})),
+        tr("Recorded · resuming", "已登记 · 正在续办")
+    );
 }
