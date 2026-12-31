@@ -743,3 +743,79 @@ fn v26_authenticated_protocol() {
         assert_eq!(got, &want);
     }
 }
+
+#[test]
+fn v26_directory_reference_survives_pause_without_a_duplicate_question() {
+    let (mut s, t) = setup("chat_project.resume");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let progress = call(&t, "chat_lookup", json!({"view":"progress","project":uid}));
+    assert_eq!(
+        s.secretary(&progress).unwrap().value["reason"],
+        "no_visible_match"
+    );
+    let directory = s
+        .secretary(&call(&t, "chat_lookup", json!({"view":"projects"})))
+        .unwrap()
+        .value;
+    assert!(directory["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["project_ref"] == uid && item["status"] == "paused"));
+    let view = s.secretary(&progress).unwrap().value;
+    assert_eq!(view["state"], "verified", "{view}");
+    assert_eq!(view["source"]["project"], "delta");
+    assert_eq!(view["source"]["instance"], uid);
+    let plan = s
+        .secretary(&call(
+            &t,
+            "chat_project",
+            json!({"action":"resume","project":uid}),
+        ))
+        .unwrap()
+        .value;
+    assert_eq!(plan["state"], "needs_review", "{plan}");
+    let card = requests::get(&s.db, field(&plan, "request").unwrap()).unwrap();
+    assert_eq!(card["effect"]["target"]["project"], "delta");
+    assert_eq!(card["effect"]["target"]["instance"], uid);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT count(*) FROM chat_requests WHERE kind='question'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let job = approve(&mut s, &plan).unwrap()["project_job"].clone();
+    assert_eq!(job["expected_instance"], uid);
+    assert_eq!(job["project"], "delta");
+    assert_eq!(job["before_status"], "paused");
+    assert_eq!(job["after_status"], "active");
+    assert_eq!(job["action"], "resume");
+}
+
+#[test]
+fn v26_directory_reference_never_aliases_a_different_live_name() {
+    let (mut s, t) = setup("chat_project.resume");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    s.secretary(&call(&t, "chat_lookup", json!({"view":"projects"})))
+        .unwrap();
+    s.execute_control(ControlCommand::CreateProject {
+        name: uid.clone(),
+        location: "/unused/collision".into(),
+        hub_git_path: "/unused/collision".into(),
+    })
+    .unwrap();
+    let req = call(&t, "chat_project", json!({"action":"resume","project":uid}));
+    let e = s
+        .secretary(&req)
+        .expect_err("ambiguous project must be rejected");
+    assert_eq!(e.code(), "ambiguous_project_reference");
+    assert_eq!(
+        s.db.query_row("SELECT count(*) FROM chat_requests", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
