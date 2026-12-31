@@ -318,3 +318,38 @@ async fn leader_refresh_only_follows_own_issued_term_and_parks_old_draft() {
         assert_eq!(app.composer.draft.local_sources, ["private"]);
     }
 }
+
+#[tokio::test]
+async fn leader_refresh_after_claim_needs_the_same_appointment_and_session() {
+    let old = json!({"role":"leader","id":"7","identity":"p","project":"d","instance":"i","term":"before"});
+    let turn = json!({"seq":4,"request_id":"own","to":old,"dispatch_role":"leader","status":"done",
+        "leader_appointment":"seat","session":"s","issued_term":"issued"});
+    let mut page = json!({"ok":true,"peer":{"address":old},"items":[turn],"leader_appointment":"seat",
+        "session":"s","view_epoch":"daemon","snapshot_seq":2});
+    page["peer"]["address"]["term"] = json!("claimed");
+    let mut thread = Thread {
+        peer: json!({"address":old}),
+        receipt_lookup: Some("own".into()),
+        ..Default::default()
+    };
+    thread.check_refresh(&page).unwrap();
+    thread.set_page(&page, false);
+    assert_eq!(thread.issuance_key().as_deref(), Some("own"));
+    page["peer"]["address"]["term"] = json!("waiting");
+    thread.check_refresh(&page).unwrap();
+    for ptr in [
+        "/leader_appointment",
+        "/session",
+        "/items/0/status",
+        "/items/0/dispatch_role",
+        "/items/0/request_id",
+        "/peer/address/identity",
+        "/peer/address/id",
+        "/peer/address/instance",
+        "/items/0/to/project",
+    ] {
+        let mut wrong = page.clone();
+        *wrong.pointer_mut(ptr).unwrap() = json!("other");
+        assert!(thread.check_refresh(&wrong).is_err(), "{ptr}");
+    }
+}

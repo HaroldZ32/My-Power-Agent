@@ -136,8 +136,8 @@ impl Thread {
         Ok(())
     }
 
-    // A leader issuing a root advances the board term in the same transaction.
-    // Only the receipt for a known turn can name that exact next address.
+    // Remember only a known request across invalidation. It is not a grant
+    // to send to a new address or move drafts between board versions.
     fn issuance_key(&self) -> Option<String> {
         let to = &self.peer["address"];
         if to["role"] != "leader" {
@@ -150,6 +150,29 @@ impl Thread {
             .and_then(|t| t["request_id"].as_str())
             .or(self.receipt_lookup.as_deref())
             .map(str::to_owned)
+    }
+
+    fn same_leader(to: &Value, candidate: &Value) -> bool {
+        if to["role"] != "leader" || text(&candidate["term"]).is_empty() {
+            return false;
+        }
+        let mut next = to.clone();
+        next["term"] = candidate["term"].clone();
+        next == *candidate
+    }
+
+    // An order may already have been claimed by the time its receipt is
+    // displayed. Only the independently authorized live page can establish
+    // continuity beyond the exact board term recorded by the issuing turn.
+    fn live_issuance(page: &Value, item: &Value) -> bool {
+        item["status"] == "done"
+            && item["dispatch_role"] == "leader"
+            && !text(&item["issued_term"]).is_empty()
+            && !text(&page["leader_appointment"]).is_empty()
+            && page["leader_appointment"] == item["leader_appointment"]
+            && !text(&page["session"]).is_empty()
+            && page["session"] == item["session"]
+            && Self::same_leader(&item["to"], &page["peer"]["address"])
     }
 
     fn issued_address(to: &Value, key: &str, item: &Value) -> Option<Value> {
@@ -168,9 +191,9 @@ impl Thread {
 
     async fn latest_page(client: &AdminClient, to: &Value, key: Option<&str>) -> Result<Value> {
         let req = json!({"action":"personal.list","to":to});
-        let Some(key) = key else {
+        if key.is_none() {
             return client.secretary(req).await;
-        };
+        }
         let (status, reply) = client.personal_response(&req).await?;
         if status == 200 {
             return Ok(reply);
@@ -178,10 +201,16 @@ impl Thread {
         if status != 409 || reply["error"] != "contact_changed" {
             return Err(format!("HTTP {status}: {}", text(&reply["error"])));
         }
-        let item = client
-            .secretary(json!({"action":"personal.receipt","request_id":key}))
+        // The first directory page contains every project leader. Reopen
+        // by exact live address, then check the issuing turn before display.
+        let directory = client
+            .secretary(json!({"action":"personal.contacts"}))
             .await?;
-        let next = Self::issued_address(to, key, &item).ok_or("personal_recipient_changed")?;
+        let next = items(&directory["contacts"])
+            .iter()
+            .map(|c| &c["address"])
+            .find(|candidate| Self::same_leader(to, candidate))
+            .ok_or("personal_recipient_changed")?;
         client
             .secretary(json!({"action":"personal.list","to":next}))
             .await
@@ -191,6 +220,14 @@ impl Thread {
         let to = &self.peer["address"];
         if page["peer"]["address"] != *to {
             if let Some(key) = self.issuance_key() {
+                let address = &page["peer"]["address"];
+                if Self::same_leader(to, address)
+                    && items(&page["items"])
+                        .iter()
+                        .any(|item| item["request_id"] == key && Self::live_issuance(page, item))
+                {
+                    return Self::check_page(page, address);
+                }
                 if let Some(next) = items(&page["items"])
                     .iter()
                     .find_map(|item| Self::issued_address(to, &key, item))
@@ -334,7 +371,12 @@ impl Thread {
         if older && same_peer {
             return;
         }
-        self.receipt_lookup = None;
+        self.receipt_lookup = items(&page["items"])
+            .iter()
+            .rev()
+            .find(|item| Self::live_issuance(page, item))
+            .and_then(|item| item["request_id"].as_str())
+            .map(str::to_owned);
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
         self.unavailable = text(&page["unavailable"]).into();
