@@ -484,3 +484,43 @@ fn m76_replay_keeps_two_decisions_and_failure_separate_and_checks_grants_on_answ
     assert_eq!(b.orders.iter().filter(|o| o.state == "WAITING").count(), 1);
     assert_eq!(b.orders.iter().filter(|o| o.note == "u").count(), 1);
 }
+
+#[test]
+fn assignment_delivery_revalidates_the_same_source_before_delivery_and_on_read() {
+    for sql in [
+        "UPDATE assignments SET withdrawn_ms=1",
+        "UPDATE dispatch_items SET constraints_json=json_set(constraints_json,'$.assignment_revision',2);
+         UPDATE order_dispatch SET constraints_json=json_set(constraints_json,'$.assignment_revision',2)",
+        "UPDATE secretary_service SET bindings=json_remove(bindings,'$.instances.delta')",
+        "UPDATE assignments SET bound_uid=NULL",
+        "UPDATE assignments SET audience=lower(hex(randomblob(16)))",
+        "UPDATE secretary_service SET version=version+1",
+        "UPDATE dispatch_attempts SET receipt=json_remove(receipt,'$.goal') WHERE action='root'",
+    ] {
+        for visible in [false, true] {
+            let (mut s, _) = issued_assignment();
+            let evidence = mint_random_hex(24).unwrap();
+            change(&mut s, |b| submit(&mut b.orders[0], &evidence)).unwrap();
+            if visible {
+                consume(&mut s, false).unwrap();
+                assert_eq!(reports(&s)[0]["order_receipt"]["evidence"], evidence);
+            }
+            s.db.execute_batch(sql).unwrap();
+            assert_eq!(s.db.changes(), 1, "{sql}");
+            consume(&mut s, false).unwrap();
+            let page = reports(&s);
+            assert!(!json!(page).to_string().contains(&evidence), "{sql}");
+            if visible {
+                assert_eq!(
+                    page[0]["order_receipt"],
+                    json!({"status":"unavailable"}),
+                    "{sql}"
+                );
+                assert!(page[0]["answer"].is_null());
+            } else {
+                assert!(page.is_empty(), "{sql}");
+                assert_eq!(count(&s.db, "withheld"), 1, "{sql}");
+            }
+        }
+    }
+}

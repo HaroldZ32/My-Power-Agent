@@ -1101,7 +1101,29 @@ pub(in crate::store::work) fn approve_tx(
     tx: &Transaction<'_>,
     req: &Value,
 ) -> Result<ControlOutcome> {
+    approve_checked(tx, req, None)
+}
+
+pub(in crate::store::work) fn approve_checked(
+    tx: &Transaction<'_>,
+    req: &Value,
+    verified: Option<(&str, &crate::snapshot::VersionProof)>,
+) -> Result<ControlOutcome> {
     let q = get(tx, field(req, "id")?)?;
+    if let Some((uid, _)) = verified {
+        if req["action"] != "personal.decide"
+            || req["decision"] != "approve"
+            || q["dispatch_protocol"] != 2
+            || q["existing_goal"] != true
+            || q["tool"] != "chat_goal"
+            || q["kind"] != "plan"
+            || q["reviewed_operation"] == true
+            || q["effect"]["target"]["instance"] != uid
+            || q["effect"]["input"]["action"] != "version.promote"
+        {
+            return conflict("stale_review");
+        }
+    }
     seat_decision::check(&q, req)?;
     if q["dispatch_protocol"] != 2 || q["kind"] != "plan" || q["reviewed_operation"] == true {
         return decide(tx, req).map(ControlOutcome::plain);
@@ -1156,7 +1178,16 @@ pub(in crate::store::work) fn approve_tx(
     }
     let op = field(&q, "operation_id")?;
     let mut out = if q["existing_goal"] == true || q["matter_dismiss"] == true {
-        existing::apply(tx, &parent, &q, req)?
+        let applied = existing::apply(tx, &parent, &q, req, verified.map(|(_, proof)| proof))?;
+        if applied.value["verify_submission"].is_object() {
+            if !matches!(q["state"].as_str(), Some("pending" | "deferred"))
+                || q["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+            {
+                return conflict("inactive_chat_request");
+            }
+            return Ok(applied);
+        }
+        applied
     } else if q["manager_direct"] == true {
         direct::approve(tx, &parent, &q)?
     } else {

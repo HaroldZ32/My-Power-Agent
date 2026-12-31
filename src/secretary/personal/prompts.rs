@@ -52,6 +52,13 @@ pub(super) fn dispatch_v2(role: &str) -> String {
     ))
 }
 
+// Local submission and external publication have distinct permissions.
+pub(super) const GIT_DELIVERY: &str = concat!(
+    " Git change orders submit commits to an assigned branch in the project's shared local hub. ",
+    "delivery=local_only prevents external publication and still requires that internal sync. ",
+    "When the scope excludes this required effect, leave execution pending explicit permission."
+);
+
 pub(super) const DISPATCH: &str = concat!(
     "Understand the human's request in context. Preserve project, outcome, explicit assignments, ",
     "read-only limits, dates, sequencing and pauses. Never act on a quotation, a negated instruction ",
@@ -89,7 +96,7 @@ pub(super) const INTAKE:&str=concat!(
     "Use supplied project references without a preliminary survey. For a final execution request to an existing team, set finish_handoff=true on assignment_create when no other action or answer remains. ",
     "Do not wait or poll for progress. The system reports results separately. ",
     "Report the scope recorded in the intent receipt. Registration records a private brief. staffing_planner_role identifies a responsibility only. An eligible general manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",
-    "Do not use chat_goal or another operation to bypass this limit. Keep existing order controls separate. ",
+    "Never bypass assignment authority. For an issued order, use chat_goal to propose the human's acceptance or rework decision with the verified order revision. The tool requests local review. Report a pending review only from its receipt. ",
     "Report the actual receipt in the user's language. Do not repeat an operation to check its status."
 );
 

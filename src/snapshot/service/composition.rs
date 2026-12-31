@@ -209,10 +209,30 @@ impl ControlPlaneHandle {
         if let Some(receipt) = plan.get("replay") {
             return Ok(receipt.clone());
         }
+        let proof = store.version_proof(&plan).await?;
+        store.op(op(Some(Box::new(proof)))).await
+    }
+
+    pub(crate) async fn approve_submission(&self, decision: Value, plan: &Value) -> Result<Value> {
+        let _reader = self.snapshot_lock.read().await;
+        let store = SnapshotStore::open(self, text(&plan["project"])?.into()).await?;
+        store.authorize(text(&plan["instance"])?)?;
+        let proof = store.version_proof(plan).await?;
+        store
+            .op(Op::ReviewVersion {
+                decision,
+                proof: Box::new(proof),
+            })
+            .await
+    }
+}
+
+impl SnapshotStore<'_> {
+    async fn version_proof(&self, plan: &Value) -> Result<crate::snapshot::VersionProof> {
         let from = text(&plan["from"])?.to_owned();
         let to = text(&plan["to"])?.to_owned();
-        let old = store.read(&from).await?;
-        let new = store.read(&to).await?;
+        let old = self.read(&from).await?;
+        let new = self.read(&to).await?;
         let (proof, archive) = blocking(move || {
             let proof = crate::snapshot::VersionProof {
                 from,
@@ -224,7 +244,7 @@ impl ControlPlaneHandle {
             Ok((proof, new))
         })
         .await?;
-        import::verify_restore(archive, store.dir.clone()).await?;
-        store.op(op(Some(Box::new(proof)))).await
+        import::verify_restore(archive, self.dir.clone()).await?;
+        Ok(proof)
     }
 }

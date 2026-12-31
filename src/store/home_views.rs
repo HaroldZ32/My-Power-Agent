@@ -67,6 +67,11 @@ impl HomeViews {
     }
 
     pub fn document(command: &ControlCommand) -> bool {
+        if matches!(command, ControlCommand::Work(WorkCommand::Snapshot(cmd))
+            if matches!(cmd.op, crate::snapshot::Op::ReviewVersion { .. }))
+        {
+            return true;
+        }
         let ControlCommand::Work(WorkCommand::Secretary { request }) = command else {
             return false;
         };

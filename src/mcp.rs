@@ -760,7 +760,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits in outcome. Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
         let schema = if role == "personal_secretary" {
             if intake {
-                goal["description"]=json!("Publish, accept or rework an existing order, or replay a prior dispatch. Other changes to issued orders use chat_order. Use assignment_create for a new delegated outcome and assignment_revise for changes to a registered assignment. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only.");
+                goal["description"]=json!("Propose a local decision for an existing order or replay a prior dispatch. For accept or rework bind project_ref, order_id, the submitted order version as revision, and the human decision in note. This opens a review. Acceptance of an integrated snapshot also advances the local project baseline. It never publishes externally. Publish releases a draft internally. Other order controls use chat_order. New work uses assignment_create and corrections before issuance use assignment_revise. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only on replay.");
             }
             goal_schema
         } else {
@@ -2057,6 +2057,22 @@ mod tests {
                     let desc = goal["description"].as_str().unwrap();
                     if intake {
                         assert!(desc.contains("chat_order"));
+                        let decision = goal["inputSchema"]["oneOf"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|branch| {
+                                branch["properties"]["action"]["enum"]
+                                    == json!(["accept", "rework"])
+                            })
+                            .unwrap();
+                        for field in ["project_ref", "order_id", "revision", "note"] {
+                            assert!(decision["required"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!(field)));
+                            assert!(desc.contains(field));
+                        }
                         assert!(!goal["inputSchema"]["properties"]["action"]["enum"]
                             .as_array()
                             .unwrap()

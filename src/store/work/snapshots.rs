@@ -250,6 +250,15 @@ impl Store {
             tx.commit()?;
             return Ok(out);
         }
+        if let Op::ReviewVersion { decision, proof } = op {
+            let mut out = personal::approve_checked(&tx, &decision, Some((&uid, &proof)))?;
+            if !out.events.is_empty() {
+                personal::advance_dependencies(&tx, &mut out)?;
+                secretary::api_dispatch::advance(&tx, &mut out)?;
+            }
+            tx.commit()?;
+            return Ok(out);
+        }
         if let Op::Version { request, proof } = op {
             let mut out = promotion::execute(&tx, &project, &uid, &request, proof.as_deref())?;
             // Snapshot goals become ACCEPTED on promotion. Preflight and
@@ -277,6 +286,7 @@ impl Store {
             | Op::Import(_)
             | Op::Migration(_)
             | Op::Compose { .. }
+            | Op::ReviewVersion { .. }
             | Op::Version { .. } => {
                 unreachable!()
             }

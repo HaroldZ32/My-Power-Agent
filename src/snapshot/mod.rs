@@ -67,6 +67,10 @@ pub struct Ledger {
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
     Delivery(Box<crate::delivery::Event>),
+    ReviewVersion {
+        decision: Value,
+        proof: Box<VersionProof>,
+    },
     Version {
         request: Value,
         proof: Option<Box<VersionProof>>,

@@ -111,6 +111,39 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             state(&o["state"])
         ));
     }
+    if e["input"]["action"] == "version.promote" {
+        let group = &o["group"];
+        let proof = &group["verification"];
+        lines.push(format!(
+            "{} {} → {} · {}",
+            tr("Project baseline", "项目基线"),
+            group["revision"],
+            group["revision"].as_i64().unwrap_or_default() + 1,
+            label(&group["snapshot_id"])
+        ));
+        lines.push(format!(
+            "{} #{} · {}",
+            tr("Verified by", "验证人"),
+            label(&proof["owner"]),
+            label(&proof["run"])
+        ))
+    }
+    if e["input"]["note"].is_string() {
+        lines.push(format!(
+            "{}  {}",
+            tr("Review note", "审核意见"),
+            label(&e["input"]["note"])
+        ))
+    }
+    if o["last_rework"]["note"].is_string() {
+        lines.push(format!(
+            "{} v{} · {}",
+            tr("Previous rework decision", "上次返工决定"),
+            o["last_rework"]["version"],
+            label(&o["last_rework"]["note"])
+        ));
+        lines.push(tr("Original order terms", "原单初始要求").into());
+    }
     if e["action"] != "create" {
         lines.push(format!(
             "{}  {}",
@@ -149,30 +182,12 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             }
         }
     }
-    if e["input"]["note"].is_string() {
+    if e["input"]["action"] == "version.promote" {
         lines.push(format!(
             "{}  {}",
-            tr("Review note", "审核意见"),
-            label(&e["input"]["note"])
-        ))
-    }
-    if e["input"]["action"] == "version.promote" {
-        let group = &o["group"];
-        let proof = &group["verification"];
-        lines.push(format!(
-            "{} {} → {} · {}",
-            tr("Project baseline", "项目基线"),
-            group["revision"],
-            group["revision"].as_i64().unwrap_or_default() + 1,
-            label(&group["snapshot_id"])
+            tr("Verification evidence", "验证证据"),
+            label(&o["group"]["verification"]["evidence"])
         ));
-        lines.push(format!(
-            "{} #{} · {} · {}",
-            tr("Verified by", "验证人"),
-            label(&proof["owner"]),
-            label(&proof["run"]),
-            label(&proof["evidence"])
-        ))
     }
     if t["baseline"]["revision"].is_number() && e["input"]["action"] != "version.promote" {
         lines.push(format!(
@@ -253,4 +268,37 @@ pub(super) fn receipt(v: &Value) -> String {
         ));
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_promotion_shows_the_reviewed_target_before_the_original_terms() {
+        let mut lines = Vec::new();
+        review(
+            &json!({
+                "action":"accept","target":{"project":"p","leader":"7"},
+                "input":{"action":"version.promote","note":"human-decision"},
+                "order":{"version":17, "state":"SUBMITTED","id":"root","outcome":"original-goal",
+                    "last_rework":{"version":12,"note":"revision-note"},
+                    "group":{"revision":4,"snapshot_id":"reviewed-snapshot",
+                        "verification":{"owner":"9","run":"independent-run","evidence":"proof-ref"}}}
+            }),
+            &mut lines,
+        );
+        let body = lines.join("\n");
+        let original = body.find("original-goal").unwrap();
+        for marker in [
+            "4 → 5",
+            "reviewed-snapshot",
+            "independent-run",
+            "human-decision",
+            "revision-note",
+        ] {
+            assert!(body.find(marker).unwrap() < original);
+        }
+        assert!(body.contains("proof-ref"));
+    }
 }

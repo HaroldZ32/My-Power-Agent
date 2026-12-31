@@ -555,6 +555,8 @@ fn grants_bind_the_reviewed_spec_and_reject_unexpected_fields() {
 
 #[path = "delivery/git.rs"]
 mod git;
+#[path = "delivery/submission.rs"]
+mod submission;
 
 #[path = "delivery/handoff.rs"]
 mod handoff;

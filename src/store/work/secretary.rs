@@ -771,7 +771,12 @@ impl Store {
             personal::finalize_card(&tx, req, &mut result.value)?;
             result
         } else if req["action"] == "personal.decide" && req["decision"] == "approve" {
-            personal::approve_tx(&tx, req)?
+            let out = personal::approve_tx(&tx, req)?;
+            if out.value["verify_submission"].is_object() {
+                // A read-only preflight cannot advance dependencies.
+                return Ok(out);
+            }
+            out
         } else if req["action"] == "personal.perform" {
             personal::perform(&tx, req, self.capacity)?
         } else {
