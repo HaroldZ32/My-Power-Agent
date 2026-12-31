@@ -844,3 +844,50 @@ fn v26_meeting_policy_does_not_broaden_a_partial_request() {
         }
     }
 }
+
+#[test]
+fn v26_meeting_policy_never_asks_for_a_target_before_validating_scope() {
+    let (mut s, t) = secretary_setup("chat_meeting.policy");
+    s.execute_control(ControlCommand::CreateProject {
+        name: "aux".into(),
+        location: "/unused/aux".into(),
+        hub_git_path: "/unused/aux".into(),
+    })
+    .unwrap();
+    // A prior unresolved topic asks the secretary to clarify among live projects.
+    s.db.execute(
+        "INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms)
+        VALUES(?1,?2,?3,'chat_lookup','','{}',?4,?5)",
+        params![
+            opaque(),
+            t["session"].as_str(),
+            t["request_id"].as_str(),
+            json!({"state":"verified","source":{"unresolved_topic_project":opaque()}}).to_string(),
+            now_ms()
+        ],
+    )
+    .unwrap();
+    let mut args = json!({"action":"policy","enabled":false,"meeting_scope":"automatic_only"});
+    let r = s
+        .secretary(&call(&t, "chat_meeting", args.clone()))
+        .unwrap()
+        .value;
+    assert_eq!(r["reason"], "meeting_policy_all_or_none", "{r}");
+    for table in ["meeting_policy", "chat_requests", "chat_open_matters"] {
+        assert_eq!(
+            s.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+    args["meeting_scope"] = json!("all_new_and_reopened");
+    let r = s.secretary(&call(&t, "chat_meeting", args)).unwrap().value;
+    assert!(r["request"].is_string(), "{r}");
+    assert_eq!(
+        s.db.query_row("SELECT kind FROM chat_requests", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "question"
+    );
+}

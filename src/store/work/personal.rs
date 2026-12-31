@@ -15336,7 +15336,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "policy", "project": "alpha", "enabled": false},
+                "args": {"action": "policy", "meeting_scope": "all_new_and_reopened", "project": "alpha", "enabled": false},
                 "platform": platform
             }),
         )
@@ -15355,7 +15355,7 @@ mod tests {
                 "actor": actor,
                 "attempt": 1,
                 "tool": "chat_meeting",
-                "args": {"action": "policy", "project": "alpha", "enabled": false},
+                "args": {"action": "policy", "meeting_scope": "all_new_and_reopened", "project": "alpha", "enabled": false},
                 "platform": platform
             }),
         )
@@ -15372,7 +15372,7 @@ mod tests {
         let enable = requests::tool(
             &s.db,
             &json!({"request_id":"e4-enable","actor":actor,"attempt":1,"tool":"chat_meeting",
-            "args":{"action":"policy","project":"alpha","enabled":true},"platform":platform}),
+            "args":{"action":"policy","meeting_scope":"all_new_and_reopened","project":"alpha","enabled":true},"platform":platform}),
         )
         .unwrap();
         assert_eq!(
