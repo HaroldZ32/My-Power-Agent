@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::work::assignment::staffing as linked;
 
+pub(in crate::store::work) mod appointments;
 const OP: &str = "chat_staffing:seats";
 
 pub(in crate::store::work) fn catalog(

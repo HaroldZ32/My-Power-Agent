@@ -129,7 +129,7 @@ pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<()> {
         coalesce(a.receipt->>'accepted',0) FROM assignment_plans p LEFT JOIN assignment_attempts a USING(attempt_id)
         WHERE p.assignment_id=? AND p.purpose=? AND p.revision=?",params![r.id,PURPOSE,r.revision],
         |row| Ok((row.get::<_,i64>(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get::<_,Option<i64>>(3)?,row.get::<_,bool>(4)?))).optional()? else{return Ok(())};
-    if f.proposal.is_some() {
+    if f.proposal.is_some() || f.staffing_done {
         // The approved source is retained until a human revises it.
         if active
             && (!f.authorized

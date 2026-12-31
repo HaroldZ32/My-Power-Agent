@@ -102,6 +102,9 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         issuance::project(db, r, &f, &mut entry)?;
     }
     if detail {
+        if f.authorized && f.personnel.is_object() {
+            entry["staffing"] = f.personnel.clone();
+        }
         entry["goal"] = json!(r.goal);
         entry["constraints"] = r.constraints.clone();
         entry["sources"] = json!(r.sources);
@@ -273,7 +276,7 @@ pub(in crate::store::work) fn handoffs(
                 }
                 if summary["handoff"]["accepted"] == true {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
-                        "revision":current.revision,"manager":summary["assigned_to"],"gap":summary["blocked"]}));
+                        "revision":current.revision,"manager":summary["assigned_to"],"gap":if summary["intent"]=="staff" && summary["state"]=="complete" {json!("staffing_complete")}else{summary["blocked"].clone()}}));
                 }
             }
         }
