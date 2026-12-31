@@ -226,15 +226,17 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             lines.push(format!("  {}", role_change(change)));
         }
         if t["group"].is_object() {
-            lines.push(format!(
-                "{} {}",
-                if t["group"]["id"].is_string() {
-                    tr("Add to group", "加入小组")
-                } else {
-                    tr("Create group", "新建小组")
-                },
-                label(&t["group"]["name"])
-            ))
+            let group = &t["group"];
+            let name = label(&group["name"]);
+            lines.push(if group["id"].is_string() {
+                format!(
+                    "{} {name} ({})",
+                    tr("Add to group", "加入小组"),
+                    label(&group["id"])
+                )
+            } else {
+                format!("{} {name}", tr("Create group", "新建小组"))
+            });
         }
         if let Some(count) = t["active_dispatch"]["count"].as_u64() {
             lines.push(format!(
@@ -944,4 +946,23 @@ fn v2_direct_review_names_the_route_and_recipient() {
     ] {
         assert!(panel.contains(field), "{panel}");
     }
+}
+
+#[test]
+fn staffing_review_distinguishes_groups_with_the_same_display_name() {
+    let render = |id: Value| {
+        review(&serde_json::json!({
+            "kind":"plan","revision":1,"review_id":"review-1",
+            "effect":{"kind":"staffing","create":0,"transfer":1,
+                "target":{"project":"alpha","leader":"1111","version":3,
+                    "group":{"name":"Review","id":id}}}
+        }))
+    };
+    for id in ["G-0000000000000001", "G-0000000000000002"] {
+        let card = render(Value::from(id));
+        assert!(card.contains(&format!("Review ({id})")), "{card}");
+    }
+    let new_group = render(Value::Null);
+    assert!(new_group.contains(&format!("{} Review", tr("Create group", "新建小组"))));
+    assert!(!new_group.contains("Review ("));
 }
