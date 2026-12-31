@@ -174,7 +174,7 @@ def upgrade(lab, legacy, mode, model):
     [(old,)] = records(lab, sql)
     assert old in (54, 55, 56, 57)
     migrated = lab.cli("agent-channel", "storage-migrate")
-    assert migrated["writable"] and records(lab, sql) == [(62,)]
+    assert migrated["writable"] and records(lab, sql) == [(63,)]
     return fixture, before, old
 
 
@@ -195,7 +195,7 @@ def run(args):
                 assert after[key] == before[key], key
             initial = observe(lab)
             assert not any(initial.values()), initial
-            print(json.dumps(dict(old_writer=old, writer=62, before_input=initial)), file=log, flush=True)
+            print(json.dumps(dict(old_writer=old, writer=63, before_input=initial)), file=log, flush=True)
         else:
             source, files = prepare(lab, args.mode, args.model)
         if args.manager:

@@ -18,6 +18,45 @@ pub(super) fn catalog(db: &Connection, r: &Record, env: &Value) -> Result<Value>
     Ok(catalog)
 }
 
+// An offered choice is not a grant. Only a new local execution assignment
+// whose original leader was vacant can acquire this additional authority.
+fn offer(db: &Connection, r: &Record) -> Result<Option<Value>> {
+    use crate::secretary::APPOINTMENT_CONSENT_FORMAT as FORMAT;
+    if r.intent != Intent::Execute
+        || !r.needs_appointment
+        || r.ceiling["appointment_consent_format"] != FORMAT
+        || r.authority["appointment_consent_format"] != FORMAT
+        || r.ceiling["project"]["leader"].is_string()
+        || r.authority["project"]["leader"].is_string()
+        || !matches!(
+            r.constraints["work_kind"].as_str(),
+            Some("read_only" | "change")
+        )
+        || r.creation.is_some() && !r.bound_creation()
+    {
+        return Ok(None);
+    }
+    let turn: String = db
+        .query_row(
+            "SELECT a.origin_turn FROM assignments a
+        JOIN personal_turns p ON p.request_id=a.origin_turn AND p.identity=a.audience
+        JOIN assignment_revisions first ON first.assignment_id=a.id AND first.revision=1
+        WHERE a.id=?1 AND a.issuer='0' AND a.device='local' AND a.operation_id=?2 AND a.bound_uid=?3
+          AND a.revision=?4 AND a.withdrawn_ms IS NULL AND a.needs_appointment=1
+          AND p.body->>'source'='local_human_composer' AND p.body->>'appointment_consent_format'=?5
+          AND p.body->>'$.model.origin'='secretary' AND first.turn=a.origin_turn
+          AND first.authority=a.authority AND first.intent='execute' AND first.origin_node=?6",
+            params![r.id, r.operation, r.uid, r.revision, FORMAT, origin(db)?],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("stale_assignment_source".into()))?;
+    Ok(Some(
+        json!({"format":FORMAT,"source":"local_human_composer","operation_id":r.operation,
+        "origin_turn":turn}),
+    ))
+}
+
 fn link(db: &Connection, r: &Record, generation: i64) -> Result<Value> {
     let (turn, node): (String, String) = db.query_row(
         "SELECT turn,origin_node FROM assignment_revisions WHERE assignment_id=? AND revision=?",
@@ -35,12 +74,16 @@ fn link(db: &Connection, r: &Record, generation: i64) -> Result<Value> {
         return conflict("outside_appointment");
     }
     let leader = facts::leader(db, field(&r.authority["project"], "project_ref")?)?;
-    Ok(
-        json!({"assignment_ref":r.id,"assignment_revision":r.revision,"proposal_revision":generation,
+    let mut link = json!({"assignment_ref":r.id,"assignment_revision":r.revision,"proposal_revision":generation,
         "turn":turn,"identity":r.audience,"session":r.authority["session"],"manager":r.ceiling["office"]["agent"],
         "manager_epoch":r.ceiling["office"]["epoch"],"project":r.project,"project_ref":r.uid,"goal":r.goal,
-        "limits":r.constraints,"leader":leader.as_ref().map(|x|&x.0),"appointment":leader.as_ref().map(|x|&x.1)}),
-    )
+        "limits":r.constraints,"leader":leader.as_ref().map(|x|&x.0),"appointment":leader.as_ref().map(|x|&x.1)});
+    if leader.is_none() {
+        if let Some(execution) = offer(db, r)? {
+            link["execution"] = execution;
+        }
+    }
+    Ok(link)
 }
 
 pub(super) fn propose(db: &Connection, t: &Value, r: &Record, req: &Value) -> Result<Value> {

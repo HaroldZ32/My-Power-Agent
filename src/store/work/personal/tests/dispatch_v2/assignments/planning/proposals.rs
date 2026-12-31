@@ -50,11 +50,16 @@ fn offer(s: &mut Store) -> Value {
 }
 
 fn approve(q: &Value) -> Value {
-    json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],"review_id":q["review_id"],"decision":"approve",
+    use crate::secretary::staffing_protocol::{appointment_decision, ExecutionChoice};
+    let mut approval = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],"review_id":q["review_id"],"decision":"approve",
         "presented_format":q["format"],"draft_ref":q["draft_ref"],"draft_revision":q["draft_revision"],
         "assignment_ref":q["assignment_ref"],"assignment_revision":q["assignment_revision"],
         "proposal_revision":q["effect"]["proposal"]["proposal_revision"],
-        "approved_seats":[q["effect"]["people"][0]["seat_ref"],q["effect"]["people"][1]["seat_ref"]]})
+        "approved_seats":[q["effect"]["people"][0]["seat_ref"],q["effect"]["people"][1]["seat_ref"]]});
+    if q["effect"]["proposal"].get("execution").is_some() {
+        approval["execution"] = appointment_decision(q, ExecutionChoice::TeamOnly).unwrap();
+    }
+    approval
 }
 
 #[test]
@@ -90,6 +95,7 @@ fn assignment_proposal_detached_from_finished_turn_checks_every_binding() {
 fn change(q: &Value) -> Value {
     let mut c = approve(q);
     c.as_object_mut().unwrap().remove("approved_seats");
+    c.as_object_mut().unwrap().remove("execution");
     c["decision"] = json!("edit");
     c["seat_platform"] = env();
     c["seat_choice"] =
@@ -217,3 +223,65 @@ fn assignment_proposal_rechecks_office_and_issued_scope_before_each_effect() {
 }
 
 mod receipts;
+
+#[test]
+fn assignment_proposal_consent_is_separate_exact_and_atomic() {
+    for choice in ["execute", "record", "defer", "team_only"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("box");
+        let (mut s, _, _) = empty(&path, true);
+        let q = offer(&mut s);
+        let mut request = approve(&q);
+        assert_eq!(request["execution"]["choice"], "team_only");
+        request["execution"]["choice"] = json!(choice);
+        for k in [
+            "choice",
+            "format",
+            "operation_id",
+            "staffing_operation",
+            "review_id",
+            "leader_seat",
+        ] {
+            let mut bad = request.clone();
+            bad["execution"][k] = json!(mint_random_hex(8).unwrap());
+            assert!(s.secretary(&bad).is_err(), "{k}");
+        }
+        let mut bad = request.clone();
+        bad["execution"]["limits"] = json!({});
+        assert!(s.secretary(&bad).is_err());
+        bad.as_object_mut().unwrap().remove("execution");
+        assert!(s.secretary(&bad).is_err());
+        let mut answer = request.clone();
+        answer["decision"] = json!("answer");
+        assert!(s.secretary(&answer).is_err());
+        let deferred = json!({"action":"personal.decide","decision":"defer","id":q["id"],"revision":q["revision"]});
+        assert_eq!(s.secretary(&deferred).unwrap().value["state"], "deferred");
+        let id = q["id"].as_str().unwrap();
+        s.db.execute_batch("CREATE TEMP TRIGGER fail_after_decision BEFORE INSERT ON assignment_outbox
+            WHEN EXISTS (SELECT 1 FROM chat_requests WHERE state='executing' AND decision->>'$.execution.choice' IS NOT NULL)
+            BEGIN SELECT RAISE(ABORT,'atomic_decision'); END;").unwrap();
+        let error = s.secretary(&request).err().unwrap();
+        assert!(error.to_string().contains("atomic_decision"), "{error:?}");
+        let saved = requests::get(&s.db, id).unwrap();
+        assert_eq!(saved["state"], "deferred");
+        assert!(saved["decision"].is_null());
+        s.db.execute_batch("DROP TRIGGER fail_after_decision")
+            .unwrap();
+        assert_eq!(s.secretary(&request).unwrap().value["state"], "executing");
+        let mut other = Store::open(&path, 32, Default::default()).unwrap();
+        let mut competing = request.clone();
+        competing["execution"]["choice"] = json!(if choice == "execute" {
+            "team_only"
+        } else {
+            "execute"
+        });
+        assert!(other.secretary(&competing).is_err());
+        assert_eq!(other.secretary(&request).unwrap().value["replay"], true);
+        assert_eq!(
+            requests::get(&s.db, id).unwrap()["decision"]["execution"],
+            request["execution"]
+        );
+        drain(&mut s);
+        no_work(&s);
+    }
+}

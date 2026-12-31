@@ -1,4 +1,4 @@
-"""Check a previous writer (60 or 61) against a real writer-62 mailbox.
+"""Check a previous writer (60, 61 or 62) against a real writer-63 mailbox.
 
 Run from the repository root with the path of the previous agent-channel.
 The test never opens a configured user mailbox or starts a host.
@@ -35,13 +35,13 @@ def verify(previous, current):
                 timeout=5, capture_output=True, text=True,
             )
 
-        for binary, writer in [(previous, None), (current, 62)]:
+        for binary, writer in [(previous, None), (current, 63)]:
             result = run(binary, "storage-migrate")
             assert result.returncode == 0, result.stderr
             report = json.loads(result.stdout)
             actual = report["databases"][0]["min_writer"]
             if writer is None:
-                assert actual in (60, 61), actual
+                assert actual in (60, 61, 62), actual
                 prior = actual
             else:
                 assert actual == writer, actual

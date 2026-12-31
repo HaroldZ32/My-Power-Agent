@@ -285,6 +285,14 @@ impl Input<'_> {
         };
         patch(&mut r, delta)?;
         self.project(db, delta, &mut r)?;
+        if r.intent == Intent::Execute
+            && r.needs_appointment
+            && self.turn["appointment_consent_format"]
+                == crate::secretary::APPOINTMENT_CONSENT_FORMAT
+        {
+            r.authority["appointment_consent_format"] =
+                self.turn["appointment_consent_format"].clone();
+        }
         Ok(r)
     }
 

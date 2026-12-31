@@ -200,6 +200,9 @@ pub(super) fn fields(card: &Value, req: &Value, allowed: &[&str]) -> Result<()> 
         && matches!(req["decision"].as_str(), Some("approve" | "edit"))
     {
         fields.retain(|k| matches!(*k, "action" | "id" | "revision" | "decision"));
+        if req["decision"] == "approve" && card["effect"]["proposal"].get("execution").is_some() {
+            fields.push("execution");
+        }
         fields.extend([
             "assignment_ref",
             "assignment_revision",
@@ -252,6 +255,18 @@ pub(in crate::store::work::personal) fn check_proposal(card: &Value, req: &Value
                 .collect::<Result<Vec<_>>>()?;
             if seats.is_empty() || req["approved_seats"] != json!(seats) {
                 return conflict("review_each_seat");
+            }
+            if e["proposal"].get("execution").is_some() {
+                let expected = serde_json::from_value(req["execution"]["choice"].clone())
+                    .ok()
+                    .and_then(|choice| {
+                        crate::secretary::staffing_protocol::appointment_decision(card, choice)
+                    });
+                if expected.is_none() || expected.as_ref() != req.get("execution") {
+                    return conflict("review_appointment_execution");
+                }
+            } else if req.get("execution").is_some() {
+                return conflict("stale_manager_proposal");
             }
         }
         Some("edit") if req["seat_choice"].is_object() => (),

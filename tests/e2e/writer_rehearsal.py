@@ -337,7 +337,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--writer", nargs=2, action="append", metavar=("VERSION", "BIN_DIR"), required=True)
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate binary directory")
-    parser.add_argument("--candidate-writer", type=int, choices=(59, 60, 61, 62), default=62)
+    parser.add_argument("--candidate-writer", type=int, choices=(59, 60, 61, 62, 63), default=63)
     parser.add_argument("--experimental", type=Path, required=True, help="Writer 58 agent-channel binary")
     args = parser.parse_args()
     if not __debug__:

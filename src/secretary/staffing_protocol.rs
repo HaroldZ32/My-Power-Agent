@@ -268,3 +268,58 @@ mod tests {
         assert!(from_value::<Control>(c).is_err());
     }
 }
+
+/// A roster approval never implies authorization to issue a root order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionChoice {
+    #[default]
+    TeamOnly,
+    Record,
+    Defer,
+    Execute,
+}
+
+/// Reconstruct the choice from the exact card. Only the choice is supplied
+/// by the user. Neither client nor model can add scope, people or authority.
+pub fn appointment_decision(
+    card: &serde_json::Value,
+    choice: ExecutionChoice,
+) -> Option<serde_json::Value> {
+    use serde_json::{json, Value};
+    let effect = &card["effect"];
+    let p = &effect["proposal"];
+    let x = &p["execution"];
+    let mut leaders = effect["people"]
+        .as_array()?
+        .iter()
+        .filter(|row| row["role"] == "leader");
+    let leader = leaders.next()?;
+    let valid = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    (x["format"] == super::APPOINTMENT_CONSENT_FORMAT
+        && x["source"] == "local_human_composer"
+        && valid(&x["operation_id"])
+        && valid(&x["origin_turn"])
+        && valid(&p["turn"])
+        && valid(&p["goal"])
+        && matches!(
+            p["limits"]["work_kind"].as_str(),
+            Some("read_only" | "change")
+        )
+        && p["leader"].is_null()
+        && p["appointment"].is_null()
+        && leaders.next().is_none()
+        && valid(&leader["seat_ref"])
+        && valid(&leader["id"])
+        && leader["id"] == effect["target"]["leader"]
+        && valid(&card["operation_id"])
+        && valid(&card["review_id"])
+        && valid(&card["id"])
+        && card["revision"] == card["draft_revision"]
+        && card["operation_id"] != x["operation_id"])
+        .then(|| {
+            json!({"format":x["format"],"choice":choice,"operation_id":x["operation_id"],
+            "staffing_operation":card["operation_id"],"leader_seat":leader["seat_ref"],
+            "review_id":card["review_id"]})
+        })
+}

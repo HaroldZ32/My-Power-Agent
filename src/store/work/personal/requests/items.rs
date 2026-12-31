@@ -375,6 +375,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
         "origin_node",
         "assignment_office",
         "assignment_capability",
+        "appointment_consent_format",
         "prompt",
         "local_sources",
         "review_required",

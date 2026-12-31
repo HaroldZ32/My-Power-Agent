@@ -120,7 +120,12 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
             label(&proposal["goal"]),
             view::visible(&proposal["limits"].to_string())
         ));
-        lines.push(tr("Review each seat with Enter, then approve. Changes to scope or headcount need a revised assignment. No work will be issued.","按 Enter 逐席勾选后批准。调整范围或人数请修订原交办。此次不派工。").into());
+        if proposal.get("execution").is_some() {
+            lines.push(tr("Check each seat, then choose separately whether to allow work. Only after all appointments are verified can the manager decide. Holds, scope and delivery restrictions still apply.",
+                "请逐席勾选，再单独选择是否允许开工。全部真实就任后仍由总经理决定。保留暂停、范围和交付限制。").into());
+        } else {
+            lines.push(tr("Review each seat with Enter, then approve. Changes to scope or headcount need a revised assignment. No work will be issued.","按 Enter 逐席勾选后批准。调整范围或人数请修订原交办。此次不派工。").into());
+        }
     }
     let changes = items(&e["personnel_changes"])
         .iter()
@@ -651,6 +656,54 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
     let effect = &r["effect"];
+    if effect["proposal"].get("execution").is_some() {
+        let p = &effect["proposal"];
+        let x = &p["execution"];
+        if let Some(decision) = appointment_decision(r, ExecutionChoice::TeamOnly) {
+            lines.push(format!(
+                "{} {} · {} {}",
+                tr("Local user", "本人本机交办"),
+                label(&x["origin_turn"]),
+                tr("Goal operation", "目标操作"),
+                label(&x["operation_id"])
+            ));
+            lines.push(format!(
+                "{} {} · {} {} v{}",
+                tr("Staffing operation", "配队操作"),
+                label(&r["operation_id"]),
+                tr("Draft", "草案"),
+                label(&r["draft_ref"]),
+                r["draft_revision"]
+            ));
+            lines.push(format!(
+                "{} {} #{} · {}",
+                tr("Proposed leader seat", "拟任负责人席位"),
+                label(&decision["leader_seat"]),
+                label(&effect["target"]["leader"]),
+                if p["limits"]["work_kind"] == "read_only" {
+                    tr("Read only", "只读")
+                } else {
+                    tr("File changes within scope", "按所列范围写入")
+                }
+            ));
+            if let Ok(choice) = serde_json::from_value(r["decision"]["execution"]["choice"].clone())
+            {
+                lines.push(format!(
+                    "{} · {}",
+                    tr("Recorded choice", "已记录的选择"),
+                    roster::execution_label(choice)
+                ));
+            }
+        } else {
+            lines.push(
+                tr(
+                    "Incomplete execution review · approval unavailable",
+                    "执行许可信息不全，无法批准",
+                )
+                .into(),
+            );
+        }
+    }
     if effect["secretary_direct"] == true {
         let route = if effect["bypassed_manager"].is_string() {
             format!(

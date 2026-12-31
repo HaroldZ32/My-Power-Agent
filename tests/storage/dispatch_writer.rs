@@ -898,3 +898,37 @@ fn writer_62_upgrades_a_61_ledger_once_and_rejects_torn_creation_guards() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn writer_63_fences_execution_choices_without_rebuilding_the_project_index() {
+    let f = Fixture::new();
+    let open = || Connection::open(&f.mailbox).unwrap();
+    let marker = |mode| f.report(mode)["databases"][0]["min_writer"].clone();
+    assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+    previous_writer(&open(), 62);
+    let schema = || {
+        open()
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='assignment_creation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+    };
+    let before = schema();
+    assert!(before.starts_with("CREATE UNIQUE INDEX"));
+    open()
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format
+         WHEN new.min_writer=63 BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+    assert_eq!(marker("storage-check"), 62);
+    assert_eq!(schema(), before);
+    open().execute("DROP TRIGGER stop", []).unwrap();
+    for _ in 0..2 {
+        assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+        assert_eq!(schema(), before);
+    }
+}

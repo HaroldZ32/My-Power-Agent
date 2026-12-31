@@ -514,6 +514,9 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         if selected["origin"] == "secretary" {
             body["origin_node"] = json!(assignment::origin(db)?);
             body["assignment_capability"] = json!(assignment::CAPABILITY);
+            // Stamp the authenticated intake, never a host launch or replay.
+            body["appointment_consent_format"] =
+                json!(crate::secretary::APPOINTMENT_CONSENT_FORMAT);
             body["assignment_office"] = json!({"agent":office["agent"],"epoch":office["epoch"],
                 "future_projects":office["policy"]["scope"]=="organization"
                     && office["policy"]["level"]==2 && director::authority::in_term(&office["policy"],time)});
