@@ -24,7 +24,7 @@ from roadmap_lab import nonce
 from terminal_lab import Terminal
 
 
-def prepare(lab, mode, model, bins=BINS):
+def prepare(lab, mode, model, bins=BINS, *, existing_team=True, effort=None):
     files = {"answer.py": "value = 0\n",
              "check.py": "import answer\nassert answer.value == 42\nprint('verified')\n"}
     git = mode == "git"
@@ -42,11 +42,13 @@ def prepare(lab, mode, model, bins=BINS):
     if not lab.board()["enabled"]:
         lab.write(action="enable")
     lab.api("models", action="create", request_id=nonce(), version=lab.api("models", action="list")["version"],
-            name="trial", profile_id="trial", harness="codex", model=model)
-    for agent in (LEAD, AUTHOR, PEER):
-        lab.spawn(agent, bins=bins)
-        lab.write(action="join", agent=agent, harness="codex", profile_id="trial", revision=1)
-    lab.write(action="leader", agent=LEAD)
+            name="trial", profile_id="trial", harness="codex", model=model,
+            **({"effort": effort} if effort else {}))
+    if existing_team:
+        for agent in (LEAD, AUTHOR, PEER):
+            lab.spawn(agent, bins=bins)
+            lab.write(action="join", agent=agent, harness="codex", profile_id="trial", revision=1)
+        lab.write(action="leader", agent=LEAD)
     lab.api("secretary", action="access", version=lab.api("secretary", action="status")["version"],
             project="a", instance=lab.board()["instance"], enabled=True)
     lab.api("secretary", action="profile", version=lab.api("secretary", action="status")["version"],
@@ -68,7 +70,7 @@ def observe(lab):
                 events=records(lab, "SELECT kind,state,visible_ref IS NOT NULL FROM order_events"),
                 reports=records(lab, """SELECT t.status,t.body->>'starts',length(t.body->>'answer')>0
                     FROM order_events e JOIN personal_turns t ON t.request_id=e.visible_ref
-                    AND t.body->>'result_event'=e.seq WHERE e.kind='root_submitted'"""))
+                    AND t.body->>'result_event'=e.seq WHERE e.kind='root_submitted' ORDER BY e.seq"""))
 
 
 def watch(lab, log, start, *, manager=False):
@@ -120,7 +122,7 @@ def watch(lab, log, start, *, manager=False):
     raise AssertionError("observation budget reached before final submission report")
 
 
-def verify_artifact(lab, mode, candidate, files):
+def verify_artifact(lab, mode, candidate, files, *, annotated=False):
     """Read the submitted tree independently. Never execute the submitted code."""
     if mode == "git":
         [(repo,)] = records(lab, "SELECT hub_git_path FROM projects WHERE name='a'")
@@ -138,13 +140,15 @@ def verify_artifact(lab, mode, candidate, files):
         return git("show", ref + ":" + name)
 
     if mode == "git":
-        assert set(git("ls-tree", "-r", "--name-only", ref).decode().splitlines()) == set(files)
+        entries = git("ls-tree", "-rz", ref).decode().rstrip("\0").split("\0")
+        assert {e.split("\t", 1)[1] for e in entries} == set(files)
+        assert all(e.startswith("100644 blob ") for e in entries)
         data = {name: read(name) for name in files}
     else:
         meta = json.loads(read("snapshot.json"))
         assert meta["id"] == candidate["snapshot_id"]
         _, entries = json.loads(read("trees/" + meta["root"]))
-        assert {e[0] for e in entries} == set(files)
+        assert len(entries) == len(files) and {e[0] for e in entries} == set(files)
         data = {}
         for name, kind, key in entries:
             assert kind == "f"
@@ -153,10 +157,16 @@ def verify_artifact(lab, mode, candidate, files):
         if name != "answer.py":
             assert data[name] == original.encode()
     assignment, = ast.parse(data["answer.py"]).body
-    assert isinstance(assignment, ast.Assign) and len(assignment.targets) == 1
-    target = assignment.targets[0]
+    if annotated:
+        assert isinstance(assignment, ast.AnnAssign) and assignment.simple
+        assert isinstance(assignment.annotation, ast.Name) and assignment.annotation.id == "int"
+        target = assignment.target
+    else:
+        assert isinstance(assignment, ast.Assign) and len(assignment.targets) == 1
+        target = assignment.targets[0]
     assert isinstance(target, ast.Name) and target.id == "value"
-    assert ast.literal_eval(assignment.value) == 42
+    value = ast.literal_eval(assignment.value)
+    assert type(value) is int and value == 42
     return {name: hashlib.sha256(body).hexdigest() for name, body in data.items()}
 
 

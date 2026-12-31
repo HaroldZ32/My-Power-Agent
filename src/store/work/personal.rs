@@ -25,7 +25,7 @@ pub(super) use requests::plans::seats::manager as manager_seats;
 pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::platform;
 pub(super) use requests::v2::{
-    approve_tx,
+    approve_checked, approve_tx,
     assignments::{
         assignment_approved, assignment_limits, assignment_review, direct as direct_review,
     },

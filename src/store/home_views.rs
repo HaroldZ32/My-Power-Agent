@@ -92,6 +92,11 @@ impl HomeViews {
                 | WorkCommand::Direct { .. }
                 | WorkCommand::Contacts { .. },
             ) => return true,
+            ControlCommand::Work(WorkCommand::Snapshot(cmd))
+                if matches!(cmd.op, crate::snapshot::Op::ReviewVersion { .. }) =>
+            {
+                return true;
+            }
             _ => return false,
         };
         matches!(

@@ -1,0 +1,143 @@
+//! Protocol-only. Build a real immutable submission, then exercise the local
+//! review boundary with opaque values and no personal host or conversation.
+use super::*;
+use agent_channel::admin_client::AdminClient;
+use agent_channel::store::{mint_random_hex, ControlCommand, Store, WorkCommand};
+
+#[track_caller]
+fn secretary(store: &mut Store, request: Value) -> Value {
+    store
+        .execute_control(ControlCommand::Work(WorkCommand::Secretary { request }))
+        .unwrap()
+        .value
+}
+
+fn pending() -> (TestProject, Value, Value) {
+    let p = TestProject::new();
+    p.assignment(VERIFY);
+    let mut daemon = p.start();
+    p.setup("a");
+    p.join("63");
+    p.write(json!({"action":"automatic","on":true}));
+    submitted(&p, 0);
+    p.write(json!({"action":"automatic","on":false}));
+    let board = p.board();
+    daemon.stop();
+    let mut store = Store::open(
+        &p.ws.state_dir().join("mailbox.sqlite3"),
+        256,
+        Default::default(),
+    )
+    .unwrap();
+    let uid = &board["instance"];
+    let order = &board["orders"][0];
+    let profile = secretary(
+        &mut store,
+        json!({"action":"profile","role":"secretary","version":0,
+        "profile":{"harness":"pi","model":"fixture/bench"}}),
+    );
+    secretary(
+        &mut store,
+        json!({"action":"access","version":profile["version"],"project":"snap","instance":uid,"enabled":true}),
+    );
+    let page = secretary(&mut store, json!({"action":"personal.list"}));
+    let key = mint_random_hex(16).unwrap();
+    secretary(
+        &mut store,
+        json!({"action":"personal.send","request_id":key,"to":page["peer"]["address"],
+        "fingerprint":page["model"]["fingerprint"],"dispatch_protocol":2,"text":mint_random_hex(12).unwrap()}),
+    );
+    let turn = secretary(
+        &mut store,
+        json!({"action":"personal.acquire","request_id":key}),
+    );
+    let proposal = secretary(
+        &mut store,
+        json!({"action":"personal.tool","tool":"chat_goal",
+        "request_id":key,"attempt":turn["starts"],"actor":turn["to"]["id"],
+        "args":{"action":"accept","project_ref":uid,"order_id":order["id"],"revision":order["version"],
+                "note":mint_random_hex(8).unwrap()}}),
+    );
+    assert_eq!(proposal["state"], "needs_review", "{proposal}");
+    secretary(
+        &mut store,
+        json!({"action":"personal.finish","request_id":key,"attempt":turn["starts"],
+        "answer":mint_random_hex(16).unwrap()}),
+    );
+    let card = secretary(
+        &mut store,
+        json!({"action":"personal.request","id":proposal["request"]}),
+    );
+    let input = &card["effect"]["input"];
+    assert_eq!(input["action"], "version.promote");
+    assert_eq!(input["snapshot_id"], order["integration"]["snapshot_id"]);
+    assert_eq!(
+        input["verification_run"],
+        order["integration"]["verification"]["run"]
+    );
+    let decision = json!({"action":"personal.decide","id":card["id"],"revision":card["revision"],
+        "decision":"approve","review_id":card["review_id"]});
+    let plan = secretary(&mut store, decision.clone());
+    assert_eq!(plan["verify_submission"]["to"], input["snapshot_id"]);
+    assert_eq!(plan["verify_submission"]["instance"], *uid);
+    let current = secretary(
+        &mut store,
+        json!({"action":"personal.request","id":card["id"]}),
+    );
+    assert_eq!(current["state"], "pending");
+    assert!(current["decision"].is_null());
+    (p, board, decision)
+}
+
+#[tokio::test]
+async fn personal_version_approval_commits_the_exact_submission_and_review_once() {
+    let (p, before, decision) = pending();
+    let mut daemon = p.start();
+    let admin = AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
+    let db = p.db();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_decision BEFORE UPDATE OF decision ON chat_requests
+        WHEN NEW.state='done' AND EXISTS(SELECT 1 FROM snapshot_versions)
+        BEGIN SELECT RAISE(ABORT,'receipt interruption'); END;",
+    )
+    .unwrap();
+    assert!(admin.secretary(decision.clone()).await.is_err());
+    let after = p.board();
+    assert_eq!(after["project_version"], before["project_version"]);
+    assert_eq!(after["orders"][0]["state"], "SUBMITTED");
+    db.execute("DROP TRIGGER interrupt_decision", []).unwrap();
+    let approved = admin.secretary(decision.clone()).await.unwrap();
+    assert_eq!(approved["order_state"], "ACCEPTED");
+    assert_eq!(approved["approved_revision"], 2);
+    let head = p.board();
+    assert_eq!(head["orders"][0]["state"], "ACCEPTED");
+    assert_eq!(
+        head["project_version"]["snapshot_id"],
+        before["orders"][0]["integration"]["snapshot_id"]
+    );
+    daemon.stop();
+    let _restart = p.start();
+    let replay = admin.secretary(decision).await.unwrap();
+    assert_eq!(replay["replay"], true);
+    assert_eq!(replay["operation_id"], approved["operation_id"]);
+    assert_eq!(p.board()["project_version"], head["project_version"]);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshot_versions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn personal_version_approval_rechecks_the_grant_after_preflight() {
+    let (p, before, decision) = pending();
+    let _daemon = p.start();
+    let admin = AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
+    let service = admin.secretary(json!({"action":"status"})).await.unwrap();
+    admin.secretary(json!({"action":"access","version":service["version"],"project":"snap","instance":before["instance"],"enabled":false})).await.unwrap();
+    assert!(admin.secretary(decision).await.is_err());
+    let after = p.board();
+    assert_eq!(after["project_version"], before["project_version"]);
+    assert_eq!(after["orders"][0]["state"], "SUBMITTED");
+}

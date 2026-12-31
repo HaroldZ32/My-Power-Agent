@@ -109,7 +109,13 @@ impl ControlPlaneHandle {
                     let _guard = self.lifecycle_lock.lock().await;
                     self.secretary_store(req).await?
                 } else {
-                    self.secretary_store(req).await?
+                    let result = self.secretary_store(req.clone()).await?;
+                    if result["verify_submission"].is_object() {
+                        self.approve_submission(req, &result["verify_submission"])
+                            .await?
+                    } else {
+                        result
+                    }
                 };
                 if let Some(dispatch) = reply
                     .as_object_mut()
@@ -526,7 +532,7 @@ impl ControlPlaneHandle {
             // Keep result summaries isolated from previous instructions,
             // chat history, private memory, business tools and native prompts.
             let instruction=match report["kind"].as_str() {
-                Some("root_submitted") => "Summarize the verified submission, evidence and unresolved risks. It is awaiting human acceptance on the project board.",
+                Some("root_submitted") => "Summarize the verified submission, evidence and unresolved risks. Human acceptance is pending.",
                 Some("root_question") => "Explain the unresolved question and its verified choices. Ask for the user's decision without deciding.",
                 Some("root_scope") => "Explain the requested scope change. Ask the user to review the affected paths in the permission request before deciding.",
                 Some("root_reconcile") => "An earlier run has an unknown outcome. Ask the user to check the original receipt. Never assume failure or repeat the request.",
@@ -623,6 +629,9 @@ impl ControlPlaneHandle {
             if turn["resume_id"].is_string() {
                 input["answer_to"] = turn["root_question_id"].clone();
             }
+        }
+        if let Some(Value::String(guidance)) = input.get_mut("planning_guidance") {
+            guidance.push_str(prompts::GIT_DELIVERY);
         }
         self.service_turn(role, &status, input, None).await
     }

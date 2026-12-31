@@ -2,6 +2,20 @@
 //! supplies technical details during read-only planning.
 use super::*;
 
+pub(in crate::store::work::personal::requests) fn promotion_request(
+    review: &Value,
+    uid: &str,
+    version: u64,
+    note: &str,
+    key: String,
+) -> Value {
+    let g = &review["group"];
+    json!({"action":"version.promote","id":review["id"],"order_version":review["version"],
+        "integration_id":g["id"],"revision":g["revision"],"snapshot_id":g["snapshot_id"],
+        "verification_run":g["verification"]["run"],"expected_instance":uid,
+        "version":version,"note":note,"request_id":key})
+}
+
 fn goal_choice(o: &Order) -> String {
     let title: String = o
         .outcome
@@ -252,11 +266,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value) -> Result<Preview> {
                 input["note"] = json!(field(a, "note")?)
             }
             if op == "accept" && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal") {
-                let g = &result["group"];
-                input = json!({"action":"version.promote","id":o.id,"order_version":o.version,"integration_id":g["id"],
-                    "revision":g["revision"],"snapshot_id":g["snapshot_id"],"verification_run":g["verification"]["run"],
-                    "expected_instance":uid,"version":b.version,"note":field(a,"note")?,
-                    "request_id":format!("chat-{}-version",sha256_hex(call.key()))});
+                input = promotion_request(
+                    &result,
+                    &uid,
+                    b.version,
+                    field(a, "note")?,
+                    format!("chat-{}-version", sha256_hex(call.key())),
+                );
                 promotion::execute(db, &project, &uid, &input, None)?;
             } else {
                 b.apply(&p, "0", &input)?;

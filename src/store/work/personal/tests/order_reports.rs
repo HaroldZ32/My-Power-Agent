@@ -593,3 +593,96 @@ fn v17_result_evidence_keeps_a_complete_digest_and_the_final_caveat() {
     assert_eq!(withheld["order_receipt"]["evidence"], "[withheld]");
     assert!(!withheld.to_string().contains("redaction-fixture"));
 }
+
+// Start at the current composer and issue a real root. Only subsequent
+// worker results are injected, at the same boundary as the v2 cases above.
+fn issued_assignment() -> (Store, String) {
+    let (mut s, t, spec) = dispatch_v2::setup_v2(true);
+    let mut call = dispatch_v2::tool(
+        &t,
+        &json!({"item":1,"intent":"execute","project_ref":spec["project_ref"],
+        "goal":spec["outcome"],"constraints":{"work_kind":"read_only","delivery":"local_only"}}),
+    );
+    call["tool"] = json!("assignment_create");
+    let rec = s.secretary(&call).unwrap().value;
+    finish(
+        &s.db,
+        &json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],
+        "answer":mint_random_hex(8).unwrap()}),
+    )
+    .unwrap();
+    for _ in 0..12 {
+        let out = s
+            .execute_control(ControlCommand::AdvanceAssignment)
+            .unwrap()
+            .value;
+        if out["due_ms"].as_i64().is_none_or(|due| due > now_ms()) {
+            break;
+        }
+    }
+    let id: String =
+        s.db.query_row(
+            "SELECT id FROM chat_requests WHERE state='item_pending' AND body->>'operation_id'=?",
+            [rec["operation_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let q = requests::get(&s.db, &id).unwrap();
+    let receipt=s.secretary(&json!({"action":"personal.decide","id":id,"revision":q["revision"],
+         "decision":"approve","review_id":q["review_id"],"presented_format":crate::secretary::ASSIGNMENT_DIRECT_FORMAT})).unwrap().value;
+    let root:String=s.db.query_row("SELECT d.order_id FROM order_dispatch d JOIN dispatch_items i USING(source,slot,uid)
+        JOIN dispatch_call_items m ON m.operation_id=i.evidence WHERE m.protocol=3 AND m.assignment_ref=? AND i.evidence=?",
+        params![rec["assignment_ref"].as_str(),rec["operation_id"].as_str()],|row|row.get(0)).unwrap();
+    assert_eq!(receipt["goal"], root);
+    (s, root)
+}
+
+#[test]
+fn assignment_delivery_rework_has_one_report_per_version_and_no_self_wakes() {
+    let (mut s, root) = issued_assignment();
+    // A wake can upsert an existing row. A row count alone would miss it.
+    s.db.execute_batch("CREATE TEMP TRIGGER no_insert_advance BEFORE INSERT ON assignment_outbox WHEN NEW.kind='advance'
+        BEGIN SELECT RAISE(ABORT,'unexpected_insert'); END;
+        CREATE TEMP TRIGGER no_update_advance BEFORE UPDATE ON assignment_outbox WHEN NEW.kind='advance'
+        BEGIN SELECT RAISE(ABORT,'unexpected_update'); END;").unwrap();
+    assert_eq!(board(&s.db).orders[0].id, root);
+    let mut revisions = vec![];
+    for pass in 1..=2 {
+        let evidence = mint_random_hex(24).unwrap();
+        change(&mut s, |b| submit(&mut b.orders[0], &evidence)).unwrap();
+        let version = board(&s.db).orders[0].version;
+        revisions.push(version);
+        for _ in 0..2 {
+            change(&mut s, |_| {}).unwrap();
+            consume(&mut s, false).unwrap();
+        }
+        let page = reports(&s);
+        assert_eq!(page.len(), pass);
+        let current: Vec<_> = page
+            .iter()
+            .map(|r| &r["order_receipt"])
+            .filter(|r| r["status"] == "current")
+            .collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["order_id"], root);
+        assert_eq!(current[0]["revision"], version);
+        assert_eq!(current[0]["evidence"], evidence);
+        change(&mut s, |b| {
+            let o = &mut b.orders[0];
+            o.state = if pass == 1 { "READY" } else { "ACCEPTED" }.into();
+            o.version += 1;
+        })
+        .unwrap();
+        assert!(reports(&s)
+            .iter()
+            .all(|r| r["order_receipt"]["evidence"].is_null() && r["answer"].is_null()));
+    }
+    assert!(revisions[1] > revisions[0]);
+    assert_eq!(count(&s.db, "superseded"), 1);
+    assert_eq!(count(&s.db, "accepted"), 1);
+    let counts:(i64,i64,i64)=s.db.query_row("SELECT (SELECT count(*) FROM order_dispatch),
+        (SELECT count(*) FROM order_events),count(DISTINCT version) FROM order_events
+        WHERE order_id=? AND kind='root_submitted' AND audience='human:0' AND visible_ref IS NOT NULL",
+        [root],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(counts, (1, 2, 2));
+}

@@ -15,7 +15,7 @@ pub(super) fn legacy_launch(db: &Connection, key: &str) -> Value {
 pub(super) fn setup() -> (Store, Value, Value) {
     setup_v2(false)
 }
-fn setup_v2(intake: bool) -> (Store, Value, Value) {
+pub(super) fn setup_v2(intake: bool) -> (Store, Value, Value) {
     let mut s = store();
     team(&mut s, "delta");
     let uid = knowledge::uid(&s.db, "delta").unwrap();

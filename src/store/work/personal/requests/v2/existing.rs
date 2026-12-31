@@ -3,7 +3,7 @@
 use super::*;
 use action::ExistingGoal;
 
-fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value> {
+fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value, operation: &str) -> Result<Value> {
     if tool == "chat_follow" {
         return follow::preview(db, t, spec);
     }
@@ -31,16 +31,6 @@ fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value
     {
         return conflict("stale_goal_revision");
     }
-    // Snapshot promotion needs a separate version proof. Never turn it
-    // into a bare acceptance of the order.
-    if spec.action == action::ExistingAction::Accept
-        && order
-            .integration
-            .as_ref()
-            .is_some_and(|x| x["kind"] == "goal")
-    {
-        return conflict("version_approval_required");
-    }
     let mut input = json!({"action":spec.action,"id":order.id});
     if let Some(note) = &spec.note {
         input["note"] = json!(note);
@@ -49,8 +39,29 @@ fn preview(db: &Connection, t: &Value, tool: &str, spec: &Value) -> Result<Value
     let mut context = json!({"project":name,"instance":spec.project_ref,"version":b.version,
         "leader":target["leader"],"appointment":target["appointment"]});
     context["grant"] = target["manager_version"].clone();
-    b.apply(&p, "0", &input)?;
-    review["next_state"] = json!(b.orders[i].state);
+    if spec.action == action::ExistingAction::Accept
+        && order
+            .integration
+            .as_ref()
+            .is_some_and(|g| g["kind"] == "goal")
+    {
+        context["baseline"] = promotion::head(db, &spec.project_ref)?;
+        if let Some(previous) = order.feedback.last().filter(|v| v["by"] == "0") {
+            review["last_rework"] = json!({"version":previous["version"], "note":previous["note"]});
+        }
+        input = plans::goal::promotion_request(
+            &review,
+            &spec.project_ref,
+            b.version,
+            field(&input, "note")?,
+            format!("dispatch-{operation}-version"),
+        );
+        promotion::execute(db, name, &spec.project_ref, &input, None)?;
+        review["next_state"] = json!("ACCEPTED");
+    } else {
+        b.apply(&p, "0", &input)?;
+        review["next_state"] = json!(b.orders[i].state);
+    }
     Ok(json!({"kind":"goal","target":context,"action":spec.action,"order":review,"input":input}))
 }
 
@@ -132,7 +143,8 @@ pub(super) fn propose(
             params![call.key(),root],|r|r.get::<_,bool>(0))? {return conflict("resume_already_consumed");}
         item=db.query_row("SELECT coalesce(max(item),0)+1 FROM dispatch_call_items WHERE source_id=? AND op_kind=?",params![source,kind],|r|r.get(0))?;
     }
-    let effect = preview(db, call.turn, call.tool, spec)?;
+    let op = mint_random_hex(16)?;
+    let effect = preview(db, call.turn, call.tool, spec, &op)?;
     if dismiss
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE identity=? AND kind='plan'
@@ -148,7 +160,6 @@ pub(super) fn propose(
     {
         return conflict("item_request_pending");
     }
-    let op = mint_random_hex(16)?;
     // Only the four typed scheduling operations arrive here as chat_order.
     // preview validates the original grant, live appointment, board and scope.
     // receipt() has inherited any disclosures from the parent turn.
@@ -188,10 +199,11 @@ pub(super) fn apply(
     parent: &Value,
     q: &Value,
     req: &Value,
+    proof: Option<&crate::snapshot::VersionProof>,
 ) -> Result<ControlOutcome> {
     provenance::check_review(tx, parent, q, req)?;
     let op = field(q, "operation_id")?;
-    let effect = preview(tx, parent, field(q, "tool")?, &q["input"])?;
+    let effect = preview(tx, parent, field(q, "tool")?, &q["input"], op)?;
     if effect!=q["effect"] || q["review_id"]!=sha256_hex(&json!([op,effect,q["envelope"]]).to_string())
         || !tx.query_row("SELECT EXISTS(SELECT 1 FROM dispatch_call_items m JOIN dispatch_sources s ON m.source_id=s.id
            WHERE m.operation_id=? AND m.call_id=? AND s.request=? AND s.session=? AND s.audience=? AND s.sealed=1)",
@@ -200,6 +212,23 @@ pub(super) fn apply(
     }
     if q["matter_dismiss"] == true {
         return follow::apply(tx, parent, op, &effect);
+    }
+    if effect["input"]["action"] == "version.promote" {
+        // No decision is written until immutable bytes have been verified
+        // outside the worker and this exact review has been checked again.
+        let target = &effect["target"];
+        let project = field(target, "project")?;
+        let uid = field(target, "instance")?;
+        let input = &effect["input"];
+        let Some(proof) = proof else {
+            return Ok(ControlOutcome::plain(json!({"verify_submission":{
+                "project":project,"instance":uid,"from":target["baseline"]["snapshot_id"],
+                "to":input["snapshot_id"]}})));
+        };
+        let mut out = promotion::execute(tx, project, uid, input, Some(proof))?;
+        out.value = json!({"state":"done","operation_id":op,"order_id":input["id"],
+            "order_state":"ACCEPTED","approved_revision":out.value["revision"]});
+        return Ok(out);
     }
     commit_order(tx, op, &effect, &q["input"])
 }
