@@ -40,16 +40,21 @@ fn assignment_receipt_names_the_staffing_role_without_claiming_acceptance() {
     let (mut s, t, spec) = setup();
     let mut staff = create(&t, &spec, 1);
     staff["args"]["intent"] = json!("staff");
-    staff["args"]["constraints"] = json!({"restrictions":mint_random_hex(9).unwrap()});
+    staff["args"]["constraints"] =
+        json!({"restrictions":mint_random_hex(9).unwrap(),"review":"before_dispatch"});
     let mut note = create(&t, &spec, 2);
     note["args"]["intent"] = json!("record");
     let batch = invoke(
         &t,
         "assignment_create",
-        &json!({"items":[staff["args"],note["args"]]}),
+        &json!({"items":[staff["args"],note["args"],create(&t,&spec,3)["args"]]}),
     );
     let rows = s.secretary(&batch).unwrap().value["items"].clone();
     assert_eq!(rows[0]["state"], "registered");
+    assert_eq!(rows[0]["intent"], "staff");
+    assert_eq!(rows[1]["intent"], "record");
+    assert_eq!(rows[2]["intent"], "execute");
+    assert!(rows[2].get("staffing_planner_role").is_none());
     assert_eq!(rows[0]["staffing_planner_role"], "general_manager");
     assert!(rows[0].get("accepted").is_none());
     assert!(rows[0].get("manager").is_none());
@@ -58,12 +63,13 @@ fn assignment_receipt_names_the_staffing_role_without_claiming_acceptance() {
         &t,
         "assignment_revise",
         &json!({
-            "assignment_ref":rows[0]["assignment_ref"], "item":3, "expected_revision":1,
+            "assignment_ref":rows[0]["assignment_ref"], "item":4, "expected_revision":1,
             "changes":{"intent":"record"}
         }),
     );
     let revised = s.secretary(&revise).unwrap().value;
     assert_eq!(revised["state"], "revised");
+    assert_eq!(revised["intent"], "record");
     assert!(revised.get("staffing_planner_role").is_none());
     // Replaying the first operation must still describe the original revision.
     assert_eq!(s.secretary(&batch).unwrap().value["items"], rows);

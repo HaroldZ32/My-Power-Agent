@@ -26,9 +26,10 @@ pub fn assignment_tools() -> Vec<Value> {
         fields.remove(key);
     }
     limits["restrictions"] = json!({"type":"string","minLength":1,"description":"One string for hard requirements, including any staffing limits, roles, models and exclusions. Keep the user's meaning."});
+    limits["review"]["description"] = json!("Review of project work before dispatch. Approval of a staffing plan is a separate decision.");
     let mut delta = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
         "project_ref":reference,"new_project":{"type":"string","minLength":1,"description":"Name requested for a project that does not yet exist."},
-        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"create: only create a project. staff: delegate team planning or formation to the general manager. The secretary records the brief and reports the receipt. Independent one-time roster changes use chat_staffing. record: only register privately. execute: request work, including any prerequisite project creation, staffing and review in this same item."},
+        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"Scope of this delegation. create: only create a project. staff: delegate a team proposal or formation to the general manager, leaving project work for a separate decision. record: only register privately. execute: delegate project work itself, with any prerequisites on this same item."},
         "goal":{"type":"string","minLength":1},"constraints":{"type":"object","additionalProperties":false,"properties":limits},
         "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
     }});
@@ -55,7 +56,7 @@ pub fn assignment_tools() -> Vec<Value> {
         .unwrap()
         .push(json!("changes"));
     vec![
-        json!({"name":"assignment_create","description":"Register each independent delegated goal with a stable positive item number per user turn. Use items for independent outcomes. A goal requiring a new team to perform work is one execute item with staffing constraints. For attachments select ordered 1-based source_indices on each item. Keep the original number across retries. Registration alone never proves dispatch.","inputSchema":batch}),
+        json!({"name":"assignment_create","description":"Register each independent delegated goal with a stable positive item number per user turn. Use items for independent outcomes. Preserve the purpose of a proposed team in goal. Use intent to distinguish staffing alone from a mandate to perform the work. For attachments select ordered 1-based source_indices on each item. Keep the original number across retries. Registration alone never proves dispatch.","inputSchema":batch}),
         json!({"name":"assignment_revise","description":"Revise or pause a verified assignment before issuance. Use a stable positive item number within this turn, the assignment reference and its current revision.","inputSchema":edit}),
         json!({"name":"assignment_withdraw","description":"Withdraw a verified assignment before issuance. Keep the original operation and existing project or staff.","inputSchema":cancel}),
         json!({"name":"assignment_read","description":"Read private assignments. Fetch one by assignment_ref, start a list (optionally prioritize a selected_ref or project_ref), or continue with cursor alone. An excerpt never authorizes a change.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
