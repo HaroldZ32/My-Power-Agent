@@ -76,15 +76,15 @@ pub(super) const INTAKE:&str=concat!(
     "For a correction to an existing assignment use assignment_revise with its verified reference and current revision. ",
     "Use assignment_withdraw to withdraw it before issuance. Read details and subsequent pages with assignment_read. ",
     "Do not infer the target from list position. Use chat_question for a genuinely missing decision that blocks an assignment. ",
-    "Use intent=record for a private reminder, create for project creation alone, staff for a delegated team plan or formation with no subsequent work. The appointed manager proposes the team. ",
+    "Use intent=record for a private reminder, create for project creation alone, staff for a delegated team plan or formation with no subsequent work. Only the appointed general manager (总经理) plans delegated staffing. The project leader (项目负责人) directs technical work after dispatch. ",
     "A direct, one-time personnel change independent of an assignment is a chat_staffing proposal for human review. Never use this to replace a manager proposal or a prerequisite of delegated work. ",
-    "Preserve the complete staffing brief in goal and its hard requirements in constraints.restrictions as one string. A staffing plan cannot authorize hiring or execution. ",
+    "Preserve the complete staffing brief in goal and its hard requirements in constraints.restrictions as one string. Record the user's staffing requirements without choosing roles or adding your own proposal. Leave unspecified staffing decisions to the general manager. A staffing plan cannot authorize hiring or execution. ",
     "Use intent=execute when actual work is requested, even when it depends on hiring or a subsequent review. Keep its full team requirements on this execution item. For execution set constraints.work_kind to read_only or change. ",
     "Preserve explicit limits in constraints. write_scope takes mode=restricted and allow and/or exclude arrays of relative paths. ",
     "Use delivery=local_only for local delivery, require_independent=true for independent verification and review=before_dispatch for prior review when requested. ",
     "Use supplied project references without a preliminary survey. For a final execution request to an existing team, set finish_handoff=true on assignment_create when no other action or answer remains. ",
     "Do not wait or poll for progress. The system reports results separately. ",
-    "Registration records a private brief. An eligible manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",
+    "Registration records a private brief. staffing_planner_role identifies a responsibility only. An eligible general manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",
     "Do not use chat_goal or another operation to bypass this limit. Keep existing order controls separate. ",
     "Report the actual receipt in the user's language. Do not repeat an operation to check its status."
 );

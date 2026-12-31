@@ -36,6 +36,42 @@ fn next(s: &mut Store, t: &Value, attach: bool) -> Value {
 }
 
 #[test]
+fn assignment_receipt_names_the_staffing_role_without_claiming_acceptance() {
+    let (mut s, t, spec) = setup();
+    let mut staff = create(&t, &spec, 1);
+    staff["args"]["intent"] = json!("staff");
+    staff["args"]["constraints"] = json!({"restrictions":mint_random_hex(9).unwrap()});
+    let mut note = create(&t, &spec, 2);
+    note["args"]["intent"] = json!("record");
+    let batch = invoke(
+        &t,
+        "assignment_create",
+        &json!({"items":[staff["args"],note["args"]]}),
+    );
+    let rows = s.secretary(&batch).unwrap().value["items"].clone();
+    assert_eq!(rows[0]["state"], "registered");
+    assert_eq!(rows[0]["staffing_planner_role"], "general_manager");
+    assert!(rows[0].get("accepted").is_none());
+    assert!(rows[0].get("manager").is_none());
+    assert!(rows[1].get("staffing_planner_role").is_none());
+    let revise = invoke(
+        &t,
+        "assignment_revise",
+        &json!({
+            "assignment_ref":rows[0]["assignment_ref"], "item":3, "expected_revision":1,
+            "changes":{"intent":"record"}
+        }),
+    );
+    let revised = s.secretary(&revise).unwrap().value;
+    assert_eq!(revised["state"], "revised");
+    assert!(revised.get("staffing_planner_role").is_none());
+    // Replaying the first operation must still describe the original revision.
+    assert_eq!(s.secretary(&batch).unwrap().value["items"], rows);
+    assert_eq!(count(&s.db, "assignment_attempts"), 0);
+    assert_eq!(count(&s.db, "work_orders"), 0);
+}
+
+#[test]
 fn assignments_keep_their_first_operation_and_use_immutable_revision_receipts() {
     let (mut s, t, spec) = setup();
     let first = create(&t, &spec, 1);

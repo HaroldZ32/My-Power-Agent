@@ -386,9 +386,9 @@ impl Input<'_> {
             .filter(|i| *i > 0)
             .ok_or_else(|| Error::Request("invalid_assignment_item".into()))?;
         let digest = sha256_hex(&args.to_string());
-        if let Some((id, op, revision, old, answer)) = db
+        if let Some((id, op, revision, old, answer, staff)) = db
             .query_row(
-                "SELECT a.id,a.operation_id,r.revision,r.digest,r.authority->>'$.answer.resume' FROM assignment_revisions r
+                "SELECT a.id,a.operation_id,r.revision,r.digest,r.authority->>'$.answer.resume',r.intent='staff' FROM assignment_revisions r
              JOIN assignments a ON a.id=r.assignment_id WHERE r.turn=? AND r.kind=? AND r.item=?",
                 params![key, kind, item],
                 |row| {
@@ -396,7 +396,7 @@ impl Input<'_> {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,row.get::<_,Option<String>>(4)?,
+                        row.get::<_, String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,bool>(5)?,
                     ))
                 },
             )
@@ -410,7 +410,7 @@ impl Input<'_> {
             if !stored.visible(db, field(&self.turn["to"], "identity")?)? {
                 return not_found("assignment_not_found");
             }
-            return Ok(receipt(&stored, &op, revision, item, kind));
+            return Ok(receipt(&stored, &op, revision, item, kind, staff));
         }
         if consumed_answer(db, self.turn)? {
             return conflict("resume_already_consumed");
@@ -473,17 +473,28 @@ impl Input<'_> {
         if !outbox::register(db, &r.id)? {
             return conflict("assignment_registration_failed");
         }
-        Ok(receipt(&r, &r.operation, r.revision, item, kind))
+        Ok(receipt(
+            &r,
+            &r.operation,
+            r.revision,
+            item,
+            kind,
+            r.intent == Intent::Staff,
+        ))
     }
 }
 
-fn receipt(r: &Record, op: &str, revision: i64, item: i64, kind: &str) -> Value {
+fn receipt(r: &Record, op: &str, revision: i64, item: i64, kind: &str, staff: bool) -> Value {
     let state = match kind {
         "withdraw" => "withdrawn",
         "revise" => "revised",
         _ => "registered",
     };
     let mut reply = json!({"state":state,"assignment_ref":r.id,"operation_id":op,"revision":revision,"item":item});
+    // The planning role describes this revision's policy, never a current seat or acceptance.
+    if staff && kind != "withdraw" {
+        reply["staffing_planner_role"] = json!("general_manager");
+    }
     if r.revision == revision
         && r.ceiling["capability"] == CAPABILITY
         && r.project.is_some()
