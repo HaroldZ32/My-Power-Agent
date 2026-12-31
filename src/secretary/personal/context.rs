@@ -27,7 +27,8 @@ pub(super) fn project_ref(turn: &Value, r: &Value, secretary: bool) -> Value {
         entry["goal_route"] = json!("manager");
         if r["manager_epoch"].is_number()
             && r["leader"].is_string()
-            && turn["assignment_capability"].is_null()
+            && (turn["assignment_capability"].is_null()
+                || turn["assignment_direct_format"] == crate::secretary::ASSIGNMENT_DIRECT_FORMAT)
             && turn["source"] == "local_human_composer"
             && turn["request_id"].is_string()
             && turn["to"]["role"] == "secretary"

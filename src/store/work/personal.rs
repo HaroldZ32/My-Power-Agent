@@ -26,7 +26,9 @@ pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::platform;
 pub(super) use requests::v2::{
     approve_tx,
-    assignments::{assignment_approved, assignment_limits, assignment_review},
+    assignments::{
+        assignment_approved, assignment_limits, assignment_review, direct as direct_review,
+    },
     dependencies::advance_dependencies,
     tool_tx,
 };
@@ -517,6 +519,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
             // Stamp the authenticated intake, never a host launch or replay.
             body["appointment_consent_format"] =
                 json!(crate::secretary::APPOINTMENT_CONSENT_FORMAT);
+            body["assignment_direct_format"] = json!(crate::secretary::ASSIGNMENT_DIRECT_FORMAT);
             body["assignment_office"] = json!({"agent":office["agent"],"epoch":office["epoch"],
                 "future_projects":office["policy"]["scope"]=="organization"
                     && office["policy"]["level"]==2 && director::authority::in_term(&office["policy"],time)});

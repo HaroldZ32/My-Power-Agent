@@ -20,8 +20,12 @@ pub(super) fn ready(db: &Connection, source: &str, after: &[After]) -> Result<bo
              JOIN project_instances p ON p.uid=i.uid AND p.project=i.constraints_json->>'project'
              LEFT JOIN order_dispatch d ON d.source=i.source AND d.slot=i.slot AND d.uid=i.uid
              JOIN dispatch_sources s ON s.id=m.source_id
-             WHERE m.source_id=?1 AND m.protocol=2 AND m.op_kind='root' AND (m.item=?2 OR m.operation_id=?3)
-                AND m.call_id IS NOT NULL AND s.sealed=1",
+             WHERE m.source_id=?1 AND m.op_kind='root' AND (m.item=?2 OR m.operation_id=?3)
+                AND s.sealed=1 AND ((m.protocol=2 AND m.call_id IS NOT NULL) OR
+                   (m.protocol=3 AND m.assignment_ref=i.constraints_json->>'assignment_ref'
+                    AND EXISTS(SELECT 1 FROM assignments a WHERE a.id=m.assignment_ref
+                     AND a.source_id=m.source_id AND a.operation_id=m.operation_id AND a.item=m.item
+                     AND a.bound_uid=i.uid AND a.withdrawn_ms IS NULL AND a.revision=i.constraints_json->>'assignment_revision')))",
             params![source,item,operation],
             |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))
         ).optional()? else {
@@ -30,7 +34,15 @@ pub(super) fn ready(db: &Connection, source: &str, after: &[After]) -> Result<bo
         if *kind == Receipt::Approved {
             if !db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests q JOIN dispatch_sources s ON s.request=q.turn AND s.audience=q.identity AND s.session=q.session
                 WHERE s.id=? AND q.body->>'operation_id'=? AND q.kind='plan' AND q.state='done' AND q.decision->>'decision'='approve'
-                  AND q.decision->>'review_id'=q.body->>'review_id' AND q.receipt->>'operation_id'=?)",params![source,op,op],|r|r.get::<_,bool>(0))?{return Ok(false);}
+                  AND q.decision->>'review_id'=q.body->>'review_id' AND q.receipt->>'operation_id'=?)
+                OR EXISTS(SELECT 1 FROM dispatch_items i JOIN chat_requests q ON q.id=i.constraints_json->>'$.direct_approval.id'
+                  JOIN assignments a ON a.id=i.constraints_json->>'assignment_ref' AND a.revision=i.constraints_json->>'assignment_revision'
+                  JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision AND r.turn=q.turn
+                  WHERE i.source=?1 AND i.evidence=?2 AND q.identity=a.audience AND q.state='done'
+                   AND q.decision->>'decision'='approve' AND q.decision->>'id'=q.id AND q.decision->>'revision'=q.revision
+                   AND q.decision->>'presented_format'=i.constraints_json->>'assignment_direct_format'
+                   AND q.decision->>'review_id'=i.constraints_json->>'$.direct_approval.review_id'
+                   AND q.decision->>'review_id'=q.body->>'review_id' AND q.receipt->>'operation_id'=?3)",params![source,op,op],|r|r.get::<_,bool>(0))?{return Ok(false);}
             continue;
         }
         let Some(goal) = goal else {
@@ -60,6 +72,10 @@ fn resume(
     let spec: Create = decode(saved["create"].to_string())?;
     if !ready(tx, source, &spec.after)? {
         return Ok(None);
+    }
+    if saved["dispatch_protocol"] == 3 {
+        // The root transaction re-reads the exact decision and source on every wake.
+        return issuance::create(tx, op, saved).map(Some);
     }
     let t = receipt(tx, parent)?;
     current(tx, &t)?;
@@ -167,11 +183,16 @@ pub(in crate::store::work) fn advance_dependencies(
     let mut stmt=tx.prepare("SELECT s.request,i.source,i.evidence,i.constraints_json FROM dispatch_items i
          JOIN dispatch_call_items m ON m.operation_id=i.evidence AND m.source_id=i.source AND m.item=i.slot+1
          JOIN dispatch_sources s ON s.id=i.source
-         WHERE m.call_id IS NOT NULL AND m.op_kind='root' AND i.constraints_json->>'dispatch_protocol'=2
-           AND json_array_length(i.constraints_json,'$.create.after')>0
+         WHERE m.op_kind='root' AND json_array_length(i.constraints_json,'$.create.after')>0 AND (
+          (m.call_id IS NOT NULL AND i.constraints_json->>'dispatch_protocol'=2
            AND NOT EXISTS(SELECT 1 FROM dispatch_actions a WHERE a.source=i.source AND a.slot=i.slot AND a.uid=i.uid)
            AND NOT EXISTS(SELECT 1 FROM chat_requests q WHERE q.turn=s.request AND q.kind='plan'
-               AND q.body->>'operation_id'=m.operation_id AND q.state!='done')
+               AND q.body->>'operation_id'=m.operation_id AND q.state!='done'))
+          OR (m.protocol=3 AND i.constraints_json->>'dispatch_protocol'=3
+            AND i.constraints_json->>'$.direct_approval.id' IS NOT NULL
+            AND EXISTS(SELECT 1 FROM assignments a WHERE a.id=m.assignment_ref AND a.withdrawn_ms IS NULL
+              AND a.revision=i.constraints_json->>'assignment_revision')
+            AND NOT EXISTS(SELECT 1 FROM dispatch_actions d WHERE d.action='root' AND d.source=i.source AND d.slot=i.slot)))
          ORDER BY i.rowid")?;
     let blocked = stmt
         .query_map([], |r| {

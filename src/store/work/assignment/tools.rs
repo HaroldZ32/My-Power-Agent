@@ -21,10 +21,12 @@ pub fn assignment_tools() -> Vec<Value> {
         "project_ref",
         "pending",
         "dispatch",
-        "after",
     ] {
         fields.remove(key);
     }
+    limits["override_manager"] = json!({"type":"boolean","const":true,"description":"Only when this human explicitly asks to bypass the current manager. Requires route leader, override_source and separate human approval. Omit both override fields for a vacant office."});
+    limits["override_source"] = json!({"type":"string","description":"Copy this project's authenticated override_source_ref only for a bypass explicitly requested by the current human."});
+    limits["after"]["description"]=json!("For one-time direct dispatch, wait for the specified receipts of other items in this same user request.");
     limits["restrictions"] = json!({"type":"string","minLength":1,"description":"One string for hard requirements, including any staffing limits, roles, models and exclusions. Keep the user's meaning."});
     limits["review"]["description"] = json!("Review of project work before dispatch. Approval of a staffing plan is a separate decision.");
     let mut delta = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{

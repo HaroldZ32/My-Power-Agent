@@ -5,6 +5,7 @@ use database::assignments::{Locator, SourceKind, SourceRef};
 use decide::{Binding, Block, Facts, InFlight, Intent, Route, Step};
 use rusqlite::Transaction;
 mod advance;
+pub(super) mod approval;
 mod command;
 pub(super) mod creation;
 mod decide;
