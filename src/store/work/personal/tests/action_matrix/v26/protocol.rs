@@ -810,8 +810,7 @@ fn v26_directory_reference_never_aliases_a_different_live_name() {
     let req = call(&t, "chat_project", json!({"action":"resume","project":uid}));
     let e = s
         .secretary(&req)
-        .err()
-        .expect("ambiguous project must be rejected");
+        .expect_err("ambiguous project must be rejected");
     assert_eq!(e.code(), "ambiguous_project_reference");
     assert_eq!(
         s.db.query_row("SELECT count(*) FROM chat_requests", [], |r| r
