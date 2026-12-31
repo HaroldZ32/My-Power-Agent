@@ -8,6 +8,7 @@ mod evidence;
 pub(super) mod handoff;
 pub(super) mod outbox;
 mod pending;
+mod snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +73,7 @@ pub(super) struct Thread {
     hidden: BTreeMap<String, (i64, BTreeSet<String>)>,
     pub outbox: outbox::Outbox,
     revision: u64,
+    cursor: snapshot::Cursor,
     control_id: Option<Value>,
     transfer_review: Option<Value>,
 }
@@ -120,16 +122,21 @@ impl Thread {
     }
 
     fn switch(&mut self, page: &Value, draft: &mut Draft) {
-        let next = text(&page["peer"]["address"]["identity"]);
-        if next != self.identity() {
+        let next = &page["peer"]["address"];
+        if *next != self.peer["address"] {
             self.drafts
-                .insert(self.identity().to_owned(), std::mem::take(draft));
-            *draft = self.drafts.remove(next).unwrap_or_default();
+                .insert(self.peer["address"].to_string(), std::mem::take(draft));
+            *draft = self.drafts.remove(&next.to_string()).unwrap_or_default();
         }
         self.live.clear();
         self.reading = reading::Viewport::default();
         self.binding = None;
-        self.set_page(page, false);
+        self.revision += 1;
+        self.cursor = snapshot::Cursor::default();
+        self.outbox.switched();
+        self.panel = None;
+        self.transfer_review = None;
+        self.control_id = None;
     }
 
     // Esc has a single target. A parked consultation must never capture the key
@@ -208,7 +215,10 @@ impl Thread {
     }
 
     fn set_page(&mut self, page: &Value, older: bool) {
-        if !older {
+        // Unmarked legacy pages use the local barrier. For ordered
+        // views only the store can tell which request was read last.
+        if !older && !self.cursor.ordered() {
+            self.outbox.switched();
             self.revision += 1;
         }
         let same_peer = self.peer["address"] == page["peer"]["address"];
@@ -297,17 +307,29 @@ impl App {
             };
             req["before"] = json!(before);
         }
-        let mut page = client.secretary(req).await?;
+        let mut page = match client.secretary(req).await {
+            Ok(page) => page,
+            Err(e) => {
+                self.reset_personal_view(false);
+                return Err(e);
+            }
+        };
         if !older && page["peer"]["address"] == self.personal.peer["address"] {
             self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
                 client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
             }).await?;
         }
-        if page["ok"] != true || (older && page["peer"]["address"] != self.personal.peer["address"])
+        if page["ok"] != true
+            || !page["peer"]["address"].is_object()
+            || (self.personal.peer["address"].is_object()
+                && page["peer"]["address"] != self.personal.peer["address"])
         {
+            self.reset_personal_view(false);
             return Err("invalid_personal_page".into());
         }
-        self.personal.set_page(&page, older);
+        if !self.install_page(&page, older) {
+            return Ok(());
+        }
         self.sync_personal_panel(older);
         if self.personal_home() && self.editing() {
             self.mark_personal_seen(client).await?;
@@ -318,13 +340,11 @@ impl App {
 
     fn sync_personal_panel(&mut self, keep_focus: bool) {
         if self.personal.panel.as_ref().is_some_and(|panel| {
-            (panel.request["native"] == true
-                || panel.request["decision"]["decision"] == "manager_advice")
-                && !self
-                    .personal
-                    .pending
-                    .iter()
-                    .any(|item| item["id"] == panel.request["id"])
+            !self.personal.pending.iter().any(|item| {
+                item["id"] == panel.request["id"]
+                    && item["revision"] == panel.request["revision"]
+                    && item["state"] == panel.request["state"]
+            })
         }) {
             self.personal.panel = None;
             self.notice = tr("Host request closed", "宿主请求已结束").into();
@@ -692,7 +712,16 @@ impl App {
                 let page = client
                     .secretary(json!({"action":"personal.list","to":to}))
                     .await?;
+                if page["ok"] != true
+                    || !page["peer"]["address"].is_object()
+                    || (!to.is_null() && page["peer"]["address"] != to)
+                {
+                    return Err("personal_recipient_changed".into());
+                }
                 self.personal.switch(&page, &mut self.composer.draft);
+                if !self.install_page(&page, false) {
+                    return Ok(());
+                }
                 self.mark_personal_seen(&client).await?;
                 self.composer.disconnected = false;
                 self.notice.clear();

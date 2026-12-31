@@ -250,6 +250,25 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         Err(e) => view["unavailable"] = json!(e.code()),
     }
     requests::page(db, &mut view)?;
+    // A silent expiry has no write to trigger a stream notification.
+    // The local terminal must retire the page without waiting for input.
+    let office = director::appointment_terms(db)?;
+    let now = now_ms();
+    let expiry = office["policy"]["expires_ms"]
+        .as_i64()
+        .into_iter()
+        .chain(
+            view["pending"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["expires_ms"].as_i64()),
+        )
+        .filter(|expiry| *expiry > now)
+        .min();
+    if let Some(end) = expiry {
+        view["view_until_ms"] = json!(end);
+    }
     activity::page(db, &mut view)?;
     for item in view["items"].as_array_mut().into_iter().flatten() {
         reports::display(db, item)?;

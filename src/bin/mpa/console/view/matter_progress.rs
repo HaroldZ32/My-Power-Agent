@@ -94,7 +94,7 @@ fn evidence(t: &Value, p: &Value) -> String {
         "receipt" => tr("Receipt saved", "回执已保存").to_owned(),
         "done" => tr("Step complete", "已完成一步").to_owned(),
         "answered" => tr("Answer received", "已收到答复").to_owned(),
-        _ => tr("Instruction received", "已收到交办").to_owned(),
+        _ => tr("Message received", "已收到消息").to_owned(),
     }
 }
 

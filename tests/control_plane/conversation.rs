@@ -957,5 +957,52 @@ async fn private_turns_require_a_local_client_and_internal_transitions_are_not_p
     let error=local.secretary(json!({"action":"personal.send","request_id":"unknown","to":view["peer"]["address"],"text":"x","fingerprint":"none"})).await.unwrap_err();
     assert!(error.contains("upgrade_required_dispatch_v2"), "{error}");
     assert!(local.secretary(json!({"action":"personal.send","dispatch_protocol":2,"request_id":"unknown","to":view["peer"]["address"],"text":"x","fingerprint":"none"})).await.is_err());
-    assert_eq!(view, local.secretary(list).await.unwrap());
+    let mut later = local.secretary(list).await.unwrap();
+    assert!(view["view_epoch"].is_string());
+    assert!(view["snapshot_seq"].as_u64().unwrap() > 0);
+    assert!(later["snapshot_seq"].as_u64() > view["snapshot_seq"].as_u64());
+    later["snapshot_seq"] = view["snapshot_seq"].clone();
+    assert_eq!(view, later);
+}
+
+#[tokio::test]
+async fn home_view_scope_and_service_restarts_invalidate_old_watermarks() {
+    let ws = TempWorkspace::new("home-views");
+    let start =
+        || HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let daemon = start();
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let mut events = local.subscribe_personal().await.unwrap();
+    let list = json!({"action":"personal.list"});
+    let old = local.secretary(list.clone()).await.unwrap();
+    local
+        .create_project("demo", &ws.repo_dir("demo"), false)
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let ev = events.next_event().await.unwrap().unwrap();
+            if ev.payload["view_epoch"].is_string() && ev.payload["view_epoch"] != old["view_epoch"]
+            {
+                return ev.payload;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(event.get("items").is_none());
+    assert!(event.get("project").is_none());
+    let current = local.secretary(list.clone()).await.unwrap();
+    assert_ne!(current["view_epoch"], old["view_epoch"]);
+    if current["view_epoch"] == event["view_epoch"] {
+        assert!(
+            current["snapshot_seq"].as_u64().unwrap() > event["snapshot_seq"].as_u64().unwrap()
+        );
+    }
+    drop(events);
+    drop(daemon);
+    let _restart = start();
+    let again = local.secretary(list).await.unwrap();
+    assert_ne!(again["view_epoch"], current["view_epoch"]);
+    assert_ne!(again["view_epoch"], old["view_epoch"]);
 }

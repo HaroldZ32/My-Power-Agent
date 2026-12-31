@@ -1514,15 +1514,28 @@ async fn personal_events(State(state): State<AdminState>) -> Result<Response, Ap
     if state.mode != "live-unix" || state.bearer_token.is_some() {
         return Err(ControlError::Invalid("personal_local_only".into()).into());
     }
-    let rx = require_control(&state)?.event_bus().subscribe_personal();
+    let bus = require_control(&state)?.event_bus();
+    let rx = bus.subscribe_personal();
+    let views = bus.subscribe_home();
     let stream = futures_util::stream::unfold(
-        (rx, state.shutdown),
-        |(mut rx, mut shutdown)| async move {
+        (rx, views, state.shutdown),
+        |(mut rx, mut views, mut shutdown)| async move {
             let payload = tokio::select! {
                 _=wait_for_shutdown(&mut shutdown)=>return None,
+                change=views.changed()=> {
+                    change.ok()?;
+                    views.borrow_and_update().clone()
+                },
                 event=rx.recv()=> match event {
-                    Ok(value)=>value,
-                    Err(broadcast::error::RecvError::Lagged(_))=>json!({}),
+                    Ok(value) if value["text"].is_string()=>value,
+                    // An asynchronous wakeup is only a hint. Reuse the
+                    // last committed watermark, never number it on arrival.
+                    Ok(_)=> {
+                        let mut hint=views.borrow().clone();
+                        hint["refresh"]=json!(true);
+                        hint
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_))=>json!({"reset":true}),
                     Err(broadcast::error::RecvError::Closed)=>return None,
                 }
             };
@@ -1534,7 +1547,7 @@ async fn personal_events(State(state): State<AdminState>) -> Result<Response, Ap
             let data = json!({"kind":kind,"seq":0,"project_name":"","timestamp_ms":crate::orchestrator::now_ms(),"payload":payload});
             Some((
                 Ok::<_, Infallible>(Event::default().event(kind).data(data.to_string())),
-                (rx, shutdown),
+                (rx, views, shutdown),
             ))
         },
     );

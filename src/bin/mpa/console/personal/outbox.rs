@@ -26,10 +26,14 @@ impl Job {
             app = previous;
             active = false;
         }
-        if !active && matches!(self.event, Event::Page(..)) {
-            app.personal.outbox.loading = false;
-            app.personal.outbox.invalidate();
-            return Ok(());
+        if let Event::Page(revision, ..) = &self.event {
+            if !active {
+                if app.personal.revision == *revision {
+                    app.personal.outbox.loading = false;
+                    app.personal.outbox.invalidate();
+                }
+                return Ok(());
+            }
         }
         app.outbox_event(self.event, jobs)
     }
@@ -287,6 +291,19 @@ impl Outbox {
     pub(in crate::console) fn invalidate(&mut self) {
         self.dirty = true;
     }
+    pub(super) fn switched(&mut self) {
+        self.loading = false;
+        self.dirty = false;
+    }
+
+    pub(super) fn suspend(&mut self, reload: bool) {
+        self.loading = false;
+        self.dirty = reload;
+        for queue in self.queues.values_mut() {
+            queue.resume = false;
+        }
+    }
+
     fn get(&mut self, id: &str) -> Result<&mut Queue> {
         if !self.queues.contains_key(id) {
             let queue = Queue::open(location(id)?, id).map_err(|e| e.to_string())?;
@@ -578,23 +595,31 @@ impl App {
         match event {
             Event::Seen => {}
             Event::Page(revision, peer, result) => {
-                self.personal.outbox.loading = false;
-                if self.personal.revision != revision
-                    || self.personal.peer["address"] != peer
-                    || !self.personal_home()
-                    || self.composer.disconnected
-                {
+                if self.personal.revision != revision || self.personal.peer["address"] != peer {
                     return Ok(());
                 }
+                self.personal.outbox.loading = false;
+                if !self.personal_home() || self.composer.disconnected {
+                    self.personal.outbox.invalidate();
+                    return Ok(());
+                }
+                let page = match result {
+                    Ok(page) => page,
+                    Err(e) => {
+                        self.reset_personal_view(false);
+                        return Err(e);
+                    }
+                };
                 if self.dialog.is_some()
                     || self.composer.menu.is_some()
-                    || self.personal.outbox.dirty
+                    || (self.personal.outbox.dirty && !self.personal.cursor.ordered())
                 {
-                    self.personal.outbox.dirty = true;
+                    self.personal.outbox.invalidate();
                     return Ok(());
                 }
-                let page = result?;
-                self.personal.set_page(&page, false);
+                if !self.install_page(&page, false) {
+                    return Ok(());
+                }
                 // Buffered keys and paste still belong to the composer.
                 self.sync_personal_panel(event::poll(Duration::ZERO).unwrap_or(true));
                 if self.editing() {
@@ -650,9 +675,14 @@ impl App {
                     self.personal.outbox.queues.remove(&id);
                 }
                 if same && self.personal_home() && !self.composer.disconnected {
-                    self.personal.revision += 1;
+                    if !self.personal.cursor.ordered() {
+                        self.personal.revision += 1;
+                        self.personal.outbox.loading = false;
+                    }
                     self.personal.outbox.dirty = true;
-                    if !self.personal.turns.iter().any(|v| v["request_id"] == key) {
+                    if self.personal.cursor.receipt(&item)
+                        && !self.personal.turns.iter().any(|v| v["request_id"] == key)
+                    {
                         let seq = item["seq"].as_i64();
                         let at = self
                             .personal
