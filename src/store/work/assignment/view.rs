@@ -77,6 +77,12 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         "order_id":r.order,"leader":leader,"assigned_to":Value::Null,
         "effect":if r.order.is_some(){"issued"}else if r.withdrawn{"withdrawn"}else if r.revision==1{"registered"}else{"revised"}});
     planning::project(db, r, &f, &mut entry)?;
+    if r.directory_only() {
+        entry["leader"] = Value::Null;
+    }
+    if r.ceiling["capability"] == CAPABILITY {
+        issuance::project(db, r, &f, &mut entry)?;
+    }
     if detail {
         entry["goal"] = json!(r.goal);
         entry["constraints"] = r.constraints.clone();

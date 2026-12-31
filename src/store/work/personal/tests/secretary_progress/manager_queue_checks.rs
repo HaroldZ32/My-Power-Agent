@@ -1,6 +1,7 @@
 //! Use the regular v2 mailbox entry to reserve a single structured item. No model session
 //! or natural-language intent is used to create a source or pick a recipient.
 use super::*;
+mod assignments;
 
 fn reservation() -> (Store, Value) {
     reserve_for(false)

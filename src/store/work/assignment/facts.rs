@@ -83,7 +83,13 @@ impl Record {
         {
             return Ok(false);
         }
-        secretary::report_access(db, project, uid)
+        Ok(self.directory_only() || secretary::report_access(db, project, uid)?)
+    }
+
+    // A one-off goal reference lets the human see their private brief.
+    // It cannot be used to read orders, results or the project directory.
+    pub fn directory_only(&self) -> bool {
+        self.ceiling["capability"] == CAPABILITY && self.authority["project"]["goal_only"] == true
     }
 
     pub fn facts(&self, db: &Connection) -> Result<Facts> {
@@ -106,7 +112,7 @@ impl Record {
             if let Some((status, stopped)) = state {
                 paused |= status != "active" || stopped;
                 appointed = leader(db, uid)?;
-                authorized &= secretary::report_access(db, project, uid)?;
+                authorized &= self.directory_only() || secretary::report_access(db, project, uid)?;
                 if office["agent"].is_string()
                     && director::authority::permits_dispatch(
                         &office["policy"],
@@ -174,7 +180,7 @@ impl Record {
             project: binding,
             needs_appointment: self.needs_appointment,
             leader: appointed.is_some(),
-            execution: false,
+            execution: issuance::permitted(self),
             decision: false,
             route,
             flight,

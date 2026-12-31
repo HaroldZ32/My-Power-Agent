@@ -333,6 +333,26 @@ impl Panel {
 
     // Only this version has a renderer. Tie the declaration to what was
     // actually drawn, including the leaf id and the particular choice list.
+    fn assignment_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        let effect = &r["effect"];
+        (self.item_review()
+            && self.subject.is_none()
+            && r["native"] != true
+            && r["review_id"].is_string()
+            && r["assignment_ref"].is_string()
+            && r["assignment_revision"].is_i64()
+            && effect["assignment_format"] == agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT
+            && effect["assignment_ref"] == r["assignment_ref"]
+            && effect["assignment_revision"] == r["assignment_revision"]
+            && effect["dispatcher"].is_string()
+            && effect["manager_epoch"].is_i64()
+            && effect["leader"].is_string()
+            && effect["input"]["item"].is_i64()
+            && effect["input"]["outcome"].is_string()
+            && effect["target"]["instance"].is_string())
+        .then(|| json!([r["id"], r["revision"], r["review_id"], effect]))
+    }
     fn seat_binding(&self) -> Option<Value> {
         let r = &self.request;
         if self.subject.is_some()
@@ -464,6 +484,12 @@ impl Panel {
             || (choice == "edit" && self.item_review())
         {
             req["review_id"] = self.request["review_id"].clone();
+        }
+        if choice == "approve"
+            && self.presented.is_some()
+            && self.presented == self.assignment_binding()
+        {
+            req["presented_format"] = json!(agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT);
         }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
             req["share_project"] = json!(true);
@@ -780,7 +806,7 @@ impl Panel {
                 tr("An answer grants no authority.", "回答不代表授权。")
             )
         };
-        let binding = self.seat_binding();
+        let binding = self.seat_binding().or_else(|| self.assignment_binding());
         let body = if self.transfer == Transfer::Review {
             body
         } else if binding.is_some() && !self.plan() {

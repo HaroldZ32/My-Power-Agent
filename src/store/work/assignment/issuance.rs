@@ -1,0 +1,231 @@
+//! Eligibility for an ordinary manager decision. This module only freezes
+//! a proposal. The shared root writer rechecks it against the same inputs.
+use super::*;
+use crate::store::dispatch::{Action, Binding};
+use facts::Record;
+
+pub(super) fn permitted(r: &Record) -> bool {
+    let original = &r.authority["project"];
+    r.ceiling["capability"] == CAPABILITY
+        && r.authority["capability"] == CAPABILITY
+        && r.intent == Intent::Execute
+        && !r.needs_appointment
+        && r.sources.is_empty()
+        && r.constraints["work_kind"].is_string()
+        && r.constraints["route"] != "leader"
+        && r.ceiling["office"]["agent"].is_string()
+        && original["manager"] == r.ceiling["office"]["agent"]
+        && original["manager_epoch"] == r.ceiling["office"]["epoch"]
+        && original["leader"].is_string()
+        && original["appointment"].is_string()
+        && original["project_ref"] == json!(r.uid)
+        && original["project"] == json!(r.project)
+}
+
+pub(super) fn route(r: &Record, f: &Facts) -> Option<Route> {
+    let mut candidate = f.clone();
+    if !permitted(r) || !matches!(f.route, Route::Offline | Route::Manager) {
+        return None;
+    }
+    candidate.route = Route::Manager;
+    // Disclosure requires a local review of the frozen effect. No manager
+    // host can see the proposal while that review is pending.
+    candidate.review = false;
+    if candidate.flight == InFlight::Dispatch {
+        candidate.flight = InFlight::None;
+    }
+    (decide::decide(&candidate) == Step::ReserveManager).then_some(f.route)
+}
+
+fn stale() -> Error {
+    Error::Conflict("assignment_dispatch_changed".into())
+}
+
+fn binding(db: &Connection, r: &Record) -> Result<Binding> {
+    db.query_row("SELECT a.bound_uid,a.source_id,a.item-1 FROM assignments a
+        JOIN dispatch_call_items m ON m.source_id=a.source_id AND m.assignment_ref=a.id
+         AND m.item=a.item AND m.operation_id=a.operation_id
+        JOIN dispatch_sources s ON s.id=a.source_id AND s.request=a.origin_turn
+        JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience
+        JOIN assignment_revisions first ON first.assignment_id=a.id AND first.revision=1
+        JOIN assignment_revisions cur ON cur.assignment_id=a.id AND cur.revision=a.revision
+        JOIN personal_turns t ON t.request_id=cur.turn AND t.identity=s.audience
+        WHERE a.id=?1 AND a.bound_uid=?2 AND a.operation_id=?3 AND a.revision=?4 AND a.withdrawn_ms IS NULL
+         AND m.protocol=3 AND m.op_kind='root' AND m.call_id IS NULL AND m.question_id IS NULL AND m.api_ref IS NULL
+         AND s.sealed=1 AND s.issuer='0' AND s.device='local' AND a.audience=s.audience
+         AND a.issuer=s.issuer AND a.device=s.device AND s.original=p.body->>'text'
+         AND p.body->>'session'=s.session AND p.body->>'source'='local_human_composer'
+         AND p.body->>'assignment_capability'=?5 AND first.authority=a.authority AND first.turn=s.request
+         AND first.origin_node=?6 AND cur.origin_node=?6 AND first.item=a.item AND cur.project_uid=a.bound_uid
+         AND t.body->>'session'=cur.authority->>'session' AND t.body->>'source'='local_human_composer'
+         AND t.body->>'assignment_capability'=?5 AND t.body->>'dispatch_protocol'=2
+         AND t.body->>'$.model.origin'='secretary' AND t.body->>'cancelling' IS NOT 1
+         AND t.body->>'reason' IS NOT 'cancelled' AND p.body->>'reason' IS NOT 'cancelled'
+         AND p.body->>'cancelling' IS NOT 1",
+        params![r.id,r.uid,r.operation,r.revision,CAPABILITY,origin(db)?],
+        |row|Ok(Binding{uid:row.get(0)?,source:row.get(1)?,slot:row.get::<_,i64>(2)? as u64})).optional()?.ok_or_else(stale)
+}
+
+fn proposal(db: &Connection, r: &Record, b: &Binding) -> Result<Value> {
+    let mut args = r.constraints.clone();
+    args.as_object_mut()
+        .ok_or_else(stale)?
+        .remove("restrictions");
+    args["action"] = json!("create");
+    args["item"] = json!(b.slot + 1);
+    args["project_ref"] = json!(b.uid);
+    args["outcome"] = match r.constraints["restrictions"].as_str() {
+        Some(extra) => json!(format!("{}\n{}", r.goal, extra)),
+        None => json!(r.goal),
+    };
+    let spec = action::decode_create(&args, action::Entry::Directory, false)?
+        .pop()
+        .ok_or_else(stale)?;
+    let mut limits =
+        personal::assignment_limits(db, &r.id, r.revision, &r.authority["project"], &spec)?;
+    limits["dispatch_protocol"] = json!(3);
+    limits["assignment_ref"] = json!(r.id);
+    limits["assignment_revision"] = json!(r.revision);
+    limits["review_sources"] = json!(r.reviews);
+    Ok(limits)
+}
+
+pub(super) fn retire(db: &Connection, r: &Record) -> Result<()> {
+    binding(db, r)?
+        .item()
+        .retire_assignment(db, &r.id, r.revision, &r.operation)
+}
+
+pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<bool> {
+    if route(r, f) != Some(Route::Manager) || f.flight != InFlight::None {
+        return Ok(false);
+    }
+    let b = binding(db, r)?;
+    let limits = match proposal(db, r, &b) {
+        Ok(limits) => limits,
+        Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let attempt = mint_random_hex(16)?;
+    if !b
+        .item()
+        .reserve_assignment(db, &r.operation, &limits, &attempt)?
+    {
+        return Ok(false);
+    }
+    planning::restored(db, &r.id)?;
+    if !r.reviews.is_empty() || limits["create"]["review"] == "before_dispatch" {
+        personal::assignment_review(db, &r.operation, &limits)?;
+    }
+    Ok(true)
+}
+
+pub(in crate::store::work) fn validate(
+    db: &Connection,
+    op: &str,
+    saved: &Value,
+    issuing: bool,
+) -> Result<()> {
+    let r = facts::load(db, field(saved, "assignment_ref")?)?;
+    let f = r.facts(db)?;
+    if r.operation != op
+        || saved["assignment_revision"] != r.revision
+        || f.question
+        || f.unknown
+        || !matches!(
+            r.dispatch.as_deref(),
+            Some("reserved" | "sent" | "completed")
+        )
+    {
+        return Err(stale());
+    }
+    if f.paused {
+        return conflict("manager_project_paused");
+    }
+    match route(&r, &f) {
+        Some(Route::Manager) => (),
+        Some(Route::Offline) => return conflict("manager_offline"),
+        _ => return Err(stale()),
+    }
+    let b = binding(db, &r)?;
+    let mut live = proposal(db, &r, &b)?;
+    let manager = b.item().lookup(db, Action::Manager)?.ok_or_else(stale)?;
+    if manager.operation != op || b.item().lookup(db, Action::Root)?.is_some() {
+        return Err(stale());
+    }
+    if saved["reviewed"] == true {
+        personal::assignment_approved(db, op, &manager.attempt, &live)?;
+        live["reviewed"] = json!(true);
+    } else if !r.reviews.is_empty() || saved["create"]["review"] == "before_dispatch" {
+        return conflict("manager_review_pending");
+    }
+    if live != *saved {
+        return Err(stale());
+    }
+    if issuing {
+        let reply = manager.receipt.ok_or_else(stale)?;
+        if manager.state != "completed"
+            || reply["ticket"]["assignment_ref"] != r.id
+            || reply["ticket"]["assignment_revision"] != r.revision
+            || reply["ticket"]["attempt"] != manager.attempt
+            || reply["submission"]["operation_id"] != op
+            || reply["submission"]["assignee_ref"] != reply["ticket"]["assignee_ref"]
+            || !(reply["submission"]["recommendation"] == "as_requested"
+                || reply["submission"]["recommendation"] == "needs_review"
+                    && saved["reviewed"] == true)
+        {
+            return Err(stale());
+        }
+        personal::manager_queue::validate_approval(db, op, &manager.attempt, &reply)?;
+    }
+    Ok(())
+}
+
+pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -> Result<()> {
+    if r.withdrawn {
+        return Ok(());
+    }
+    if let Some(order) = r.order.as_ref() {
+        let owner=db.query_row("SELECT coalesce(o.constraints_json->>'$.resolved_assignee.agent',o.constraints_json->>'leader')
+            FROM order_dispatch o JOIN assignments a ON o.source=a.source_id AND o.slot=a.item-1
+            WHERE a.id=? AND o.uid=a.bound_uid AND o.order_id=? AND o.constraints_json->>'assignment_ref'=a.id
+             AND o.constraints_json->>'assignment_revision'=a.revision",
+             params![r.id,order],|row|row.get::<_,Option<String>>(0)).optional()?.flatten();
+        out["assigned_to"] = json!(owner);
+        return Ok(());
+    }
+    if !permitted(r) {
+        return Ok(());
+    }
+    let slot=db.query_row("SELECT t.state,EXISTS(SELECT 1 FROM chat_requests q WHERE q.body->>'manager_attempt'=t.attempt
+         AND q.body->>'assignment_ref'=?1 AND q.body->>'assignment_revision'=?2 AND q.state IN ('item_pending','item_deferred'))
+        FROM dispatch_actions d JOIN dispatch_attempts t USING(action,operation,attempt)
+        JOIN dispatch_items i USING(uid,source,slot)
+        WHERE d.operation=?3 AND d.action='manager' AND i.constraints_json->>'assignment_ref'=?1
+          AND i.constraints_json->>'assignment_revision'=?2",
+        params![r.id,r.revision,r.operation],|row|Ok((row.get::<_,String>(0)?,row.get::<_,bool>(1)?))).optional()?;
+    if let Some((state, pending)) = slot {
+        if pending {
+            out["state"] = json!("needs_review");
+            out["blocked"] = json!("pending_approval");
+        } else if matches!(state.as_str(), "cancelled" | "completed" | "unsent") {
+            out["state"] = json!("blocked");
+            out["blocked"] = json!("decision_expired");
+        } else if matches!(state.as_str(), "reserved" | "sent")
+            && f.authorized
+            && !f.paused
+            && !f.manager_changed
+            && !f.leader_changed
+        {
+            out["state"] = json!("awaiting_manager_decision");
+            out["blocked"] = json!(if f.route == Route::Offline {
+                "manager_offline"
+            } else {
+                "dispatch_reserved"
+            });
+        }
+    } else if decide::decide(f) == Step::ReserveManager {
+        out["state"] = json!("registered");
+    }
+    Ok(())
+}

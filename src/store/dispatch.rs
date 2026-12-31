@@ -5,6 +5,7 @@
 //! share the mailbox transaction. The host is called only after commit.
 //! An in-memory SQLite connection implements the same contract in tests.
 use super::*;
+mod assignment;
 mod claim;
 pub use claim::{end, observe, Claim, Observation};
 

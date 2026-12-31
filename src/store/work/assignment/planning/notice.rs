@@ -25,7 +25,7 @@ pub(super) fn offline(db: &Connection, r: &Record, time: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn restored(db: &Connection, id: &str) -> Result<()> {
+pub(in crate::store::work::assignment) fn restored(db: &Connection, id: &str) -> Result<()> {
     db.execute("UPDATE assignment_plans SET blocked_since_ms=NULL WHERE assignment_id=? AND purpose=? AND blocked_since_ms IS NOT NULL",params![id,PURPOSE])?;
     Ok(())
 }
@@ -38,7 +38,8 @@ pub(super) fn eligible(db: &Connection, id: &str, target: &Value) -> Result<bool
             .and_then(|s| s.parse::<i64>().ok())
             != r.ceiling["office"]["epoch"].as_i64()
         || !r.visible(db, &r.audience)?
-        || route(db, &r, &r.facts(db)?)? != Some(Route::Offline)
+        || (route(db, &r, &r.facts(db)?)? != Some(Route::Offline)
+            && issuance::route(&r, &r.facts(db)?) != Some(Route::Offline))
     {
         return Ok(false);
     }
@@ -75,7 +76,10 @@ pub(in crate::store::work::assignment) fn project(
     f: &Facts,
     entry: &mut Value,
 ) -> Result<()> {
-    if r.ceiling["capability"] != CAPABILITY {
+    if !matches!(
+        r.ceiling["capability"].as_str(),
+        Some("manager_plan" | CAPABILITY)
+    ) {
         return Ok(());
     }
     if let Some(phase)=db.query_row("SELECT phase FROM assignment_hosts WHERE assignment_id=? AND purpose=? AND released_ms IS NULL",

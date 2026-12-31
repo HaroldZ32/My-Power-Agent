@@ -6,7 +6,7 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<bool> {
     // A withdrawal still needs one final advance (e.g. to stop a worker).
     Ok(db.execute("INSERT INTO assignment_outbox(kind,dedup,assignment_id,target,version,state,due_ms)
         SELECT 'advance','item/'||a.id,a.id,json_object('consumer',a.authority->>'capability'),1,'pending',?2 FROM assignments a
-        WHERE a.id=?1 AND a.authority->>'capability' IN ('intake','manager_plan') AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1)
+        WHERE a.id=?1 AND a.authority->>'capability' IN ('intake','manager_plan','manager_dispatch') AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1)
         ON CONFLICT(kind,dedup) DO UPDATE SET version=version+1,state='pending',
             due_ms=excluded.due_ms,failures=0,error=NULL,receipt=NULL
             WHERE assignment_outbox.target->>'consumer'=excluded.target->>'consumer'",
@@ -144,7 +144,7 @@ pub(super) fn expand(
 }
 
 pub(super) fn next(db: &Connection) -> Result<Option<i64>> {
-    Ok(db.query_row("SELECT due_ms FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan')
+    Ok(db.query_row("SELECT due_ms FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan','manager_dispatch')
         ORDER BY due_ms,dedup LIMIT 1",[],|r|r.get(0)).optional()?)
 }
 

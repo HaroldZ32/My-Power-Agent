@@ -74,7 +74,8 @@ pub(super) const INTAKE:&str=concat!(
     "For a correction to an existing assignment use assignment_revise with its verified reference and current revision. ",
     "Use assignment_withdraw to withdraw it before issuance. Read details and subsequent pages with assignment_read. ",
     "Do not infer the target from list position. Use chat_question for a genuinely missing decision that blocks an assignment. ",
-    "Registration records a private brief. An eligible manager can separately accept staffing planning. Report acceptance only with the named receipt. No project creation, appointment or work order is implied. ",
+    "Use intent=execute only for requested work, with constraints.work_kind and any required delivery or write limits. Preserve requests for review before dispatch. ",
+    "Registration records a private brief. An eligible manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",
     "Do not use chat_goal or another operation to bypass this limit. Keep existing order controls separate. ",
     "Report the actual receipt in the user's language. Do not repeat an operation to check its status."
 );

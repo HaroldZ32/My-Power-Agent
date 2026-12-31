@@ -81,7 +81,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
     let uid = knowledge::uid(db, &p.name)?;
     let mut stmt = db.prepare_cached(
         "SELECT order_id,constraints_json FROM order_dispatch
-        WHERE uid=? AND constraints_json->>'dispatch_protocol'=2",
+        WHERE uid=? AND constraints_json->>'dispatch_protocol' IN (2,3)",
     )?;
     let mut rows = stmt.query([&uid])?;
     let mut grants = BTreeMap::new();

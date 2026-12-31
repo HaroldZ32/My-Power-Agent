@@ -1,6 +1,7 @@
 //! A transport call can carry several operations. Neither its random ID nor
 //! the current leaf of a paged question identifies a business operation.
 use super::*;
+pub(in crate::store::work) mod assignments;
 pub(in crate::store::work) mod dependencies;
 pub(in crate::store::work::personal) mod direct;
 mod existing;
@@ -959,7 +960,21 @@ pub(in crate::store::work) fn approve_tx(
     if q["dispatch_protocol"] != 2 || q["kind"] != "plan" || q["reviewed_operation"] == true {
         return decide(tx, req).map(ControlOutcome::plain);
     }
-    models::check_fields(req, &["action", "id", "revision", "decision", "review_id"])?;
+    if q["assignment_ref"].is_string() {
+        models::check_fields(
+            req,
+            &[
+                "action",
+                "id",
+                "revision",
+                "decision",
+                "review_id",
+                "presented_format",
+            ],
+        )?;
+    } else {
+        models::check_fields(req, &["action", "id", "revision", "decision", "review_id"])?;
+    }
     if q["revision"] != req["revision"]
         || !req["review_id"].is_string()
         || q["review_id"] != req["review_id"]
@@ -975,6 +990,9 @@ pub(in crate::store::work) fn approve_tx(
         return Ok(ControlOutcome::plain(result));
     }
     current(tx, &parent)?;
+    if q["assignment_ref"].is_string() {
+        return assignments::approve(tx, &q, req);
+    }
     let op = field(&q, "operation_id")?;
     let mut out = if q["existing_goal"] == true || q["matter_dismiss"] == true {
         existing::apply(tx, &parent, &q, req)?

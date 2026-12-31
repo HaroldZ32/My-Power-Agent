@@ -18,7 +18,7 @@ import time
 
 from harness_profiles import BINS, REPO
 from order_dispatch import AUTHOR, LEAD, PEER, sandbox
-from project_protocol import records
+from project_protocol import MANAGER, records
 from roadmap_lab import nonce
 from terminal_lab import Terminal
 
@@ -74,6 +74,13 @@ def watch(lab, log, start):
     previous = None
     while time.monotonic() - start < 230:
         state = observe(lab)
+        state["manager"] = records(lab, """SELECT state,receipt->>'$.ticket.manager',
+               receipt->>'$.ticket.agent',receipt->>'$.ticket.assignment_revision'
+               FROM dispatch_attempts WHERE action='manager' ORDER BY created_ms""")
+        state["assignments"] = records(lab, """SELECT revision,needs_appointment,
+               authority->>'capability' FROM assignments ORDER BY seq""")
+        state["advancing"] = records(lab, """SELECT kind,error FROM assignment_outbox
+               WHERE state='pending' AND kind='advance'""")
         if state != previous:
             print(json.dumps(dict(elapsed=round(time.monotonic()-start, 2), **state)), file=log, flush=True)
             print(round(time.monotonic()-start, 2), state["turns"], state["orders"], len(state["runs"]),
@@ -81,8 +88,19 @@ def watch(lab, log, start):
             previous = state
         if state["decisions"] or any(t[0] == "interrupted" for t in state["turns"]):
             raise AssertionError("handoff requires an unexpected decision or is interrupted")
+        if state["advancing"] and any(e for _, e in state["advancing"]):
+            raise AssertionError("failed assignment advance")
         if state["turns"] and state["turns"][0][0] == "done" and not state["dispatches"]:
-            raise AssertionError("turn completed without dispatch")
+            # The original turn ends at registration. Re-read after checking
+            # the outbox and attempt, since the root can commit between reads.
+            waiting = any(m[0] in ("sent", "reserved") for m in state["manager"])
+            if not state["advancing"] and not waiting and not records(lab, """SELECT 1 FROM dispatch_actions
+                    WHERE action IN ('manager','root') AND EXISTS(SELECT 1 FROM dispatch_attempts t
+                      WHERE t.action=dispatch_actions.action AND t.attempt=dispatch_actions.attempt
+                        AND t.state IN ('reserved','sent','completed'))"""):
+                raise AssertionError("turn completed without an active handoff")
+            if any(m[0] in ("cancelled", "unknown") for m in state["manager"]):
+                raise AssertionError("manager decision unavailable")
         if state["orders"] and state["orders"][0][1] in ("CANCELLED", "FAILED"):
             raise AssertionError("root did not complete")
         if any(k.startswith("root_") and k != "root_submitted" for k, _, _ in state["events"]):
@@ -176,6 +194,11 @@ def run(args):
             print(json.dumps(dict(old_writer=old, writer=61, before_input=initial)), file=log, flush=True)
         else:
             source, files = prepare(lab, args.mode, args.model)
+        lab.spawn(MANAGER)
+        lab.api("secretary", action="profile", role="manager",
+                profile=dict(harness="codex", model=args.model),
+                version=lab.api("secretary", action="status")["version"])
+        lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"], level=2)
         with Terminal(lab).open("en", width=112, height=36) as tty:
             text = input("Reviewed, independently generated turn > ")
             if not text.strip() or text != text.strip() or text.startswith("/") or not text.isprintable():
@@ -185,7 +208,16 @@ def run(args):
             state = watch(lab, log, start)
             [root] = state["dispatches"]
             calls = [c[0] for c in state["calls"]]
-            assert calls.count("chat_goal") == 1 and calls[-1] == "chat_goal"
+            assert calls.count("assignment_create") == 1 and "chat_goal" not in calls
+            assert state["assignments"] == [(1, 0, "manager_dispatch")]
+            assert state["manager"] == [("completed", MANAGER, LEAD, 1)]
+            assert not records(lab, "SELECT 1 FROM assignment_plans")
+            assert records(lab, """SELECT a.revision FROM assignments a
+                      JOIN dispatch_call_items m ON m.assignment_ref=a.id AND m.source_id=a.source_id
+                      JOIN order_dispatch d ON d.source=m.source_id AND d.slot=m.item-1 AND d.uid=a.bound_uid
+                      WHERE m.operation_id=a.operation_id AND m.protocol=3
+                        AND d.constraints_json->>'assignment_revision'=a.revision
+                        AND d.constraints_json->>'assignment_ref'=a.id""") == [(1,)]
             assert state["turns"][0][0] == "done" and state["turns"][0][2] == 1
             assert state["orders"][0][:2] == (root[0], "SUBMITTED")
             assert len(state["orders"]) >= 2 and all(row[1] == "ACCEPTED" for row in state["orders"][1:])

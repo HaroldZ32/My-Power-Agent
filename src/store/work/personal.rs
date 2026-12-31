@@ -23,7 +23,12 @@ pub(in crate::store) use requests::plans::project::{
 };
 pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::platform;
-pub(super) use requests::v2::{approve_tx, dependencies::advance_dependencies, tool_tx};
+pub(super) use requests::v2::{
+    approve_tx,
+    assignments::{assignment_approved, assignment_limits, assignment_review},
+    dependencies::advance_dependencies,
+    tool_tx,
+};
 
 // Dependency and manager callbacks can run after the personal turn ends.
 // Only notify its original audience and only for a new operation receipt.

@@ -20,15 +20,19 @@ pub(super) fn item(
          JOIN dispatch_sources s ON s.id=d.source AND s.sealed=1 AND s.issuer='0'
          JOIN dispatch_items i ON i.source=d.source AND i.slot=d.slot AND i.uid=d.uid
          JOIN dispatch_call_items m ON m.source_id=s.id AND m.item=i.slot+1
-           AND m.protocol=2 AND m.op_kind='root' AND m.operation_id=i.evidence
+           AND m.protocol=i.constraints_json->>'dispatch_protocol' AND m.op_kind='root' AND m.operation_id=i.evidence
          JOIN dispatch_actions a ON a.uid=i.uid AND a.source=s.id AND a.slot=i.slot
            AND a.action='root' AND a.operation=m.operation_id
          JOIN dispatch_attempts t ON t.action=a.action AND t.operation=a.operation AND t.attempt=a.attempt
          WHERE d.uid=?1 AND d.order_id=?2 AND d.source=?3 AND i.constraints_json=d.constraints_json
            AND m.item=d.constraints_json->>'$.create.item'
            AND t.state='completed' AND t.receipt->>'goal'=d.order_id
-           AND ((s.device='local' AND m.call_id IS NOT NULL)
-              OR (s.device!='local' AND m.api_ref=m.operation_id)))",
+           AND ((m.protocol=2 AND ((s.device='local' AND m.call_id IS NOT NULL)
+              OR (s.device!='local' AND m.api_ref=m.operation_id)))
+              OR (m.protocol=3 AND s.device='local' AND m.assignment_ref=i.constraints_json->>'assignment_ref'
+                AND EXISTS(SELECT 1 FROM assignments x WHERE x.id=m.assignment_ref AND x.operation_id=m.operation_id
+                 AND x.source_id=s.id AND x.item=m.item AND x.bound_uid=d.uid AND x.audience=s.audience
+                 AND x.revision=i.constraints_json->>'assignment_revision' AND x.withdrawn_ms IS NULL))))",
         params![uid,root,source.source],
         |r| r.get(0),
     )?)

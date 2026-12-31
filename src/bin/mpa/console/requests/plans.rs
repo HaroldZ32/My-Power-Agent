@@ -626,6 +626,36 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
+    if r["assignment_ref"].is_string() {
+        let e = &r["effect"];
+        let owner = if e["assignee"].is_string() {
+            &e["assignee"]
+        } else {
+            &e["leader"]
+        };
+        lines.insert(
+            0,
+            format!(
+                "{} v{} · {} · {} #{} / {} · {} #{}",
+                tr("Dispatch assignment", "交办派发"),
+                r["assignment_revision"],
+                label(&e["target"]["project"]),
+                tr("Manager", "总经理"),
+                label(&e["dispatcher"]),
+                e["manager_epoch"],
+                tr("Recipient", "经办人"),
+                label(owner)
+            ),
+        );
+        for source in items(&r["review_sources"]) {
+            lines.push(format!(
+                "{} · {} · {}",
+                tr("External reference", "外来材料"),
+                label(&source["view"]),
+                label(&source["call_id"])
+            ));
+        }
+    }
     if r["envelope"]["review"] == "before_dispatch" {
         lines.push(
             tr(

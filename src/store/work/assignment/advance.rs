@@ -8,7 +8,10 @@ fn advance(db: &Connection, id: &str) -> Result<Value> {
         return conflict("assignment_consumer_upgrade_required");
     }
     let facts = current.facts(db)?;
-    if current.ceiling["capability"] == CAPABILITY {
+    if current.ceiling["capability"] != "intake" {
+        if current.ceiling["capability"] == CAPABILITY && issuance::advance(db, &current, &facts)? {
+            return Ok(json!({"revision":current.revision,"checked":true,"manager_queue":true}));
+        }
         planning::advance(db, &current, &facts)?;
         return Ok(json!({"revision":current.revision,"checked":true}));
     }
@@ -23,7 +26,7 @@ fn advance(db: &Connection, id: &str) -> Result<Value> {
     Ok(json!({"revision":current.revision,"checked":true,"intake_only":effect_unavailable}))
 }
 
-fn apply(tx: &Transaction<'_>, key: &str, version: i64) -> Result<()> {
+fn apply(tx: &Transaction<'_>, key: &str, version: i64) -> Result<bool> {
     let (id, target, after, upper) = tx.query_row(
         "SELECT assignment_id,target,cursor,upper_bound FROM assignment_outbox
         WHERE kind='advance' AND dedup=? AND version=? AND state='pending'",
@@ -48,7 +51,7 @@ fn apply(tx: &Transaction<'_>, key: &str, version: i64) -> Result<()> {
             after.ok_or_else(|| Error::Conflict("missing_assignment_cursor".into()))?,
             upper.ok_or_else(|| Error::Conflict("missing_assignment_bound".into()))?,
         )? {
-            return Ok(());
+            return Ok(false);
         }
         json!({"expanded":true})
     };
@@ -57,7 +60,7 @@ fn apply(tx: &Transaction<'_>, key: &str, version: i64) -> Result<()> {
         WHERE kind='advance' AND dedup=? AND version=? AND state='pending'",
         params![receipt.to_string(), key, version],
     )?;
-    Ok(())
+    Ok(receipt["manager_queue"] == true)
 }
 
 pub(super) fn backoff(
@@ -79,12 +82,15 @@ pub(in crate::store) fn consume(db: &mut Connection, time: i64) -> Result<Value>
     if signal.is_some() {
         tx.commit()?;
     } else {
-        let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan') AND due_ms<=?
+        let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan','manager_dispatch') AND due_ms<=?
         ORDER BY due_ms,dedup LIMIT 1",[time],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
         if let Some((key, version)) = item {
-            match apply(&tx, &key, version).and_then(|()| Ok(tx.commit()?)) {
-                Ok(()) => {
-                    reply = json!({"advanced":true});
+            match apply(&tx, &key, version).and_then(|wake| {
+                tx.commit()?;
+                Ok(wake)
+            }) {
+                Ok(wake) => {
+                    reply = json!({"advanced":true,"manager_queue":wake});
                 }
                 Err(error) => {
                     // Failed SQL or a failed commit rolls back only this consumer.
