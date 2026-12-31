@@ -276,9 +276,18 @@ async fn leader_refresh_only_follows_own_issued_term_and_parks_old_draft() {
     };
     {
         let mut app = start();
-        app.outbox_event(Event::Page(0, old.clone(), Ok(fresh.clone())), &mut jobs)
-            .unwrap();
+        // The committed board update invalidates the old view before rereading.
+        app.personal_change(&json!({"view_epoch":"daemon","snapshot_seq":1}));
+        assert!(app.personal.turns.is_empty());
+        assert_eq!(app.personal.issuance_key().as_deref(), Some("own"));
+        let revision = app.personal.revision;
+        app.outbox_event(
+            Event::Page(revision, old.clone(), Ok(fresh.clone())),
+            &mut jobs,
+        )
+        .unwrap();
         assert_eq!(app.personal.peer["address"], next);
+        assert!(app.personal.issuance_key().is_none());
         assert_eq!(app.personal.turns[0]["status"], "done");
         assert!(app.composer.draft.local_sources.is_empty());
         assert_eq!(

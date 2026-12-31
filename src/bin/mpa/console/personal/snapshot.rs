@@ -154,6 +154,9 @@ impl App {
             ..Default::default()
         };
         thread.outbox.suspend(reload);
+        // A board write also rotates the home epoch. Keep only an opaque
+        // lookup key. The receipt and new page must both pass live checks.
+        thread.receipt_lookup = thread.issuance_key();
         thread.turns.clear();
         thread.pending.clear();
         thread.other_pending.clear();

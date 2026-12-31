@@ -54,6 +54,7 @@ pub(super) struct Thread {
     pub model: Value,
     pub unavailable: String,
     pub turns: Vec<Value>,
+    receipt_lookup: Option<String>,
     pub assignment_alerts: Vec<Value>,
     activity: Vec<Value>,
     has_activity: bool,
@@ -147,6 +148,7 @@ impl Thread {
             .rev()
             .find(|t| t["to"] == *to)
             .and_then(|t| t["request_id"].as_str())
+            .or(self.receipt_lookup.as_deref())
             .map(str::to_owned)
     }
 
@@ -332,6 +334,7 @@ impl Thread {
         if older && same_peer {
             return;
         }
+        self.receipt_lookup = None;
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
         self.unavailable = text(&page["unavailable"]).into();
