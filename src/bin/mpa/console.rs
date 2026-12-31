@@ -1225,7 +1225,7 @@ async fn wait_for_action(
 async fn session(
     app: &mut App,
     listener: &mut briefing::Listener,
-    jobs: &mut tokio::task::JoinSet<personal::outbox::Event>,
+    jobs: &mut personal::outbox::Jobs,
 ) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
@@ -1272,7 +1272,7 @@ async fn session(
             None => tokio::select! {
                 result=jobs.join_next(),if !jobs.is_empty()=>{
                     if let Some(result)=result{
-                        if let Err(e)=result.map_err(|e|e.to_string()).and_then(|event|app.outbox_event(event,jobs)){app.notice=e;}
+                        if let Err(e)=result.map_err(|e|e.to_string()).and_then(|job|job.finish(app,jobs)){app.notice=e;}
                     }
                     continue
                 },

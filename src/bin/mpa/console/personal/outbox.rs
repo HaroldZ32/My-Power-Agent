@@ -4,7 +4,42 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::sync::Arc;
 use tokio::task::JoinSet;
+
+pub(in crate::console) type Jobs = JoinSet<Job>;
+
+// The terminal can switch projects or enter a meeting while a request
+// is pending. Route completions back to the exact suspended console.
+pub(in crate::console) struct Job {
+    owner: Arc<()>,
+    event: Event,
+}
+
+impl Job {
+    pub(in crate::console) fn finish(self, mut app: &mut App, jobs: &mut Jobs) -> Result<()> {
+        let mut active = true;
+        while !Arc::ptr_eq(&app.personal.outbox.owner, &self.owner) {
+            let Some(previous) = app.earlier_mut() else {
+                return Ok(());
+            };
+            app = previous;
+            active = false;
+        }
+        if !active && matches!(self.event, Event::Page(..)) {
+            app.personal.outbox.loading = false;
+            app.personal.outbox.invalidate();
+            return Ok(());
+        }
+        app.outbox_event(self.event, jobs)
+    }
+}
+
+// serde_json maps use sorted keys. Bind both persisted and live queues
+// to every address field checked by the daemon during replay.
+fn recipient(address: &Value) -> String {
+    address.to_string()
+}
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Debug)]
 enum State {
@@ -26,6 +61,10 @@ struct Queue {
     path: PathBuf,
     saved: Saved,
     busy: bool,
+    // Process-local permission to drain followers. A read-only receipt
+    // lookup after reopening a queue must never restore this permission.
+    resume: bool,
+    frozen: bool,
 }
 
 fn socket() -> Result<PathBuf> {
@@ -96,8 +135,8 @@ impl Queue {
             Err(e) => return Err(e),
         };
         for m in &saved.messages {
-            if id.is_empty()
-                || m["to"]["identity"] != id
+            if text(&m["to"]["identity"]).is_empty()
+                || recipient(&m["to"]) != id
                 || m["action"] != "personal.send"
                 || m["dispatch_protocol"] != 2
                 || !m["text"].is_string()
@@ -116,10 +155,19 @@ impl Queue {
             _lock: lock,
             saved,
             busy: false,
+            resume: false,
+            frozen: false,
         })
     }
 
     fn commit(&mut self, change: impl FnOnce(&mut Saved)) -> Result<()> {
+        if self.frozen {
+            return Err(tr(
+                "Reopen the outbox to verify storage",
+                "请重新打开发件箱核实存储状态",
+            )
+            .into());
+        }
         let mut next = self.saved.clone();
         change(&mut next);
         let dir = self.path.parent().unwrap();
@@ -132,10 +180,19 @@ impl Queue {
                 temp.as_file().sync_all()?;
                 temp.persist(&self.path)?;
             }
-            fs::File::open(dir)?.sync_all()
+            Ok(())
         };
         save().map_err(|e| format!("{} · {e}", tr("Cannot save outbox", "无法保存发件箱")))?;
         self.saved = next;
+        // Rename/unlink succeeded. Never overwrite it with the pre-change
+        // queue if directory synchronization fails.
+        if let Err(error) = fs::File::open(dir).and_then(|d| d.sync_all()) {
+            self.frozen = true;
+            return Err(format!(
+                "{} · {error}",
+                tr("Verify outbox after restart", "请重启核实发件箱")
+            ));
+        }
         Ok(())
     }
 }
@@ -174,27 +231,39 @@ async fn transfer(client: AdminClient, req: &Value, probe: bool, was_unknown: bo
             .ok()?
             .ok()
     };
+    let mut rejected = false;
     if !probe {
         match call(req.clone()).await {
             Some((200, item)) if item["ok"] == true && verified(req, &item) => {
                 return Outcome::Received(item)
             }
             Some((status, item))
-                if !was_unknown
-                    && item["ok"] == false
+                if item["ok"] == false
                     && item["error"].as_str().is_some_and(|code| {
                         matches!(status, 400 | 403 | 404) && code != "invalid_json"
                             || status == 409 && code == "personal_model_changed"
                     }) =>
             {
-                return Outcome::Rejected
+                if !was_unknown {
+                    return Outcome::Rejected;
+                }
+                rejected = true;
             }
             _ => {}
         }
     }
     let query = json!({"action":"personal.receipt","request_id":req["request_id"]});
-    match call(query).await {
+    reconcile(req, rejected, call(query).await)
+}
+
+fn reconcile(req: &Value, rejected: bool, receipt: Option<(u16, Value)>) -> Outcome {
+    match receipt {
         Some((200, item)) if item["ok"] == true && verified(req, &item) => Outcome::Received(item),
+        Some((404, item))
+            if rejected && item["ok"] == false && item["error"] == "unknown_personal_turn" =>
+        {
+            Outcome::Rejected
+        }
         _ => Outcome::Unknown,
     }
 }
@@ -207,6 +276,7 @@ pub(in crate::console) enum Event {
 
 #[derive(Default)]
 pub(in crate::console) struct Outbox {
+    owner: Arc<()>,
     queues: BTreeMap<String, Queue>,
     opened: Option<String>,
     loading: bool,
@@ -225,7 +295,21 @@ impl Outbox {
         Ok(self.queues.get_mut(id).unwrap())
     }
 
-    fn start(&mut self, jobs: &mut JoinSet<Event>, id: &str, probe: bool) -> Result<()> {
+    fn spawn(
+        &self,
+        jobs: &mut Jobs,
+        task: impl std::future::Future<Output = Event> + Send + 'static,
+    ) {
+        let owner = self.owner.clone();
+        jobs.spawn(async move {
+            Job {
+                owner,
+                event: task.await,
+            }
+        });
+    }
+
+    fn start(&mut self, jobs: &mut Jobs, id: &str, probe: bool) -> Result<()> {
         let q = self.queues.get_mut(id).unwrap();
         if q.busy {
             return Ok(());
@@ -235,12 +319,16 @@ impl Outbox {
         };
         let was_unknown = q.saved.state == State::Unknown;
         let client = AdminClient::connect_unix(socket()?);
+        if q.frozen {
+            return Err("outbox_storage_uncertain".into());
+        }
         if !was_unknown {
             q.commit(|s| s.state = State::Unknown)?
         }
         q.busy = true;
+        q.resume = !probe;
         let id = id.to_owned();
-        jobs.spawn(async move {
+        self.spawn(jobs, async move {
             let result = transfer(client, &req, probe, was_unknown).await;
             Event::Sent(id, text(&req["request_id"]).into(), result)
         });
@@ -248,7 +336,7 @@ impl Outbox {
     }
 
     pub(in crate::console) fn rows(&self, peer: &Value) -> Vec<(&Value, String)> {
-        let Some(q) = self.queues.get(text(&peer["identity"])) else {
+        let Some(q) = self.queues.get(&recipient(peer)) else {
             return vec![];
         };
         let Some(first) = q.saved.messages.front() else {
@@ -295,7 +383,12 @@ impl Outbox {
 
 impl App {
     pub(in crate::console) fn outbox_control(&mut self, discard: bool) {
-        let Some(q) = self.personal.outbox.queues.get(self.personal.identity()) else {
+        let Some(q) = self
+            .personal
+            .outbox
+            .queues
+            .get(&recipient(&self.personal.peer["address"]))
+        else {
             return;
         };
         let Some(first) = q.saved.messages.front() else {
@@ -341,10 +434,10 @@ impl App {
         &mut self,
         op: Operation,
         value: &str,
-        jobs: &mut JoinSet<Event>,
+        jobs: &mut Jobs,
     ) -> Result<()> {
-        let id = self.personal.identity().to_owned();
-        if !self.personal_home() || id.is_empty() {
+        let id = recipient(&self.personal.peer["address"]);
+        if !self.personal_home() || self.personal.identity().is_empty() {
             return Err("personal_recipient_changed".into());
         }
         if op != Operation::Discard {
@@ -401,12 +494,12 @@ impl App {
         self.personal.outbox.start(jobs, &id, false)
     }
 
-    pub(in crate::console) fn pump_outbox(&mut self, jobs: &mut JoinSet<Event>) -> Result<()> {
+    pub(in crate::console) fn pump_outbox(&mut self, jobs: &mut Jobs) -> Result<()> {
         if !self.personal_home() || self.composer.disconnected {
             return Ok(());
         }
-        let id = self.personal.identity().to_owned();
-        if id.is_empty() {
+        let id = recipient(&self.personal.peer["address"]);
+        if self.personal.identity().is_empty() {
             return Ok(());
         }
         let out = &mut self.personal.outbox;
@@ -454,7 +547,7 @@ impl App {
                 .flatten();
             out.loading = true;
             out.dirty = false;
-            jobs.spawn(async move {
+            out.spawn(jobs, async move {
                 let fetch = async {
                     let mut page = client
                         .secretary(json!({"action":"personal.list","to":peer}))
@@ -481,11 +574,7 @@ impl App {
         Ok(())
     }
 
-    pub(in crate::console) fn outbox_event(
-        &mut self,
-        event: Event,
-        jobs: &mut JoinSet<Event>,
-    ) -> Result<()> {
+    pub(in crate::console) fn outbox_event(&mut self, event: Event, jobs: &mut Jobs) -> Result<()> {
         match event {
             Event::Seen => {}
             Event::Page(revision, peer, result) => {
@@ -511,7 +600,7 @@ impl App {
                 if self.editing() {
                     if let Some(req) = self.personal_seen() {
                         let client = AdminClient::connect_unix(socket()?);
-                        jobs.spawn(async move {
+                        self.personal.outbox.spawn(jobs, async move {
                             let _ = tokio::time::timeout(
                                 Duration::from_secs(10),
                                 client.secretary(req),
@@ -523,7 +612,7 @@ impl App {
                 }
             }
             Event::Sent(id, key, outcome) => {
-                let current = self.personal.identity() == id;
+                let current = recipient(&self.personal.peer["address"]) == id;
                 let Some(q) = self.personal.outbox.queues.get_mut(&id) else {
                     return Ok(());
                 };
@@ -551,13 +640,10 @@ impl App {
                         item.clone()
                     }
                 };
+                let resume = q.resume && !self.composer.disconnected;
                 q.commit(|s| {
                     s.messages.pop_front();
-                    s.state = if self.composer.disconnected {
-                        State::Paused
-                    } else {
-                        State::Ready
-                    };
+                    s.state = if !resume { State::Paused } else { State::Ready };
                 })?;
                 let next = q.saved.messages.front().map(|v| v["to"].clone());
                 if next.is_none() {
@@ -575,7 +661,7 @@ impl App {
                         self.personal.turns.insert(at, item);
                     }
                 }
-                if next.is_some_and(|to| to == recipient) && !self.composer.disconnected {
+                if resume && next.is_some_and(|to| to == recipient) {
                     self.personal.outbox.start(jobs, &id, false)?;
                 }
             }
@@ -585,170 +671,4 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn app_at(dir: &Path) -> App {
-        let mut app = App {
-            tab: Tab::Conversation,
-            ..Default::default()
-        };
-        app.personal.peer = json!({"address":{"identity":"p","role":"secretary","id":"7"}});
-        app.personal.model = json!({"fingerprint":"f"});
-        app.room.status = json!({"capabilities":["personal.dispatch.v2"]});
-        let q = Queue::open(dir.join("outbox/queue"), "p").unwrap();
-        app.personal.outbox.queues.insert("p".into(), q);
-        app
-    }
-
-    fn received(req: &Value) -> Value {
-        let mut t = req.clone();
-        t["ok"] = json!(true);
-        t["seq"] = json!(1);
-        t["status"] = json!("queued");
-        t["source"] = json!("local_human_composer");
-        t
-    }
-
-    #[test]
-    fn receipt_requires_exact_human_envelope_and_real_sequence() {
-        let root = tempfile::tempdir().unwrap();
-        let app = app_at(root.path());
-        let r = app
-            .personal
-            .outgoing(&mint_random_hex(8).unwrap(), &["/a".into(), "/b".into()])
-            .unwrap();
-        let good = received(&r);
-        assert!(verified(&r, &good));
-        for (field, bad) in [
-            ("seq", json!(0)),
-            ("seq", json!(-1)),
-            ("request_id", json!("other")),
-            ("text", json!("other")),
-            ("local_sources", json!(["/b", "/a"])),
-            ("dispatch_protocol", Value::Null),
-            ("resume_id", json!("resume")),
-            ("result_event", json!(1)),
-            ("source", json!("order_result")),
-            ("to", json!({"identity":"p","role":"leader","id":"7"})),
-            ("ok", json!(false)),
-            ("status", json!("unknown")),
-        ] {
-            let mut wrong = good.clone();
-            wrong[field] = bad;
-            assert!(!verified(&r, &wrong), "{field}");
-        }
-    }
-
-    fn enqueue(app: &mut App, jobs: &mut JoinSet<Event>, raw: &str) {
-        app.composer.draft.editor.multiline(raw);
-        app.outbox_action(Operation::Send, raw, jobs).unwrap();
-        assert!(app.composer.draft.editor.text.is_empty());
-    }
-
-    #[tokio::test]
-    async fn one_in_flight_and_unknown_head_survives_restart() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = app_at(root.path());
-        let mut jobs = JoinSet::new();
-        let raw = mint_random_hex(12).unwrap();
-        // Do not yield the current-thread executor. No request can leave
-        // this test, and no response can possibly enable the second item.
-        for _ in 0..3 {
-            enqueue(&mut app, &mut jobs, &raw);
-        }
-        let queue = &app.personal.outbox.queues["p"];
-        assert_eq!(jobs.len(), 1);
-        assert!(Queue::open(queue.path.clone(), "p").is_err());
-        assert_eq!(fs::metadata(&queue.path).unwrap().mode() & 0o777, 0o600);
-        let saved = queue.saved.messages.clone();
-        assert_eq!(
-            saved
-                .iter()
-                .map(|m| text(&m["request_id"]))
-                .collect::<BTreeSet<_>>()
-                .len(),
-            3
-        );
-        let key = text(&saved[0]["request_id"]).to_owned();
-        drop(jobs);
-        drop(app);
-        assert!(Queue::open(root.path().join("outbox/queue"), "another").is_err());
-        let mut app = app_at(root.path());
-        let mut jobs = JoinSet::new();
-        let q = &app.personal.outbox.queues["p"];
-        assert_eq!(q.saved.messages, saved);
-        assert_eq!(q.saved.state, State::Unknown);
-        app.outbox_control(true);
-        assert!(app.dialog.is_none());
-        app.outbox_event(
-            Event::Sent("p".into(), key.clone(), Outcome::Unknown),
-            &mut jobs,
-        )
-        .unwrap();
-        assert!(jobs.is_empty());
-        app.composer.draft.editor.multiline(&raw);
-        app.outbox_event(
-            Event::Sent("p".into(), key, Outcome::Received(received(&saved[0]))),
-            &mut jobs,
-        )
-        .unwrap();
-        assert_eq!(app.composer.draft.editor.text, raw);
-        assert_eq!(jobs.len(), 1);
-        let q = &app.personal.outbox.queues["p"];
-        assert_eq!(q.saved.messages[0], saved[1]);
-        assert_eq!(q.saved.messages.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn rejected_head_requires_explicit_continue_after_discard() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = app_at(root.path());
-        let mut jobs = JoinSet::new();
-        for _ in 0..3 {
-            enqueue(&mut app, &mut jobs, &mint_random_hex(12).unwrap());
-        }
-        let first = app.personal.outbox.queues["p"].saved.messages[0].clone();
-        drop(jobs);
-        let mut jobs = JoinSet::new();
-        app.outbox_event(
-            Event::Sent(
-                "p".into(),
-                text(&first["request_id"]).into(),
-                Outcome::Rejected,
-            ),
-            &mut jobs,
-        )
-        .unwrap();
-        app.outbox_control(true);
-        app.outbox_action(Operation::Discard, "", &mut jobs)
-            .unwrap();
-        let queue = &app.personal.outbox.queues["p"];
-        assert_eq!(queue.saved.state, State::Paused);
-        assert_eq!(queue.saved.messages.len(), 2);
-        assert!(jobs.is_empty());
-        app.outbox_control(false);
-        app.outbox_action(Operation::RetrySend, "", &mut jobs)
-            .unwrap();
-        assert_eq!(jobs.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn late_page_and_history_cannot_replace_current_decisions() {
-        let root = tempfile::tempdir().unwrap();
-        let mut app = app_at(root.path());
-        let mut jobs = JoinSet::new();
-        let peer = app.personal.peer.clone();
-        let stale = json!({"peer":peer,"items":[],"pending":[{"id":"stale"}]});
-        let fresh = json!({"peer":peer,"items":[],"pending":[{"id":"current"}]});
-        let previous = app.personal.revision;
-        app.personal.set_page(&fresh, false);
-        app.outbox_event(
-            Event::Page(previous, peer["address"].clone(), Ok(stale.clone())),
-            &mut jobs,
-        )
-        .unwrap();
-        app.personal.set_page(&stale, true);
-        assert_eq!(app.personal.pending[0]["id"], "current");
-    }
-}
+mod tests;

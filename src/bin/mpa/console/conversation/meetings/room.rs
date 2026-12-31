@@ -16,6 +16,13 @@ pub(in crate::console) struct Conference {
 }
 
 impl App {
+    pub(in crate::console) fn earlier_mut(&mut self) -> Option<&mut App> {
+        self.nav
+            .origin
+            .as_deref_mut()
+            .or_else(|| self.conference.as_mut().map(|room| room.origin.as_mut()))
+    }
+
     pub(in crate::console) fn earlier(&self) -> Option<&App> {
         self.nav
             .origin
