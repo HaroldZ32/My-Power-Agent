@@ -70,7 +70,7 @@ def capacity(lab, box, binary):
         print("V07 legacy term preserved, 65 items, 25 calls, nine reversed reviews, zero work runs.")
 
 
-def exercise(lab, old, stack, expected_writer=None, candidate_writer=62, dispatch_binary=None):
+def exercise(lab, old, stack, expected_writer=None, candidate_writer=63, dispatch_binary=None):
     ctx = capture(lab, old, stack, expected_writer)
     original = lab.root
     box = original / "state/mailbox.sqlite3"
@@ -168,7 +168,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
     parser.add_argument("--expected-writer", type=int, choices=(54, 55))
-    parser.add_argument("--candidate-writer", type=int, choices=(60, 61, 62), default=62)
+    parser.add_argument("--candidate-writer", type=int, choices=(60, 61, 62, 63), default=63)
     parser.add_argument("--dispatch-test", type=Path, help="candidate cargo test --lib executable for V07")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mpa-order-upgrade-") as home, ExitStack() as stack:

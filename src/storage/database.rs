@@ -106,7 +106,10 @@ pub(crate) const STAFFING_SEATS_WRITER: i64 = 60;
 pub(crate) mod assignments;
 pub(crate) const ASSIGNMENT_WRITER: i64 = 61;
 pub(crate) const PROJECT_WRITER: i64 = 62;
-pub(crate) const MAILBOX_WRITER: i64 = PROJECT_WRITER;
+// A roster decision can now include a separate execution choice. Older
+// writers cannot preserve it when approving or recovering the same card.
+pub(crate) const CONSENT_WRITER: i64 = 63;
+pub(crate) const MAILBOX_WRITER: i64 = CONSENT_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;

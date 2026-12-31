@@ -10,7 +10,7 @@ pub(super) fn online(s: &mut Store, enabled: bool) {
         .unwrap();
 }
 
-fn empty(path: &Path, enabled: bool) -> (Store, Value, Value) {
+pub(super) fn configured(path: &Path, enabled: bool, organization: bool) -> Store {
     let mut s = Store::open(path, 32, Default::default()).unwrap();
     s.secretary(&json!({"action":"profile","role":"secretary","profile":{"harness":"pi","model":"fixture/bench"},"version":0})).unwrap();
     s.execute_control(ControlCommand::CreateProject {
@@ -30,12 +30,21 @@ fn empty(path: &Path, enabled: bool) -> (Store, Value, Value) {
         online(&mut s, true);
     }
     let old = director::appointment(&s.db).unwrap();
-    let request = json!({"action":"appoint","agent":"8921","projects":["delta"],"epoch":old["epoch"],"level":2});
+    let request = if organization {
+        json!({"action":"appoint","agent":"8921","scope":"organization","epoch":old["epoch"],"level":2})
+    } else {
+        json!({"action":"appoint","agent":"8921","projects":["delta"],"epoch":old["epoch"],"level":2})
+    };
     let (agent, policy) = Store::manager_policy(&s.db, &request, &old).unwrap();
     director::replace_appointment(&s.db, agent.as_deref(), &policy).unwrap();
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     s.db.execute("UPDATE secretary_service SET policy=json_set(policy,'$.allow',json_array('create'),'$.roots.delta','/unused'),
         bindings=json_set(bindings,'$.instances.delta',?) WHERE slot=1",[&uid]).unwrap();
+    s
+}
+fn empty(path: &Path, enabled: bool) -> (Store, Value, Value) {
+    let mut s = configured(path, enabled, false);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
     let key = mint_random_hex(10).unwrap();
     let mut req = message(&s.db, &key);
     req["text"] = json!(mint_random_hex(16).unwrap());

@@ -242,7 +242,7 @@ impl Record {
             project: binding,
             needs_appointment: self.needs_appointment,
             leader: appointed.is_some(),
-            execution: issuance::permitted(self),
+            execution: issuance::permitted(self, &personnel),
             decision: false,
             route,
             flight,

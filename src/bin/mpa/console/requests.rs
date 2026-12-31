@@ -4,6 +4,7 @@ use super::*;
 mod plans;
 mod roster;
 mod workplace;
+use agent_channel::secretary::staffing_protocol::{appointment_decision, ExecutionChoice};
 use agent_channel::secretary::{staffing_protocol::FORMAT as SEAT_FORMAT, DIRECT_REVIEW_FORMAT};
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
 pub(super) use plans::{receipt, recorded_plan};
@@ -31,6 +32,7 @@ pub(super) struct Panel {
     pub request: Value,
     pub selection: Option<usize>,
     pub picked: BTreeSet<usize>,
+    execution: ExecutionChoice,
     pub custom: Option<Editor>,
     pub scroll: u16,
     pub area: Rect,
@@ -323,6 +325,7 @@ impl Panel {
             subject: None,
             selection: None,
             picked: BTreeSet::new(),
+            execution: ExecutionChoice::default(),
             custom: None,
             scroll: 0,
             area: Rect::default(),
@@ -843,6 +846,10 @@ impl Panel {
         let inner = border.inner(self.area);
         f.render_widget(Clear, self.area);
         f.render_widget(border, self.area);
+        if self.proposal() && (prior.is_none() || prior != self.roster_binding()) {
+            self.execution = ExecutionChoice::default();
+            self.picked.clear();
+        }
         let choices = self.options();
         let n = if self.transfer == Transfer::Review {
             0
@@ -979,7 +986,11 @@ impl Panel {
             .min(u16::MAX as usize) as u16;
         self.scroll = self.scroll.min(max);
         f.render_widget(paragraph.scroll((self.scroll, 0)), content);
-        if content.width > 0
+        let can_review = !self.proposal()
+            || r["effect"]["proposal"].get("execution").is_none()
+            || (content.width >= 44 && content.height >= 4 && options.height > 0);
+        if can_review
+            && content.width > 0
             && content.height > 0
             && (self.transfer != Transfer::Review || prior == binding)
         {

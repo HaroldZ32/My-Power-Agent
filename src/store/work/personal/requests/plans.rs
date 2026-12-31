@@ -1817,10 +1817,13 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     }
     current(db, &turn)?;
     let result = json!({"state":"executing","id":id,"turn":r["turn"],"revision":r["revision"],"review_id":r["review_id"]});
-    db.execute(
-        "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
+    if db.execute(
+        "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=? AND decision IS NULL
+            AND state IN ('pending','deferred','item_pending','item_deferred')",
         params![req.to_string(), result.to_string(), id],
-    )?;
+    )? != 1 {
+        return conflict("inactive_chat_request");
+    }
     crate::store::work::assignment::staffing::register(db, r)?;
     if r["reviewed_operation"] == true {
         return Ok(result);

@@ -18,7 +18,67 @@ pub(super) fn catalog(db: &Connection, r: &Record, env: &Value) -> Result<Value>
     Ok(catalog)
 }
 
+// An offered choice is not a grant. Only a new local execution assignment
+// whose original leader was vacant can acquire this additional authority.
+fn offer(db: &Connection, r: &Record) -> Result<Option<Value>> {
+    use crate::secretary::APPOINTMENT_CONSENT_FORMAT as FORMAT;
+    if r.intent != Intent::Execute
+        || !r.needs_appointment
+        || r.ceiling["appointment_consent_format"] != FORMAT
+        || r.authority["appointment_consent_format"] != FORMAT
+        || r.ceiling["project"]["leader"].is_string()
+        || r.authority["project"]["leader"].is_string()
+        || !matches!(
+            r.constraints["work_kind"].as_str(),
+            Some("read_only" | "change")
+        )
+        || r.creation.is_some() && !r.bound_creation()
+    {
+        return Ok(None);
+    }
+    let turn: String = db
+        .query_row(
+            "SELECT a.origin_turn FROM assignments a
+        JOIN personal_turns p ON p.request_id=a.origin_turn AND p.identity=a.audience
+        JOIN assignment_revisions first ON first.assignment_id=a.id AND first.revision=1
+        WHERE a.id=?1 AND a.issuer='0' AND a.device='local' AND a.operation_id=?2 AND a.bound_uid=?3
+          AND a.revision=?4 AND a.withdrawn_ms IS NULL AND a.needs_appointment=1
+          AND p.body->>'source'='local_human_composer' AND p.body->>'appointment_consent_format'=?5
+          AND p.body->>'$.model.origin'='secretary' AND first.turn=a.origin_turn
+          AND first.authority=a.authority AND first.intent='execute' AND first.origin_node=?6",
+            params![r.id, r.operation, r.uid, r.revision, FORMAT, origin(db)?],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("stale_assignment_source".into()))?;
+    let original = &r.authority["project"];
+    let name = field(original, "project")?;
+    let uid = field(original, "project_ref")?;
+    let inbound = json!(crate::store::work::planning::project_paths(db, name)?
+        .unwrap_or_else(|| vec![".".to_string()]));
+    // A newly created project has no intake ACL. Its reviewed board and
+    // creation receipt cap this single operation. Never widen a prior grant.
+    let one_off = secretary::dispatch_access(db, name, uid)?.is_none();
+    if !r.bound_creation() && (one_off || original["inbound"] != inbound) {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"format":FORMAT,"source":"local_human_composer","operation_id":r.operation,
+        "origin_turn":turn,"inbound":inbound,"goal_only":one_off}),
+    ))
+}
+
 fn link(db: &Connection, r: &Record, generation: i64) -> Result<Value> {
+    let leader = facts::leader(db, field(&r.authority["project"], "project_ref")?)?;
+    proposal_link(db, r, generation, leader)
+}
+
+fn proposal_link(
+    db: &Connection,
+    r: &Record,
+    generation: i64,
+    leader: Option<(String, String)>,
+) -> Result<Value> {
     let (turn, node): (String, String) = db.query_row(
         "SELECT turn,origin_node FROM assignment_revisions WHERE assignment_id=? AND revision=?",
         params![r.id, r.revision],
@@ -34,13 +94,16 @@ fn link(db: &Connection, r: &Record, generation: i64) -> Result<Value> {
     {
         return conflict("outside_appointment");
     }
-    let leader = facts::leader(db, field(&r.authority["project"], "project_ref")?)?;
-    Ok(
-        json!({"assignment_ref":r.id,"assignment_revision":r.revision,"proposal_revision":generation,
+    let mut link = json!({"assignment_ref":r.id,"assignment_revision":r.revision,"proposal_revision":generation,
         "turn":turn,"identity":r.audience,"session":r.authority["session"],"manager":r.ceiling["office"]["agent"],
         "manager_epoch":r.ceiling["office"]["epoch"],"project":r.project,"project_ref":r.uid,"goal":r.goal,
-        "limits":r.constraints,"leader":leader.as_ref().map(|x|&x.0),"appointment":leader.as_ref().map(|x|&x.1)}),
-    )
+        "limits":r.constraints,"leader":leader.as_ref().map(|x|&x.0),"appointment":leader.as_ref().map(|x|&x.1)});
+    if leader.is_none() {
+        if let Some(execution) = offer(db, r)? {
+            link["execution"] = execution;
+        }
+    }
+    Ok(link)
 }
 
 pub(super) fn propose(db: &Connection, t: &Value, r: &Record, req: &Value) -> Result<Value> {
@@ -97,6 +160,31 @@ pub(in crate::store::work) fn register(db: &Connection, q: &Value) -> Result<()>
     Ok(())
 }
 
+// Reconstruct the approved vacancy, never a new snapshot of today's roster.
+// The caller separately compares the signed-in seat receipts with live facts.
+pub(in crate::store::work) fn verify_execution(db: &Connection, card: &Value) -> Result<()> {
+    let proof = &card["effect"]["proposal"];
+    let r = facts::load(db, field(proof, "assignment_ref")?)?;
+    let generation = proof["proposal_revision"]
+        .as_i64()
+        .ok_or_else(|| Error::Conflict("stale_manager_proposal".into()))?;
+    if proposal_link(db, &r, generation, None)? != *proof {
+        return conflict("assignment_grant_changed");
+    }
+    if !db.prepare(
+        "SELECT 1 FROM assignment_attempts a JOIN assignment_plans p USING(attempt_id)
+          WHERE a.assignment_id=?1 AND a.revision=?2 AND a.purpose='manager_plan'
+            AND a.generation=?3 AND a.sent_ms IS NOT NULL AND a.revoked_ms IS NULL
+            AND a.receipt->>'accepted'=1 AND a.receipt->>'$.proposal.operation_id'=?4
+            AND a.receipt->>'$.proposal.draft_ref'=?5 AND a.manager=?6 AND a.manager_epoch=?7
+            AND p.assignment_id=a.assignment_id AND p.revision=a.revision AND p.generation=a.generation
+            AND p.purpose=a.purpose AND p.manager=a.manager AND p.manager_epoch=a.manager_epoch")?
+       .exists(params![r.id,r.revision,generation,card["operation_id"].as_str(),card["draft_ref"].as_str(),proof["manager"].as_str(),proof["manager_epoch"].as_i64()])? {
+        return conflict("stale_manager_proposal");
+    }
+    Ok(())
+}
+
 pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value)> {
     let state=db.query_row("SELECT q.state,q.id FROM assignment_attempts a
         LEFT JOIN staffing_drafts d ON d.draft_ref=a.receipt->>'$.proposal.draft_ref'
@@ -125,7 +213,15 @@ pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value
         details = match manager_seats::appointments::inspect(db, &card) {
             Ok(receipt) => receipt,
             Err(e @ Error::Storage(_)) => return Err(e),
-            Err(_) => return Ok((Some(Block::Reconcile), Value::Null)),
+            Err(error) => {
+                let change = match error.code() {
+                    "assignment_grant_changed" => "scope",
+                    "staffing_appointment_changed" => "appointment",
+                    "stale_manager_proposal" => "manager_proposal",
+                    _ => "receipt",
+                };
+                return Ok((Some(Block::Reconcile), json!({"change":change})));
+            }
         };
     }
     let block = match state.as_str() {

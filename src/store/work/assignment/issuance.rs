@@ -4,27 +4,42 @@ use super::*;
 use crate::store::dispatch::{Action, Binding};
 use facts::Record;
 
-pub(super) fn permitted(r: &Record) -> bool {
+pub(super) fn permitted(r: &Record, personnel: &Value) -> bool {
     let original = &r.authority["project"];
     dispatch_capable(&r.ceiling["capability"])
         && r.authority["capability"] == r.ceiling["capability"]
         && r.intent == Intent::Execute
-        && !r.needs_appointment
-        && r.sources.is_empty()
+        && (r.sources.is_empty() || r.bound_creation())
         && r.constraints["work_kind"].is_string()
         && r.constraints["route"] != "leader"
         && r.ceiling["office"]["agent"].is_string()
         && original["manager"] == r.ceiling["office"]["agent"]
         && original["manager_epoch"] == r.ceiling["office"]["epoch"]
-        && original["leader"].is_string()
-        && original["appointment"].is_string()
+        && (if r.needs_appointment {
+            let proof = &personnel["appointments"];
+            r.ceiling["capability"] == CAPABILITY
+                && proof["assignment_ref"] == r.id
+                && proof["assignment_revision"] == r.revision
+                && proof["project_ref"] == original["project_ref"]
+                && proof["execution"]["choice"] == "execute"
+                && proof["execution"]["operation_id"] == r.operation
+                && proof["leader"]["appointment"].is_string()
+                && proof["leader"]["id"].is_string()
+        } else {
+            !r.bound_creation()
+                && original["leader"].is_string()
+                && original["appointment"].is_string()
+        })
         && original["project_ref"] == json!(r.uid)
         && original["project"] == json!(r.project)
 }
 
 pub(super) fn route(r: &Record, f: &Facts) -> Option<Route> {
     let mut candidate = f.clone();
-    if !permitted(r) || !matches!(f.route, Route::Offline | Route::Manager) {
+    if r.intent != Intent::Execute
+        || !f.execution
+        || !matches!(f.route, Route::Offline | Route::Manager)
+    {
         return None;
     }
     candidate.route = Route::Manager;
@@ -56,17 +71,18 @@ fn binding(db: &Connection, r: &Record) -> Result<Binding> {
          AND a.issuer=s.issuer AND a.device=s.device AND s.original=p.body->>'text'
          AND p.body->>'session'=s.session AND p.body->>'source'='local_human_composer'
          AND p.body->>'assignment_capability'=?5 AND first.authority=a.authority AND first.turn=s.request
-         AND first.origin_node=?6 AND cur.origin_node=?6 AND first.item=a.item AND cur.project_uid=a.bound_uid
+         AND first.origin_node=?6 AND cur.origin_node=?6 AND first.item=a.item
+         AND (cur.project_uid=a.bound_uid OR (?8 AND cur.project_uid IS NULL AND a.creation_operation IS NOT NULL))
          AND t.body->>'session'=cur.authority->>'session' AND t.body->>'source'='local_human_composer'
          AND t.body->>'assignment_capability' IN (?5,?7) AND t.body->>'dispatch_protocol'=2
          AND t.body->>'$.model.origin'='secretary' AND t.body->>'cancelling' IS NOT 1
          AND t.body->>'reason' IS NOT 'cancelled' AND p.body->>'reason' IS NOT 'cancelled'
          AND p.body->>'cancelling' IS NOT 1",
-        params![r.id,r.uid,r.operation,r.revision,r.ceiling["capability"].as_str(),origin(db)?,CAPABILITY],
+        params![r.id,r.uid,r.operation,r.revision,r.ceiling["capability"].as_str(),origin(db)?,CAPABILITY,r.bound_creation()],
         |row|Ok(Binding{uid:row.get(0)?,source:row.get(1)?,slot:row.get::<_,i64>(2)? as u64})).optional()?.ok_or_else(stale)
 }
 
-fn proposal(db: &Connection, r: &Record, b: &Binding) -> Result<Value> {
+fn proposal(db: &Connection, r: &Record, f: &Facts, b: &Binding) -> Result<Value> {
     let mut args = r.constraints.clone();
     args.as_object_mut()
         .ok_or_else(stale)?
@@ -81,8 +97,35 @@ fn proposal(db: &Connection, r: &Record, b: &Binding) -> Result<Value> {
     let spec = action::decode_create(&args, action::Entry::Directory, false)?
         .pop()
         .ok_or_else(stale)?;
-    let mut limits =
-        personal::assignment_limits(db, &r.id, r.revision, &r.authority["project"], &spec)?;
+    // Do not edit the immutable intake. Intersect its project grant with
+    // the exact reviewed scope and verified first appointment for this issue.
+    let mut entry = r.authority["project"].clone();
+    let proof = &f.personnel["appointments"];
+    if r.needs_appointment {
+        if !f.execution
+            || !f.staffing_done
+            || !entry["leader"].is_null()
+            || !entry["appointment"].is_null()
+        {
+            return Err(stale());
+        }
+        entry["leader"] = proof["leader"]["id"].clone();
+        entry["appointment"] = proof["leader"]["appointment"].clone();
+        entry["inbound"] = proof["grant"]["inbound"].clone();
+        if r.bound_creation() && proof["grant"]["goal_only"] == true {
+            entry["goal_only"] = json!(true);
+        }
+    }
+    let mut limits = personal::assignment_limits(db, &r.id, r.revision, &entry, &spec)?;
+    if r.needs_appointment {
+        if limits["leader_identity"] != proof["leader"]["identity"] || !r.reviews.is_empty() {
+            return Err(stale());
+        }
+        limits["appointment_consent"] = json!({"request":proof["request"],"review_id":proof["review_id"],
+            "operation_id":proof["operation_id"],"draft_ref":proof["draft_ref"],"draft_revision":proof["draft_revision"],
+            "receipt_digest":sha256_hex(&proof.to_string())});
+        limits["reviewed"] = json!(true);
+    }
     limits["dispatch_protocol"] = json!(3);
     limits["assignment_ref"] = json!(r.id);
     limits["assignment_revision"] = json!(r.revision);
@@ -164,7 +207,7 @@ fn eligible(db: &Connection, r: &Record, f: &Facts) -> Result<Option<(Binding, V
         return Ok(None);
     }
     let b = binding(db, r)?;
-    match proposal(db, r, &b) {
+    match proposal(db, r, f, &b) {
         Ok(limits) => Ok(Some((b, limits))),
         Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => Ok(None),
         Err(e) => Err(e),
@@ -183,7 +226,9 @@ pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<bool> {
         return Ok(false);
     }
     planning::restored(db, &r.id)?;
-    if !r.reviews.is_empty() || limits["create"]["review"] == "before_dispatch" {
+    if limits["reviewed"] != true
+        && (!r.reviews.is_empty() || limits["create"]["review"] == "before_dispatch")
+    {
         personal::assignment_review(db, &r.operation, &limits)?;
     }
     Ok(true)
@@ -217,12 +262,18 @@ pub(in crate::store::work) fn validate(
         _ => return Err(stale()),
     }
     let b = binding(db, &r)?;
-    let mut live = proposal(db, &r, &b)?;
+    let mut live = proposal(db, &r, &f, &b)?;
     let manager = b.item().lookup(db, Action::Manager)?.ok_or_else(stale)?;
     if manager.operation != op || b.item().lookup(db, Action::Root)?.is_some() {
         return Err(stale());
     }
-    if saved["reviewed"] == true {
+    if live["reviewed"] == true {
+        // The first-appointment choice was itself a review of this effect.
+        // Equality below includes the exact approval and every seat receipt.
+        if saved["reviewed"] != true || !live["appointment_consent"].is_object() {
+            return Err(stale());
+        }
+    } else if saved["reviewed"] == true {
         personal::assignment_approved(db, op, &manager.attempt, &live)?;
         live["reviewed"] = json!(true);
     } else if !r.reviews.is_empty() || saved["create"]["review"] == "before_dispatch" {
@@ -260,10 +311,20 @@ pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -
             WHERE a.id=? AND o.uid=a.bound_uid AND o.order_id=? AND o.constraints_json->>'assignment_ref'=a.id
              AND o.constraints_json->>'assignment_revision'=a.revision",
              params![r.id,order],|row|row.get::<_,Option<String>>(0)).optional()?.flatten();
+        if owner.is_some() && f.authorized && f.project == decide::Binding::Bound {
+            out["claimed"] = json!(db
+                .prepare(
+                    "SELECT 1 FROM order_attempts a JOIN work_runs w
+                ON w.id=a.run AND w.owner=a.owner AND w.order_id=a.order_id
+                JOIN project_instances p ON p.project=w.project AND p.uid=a.uid
+                WHERE a.uid=? AND a.order_id=? AND w.project=?"
+                )?
+                .exists(params![r.uid, order, r.project])?);
+        }
         out["assigned_to"] = json!(owner);
         return Ok(());
     }
-    if !permitted(r) {
+    if !f.execution {
         return Ok(());
     }
     let slot=db.query_row("SELECT t.state,EXISTS(SELECT 1 FROM chat_requests q WHERE q.body->>'manager_attempt'=t.attempt

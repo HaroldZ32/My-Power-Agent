@@ -17,12 +17,16 @@ fn close(s: &Store, t: &Value) {
 }
 
 fn setup_project(s: &mut Store, t: &Value, name: &str, num: i64, kind: &str) -> (Value, Value) {
-    let reg = invoke(
+    let mut reg = invoke(
         t,
         "assignment_create",
         &json!({"item":num,"new_project":name,"goal":mint_random_hex(14).unwrap(),
         "constraints":{"restrictions":mint_random_hex(14).unwrap()},"intent":kind}),
     );
+    if kind == "execute" {
+        reg["args"]["constraints"]["work_kind"] = json!("read_only");
+        reg["args"]["constraints"]["review"] = json!("before_dispatch");
+    }
     let row = s.secretary(&reg).unwrap().value;
     let mut ask = invoke(
         t,
@@ -485,4 +489,20 @@ fn assignment_creation_decline_is_terminal_and_no_replay_enables_a_board() {
     assert!(Store::query_project(&s.db, "stopped").unwrap().is_none());
     assert_eq!(count(&s.db, "assignment_plans"), 0);
     no_work(&s);
+}
+
+pub(super) fn new_execution(path: &Path) -> Store {
+    let mut s = planning::configured(path, true, true);
+    let t = open(&mut s);
+    let (_, ask) = setup_project(&mut s, &t, "cloud", 1, "execute");
+    let q = present(&mut s, &ask);
+    close(&s, &t);
+    assert_eq!(
+        s.secretary(&choice(&q, true)).unwrap().value["state"],
+        "executing"
+    );
+    commit(&mut s, &q).unwrap();
+    drain(&mut s);
+    no_work(&s);
+    s
 }
