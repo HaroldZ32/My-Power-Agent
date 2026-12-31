@@ -740,7 +740,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
             } else {
                 "chat_goal"
             };
-            order["description"]=json!(format!("Use {new_goal} for a new human goal. Child creation and reassignment require human approval. Move and priority changes use current authority. Bind project_ref, current revisions and appointment references. For a single existing order use order_id from progress. Reviewed board controls require board_version from the top-level progress version. Use clear_queue for multiple queued cancellations on one board in one atomic review, with orders listing exact order_ids. Separate cancellations invalidate each other's board version. For human review first, set review=before_dispatch. External content requires review, as do all other controls. Check the receipt before claiming a change."));
+            order["description"]=json!(format!("Use {new_goal} for a new human goal. Child creation and reassignment require human approval. Move and priority changes use current authority. Bind project_ref and order_id from progress for a single existing order. Use action=revise to change its outcome, acceptance or input_baseline. Supply only changed fields. Reviewed board controls including revise require board_version from top-level progress and always go to human review. Omit revision and review for these controls. Use clear_queue for multiple queued cancellations on one board in one atomic review, with orders listing exact order_ids. Separate cancellations invalidate each other's board version. Only create, reassign, move and priority accept review=before_dispatch. External content requires review. Check the receipt before claiming a change."));
             agent_channel::store::action::reviewed_order_schema(&order["inputSchema"])
         } else {
             agent_channel::store::action::order_schema(if protocol == "2-bound" {
@@ -760,7 +760,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
         let schema = if role == "personal_secretary" {
             if intake {
-                goal["description"]=json!("Existing order controls or replay of a prior dispatch. Use assignment_create for a new delegated outcome and assignment_revise for changes to a registered assignment. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only.");
+                goal["description"]=json!("Publish, accept or rework an existing order, or replay a prior dispatch. Other changes to issued orders use chat_order. Use assignment_create for a new delegated outcome and assignment_revise for changes to a registered assignment. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only.");
             }
             goal_schema
         } else {
@@ -2055,6 +2055,13 @@ mod tests {
                 }
                 if let Some(goal) = list.iter().find(|t| t["name"] == "chat_goal") {
                     let desc = goal["description"].as_str().unwrap();
+                    if intake {
+                        assert!(desc.contains("chat_order"));
+                        assert!(!goal["inputSchema"]["properties"]["action"]["enum"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("revise")));
+                    }
                     let schema = &goal["inputSchema"];
                     assert_eq!(schema["properties"]["finish_handoff"]["type"], "boolean");
                     if matches!(role, "direct_manager" | "personal_dispatch") {
@@ -2123,6 +2130,10 @@ mod tests {
                         }
                     }
                     if role == "personal_secretary" {
+                        assert!(order["description"]
+                            .as_str()
+                            .unwrap()
+                            .contains("action=revise"));
                         assert!(schema["properties"].get("order").is_none());
                         for (action, fields) in agent_channel::store::action::ORDER_CONTROLS {
                             let branch = schema["oneOf"]

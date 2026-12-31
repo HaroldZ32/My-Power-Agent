@@ -84,6 +84,20 @@ pub(super) fn correct(signal: &Value, result: &mut Value) -> bool {
     stage == Some("rebuild")
 }
 
+// Return only names from the authorized tool schema. Unknown keys or
+// submitted values can contain private data and must not be echoed.
+pub(super) fn order_control_fields(action: &Value) -> Option<Vec<&'static str>> {
+    let (_, keys) = crate::store::action::ORDER_CONTROLS
+        .iter()
+        .find(|(op, _)| action == *op)?;
+    let mut fields = vec!["action", "project_ref", "board_version", "item", "note"];
+    fields.extend(
+        keys.iter()
+            .map(|&key| if key == "order" { "order_id" } else { key }),
+    );
+    Some(fields)
+}
+
 // Validation failures are structured. Never echo submitted fields or alter
 // a goal, grant or assignment to repair a request on the model's behalf.
 pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
@@ -108,6 +122,29 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reviewed_order_recovery_only_lists_the_selected_control_fields() {
+        assert_eq!(
+            order_control_fields(&json!("revise")).unwrap(),
+            [
+                "action",
+                "project_ref",
+                "board_version",
+                "item",
+                "note",
+                "order_id",
+                "outcome",
+                "acceptance",
+                "input_baseline"
+            ]
+        );
+        assert!(order_control_fields(&json!("move")).is_none());
+        assert!(order_control_fields(&Value::Null).is_none());
+        assert!(!order_control_fields(&json!("automatic"))
+            .unwrap()
+            .contains(&"order_id"));
+    }
 
     #[test]
     fn intake_hint_only_describes_correctable_fields_for_this_operation() {

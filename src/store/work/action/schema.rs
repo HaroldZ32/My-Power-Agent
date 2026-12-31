@@ -223,6 +223,7 @@ pub const ORDER_CONTROLS: &[(&str, &[&str])] = &[
 pub fn reviewed_order_schema(native: &Value) -> Value {
     let mut schema = order_schema(Entry::Directory);
     schema["properties"]["order_id"]["description"] = json!("Exact order_id from progress for a single existing order. Never use its display title or position.");
+    schema["properties"]["revision"]["description"] = json!("Order revision for move and reassign only. Reviewed board controls such as revise use board_version instead.");
     schema["properties"]["board_version"]["description"] = json!("Top-level version from this project's current progress page, distinct from an order revision.");
     for (action, fields) in ORDER_CONTROLS {
         let mut keys = json!({"project_ref":{},"board_version":{},"item":{},"note":{}});
