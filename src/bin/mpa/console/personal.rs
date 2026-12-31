@@ -75,7 +75,7 @@ pub(super) struct Thread {
     hidden: BTreeMap<String, (i64, BTreeSet<String>)>,
     pub outbox: outbox::Outbox,
     revision: u64,
-    cursor: snapshot::Cursor,
+    cursor: crate::console::snapshot::Cursor,
     control_id: Option<Value>,
     transfer_review: Option<Value>,
 }
@@ -242,7 +242,7 @@ impl Thread {
     fn switch(&mut self, page: &Value, expected: &Value, draft: &mut Draft) -> Result<()> {
         Self::check_page(page, expected)?;
         // A rejected or expired view must not move a draft to another address.
-        self.cursor = snapshot::Cursor::from_page(page)?;
+        self.cursor = crate::console::snapshot::Cursor::from_page(page)?;
         self.change_contact(page, draft);
         self.set_page(page, false);
         Ok(())
@@ -689,6 +689,8 @@ impl App {
         }
         let client = match op {
             Operation::Workspace => {
+                let client = options()?.connect_client().await?.ordered_views();
+                self.load_room(&client, String::new(), false).await?;
                 self.composer.workspace = true;
                 std::mem::swap(&mut self.composer.draft, &mut self.composer.workspace_draft);
                 self.composer.browsing = false;

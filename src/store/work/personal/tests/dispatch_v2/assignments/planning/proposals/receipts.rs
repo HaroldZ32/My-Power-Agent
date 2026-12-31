@@ -270,6 +270,45 @@ fn assignment_first_appointment_recovers_into_one_manager_decision_then_one_root
             turns[0]["assignment_handoffs"][0]["order_id"],
             d["order_id"]
         );
+        let uid = field(&d, "project_ref").unwrap();
+        let project = field(&d, "project").unwrap();
+        let access = |s: &mut Store, enabled: bool| {
+            let v = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+            s.secretary(&json!({"action":"access","version":v,"project":project,"instance":uid,"enabled":enabled})).unwrap();
+        };
+        if !secretary::report_access(&s.db, project, uid).unwrap() {
+            assert!(d["progress"].is_null());
+            access(&mut s, true);
+        }
+        let read = |s: &Store| {
+            let mut turns = [json!({"request_id":q["turn"]})];
+            assignment::handoffs(
+                &s.db,
+                field(&q["requester"], "identity").unwrap(),
+                &mut turns,
+            )
+            .unwrap();
+            turns[0]["assignment_handoffs"][0]["progress"].clone()
+        };
+        let status = &read(&s);
+        assert_eq!(status["phase"], "queued");
+        assert_eq!(*status, detail(&mut s, &q["assignment_ref"])["progress"]);
+        let link = json!({"instance":uid,"project":project,"order_id":d["order_id"],"version":status["version"]});
+        let mail = crate::store::work::direct::check_reference(&s.db, "0", &link)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mail["progress"], *status);
+        assert_eq!(status.as_object().unwrap().len(), 3);
+        let mut stale = link;
+        stale["version"] = json!(0);
+        assert!(
+            crate::store::work::direct::check_reference(&s.db, "0", &stale)
+                .unwrap()
+                .is_none()
+        );
+
+        access(&mut s, false);
+        assert!(read(&s).is_null());
         assert_eq!(count(&s.db, "order_dispatch"), 1);
         assert_eq!(count(&s.db, "chat_requests"), 2);
         assert_eq!(count(&s.db, "work_runs"), 0);

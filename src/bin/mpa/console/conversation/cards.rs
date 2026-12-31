@@ -81,6 +81,16 @@ pub(in crate::console) fn label(code: &str) -> &str {
     }
 }
 
+pub(in crate::console) fn order_phase(v: &Value) -> String {
+    let phase = label(text(&v["phase"]));
+    let suffix = if v["blocked"] == true {
+        tr(" · blocked", " · 受阻")
+    } else {
+        ""
+    };
+    format!("v{} · {phase}{suffix}", v["version"])
+}
+
 pub(in crate::console) fn progress(v: &Value) -> String {
     let owner = format!("{} #{}", text(&v["display_name"]), text(&v["owner"]));
     progress_with_owner(v, &owner)

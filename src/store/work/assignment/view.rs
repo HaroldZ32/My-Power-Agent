@@ -296,7 +296,8 @@ pub(in crate::store::work) fn handoffs(
         LEFT JOIN assignment_plans p ON p.assignment_id=a.id AND p.revision=a.revision AND p.purpose='manager_plan'
         LEFT JOIN assignment_attempts t ON t.attempt_id=p.attempt_id AND t.receipt->>'accepted'=1
         WHERE a.issuer='0' AND a.device='local' AND a.audience=? AND a.origin_turn=? AND a.withdrawn_ms IS NULL
-          AND (a.creation_operation IS NOT NULL OR t.attempt_id IS NOT NULL)
+          AND (a.creation_operation IS NOT NULL OR t.attempt_id IS NOT NULL OR EXISTS(
+            SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1 AND o.uid=a.bound_uid))
         ORDER BY a.item LIMIT 16")?;
     for turn in turns {
         let mut rows = q.query(params![audience, field(turn, "request_id")?])?;
@@ -314,12 +315,14 @@ pub(in crate::store::work) fn handoffs(
                     }
                 }
                 if current.order.is_some()
-                    && current.needs_appointment
                     && summary["claimed"].is_boolean()
-                    && current.ceiling["appointment_consent_format"].is_string()
+                    && (summary["progress"].is_object()
+                        || current.needs_appointment
+                            && current.ceiling["appointment_consent_format"].is_string())
                 {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
-                        "revision":current.revision,"order_id":current.order,"claimed":summary["claimed"]}));
+                        "revision":current.revision,"order_id":current.order,"claimed":summary["claimed"],
+                        "progress":summary["progress"]}));
                 } else if summary["handoff"]["accepted"] == true {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
                         "revision":current.revision,"manager":summary["assigned_to"],"execution_choice":summary["execution_choice"],

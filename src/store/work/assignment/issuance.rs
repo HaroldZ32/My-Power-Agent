@@ -331,6 +331,23 @@ pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -
                 WHERE a.uid=? AND a.order_id=? AND w.project=?"
                 )?
                 .exists(params![r.uid, order, r.project])?);
+            if let (Some(name), Some(uid)) = (&r.project, &r.uid) {
+                if !r.directory_only() && secretary::report_access(db, name, uid)? {
+                    if let Some(p) = Store::query_project(db, name)?
+                        .filter(|p| matches!(p.status.as_str(), "active" | "paused"))
+                    {
+                        let board = Board::load(db, &p)?;
+                        if let Some(root) = board
+                            .orders
+                            .iter()
+                            .find(|o| o.id == *order && o.parent.is_none())
+                        {
+                            out["progress"] =
+                                secretary::overview::order_progress(db, &p, &board, root)?;
+                        }
+                    }
+                }
+            }
         }
         out["assigned_to"] = json!(owner);
         return Ok(());

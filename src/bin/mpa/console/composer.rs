@@ -37,6 +37,9 @@ pub(super) struct Draft {
     // Attachments stay with this draft when changing contacts or workspace.
     pub(super) local_sources: Vec<String>,
     pub(super) assist_ticket: Option<agent_channel::admin_client::assistant::Ticket>,
+    // A lost receipt can outlive every authorized display. Keep the key, never
+    // the page or the previous request body, with the instance-scoped draft.
+    pending_requests: BTreeMap<String, String>,
     pub(super) inquiry: Option<(String, Value)>,
     history: VecDeque<String>,
     recalled: Option<(usize, Editor)>,
@@ -121,6 +124,24 @@ impl Draft {
             };
             self.review_transfer = true;
             self.recalled = Some((next, original));
+        }
+    }
+
+    pub(super) fn identify_request(&mut self, request: &mut Value) -> Result<()> {
+        let digest = sha256_hex(&request.to_string());
+        let id = match self.pending_requests.entry(digest) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(mint_random_hex(16).map_err(|e| e.to_string())?)
+            }
+        };
+        request["request_id"] = json!(id);
+        Ok(())
+    }
+
+    pub(super) fn received(&mut self, id: &Value) {
+        if let Some(id) = id.as_str() {
+            self.pending_requests.retain(|_, pending| pending != id);
         }
     }
 

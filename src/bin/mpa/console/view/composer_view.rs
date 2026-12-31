@@ -417,6 +417,19 @@ impl App {
                     )
                     .message(format!("#{} {sender}", mail["seq"])),
                 );
+                let link = &mail["reference"];
+                if link["progress"].is_object() {
+                    sections.push(Section::new(
+                        format!("{id}/progress"),
+                        format!(
+                            "{} · {} · {}",
+                            visible(text(&link["source"]["project"])),
+                            visible(text(&link["source"]["order_id"])),
+                            conversation::cards::order_phase(&link["progress"])
+                        ),
+                        accent,
+                    ));
+                }
             }
             f.render_widget(self.direct.reading.render(sections, rect), rect);
             return;
@@ -686,10 +699,12 @@ impl App {
                                 tr("Item", "分项"),
                                 handoff["item"],
                                 visible(order),
-                                if handoff["claimed"] == true {
-                                    tr("Claimed", "已领取")
+                                if handoff["progress"].is_object() {
+                                    conversation::cards::order_phase(&handoff["progress"])
+                                } else if handoff["claimed"] == true {
+                                    tr("Claim recorded", "曾领取").into()
                                 } else {
-                                    tr("Issued, awaiting claim", "已派发，待领取")
+                                    tr("Issued, awaiting claim", "已派发，待领取").into()
                                 }
                             ),
                             accent,
