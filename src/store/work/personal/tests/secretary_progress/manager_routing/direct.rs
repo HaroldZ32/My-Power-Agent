@@ -776,3 +776,59 @@ fn leader_history_keeps_call_ids_without_reusing_a_one_time_read() {
         }
     }
 }
+
+#[test]
+fn bound_leader_can_finish_a_held_root_on_running_and_stopped_boards() {
+    for stopped in [false, true] {
+        let mut s = officer(2);
+        if stopped {
+            change(&mut s, "delta", json!({"action":"automatic","on":false}));
+        }
+        let t = open_direct(&mut s, "leader-hold", "leader", Some("delta"));
+        let args = json!({"action":"create","outcome":mint_random_hex(16).unwrap(),
+            "dispatch":"hold","work_kind":"read_only"});
+        let result=s.secretary(&json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
+            "actor":t["to"]["id"],"tool":"chat_goal","args":args,"finish_handoff":true,"monitor":true})).unwrap().value;
+        assert_eq!(result["handoff_finished"], true, "{result}");
+        assert_eq!(result["execution"], "hold");
+        assert_eq!(result["claimed"], false);
+        let b = board(&s.db);
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].owner, "8381");
+        assert!(b.orders[0]
+            .dispatch_scope
+            .as_ref()
+            .unwrap()
+            .assignee
+            .is_none());
+        assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
+    }
+}
+
+#[test]
+fn bound_leader_receipt_does_not_authorize_a_later_board_version() {
+    for handover in [false, true] {
+        let mut s = officer(2);
+        let t = open_direct(&mut s, "owner-turn", "leader", Some("delta"));
+        let args = json!({"action":"create","outcome":mint_random_hex(16).unwrap(),
+            "work_kind":"read_only","dispatch":"hold"});
+        let first = invoke(&mut s, &t, "chat_goal", args.clone()).unwrap();
+        assert!(first["goal"].is_string(), "{first}");
+        let stored = receipt(&s.db, "owner-turn").unwrap();
+        assert_eq!(stored["to"], t["to"]);
+        assert_ne!(stored["issued_term"], t["to"]["term"]);
+        assert_eq!(peer(&s.db, &t).err().unwrap().code(), "contact_changed");
+        current(&s.db, &stored).unwrap();
+        let update = if handover {
+            json!({"action":"leader","agent":"8382"})
+        } else {
+            json!({"action":"automatic","on":false})
+        };
+        change(&mut s, "delta", update);
+        assert_eq!(
+            invoke(&mut s, &t, "chat_goal", args).unwrap_err().code(),
+            "contact_changed"
+        );
+        assert_eq!(board(&s.db).orders.len(), 1);
+    }
+}

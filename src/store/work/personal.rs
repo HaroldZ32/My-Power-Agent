@@ -537,8 +537,20 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     receipt(db, key)
 }
 
+// A leader's own issuance advances the board version. Keep the original
+// address for history and replay. Only a stored turn can carry the exact
+// successor term observed in the issuing transaction.
+fn turn_peer(db: &Connection, turn: &Value) -> Result<address::Contact> {
+    if turn["dispatch_role"] == "leader" && turn["issued_term"].is_string() {
+        let mut to = turn["to"].clone();
+        to["term"] = turn["issued_term"].clone();
+        return peer(db, &json!({"to":to}));
+    }
+    peer(db, turn)
+}
+
 fn current(db: &Connection, turn: &Value) -> Result<()> {
-    let contact = peer(db, turn)?;
+    let contact = turn_peer(db, turn)?;
     requests::check_session(db, turn)?;
     if turn["result_event"].is_number() {
         reports::validate(db, turn)?;
@@ -1304,7 +1316,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             {
                 return conflict("personal_turn_inactive");
             }
-            let contact = peer(tx, &turn)?;
+            let contact = turn_peer(tx, &turn)?;
             let seat = if requests::turn_approved_own_secretary_switch(tx, &turn)? {
                 let orig_seat = if turn["model"]["binding"].is_object() {
                     models::Binding::from_request(&turn["model"]["binding"])?.resolve(tx)?

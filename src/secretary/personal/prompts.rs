@@ -41,7 +41,7 @@ pub(super) fn dispatch_v2(role: &str) -> String {
         "When the user delegates a new outcome, register it with chat_goal action=create. ",
         "Use chat_question for a genuinely missing decision. Leave technical planning to the leader. ",
         "Preserve the requested deliverable in outcome. Select work_kind=read_only for work without edits or change for edits, ",
-        "and keep verification requirements in the outcome. Preserve holds and dependencies. ",
+        "and keep verification requirements in the outcome. Preserve dependencies. ",
         "For explicit path limits, write_scope is an object with mode=restricted and allow and/or exclude ",
         "arrays of relative paths. Forbid publication with delivery=local_only when requested. ",
         "Keep each independent item's number across retries. A resumed answer resolves only its question and omits item. ",
@@ -112,7 +112,7 @@ pub(super) fn office(manager: bool) -> String {
     } else {
         "You are the project leader. Act only within your current project office. Your project and your own office are already bound. A goal for you needs no directory lookup, project_ref or assignee_ref. For a named member, copy the verified assignee_ref from team_names into chat_goal."
     };
-    format!("{duties} {DIRECT}")
+    format!("{duties} Set dispatch on every goal. hold creates a paused order requiring separate release, execute allows work, register saves a draft. review=before_dispatch delays creation for human approval and cannot put an order on hold. {DIRECT}")
 }
 
 const DIRECT: &str = concat!(

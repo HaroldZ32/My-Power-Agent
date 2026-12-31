@@ -778,6 +778,26 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         // the portable action contract, or a device's dispatch authority.
         let schema = &mut goal["inputSchema"];
         if matches!(role, "direct_manager" | "personal_dispatch") {
+            schema["oneOf"][0]["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("dispatch"));
+            let batch_item = &mut schema["properties"]["items"]["items"];
+            batch_item["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("dispatch"));
+            let review = json!("before_dispatch requests approval before creating the order. Use dispatch=hold for an order created now that needs a separate release.");
+            for name in ["dispatch", "review"] {
+                let mut field = schema["properties"][name].clone();
+                if name == "dispatch" {
+                    field.as_object_mut().unwrap().remove("default");
+                } else {
+                    field["description"] = review.clone();
+                }
+                schema["properties"][name] = field.clone();
+                schema["properties"]["items"]["items"]["properties"][name] = field;
+            }
             let source = if role == "direct_manager" {
                 "people with project_ref"
             } else {
@@ -1964,7 +1984,10 @@ mod tests {
         let goal = list.iter().find(|t| t["name"] == "chat_goal").unwrap();
         let fields = &goal["inputSchema"]["properties"];
         for item in [&goal["inputSchema"]["oneOf"][0], &fields["items"]["items"]] {
-            assert_eq!(item["required"], json!(["outcome", "work_kind"]));
+            assert_eq!(
+                item["required"],
+                json!(["outcome", "work_kind", "dispatch"])
+            );
             assert!(item.get("oneOf").is_none());
             assert!(item["properties"].get("pending").is_none());
         }

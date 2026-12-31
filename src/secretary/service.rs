@@ -427,6 +427,12 @@ impl ControlPlaneHandle {
                     &Value::Object(args.clone()),
                 )
                 .err()
+            } else if scope.role == ServiceRole::Personal
+                && scope.context["dispatch_protocol"] == 2
+                && scope.context["dispatch_role"].is_string()
+                && missing_dispatch(req)
+            {
+                Some("missing_dispatch")
             } else {
                 None
             };
@@ -563,6 +569,8 @@ impl ControlPlaneHandle {
                         "choice_conflict"=>"Keep the approved constraints and selected candidate_ref and choice_list_version. Ask for a missing choice with chat_question.",
                         _=>"Use only the current staffing draft and project. Check the draft revision and correct the rejected fields."
                     });
+                } else if e.code()=="missing_dispatch" {
+                    err["recovery_hint"]=json!("Set dispatch on each goal. hold creates a paused order, execute permits work, register creates a draft. Review controls approval before creation, not release.");
                 } else if let Some(hint)=progress::intake_hint(req["op"].as_str().unwrap_or_default(),e.code()){
                     err["recovery_hint"]=json!(hint);
                 }
@@ -1307,6 +1315,16 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, ControlError> {
         .ok_or_else(|| invalid("invalid_service_scope"))
 }
 
+// Some hosts do not enforce the single/batch branches of the MCP schema.
+fn missing_dispatch(req: &Value) -> bool {
+    req["op"] == "chat_goal"
+        && req["action"] == "create"
+        && req["items"].as_array().map_or_else(
+            || !req["dispatch"].is_string(),
+            |items| items.iter().any(|item| !item["dispatch"].is_string()),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1318,6 +1336,21 @@ mod tests {
         assert_eq!(*rx.borrow(), None);
         drop(receipt);
         assert_eq!(*rx.borrow_and_update(), Some("resume_completed"));
+    }
+
+    #[test]
+    fn direct_goal_timing_is_required_on_each_item() {
+        let mut goal = json!({"op":"chat_goal","action":"create","review":"before_dispatch"});
+        assert!(missing_dispatch(&goal));
+        goal["dispatch"] = json!("hold");
+        assert!(!missing_dispatch(&goal));
+        goal["items"] = json!([{"dispatch":"execute"},{"review":"before_dispatch"}]);
+        assert!(missing_dispatch(&goal));
+        goal["items"][1]["dispatch"] = json!("hold");
+        assert!(!missing_dispatch(&goal));
+        goal["op"] = json!("chat_order");
+        goal["items"] = json!([{}]);
+        assert!(!missing_dispatch(&goal));
     }
 
     #[test]

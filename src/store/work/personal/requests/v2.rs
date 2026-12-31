@@ -787,6 +787,32 @@ fn handoff_receipt(result: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+// Only advance the already checked turn past a board change it just made.
+// Re-reading a newer term on the next call would also accept intervening edits.
+fn record_leader_issuance(tx: &Transaction<'_>, t: &Value) -> Result<()> {
+    let project = field(&t["to"], "project")?;
+    let fresh = address::role(tx, "0", "leader", Some(project))?.address;
+    let mut expected = t["to"].clone();
+    expected["term"] = json!(fresh.term);
+    if expected != json!(fresh)
+        || !snapshot(tx, t)?.as_array().is_some_and(|refs| {
+            refs.iter()
+                .any(|r| r["project_ref"] == expected["instance"] && r["leader"] == expected["id"])
+        })
+    {
+        return conflict("contact_changed");
+    }
+    if tx.execute(
+        "UPDATE personal_turns SET body=json_set(body,'$.issued_term',?)
+        WHERE request_id=? AND status='generating' AND body->>'starts'=?",
+        params![fresh.term, field(t, "request_id")?, t["starts"].as_i64()],
+    )? != 1
+    {
+        return conflict("personal_turn_inactive");
+    }
+    Ok(())
+}
+
 fn close_handoff(
     tx: &Transaction<'_>,
     call: &Call<'_>,
@@ -1017,6 +1043,9 @@ pub(super) fn tool_inner(
                 Ok(limits) => {
                     let effect = bind(tx, &origin, &operation, &limits)?;
                     reply = effect.value;
+                    if t["dispatch_role"] == "leader" && reply["goal"].is_string() {
+                        record_leader_issuance(tx, t)?;
+                    }
                     out.events.extend(effect.events);
                 }
             }
