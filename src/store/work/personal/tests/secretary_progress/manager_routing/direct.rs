@@ -828,6 +828,13 @@ fn bound_leader_receipt_does_not_authorize_a_later_board_version() {
         let stored = receipt(&s.db, "owner-turn").unwrap();
         assert_eq!(stored["to"], t["to"]);
         assert_ne!(stored["issued_term"], t["to"]["term"]);
+        let view = list(
+            &s.db,
+            &json!({"to":address::role(&s.db,"0","leader",Some("delta")).unwrap().address}),
+        )
+        .unwrap();
+        assert!(view["leader_appointment"].is_string());
+        assert_eq!(view["leader_appointment"], t["leader_appointment"]);
         assert_eq!(peer(&s.db, &t).err().unwrap().code(), "contact_changed");
         current(&s.db, &stored).unwrap();
         let update = if handover {
@@ -836,6 +843,15 @@ fn bound_leader_receipt_does_not_authorize_a_later_board_version() {
             json!({"action":"automatic","on":false})
         };
         change(&mut s, "delta", update);
+        let live = address::role(&s.db, "0", "leader", Some("delta"))
+            .unwrap()
+            .address;
+        let current_page = list(&s.db, &json!({"to":live})).unwrap();
+        assert_eq!(
+            current_page["leader_appointment"] == t["leader_appointment"],
+            !handover
+        );
+        assert!(list(&s.db, &json!({"to":view["peer"]["address"]})).is_err());
         assert_eq!(
             invoke(&mut s, &t, "chat_goal", args).unwrap_err().code(),
             "contact_changed"

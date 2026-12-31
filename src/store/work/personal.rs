@@ -254,6 +254,12 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         assignment::handoffs(db, &contact.address.identity, &mut turns)?;
     }
     let mut view = json!({"peer":contact, "items":turns, "next":next});
+    if contact.address.role == "leader" && before == i64::MAX {
+        let project = Store::query_project(db, field(&view["peer"]["address"], "project")?)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let board = Board::load(db, &project)?;
+        view["leader_appointment"] = json!(board.appointments.get(&contact.address.id));
+    }
     if contact.address.role == "secretary" && before == i64::MAX {
         view["assignment_alerts"] = assignment::alerts(db, &contact.address.identity)?;
     }
