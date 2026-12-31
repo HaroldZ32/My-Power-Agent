@@ -5,6 +5,7 @@ use facts::Record;
 use outbox::delivery::{self, Target};
 mod host;
 mod notice;
+pub(in crate::store::work) mod questions;
 mod queue;
 pub(in crate::store::work) use notice::alerts;
 pub(super) use notice::{project, restored};
@@ -128,6 +129,11 @@ pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<()> {
         coalesce(a.receipt->>'accepted',0) FROM assignment_plans p LEFT JOIN assignment_attempts a USING(attempt_id)
         WHERE p.assignment_id=? AND p.purpose=? AND p.revision=?",params![r.id,PURPOSE,r.revision],
         |row| Ok((row.get::<_,i64>(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get::<_,Option<i64>>(3)?,row.get::<_,bool>(4)?))).optional()? else{return Ok(())};
+    // A batch of questions owns this generation until its last valid
+    // answer. Releasing the host, pausing or a model outage cannot lose it.
+    if accepted && questions::waiting(db, r, f, route, time)? {
+        return Ok(());
+    }
     // Once accepted, a later profile outage does not retract the receipt.
     if accepted && route.is_some() {
         return Ok(());

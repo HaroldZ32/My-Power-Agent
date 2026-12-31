@@ -747,7 +747,11 @@ impl Panel {
         match key.code {
             Esc => return Some(self.send("defer")),
             Char('x' | 'X') if self.subject.is_none() => return Some(self.send("cancel")),
-            Char('n' | 'N') if self.permission() || self.plan() && !self.executing() => {
+            Char('n' | 'N')
+                if self.permission()
+                    || self.plan() && !self.executing()
+                    || self.request["manager_question"] == "manager_clarification_v1" =>
+            {
                 return Some(self.send("deny"))
             }
             PageUp => self.scroll = self.scroll.saturating_sub(2),
@@ -882,6 +886,13 @@ impl Panel {
                     "超时或宿主退出后失效，不另开模型会话。"
                 )
             )
+        } else if r["manager_question"] == "manager_clarification_v1" {
+            format!("{} · {} #{} · {} {}\n{} {} v{} · {} {}\n{}\n{}",
+                view::visible(text(&r["project"])),tr("Manager","总经理"),text(&r["manager"]),
+                tr("Term","任期"),r["manager_epoch"],tr("Assignment","交办"),text(&r["assignment_ref"]),
+                r["assignment_revision"],tr("Proposal","提案"),r["proposal_revision"],view::visible(text(&r["question"])),
+                tr("Reply to the manager only. No approvals. Change hard constraints from Home. N decline, X cancel.",
+                   "仅答复总经理，不授权。需变更硬约束请从首页说明。N 拒绝，X 取消。"))
         } else if self.plan() {
             plans::review(r)
         } else if self.permission() {
@@ -1431,4 +1442,49 @@ fn assignment_creation_draws_and_commits_distinct_board_choices() {
         panel.request["effect"]["project"] = json!("another");
         assert!(panel.commit_choice().is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_questions_display_manager_and_bind_all_decisions() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(102, 34)).unwrap();
+    let mut panel = Panel::new(
+        json!({"id":"q-67","kind":"question","tool":"manager_submit","revision":7,
+        "manager_question":"manager_clarification_v1","manager":"8921","manager_epoch":22,"project":"delta",
+        "assignment_ref":"rcpt-718","assignment_revision":3,"proposal_revision":7,"question":"qq-72",
+        "choices":["opt-1","opt-2"],"allow_text":true}),
+    );
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect::<String>();
+    for feature in [
+        "8921",
+        "delta",
+        "rcpt-718",
+        "qq-72",
+        "v3",
+        tr("Proposal", "提案"),
+        tr("No approvals", "不授权"),
+    ] {
+        assert!(screen.contains(feature), "{screen}");
+    }
+    for (key, action) in [('n', "deny"), ('x', "cancel")] {
+        let (_, raw) = panel.key(KeyEvent::from(KeyCode::Char(key))).unwrap();
+        let req: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(req["decision"], action);
+        assert_eq!(req["revision"], 7);
+        assert_eq!(req["id"], "q-67");
+    }
+    panel.activate(pointer::Target::Choice(1));
+    let req: Value = serde_json::from_str(&panel.commit_choice().unwrap().1).unwrap();
+    assert_eq!(req["decision"], "answer");
+    assert_eq!(req["choices"], json!([2]));
 }

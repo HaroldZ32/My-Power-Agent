@@ -241,11 +241,12 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
         release_empty_reservations(db)?;
     }
     for (id, revision) in expired {
-        plans::delegation::interrupt(
-            db,
-            &get(db, &id)?,
-            plans::delegation::Interruption::Cancelled,
-        )?;
+        let request = get(db, &id)?;
+        if assignment::questions::is_card(&request) {
+            assignment::questions::register(db, &request)?;
+            continue;
+        }
+        plans::delegation::interrupt(db, &request, plans::delegation::Interruption::Cancelled)?;
         matters::sync_decision(
             db,
             &json!({"id": id, "revision": revision}),
@@ -1203,6 +1204,15 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         result["state"] = json!("deferred");
         matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
+    }
+    if assignment::questions::is_card(&request) {
+        let reply = match action {
+            "answer" => answer(&request, req)?,
+            "cancel" => json!({"state":"cancelled"}),
+            "deny" => json!({"state":"denied"}),
+            _ => return invalid("invalid_question_decision"),
+        };
+        return assignment::questions::respond(db, &request, req, reply);
     }
     let reply = match (field(&request, "kind")?, action) {
         _ if expired => json!({"state":"expired"}),

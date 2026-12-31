@@ -677,10 +677,17 @@ impl App {
                     ));
                 }
                 for handoff in items(&turn["assignment_handoffs"]) {
-                    let gap = if handoff["gap"] == "missing_leader" {
-                        tr("Leader needed", "尚缺负责人")
-                    } else {
-                        tr("Staffing pending", "待配置团队")
+                    let gap = match text(&handoff["gap"]) {
+                        "missing_leader" => tr("Leader needed", "尚缺负责人"),
+                        "unanswered" => {
+                            tr("Manager questions in Pending", "总经理提问待答，请查看待办")
+                        }
+                        "clarification_closed" => tr(
+                            "Clarification closed. Revise the assignment to continue.",
+                            "提问已关闭，需要继续时请修订交办。",
+                        ),
+                        "staffing" => tr("Staffing pending", "待配置团队"),
+                        other => matter_progress::reason(other),
                     };
                     sections.push(Section::new(
                         format!("{id}/handoff/{}", text(&handoff["assignment_ref"])),

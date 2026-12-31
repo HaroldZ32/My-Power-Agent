@@ -85,6 +85,7 @@ fn claim(tx: &Transaction<'_>, time: i64) -> Result<Value> {
         // the source turn, local paths, review material or other assignments.
         job=json!({"ticket":ticket,"version":version,"context":{"author":manager,"epoch":ticket["manager_epoch"],
             "assignment_ref":r.id,"revision":r.revision,"project":r.project,"project_ref":r.uid,
+            "can_clarify":r.ceiling["capability"]==CAPABILITY,"answers":questions::replies(tx,&r)?.answers,
             "goal":r.goal,"intent":r.intent,"constraints":r.constraints,"leader":facts::leader(tx,field(&r.authority["project"],"project_ref")?)?.map(|p|p.0)}});
     }
     if !delivery::confirm(
@@ -107,16 +108,25 @@ fn claim(tx: &Transaction<'_>, time: i64) -> Result<Value> {
 
 fn submit(db: &Connection, t: &Value, r: &Record, req: &Value, time: i64) -> Result<Value> {
     let args = &req["args"];
-    models::check_fields(args, &["assignment_ref", "revision", "decision"])?;
+    let clarify = args["decision"] == "clarify" && r.ceiling["capability"] == CAPABILITY;
+    models::check_fields(
+        args,
+        &["assignment_ref", "revision", "decision", "questions"],
+    )?;
     if req["actor"] != t["manager"]
         || args["assignment_ref"] != r.id
         || args["revision"] != r.revision
-        || args["decision"] != "accept"
+        || (!clarify && (args["decision"] != "accept" || args.get("questions").is_some()))
     {
         return invalid("invalid_planning_receipt");
     }
-    let receipt = json!({"accepted":true,"manager":t["manager"],"epoch":t["manager_epoch"],"revision":r.revision,
+    let mut receipt = json!({"accepted":true,"manager":t["manager"],"epoch":t["manager_epoch"],"revision":r.revision,
         "accepted_ms":time,"gap":if facts::leader(db,field(&r.authority["project"],"project_ref")?)?.is_none(){"missing_leader"}else{"staffing"}});
+    if clarify {
+        receipt["questions"] = json!(questions::ask(db, t, r, args, time)?);
+        receipt["gap"] = json!("unanswered");
+        outbox::register(db, &r.id)?;
+    }
     if db.execute(
         "UPDATE assignment_attempts SET receipt=? WHERE attempt_id=? AND sent_ms IS NOT NULL
         AND revoked_ms IS NULL AND receipt IS NULL",

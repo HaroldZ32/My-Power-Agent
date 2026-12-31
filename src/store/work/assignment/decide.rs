@@ -51,6 +51,7 @@ pub(super) struct Facts {
     pub paused: bool,
     pub unknown: bool,
     pub question: bool,
+    pub question_closed: bool,
     pub project: Binding,
     pub needs_appointment: bool,
     pub leader: bool,
@@ -78,6 +79,7 @@ pub(super) enum Block {
     Paused,
     Reconcile,
     Unanswered,
+    ClarificationClosed,
     ProjectRequired,
     ProjectChanged,
     CreatingProject,
@@ -138,6 +140,9 @@ pub(super) fn decide(f: &Facts) -> Step {
     }
     if f.conflicting || f.decision && (!f.leader || !f.execution || f.project != Binding::Bound) {
         return Wait(ConflictingEvidence);
+    }
+    if f.question_closed {
+        return Wait(ClarificationClosed);
     }
     if f.question {
         return Wait(Unanswered);
