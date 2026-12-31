@@ -424,14 +424,21 @@ fn matches_person(row: &Value, value: &str) -> bool {
 
 fn choose_existing(
     turn: &Value,
+    prior: &Value,
     input: &Input,
     rows: &[Value],
     count: usize,
 ) -> PlanCheck<(Vec<Value>, Vec<Value>)> {
-    let recent_refs = turn["recent_references"]["people"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    // Finishing a turn discards its transient reference history. At execution
+    // the approved effect owns these historical disclosures, even if a
+    // clarification ran on a different turn. Resolve each person from the
+    // live roster below and compare the entire new effect before applying.
+    let executing = prior["state"] == "executing" && prior["reviewed_operation"] == true;
+    let recent_refs = if executing {
+        entries(&prior["effect"]["reference_diffs"])
+    } else {
+        entries(&turn["recent_references"]["people"])
+    };
     let saved_digests = turn["reference_name_digests"]
         .as_array()
         .map(Vec::as_slice)
@@ -519,7 +526,7 @@ fn choose_existing(
         }
         if let Some(ref_entry) = recent_refs
             .iter()
-            .find(|r| r["identity"] == p["identity"] || r["id"] == p["id"])
+            .find(|r| r["identity"] == p["identity"] || (!executing && r["id"] == p["id"]))
         {
             if ref_entry["renamed"] == true || ref_entry["appointment_changed"] == true {
                 ref_diffs.push(json!({
@@ -1378,10 +1385,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         .filter(|p| p["planned"] != true)
         .cloned()
         .collect::<Vec<_>>();
-    let (existing, transfer_ref_diffs) = match choose_existing(call.turn, &input, &candidates, n)? {
-        Ok(v) => v,
-        Err(choice) => return Ok(choice),
-    };
+    let (existing, transfer_ref_diffs) =
+        match choose_existing(call.turn, prior, &input, &candidates, n)? {
+            Ok(v) => v,
+            Err(choice) => return Ok(choice),
+        };
     if !hire_rows_fit(n - existing.len()) {
         return Ok(Preview::Unavailable("staffing_review_too_large"));
     }
