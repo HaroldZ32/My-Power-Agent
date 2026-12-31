@@ -144,7 +144,10 @@ pub(super) fn due(db: &Connection, now: i64) -> Result<Option<Value>> {
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,stored_json(r.get(3)?)?))).optional()? else{return Ok(None)};
     if matches!(phase.as_str(), "reserved" | "permitted" | "running") {
         if db
-            .prepare("SELECT 1 FROM assignment_plans WHERE attempt_id=?")?
+            .prepare(
+                "SELECT 1 FROM assignment_plans p JOIN assignment_attempts a USING(attempt_id)
+                WHERE p.attempt_id=? AND a.receipt IS NULL",
+            )?
             .exists([&attempt])?
         {
             retire(db, &id, now)?;

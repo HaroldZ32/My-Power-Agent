@@ -327,3 +327,71 @@ fn assignment_planning_failure_backoff_and_pause_persist_per_revision() {
     assert_eq!(claim(&mut s)["ticket"]["revision"], 3);
     no_work(&s);
 }
+
+#[test]
+fn assignment_planning_expired_cleanup_cannot_discard_a_committed_receipt() {
+    let (mut s, _, id) = empty(Path::new(":memory:"), true);
+    let job = claim(&mut s);
+    starts(&mut s, &job);
+    let accepted = call(&mut s, "submit", &job).unwrap();
+    s.db.execute(
+        "UPDATE assignment_hosts SET next_check_ms=0 WHERE phase='running'",
+        [],
+    )
+    .unwrap();
+    drain(&mut s);
+    assert_eq!(detail(&mut s, &id)["handoff"], accepted);
+    call(&mut s, "host_exit", &job).unwrap();
+    drain(&mut s);
+    assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
+    assert_eq!(count(&s.db, "assignment_attempts"), 1);
+    assert!(s
+        .db
+        .query_row(
+            "SELECT revoked_ms IS NULL FROM assignment_attempts",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
+fn assignment_planning_repeated_scope_restarts_the_active_scan() {
+    let (mut s, _, _) = empty(Path::new(":memory:"), true);
+    let job = claim(&mut s);
+    starts(&mut s, &job);
+    for round in 1..=3 {
+        if round == 3 {
+            s.db.execute(
+                "UPDATE assignment_outbox SET state='pending',target=json_set(target,'$.after','z')
+                WHERE target->>'active'=1",
+                [],
+            )
+            .unwrap();
+        }
+        assignment::invalidate(&s.db, assignment::Scope::Access(991)).unwrap();
+        let version =
+            s.db.query_row(
+                "SELECT version FROM assignment_outbox WHERE target->>'active'=1
+          AND target->>'after' IS NULL AND state='pending' AND due_ms=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(version, round);
+        drain(&mut s);
+        assert_eq!(call(&mut s, "renew", &job).unwrap(), true);
+    }
+}
+
+#[test]
+fn assignment_planning_dismissal_wins_before_claim_and_releases_queue_head() {
+    let (mut s, _, _) = empty(Path::new(":memory:"), true);
+    drain(&mut s);
+    assert!(call(&mut s, "pending", &Value::Null).unwrap()["due_ms"].is_number());
+    director::replace_appointment(&s.db, None, &json!({})).unwrap();
+    assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
+    assert!(call(&mut s, "pending", &Value::Null).unwrap()["due_ms"].is_null());
+    assert_eq!(count(&s.db, "assignment_hosts"), 0);
+    no_work(&s);
+}

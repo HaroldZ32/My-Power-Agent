@@ -63,9 +63,11 @@ fn claim(tx: &Transaction<'_>, time: i64) -> Result<Value> {
     let r = facts::load(tx, &lease.id)?;
     let target = &lease.target["plan"];
     let generation = target["generation"].as_i64().ok_or_else(stale)?;
-    let manager = field(&r.ceiling["office"], "agent")?;
+    // The frozen office does not follow the current appointment. Treat a
+    // missing original recipient as an ineligible delivery, never a retry.
+    let manager = r.ceiling["office"]["agent"].as_str();
     let mut job = Value::Null;
-    if !lease.reconcile && target["revision"]==r.revision && target["purpose"]==PURPOSE
+    if manager.is_some() && !lease.reconcile && target["revision"]==r.revision && target["purpose"]==PURPOSE
         && route(tx,&r,&r.facts(tx)?)?==Some(Route::Manager)
         && tx.execute("UPDATE assignment_plans SET lease_epoch=lease_epoch+1,node_id=?,attempt_id=?,valid_until_ms=?
             WHERE assignment_id=? AND purpose=? AND revision=? AND generation=? AND attempt_id IS NULL AND paused=0

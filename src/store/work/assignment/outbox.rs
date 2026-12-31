@@ -39,13 +39,18 @@ pub(in crate::store::work) fn invalidate(db: &Connection, scope: Scope) -> Resul
     if db.prepare("SELECT 1 FROM assignment_hosts INDEXED BY assignment_active_host WHERE released_ms IS NULL LIMIT 1")?.exists([])?{
         let active=json!({"consumer":CAPABILITY,"scope":scope,"active":true}).to_string();
         db.execute("INSERT INTO assignment_outbox(kind,dedup,target,version,state,due_ms,cursor,upper_bound)
-            VALUES('advance',?1,?2,1,'pending',0,0,?3) ON CONFLICT(kind,dedup) DO NOTHING",
+            VALUES('advance',?1,?2,1,'pending',0,0,?3) ON CONFLICT(kind,dedup) DO UPDATE SET
+            version=version+1,target=excluded.target,state='pending',due_ms=0,cursor=0,
+            upper_bound=excluded.upper_bound,receipt=NULL,error=NULL,failures=0",
             params![format!("active/{}",sha256_hex(&active)),active,upper])?;
     }
     let target = json!({"consumer":"intake","scope":scope}).to_string();
     db.execute(
         "INSERT INTO assignment_outbox(kind,dedup,target,version,state,due_ms,cursor,upper_bound)
-        VALUES('advance',?1,?2,1,'pending',?3,0,?4) ON CONFLICT(kind,dedup) DO NOTHING",
+        VALUES('advance',?1,?2,1,'pending',?3,0,?4) ON CONFLICT(kind,dedup) DO UPDATE SET
+          version=version+1,target=excluded.target,state='pending',due_ms=excluded.due_ms,cursor=0,
+          upper_bound=excluded.upper_bound,receipt=NULL,error=NULL,failures=0
+          WHERE state!='pending' OR cursor!=0 OR upper_bound!=excluded.upper_bound",
         params![
             format!("range/{}", sha256_hex(&target)),
             target,
