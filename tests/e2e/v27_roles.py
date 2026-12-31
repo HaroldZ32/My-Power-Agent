@@ -3,6 +3,9 @@
 MPA_E2E_BIN_DIR must contain the candidate daemon, mpa_agent and mpa_project.
 Only the launcher opens its temporary credential file. Keep each old MCP
 connection alive across revocation, same-number replacement and restart.
+AGY requires --authenticated-discovery to open an ACP session with the
+operator's existing login. It does not send model prompts. The driver tests
+the same MCP connection against the real resident permission boundaries.
 """
 import argparse
 import asyncio
@@ -74,7 +77,12 @@ async def session(lab, args, report, actor, role):
                         AGENT_CHANNEL_STATE_DIR=str(state), MPA_PROJECT_ROLE=role)
         if role in v.CATALOGS:
             settings["MPA_CHAT_PROTOCOL"] = "2"
-        launch = v.codex_tools if args.kind == "codex" else extension
+        if args.kind == "agy":
+            from v27_agy_roles import resident
+            launch = resident
+            report["scope"] = "authenticated_acp_discovery_and_local_mcp_probes"
+        else:
+            launch = v.codex_tools if args.kind == "codex" else extension
         async with launch(home, args, settings) as (tools, invoke):
             if role in v.CATALOGS:
                 v.check_catalog(role, tools)
@@ -256,12 +264,15 @@ async def exercise(args, report):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=["codex", "pi", "dsh"])
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("kind", choices=["codex", "pi", "dsh", "agy"])
     parser.add_argument("--host", type=v.executable, required=True)
     parser.add_argument("--node", type=v.executable)
+    parser.add_argument("--authenticated-discovery", action="store_true")
     args = parser.parse_args()
-    if not __debug__ or (args.kind != "codex" and not args.node):
+    if (args.kind == "agy") != args.authenticated_discovery:
+        parser.error("--authenticated-discovery is required and only valid for AGY")
+    if not __debug__ or (args.kind in ("pi", "dsh") and not args.node):
         parser.error("require Python assertions and --node for Pi or DSH")
     args.channel = v.executable(BINS / "agent-channel")
     args.role = "resident_permissions"
