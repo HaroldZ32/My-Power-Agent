@@ -400,7 +400,12 @@ fn fingerprints(
     } else {
         &[]
     };
-    for &table in tables.iter().chain(dispatch) {
+    let assignments = if kind == Kind::Mailbox {
+        database::assignments::TABLES
+    } else {
+        &[]
+    };
+    for &table in tables.iter().chain(dispatch).chain(assignments) {
         if has_table(db, table)? {
             let width = db
                 .prepare(&format!("SELECT * FROM {table}"))?
@@ -441,10 +446,18 @@ fn fingerprint(
     } else {
         ""
     };
-    let mut stmt = db.prepare(&format!("SELECT * FROM {table} {filter} ORDER BY {order}"))?;
+    let columns = if table == "dispatch_call_items" {
+        "rowid,*"
+    } else {
+        "*"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT {columns} FROM {table} {filter} ORDER BY {order}"
+    ))?;
     let intent = expected.map(|_| stmt.column_index("intent")).transpose()?;
     let mut rows = stmt.query([])?;
     let mut digest = Sha256::new();
+    let width = width + usize::from(table == "dispatch_call_items");
     while let Some(row) = rows.next()? {
         for i in 0..width {
             let replacement = match expected {

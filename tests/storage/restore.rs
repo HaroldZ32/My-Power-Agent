@@ -32,6 +32,7 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v57", "direct_reply_scopes"),
         ("migration_counts_v59", "dispatch_call_items"),
         ("migration_counts_v60", "staffing_drafts"),
+        ("migration_counts_v61", "assignment_outbox"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -428,15 +429,15 @@ fn v25_restore_hashes_original_receipts_across_backfill_and_registered_conversio
 
 #[test]
 fn writer_60_restore_preserves_clock_reordering_and_legacy_history() {
-    for version in [59, 60] {
+    for version in [59, 60, CURRENT_WRITER] {
         let f = Fixture::new();
         f.report("storage-migrate");
         let db = Connection::open(&f.mailbox).unwrap();
         db.execute_batch("INSERT INTO personal_turns(seq,identity,request_id,digest,status,body,created_ms,updated_ms,queue_seq)
           VALUES(10,'a','t','d','queued','{}',1,1,13),(11,'a','u','d','queued','{}',1,1,11);
           UPDATE personal_queue_clock SET last_seq=13;").unwrap();
-        if version == 59 {
-            previous_writer(&db, 59);
+        if version < CURRENT_WRITER {
+            previous_writer(&db, version);
         }
         drop(db);
         let saved = save(&f, &f.root.join("bundle"));
@@ -448,4 +449,57 @@ fn writer_60_restore_preserves_clock_reordering_and_legacy_history() {
         let actual:(i64,i64)=db.query_row("SELECT queue_seq,last_seq FROM personal_turns,personal_queue_clock WHERE seq=10 AND request_id='t'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(actual, if version == 59 { (10, 11) } else { (13, 13) });
     }
+}
+
+#[test]
+fn writer_61_restore_preserves_every_chat_and_api_mapping_column_and_rowid() {
+    let f = dispatch_writer::writer_60_with_gaps();
+    let before = dispatch_writer::mappings(&Connection::open(&f.mailbox).unwrap());
+    let saved = save(&f, &f.root.join("bundle"));
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    assert_eq!(report["audit"]["counts"]["dispatch_call_items"], 4);
+    assert_eq!(report["audit"]["counts"]["assignments"], 0);
+    let copy = target(&dest);
+    let db = Connection::open(&copy.mailbox).unwrap();
+    assert_eq!(before, dispatch_writer::mappings(&db));
+    assert!(!db
+        .prepare("SELECT 1 FROM dispatch_call_items WHERE assignment_ref IS NOT NULL")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn writer_61_restore_keeps_assignments_without_creating_dispatch_slots() {
+    let f = dispatch_writer::with_planning_ledger();
+    let saved = save(&f, &f.root.join("bundle"));
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    for (table, n) in [
+        ("dispatch_call_items", 7),
+        ("assignments", 2),
+        ("assignment_revisions", 2),
+        ("assignment_outbox", 5),
+        ("assignment_plans", 1),
+        ("assignment_attempts", 1),
+        ("assignment_hosts", 1),
+        ("dispatch_items", 1),
+        ("dispatch_attempts", 0),
+    ] {
+        assert_eq!(report["audit"]["counts"][table], n, "{table}");
+    }
+    let copy = target(&dest);
+    let db = Connection::open(&copy.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM dispatch_call_items d JOIN assignment_revisions r
+         ON r.assignment_id=d.assignment_ref JOIN assignment_outbox o USING(assignment_id)
+         WHERE o.state='pending' AND o.kind='advance' AND r.goal='q' AND d.protocol=3",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
 }
