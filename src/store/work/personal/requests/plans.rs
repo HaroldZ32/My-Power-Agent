@@ -904,6 +904,12 @@ fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result
                 "Use dispatch=execute for an explicit assignment, hold for a deferred assignment, register for a draft. A project pause still applies."
             ]}),
         ),
+        Preview::Unavailable(reason @ "meeting_policy_all_or_none") => call.record(
+            &json!({"kind":"plan_guard"}),
+            json!({"state":"unavailable","reason":reason,"next_steps":[
+                "This project only supports one switch covering all new and reopened meetings, both manual and automatic. No change was submitted. Explain the limitation. Never widen the requested scope or retry without a new explicit user request."
+            ]}),
+        ),
         Preview::Unavailable(reason @ "staffing_review_too_large") => call.record(
             &json!({"kind":"plan_guard"}),
             json!({"state":"unavailable","reason":reason,"next_steps":[

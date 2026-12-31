@@ -471,7 +471,7 @@ def verify_messages_order_questions_and_meetings():
                 api.plan_tool = "chat_meeting"
                 for enabled, instruction in [(False,"暂停 alpha 新会议"),(True,"重新允许 alpha 新会议")]:
                     api.step = "plan_call"
-                    api.plan_args = dict(action="policy",project="alpha",enabled=enabled)
+                    api.plan_args = dict(action="policy",project="alpha",enabled=enabled,meeting_scope="all_new_and_reopened")
                     tty.paste(instruction)
                     tty.keys("Enter")
                     req_pol = pending(lab, tty)

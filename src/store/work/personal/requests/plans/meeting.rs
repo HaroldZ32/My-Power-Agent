@@ -215,7 +215,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         ]),
         "takeover" => fields.extend(["meeting", "conclusion", "basis", "conditions"]),
         "speak" => fields.extend(["meeting", "text", "speak_kind"]),
-        "policy" => fields.push("enabled"),
+        "policy" => fields.extend(["enabled", "meeting_scope"]),
         _ => return invalid("invalid_meeting_action"),
     }
     models::check_fields(a, &fields)?;
@@ -227,6 +227,18 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         .filter(|e| e["kind"] == "meeting");
     let prior_input = &prior["input"];
     let same_arg = |key: &str| -> bool { is_executing || a.get(key) == prior_input.get(key) };
+
+    if op == "policy" {
+        // A previously reviewed card may only replay its existing project-wide
+        // effect. A fresh proposal must state that full scope explicitly.
+        match a.get("meeting_scope").and_then(Value::as_str) {
+            Some("all_new_and_reopened") => (),
+            None if is_executing
+                && a.get("meeting_scope").is_none()
+                && prior_effect.is_some_and(|e| e["action"] == "policy") => {}
+            _ => return Ok(Preview::Unavailable("meeting_policy_all_or_none")),
+        }
+    }
 
     let target = if let Some(pe) = prior_effect.filter(|_| same_arg("project")) {
         let p_proj = field(&pe["target"], "project")?;
