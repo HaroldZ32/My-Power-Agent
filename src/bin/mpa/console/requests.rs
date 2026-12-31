@@ -1251,3 +1251,39 @@ fn secretary_direct_format_binds_displayed_manager_term_and_effect() {
     panel.request["effect"]["manager_epoch"] = json!(19);
     assert!(sent(&panel)["presented_format"].is_null());
 }
+
+#[cfg(test)]
+#[test]
+fn assignment_review_requires_the_displayed_recipient_and_revision() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(96, 36)).unwrap();
+    let mut panel = Panel::new(
+        json!({"kind":"plan","id":"q","dispatch_protocol":2,"revision":1,"review_id":"v",
+        "assignment_ref":"a","assignment_revision":2,
+        "effect":{"kind":"goal","action":"create","assignment_format":agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT,
+        "dispatcher":"8390","manager_epoch":18,"leader":"8391","assignee":"8392","assignment_ref":"a",
+        "assignment_revision":2,"target":{"project":"a","instance":"p"},
+        "input":{"item":1,"outcome":"x","dispatch":"execute"}}}),
+    );
+    let sent = |p: &Panel| serde_json::from_str::<Value>(&p.send("approve").1).unwrap();
+    assert!(sent(&panel)["presented_format"].is_null());
+    assert!(plans::review(&panel.request)
+        .lines()
+        .next()
+        .unwrap()
+        .contains("8392"));
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert_eq!(
+        sent(&panel)["presented_format"],
+        agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT
+    );
+    panel.request["effect"]["assignee"] = json!("8393");
+    assert!(sent(&panel)["presented_format"].is_null());
+    panel.request["effect"]["assignment_revision"] = json!(3);
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert!(sent(&panel)["presented_format"].is_null());
+}

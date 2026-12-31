@@ -3,7 +3,8 @@
 A separate generator sees the project's facts and provides a new single line.
 The operator checks the line and intended facts before sending it. The fixture
 has no automatic start, review, retry or fallback action after the keyboard
-input. An incomplete run fails and preserves its structured trace.
+input. Use --manager for a new assignment with independent verification.
+The original chat_goal scenario remains available for historical builds. An incomplete run fails and preserves its structured trace.
 """
 import argparse
 import ast
@@ -70,17 +71,18 @@ def observe(lab):
                     AND t.body->>'result_event'=e.seq WHERE e.kind='root_submitted'"""))
 
 
-def watch(lab, log, start):
+def watch(lab, log, start, *, manager=False):
     previous = None
     while time.monotonic() - start < 230:
         state = observe(lab)
-        state["manager"] = records(lab, """SELECT state,receipt->>'$.ticket.manager',
-               receipt->>'$.ticket.agent',receipt->>'$.ticket.assignment_revision'
-               FROM dispatch_attempts WHERE action='manager' ORDER BY created_ms""")
-        state["assignments"] = records(lab, """SELECT revision,needs_appointment,
-               authority->>'capability' FROM assignments ORDER BY seq""")
-        state["advancing"] = records(lab, """SELECT kind,error FROM assignment_outbox
-               WHERE state='pending' AND kind='advance'""")
+        if manager:
+            state["manager"] = records(lab, """SELECT state,receipt->>'$.ticket.manager',
+                   receipt->>'$.ticket.agent',receipt->>'$.ticket.assignment_revision'
+                   FROM dispatch_attempts WHERE action='manager' ORDER BY created_ms""")
+            state["assignments"] = records(lab, """SELECT revision,needs_appointment,
+                   authority->>'capability' FROM assignments ORDER BY seq""")
+            state["advancing"] = records(lab, """SELECT kind,error FROM assignment_outbox
+                   WHERE state='pending' AND kind='advance'""")
         if state != previous:
             print(json.dumps(dict(elapsed=round(time.monotonic()-start, 2), **state)), file=log, flush=True)
             print(round(time.monotonic()-start, 2), state["turns"], state["orders"], len(state["runs"]),
@@ -88,9 +90,11 @@ def watch(lab, log, start):
             previous = state
         if state["decisions"] or any(t[0] == "interrupted" for t in state["turns"]):
             raise AssertionError("handoff requires an unexpected decision or is interrupted")
-        if state["advancing"] and any(e for _, e in state["advancing"]):
+        if manager and any(e for _, e in state["advancing"]):
             raise AssertionError("failed assignment advance")
         if state["turns"] and state["turns"][0][0] == "done" and not state["dispatches"]:
+            if not manager:
+                raise AssertionError("turn completed without dispatch")
             # The original turn ends at registration. Re-read after checking
             # the outbox and attempt, since the root can commit between reads.
             waiting = any(m[0] in ("sent", "reserved") for m in state["manager"])
@@ -105,7 +109,7 @@ def watch(lab, log, start):
             raise AssertionError("root did not complete")
         if any(k.startswith("root_") and k != "root_submitted" for k, _, _ in state["events"]):
             raise AssertionError("task needs further input or recovery before delivery")
-        if state["dispatches"] and (not state["turns"] or state["turns"][0][0] != "done"):
+        if not manager and state["dispatches"] and (not state["turns"] or state["turns"][0][0] != "done"):
             # observe() spans several reads. Re-read the turn after the commit.
             assert records(lab, """SELECT status FROM personal_turns WHERE body->>'result_event' IS NULL
                                    AND body->>'resume_id' IS NULL""") == [("done",)], "host held after dispatch"
@@ -194,30 +198,34 @@ def run(args):
             print(json.dumps(dict(old_writer=old, writer=61, before_input=initial)), file=log, flush=True)
         else:
             source, files = prepare(lab, args.mode, args.model)
-        lab.spawn(MANAGER)
-        lab.api("secretary", action="profile", role="manager",
-                profile=dict(harness="codex", model=args.model),
-                version=lab.api("secretary", action="status")["version"])
-        lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"], level=2)
+        if args.manager:
+            lab.spawn(MANAGER)
+            lab.api("secretary", action="profile", role="manager",
+                    profile=dict(harness="codex", model=args.model),
+                    version=lab.api("secretary", action="status")["version"])
+            lab.api("director", action="appoint", epoch=0, agent=MANAGER, projects=["a"], level=2)
         with Terminal(lab).open("en", width=112, height=36) as tty:
             text = input("Reviewed, independently generated turn > ")
             if not text.strip() or text != text.strip() or text.startswith("/") or not text.isprintable():
                 raise ValueError("a single printable line is required")
             start = time.monotonic()
             tty.say(text)
-            state = watch(lab, log, start)
+            state = watch(lab, log, start, manager=args.manager)
             [root] = state["dispatches"]
             calls = [c[0] for c in state["calls"]]
-            assert calls.count("assignment_create") == 1 and "chat_goal" not in calls
-            assert state["assignments"] == [(1, 0, "manager_dispatch")]
-            assert state["manager"] == [("completed", MANAGER, LEAD, 1)]
-            assert not records(lab, "SELECT 1 FROM assignment_plans")
-            assert records(lab, """SELECT a.revision FROM assignments a
-                      JOIN dispatch_call_items m ON m.assignment_ref=a.id AND m.source_id=a.source_id
-                      JOIN order_dispatch d ON d.source=m.source_id AND d.slot=m.item-1 AND d.uid=a.bound_uid
-                      WHERE m.operation_id=a.operation_id AND m.protocol=3
-                        AND d.constraints_json->>'assignment_revision'=a.revision
-                        AND d.constraints_json->>'assignment_ref'=a.id""") == [(1,)]
+            if args.manager:
+                assert calls.count("assignment_create") == 1 and "chat_goal" not in calls
+                assert state["assignments"] == [(1, 0, "manager_dispatch")]
+                assert state["manager"] == [("completed", MANAGER, LEAD, 1)]
+                assert not records(lab, "SELECT 1 FROM assignment_plans")
+                assert records(lab, """SELECT a.revision FROM assignments a
+                          JOIN dispatch_call_items m ON m.assignment_ref=a.id AND m.source_id=a.source_id
+                          JOIN order_dispatch d ON d.source=m.source_id AND d.slot=m.item-1 AND d.uid=a.bound_uid
+                          WHERE m.operation_id=a.operation_id AND m.protocol=3
+                            AND d.constraints_json->>'assignment_revision'=a.revision
+                            AND d.constraints_json->>'assignment_ref'=a.id""") == [(1,)]
+            else:
+                assert calls.count("chat_goal") == 1 and calls[-1] == "chat_goal"
             assert state["turns"][0][0] == "done" and state["turns"][0][2] == 1
             assert state["orders"][0][:2] == (root[0], "SUBMITTED")
             assert len(state["orders"]) >= 2 and all(row[1] == "ACCEPTED" for row in state["orders"][1:])
@@ -225,6 +233,12 @@ def run(args):
             assert sum(k == "root_submitted" for k, _, _ in state["events"]) == 1
             [(constraints,)] = records(lab, "SELECT constraints_json FROM order_dispatch")
             creation = json.loads(constraints)["create"]
+            if args.manager:
+                assert creation["require_independent"] is True
+                assert len({row[0] for row in state["runs"]}) >= 3
+                replies = records(lab, """SELECT body->>'answer' FROM personal_turns
+                        WHERE body->>'resume_id' IS NULL ORDER BY seq""")
+                print(json.dumps(dict(replies=replies), ensure_ascii=False), file=log, flush=True)
             assert creation["delivery"] == "local_only"
             assert creation["write_scope"]["allow"] == ["answer.py"]
             assert records(lab, "SELECT count(*) FROM delivery_publications") == [(0,)]
@@ -244,6 +258,8 @@ if __name__ == "__main__":
     parser.add_argument("--product-home", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--mode", choices=["git", "snapshot"], required=True)
+    parser.add_argument("--manager", action="store_true",
+                        help="verify assignment-backed manager dispatch with an independent verifier")
     parser.add_argument("--legacy-bin-dir", type=Path,
                         help="create the disposable project with an older build, then migrate before startup")
     parser.add_argument("--report", type=Path, required=True)
