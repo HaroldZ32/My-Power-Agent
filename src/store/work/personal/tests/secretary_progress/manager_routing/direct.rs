@@ -414,7 +414,7 @@ fn direct_manager_can_only_nominate_a_currently_delegated_idle_candidate() {
             invoke(&mut s, &child, "chat_staffing", args).unwrap()["request"],
             r["request"]
         );
-        database::dispatch::verify(&s.db, 59).unwrap();
+        database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
         let q = requests::get(&s.db, field(&r, "request").unwrap()).unwrap();
         let approve = json!({"action":"personal.decide","decision":"approve","id":q["id"],"revision":q["revision"],"review_id":q["review_id"]});
         if withdraw {

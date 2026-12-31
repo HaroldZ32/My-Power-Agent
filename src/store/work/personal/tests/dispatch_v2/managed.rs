@@ -95,7 +95,7 @@ fn dispatch_v2_managed_completion_and_acceptance_release_only_their_dependents()
         let again = s.work_control(WorkCommand::Recover).unwrap();
         assert!(!updated(&again, 1) && !updated(&again, 2));
         assert_eq!(count(&s.db, "order_dispatch"), 3);
-        database::dispatch::verify(&s.db, 59).unwrap();
+        database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     }
 }
 
@@ -171,7 +171,7 @@ fn dispatch_v2_waiting_review_uses_the_bound_item_after_disclosure() {
     assert_eq!(count(&s.db, "dispatch_call_items"), 3);
     assert_eq!(count(&s.db, "order_dispatch"), 2);
     assert_eq!(count(&s.db, "chat_requests"), 1);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]

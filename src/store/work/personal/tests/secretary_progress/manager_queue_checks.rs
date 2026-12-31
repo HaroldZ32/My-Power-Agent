@@ -572,7 +572,7 @@ fn manager_queue_offline_reservation_reuses_the_attempt_and_question_after_recov
         "review_id":q["review_id"],"decision":"approve"});
     assert!(s.secretary(&approval).unwrap().value["goal"].is_string());
     assert_eq!(orders(&s), 1);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]

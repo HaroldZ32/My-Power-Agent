@@ -226,7 +226,7 @@ fn browse_for_project(dispatch: bool) {
         .all(|p| p.harness == "codex" && p.model.as_deref() == Some("fixture-new")));
     assert_eq!(count(&s.db, "model_profiles"), 3);
     assert_eq!(count(&s.db, "dispatch_call_items"), 1);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]

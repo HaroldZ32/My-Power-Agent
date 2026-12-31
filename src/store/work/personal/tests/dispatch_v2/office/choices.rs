@@ -50,7 +50,7 @@ fn dispatch_v2_office_homonym_choice_on_second_page_pins_one_identity() {
             req["args"]["name"]
         );
         assert_eq!(address::person(&s.db, "8131").unwrap().name, name);
-        database::dispatch::verify(&s.db, 59).unwrap();
+        database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     }
 }
 

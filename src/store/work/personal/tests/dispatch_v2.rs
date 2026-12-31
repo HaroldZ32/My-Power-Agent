@@ -103,7 +103,7 @@ fn dispatch_v2_root_survives_flip_reask_and_lost_reply() {
         .unwrap(),
         root
     );
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     assert_eq!(count(&s.db, "order_dispatch"), 1);
     let mut bad = req.clone();
     bad["args"]["outcome"] = json!(mint_random_hex(8).unwrap());
@@ -162,7 +162,7 @@ fn dispatch_v2_approval_consumes_only_its_operation() {
     assert!(goal["goal"].is_string(), "{goal}");
     assert_eq!(s.secretary(&approve).unwrap().value["goal"], goal["goal"]);
     assert_eq!(s.secretary(&req).unwrap().value["goal"], goal["goal"]);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     assert_eq!(count(&s.db, "order_dispatch"), 1);
     assert_eq!(
         list(&s.db, &json!({})).unwrap()["pending"]
@@ -241,7 +241,7 @@ fn dispatch_v2_pending_selection_retains_limits_and_rejects_rebinding() {
         )
         .unwrap());
     assert_eq!(count(&s.db, "dispatch_call_items"), 1);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     assert_eq!(count(&s.db, "order_dispatch"), 1);
 }
 
@@ -299,7 +299,7 @@ fn dispatch_v2_selected_project_preserves_the_original_batch_dependencies() {
         assert_eq!(replay["operation_id"], reply["operation_id"]);
         assert_eq!(count(&s.db, "dispatch_call_items"), 2);
         assert_eq!(count(&s.db, "order_dispatch"), 1);
-        database::dispatch::verify(&s.db, 59).unwrap();
+        database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     }
 }
 
@@ -324,7 +324,7 @@ fn dispatch_v2_forward_dependency_waits_for_the_reviewed_effect() {
     assert_ne!(b["items"][0]["goal"], b["items"][1]["goal"]);
     assert_eq!(count(&s.db, "order_dispatch"), 2);
     assert_eq!(count(&s.db, "dispatch_actions"), 2);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]
@@ -480,7 +480,7 @@ fn dispatch_v2_standalone_question_can_need_a_project_then_reask() {
     assert!(effect["goal"].is_string(), "{effect}");
     assert_eq!(count(&s.db, "order_dispatch"), 1);
     assert_eq!(count(&s.db, "dispatch_call_items"), 1);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]
@@ -523,7 +523,7 @@ fn dispatch_v2_existing_goal_replay_preserves_the_exact_pending_review() {
     let reply = s.secretary(&decision).unwrap().value;
     assert_eq!(reply["order_state"], "READY");
     assert_eq!(reply["operation_id"], plan["operation_id"]);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]
@@ -647,7 +647,7 @@ fn dispatch_v2_schedule_existing_members_without_review_or_repeated_writes() {
     assert_eq!(after.appointments, before.appointments);
     assert_eq!(count(&s.db, "chat_requests"), 0);
     assert_eq!(count(&s.db, "dispatch_call_items"), 5);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]
@@ -731,7 +731,7 @@ fn dispatch_v2_order_actions_bind_the_live_board_and_keep_call_kinds_separate() 
     assert_eq!(board(&s).orders[0].id, id);
     mv["item"] = json!(2);
     assert!(invoke(&mut s, mv).is_err());
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]
@@ -838,7 +838,7 @@ fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
         }
         finish(&s.db,&json!({"action":"personal.finish","request_id":id,"attempt":next["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
     }
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]
@@ -898,7 +898,7 @@ fn dispatch_v2_review_after_reask_uses_the_first_question_and_only_one_action() 
         assert_eq!(s.secretary(&decision).unwrap().value["replay"], true);
         assert_eq!(count(&s.db, "dispatch_call_items"), 2);
         assert_eq!(count(&s.db, "order_dispatch"), 1);
-        database::dispatch::verify(&s.db, 59).unwrap();
+        database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
     }
 }
 
