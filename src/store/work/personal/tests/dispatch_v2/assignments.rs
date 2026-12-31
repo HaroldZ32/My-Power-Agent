@@ -414,7 +414,8 @@ fn assignments_clarification_preserves_the_original_human_source_through_reask()
     assert_eq!(leaf["parent_turn"], parent["request_id"]);
     assert_eq!(leaf["root_question_id"], q["request"]);
     assert!(s.secretary(&tool(&leaf, &spec)).is_err());
-    let req = create(&leaf, &spec, 1);
+    let mut req = create(&leaf, &spec, 1);
+    req["args"]["source_indices"] = json!([1]);
     let a = s.secretary(&req).unwrap().value;
     let replay = s.secretary(&req).unwrap().value;
     assert_ne!(replay["call_id"], a["call_id"]);
@@ -489,5 +490,53 @@ fn assignments_clarification_reprojects_the_current_revision_and_does_not_author
     );
     assert_eq!(count(&s.db, "assignment_revisions"), 2);
     database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+}
+
+#[test]
+fn assignments_attachments_are_explicit_per_item_and_idempotent_on_edit() {
+    let (mut s, t, spec) = setup();
+    let a = s.secretary(&create(&t, &spec, 1)).unwrap().value["assignment_ref"].clone();
+    let t = next(&mut s, &t, true);
+    let mut req = create(&t, &spec, 1);
+    assert_eq!(
+        s.secretary(&req).unwrap_err().code(),
+        "select_assignment_sources"
+    );
+    req["args"]["source_indices"] = json!([2]);
+    let b = s.secretary(&req).unwrap().value["assignment_ref"].clone();
+    let edit = |n, p: Value| {
+        invoke(
+            &t,
+            "assignment_revise",
+            &json!({"item":n,"assignment_ref":a,"expected_revision":n,"changes":p}),
+        )
+    };
+    s.secretary(&edit(1, json!({"paused":true}))).unwrap();
+    let read = |s: &mut Store, id: &Value| {
+        query(s, &json!({"assignment_ref":id})).unwrap()["assignment"]["sources"].clone()
+    };
+    assert_eq!(read(&mut s, &a), json!([]));
+    assert_eq!(read(&mut s, &b)[0]["locator"]["index"], 2);
+    s.secretary(&edit(2, json!({"source_indices":[1]})))
+        .unwrap();
+    s.secretary(&edit(
+        3,
+        json!({"goal":mint_random_hex(10).unwrap(),"source_indices":[1]}),
+    ))
+    .unwrap();
+    let selected = read(&mut s, &a);
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["locator"]["index"], 1);
+    assert!(s
+        .secretary(&edit(4, json!({"replace_sources":true})))
+        .is_err());
+    s.secretary(&edit(
+        4,
+        json!({"replace_sources":true,"source_indices":[]}),
+    ))
+    .unwrap();
+    assert_eq!(read(&mut s, &a), json!([]));
+    assert_eq!(read(&mut s, &b).as_array().unwrap().len(), 1);
     database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }

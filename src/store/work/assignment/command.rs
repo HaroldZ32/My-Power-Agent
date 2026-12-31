@@ -132,7 +132,7 @@ impl Input<'_> {
         )
     }
 
-    fn sources(&self, delta: &Value, bulk: bool) -> Result<Vec<SourceRef>> {
+    fn sources(&self, delta: &Value) -> Result<Vec<SourceRef>> {
         let turn = self.origin_turn()?;
         let node = field(self.turn, "origin_node")?;
         let count = self.turn["local_sources"].as_array().map_or(0, Vec::len) as u32;
@@ -140,8 +140,8 @@ impl Input<'_> {
             Some(indices) => {
                 serde_json::from_value::<Vec<u32>>(indices.clone()).map_err(|_| reject())?
             }
-            None if bulk && count > 0 => return invalid("select_assignment_sources"),
-            None => (1..=count).collect(),
+            None if count > 0 => return invalid("select_assignment_sources"),
+            None => Vec::new(),
         };
         let mut used = BTreeSet::new();
         indices
@@ -200,7 +200,7 @@ impl Input<'_> {
         Ok(())
     }
 
-    fn create(&self, db: &Connection, item: i64, delta: &Value, bulk: bool) -> Result<Record> {
+    fn create(&self, db: &Connection, item: i64, delta: &Value) -> Result<Record> {
         fields(
             delta,
             &[
@@ -228,7 +228,7 @@ impl Input<'_> {
             goal: field(delta, "goal")?.into(),
             intent: serde_json::from_value(delta["intent"].clone()).map_err(|_| reject())?,
             constraints: json!({}),
-            sources: self.sources(delta, bulk)?,
+            sources: self.sources(delta)?,
             reviews: vec![],
             authority: json!({"session":self.turn["session"],"office":self.turn["assignment_office"],
                 "capability":self.turn["assignment_capability"]}),
@@ -314,7 +314,19 @@ impl Input<'_> {
                     r.sources.clear();
                 }
             }
-            r.sources.extend(self.sources(delta, false)?);
+            // The same human turn may also carry material for other goals.
+            // An omitted field never changes this assignment's selection.
+            if delta.get("source_indices").is_some() {
+                for source in self.sources(delta)? {
+                    if !r.sources.iter().any(|old| {
+                        old.kind == source.kind
+                            && old.origin_node == source.origin_node
+                            && old.locator == source.locator
+                    }) {
+                        r.sources.push(source);
+                    }
+                }
+            }
             r.authority["session"] = self.turn["session"].clone();
             // Revisions cannot enable an effect on a historic intake.
         }
@@ -323,7 +335,7 @@ impl Input<'_> {
         Ok(r)
     }
 
-    fn command(&self, db: &Connection, kind: &str, args: &Value, bulk: bool) -> Result<Value> {
+    fn command(&self, db: &Connection, kind: &str, args: &Value) -> Result<Value> {
         let key = self.origin_turn()?;
         let item = args["item"]
             .as_i64()
@@ -362,7 +374,7 @@ impl Input<'_> {
             return conflict("review_required");
         }
         let mut r = if kind == "create" {
-            self.create(db, item, args, bulk)?
+            self.create(db, item, args)?
         } else {
             self.edit(db, args, kind == "withdraw")?
         };
@@ -456,10 +468,10 @@ pub(in crate::store::work) fn execute(
             if !seen.insert(entry["item"].as_i64()) {
                 return invalid("duplicate_assignment_item");
             }
-            replies.push(input.command(tx, kind, entry, batch.len() > 1)?);
+            replies.push(input.command(tx, kind, entry)?);
         }
         Ok(json!({"state":"registered","items":replies}))
     } else {
-        input.command(tx, kind, args, false)
+        input.command(tx, kind, args)
     }
 }

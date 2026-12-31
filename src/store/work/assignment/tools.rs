@@ -30,7 +30,7 @@ pub fn assignment_tools() -> Vec<Value> {
         "project_ref":reference,"new_project":{"type":"string","minLength":1,"description":"Name requested for a project that does not yet exist."},
         "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"Only create a project, only staff a project, only register, or request actual work."},
         "goal":{"type":"string","minLength":1},"constraints":{"type":"object","additionalProperties":false,"properties":limits},
-        "paused":{"type":"boolean"},"source_indices":{"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
+        "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
     }});
     let mut item = delta.clone();
     item["properties"]["item"] = number.clone();

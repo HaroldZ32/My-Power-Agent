@@ -73,7 +73,7 @@ pub(super) const INTAKE:&str=concat!(
     "project_ref for an existing project. A new project name never identifies an existing project. ",
     "For a correction to an existing assignment use assignment_revise with its verified reference and current revision. ",
     "Use assignment_withdraw to withdraw it before issuance. Read details and subsequent pages with assignment_read. ",
-    "Do not infer the target from list position. Ask only for genuinely ambiguous details. ",
+    "Do not infer the target from list position. Use chat_question for a genuinely missing decision that blocks an assignment. ",
     "Registration records a private brief. This intake does not launch a manager, create a project, staff it, or dispatch work. ",
     "Do not use chat_goal or another operation to bypass this limit. Keep existing order controls separate. ",
     "Report the actual receipt in the user's language. Do not repeat an operation to check its status."

@@ -8,6 +8,7 @@ supplies a reply, approves a request, or retries an incomplete conversation.
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -66,8 +67,8 @@ def check(previous, state, change):
 
 def run(args):
     with ExitStack() as stack:
-        log = stack.enter_context(args.report.open("x", encoding="utf-8"))
-        args.report.chmod(0o600)
+        fd = os.open(args.report, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        log = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8"))
         lab = sandbox(stack)
         lab.env.update(MPA_CODEX_BIN=shutil.which("codex"),
                        MPA_CODEX_SOURCE_HOME=str(args.product_home.resolve()),
