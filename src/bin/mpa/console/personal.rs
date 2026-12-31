@@ -54,6 +54,7 @@ pub(super) struct Thread {
     pub model: Value,
     pub unavailable: String,
     pub turns: Vec<Value>,
+    receipt_lookup: Option<String>,
     pub assignment_alerts: Vec<Value>,
     activity: Vec<Value>,
     has_activity: bool,
@@ -135,10 +136,82 @@ impl Thread {
         Ok(())
     }
 
+    // A leader issuing a root advances the board term in the same transaction.
+    // Only the receipt for a known turn can name that exact next address.
+    fn issuance_key(&self) -> Option<String> {
+        let to = &self.peer["address"];
+        if to["role"] != "leader" {
+            return None;
+        }
+        self.turns
+            .iter()
+            .rev()
+            .find(|t| t["to"] == *to)
+            .and_then(|t| t["request_id"].as_str())
+            .or(self.receipt_lookup.as_deref())
+            .map(str::to_owned)
+    }
+
+    fn issued_address(to: &Value, key: &str, item: &Value) -> Option<Value> {
+        if to["role"] != "leader"
+            || item["to"] != *to
+            || item["request_id"] != key
+            || item["dispatch_role"] != "leader"
+            || text(&item["issued_term"]).is_empty()
+        {
+            return None;
+        }
+        let mut next = to.clone();
+        next["term"] = item["issued_term"].clone();
+        Some(next)
+    }
+
+    async fn latest_page(client: &AdminClient, to: &Value, key: Option<&str>) -> Result<Value> {
+        let req = json!({"action":"personal.list","to":to});
+        let Some(key) = key else {
+            return client.secretary(req).await;
+        };
+        let (status, reply) = client.personal_response(&req).await?;
+        if status == 200 {
+            return Ok(reply);
+        }
+        if status != 409 || reply["error"] != "contact_changed" {
+            return Err(format!("HTTP {status}: {}", text(&reply["error"])));
+        }
+        let item = client
+            .secretary(json!({"action":"personal.receipt","request_id":key}))
+            .await?;
+        let next = Self::issued_address(to, key, &item).ok_or("personal_recipient_changed")?;
+        client
+            .secretary(json!({"action":"personal.list","to":next}))
+            .await
+    }
+
+    fn check_refresh(&self, page: &Value) -> Result<()> {
+        let to = &self.peer["address"];
+        if page["peer"]["address"] != *to {
+            if let Some(key) = self.issuance_key() {
+                if let Some(next) = items(&page["items"])
+                    .iter()
+                    .find_map(|item| Self::issued_address(to, &key, item))
+                {
+                    return Self::check_page(page, &next);
+                }
+            }
+        }
+        Self::check_page(page, to)
+    }
+
     fn switch(&mut self, page: &Value, expected: &Value, draft: &mut Draft) -> Result<()> {
         Self::check_page(page, expected)?;
         // A rejected or expired view must not move a draft to another address.
-        let cursor = snapshot::Cursor::from_page(page)?;
+        self.cursor = snapshot::Cursor::from_page(page)?;
+        self.change_contact(page, draft);
+        self.set_page(page, false);
+        Ok(())
+    }
+
+    fn change_contact(&mut self, page: &Value, draft: &mut Draft) {
         let next = &page["peer"]["address"];
         if *next != self.peer["address"] {
             self.drafts
@@ -149,13 +222,10 @@ impl Thread {
         self.reading = reading::Viewport::default();
         self.binding = None;
         self.revision += 1;
-        self.cursor = cursor;
         self.outbox.switched();
         self.panel = None;
         self.transfer_review = None;
         self.control_id = None;
-        self.set_page(page, false);
-        Ok(())
     }
 
     // Esc has a single target. A parked consultation must never capture the key
@@ -264,6 +334,7 @@ impl Thread {
         if older && same_peer {
             return;
         }
+        self.receipt_lookup = None;
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
         self.unavailable = text(&page["unavailable"]).into();
@@ -385,15 +456,22 @@ impl App {
         if self.personal.stream.is_none() {
             self.personal.stream = Some(client.subscribe_personal().await?);
         }
-        let mut req = json!({"action":"personal.list","to":self.personal.peer["address"]});
-        if older {
+        let to = &self.personal.peer["address"];
+        let mut page = if older {
             let Some(before) = self.personal.next else {
                 return Ok(None);
             };
-            req["before"] = json!(before);
-        }
-        let mut page = client.secretary(req).await?;
-        Thread::check_page(&page, &self.personal.peer["address"])?;
+            let page = client
+                .secretary(json!({"action":"personal.list","to":to,"before":before}))
+                .await?;
+            Thread::check_page(&page, to)?;
+            page
+        } else {
+            let page =
+                Thread::latest_page(client, to, self.personal.issuance_key().as_deref()).await?;
+            self.personal.check_refresh(&page)?;
+            page
+        };
         if !older && page["peer"]["address"] == self.personal.peer["address"] {
             self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
                 client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))

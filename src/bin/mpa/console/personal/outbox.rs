@@ -564,13 +564,12 @@ impl App {
                 .flatten();
             out.loading = true;
             out.dirty = false;
-            out.spawn(jobs, async move {
+            let issue = self.personal.issuance_key();
+            self.personal.outbox.spawn(jobs, async move {
                 let fetch = async {
-                    let mut page = client
-                        .secretary(json!({"action":"personal.list","to":peer}))
-                        .await?;
-                    Thread::check_page(&page, &peer)?;
-                    if let Some(last) = last {
+                    let mut page = Thread::latest_page(&client, &peer, issue.as_deref()).await?;
+                    if let Some(last) = last.filter(|_| page["peer"]["address"] == peer) {
+                        Thread::check_page(&page, &peer)?;
                         reading::fill_interval(last, &mut page, |before| {
                             client.secretary(
                                 json!({"action":"personal.list","to":peer,"before":before}),
@@ -602,7 +601,7 @@ impl App {
                     return Ok(());
                 }
                 let page = match result.and_then(|page| {
-                    Thread::check_page(&page, &peer)?;
+                    self.personal.check_refresh(&page)?;
                     Ok(page)
                 }) {
                     Ok(page) => page,

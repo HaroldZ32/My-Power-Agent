@@ -154,6 +154,9 @@ impl App {
             ..Default::default()
         };
         thread.outbox.suspend(reload);
+        // A board write also rotates the home epoch. Keep only an opaque
+        // lookup key. The receipt and new page must both pass live checks.
+        thread.receipt_lookup = thread.issuance_key();
         thread.turns.clear();
         thread.pending.clear();
         thread.other_pending.clear();
@@ -217,6 +220,13 @@ impl App {
     pub(super) fn install_page(&mut self, page: &Value, older: bool) -> bool {
         match self.personal.cursor.page(page, older) {
             Decision::Apply => {
+                if !older
+                    && self.personal.peer["address"]["role"] == "leader"
+                    && self.personal.peer["address"] != page["peer"]["address"]
+                {
+                    self.personal.outbox.suspend(false);
+                    self.personal.change_contact(page, &mut self.composer.draft);
+                }
                 self.personal.set_page(page, older);
                 true
             }
