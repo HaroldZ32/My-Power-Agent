@@ -3753,6 +3753,9 @@ impl LiveOrchestratorHooks {
         if let Some(cp) = self.cp() {
             if let Ok(agent) = cp.get_agent(agent_id).await {
                 if let Some(project_name) = agent.project_name.clone() {
+                    if agent.lifecycle_status == "stopped" {
+                        return Ok(());
+                    }
                     let project_paused = cp
                         .get_project(&project_name)
                         .await
@@ -3761,7 +3764,7 @@ impl LiveOrchestratorHooks {
                     if !self.registry.is_host_mode_off()
                         && new_harness.capabilities().implemented
                         && (had_live
-                            || project_paused
+                            || (project_paused && agent.lifecycle_status == "paused")
                             || was_degraded_or_failed
                             || self.registry.factory().has_override(harness))
                     {

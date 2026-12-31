@@ -577,7 +577,7 @@ fn impact(db: &Connection, p: &ProjectRecord, id: &str) -> Result<(Value, String
     );
     Ok((
         json!({"active_subagents":subs.len(),"active_exec_jobs":jobs.len(),"status":agent.lifecycle_status,
-            "restart":true}),
+            "restart":agent.lifecycle_status!="stopped"}),
         fingerprint,
     ))
 }

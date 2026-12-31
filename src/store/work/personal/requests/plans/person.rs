@@ -1406,7 +1406,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                 "impact": raw_eff["impact"],
                 "role_apply": role_apply,
                 "execution_impact": {
-                    "may_start_work": p.status == "active",
+                    "may_start_work": p.status == "active" && agent.lifecycle_status != "stopped",
                 },
             });
             if create_profile_spec.is_object() {

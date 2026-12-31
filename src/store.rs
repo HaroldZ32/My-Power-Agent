@@ -2953,6 +2953,10 @@ impl Store {
                 tx.execute(
                     "UPDATE agents
                      SET lifecycle_status = 'stopped',
+                         recovery_snapshot_json = CASE
+                             WHEN json_extract(CASE WHEN json_valid(recovery_snapshot_json)
+                                    THEN recovery_snapshot_json END, '$.deferred_resident_start') IS NOT NULL
+                             THEN NULL ELSE recovery_snapshot_json END,
                          pid = NULL,
                          subagent_pid = NULL,
                          host_session_id = NULL,
@@ -5416,11 +5420,10 @@ impl Store {
         let was_degraded_or_failed =
             matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");
         let was_stopped = existing.lifecycle_status == "stopped";
+        // Changing model configuration must not turn a manual stop into
+        // permission for a later project resume to start a host.
         let next_status = if proj.status == "paused" {
-            if matches!(
-                existing.lifecycle_status.as_str(),
-                "degraded" | "failed" | "stopped" | "paused"
-            ) {
+            if was_degraded_or_failed {
                 "paused".to_owned()
             } else {
                 existing.lifecycle_status.clone()

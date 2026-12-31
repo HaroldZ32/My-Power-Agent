@@ -4816,6 +4816,13 @@ async fn paused_appointments_start_only_on_resume_and_never_after_stop() {
         assert!(appointment.pid.is_none() && appointment.host_session_id.is_none());
     }
     h.cp.stop_agent("2").await.unwrap();
+    let still_stopped =
+        h.cp.switch_agent("2", Some(HarnessKind::Pi), None, None)
+            .await
+            .unwrap();
+    assert_eq!(still_stopped.harness.as_deref(), Some("pi"));
+    assert_eq!(still_stopped.lifecycle_status, "stopped");
+    assert!(still_stopped.recovery_snapshot_json.is_none());
     h.cp.switch_agent("1", Some(HarnessKind::Pi), None, None)
         .await
         .unwrap();
@@ -4856,5 +4863,8 @@ async fn paused_appointments_start_only_on_resume_and_never_after_stop() {
     h.cp.set_project_status(project, "paused").await.unwrap();
     h.cp.set_project_status(project, "active").await.unwrap();
     assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 1);
+    let started = h.cp.restart_agent("2").await.unwrap();
+    assert!(started.host_session_id.is_some());
+    assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 2);
     h.shutdown().await;
 }
