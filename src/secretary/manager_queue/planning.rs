@@ -18,7 +18,9 @@ impl ControlPlaneHandle {
 
     pub(crate) async fn assignment_signal(&self, event: &Value) {
         if event["advanced"] == true {
-            self.event_bus().personal_event(json!({"planning":true}));
+            self.event_bus().personal_event(
+                json!({"planning":true,"manager_queue":event["manager_queue"]==true}),
+            );
         }
         if event["notice"] == true {
             self.event_bus()

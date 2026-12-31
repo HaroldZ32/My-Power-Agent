@@ -9,7 +9,7 @@ mod offline;
 // A pre-upgrade accepted turn has no intake ceiling. Exercise the original
 // protocol against that persisted shape, including its question resumes.
 pub(super) fn legacy_launch(db: &Connection, key: &str) -> Value {
-    assert_eq!(db.execute("UPDATE personal_turns SET body=json_remove(body,'$.origin_node','$.assignment_office','$.assignment_capability') WHERE request_id=? AND status='queued' AND body->>'assignment_capability'='manager_plan'",[key]).unwrap(),1);
+    assert_eq!(db.execute("UPDATE personal_turns SET body=json_remove(body,'$.origin_node','$.assignment_office','$.assignment_capability') WHERE request_id=? AND status='queued' AND body->>'assignment_capability'='manager_dispatch'",[key]).unwrap(),1);
     launch(db, key).unwrap()
 }
 pub(super) fn setup() -> (Store, Value, Value) {

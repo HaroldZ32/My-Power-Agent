@@ -14,7 +14,10 @@ pub(super) fn create(
         .query_row(
             "SELECT i.uid,i.source,i.slot,i.constraints_json FROM dispatch_items i
          JOIN dispatch_call_items m ON m.source_id=i.source AND m.item=i.slot+1
-          AND m.operation_id=i.evidence AND m.op_kind='root' AND m.protocol=2
+          AND m.operation_id=i.evidence AND m.op_kind='root'
+          AND m.protocol=i.constraints_json->>'dispatch_protocol'
+          AND (m.protocol=2 OR (m.protocol=3 AND m.assignment_ref=i.constraints_json->>'assignment_ref'
+             AND m.call_id IS NULL AND m.api_ref IS NULL AND m.question_id IS NULL))
          JOIN dispatch_sources s ON s.id=i.source AND s.sealed=1
          WHERE m.operation_id=?",
             [operation],
@@ -29,7 +32,7 @@ pub(super) fn create(
         )
         .optional()?
         .ok_or_else(|| Error::Conflict("unbound_dispatch_item".into()))?;
-    if saved != *expected || saved["dispatch_protocol"] != 2 {
+    if saved != *expected || !matches!(saved["dispatch_protocol"].as_i64(), Some(2 | 3)) {
         return conflict("dispatch_item_changed");
     }
     let item = Item {
@@ -42,6 +45,9 @@ pub(super) fn create(
             .receipt
             .map(ControlOutcome::plain)
             .ok_or_else(|| Error::Conflict("root_receipt_missing".into()));
+    }
+    if saved["dispatch_protocol"] == 3 {
+        assignment::issuance::validate(tx, operation, &saved, true)?;
     }
     let project = field(&saved, "project")?;
     let spec: Create = decode(saved["create"].to_string())?;

@@ -83,7 +83,13 @@ impl Record {
         {
             return Ok(false);
         }
-        secretary::report_access(db, project, uid)
+        Ok(self.directory_only() || secretary::report_access(db, project, uid)?)
+    }
+
+    // A one-off goal reference lets the human see their private brief.
+    // It cannot be used to read orders, results or the project directory.
+    pub fn directory_only(&self) -> bool {
+        self.ceiling["capability"] == CAPABILITY && self.authority["project"]["goal_only"] == true
     }
 
     pub fn facts(&self, db: &Connection) -> Result<Facts> {
@@ -106,7 +112,7 @@ impl Record {
             if let Some((status, stopped)) = state {
                 paused |= status != "active" || stopped;
                 appointed = leader(db, uid)?;
-                authorized &= secretary::report_access(db, project, uid)?;
+                authorized &= self.directory_only() || secretary::report_access(db, project, uid)?;
                 if office["agent"].is_string()
                     && director::authority::permits_dispatch(
                         &office["policy"],
@@ -162,6 +168,20 @@ impl Record {
                 original["leader"] != *id || original["appointment"] != *term
             });
         let local = origin(db)?;
+        if self.ceiling["capability"] == CAPABILITY {
+            authorized &= db
+                .prepare(
+                    "SELECT 1 FROM assignment_revisions r
+                JOIN personal_turns t ON t.request_id=r.turn AND t.identity=?1
+                WHERE r.assignment_id=?2 AND r.revision IN (1,?3) AND r.origin_node=?4
+                  AND t.body->>'reason' IS NOT 'cancelled' AND t.body->>'cancelling' IS NOT 1
+                GROUP BY r.assignment_id HAVING count(*)=CASE WHEN ?3=1 THEN 1 ELSE 2 END",
+                )?
+                .exists(params![self.audience, self.id, self.revision, local])?;
+            if self.directory_only() && (self.intent == Intent::Staff || self.needs_appointment) {
+                authorized = false;
+            }
+        }
         Ok(Facts {
             intent: self.intent,
             root: self.order.is_some(),
@@ -174,7 +194,7 @@ impl Record {
             project: binding,
             needs_appointment: self.needs_appointment,
             leader: appointed.is_some(),
-            execution: false,
+            execution: issuance::permitted(self),
             decision: false,
             route,
             flight,

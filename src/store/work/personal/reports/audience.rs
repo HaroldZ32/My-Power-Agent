@@ -73,7 +73,7 @@ pub(super) fn access(
     }
     let structured = origin
         .as_ref()
-        .is_some_and(|d| d.limits["dispatch_protocol"] == 2);
+        .is_some_and(|d| matches!(d.limits["dispatch_protocol"].as_i64(), Some(2 | 3)));
     if let Some(s) = &origin {
         if structured && !structured::item(db, uid, project, root, s)? {
             return Ok(None);

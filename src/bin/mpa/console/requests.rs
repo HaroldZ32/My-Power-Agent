@@ -333,6 +333,27 @@ impl Panel {
 
     // Only this version has a renderer. Tie the declaration to what was
     // actually drawn, including the leaf id and the particular choice list.
+    fn assignment_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        let effect = &r["effect"];
+        (self.item_review()
+            && self.subject.is_none()
+            && r["native"] != true
+            && r["review_id"].is_string()
+            && r["assignment_ref"].is_string()
+            && r["assignment_revision"].is_i64()
+            && effect["assignment_format"] == agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT
+            && effect["assignment_ref"] == r["assignment_ref"]
+            && effect["assignment_revision"] == r["assignment_revision"]
+            && effect["dispatcher"].is_string()
+            && effect["manager_epoch"].is_i64()
+            && effect["leader"].is_string()
+            && effect["input"]["item"].is_i64()
+            && effect["input"]["outcome"].is_string()
+            && effect["target"]["instance"].is_string())
+        .then(|| json!([r["id"], r["revision"], r["review_id"], effect]))
+    }
+
     fn direct_binding(&self) -> Option<Value> {
         let r = &self.request;
         let effect = &r["effect"];
@@ -489,6 +510,12 @@ impl Panel {
             && self.presented == self.direct_binding()
         {
             req["presented_format"] = json!(DIRECT_REVIEW_FORMAT);
+        }
+        if choice == "approve"
+            && self.presented.is_some()
+            && self.presented == self.assignment_binding()
+        {
+            req["presented_format"] = json!(agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT);
         }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
             req["share_project"] = json!(true);
@@ -805,7 +832,10 @@ impl Panel {
                 tr("An answer grants no authority.", "回答不代表授权。")
             )
         };
-        let binding = self.seat_binding().or_else(|| self.direct_binding());
+        let binding = self
+            .seat_binding()
+            .or_else(|| self.direct_binding())
+            .or_else(|| self.assignment_binding());
         let body = if self.transfer == Transfer::Review {
             body
         } else if binding.is_some() && !self.plan() {
@@ -1219,5 +1249,41 @@ fn secretary_direct_format_binds_displayed_manager_term_and_effect() {
         .unwrap();
     assert_eq!(sent(&panel)["presented_format"], DIRECT_REVIEW_FORMAT);
     panel.request["effect"]["manager_epoch"] = json!(19);
+    assert!(sent(&panel)["presented_format"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_review_requires_the_displayed_recipient_and_revision() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(96, 36)).unwrap();
+    let mut panel = Panel::new(
+        json!({"kind":"plan","id":"q","dispatch_protocol":2,"revision":1,"review_id":"v",
+        "assignment_ref":"a","assignment_revision":2,
+        "effect":{"kind":"goal","action":"create","assignment_format":agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT,
+        "dispatcher":"8390","manager_epoch":18,"leader":"8391","assignee":"8392","assignment_ref":"a",
+        "assignment_revision":2,"target":{"project":"a","instance":"p"},
+        "input":{"item":1,"outcome":"x","dispatch":"execute"}}}),
+    );
+    let sent = |p: &Panel| serde_json::from_str::<Value>(&p.send("approve").1).unwrap();
+    assert!(sent(&panel)["presented_format"].is_null());
+    assert!(plans::review(&panel.request)
+        .lines()
+        .next()
+        .unwrap()
+        .contains("8392"));
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert_eq!(
+        sent(&panel)["presented_format"],
+        agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT
+    );
+    panel.request["effect"]["assignee"] = json!("8393");
+    assert!(sent(&panel)["presented_format"].is_null());
+    panel.request["effect"]["assignment_revision"] = json!(3);
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
     assert!(sent(&panel)["presented_format"].is_null());
 }

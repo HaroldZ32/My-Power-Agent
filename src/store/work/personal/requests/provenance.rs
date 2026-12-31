@@ -32,10 +32,39 @@ pub(super) fn contains_body(view: &str, result: &Value) -> bool {
         "reports" if result["report_ref"].is_string() => {
             result["items"][0]["reconcile_required"] != true
         }
-        "reports" | "decisions" | "issues" | "issue_history" | "project_knowledge" | "meetings"
-        | "tracking" | "relations" | "versions" | "git_operations" => {
-            nonempty("items") || nonempty("lines")
+        // The local starting snapshot has no authored description. Only
+        // the store's exact baseline projection is metadata. Historical
+        // pages, excerpts and unknown fields still require effect review.
+        "versions" => {
+            nonempty("lines")
+                || result["items"].as_array().into_iter().flatten().any(|row| {
+                    row["revision"] != 1
+                        || row["action"] != "baseline"
+                        || !row["note"].is_null()
+                        || !row["outcome"].is_null()
+                        || row.as_object().is_none_or(|o| {
+                            o.keys().any(|key| {
+                                !matches!(
+                                    key.as_str(),
+                                    "revision"
+                                        | "is_head"
+                                        | "action"
+                                        | "snapshot_id"
+                                        | "root"
+                                        | "approved_revision"
+                                        | "target_revision"
+                                        | "order_id"
+                                        | "order_version"
+                                        | "created_ms"
+                                        | "note"
+                                        | "outcome"
+                                )
+                            })
+                        })
+                })
         }
+        "reports" | "decisions" | "issues" | "issue_history" | "project_knowledge" | "meetings"
+        | "tracking" | "relations" | "git_operations" => nonempty("items") || nonempty("lines"),
         "groups" => nonempty("orders") || nonempty("collaborating"),
         "delegations" => {
             result["active"].is_object()
@@ -241,5 +270,24 @@ fn residents_only_register_external_errors_and_progress_omits_body_text() {
     assert!(contains_body(
         "progress",
         &json!({"orders":[{"title":"t"}]})
+    ));
+}
+
+#[test]
+fn assignment_only_unauthored_version_metadata_avoids_disclosure() {
+    let item = json!({"revision":1,"action":"baseline","is_head":true,"root":mint_random_hex(32).unwrap(),
+        "snapshot_id":mint_random_hex(16).unwrap(),"created_ms":now_ms(),"note":null,"outcome":null});
+    assert!(!contains_body("versions", &json!({"items":[item]})));
+    for key in ["note", "outcome", "unknown", "action", "revision"] {
+        let mut row = item.clone();
+        row[key] = json!(mint_random_hex(12).unwrap());
+        assert!(
+            contains_body("versions", &json!({"items":[item,row]})),
+            "{key}"
+        );
+    }
+    assert!(contains_body(
+        "versions",
+        &json!({"items":[item],"lines":[{"body":mint_random_hex(7).unwrap()}]})
     ));
 }

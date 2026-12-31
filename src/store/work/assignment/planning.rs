@@ -7,7 +7,7 @@ mod host;
 mod notice;
 mod queue;
 pub(in crate::store::work) use notice::alerts;
-pub(super) use notice::project;
+pub(super) use notice::{project, restored};
 pub(in crate::store::work) use queue::runtime;
 pub(super) use queue::{next, signal};
 
@@ -22,8 +22,11 @@ fn stale() -> Error {
 // Check the frozen recipient as well as live authority. A new grant alone
 // cannot authorize transferring a previously out-of-scope brief.
 fn route(db: &Connection, r: &Record, f: &Facts) -> Result<Option<Route>> {
-    if r.ceiling["capability"] != CAPABILITY
-        || r.authority["capability"] != CAPABILITY
+    if !matches!(
+        r.ceiling["capability"].as_str(),
+        Some("manager_plan" | CAPABILITY)
+    ) || r.authority["capability"] != r.ceiling["capability"]
+        || r.directory_only()
         || r.constraints["route"] == "leader"
         || !r.sources.is_empty()
     {
@@ -54,13 +57,19 @@ fn route(db: &Connection, r: &Record, f: &Facts) -> Result<Option<Route>> {
             WHERE a.assignment_id=? AND a.revision=1 AND a.origin_node=? AND t.identity=?
             AND t.body->>'source'='local_human_composer' AND t.body->>'assignment_capability'=?",
             )?
-            .exists(params![r.id, origin(db)?, r.audience, CAPABILITY])?
-        || secretary::dispatch_access(
-            db,
-            field(original, "project")?,
-            field(original, "project_ref")?,
-        )?
-        .is_none()
+            .exists(params![
+                r.id,
+                origin(db)?,
+                r.audience,
+                r.ceiling["capability"].as_str()
+            ])?
+        || (r.ceiling["capability"] != CAPABILITY
+            && secretary::dispatch_access(
+                db,
+                field(original, "project")?,
+                field(original, "project_ref")?,
+            )?
+            .is_none())
     {
         return Ok(None);
     }
@@ -108,7 +117,8 @@ pub(super) fn revised(db: &Connection, r: &Record) -> Result<()> {
 
 pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<()> {
     let route = route(db, r, f)?;
-    if route.is_some() {
+    let dispatch = issuance::route(r, f);
+    if route.is_some() || dispatch == Some(Route::Offline) {
         db.execute("INSERT INTO assignment_plans(assignment_id,purpose,revision,generation,manager,manager_epoch,lease_epoch)
             VALUES(?,?,?,1,?,?,0) ON CONFLICT(assignment_id,purpose) DO NOTHING",
             params![r.id,PURPOSE,r.revision,r.ceiling["office"]["agent"].as_str(),r.ceiling["office"]["epoch"].as_i64()])?;
@@ -126,8 +136,10 @@ pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<()> {
         if active || db.prepare("SELECT 1 FROM assignment_outbox WHERE kind='plan' AND assignment_id=? AND state='pending'")?.exists([&r.id])? {
             retire(db,&r.id,time)?;
         }
-        if route == Some(Route::Offline) {
+        if route == Some(Route::Offline) || dispatch == Some(Route::Offline) {
             notice::offline(db, r, time)?;
+        } else if dispatch == Some(Route::Manager) {
+            notice::restored(db, &r.id)?;
         }
         return Ok(());
     }

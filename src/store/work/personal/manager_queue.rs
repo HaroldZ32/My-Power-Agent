@@ -14,9 +14,15 @@ const QUEUE: &str = " FROM dispatch_actions a
         AND m.operation_id=a.operation AND m.operation_id=i.evidence
     LEFT JOIN chat_calls c ON c.id=m.call_id
     LEFT JOIN secretary_requests r ON r.op=m.api_ref AND r.input=s.original
-    WHERE a.action='manager' AND m.protocol=2 AND (c.id IS NOT NULL OR
-        (r.op=m.operation_id AND s.sealed=1 AND r.body->>'source_id'=s.id))
-        AND i.constraints_json->>'dispatch_protocol'=2";
+    WHERE a.action='manager' AND m.protocol=i.constraints_json->>'dispatch_protocol'
+        AND ((m.protocol=2 AND (c.id IS NOT NULL OR
+             (r.op=m.operation_id AND s.sealed=1 AND r.body->>'source_id'=s.id)))
+          OR (m.protocol=3 AND s.sealed=1 AND s.issuer='0' AND s.device='local'
+            AND m.assignment_ref=i.constraints_json->>'assignment_ref'
+            AND m.call_id IS NULL AND m.api_ref IS NULL AND m.question_id IS NULL
+            AND EXISTS (SELECT 1 FROM assignments x WHERE x.id=m.assignment_ref
+               AND x.source_id=s.id AND x.item=m.item AND x.operation_id=m.operation_id
+               AND x.bound_uid=a.uid AND x.audience=s.audience AND x.origin_turn=s.request)))";
 
 struct Job {
     binding: Binding,
@@ -26,6 +32,7 @@ struct Job {
     receipt: Option<Value>,
     parent: String,
     call: Option<String>,
+    assignment: Option<String>,
     constraints: Value,
 }
 
@@ -35,7 +42,8 @@ pub(super) fn last_update(db: &Connection, operation: &str) -> Result<Option<Val
         JOIN dispatch_sources s ON s.id=m.source_id AND s.sealed=1
         JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience AND p.body->>'session'=s.session
         JOIN json_each(p.body,'$.dispatch_updates') u
-        WHERE m.protocol=2 AND m.op_kind='root' AND m.call_id IS NOT NULL
+        WHERE m.op_kind='root' AND ((m.protocol=2 AND m.call_id IS NOT NULL)
+           OR (m.protocol=3 AND m.assignment_ref IS NOT NULL))
           AND m.operation_id=? AND u.value->>'operation_id'=m.operation_id
         ORDER BY u.key DESC LIMIT 1",[operation],|r|stored_json(r.get(0)?)).optional()?;
     if update.is_some() {
@@ -145,7 +153,7 @@ impl Job {
         db.query_row(
             &format!(
                 "SELECT a.uid,a.source,a.slot,a.operation,a.attempt,t.state,t.receipt,
-            s.request,i.constraints_json,m.call_id{QUEUE} AND a.operation=? AND a.attempt=?"
+            s.request,i.constraints_json,m.call_id,m.assignment_ref{QUEUE} AND a.operation=? AND a.attempt=?"
             ),
             params![field(target, "operation_id")?, field(target, "attempt")?],
             |r| {
@@ -165,6 +173,7 @@ impl Job {
                     parent: r.get(7)?,
                     constraints: stored_json(r.get(8)?)?,
                     call: r.get(9)?,
+                    assignment:r.get(10)?,
                 })
             },
         )
@@ -181,7 +190,7 @@ impl Job {
     ) -> Result<Value> {
         let change =
             json!({"operation_id":self.operation,"state":state,"goal":goal,"reason":reason});
-        if self.call.is_none() {
+        if self.call.is_none() && self.assignment.is_none() {
             return secretary::api_dispatch::manager_update(db, &self.operation, &change);
         }
         let changed = record_dispatch_update(
@@ -204,7 +213,7 @@ impl Job {
         let state = match reason {
             "manager_project_paused" | "manager_offline" => "blocked",
             "project_execution_authorization_required" | "dependency_receipt_required"
-                if self.call.is_none() =>
+                if self.call.is_none() && self.assignment.is_none() =>
             {
                 "blocked"
             }
@@ -278,8 +287,9 @@ impl Job {
         let last = db
             .query_row(
                 "SELECT state FROM chat_requests WHERE kind='plan'
-                AND body->>'operation_id'=? ORDER BY seq DESC LIMIT 1",
-                [&self.operation],
+                AND body->>'operation_id'=? AND (? IS NULL OR body->>'manager_attempt'=?)
+                ORDER BY seq DESC LIMIT 1",
+                params![self.operation, self.assignment, self.attempt],
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
@@ -345,6 +355,8 @@ impl Job {
             {
                 return conflict("review_required");
             }
+        } else if self.assignment.is_some() {
+            assignment::issuance::validate(db, &self.operation, limits, false)?;
         } else {
             secretary::api_dispatch::check_manager(db, &self.operation)?;
         }
@@ -375,7 +387,7 @@ impl Job {
         // Personal handoffs were revalidated against the live office and
         // service revision by constraints above. Only the project API needs
         // the secretary's separate standing creation grant.
-        let version = if self.call.is_some() {
+        let version = if self.call.is_some() || self.assignment.is_some() {
             limits["manager_version"]
                 .as_i64()
                 .ok_or_else(|| Error::Conflict("manager_service_changed".into()))?
@@ -409,7 +421,13 @@ impl Job {
         if let Some(v) = bound_version {
             ticket["board_version"] = json!(v);
         }
-        if self.call.is_none() {
+        if let Some(id) = &self.assignment {
+            ticket["assignment_ref"] = json!(id);
+            ticket["assignment_revision"] = limits["assignment_revision"].clone();
+            if self.assignment_ticket(id)? != ticket {
+                return conflict("manager_context_changed");
+            }
+        } else if self.call.is_none() {
             ticket["project_api"] = json!(true);
         }
         let assignee =
@@ -432,6 +450,33 @@ impl Job {
             "epoch":active["epoch"],"project":project,"project_ref":uid,"board_version":board.version,
             "assignee":assignee,"item":brief}}),
         )
+    }
+
+    // No live reads or disclosure here. Reconstruct precisely the ticket
+    // checked by the send fence from its immutable assignment proposal.
+    fn assignment_ticket(&self, id: &str) -> Result<Value> {
+        let limits = &self.constraints;
+        let selected = &limits["resolved_assignee"];
+        let (agent, identity, term) = if selected.is_object() {
+            (
+                field(selected, "agent")?,
+                field(selected, "identity")?,
+                &selected["appointment"],
+            )
+        } else {
+            (
+                field(limits, "leader")?,
+                field(limits, "leader_identity")?,
+                &limits["appointment"],
+            )
+        };
+        let reference = sha256_hex(
+            &json!([self.operation, self.binding.uid, agent, identity, term]).to_string(),
+        );
+        Ok(json!({"operation_id":self.operation,"attempt":self.attempt,
+            "manager":limits["manager"],"epoch":limits["manager_epoch"],"version":limits["manager_version"],
+            "assignee_ref":reference,"agent":agent,"identity":identity,"appointment":term,
+            "assignment_ref":id,"assignment_revision":limits["assignment_revision"]}))
     }
 
     fn validate_ticket(&self, db: &Connection, ticket: &Value) -> Result<Value> {
@@ -485,6 +530,11 @@ impl Job {
             if self.state != "sent" || self.receipt.is_some() {
                 return conflict("conflicting_dispatch_receipt");
             }
+            if let Some(id) = &self.assignment {
+                if self.assignment_ticket(id)? != *ticket {
+                    return conflict("manager_context_changed");
+                }
+            }
             // Authenticate and save the reply first. The separate finish
             // transaction rechecks the live term, recipient and all grants
             // even when these changed while the manager was responding.
@@ -535,8 +585,14 @@ impl Job {
             .complete(tx, Manager, &self.attempt, reply)?;
         let result = match reply["submission"]["recommendation"].as_str() {
             Some("as_requested") => issuance::create(tx, &self.operation, &self.constraints),
-            Some("needs_review") if self.call.is_some() && self.constraints["reviewed"] == true => {
+            Some("needs_review")
+                if (self.call.is_some() || self.assignment.is_some())
+                    && self.constraints["reviewed"] == true =>
+            {
                 issuance::create(tx, &self.operation, &self.constraints)
+            }
+            Some("needs_review") if self.assignment.is_some() => {
+                assignment_review(tx, &self.operation, &self.constraints)
             }
             Some("needs_review") if self.call.is_none() => {
                 // A caller who already confirmed the same frozen effect
@@ -576,7 +632,7 @@ impl Job {
 }
 
 pub(in crate::store::work) fn validate_approval(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     operation: &str,
     attempt: &str,
     reply: &Value,
@@ -634,7 +690,9 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
             let (revision, _) = roles::service_seat(tx, "manager")?;
             // API tickets identify the original sealed operation. Its
             // continuous manager grant was checked by validate_ticket.
-            if job.call.is_some() && req["ticket"]["version"] != revision {
+            if (job.call.is_some() || job.assignment.is_some())
+                && req["ticket"]["version"] != revision
+            {
                 return conflict("manager_service_changed");
             }
             job.binding.item().sent(tx, Manager, &job.attempt)?;
@@ -648,7 +706,7 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
         _ => return conflict("stale_dispatch_attempt"),
     };
     if out.value["changed"] == true {
-        if job.call.is_some() {
+        if job.call.is_some() || job.assignment.is_some() {
             out.events
                 .push(dispatch_update_event(&job.parent, &job.operation));
         } else if out.events.is_empty() {

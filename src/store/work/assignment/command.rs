@@ -178,10 +178,15 @@ impl Input<'_> {
             if r.uid.as_deref().is_some_and(|old| old != id) || r.creation.is_some() {
                 return conflict("assignment_project_bound");
             }
-            let frozen = self.turn["project_refs"]
-                .as_array()
+            let frozen = ["project_refs", "goal_refs"]
                 .into_iter()
-                .flatten()
+                .flat_map(|key| self.turn[key].as_array().into_iter().flatten())
+                .filter(|p| {
+                    p["goal_only"] != true
+                        || self.turn["assignment_capability"] == CAPABILITY
+                            && r.authority["capability"] == CAPABILITY
+                            && self.turn["business_reads"] == true
+                })
                 .find(|p| p["project_ref"] == id)
                 .ok_or_else(|| Error::Conflict("assignment_project_unavailable".into()))?;
             let name = field(frozen, "project")?;
@@ -189,7 +194,7 @@ impl Input<'_> {
                 .live
                 .as_array()
                 .is_some_and(|list| list.contains(frozen))
-                || !secretary::report_access(db, name, id)?
+                || (frozen["goal_only"] != true && !secretary::report_access(db, name, id)?)
             {
                 return conflict("assignment_project_unavailable");
             }
@@ -204,13 +209,21 @@ impl Input<'_> {
                     db.query_row(
                         "SELECT p.value FROM assignments a
                         JOIN personal_turns t ON t.request_id=a.origin_turn
-                        JOIN json_each(t.body,'$.project_refs') p
+                        JOIN json_each(t.body) refs ON refs.key IN ('project_refs','goal_refs')
+                        JOIN json_each(refs.value) p
                         WHERE a.id=? AND t.identity=a.audience AND p.value->>'project_ref'=?",
                         params![r.id, id],
                         |row| stored_json(row.get(0)?),
                     )
                     .optional()?
                 };
+                // A later one-off reference cannot convert a previously
+                // privileged project into a standing grant or hide the brief.
+                if frozen["goal_only"] == true
+                    && prior.as_ref().is_some_and(|p| p["goal_only"] != true)
+                {
+                    return conflict("assignment_project_unavailable");
+                }
                 r.needs_appointment = prior
                     .as_ref()
                     .is_none_or(|p| !p["leader"].is_string() || !p["appointment"].is_string());
@@ -290,9 +303,9 @@ impl Input<'_> {
         if r.order.is_some() {
             return Ok(r);
         }
-        if r.dispatch
+        if db.prepare("SELECT 1 FROM dispatch_actions d JOIN assignments a ON a.source_id=d.source AND a.item=d.slot+1 WHERE a.id=? AND d.action='root'")?.exists([id])? || r.dispatch
             .as_deref()
-            .is_some_and(|s| !matches!(s, "unsent" | "cancelled"))
+            .is_some_and(|s| s=="unknown" || (r.ceiling["capability"]!=CAPABILITY && !matches!(s,"unsent"|"cancelled")))
         {
             return conflict("assignment_reconcile_required");
         }
@@ -348,6 +361,9 @@ impl Input<'_> {
             }
             r.authority["session"] = self.turn["session"].clone();
             // Revisions cannot enable an effect on a historic intake.
+        }
+        if r.dispatch.is_some() && r.ceiling["capability"] == CAPABILITY {
+            issuance::retire(db, &r)?;
         }
         r.withdrawn = withdraw;
         r.revision += 1;
@@ -423,6 +439,9 @@ impl Input<'_> {
             }
             Some(self.call)
         };
+        if r.authority["capability"] == CAPABILITY {
+            r.authority["disclosures"] = self.turn["review_sources"].clone();
+        }
         if r.revision == 1 {
             r.ceiling=r.authority.clone();
             self.store(db, &r, item)?;

@@ -8,13 +8,17 @@ mod advance;
 mod command;
 mod decide;
 mod facts;
+pub(super) mod issuance;
 mod node;
 mod outbox;
 mod planning;
 
-pub(super) const CAPABILITY: &str = "manager_plan";
+pub(super) const CAPABILITY: &str = "manager_dispatch";
 fn supported(capability: &Value) -> bool {
-    matches!(capability.as_str(), Some("intake" | CAPABILITY))
+    matches!(
+        capability.as_str(),
+        Some("intake" | "manager_plan" | CAPABILITY)
+    )
 }
 pub(super) use planning::{alerts, runtime};
 mod tools;
