@@ -42,7 +42,7 @@ pub(super) fn dispatch_v2(role: &str) -> String {
         "Use chat_question for a genuinely missing decision. Leave technical planning to the leader. ",
         "Preserve the requested deliverable in outcome. Select work_kind=read_only for work without edits or change for edits, ",
         "and keep verification requirements in the outcome. Preserve dependencies. ",
-        "For explicit path limits, write_scope is an object with mode=restricted and allow and/or exclude ",
+        "Keep inspection limits in outcome. For explicit write limits on changes, write_scope is an object with mode=restricted and allow and/or exclude ",
         "arrays of relative paths. Forbid publication with delivery=local_only when requested. ",
         "Keep each independent item's number across retries. A resumed answer resolves only its question and omits item. ",
         "Group independent goals in items. Set finish_handoff=true on the final create when no other independent ",

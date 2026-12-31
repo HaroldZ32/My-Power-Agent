@@ -787,8 +787,19 @@ fn bound_leader_can_finish_a_held_root_on_running_and_stopped_boards() {
         let t = open_direct(&mut s, "leader-hold", "leader", Some("delta"));
         let args = json!({"action":"create","outcome":mint_random_hex(16).unwrap(),
             "dispatch":"hold","work_kind":"read_only"});
-        let result=s.secretary(&json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
-            "actor":t["to"]["id"],"tool":"chat_goal","args":args,"finish_handoff":true,"monitor":true})).unwrap().value;
+        let request = json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
+            "actor":t["to"]["id"],"tool":"chat_goal","args":args,"finish_handoff":true,"monitor":true});
+        if stopped {
+            let mut invalid = request.clone();
+            invalid["args"]["write_scope"] = json!({"mode":"restricted","allow":["src"]});
+            assert_eq!(
+                s.secretary(&invalid).unwrap_err().code(),
+                "read_only_goal_has_writes"
+            );
+            assert!(board(&s.db).orders.is_empty());
+            assert_eq!(count(&s.db, "SELECT count(*) FROM dispatch_call_items"), 0);
+        }
+        let result = s.secretary(&request).unwrap().value;
         assert_eq!(result["handoff_finished"], true, "{result}");
         assert_eq!(result["execution"], "hold");
         assert_eq!(result["claimed"], false);
