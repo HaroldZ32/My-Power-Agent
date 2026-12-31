@@ -62,6 +62,7 @@ fn patch(requested: &Value, catalog: &Value, leader: &Value) -> Result<(Vec<Valu
                 "role",
                 "title",
                 "person_ref",
+                "previous_seat_ref",
                 "profile_id",
                 "revision",
                 "alternatives",
@@ -120,6 +121,7 @@ pub(in crate::store::work) fn propose(
     link: &Value,
     requested: &Value,
     env: &Value,
+    previous: &[Value],
 ) -> Result<Value> {
     let parent = receipt(db, field(link, "turn")?)?;
     let project = field(link, "project")?;
@@ -138,7 +140,8 @@ pub(in crate::store::work) fn propose(
     }
     check_session(db, &parent)?;
     let catalog = catalog(db, project, uid, env)?;
-    let (changes, choices) = patch(requested, &catalog, &link["leader"])?;
+    let (mut changes, choices) = patch(requested, &catalog, &link["leader"])?;
+    let retained = reuse(requested, previous, &mut changes)?;
     let source = v2::source(db, &parent)?;
     let item = db.query_row(
         "SELECT 1+coalesce(max(item),0) FROM (
@@ -176,7 +179,12 @@ pub(in crate::store::work) fn propose(
         id: mint_random_hex(16)?,
     };
     d.patch(&call, env)?;
-    for (seat, options) in d.seats.iter().zip(choices) {
+    for ((seat, options), old) in d.seats.iter_mut().zip(choices).zip(retained) {
+        if let Some(old) = old {
+            seat["person_ref"] = json!(field(&old, "reference")?);
+            seat["generated"] = json!(true);
+            seat["seat_ref"] = old["seat_ref"].clone();
+        }
         d.data["options"][field(seat, "seat_ref")?] = options;
     }
     present(db, &parent, &mut d, env, &Value::Null)
@@ -340,4 +348,44 @@ pub(in crate::store::work::personal) fn respond(
     }
     linked::register(db, card)?;
     Ok(result)
+}
+
+// Read a reviewed preview from its exact source. A generated identity can
+// cross a revision only while it has never been issued.
+pub(in crate::store::work) fn roster(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    let card = get(db, id)?;
+    let d = Draft::for_card(db, &card)?;
+    if card["id"] != d.data["card"]
+        || d.data["proposal"] != card["effect"]["proposal"]
+        || card["effect"]["target"]["instance"] != d.uid
+        || d.phase != "needs_review"
+    {
+        return conflict("stale_staffing_draft");
+    }
+    staffing_history::verify(db, &card, &receipt(db, &d.parent)?)?;
+    Ok(entries(&card["effect"]["people"]).to_vec())
+}
+
+fn reuse(
+    requested: &Value,
+    previous: &[Value],
+    changes: &mut [Value],
+) -> Result<Vec<Option<Value>>> {
+    let mut seen = BTreeSet::new();
+    let mut retained = vec![];
+    for (seat, change) in entries(requested).iter().zip(changes) {
+        if seat.get("previous_seat_ref").is_none() {
+            retained.push(None);
+            continue;
+        }
+        let key = field(seat, "previous_seat_ref")?;
+        let p = previous
+            .iter()
+            .find(|p| p["seat_ref"] == key && p["create"] == true && p["generated"] == true)
+            .filter(|_| seen.insert(key) && change["source"] == "hire")
+            .ok_or_else(|| Error::Conflict("stale_proposed_person".into()))?;
+        change["name"] = p["name"].clone();
+        retained.push(Some(p.clone()));
+    }
+    Ok(retained)
 }

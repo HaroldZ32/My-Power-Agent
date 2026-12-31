@@ -71,7 +71,13 @@ fn hire(path: &Path) -> (Store, Value) {
     }
     s = restart(s, path);
     let after = detail(&mut s, &q["assignment_ref"]);
-    assert_eq!(after["staffing"]["appointments"], *facts, "{after}");
+    let public = &after["staffing"]["appointments"];
+    assert_eq!(public["leader"], facts["leader"]["id"]);
+    for (i, seat) in people.iter().enumerate() {
+        assert_eq!(public["seats"][i]["id"], seat["id"]);
+        assert!(public["seats"][i]["identity"].is_null());
+        assert!(public["seats"][i]["appointment"].is_null());
+    }
     assert_eq!(after["needs_appointment"], true);
     assert_eq!(after["blocked"], "execution_required", "{after}");
     assert_eq!(s.secretary(&run(&q)).unwrap().value, done);
@@ -136,5 +142,54 @@ fn assignment_seat_receipts_missing_creation_never_reissue_or_skip() {
     drain(&mut s);
     assert_eq!(count(&s.db, "chat_plan_steps"), 0);
     assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
+    no_work(&s);
+}
+
+#[test]
+fn assignment_seat_receipts_revised_roster_retains_only_previous_unissued_hires() {
+    let (mut s, t, id) = empty(Path::new(":memory:"), true);
+    let q = offer(&mut s);
+    let shown = detail(&mut s, &id)["proposal_seats"].clone();
+    assert_eq!(shown[0]["name"], q["effect"]["people"][0]["name"]);
+    assert!(shown[0]["reference"].is_null());
+    let t = revise(&mut s, &t, &id, 1, false);
+    assert!(s.secretary(&approve(&q)).is_err());
+    drain(&mut s);
+    let job = s
+        .secretary(&json!({"action":"assignment.runtime","phase":"claim","platform":env()}))
+        .unwrap()
+        .value;
+    let prior = &job["context"]["staffing"]["previous_seats"];
+    assert_eq!(*prior, shown);
+    let ticket = &job["ticket"];
+    let mut req = json!({"action":"assignment.runtime","phase":"submit","ticket":ticket,"version":job["version"],"actor":ticket["manager"],
+        "platform":env(),"args":{"assignment_ref":id,"revision":2,"decision":"propose","seats":[
+        {"previous_seat_ref":prior[0]["seat_ref"],"role":"leader","title":prior[0]["title"],"profile_id":"other","revision":1},
+        {"previous_seat_ref":prior[1]["seat_ref"],"role":"member","title":prior[1]["title"],"profile_id":"trial","revision":1},
+        {"role":"member","title":mint_random_hex(8).unwrap(),"profile_id":"other","revision":1}]}});
+    starts(&mut s, &job);
+    for bad in [
+        prior[1]["seat_ref"].clone(),
+        json!(mint_random_hex(16).unwrap()),
+    ] {
+        req["args"]["seats"][0]["previous_seat_ref"] = bad;
+        assert!(s.secretary(&req).is_err());
+    }
+    req["args"]["seats"][0]["previous_seat_ref"] = prior[0]["seat_ref"].clone();
+    let proposal = s.secretary(&req).unwrap().value;
+    call(&mut s, "host_exit", &job).unwrap();
+    let card = requests::get(&s.db, field(&proposal["proposal"], "request").unwrap()).unwrap();
+    assert_eq!(card["turn"], t["request_id"]);
+    assert_ne!(card["draft_ref"], q["draft_ref"]);
+    assert_ne!(card["operation_id"], q["operation_id"]);
+    let seats = &card["effect"]["people"];
+    assert_eq!(seats.as_array().unwrap().len(), 3);
+    for i in 0..2 {
+        for k in ["id", "reference", "name", "seat_ref", "role"] {
+            assert_eq!(seats[i][k], q["effect"]["people"][i][k], "{k}");
+        }
+    }
+    assert_eq!(seats[0]["runtime"]["binding"]["profile_id"], "other");
+    assert_eq!(count(&s.db, "chat_plan_steps"), 0);
     no_work(&s);
 }
