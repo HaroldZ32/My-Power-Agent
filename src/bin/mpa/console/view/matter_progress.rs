@@ -12,6 +12,22 @@ pub(super) fn now() -> i64 {
         .as_millis() as i64
 }
 
+pub(super) fn acknowledgement(turn: &Value) -> Option<&'static str> {
+    (turn["source"] == "local_human_composer"
+        && turn["request_id"].is_string()
+        && turn["seq"].as_i64().is_some_and(|n| n > 0)
+        && matches!(turn["status"].as_str(), Some("queued" | "generating"))
+        && turn["cancelling"] != true
+        && turn["result_event"].is_null()
+        && turn["resume_id"].is_null()
+        && turn["order_receipt"].is_null()
+        && turn["business"].is_null()
+        && items(&turn["followups"]).is_empty()
+        && items(&turn["calls"]).is_empty()
+        && turn["answer"].is_null())
+    .then(|| tr("Received. You can keep typing.", "收到了，你可以继续说。"))
+}
+
 pub(super) fn label(turn: &Value, active: bool, secretary: bool) -> &'static str {
     let wait = &turn["progress"]["wait"]["kind"];
     match text(&turn["status"]) {
@@ -32,11 +48,8 @@ pub(super) fn label(turn: &Value, active: bool, secretary: bool) -> &'static str
             "已收到 · 排队中 · Esc 中断",
         ),
         "queued" => tr("Received · queued", "已收到 · 排队中"),
-        "generating" if active => tr(
-            "Read · Responding · Esc to interrupt",
-            "已读 · 正在回复 · Esc 中断",
-        ),
-        "generating" => tr("Read · Responding", "已读 · 正在回复"),
+        "generating" if active => tr("Responding · Esc to interrupt", "正在回复 · Esc 中断"),
+        "generating" => tr("Responding", "正在回复"),
         "interrupted" if turn["reason"] == "message_withdrawn" => tr("Withdrawn", "已撤回"),
         "interrupted" => tr("Interrupted", "已中断"),
         _ if secretary => tr("Secretary", "秘书"),
@@ -303,6 +316,27 @@ pub(super) fn reason(code: &str) -> &str {
         ),
         "cancelled" | "service_interrupted" => tr("Stopped", "已停止"),
         _ => code,
+    }
+}
+
+#[test]
+fn only_committed_unanswered_human_messages_show_receipt() {
+    let item =
+        json!({"source":"local_human_composer","request_id":"r","seq":1,"status":"generating"});
+    assert!(acknowledgement(&item).is_some());
+    for (k, v) in [
+        ("status", json!("done")),
+        ("seq", Value::Null),
+        ("result_event", json!(1)),
+        ("resume_id", json!("r")),
+        ("answer", json!("x")),
+        ("calls", json!([{}])),
+        ("business", json!({})),
+        ("cancelling", json!(true)),
+    ] {
+        let mut t = item.clone();
+        t[k] = v;
+        assert!(acknowledgement(&t).is_none(), "{k}");
     }
 }
 

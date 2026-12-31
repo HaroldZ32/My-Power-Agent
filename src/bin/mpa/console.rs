@@ -652,6 +652,7 @@ impl App {
                 (_, Esc)
                 | (Dialog::Notice(_) | Dialog::Receipt(_), Enter)
                 | (Dialog::Confirm(..), Char('n' | 'N')) => {
+                    self.cancel_transfer();
                     self.room.forget_review();
                     self.composer.locating = false;
                     return None;
@@ -1221,7 +1222,11 @@ async fn wait_for_action(
     }
 }
 
-async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result<()> {
+async fn session(
+    app: &mut App,
+    listener: &mut briefing::Listener,
+    jobs: &mut personal::outbox::Jobs,
+) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
@@ -1253,6 +1258,9 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
         // Navigation can restore a saved App without a new work event.
         // Keep the session's watch authoritative, including an empty inbox.
         app.personal.ready = reviews.borrow_and_update().clone();
+        if let Err(error) = app.pump_outbox(jobs) {
+            app.notice = error;
+        }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         listener.drawn(app).await;
@@ -1262,6 +1270,12 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             }
             Some(_) => continue,
             None => tokio::select! {
+                result=jobs.join_next(),if !jobs.is_empty()=>{
+                    if let Some(result)=result{
+                        if let Err(e)=result.map_err(|e|e.to_string()).and_then(|job|job.finish(app,jobs)){app.notice=e;}
+                    }
+                    continue
+                },
                 input=read_input(app)=>input?,
                 _=listener.changed()=>Input::Redraw,
                 Ok(())=reviews.changed()=>Input::Redraw
@@ -1287,7 +1301,10 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 app.personal.delta(&event);
                 None
             }
-            Input::Personal(_) => Some((Op::Personal(personal::Operation::Update), String::new())),
+            Input::Personal(_) => {
+                app.personal.outbox.invalidate();
+                None
+            }
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
@@ -1327,6 +1344,17 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             _ => None,
         };
         if let Some((op, value)) = action {
+            if let Op::Personal(
+                action @ (personal::Operation::Send
+                | personal::Operation::RetrySend
+                | personal::Operation::Discard),
+            ) = op
+            {
+                if let Err(e) = app.outbox_action(action, &value, jobs) {
+                    app.notice = e;
+                }
+                continue;
+            }
             if op == Op::Memory {
                 return Ok(());
             }
@@ -1336,8 +1364,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             // rows are present, so a loading frame cannot eat the movement.
             if !matches!(
                 op,
-                Op::Personal(personal::Operation::Update | personal::Operation::Older)
-                    | Op::Direct(direct::Operation::Older)
+                Op::Personal(personal::Operation::Older) | Op::Direct(direct::Operation::Older)
             ) {
                 app.notice = if model {
                     tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
@@ -1443,18 +1470,6 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 } else {
                     e
                 };
-                if op == Op::Personal(personal::Operation::Update) {
-                    // A queued invalidation can outlive an appointment. Do not stack
-                    // notices over the contact picker or switch to a replacement.
-                    app.notice = format!(
-                        "{} · {e}",
-                        tr(
-                            "Refresh or choose another contact (Ctrl+D)",
-                            "刷新或按 Ctrl+D 重选联系人"
-                        )
-                    );
-                    continue;
-                }
                 if op == Op::Refresh {
                     app.nav.stream = None;
                     app.room.stream = None;
@@ -1496,9 +1511,10 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
             }
         }
     }
+    let mut jobs = tokio::task::JoinSet::new();
     loop {
         let mut listener = briefing::Listener::start();
-        let result = session(&mut app, &mut listener).await;
+        let result = session(&mut app, &mut listener, &mut jobs).await;
         app.end_assist().await;
         listener.stop().await;
         result.map_err(|e| e.to_string())?;

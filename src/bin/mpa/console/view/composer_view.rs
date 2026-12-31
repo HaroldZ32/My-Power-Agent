@@ -559,7 +559,8 @@ impl App {
                         Style::new(),
                     ));
                 }
-                for (reference, detail) in self.personal.activities(id) {
+                let activity = self.personal.activities(id);
+                for (reference, detail) in activity {
                     sections.push(Section::new(
                         format!("{id}/activity/{reference}"),
                         detail,
@@ -612,7 +613,14 @@ impl App {
                     } else {
                         ""
                     });
-                if !value.is_empty() {
+                if value.is_empty()
+                    && self.personal.secretary()
+                    && !self.personal.pending.iter().any(|q| q["turn"] == id)
+                {
+                    if let Some(received) = matter_progress::acknowledgement(turn) {
+                        sections.push(Section::new(format!("{id}/reply"), received, muted));
+                    }
+                } else if !value.is_empty() {
                     sections.push(
                         Section::new(format!("{id}/reply"), visible(value), Style::new())
                             .message(format!("#{seq} {}", tr("Reply", "答复"))),
@@ -635,6 +643,28 @@ impl App {
                         .message(format!("#{seq} {}", tr("Follow-up", "续答"))),
                     );
                 }
+            }
+            for (req, state) in self.personal.outbox.rows(&self.personal.peer["address"]) {
+                let key = text(&req["request_id"]);
+                if self
+                    .personal
+                    .turns
+                    .iter()
+                    .any(|t| personal::outbox::verified(req, t))
+                {
+                    continue;
+                }
+                sections.push(Section::new(
+                    format!("{key}/user"),
+                    tr("You", "你"),
+                    accent.bold(),
+                ));
+                sections.push(Section::new(
+                    format!("{key}/text"),
+                    visible(text(&req["text"])),
+                    Style::new(),
+                ));
+                sections.push(Section::new(format!("{key}/status"), state, muted));
             }
             if sections.is_empty() {
                 let welcome = if self.personal.model.is_object() {

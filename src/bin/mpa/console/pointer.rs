@@ -415,6 +415,37 @@ mod tests {
         assert!(app.quit);
     }
     #[test]
+    fn transfer_click_rechecks_ordered_sources_and_cannot_reuse_cancelled_review() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..App::default()
+        };
+        app.pointer.enabled = true;
+        app.room.status = json!({"capabilities":["personal.dispatch.v2"]});
+        app.personal.model = json!({"fingerprint":"f"});
+        app.personal.peer = json!({"address":{"identity":"p","role":"secretary"}});
+        app.composer.draft.local_sources = vec!["/a".into(), "/b".into()];
+        app.paste(&mint_random_hex(12).unwrap());
+        assert!(app.key(KeyEvent::from(KeyCode::Enter)).is_none());
+        let Some(Dialog::Confirm(op, value)) = &app.dialog else {
+            panic!()
+        };
+        app.pointer
+            .add(Rect::new(3, 2, 10, 1), Target::Confirm(*op, value.clone()));
+        assert!(app
+            .mouse(button(MouseEventKind::Down(MouseButton::Left)))
+            .is_none());
+        app.composer.draft.local_sources.reverse();
+        assert!(app
+            .mouse(button(MouseEventKind::Up(MouseButton::Left)))
+            .is_none());
+        assert!(app.dialog.is_none());
+        app.key(KeyEvent::from(KeyCode::Enter));
+        app.key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.confirm_personal().is_none());
+    }
+
+    #[test]
     fn a_click_cannot_move_between_revisions_or_survive_a_resize() {
         let mut app = App::default();
         app.pointer.enabled = true;

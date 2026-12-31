@@ -732,6 +732,41 @@ impl AdminClient {
         body: Option<&Value>,
         header: CallHeader<'_>,
     ) -> Result<(Value, bool), String> {
+        let (status, parsed, active) =
+            Self::unix_response(stream, method, path, body, header).await?;
+        if !status.is_success() {
+            let msg = parsed["message"]
+                .as_str()
+                .or_else(|| parsed["error"].as_str())
+                .unwrap_or("request failed");
+            return Err(format!("HTTP {}: {msg}", status.as_u16()));
+        }
+        Ok((parsed, active))
+    }
+
+    /// Personal chat is restricted to the local admin socket. A caller
+    /// reconciling a lost write needs the HTTP status *and* the business
+    /// receipt, including structured rejections.
+    pub async fn personal_response(&self, body: &Value) -> Result<(u16, Value), String> {
+        let Transport::Unix { socket_path } = &self.transport else {
+            return Err("local_secretary_only".into());
+        };
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (status, response, _) =
+            Self::unix_response(stream, Method::POST, "/api/v1/secretary", Some(body), None)
+                .await?;
+        Ok((status.as_u16(), response))
+    }
+
+    async fn unix_response(
+        stream: UnixStream,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        header: CallHeader<'_>,
+    ) -> Result<(http::StatusCode, Value, bool), String> {
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
             .await
@@ -778,14 +813,7 @@ impl AdminClient {
                 "message": String::from_utf8_lossy(&raw).to_string()
             })
         });
-        if !status.is_success() {
-            let msg = parsed["message"]
-                .as_str()
-                .or_else(|| parsed["error"].as_str())
-                .unwrap_or("request failed");
-            return Err(format!("HTTP {}: {msg}", status.as_u16()));
-        }
-        Ok((parsed, active))
+        Ok((status, parsed, active))
     }
 
     pub async fn health(&self) -> Result<HealthInfo, String> {
