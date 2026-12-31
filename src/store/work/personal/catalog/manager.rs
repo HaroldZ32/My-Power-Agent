@@ -51,8 +51,11 @@ pub(super) fn tools(role: &str, enabled: bool, plans: bool) -> Vec<Value> {
     let reference = json!({"type":"string","minLength":1});
     if role == PLANNING {
         return if plans {
-            vec![mcp_tool("manager_submit","Accept planning for the supplied assignment and revision. This cannot appoint staff, issue orders or approve work.",
-             &["assignment_ref","revision","decision"],json!({"assignment_ref":reference,"revision":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["accept"]}}),false)]
+            vec![mcp_tool("manager_submit","Accept planning for this assignment and revision. When can_clarify is true, clarify may request missing decisions from the original human. This cannot appoint staff, issue orders or approve work.",
+             &["assignment_ref","revision","decision"],json!({"assignment_ref":reference,"revision":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["accept","clarify"]},
+             "questions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,
+                "required":["question"],"properties":{"question":{"type":"string","minLength":1,"maxLength":2048},
+                "choices":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}}}}}}),false)]
         } else {
             Vec::new()
         };

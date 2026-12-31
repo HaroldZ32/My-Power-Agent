@@ -109,7 +109,10 @@ pub(in crate::store::work::assignment) fn project(
     else {
         return Ok(());
     };
-    if receipt["accepted"] == true && route.is_some() {
+    if receipt["questions"].is_array() && (f.question || f.question_closed) {
+        entry["assigned_to"] = receipt["manager"].clone();
+        entry["handoff"] = receipt;
+    } else if receipt["accepted"] == true && !receipt["questions"].is_array() && route.is_some() {
         entry["state"] = json!("accepted_by_manager");
         entry["assigned_to"] = receipt["manager"].clone();
         entry["blocked"] = receipt["gap"].clone();

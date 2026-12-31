@@ -10,6 +10,7 @@ fn ready() -> Facts {
         paused: false,
         unknown: false,
         question: false,
+        question_closed: false,
         project: Binding::Bound,
         needs_appointment: false,
         leader: true,

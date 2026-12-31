@@ -178,6 +178,7 @@ impl Record {
             params![self.audience, self.id, self.revision],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )?;
+        let replies = planning::questions::replies(db, self)?;
         let dispatch = matches!(self.dispatch.as_deref(), Some("reserved" | "sent"));
         let flight = if dispatch {
             InFlight::Dispatch
@@ -221,14 +222,16 @@ impl Record {
             withdrawn: self.withdrawn,
             authorized,
             paused,
-            unknown: self.dispatch.as_deref() == Some("unknown")
+            unknown: replies.missing
+                || self.dispatch.as_deref() == Some("unknown")
                 || (self.creation.is_some()
                     && self.created.as_ref().is_none_or(|p| {
                         !p.changed
                             && !p.verified
                             && matches!(p.state.as_str(), "executing" | "done")
                     })),
-            question: questions > 0,
+            question: replies.pending || questions > 0,
+            question_closed: replies.closed,
             project: binding,
             needs_appointment: self.needs_appointment,
             leader: appointed.is_some(),
@@ -236,7 +239,11 @@ impl Record {
             decision: false,
             route,
             flight,
-            conflicting: cards + i64::from(dispatch) + i64::from(planning) > 1,
+            conflicting: cards - questions
+                + i64::from(questions > 0)
+                + i64::from(dispatch)
+                + i64::from(planning)
+                > 1,
             retired_host: retired,
             expired: false,
             manager_changed: self.authority["office"]["epoch"] != office["epoch"]

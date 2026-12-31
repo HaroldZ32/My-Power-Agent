@@ -27,7 +27,7 @@ fn supported(capability: &Value) -> bool {
         Some("intake" | "manager_plan" | DISPATCH_V1 | CAPABILITY)
     )
 }
-pub(super) use planning::{alerts, runtime};
+pub(super) use planning::{alerts, questions, runtime};
 mod tools;
 mod view;
 pub use tools::{assignment_tools, is_assignment_tool};
