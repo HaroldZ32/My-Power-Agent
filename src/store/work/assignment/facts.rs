@@ -178,11 +178,12 @@ impl Record {
             params![self.audience, self.id, self.revision],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )?;
+        let proposal = staffing::state(db, self)?;
         let replies = planning::questions::replies(db, self)?;
         let dispatch = matches!(self.dispatch.as_deref(), Some("reserved" | "sent"));
         let flight = if dispatch {
             InFlight::Dispatch
-        } else if cards > 0 {
+        } else if cards > 0 || proposal == Some(Block::PendingApproval) {
             InFlight::Approval
         } else if planning {
             InFlight::Planning
@@ -259,6 +260,7 @@ impl Record {
                     .iter()
                     .all(|s| s.origin_node == local && s.digest.is_some()),
             staffing_done: false,
+            proposal,
         })
     }
 }

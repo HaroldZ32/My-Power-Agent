@@ -5,6 +5,7 @@ pub(in crate::store::work::personal) use crate::secretary::staffing_protocol::FO
 use draft::Draft;
 
 mod draft;
+pub(in crate::store::work) mod manager;
 mod resolve;
 pub(super) use resolve::verify;
 mod discovery;
@@ -158,7 +159,8 @@ pub(in crate::store::work::personal) fn repreview(
     body: &mut Value,
 ) -> Result<()> {
     let mut d = Draft::for_card(db, q)?;
-    if q["state"] != "obsolete"
+    if d.data["proposal"].is_object()
+        || q["state"] != "obsolete"
         || d.phase != "obsolete"
         || q["receipt"]["reconcile_required"] == true
     {
@@ -372,6 +374,9 @@ pub(in crate::store::work::personal) fn propose(
         return invalid("invalid_base_revision");
     }
     let mut d = open(call, origin)?;
+    if d.data["proposal"].is_object() {
+        return conflict("manager_proposal_required");
+    }
     authenticate(call, origin, &d)?;
     d.data["manager_version"] =
         authority(call.db, origin, &d.kind, field(&d.data, "project")?, &d.uid)?;
@@ -526,13 +531,18 @@ pub(super) fn execute(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
     {
         return conflict("stale_staffing_draft");
     }
-    authority(
-        call.db,
-        call.turn,
-        &d.kind,
-        field(&d.data, "project")?,
-        &d.uid,
-    )?;
+    if d.data["proposal"].is_object() {
+        manager::check(call.db, prior)?;
+        seat_decision::check_proposal(prior, &prior["decision"])?;
+    } else {
+        authority(
+            call.db,
+            call.turn,
+            &d.kind,
+            field(&d.data, "project")?,
+            &d.uid,
+        )?;
+    }
     let result = resolve::build(call, env, &mut d, prior, true)?;
     if !entries(&d.missing).is_empty() {
         call.db.execute(

@@ -1821,6 +1821,7 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
         "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
         params![req.to_string(), result.to_string(), id],
     )?;
+    crate::store::work::assignment::staffing::register(db, r)?;
     if r["reviewed_operation"] == true {
         return Ok(result);
     }
@@ -2906,6 +2907,7 @@ fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
         "UPDATE chat_requests SET state=?,receipt=? WHERE id=?",
         params![raw_state, value, id],
     )?;
+    crate::store::work::assignment::staffing::register(db, r)?;
     if r["reviewed_operation"] == true {
         db.execute(
             "UPDATE personal_turns SET updated_ms=?,seen_ms=NULL WHERE request_id=?",
@@ -2978,7 +2980,9 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     let resume = resume && !orders::handed_off(db, r, &outcome.value)?;
     let report = json!({"state":"done","result":outcome.value});
     let mut result = publish(db, r, report)?;
-    matters::sync_decision(db, r, "done", &result)?;
+    if r["manager_proposal"] != true {
+        matters::sync_decision(db, r, "done", &result)?;
+    }
     // The reviewed audience receives the minimal result and receipt_ref. No credential,
     // raw directory entry or unreviewed project fields enter the prompt.
     let mut continuation = json!({

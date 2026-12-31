@@ -97,6 +97,12 @@ impl ControlPlaneHandle {
                     enabled("MPA_CHAT_PLANS"),
                     enabled("MPA_CHAT_TOOLS"),
                 )?;
+                if req.get("seat_platform").is_some() {
+                    return Err(invalid("unexpected_platform"));
+                }
+                if req["decision"] == "edit" && req["seat_choice"].is_object() {
+                    req["seat_platform"] = self.plan_platform().await;
+                }
                 let mut reply = if req["decision"] == "cancel" {
                     // Let an external step publish its durable receipt before
                     // treating a stop request as cancellation of future work.

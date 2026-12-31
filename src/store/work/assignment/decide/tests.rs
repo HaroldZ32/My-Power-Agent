@@ -28,6 +28,7 @@ fn ready() -> Facts {
         sources_ready: true,
         board_required: false,
         staffing_done: false,
+        proposal: None,
     }
 }
 

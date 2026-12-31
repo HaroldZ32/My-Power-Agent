@@ -109,7 +109,9 @@ pub(in crate::store::work::assignment) fn project(
     else {
         return Ok(());
     };
-    if receipt["questions"].is_array() && (f.question || f.question_closed) {
+    if receipt["questions"].is_array() && (f.question || f.question_closed)
+        || receipt["proposal"].is_object() && f.proposal.is_some()
+    {
         entry["assigned_to"] = receipt["manager"].clone();
         entry["handoff"] = receipt;
         // Keep the original attempt immutable. The projected reason follows

@@ -320,6 +320,10 @@ pub(super) fn build(
     };
     let mut e = json!({"kind":"staffing","mode":"seats","format":FORMAT,"draft_ref":d.id,"draft_revision":d.rev,
         "target":target,"people":people,"exclude":input.exclude,"create":hires,"transfer":n-hires,"seat_changes":diff});
+    if d.data["proposal"].is_object() {
+        e["proposal"] = d.data["proposal"].clone();
+        e["seat_options"] = d.data["options"].clone();
+    }
     if n > REVIEW_ROWS {
         e["review_pages"] = json!(review_pages(n));
     }

@@ -10,7 +10,7 @@ pub(super) fn check_draft(db: &Connection, t: &Value) -> Result<()> {
            AND m.op_kind=d.op_kind AND m.item=d.item AND m.protocol=2
          JOIN dispatch_sources s ON s.id=d.source_id AND s.sealed=1 AND s.issuer='0' AND s.device='local'
          JOIN chat_calls c ON c.id=m.call_id AND c.tool='chat_staffing' AND c.session=s.session
-         WHERE d.draft_ref=?1 AND d.draft_revision=?2 AND d.operation_id=?3
+         WHERE json_type(d.selections,'$.proposal') IS NULL AND d.draft_ref=?1 AND d.draft_revision=?2 AND d.operation_id=?3
            AND d.identity=?4 AND d.session=?5 AND d.parent_turn=?6 AND d.root_question_id=?7
            AND d.audience='human:0' AND s.audience=d.identity AND s.session=d.session AND s.request=d.parent_turn
            AND (m.question_id IS NULL OR m.question_id=d.root_question_id)
@@ -276,6 +276,9 @@ pub(super) fn recover(db: &Connection, arm: bool) -> Result<()> {
 }
 
 pub(super) fn check_card(db: &Connection, card: &Value, parent: &Value) -> Result<()> {
+    if card["manager_proposal"] == true {
+        return plans::seats::manager::check(db, card);
+    }
     let mut t = parent.clone();
     for k in [
         "operation_id",

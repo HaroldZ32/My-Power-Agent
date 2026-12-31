@@ -1,0 +1,113 @@
+//! Manager proposals carry no appointment or issuance authority. The same
+//! immutable assignment, office and attempt must still own a reviewed draft.
+use super::*;
+use facts::Record;
+use personal::manager_seats;
+
+pub(super) fn catalog(db: &Connection, r: &Record, env: &Value) -> Result<Value> {
+    if r.ceiling["capability"] != CAPABILITY || !env["installed"].is_array() {
+        return Ok(Value::Null);
+    }
+    manager_seats::catalog(
+        db,
+        field(&r.authority["project"], "project")?,
+        field(&r.authority["project"], "project_ref")?,
+        env,
+    )
+}
+
+fn link(db: &Connection, r: &Record, generation: i64) -> Result<Value> {
+    let (turn, node): (String, String) = db.query_row(
+        "SELECT turn,origin_node FROM assignment_revisions WHERE assignment_id=? AND revision=?",
+        params![r.id, r.revision],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if node != origin(db)?
+        || r.ceiling["capability"] != CAPABILITY
+        || r.authority["capability"] != CAPABILITY
+        || !(r.intent == Intent::Staff || r.intent == Intent::Execute && r.needs_appointment)
+        || r.directory_only()
+        || r.constraints["route"] == "leader"
+        || !r.sources.is_empty() && !r.bound_creation()
+    {
+        return conflict("outside_appointment");
+    }
+    let leader = facts::leader(db, field(&r.authority["project"], "project_ref")?)?;
+    Ok(
+        json!({"assignment_ref":r.id,"assignment_revision":r.revision,"proposal_revision":generation,
+        "turn":turn,"identity":r.audience,"session":r.authority["session"],"manager":r.ceiling["office"]["agent"],
+        "manager_epoch":r.ceiling["office"]["epoch"],"project":r.project,"project_ref":r.uid,"goal":r.goal,
+        "limits":r.constraints,"leader":leader.as_ref().map(|x|&x.0),"appointment":leader.as_ref().map(|x|&x.1)}),
+    )
+}
+
+pub(super) fn propose(db: &Connection, t: &Value, r: &Record, req: &Value) -> Result<Value> {
+    let generation = t["generation"]
+        .as_i64()
+        .ok_or_else(|| Error::Conflict("stale_assignment_attempt".into()))?;
+    let link = link(db, r, generation)?;
+    if t["manager"] != link["manager"]
+        || t["manager_epoch"] != link["manager_epoch"]
+        || !req["platform"]["installed"].is_array()
+    {
+        return conflict("outside_appointment");
+    }
+    manager_seats::propose(db, &link, &req["args"]["seats"], &req["platform"])
+}
+
+pub(in crate::store::work) fn verify(
+    db: &Connection,
+    proof: &Value,
+    draft: &str,
+    op: &str,
+) -> Result<()> {
+    let r = facts::load(db, field(proof, "assignment_ref")?)?;
+    let f = r.facts(db)?;
+    let generation = proof["proposal_revision"]
+        .as_i64()
+        .ok_or_else(|| Error::Conflict("stale_staffing_draft".into()))?;
+    if link(db,&r,generation)?!=*proof || f.withdrawn || f.paused || !f.authorized || f.unknown
+        || f.root || !matches!(f.route,Route::Manager|Route::Offline) || f.manager_changed || f.leader_changed
+        || f.project!=Binding::Bound || f.question || f.question_closed || f.review || f.conflicting
+        || !f.sources_ready || f.board_required || f.retired_host || f.flight!=InFlight::Approval
+        || !db.prepare("SELECT 1 FROM assignment_plans p JOIN assignment_attempts a USING(attempt_id)
+            WHERE p.assignment_id=? AND p.purpose='manager_plan' AND p.revision=? AND p.generation=?
+              AND p.manager=? AND p.manager_epoch=? AND a.revoked_ms IS NULL AND a.sent_ms IS NOT NULL
+              AND a.receipt->>'accepted'=1 AND a.receipt->>'$.proposal.draft_ref'=? AND a.receipt->>'$.proposal.operation_id'=?
+              AND a.revision=p.revision AND a.manager=p.manager AND a.manager_epoch=p.manager_epoch
+              AND a.assignment_id=p.assignment_id AND a.generation=p.generation")?
+            .exists(params![r.id,r.revision,generation,proof["manager"].as_str(),proof["manager_epoch"].as_i64(),draft,op])? {
+        return conflict("stale_manager_proposal");
+    }
+    Ok(())
+}
+
+pub(in crate::store::work) fn register(db: &Connection, q: &Value) -> Result<()> {
+    if q["manager_proposal"] == true && !outbox::register(db, field(q, "assignment_ref")?)? {
+        return conflict("stale_manager_proposal");
+    }
+    Ok(())
+}
+
+pub(super) fn state(db: &Connection, r: &Record) -> Result<Option<Block>> {
+    let state=db.query_row("SELECT q.state FROM assignment_attempts a
+        LEFT JOIN staffing_drafts d ON d.draft_ref=a.receipt->>'$.proposal.draft_ref'
+          AND d.operation_id=a.receipt->>'$.proposal.operation_id' AND d.instance=?1
+          AND d.selections->>'$.proposal.assignment_ref'=a.assignment_id AND d.selections->>'$.proposal.assignment_revision'=a.revision
+        LEFT JOIN chat_requests q ON q.id=d.selections->>'card' AND q.body->>'draft_ref'=d.draft_ref AND q.body->>'draft_revision'=d.draft_revision
+          AND q.turn=d.parent_turn AND q.identity=d.identity AND q.session=d.session AND q.body->>'manager_proposal'=1
+          AND q.body->>'operation_id'=d.operation_id AND q.body->>'assignment_ref'=a.assignment_id AND q.body->>'assignment_revision'=a.revision
+        WHERE a.assignment_id=?2 AND a.revision=?3 AND a.purpose='manager_plan' AND a.receipt->>'accepted'=1
+          AND json_type(a.receipt,'$.proposal')='object' ORDER BY a.generation DESC,d.draft_revision DESC LIMIT 1",
+        params![r.uid,r.id,r.revision],|row|row.get::<_,Option<String>>(0)).optional()?;
+    Ok(match state {
+        None => None,
+        Some(Some(s)) => Some(match s.as_str() {
+            "item_pending" | "item_deferred" | "executing" => Block::PendingApproval,
+            "denied" | "cancelled" | "expired" | "obsolete" | "revoked" => Block::StaffingStopped,
+            "done" => Block::IncompleteStaffing,
+            _ => Block::Reconcile,
+        }),
+        Some(None) => Some(Block::Reconcile),
+    })
+}

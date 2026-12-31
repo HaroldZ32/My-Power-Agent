@@ -129,6 +129,22 @@ pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<()> {
         coalesce(a.receipt->>'accepted',0) FROM assignment_plans p LEFT JOIN assignment_attempts a USING(attempt_id)
         WHERE p.assignment_id=? AND p.purpose=? AND p.revision=?",params![r.id,PURPOSE,r.revision],
         |row| Ok((row.get::<_,i64>(0)?,row.get::<_,bool>(1)?,row.get::<_,bool>(2)?,row.get::<_,Option<i64>>(3)?,row.get::<_,bool>(4)?))).optional()? else{return Ok(())};
+    if f.proposal.is_some() {
+        // The approved source is retained until a human revises it.
+        if active
+            && (!f.authorized
+                || f.withdrawn
+                || f.manager_changed
+                || f.project != Binding::Bound
+                || !matches!(f.route, Route::Manager | Route::Offline))
+        {
+            db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND body->>'assignment_ref'=?
+                AND body->>'manager_proposal'=1 AND body->>'assignment_revision'=? AND state IN ('item_pending','item_deferred')",
+                params![r.audience,r.id,r.revision])?;
+            retire(db, &r.id, time)?;
+        }
+        return Ok(());
+    }
     // A batch of questions owns this generation until its last valid
     // answer. Releasing the host, pausing or a model outage cannot lose it.
     if accepted && questions::waiting(db, r, f, route, time)? {
