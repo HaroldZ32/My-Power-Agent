@@ -3,7 +3,9 @@ import argparse
 from contextlib import ExitStack, closing
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 
 from autonomy_legacy import LegacyLab, capture, verify_restore
@@ -50,7 +52,25 @@ def migrate(lab, box, ctx):
         lab.invoke("agent-channel", cmd, bins=ctx["bins"], fail=True, timeout=12)
 
 
-def exercise(lab, old, stack, expected_writer=None):
+def capacity(lab, box, binary):
+    """Apply fresh v2 dispatches only in a checkpointed disposable copy."""
+    with tempfile.TemporaryDirectory(prefix="dispatch-legacy-") as tmp:
+        dest = Path(tmp)
+        sources = box.parent / "model-sources"
+        if sources.is_dir():
+            shutil.copytree(sources, dest / "model-sources", symlinks=True)
+        with readonly(box) as db, closing(sqlite3.connect(dest / "copy.sqlite3")) as copy:
+            db.backup(copy)
+        case = "store::work::personal::tests::dispatch_v2::dispatch_v2_exhausted_legacy_appointment"
+        result = subprocess.run([binary, "--exact", case, "--ignored"], cwd=dest,
+                                env=dict(lab.env, MPA_V07_SNAPSHOT=tmp), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=60)
+        if result.returncode or f"test {case} ... ok" not in result.stdout:
+            raise AssertionError(result.stdout[-1900:])
+        print("V07 legacy term preserved, 65 items, 25 calls, nine reversed reviews, zero work runs.")
+
+
+def exercise(lab, old, stack, expected_writer=None, candidate_writer=62, dispatch_binary=None):
     ctx = capture(lab, old, stack, expected_writer)
     original = lab.root
     box = original / "state/mailbox.sqlite3"
@@ -74,7 +94,7 @@ def exercise(lab, old, stack, expected_writer=None):
     result = doctor(lab, *restore)
     assert result["phase"] == "isolated" and doctor(lab, *restore) == result
     restored = dest / "copy/state/mailbox.sqlite3"
-    assert writer(restored) == 60
+    assert writer(restored) == candidate_writer
     with readonly(restored) as db:
         unchanged(db, expected)
     lab.roots(original)
@@ -93,7 +113,18 @@ def exercise(lab, old, stack, expected_writer=None):
             assert (held["id"], held["review_id"]) == pending
             assert "budget" not in page
             assert not any(t.get("source") == "order_result" for t in page["items"])
-            assert [t.get("reason") for t in page["items"][-3:]] == ["cancelled", "denied", None]
+            # A historical open card stays visible but must not restart a
+            # retired model invocation. Decisions that already ended stay final.
+            history = {t["request_id"]: t for t in page["items"]}
+            with readonly(box) as db:
+                for card, state in ctx["decisions"].items():
+                    turn, = db.execute("SELECT turn FROM chat_requests WHERE id=?", (card,)).fetchone()
+                    entry = history[turn]
+                    if state == "pending":
+                        assert entry["status"] == "waiting" and held["turn"] == turn
+                        assert entry.get("reason") == "review_required_after_upgrade"
+                    else:
+                        assert entry["status"] == "interrupted" and entry["reason"] == state
             if ctx["waiting"]:
                 old_wait = lab.api("secretary", action="personal.receipt", request_id=ctx["waiting"])
                 assert old_wait["status"] == "interrupted" and old_wait["starts"] == 1
@@ -105,6 +136,11 @@ def exercise(lab, old, stack, expected_writer=None):
                 unchanged(db, expected)
                 assert db.execute("SELECT count(*) FROM personal_turns WHERE status "
                                   "IN ('queued','generating')").fetchone() == (0,)
+
+    if dispatch_binary:
+        capacity(lab, box, dispatch_binary)
+        with readonly(box) as db:
+            unchanged(db, expected)
 
     def answer(_, messages, names):
         payload = model_input(messages)
@@ -132,6 +168,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
     parser.add_argument("--expected-writer", type=int, choices=(54, 55))
+    parser.add_argument("--candidate-writer", type=int, choices=(60, 61, 62), default=62)
+    parser.add_argument("--dispatch-test", type=Path, help="candidate cargo test --lib executable for V07")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mpa-order-upgrade-") as home, ExitStack() as stack:
-        exercise(LegacyLab(Path(home)), args.legacy_bin_dir.resolve(), stack, args.expected_writer)
+        exercise(LegacyLab(Path(home)), args.legacy_bin_dir.resolve(), stack, args.expected_writer,
+                 args.candidate_writer, args.dispatch_test.resolve(strict=True) if args.dispatch_test else None)

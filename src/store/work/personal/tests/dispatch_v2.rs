@@ -778,7 +778,78 @@ fn dispatch_v2_resume_hides_an_instance_revoked_while_queued() {
 // actual admission and review transactions, without simulating a host.
 #[test]
 fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
-    let (mut s, t, spec) = manager_setup();
+    let (s, t, spec) = manager_setup();
+    dispatch_capacity(s, t, spec);
+}
+
+// Run only on the disposable copy made by the upgrade lab. Keep the actual
+// historical policy and declined cards. Exercise the same manager term.
+#[test]
+#[ignore = "requires a migrated snapshot from tests/e2e/matter_upgrade.py"]
+fn dispatch_v2_exhausted_legacy_appointment() {
+    let dir = std::env::var_os("MPA_V07_SNAPSHOT").unwrap();
+    let mut s = Store::open(
+        &Path::new(&dir).join("copy.sqlite3"),
+        32,
+        Default::default(),
+    )
+    .unwrap();
+    let old = director::appointment(&s.db).unwrap();
+    assert_eq!(old["agent"], "8691");
+    let history = |db: &Connection| {
+        db.query_row(
+            "SELECT policy FROM director_manager WHERE slot=1",
+            [],
+            |r| stored_json(r.get(0)?),
+        )
+        .unwrap()
+    };
+    let policy = history(&s.db);
+    assert_eq!(policy["advice_calls"], 1);
+    assert_eq!(policy["advice_used"], 1);
+    assert!(old["policy"].get("advice_calls").is_none());
+    assert!(old["policy"].get("advice_used").is_none());
+    const BUDGET: &str = "SELECT turns FROM chat_budgets ORDER BY seq DESC LIMIT 1";
+    assert_eq!(
+        s.db.query_row(BUDGET, [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    let uid = knowledge::uid(&s.db, "a").unwrap();
+    let spec = json!({"action":"create","project_ref":uid,
+        "outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only"});
+    profile::bind(&s.db,
+        &json!({"action":"personal.bind","scope":"default","request_id":mint_random_hex(16).unwrap(),
+            "version":0,"binding":{"profile_id":"director","revision":1}})).unwrap();
+    let t = secretary_progress::manager_routing::direct::open_direct(
+        &mut s,
+        &mint_random_hex(16).unwrap(),
+        "manager",
+        None,
+    );
+    assert_eq!(t["to"]["id"], old["agent"]);
+    let s = dispatch_capacity(s, t, spec);
+    assert_eq!(director::appointment(&s.db).unwrap(), old);
+    assert_eq!(history(&s.db), policy);
+    assert_eq!(
+        s.db.query_row(BUDGET, [], |r| r.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    assert_eq!(count(&s.db, "work_runs"), 0);
+}
+
+fn dispatch_capacity(mut s: Store, t: Value, spec: Value) -> Store {
+    let issued = |db: &Connection| {
+        db.prepare("SELECT uid,order_id FROM order_dispatch")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+            .unwrap()
+    };
+    let mut expected = issued(&s.db);
+    let uid = field(&spec, "project_ref").unwrap();
     let mut decisions = Vec::new();
     let mut goals = std::collections::BTreeSet::new();
     let mut item = 0;
@@ -829,7 +900,10 @@ fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
     }
     assert_eq!(goals.len(), 65);
     assert_eq!(count(&s.db, "dispatch_call_items"), 65);
-    assert_eq!(count(&s.db, "order_dispatch"), 65);
+    for goal in &goals {
+        assert!(expected.insert((uid.to_owned(), goal.clone())));
+    }
+    assert_eq!(issued(&s.db), expected);
     for turn in 0..21 {
         let id = mint_random_hex(16).unwrap();
         let mut msg = message(&s.db, &id);
@@ -851,11 +925,12 @@ fn dispatch_v2_one_appointment_accepts_65_items_and_nine_independent_reviews() {
             let frozen = s.secretary(&request).unwrap().value;
             assert_eq!(frozen["operation_id"], plan["operation_id"]);
             assert_eq!(frozen["state"], "denied");
-            assert_eq!(count(&s.db, "order_dispatch"), 65);
+            assert_eq!(issued(&s.db), expected);
         }
         finish(&s.db,&json!({"action":"personal.finish","request_id":id,"attempt":next["starts"],"answer":mint_random_hex(8).unwrap()})).unwrap();
     }
     database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    s
 }
 
 #[test]
