@@ -18,6 +18,7 @@ mod tests;
 #[derive(Default)]
 pub(super) struct Room {
     pub(super) status: Value,
+    pub(super) view: snapshot::Cursor,
     devices: Vec<Value>,
     pub(super) messages: Vec<Value>,
     pub(super) matters: Vec<Value>,
@@ -337,13 +338,38 @@ impl App {
         name: String,
         more: bool,
     ) -> Result<()> {
-        let projects = client.list_projects().await?;
+        self.watch_views(client).await;
+        let first = self.read_room(client, name.clone(), more).await;
+        if let Err(error) = first {
+            self.invalidate_views(None);
+            if error == "local_view_expired" {
+                // One new authorized read after an invalidation. Never retry
+                // the operation which caused it or reuse its history cursor.
+                return self.read_room(client, name, false).await;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn read_room(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
         let same = self.project == name;
         let project = (!name.is_empty()).then_some(name.as_str());
-        let status = client.secretary(json!({"action":"status"})).await?;
         let caps = client
             .conversation(json!({"action":"capabilities","project":project}))
             .await?;
+        let same_scope = same && self.data["board"]["instance"] == caps["instance"];
+        let mut view = if same_scope {
+            self.room.view.clone()
+        } else {
+            snapshot::Cursor::default()
+        };
+        view.advance(&caps)?;
+        if view.ordered() && self.view_signals.is_none() {
+            return Err("local_view_disconnected".into());
+        }
+        let projects = client.list_projects().await?;
+        let status = client.secretary(json!({"action":"status"})).await?;
         let has = |s: &str| items(&caps["capabilities"]).iter().any(|v| v == s);
         if !has("conversation.v1") {
             return Err(tr(
@@ -361,7 +387,7 @@ impl App {
         }
         let mut devices = Vec::new();
         let mut data = Value::Null;
-        let reuse = same && self.data["board"]["instance"] == caps["instance"];
+        let reuse = same_scope && self.room.status.is_object();
         if let Some(p) = project {
             data = self.get_inbox(client, p, more && reuse).await?;
             if data["board"]["instance"] != caps["instance"] {
@@ -382,6 +408,7 @@ impl App {
                 .conversation(json!({"action":"devices","project":p,
                 "expected_instance":caps["instance"]}))
                 .await?;
+            view.advance(&d)?;
             devices = items(&d["devices"]).to_vec();
         }
         if reuse && project.is_none() && self.data["local_answer"]["reason"] == "work" {
@@ -421,6 +448,7 @@ impl App {
         if project.is_some() && has("secretary.cards.v1") {
             data["cards_supported"] = json!(true);
             let current = client.conversation(request("progress")).await?;
+            view.advance(&current)?;
             if current["version"] == data["board"]["version"]
                 && current["instance"] == data["board"]["instance"]
             {
@@ -441,6 +469,7 @@ impl App {
                 }
                 Err(e) => return Err(e),
             };
+            view.advance(&page)?;
             continuation.extend_from_slice(items(&page["messages"]));
             let next = page["cursor"]
                 .as_u64()
@@ -459,6 +488,7 @@ impl App {
         loop {
             query["offset"] = json!(offset);
             let page = client.conversation(query.clone()).await?;
+            view.advance(&page)?;
             let rows = items(&page["matters"]);
             for m in rows {
                 if !matches!(text(&m["state"]), "done" | "cancelled") {
@@ -493,6 +523,15 @@ impl App {
                 .unwrap_or_default(),
         )
         .await?;
+        if view.ordered() {
+            // Fence supplementary reads (including board and devices) before
+            // replacing the UI. Project instance changes fail closed.
+            let end = client.conversation(request("capabilities")).await?;
+            view.advance(&end)?;
+            if end["instance"] != caps["instance"] {
+                return Err("local_view_expired".into());
+            }
+        }
         let preserve = self
             .rows
             .get(self.selected)
@@ -508,6 +547,7 @@ impl App {
         self.scope_changed(&name, text(&caps["instance"]));
         self.room = Room {
             status,
+            view,
             delivery: delivery::Permissions::from_caps(&caps),
             meetings,
             review: None,
@@ -801,13 +841,17 @@ impl App {
                 } else {
                     client.conversation(request).await?
                 };
+                self.room.view.receipt(&response);
                 self.room.retry = None;
                 self.composer.draft.sent(action, &value);
                 if let Some(token) = response["token"].as_str() {
-                    secret = Some(format!(
-                        "{} · {value}\n{}\n\n{token}",
-                        self.project,
-                        tr("Shown once. Keep private.", "只显示一次，请私下保存。")
+                    secret = Some((
+                        response.clone(),
+                        format!(
+                            "{} · {value}\n{}\n\n{token}",
+                            self.project,
+                            tr("Shown once. Keep private.", "只显示一次，请私下保存。")
+                        ),
                     ));
                 }
                 if let Some(summary) = response["summary"].as_str() {
@@ -817,8 +861,8 @@ impl App {
         }
         // Pairing has committed. Never lose the one-time token to a failed
         // refresh, or carry it in a persistent status or replay record.
-        if let Some(secret) = secret {
-            self.dialog = Some(Dialog::Notice(secret));
+        if let Some((receipt, secret)) = secret {
+            self.paired(&receipt, secret);
             self.notice = tr("Refresh after saving the token.", "保存令牌后按 R 刷新。").into();
             return Ok(());
         }

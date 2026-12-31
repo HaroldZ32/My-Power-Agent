@@ -19,6 +19,7 @@ mod proposals;
 mod reading;
 mod requests;
 mod scope;
+mod snapshot;
 mod staffing;
 mod view;
 mod work;
@@ -320,6 +321,7 @@ struct App {
     people: people::Panel,
     work: work::Panel,
     room: Room,
+    view_signals: Option<agent_channel::admin_client::ProjectEventStream>,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     direct: direct::Mailbox,
@@ -436,7 +438,7 @@ impl App {
     }
 
     async fn refresh(&mut self) -> Result<()> {
-        let client = options()?.connect_client().await?;
+        let client = options()?.connect_client().await?.ordered_views();
         if self.tab == Tab::Conversation && self.nav.focus.is_object() {
             let topic = self.data["local_answer"]["topic"]
                 .as_str()
@@ -911,7 +913,7 @@ impl App {
             return self.personal_action(operation, &value).await;
         }
         if let Op::Direct(operation) = op {
-            let client = options()?.connect_client().await?;
+            let client = options()?.connect_client().await?.ordered_views();
             return self.direct_action(&client, operation, &value).await;
         }
         if op == Op::Refresh {
@@ -924,6 +926,7 @@ impl App {
         let client = options()?
             .connect_client()
             .await?
+            .ordered_views()
             .watch_service_wait(service);
         let name = self.project.clone();
         let id = self
@@ -1103,9 +1106,23 @@ impl Drop for Screen {
 enum Input {
     Redraw,
     Personal(Value),
+    View(Value, bool),
     Terminal(Event),
     Update,
     Disconnected,
+}
+
+async fn view_input(
+    signals: &mut Option<agent_channel::admin_client::ProjectEventStream>,
+    frozen: bool,
+) -> Input {
+    let Some(signals) = signals.as_mut() else {
+        return std::future::pending().await;
+    };
+    match signals.next_event().await {
+        Ok(Some(event)) => Input::View(event.payload, frozen),
+        _ => Input::Disconnected,
+    }
 }
 
 async fn terminal_input() -> io::Result<Input> {
@@ -1133,6 +1150,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let overview = matches!(app.tab, Tab::Work | Tab::People);
     let personal = app.personal_home() && app.personal.stream.is_some();
+    let ordered = !app.personal_home() && !overview && app.view_signals.is_some();
     if !personal
         && (app.dialog.is_some()
         // A native request can expire while its host is running. Keep
@@ -1146,7 +1164,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         || (app.tab == Tab::People && app.people_editing())
         || (app.tab == Tab::Work && app.work_editing()))
     {
-        return terminal_input().await;
+        return tokio::select! {
+            signal=view_input(&mut app.view_signals,true), if ordered=>Ok(signal),
+            input=terminal_input()=>input,
+        };
     }
     let expiry = app.personal_deadline();
     let expires = tokio::time::sleep(expiry.unwrap_or(Duration::ZERO));
@@ -1165,7 +1186,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         &mut app.room.stream
     };
     let Some(stream) = source.as_mut() else {
-        return terminal_input().await;
+        return tokio::select! {
+            signal=view_input(&mut app.view_signals,false), if ordered=>Ok(signal),
+            input=terminal_input()=>input,
+        };
     };
     loop {
         if event::poll(Duration::ZERO)? {
@@ -1175,6 +1199,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
             _=&mut redraw, if ticking=>return Ok(Input::Redraw),
             _=&mut expires, if personal && expiry.is_some()=>return Ok(Input::Redraw),
+            signal=view_input(&mut app.view_signals,false), if ordered=>return Ok(signal),
             next=stream.next_event()=>match next{
                 Ok(Some(e)) if personal=>return Ok(Input::Personal(e.payload)),
                 Ok(Some(e)) if overview=>{
@@ -1311,6 +1336,7 @@ async fn session(
                 app.personal_change(&event);
                 None
             }
+            Input::View(event, frozen) => app.view_changed(&event, frozen),
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
@@ -1319,11 +1345,7 @@ async fn session(
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
-                app.personal.stream = None;
-                app.reset_personal_view(false);
-                app.direct.stream = None;
-                app.nav.stream = None;
-                app.room.stream = None;
+                app.disconnect_views();
                 if let Some(panel) = &mut app.staffing {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }

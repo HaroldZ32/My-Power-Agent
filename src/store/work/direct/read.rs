@@ -49,9 +49,12 @@ pub(in crate::store::work) fn reference(
     } else {
         &order.state
     };
-    Ok(Some(
-        json!({"source":source,"state":state,"outcome":order.outcome,"observed_ms":now_ms()}),
-    ))
+    let mut result =
+        json!({"source":source,"state":state,"outcome":order.outcome,"observed_ms":now_ms()});
+    if actor == "0" {
+        result["progress"] = secretary::overview::order_progress(db, &p, &board, order)?;
+    }
+    Ok(Some(result))
 }
 
 fn project(db: &Connection, me: &Contact, mut item: Value) -> Result<Value> {

@@ -966,6 +966,70 @@ async fn private_turns_require_a_local_client_and_internal_transitions_are_not_p
 }
 
 #[tokio::test]
+async fn ordered_local_views_share_worker_order_and_fence_permission_changes() {
+    let ws = TempWorkspace::new("ordered-views");
+    let start =
+        || HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let daemon = start();
+    let socket = ws.state_dir().join(ADMIN_SOCK_FILE);
+    let plain = AdminClient::connect_unix(socket.clone());
+    let local = AdminClient::connect_unix(socket).ordered_views();
+    let admin = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone()))
+        .unwrap()
+        .ordered_views();
+    let mut events = local.subscribe_views().await.unwrap();
+    assert!(admin.subscribe_views().await.is_err());
+    let capabilities = json!({"action":"capabilities"});
+    let inbox = json!({"action":"inbox"});
+    let legacy = plain.direct_messages(inbox.clone()).await.unwrap();
+    assert!(!legacy.is_null() && legacy.get("view_epoch").is_none());
+    assert!(plain
+        .conversation(capabilities.clone())
+        .await
+        .unwrap()
+        .get("snapshot_seq")
+        .is_none());
+    let home = local
+        .secretary(json!({"action":"personal.list"}))
+        .await
+        .unwrap();
+    let room = local.conversation(capabilities.clone()).await.unwrap();
+    let mail = local.direct_messages(inbox.clone()).await.unwrap();
+    assert!(home["view_epoch"].is_string());
+    assert_eq!(room["view_epoch"], home["view_epoch"]);
+    assert_eq!(mail["view_epoch"], home["view_epoch"]);
+    assert!(room["snapshot_seq"].as_u64().unwrap() > home["snapshot_seq"].as_u64().unwrap());
+    assert!(mail["snapshot_seq"].as_u64().unwrap() > room["snapshot_seq"].as_u64().unwrap());
+    local
+        .create_project("demo", &ws.repo_dir("demo"), false)
+        .await
+        .unwrap();
+    let change = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let ev = events.next_event().await.unwrap().unwrap();
+            if ev.payload["view_epoch"] != home["view_epoch"] {
+                break ev.payload;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(change.as_object().unwrap().len(), 2);
+    assert!(change["snapshot_seq"].is_number());
+    let fresh = local.conversation(capabilities.clone()).await.unwrap();
+    assert_ne!(fresh["view_epoch"], home["view_epoch"]);
+    drop(events);
+    drop(daemon);
+    let _restart = start();
+    let after = local.direct_messages(inbox).await.unwrap();
+    assert_ne!(after["view_epoch"], fresh["view_epoch"]);
+    assert_eq!(
+        after["view_epoch"],
+        local.conversation(capabilities).await.unwrap()["view_epoch"]
+    );
+}
+
+#[tokio::test]
 async fn home_view_scope_and_service_restarts_invalidate_old_watermarks() {
     let ws = TempWorkspace::new("home-views");
     let start =

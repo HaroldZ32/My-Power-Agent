@@ -154,6 +154,29 @@ pub(super) fn briefing_cards(
     current_cards(db, &p, &board, ids, profiles)
 }
 
+// The caller has checked the project instance, order and audience. Share
+// the workbench classifier without disclosing names or blocker details to
+// a narrower surface. Never infer current activity from a past attempt.
+pub(in crate::store::work) fn order_progress(
+    db: &Connection,
+    p: &ProjectRecord,
+    board: &Board,
+    order: &Order,
+) -> Result<Value> {
+    let activity = Activity::current(db, &p.name, board)?;
+    let project = stages::Project {
+        board,
+        activity: &activity,
+        profiles: &People::default(),
+        status: &p.status,
+        updated: p.updated_ms,
+    };
+    let progress = Progress::new(board);
+    let card = project.card(order, &progress, false);
+    Ok(json!({"version":order.version, "phase":card["phase"],
+        "blocked":card["blockers"].as_array().is_some_and(|items| !items.is_empty())}))
+}
+
 // The caller authorizes the project for its own role. Reuse the same rules
 // for deciding who is expected to act, independently of the delivery channel.
 pub(in crate::store::work) fn current_cards(

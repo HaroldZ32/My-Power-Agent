@@ -1,4 +1,4 @@
-//! Read order for the local Unix-socket human's private home view. No
+//! Read order for the local Unix-socket human’s home, workbench and private mail. No
 //! cursor is a capability. The store still resolves each complete address
 //! (including project instance and appointment) on every read and replay.
 use super::*;
@@ -42,16 +42,34 @@ impl Store {
                     | "assignment_attempts"
                     | "assignment_hosts" => ASSIGNMENT | DATA,
                     "chat_sessions" if op == Action::SQLITE_INSERT => DATA,
-                    "chat_sessions" | "chat_profiles" | "person_profiles" | "secretary_service"
-                    | "model_profiles" | "model_defaults" | "director_manager"
-                    | "director_devices" | "projects" | "project_instances" | "project_members"
-                    | "work_boards" => SCOPE,
+                    "chat_sessions"
+                    | "chat_profiles"
+                    | "person_profiles"
+                    | "secretary_service"
+                    | "model_profiles"
+                    | "model_defaults"
+                    | "director_manager"
+                    | "director_devices"
+                    | "projects"
+                    | "project_instances"
+                    | "project_members"
+                    | "work_boards"
+                    | "conversation_devices"
+                    | "direct_permissions" => SCOPE,
                     "personal_turns"
                     | "chat_requests"
                     | "chat_calls"
                     | "personal_host_slots"
                     | "assignments"
-                    | "assignment_revisions" => DATA,
+                    | "assignment_revisions"
+                    | "secretary_messages"
+                    | "secretary_matters"
+                    | "secretary_drafts"
+                    | "direct_parties"
+                    | "direct_envelopes"
+                    | "order_attempts"
+                    | "work_runs"
+                    | "run_environments" => DATA,
                     _ => return,
                 };
                 changed.fetch_or(flag, Ordering::Relaxed);
@@ -67,8 +85,14 @@ impl HomeViews {
     }
 
     pub fn document(command: &ControlCommand) -> bool {
-        let ControlCommand::Work(WorkCommand::Secretary { request }) = command else {
-            return false;
+        let request = match command {
+            ControlCommand::Work(WorkCommand::Secretary { request }) => request,
+            ControlCommand::Work(
+                WorkCommand::Conversation { device: None, .. }
+                | WorkCommand::Direct { .. }
+                | WorkCommand::Contacts { .. },
+            ) => return true,
+            _ => return false,
         };
         matches!(
             request["action"].as_str(),

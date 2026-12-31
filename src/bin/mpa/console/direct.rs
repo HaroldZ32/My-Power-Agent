@@ -22,6 +22,7 @@ pub(super) enum Operation {
 #[derive(Default)]
 pub(super) struct Mailbox {
     pub stream: Option<ProjectEventStream>,
+    pub(super) view: snapshot::Cursor,
     peer: Value,
     pub messages: Vec<Value>,
     pub reading: reading::Viewport,
@@ -54,6 +55,20 @@ impl Mailbox {
         self.drafts.insert(self.key(), std::mem::take(draft));
         self.peer = peer;
         *draft = self.drafts.remove(&self.key()).unwrap_or_default();
+        self.clear_page();
+    }
+
+    pub(super) fn invalidate(&mut self, hint: Option<&Value>) {
+        self.clear_page();
+        self.view = snapshot::Cursor::blocked(hint);
+        self.stream = None;
+        if self.open() {
+            self.peer = json!({"address":self.peer["address"]});
+        }
+    }
+
+    fn clear_page(&mut self) {
+        self.view = snapshot::Cursor::default();
         self.messages.clear();
         self.before = None;
         self.reading = reading::Viewport::default();
@@ -131,8 +146,10 @@ impl App {
     async fn contact_menu(&mut self, client: &AdminClient) -> Result<()> {
         let mut options = Vec::new();
         let mut query = json!({"limit":50});
+        let mut pages = snapshot::Cursor::default();
         loop {
             let page = client.contacts(query.clone()).await?;
+            pages.advance(&page)?;
             for peer in items(&page["contacts"]) {
                 let id = text(&peer["address"]["id"]);
                 if id != "0" {
@@ -248,6 +265,13 @@ impl App {
                     .clone()
                     .ok_or(tr("Review again", "请重新核对"))?;
                 let receipt = client.direct_messages(req).await?;
+                if snapshot::stamp(&receipt).is_some()
+                    && self.direct.view.changed(&receipt) == snapshot::Decision::Reset
+                {
+                    self.invalidate_views(Some(&receipt));
+                } else {
+                    self.direct.view.receipt(&receipt);
+                }
                 self.direct.policy = None;
                 self.notice = format!(
                     "{} · {}",
@@ -258,7 +282,6 @@ impl App {
                         tr("revoked", "已撤销")
                     }
                 );
-                return Ok(());
             }
             Operation::Ack => {
                 let Some(mail) = self
@@ -271,7 +294,8 @@ impl App {
                     self.notice = tr("No unread mail on this page", "本页无未读消息").into();
                     return Ok(());
                 };
-                client.direct_messages(json!({"action":"ack","request_id":format!("read-{}",text(&mail["message_id"])),"message_id":mail["message_id"]})).await?;
+                let receipt = client.direct_messages(json!({"action":"ack","request_id":format!("read-{}",text(&mail["message_id"])),"message_id":mail["message_id"]})).await?;
+                self.direct.view.receipt(&receipt);
             }
             Operation::Send => {
                 let body = self.composer.draft.editor.text.trim().to_owned();
@@ -293,32 +317,74 @@ impl App {
                 if result["status"] != "delivered" {
                     return Err(tr("Delivery unknown", "投递结果未知").into());
                 }
+                self.direct.view.receipt(&result);
                 self.direct.retry.remove(&key);
                 self.composer.draft.sent(Action::Write, &body);
                 self.direct.reading.follow();
                 self.notice = tr("Delivered", "已投递").into();
             }
         }
+        if let Err(error) = self.read_mail(client, op == Operation::Older).await {
+            self.invalidate_views(None);
+            if error == "local_view_expired" {
+                return self.read_mail(client, false).await;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn read_mail(&mut self, client: &AdminClient, older: bool) -> Result<()> {
         if self.direct.stream.is_none() {
             self.direct.stream = Some(client.subscribe_direct().await?);
         }
-        self.composer.disconnected = false;
-        let older = op == Operation::Older;
+        self.watch_views(client).await;
+        let status = if self.room.status.is_null() {
+            Some(client.secretary(json!({"action":"status"})).await?)
+        } else {
+            None
+        };
+        let address = &self.direct.peer["address"];
+        let contacts = client.contacts(json!({"address":address})).await?;
+        let peer = contacts["contacts"][0].clone();
+        if peer["address"] != *address {
+            return Err("contact_changed".into());
+        }
         let before = if older {
-            self.direct.before.unwrap_or(i64::MAX)
+            let Some(before) = self.direct.before else {
+                return Ok(());
+            };
+            before
         } else {
             i64::MAX
         };
         let fetch = |before| {
-            client.direct_messages(json!({"action":"list","with":self.direct.peer["address"]["identity"],"before":before,"limit":25}))
+            client.direct_messages(
+                json!({"action":"list","with":address["identity"],"before":before,"limit":25}),
+            )
         };
         let mut page = fetch(before).await?;
+        let mut span = snapshot::Cursor::from_page(&contacts)?;
+        span.advance(&page)?;
+        if span.ordered() && self.view_signals.is_none() {
+            return Err("local_view_disconnected".into());
+        }
         if !older {
             self.direct
                 .reading
                 .fill_gap(&self.direct.messages, &mut page, fetch)
                 .await?;
         }
+        match self.direct.view.page(&page, older) {
+            snapshot::Decision::Apply => (),
+            snapshot::Decision::Ignore => return Ok(()),
+            _ => return Err("local_view_expired".into()),
+        }
+        self.composer.disconnected = false;
+        if let Some(status) = status {
+            self.room.status = status;
+        }
+        self.direct.peer = peer;
         self.direct.reading.merge_page(
             &mut self.direct.messages,
             &mut self.direct.before,
@@ -332,6 +398,41 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_view_disconnect_retains_only_the_address_and_user_draft() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        let address = json!({"id":"7","identity":"original"});
+        app.direct.switch(
+            &mut app.composer.draft,
+            json!({"name":"private","address":address}),
+        );
+        app.composer.draft.editor.insert("unsent");
+        app.direct
+            .messages
+            .push(json!({"reference":{"state":"READY"}}));
+        app.direct.policy = Some(json!({"approval":true}));
+        app.direct.before = Some(21);
+        let stamp = |epoch, n| json!({"view_epoch":epoch,"snapshot_seq":n});
+        app.direct.view.advance(&stamp("old", 500)).unwrap();
+        assert!(app.view_changed(&stamp("current", 1), true).is_some());
+        assert_eq!(app.direct.peer, json!({"address":address}));
+        assert!(app.direct.policy.is_none() && app.direct.before.is_none());
+        assert!(app.direct.messages.is_empty());
+        assert!(app.direct.view.advance(&stamp("old", 600)).is_err());
+        app.direct.view.advance(&stamp("current", 2)).unwrap();
+        app.direct
+            .messages
+            .push(json!({"reference":{"state":"RUNNING"}}));
+        app.disconnect_views();
+        assert!(app.direct.messages.is_empty());
+        assert_eq!(app.composer.draft.editor.text, "unsent");
+        app.direct.view.advance(&stamp("restart", 1)).unwrap();
+        assert!(app.direct.view.advance(&stamp("current", 700)).is_err());
+    }
+
     #[test]
     fn private_composer_keeps_personal_drafts_out_of_secretary_actions_and_reused_ids() {
         let mut app = App {

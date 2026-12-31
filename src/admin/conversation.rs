@@ -6,6 +6,7 @@ use std::time::Duration;
 pub(super) async fn request(
     State(state): State<AdminState>,
     device: Option<axum::Extension<Device>>,
+    Query(view): Query<LocalView>,
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let token = device.map(|axum::Extension(Device(d))| d);
@@ -21,7 +22,7 @@ pub(super) async fn request(
             caps.retain(|v| v != "secretary.cards.v1");
         }
     }
-    Ok(Json(with_ok(reply)))
+    Ok(view.response(reply, local))
 }
 
 #[derive(Deserialize)]
