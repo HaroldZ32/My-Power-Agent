@@ -234,41 +234,6 @@ pub(crate) fn check_resume(scope: &Value, tool: &str, args: &Value) -> Result<()
     allowed.then_some(()).ok_or("resume_operation_mismatch")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{from_value, json};
-
-    #[test]
-    fn control_rejects_internal_bindings_and_missing_target_versions() {
-        let mut c = json!({"activity_ref":"a","version":1,"action_kind":"repreview","request_id":"t",
-            "draft_ref":"d","draft_revision":2,"card_ref":"q"});
-        assert!(matches!(
-            from_value::<Control>(c.clone()),
-            Ok(Control::Repreview { .. })
-        ));
-        for key in [
-            "runner",
-            "attempt",
-            "identity",
-            "resume_id",
-            "queue_seq",
-            "operation_id",
-            "parent_turn",
-        ] {
-            let mut forged = c.clone();
-            forged[key] = json!("x");
-            assert!(from_value::<Control>(forged).is_err());
-        }
-        c.as_object_mut().unwrap().remove("card_ref");
-        assert!(from_value::<Control>(c.clone()).is_err());
-        c["action_kind"] = json!("resume_draft");
-        assert!(from_value::<Control>(c.clone()).is_ok());
-        c["action_kind"] = json!("withdraw");
-        assert!(from_value::<Control>(c).is_err());
-    }
-}
-
 /// A roster approval never implies authorization to issue a root order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -326,4 +291,39 @@ pub fn appointment_decision(
             "staffing_operation":card["operation_id"],"leader_seat":leader["seat_ref"],
             "review_id":card["review_id"]})
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{from_value, json};
+
+    #[test]
+    fn control_rejects_internal_bindings_and_missing_target_versions() {
+        let mut c = json!({"activity_ref":"a","version":1,"action_kind":"repreview","request_id":"t",
+            "draft_ref":"d","draft_revision":2,"card_ref":"q"});
+        assert!(matches!(
+            from_value::<Control>(c.clone()),
+            Ok(Control::Repreview { .. })
+        ));
+        for key in [
+            "runner",
+            "attempt",
+            "identity",
+            "resume_id",
+            "queue_seq",
+            "operation_id",
+            "parent_turn",
+        ] {
+            let mut forged = c.clone();
+            forged[key] = json!("x");
+            assert!(from_value::<Control>(forged).is_err());
+        }
+        c.as_object_mut().unwrap().remove("card_ref");
+        assert!(from_value::<Control>(c.clone()).is_err());
+        c["action_kind"] = json!("resume_draft");
+        assert!(from_value::<Control>(c.clone()).is_ok());
+        c["action_kind"] = json!("withdraw");
+        assert!(from_value::<Control>(c).is_err());
+    }
 }
