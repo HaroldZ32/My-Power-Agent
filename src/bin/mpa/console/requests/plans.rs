@@ -651,23 +651,40 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
     let effect = &r["effect"];
-    if effect["secretary_direct"] == true && effect["bypassed_manager"].is_string() {
-        lines.insert(
-            0,
+    if effect["secretary_direct"] == true {
+        let route = if effect["bypassed_manager"].is_string() {
             format!(
-                "{} #{} · {} {} · {} · {} #{} · {}",
+                "{} #{} · {} {}",
                 tr("Bypass manager", "绕过总经理"),
                 label(&effect["bypassed_manager"]),
                 tr("Term", "任期"),
-                effect["manager_epoch"],
+                effect["manager_epoch"]
+            )
+        } else {
+            tr("Direct dispatch", "秘书直派").to_owned()
+        };
+        let member = if effect["assignee"].is_string() {
+            format!(
+                " · {} #{}",
+                tr("Assigned member", "指定成员"),
+                label(&effect["assignee"])
+            )
+        } else {
+            String::new()
+        };
+        let start = match effect["input"]["dispatch"].as_str() {
+            Some("execute") => tr("May start work", "获批后可开工"),
+            Some("hold") => tr("Held until release", "暂停，解除后才可开工"),
+            Some("register") => tr("Draft only", "仅草稿，不开工"),
+            _ => tr("Check dispatch mode", "请核对派发方式"),
+        };
+        lines.insert(
+            0,
+            format!(
+                "{route} · {} · {} #{}{member} · {start}",
                 label(&effect["target"]["project"]),
                 tr("Leader", "负责人"),
                 label(&effect["leader"]),
-                if effect["input"]["dispatch"] == "execute" {
-                    tr("May start work", "获批后可开工")
-                } else {
-                    tr("No start", "不开工")
-                }
             ),
         );
     }
@@ -950,6 +967,32 @@ fn v2_matter_dismiss_displays_the_local_effect_and_distinct_versions() {
     let done = receipt(&serde_json::json!({"id":"card","state":"done","revision":1,
         "matter_id":"CM-01","status":"cancelled","matter_revision":8}));
     assert!(done.contains("CM-01") && done.contains("v8"), "{done}");
+}
+
+#[test]
+fn v2_direct_review_leads_with_the_frozen_dispatch_effect() {
+    for (dispatch, summary) in [
+        ("execute", tr("May start work", "获批后可开工")),
+        ("hold", tr("Held until release", "暂停，解除后才可开工")),
+        ("register", tr("Draft only", "仅草稿，不开工")),
+    ] {
+        let mut r = serde_json::json!({"kind":"plan","original":"x".repeat(2000),
+            "effect":{"kind":"goal","action":"create","secretary_direct":true,
+            "leader":"8381","assignee":"8382","input":{"item":1,"dispatch":dispatch},
+            "target":{"project":"delta","instance":"uid-1"}}});
+        for manager in [false, true] {
+            if manager {
+                r["effect"]["bypassed_manager"] = serde_json::json!("8390");
+                r["effect"]["manager_epoch"] = serde_json::json!(31);
+            }
+            let panel = review(&r);
+            let first = panel.lines().next().unwrap();
+            assert_eq!(first.contains("#8390"), manager);
+            for detail in [summary, "#8381", "#8382", "delta"] {
+                assert!(first.contains(detail), "{first}");
+            }
+        }
+    }
 }
 
 #[test]

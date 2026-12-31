@@ -773,6 +773,10 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         // the portable action contract, or a device's dispatch authority.
         let schema = &mut goal["inputSchema"];
         if role == "personal_secretary" && protocol == "2" && !intake {
+            let timing = json!("When to dispatch this item. execute allows work under current scheduling. hold creates an order that must be released before work starts. register saves an unpublished draft. Current board settings or a note in outcome do not put the order on hold.");
+            schema["properties"]["dispatch"]["description"] = timing.clone();
+            schema["properties"]["items"]["items"]["properties"]["dispatch"]["description"] =
+                timing;
             // Only a live legacy secretary turn can propose this exception.
             for (name, def) in [
                 (
