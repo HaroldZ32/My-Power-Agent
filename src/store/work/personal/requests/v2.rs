@@ -1089,7 +1089,12 @@ pub(in crate::store::work) fn approve_tx(
     let mut allowed = vec!["action", "id", "revision", "decision", "review_id"];
     if q["assignment_ref"].is_string() {
         allowed.push("presented_format");
-        if req["presented_format"] != crate::secretary::ASSIGNMENT_REVIEW_FORMAT
+        let format = if q["effect"]["kind"] == "execution_review" {
+            crate::secretary::SUPPLEMENT_REVIEW_FORMAT
+        } else {
+            crate::secretary::ASSIGNMENT_REVIEW_FORMAT
+        };
+        if req["presented_format"] != format
             || q["effect"]["assignment_format"] != req["presented_format"]
         {
             return conflict("upgrade_client_to_review_plan");
@@ -1119,6 +1124,9 @@ pub(in crate::store::work) fn approve_tx(
     }
     current(tx, &parent)?;
     if q["assignment_ref"].is_string() {
+        if q["effect"]["kind"] == "execution_review" {
+            return assignment::supplement::approve(tx, &q, req);
+        }
         return assignments::approve(tx, &q, req);
     }
     let op = field(&q, "operation_id")?;

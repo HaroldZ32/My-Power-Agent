@@ -235,6 +235,12 @@ pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value
         "done" if details["appointments"].is_object() => None,
         _ => Some(Block::Reconcile),
     };
+    if block.is_none() {
+        let extra = supplement::approved(db, r, &details["appointments"])?;
+        if extra.is_object() {
+            details["supplement"] = extra;
+        }
+    }
     Ok((block, details))
 }
 

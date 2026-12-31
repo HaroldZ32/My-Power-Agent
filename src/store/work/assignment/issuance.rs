@@ -21,7 +21,8 @@ pub(super) fn permitted(r: &Record, personnel: &Value) -> bool {
                 && proof["assignment_ref"] == r.id
                 && proof["assignment_revision"] == r.revision
                 && proof["project_ref"] == original["project_ref"]
-                && proof["execution"]["choice"] == "execute"
+                && (proof["execution"]["choice"] == "execute"
+                    || personnel["supplement"].is_object())
                 && proof["execution"]["operation_id"] == r.operation
                 && proof["leader"]["appointment"].is_string()
                 && proof["leader"]["id"].is_string()
@@ -124,6 +125,9 @@ fn proposal(db: &Connection, r: &Record, f: &Facts, b: &Binding) -> Result<Value
         limits["appointment_consent"] = json!({"request":proof["request"],"review_id":proof["review_id"],
             "operation_id":proof["operation_id"],"draft_ref":proof["draft_ref"],"draft_revision":proof["draft_revision"],
             "receipt_digest":sha256_hex(&proof.to_string())});
+        if let Some(extra) = f.personnel.get("supplement") {
+            limits["appointment_consent"]["supplement"] = extra.clone();
+        }
         limits["reviewed"] = json!(true);
     }
     limits["dispatch_protocol"] = json!(3);

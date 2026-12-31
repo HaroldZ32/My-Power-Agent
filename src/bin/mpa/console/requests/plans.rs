@@ -560,6 +560,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         ));
     }
     match text(&e["kind"]) {
+        "execution_review" => assignment::execution_review(e, lines),
         "matter_dismiss" => {
             lines.push(format!(
                 "{} {} · v{}",
@@ -743,6 +744,21 @@ fn describe(r: &Value, actionable: bool) -> String {
                 label(&effect["target"]["project"]),
                 tr("Leader", "负责人"),
                 label(&effect["leader"]),
+            ),
+        );
+    }
+    if effect["kind"] == "execution_review" {
+        lines.insert(
+            0,
+            format!(
+                "{} · {} · {} #{} / {} · {} #{}",
+                tr("Authorize the original work", "补充原目标开工许可"),
+                label(&effect["project"]),
+                tr("Manager", "总经理"),
+                label(&effect["manager"]),
+                effect["manager_epoch"],
+                tr("Leader", "负责人"),
+                label(&effect["leader"])
             ),
         );
     }

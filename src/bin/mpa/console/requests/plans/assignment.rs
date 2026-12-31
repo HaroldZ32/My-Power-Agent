@@ -415,6 +415,25 @@ pub(super) fn receipt(v: &Value) -> String {
     result
 }
 
+pub(super) fn execution_review(e: &Value, lines: &mut Vec<String>) {
+    let previous = match text(&e["prior"]) {
+        "team_only" => tr("team only", "仅组队"),
+        "defer" => tr("defer execution", "暂缓执行"),
+        "record" => tr("record only", "仅登记"),
+        _ => tr("unavailable", "无法核实"),
+    };
+    lines.extend([
+        format!("{} · {previous}",tr("Prior choice","此前决定")),
+        tr("Keep the existing team. Allow the manager to decide on this work under its original limits. All holds remain.", "不变更现有人员。允许总经理按原范围决定是否派发此项工作。项目暂停与工单限制继续有效。").to_owned(),
+        format!("{} · {} v{} · UID {}",tr("Local assignment","本人本机交办"),label(&e["assignment_ref"]),e["assignment_revision"],label(&e["project_ref"])),
+        format!("{} {} · {} {}",tr("Operation","目标操作"),label(&e["operation_id"]),tr("Appointment","任命"),label(&e["appointment"])),
+        format!("{} {} · v{} · {}",tr("Staffing operation, draft and review","配队操作、草案与核对号"),label(&e["staffing_operation"]),e["draft_revision"],label(&e["staffing_review"])),
+        format!("{} · {}",tr("Goal","原目标"),view::visible(text(&e["goal"]))),
+        format!("{} · {}",tr("Restrictions","限制"),view::visible(&e["limits"].to_string())),
+        format!("{} · {}",tr("Project paths","项目路径上限"),view::visible(&e["inbound"].to_string())),
+    ]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
