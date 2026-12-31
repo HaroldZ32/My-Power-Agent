@@ -71,6 +71,40 @@ pub(super) fn needs_project_clarification(targets: &[Value]) -> bool {
 }
 
 impl Call<'_> {
+    // A directory lookup can return a project_ref even when a paused
+    // project is outside the dispatch roster. Treat that typed value only
+    // as the exact name/instance pair shown to this principal in this turn.
+    fn directory_target(&self, reference: &str) -> Result<Option<Value>> {
+        if !self.secretary()
+            || !matches!(self.tool, "chat_lookup" | "chat_project")
+            || self.turn["dispatch_protocol"] != 2
+        {
+            return Ok(None);
+        }
+        let shown = self
+            .db
+            .query_row(
+                "SELECT i.value->>'project' FROM chat_calls c
+            JOIN json_each(c.result,'$.items') i
+            WHERE c.turn=?1 AND c.session=?2 AND c.tool='chat_lookup' AND c.args->>'view'='projects'
+            AND c.result->>'state'='verified' AND c.result->>'$.source.view'='projects'
+            AND i.value->>'project_ref'=?3 ORDER BY c.seq DESC LIMIT 1",
+                params![self.key(), self.session(), reference],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(name) = shown else { return Ok(None) };
+        project_ref(self.db, &name, reference)?;
+        if self
+            .db
+            .prepare("SELECT 1 FROM project_instances WHERE project=?1 AND uid!=?1")?
+            .exists([reference])?
+        {
+            return conflict("ambiguous_project_reference");
+        }
+        Ok(Some(json!({"project":name,"instance":reference})))
+    }
+
     pub(super) fn targets(&self) -> Result<Vec<Value>> {
         let project = self.args["project"].as_str().unwrap_or("").trim();
         if project.is_empty() {
@@ -119,6 +153,9 @@ impl Call<'_> {
                     invalid("project_reference_required")
                 }
             };
+        }
+        if let Some(target) = self.directory_target(project)? {
+            return Ok(vec![target]);
         }
         Ok(self.db.query_row(
             "SELECT project,uid FROM project_instances WHERE project=?",
