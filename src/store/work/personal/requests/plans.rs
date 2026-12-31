@@ -3093,6 +3093,22 @@ pub(in crate::store::work) fn perform(
     check_plan_turn(tx, &turn, &r)?;
     if r["reviewed_operation"] == true {
         items::edit_sources(tx, &mut turn, &r)?;
+        // Finishing a turn drops its transient directory history. Only the
+        // disclosures on this approved card belong in this re-preview.
+        // select_for_turn still resolves the live identity and appointment,
+        // and the whole effect must equal the reviewed version below.
+        if turn["recent_references"].is_null() {
+            let effect = &r["effect"];
+            let people = effect
+                .get("reference_diff")
+                .into_iter()
+                .chain(entries(&effect["reference_diffs"]))
+                .filter(|v| v["identity"].is_string() && v["id"].is_string())
+                .collect::<Vec<_>>();
+            if !people.is_empty() {
+                turn["recent_references"] = json!({"people":people});
+            }
+        }
     }
     let call = Call {
         db: tx,
