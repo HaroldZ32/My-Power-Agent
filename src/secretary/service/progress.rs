@@ -94,7 +94,7 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
         return None;
     }
     Some(match code {
-        "invalid_assignment_intent" if tool != "assignment_withdraw" => "Use intent=staff for manager staffing or team planning, create for project creation alone, record for a private reminder, execute for requested work. Keep the user's actual intent.",
+        "invalid_assignment_intent" if tool != "assignment_withdraw" => "Use intent=staff for team planning or formation alone, create for project creation alone, record for a private reminder, execute for requested work including its staffing prerequisites. Keep the user's actual intent.",
         "invalid_assignment_constraints" if tool != "assignment_withdraw" => "constraints is an object. Preserve staffing limits and other hard requirements in constraints.restrictions as a single string. Use only declared constraint fields. Omit optional fields with no value.",
         "invalid_assignment_item" | "duplicate_assignment_item" => "Use a distinct positive integer item per independent goal. Keep the same item for the same goal across retries.",
         "invalid_assignment_batch" if tool == "assignment_create" => "Batch form takes only items at the top level, plus optional finish_handoff. Supply 1 to 16 complete items, each with item, intent and goal.",

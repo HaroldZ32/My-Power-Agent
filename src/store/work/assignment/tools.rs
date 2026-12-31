@@ -28,7 +28,7 @@ pub fn assignment_tools() -> Vec<Value> {
     limits["restrictions"] = json!({"type":"string","minLength":1,"description":"One string for hard requirements, including any staffing limits, roles, models and exclusions. Keep the user's meaning."});
     let mut delta = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
         "project_ref":reference,"new_project":{"type":"string","minLength":1,"description":"Name requested for a project that does not yet exist."},
-        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"create: only create a project. staff: ask the manager to plan staffing or form a team. record: only register privately. execute: request actual work."},
+        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"create: only create a project. staff: stop at staffing or team formation. record: only register privately. execute: request work, including any prerequisite project creation, staffing and review in this same item."},
         "goal":{"type":"string","minLength":1},"constraints":{"type":"object","additionalProperties":false,"properties":limits},
         "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
     }});
@@ -37,7 +37,7 @@ pub fn assignment_tools() -> Vec<Value> {
     item["required"] = json!(["item", "goal", "intent"]);
     let mut batch = item.clone();
     batch.as_object_mut().unwrap().remove("required");
-    batch["properties"]["items"] = json!({"type":"array","minItems":1,"maxItems":16,"items":item});
+    batch["properties"]["items"] = json!({"type":"array","description":"One item per independent outcome. Keep dependent steps of one goal together with their constraints.","minItems":1,"maxItems":16,"items":item});
     batch["properties"]["finish_handoff"] = json!({"type":"boolean","description":"Set on a final execution request for an existing team when no other response or action is due. A local registration receipt can end this turn. Results arrive separately."});
     batch["oneOf"] = json!([
         {"required":["item","goal","intent"],"not":{"required":["items"]}},
@@ -55,7 +55,7 @@ pub fn assignment_tools() -> Vec<Value> {
         .unwrap()
         .push(json!("changes"));
     vec![
-        json!({"name":"assignment_create","description":"Register each independent delegated goal with a stable positive item number per user turn. Use items for a batch. For attachments select ordered 1-based source_indices on each item. Keep the original number across retries. Registration alone never proves dispatch.","inputSchema":batch}),
+        json!({"name":"assignment_create","description":"Register each independent delegated goal with a stable positive item number per user turn. Use items for independent outcomes. A goal requiring a new team to perform work is one execute item with staffing constraints. For attachments select ordered 1-based source_indices on each item. Keep the original number across retries. Registration alone never proves dispatch.","inputSchema":batch}),
         json!({"name":"assignment_revise","description":"Revise or pause a verified assignment before issuance. Use a stable positive item number within this turn, the assignment reference and its current revision.","inputSchema":edit}),
         json!({"name":"assignment_withdraw","description":"Withdraw a verified assignment before issuance. Keep the original operation and existing project or staff.","inputSchema":cancel}),
         json!({"name":"assignment_read","description":"Read private assignments. Fetch one by assignment_ref, start a list (optionally prioritize a selected_ref or project_ref), or continue with cursor alone. An excerpt never authorizes a change.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
