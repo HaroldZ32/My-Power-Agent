@@ -395,3 +395,87 @@ fn assignment_planning_dismissal_wins_before_claim_and_releases_queue_head() {
     assert_eq!(count(&s.db, "assignment_hosts"), 0);
     no_work(&s);
 }
+
+// Keep both scheduling locks and a live planning host occupied. Poll each
+// future exactly once at the worker boundary. A wait on either lock would
+// leave the channel empty. No wall clock, fake host reply or model is used.
+#[tokio::test]
+async fn assignment_planning_busy_manager_cannot_block_intake_revision_or_stop() {
+    use crate::control_plane::{ControlPlaneHandle, EventBus, WorkerJob, WorkerOp, WorkerReply};
+    use crate::memory::service::MemoryService;
+    use crate::orchestrator::{ManagedPaths, OrchestratorState};
+    use crate::store::WorkCommand;
+    use futures_util::FutureExt;
+    use tokio::sync::mpsc;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    crate::memory::config::ensure_private_dir(&state).unwrap();
+    let paths = ManagedPaths::resolve(&state, Some(&tmp.path().join("data")));
+    let memory =
+        MemoryService::open(&state, Some(tmp.path().join("memory")), Default::default()).unwrap();
+    let (tx, mut rx) = mpsc::channel::<WorkerJob>(8);
+    let cp = ControlPlaneHandle::new(
+        state,
+        tx,
+        Default::default(),
+        Default::default(),
+        EventBus::new(32),
+        memory,
+        std::sync::Arc::new(OrchestratorState::new(paths)),
+    );
+    let (mut s, t, id) = empty(Path::new(":memory:"), true);
+    let old = claim(&mut s);
+    starts(&mut s, &old);
+    let _manager = cp.manager_lock.lock().await;
+    let _secretary = cp.secretary_lock.lock().await;
+    let mut transact = |store: &mut Store, request: Value| {
+        let future = cp.secretary_store(request);
+        tokio::pin!(future);
+        assert!(future.as_mut().now_or_never().is_none());
+        let job = rx.try_recv().unwrap();
+        let WorkerOp::Control(ControlCommand::Work(WorkCommand::Secretary { request })) = job.kind
+        else {
+            panic!("unexpected worker command")
+        };
+        let out = store.secretary(&request).unwrap();
+        assert!(job
+            .response
+            .send(WorkerReply::Control(Ok(out.value)))
+            .is_ok());
+        future.as_mut().now_or_never().unwrap().unwrap()
+    };
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":mint_random_hex(12).unwrap()})).unwrap();
+    let key = mint_random_hex(12).unwrap();
+    let mut req = message(&s.db, &key);
+    req["dispatch_protocol"] = json!(2);
+    req["text"] = json!(mint_random_hex(10).unwrap());
+    assert_eq!(transact(&mut s, req)["status"], "queued");
+    let turn = launch(&s.db, &key).unwrap();
+    let spec = json!({"project_ref":knowledge::uid(&s.db,"delta").unwrap()});
+    let extra = transact(&mut s, create(&turn, &spec, 1));
+    assert_eq!(extra["state"], "registered");
+    drain(&mut s);
+    assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
+    assert!(list(&s.db, &json!({})).unwrap()["assignment_alerts"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    let edit = invoke(
+        &turn,
+        "assignment_revise",
+        &json!({"item":2,"assignment_ref":id,"expected_revision":1,
+       "changes":{"goal":mint_random_hex(12).unwrap()}}),
+    );
+    assert_eq!(transact(&mut s, edit)["revision"], 2);
+    assert!(call(&mut s, "submit", &old).is_err());
+    let event = s
+        .execute_control(ControlCommand::AdvanceAssignment)
+        .unwrap()
+        .value;
+    assert_eq!(event["interrupt"]["host_ref"], old["ticket"]["host_ref"]);
+    assert_eq!(event["interrupt"]["attempt"], old["ticket"]["attempt"]);
+    cp.assignment_signal(&event).now_or_never().unwrap();
+    assert!(rx.try_recv().is_err());
+    assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
+    assert_eq!(count(&s.db, "assignment_hosts"), 1);
+    no_work(&s);
+}
