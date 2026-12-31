@@ -1917,6 +1917,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
                 }
                 return Ok(ControlOutcome::plain(json!({"confirm":person})));
             }
+            if r["manager_proposal"] == true {
+                seats::manager::appointments::confirm(tx, r, p)?;
+            }
         }
         let runtime = &p["runtime"];
         let mut item = runtime["binding"].clone();
@@ -1955,12 +1958,13 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         result["version"] = outcome.value["version"].clone();
         result["project"] = target["project"].clone();
         result["leader"] = target["leader"].clone();
-        register(
-            tx,
-            id,
-            "team",
-            &json!({"kind":"joined","project":target["project"],"instance":target["instance"],"added":outcome.value["added"],"version":result["version"]}),
-        )?;
+        let mut team = json!({"kind":"joined","project":target["project"],"instance":target["instance"],"added":outcome.value["added"],"version":result["version"]});
+        if r["manager_proposal"] == true {
+            let proof = seats::manager::appointments::snapshot(tx, r)?;
+            result["appointments"] = proof.clone();
+            team["appointments"] = proof;
+        }
+        register(tx, id, "team", &team)?;
         if target["group"].is_object() {
             let group = join_group(tx, target, &outcome.value["added"], id)?;
             result["group"] = target["group"]["name"].clone();

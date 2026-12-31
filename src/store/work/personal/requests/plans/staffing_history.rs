@@ -5,7 +5,7 @@ use crate::secretary::staffing_protocol::FORMAT;
 
 const RECONCILE: &str = "staffing_reconcile_required";
 
-fn verify(db: &Connection, card: &Value, parent: &Value) -> Result<()> {
+pub(super) fn verify(db: &Connection, card: &Value, parent: &Value) -> Result<()> {
     check_plan_turn(db, parent, card)?;
     let call = Call {
         db,

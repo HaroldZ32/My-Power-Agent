@@ -178,12 +178,17 @@ impl Record {
             params![self.audience, self.id, self.revision],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )?;
-        let proposal = staffing::state(db, self)?;
+        let (proposal, personnel) = staffing::state(db, self)?;
         let replies = planning::questions::replies(db, self)?;
         let dispatch = matches!(self.dispatch.as_deref(), Some("reserved" | "sent"));
         let flight = if dispatch {
             InFlight::Dispatch
-        } else if cards > 0 || proposal == Some(Block::PendingApproval) {
+        } else if cards > 0
+            || matches!(
+                proposal,
+                Some(Block::PendingApproval | Block::StaffingActive)
+            )
+        {
             InFlight::Approval
         } else if planning {
             InFlight::Planning
@@ -223,7 +228,8 @@ impl Record {
             withdrawn: self.withdrawn,
             authorized,
             paused,
-            unknown: replies.missing
+            unknown: proposal == Some(Block::Reconcile)
+                || replies.missing
                 || self.dispatch.as_deref() == Some("unknown")
                 || (self.creation.is_some()
                     && self.created.as_ref().is_none_or(|p| {
@@ -259,7 +265,8 @@ impl Record {
                     .sources
                     .iter()
                     .all(|s| s.origin_node == local && s.digest.is_some()),
-            staffing_done: false,
+            staffing_done: personnel["appointments"].is_object(),
+            personnel,
             proposal,
         })
     }

@@ -8,12 +8,14 @@ pub(super) fn catalog(db: &Connection, r: &Record, env: &Value) -> Result<Value>
     if r.ceiling["capability"] != CAPABILITY || !env["installed"].is_array() {
         return Ok(Value::Null);
     }
-    manager_seats::catalog(
+    let mut catalog = manager_seats::catalog(
         db,
         field(&r.authority["project"], "project")?,
         field(&r.authority["project"], "project_ref")?,
         env,
-    )
+    )?;
+    catalog["previous_seats"] = shown(db, r, true)?;
+    Ok(catalog)
 }
 
 fn link(db: &Connection, r: &Record, generation: i64) -> Result<Value> {
@@ -52,7 +54,13 @@ pub(super) fn propose(db: &Connection, t: &Value, r: &Record, req: &Value) -> Re
     {
         return conflict("outside_appointment");
     }
-    manager_seats::propose(db, &link, &req["args"]["seats"], &req["platform"])
+    manager_seats::propose(
+        db,
+        &link,
+        &req["args"]["seats"],
+        &req["platform"],
+        &roster(db, r, true)?,
+    )
 }
 
 pub(in crate::store::work) fn verify(
@@ -89,25 +97,88 @@ pub(in crate::store::work) fn register(db: &Connection, q: &Value) -> Result<()>
     Ok(())
 }
 
-pub(super) fn state(db: &Connection, r: &Record) -> Result<Option<Block>> {
-    let state=db.query_row("SELECT q.state FROM assignment_attempts a
+pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value)> {
+    let state=db.query_row("SELECT q.state,q.id FROM assignment_attempts a
         LEFT JOIN staffing_drafts d ON d.draft_ref=a.receipt->>'$.proposal.draft_ref'
           AND d.operation_id=a.receipt->>'$.proposal.operation_id' AND d.instance=?1
           AND d.selections->>'$.proposal.assignment_ref'=a.assignment_id AND d.selections->>'$.proposal.assignment_revision'=a.revision
+          AND NOT EXISTS(SELECT 1 FROM staffing_drafts newer WHERE newer.draft_ref=d.draft_ref AND newer.draft_revision>d.draft_revision)
         LEFT JOIN chat_requests q ON q.id=d.selections->>'card' AND q.body->>'draft_ref'=d.draft_ref AND q.body->>'draft_revision'=d.draft_revision
           AND q.turn=d.parent_turn AND q.identity=d.identity AND q.session=d.session AND q.body->>'manager_proposal'=1
           AND q.body->>'operation_id'=d.operation_id AND q.body->>'assignment_ref'=a.assignment_id AND q.body->>'assignment_revision'=a.revision
+          AND q.body->>'$.effect.proposal.manager'=a.manager AND q.body->>'$.effect.proposal.manager_epoch'=a.manager_epoch
+          AND q.body->>'$.effect.proposal.proposal_revision'=a.generation
         WHERE a.assignment_id=?2 AND a.revision=?3 AND a.purpose='manager_plan' AND a.receipt->>'accepted'=1
           AND json_type(a.receipt,'$.proposal')='object' ORDER BY a.generation DESC,d.draft_revision DESC LIMIT 1",
-        params![r.uid,r.id,r.revision],|row|row.get::<_,Option<String>>(0)).optional()?;
-    Ok(match state {
-        None => None,
-        Some(Some(s)) => Some(match s.as_str() {
-            "item_pending" | "item_deferred" | "executing" => Block::PendingApproval,
-            "denied" | "cancelled" | "expired" | "obsolete" | "revoked" => Block::StaffingStopped,
-            "done" => Block::IncompleteStaffing,
-            _ => Block::Reconcile,
+        params![r.uid,r.id,r.revision],|row|Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Option<String>>(1)?))).optional()?;
+    let Some((state, card)) = state else {
+        return Ok((None, Value::Null));
+    };
+    let (Some(state), Some(card)) = (state, card) else {
+        return Ok((Some(Block::Reconcile), Value::Null));
+    };
+    let mut details = Value::Null;
+    let has_steps = db
+        .prepare("SELECT 1 FROM chat_plan_steps WHERE request=?")?
+        .exists([&card])?;
+    if has_steps || matches!(state.as_str(), "executing" | "done") {
+        details = match manager_seats::appointments::inspect(db, &card) {
+            Ok(receipt) => receipt,
+            Err(e @ Error::Storage(_)) => return Err(e),
+            Err(_) => return Ok((Some(Block::Reconcile), Value::Null)),
+        };
+    }
+    let block = match state.as_str() {
+        "item_pending" | "item_deferred" if !has_steps => Some(Block::PendingApproval),
+        "executing" => Some(Block::StaffingActive),
+        "denied" | "cancelled" | "expired" | "obsolete" | "revoked" => Some(if has_steps {
+            Block::IncompleteStaffing
+        } else {
+            Block::StaffingStopped
         }),
-        Some(None) => Some(Block::Reconcile),
-    })
+        "done" if details["appointments"].is_object() => None,
+        _ => Some(Block::Reconcile),
+    };
+    Ok((block, details))
+}
+
+// A revision can name a person that existed only on a superseded draft.
+// This lookup is read-only: no permissions, pins or approvals cross versions.
+fn roster(db: &Connection, r: &Record, previous: bool) -> Result<Vec<Value>> {
+    if r.ceiling["capability"] != CAPABILITY || r.revision <= i64::from(previous) {
+        return Ok(vec![]);
+    }
+    let revision = r.revision - i64::from(previous);
+    let id=db.query_row("SELECT q.id FROM assignment_attempts a
+        JOIN staffing_drafts d ON d.operation_id=a.receipt->>'$.proposal.operation_id'
+          AND d.draft_ref=a.receipt->>'$.proposal.draft_ref' AND d.instance=?3 AND d.identity=?4 AND d.session=?5
+        JOIN chat_requests q ON q.id=d.selections->>'card' AND q.body->>'draft_ref'=d.draft_ref
+          AND q.body->>'draft_revision'=d.draft_revision AND q.body->>'operation_id'=d.operation_id
+          AND q.turn=d.parent_turn AND q.identity=d.identity AND q.session=d.session
+        WHERE a.assignment_id=?1 AND a.revision=?2 AND a.purpose='manager_plan' AND a.sent_ms IS NOT NULL
+          AND a.receipt->>'accepted'=1 AND a.manager=?6 AND a.manager_epoch=?7
+          AND q.body->>'manager_proposal'=1 AND q.body->>'assignment_ref'=a.assignment_id
+          AND q.body->>'assignment_revision'=a.revision AND q.body->>'$.effect.proposal.proposal_revision'=a.generation
+          AND q.body->>'$.effect.proposal.manager'=a.manager AND q.body->>'$.effect.proposal.manager_epoch'=a.manager_epoch
+          AND NOT EXISTS(SELECT 1 FROM staffing_drafts newer WHERE newer.draft_ref=d.draft_ref AND newer.draft_revision>d.draft_revision)
+          AND q.decision IS NULL AND q.expires_ms>?8 AND d.phase='needs_review'
+          AND ((?9 AND q.state='revoked' AND a.revoked_ms IS NOT NULL) OR
+              (NOT ?9 AND q.state IN ('item_pending','item_deferred') AND a.revoked_ms IS NULL))
+          AND NOT EXISTS(SELECT 1 FROM chat_plan_steps s JOIN chat_requests p ON p.id=s.request
+              WHERE p.body->>'operation_id'=d.operation_id)
+        ORDER BY a.generation DESC,d.draft_revision DESC LIMIT 1",
+        params![r.id,revision,r.uid,r.audience,r.authority["session"].as_str(),r.ceiling["office"]["agent"].as_str(),
+            r.ceiling["office"]["epoch"].as_i64(),now_ms(),previous],|row|row.get::<_,String>(0)).optional()?;
+    match id {
+        Some(id) => manager_seats::roster(db, &id),
+        None => Ok(vec![]),
+    }
+}
+
+pub(super) fn shown(db: &Connection, r: &Record, previous: bool) -> Result<Value> {
+    let seats=roster(db,r,previous)?.into_iter().map(|p|json!({
+        "seat_ref":p["seat_ref"],"source":if p["create"]==true{"hire"}else{"transfer"},
+        "name":p["name"],"role":p["role"],"title":p["position"],"profile_id":p["runtime"]["binding"]["profile_id"],
+        "revision":p["runtime"]["binding"]["revision"]})).collect::<Vec<_>>();
+    Ok(json!(seats))
 }

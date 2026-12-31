@@ -110,7 +110,7 @@ pub(in crate::store::work::assignment) fn project(
         return Ok(());
     };
     if receipt["questions"].is_array() && (f.question || f.question_closed)
-        || receipt["proposal"].is_object() && f.proposal.is_some()
+        || receipt["proposal"].is_object() && (f.proposal.is_some() || f.staffing_done)
     {
         entry["assigned_to"] = receipt["manager"].clone();
         entry["handoff"] = receipt;

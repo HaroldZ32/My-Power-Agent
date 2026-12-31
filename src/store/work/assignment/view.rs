@@ -102,6 +102,25 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         issuance::project(db, r, &f, &mut entry)?;
     }
     if detail {
+        if f.authorized
+            && !f.withdrawn
+            && !f.manager_changed
+            && !r.directory_only()
+            && f.project == Binding::Bound
+            && f.proposal == Some(Block::PendingApproval)
+        {
+            entry["proposal_seats"] = staffing::shown(db, r, false)?;
+        }
+        if f.authorized && f.personnel.is_object() {
+            let mut staffing = f.personnel;
+            if let Some(proof) = staffing.get_mut("appointments") {
+                let roles = proof["seats"].as_array().into_iter().flatten()
+                    .map(|s|json!({"id":s["id"],"seat_ref":s["seat_ref"],"role":s["role"],"profile":s["profile"]}))
+                    .collect::<Vec<_>>();
+                *proof = json!({"leader":proof["leader"]["id"],"seats":roles});
+            }
+            entry["staffing"] = staffing;
+        }
         entry["goal"] = json!(r.goal);
         entry["constraints"] = r.constraints.clone();
         entry["sources"] = json!(r.sources);
@@ -273,7 +292,7 @@ pub(in crate::store::work) fn handoffs(
                 }
                 if summary["handoff"]["accepted"] == true {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
-                        "revision":current.revision,"manager":summary["assigned_to"],"gap":summary["blocked"]}));
+                        "revision":current.revision,"manager":summary["assigned_to"],"gap":if summary["intent"]=="staff" && summary["state"]=="complete" {json!("staffing_complete")}else{summary["blocked"].clone()}}));
                 }
             }
         }

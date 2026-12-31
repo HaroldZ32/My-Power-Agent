@@ -215,3 +215,5 @@ fn assignment_proposal_rechecks_office_and_issued_scope_before_each_effect() {
     assert_eq!(count(&s.db, "chat_plan_steps"), 0);
     no_work(&s);
 }
+
+mod receipts;

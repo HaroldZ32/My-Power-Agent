@@ -69,6 +69,7 @@ pub(super) struct Facts {
     pub sources_ready: bool,
     pub board_required: bool,
     pub staffing_done: bool,
+    pub personnel: serde_json::Value,
     pub proposal: Option<Block>,
 }
 
@@ -100,6 +101,7 @@ pub(super) enum Block {
     LeaderChanged,
     IncompleteStaffing,
     StaffingStopped,
+    StaffingActive,
     ReviewRequired,
     SourceUnavailable,
     BoardApprovalRequired,
@@ -160,6 +162,7 @@ pub(super) fn decide(f: &Facts) -> Step {
     }
     match f.flight {
         InFlight::Planning => return Wait(Planning),
+        InFlight::Approval if f.proposal == Some(StaffingActive) => return Wait(StaffingActive),
         InFlight::Approval => return Wait(PendingApproval),
         InFlight::Dispatch => return Wait(DispatchReserved),
         InFlight::None => {}
