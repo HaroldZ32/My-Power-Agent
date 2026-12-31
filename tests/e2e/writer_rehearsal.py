@@ -258,7 +258,7 @@ def inventory(report, boards, orders, limited):
     return data
 
 
-def rehearse(version, old, candidate, experiment, fresh):
+def rehearse(version, old, candidate, experiment, fresh, target):
     old_binary = old / "agent-channel"
     binary = candidate / "agent-channel"
     with tempfile.TemporaryDirectory(prefix="v25-") as tmp:
@@ -282,7 +282,7 @@ def rehearse(version, old, candidate, experiment, fresh):
         if version == 57:
             interrupt_57(lab, binary, boards)
         updated = lab.storage(binary, "storage-migrate")
-        assert writer(lab.mailbox) == 60
+        assert writer(lab.mailbox) == target
         inventory(updated, boards, orders, grant)
         verify_records(lab.mailbox, boards)
         same_schema(lab.mailbox, fresh)
@@ -305,7 +305,8 @@ def rehearse(version, old, candidate, experiment, fresh):
             sub = lab.api("secretary", action="subscriptions", project="a")["subscriptions"]
             assert any(s["kind"] == "blocked" and s["enabled"] for s in sub)
             made = lab.write(action="create", outcome=nonce(), scope=nonce(), acceptance=nonce(), hold=True)
-            view = lab.board()["orders"]
+            updated_boards = {**boards, "a": lab.board()}
+            view = updated_boards["a"]["orders"]
             assert len(view) == len(orders) + 1 and view[-1]["id"] == made["id"]
             assert all(not row.get("run") for row in view)
             assert lab.doctor(candidate, "--pause")["maintenance"]["phase"] == "paused"
@@ -322,18 +323,21 @@ def rehearse(version, old, candidate, experiment, fresh):
                 assert db.execute("SELECT goal,json_extract(body, '$.remaining') FROM goal_grants").fetchall() == [
                     (orders["limited"], 3)
                 ]
+        current = restore(lab, candidate, current_copy, sha, lab.home / "current", target, updated_boards)
+        same_schema(current, fresh)
         restore(lab, old, bundle, checksum, lab.home / "rollback", version, boards)
-        path = restore(lab, candidate, bundle, checksum, lab.home / "forward", 60, boards)
+        path = restore(lab, candidate, bundle, checksum, lab.home / "forward", target, boards)
         same_schema(path, fresh)
         print(json.dumps(dict(writer=version, orders=sum(len(v["orders"]) for v in boards.values()),
-                              projects=len(boards), legacy_grant=bool(grant), upgrade=60,
-                              historical_runs=0, interrupted=(version == 57), rollback=version, isolated_restore=60)), flush=True)
+                              projects=len(boards), legacy_grant=bool(grant), upgrade=target,
+                              historical_runs=0, interrupted=(version == 57), rollback=version, isolated_restore=target, restored_current_orders=1 + sum(len(v["orders"]) for v in boards.values()))), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--writer", nargs=2, action="append", metavar=("VERSION", "BIN_DIR"), required=True)
-    parser.add_argument("--candidate", type=Path, required=True, help="Writer 60 binary directory")
+    parser.add_argument("--candidate", type=Path, required=True, help="Candidate binary directory")
+    parser.add_argument("--candidate-writer", type=int, choices=(59, 60, 61), default=61)
     parser.add_argument("--experimental", type=Path, required=True, help="Writer 58 agent-channel binary")
     args = parser.parse_args()
     if not __debug__:
@@ -341,9 +345,10 @@ def main():
     candidate, experiment = args.candidate.resolve(strict=True), args.experimental.resolve(strict=True)
     if not experiment.is_file() or not os.access(experiment, os.X_OK):
         parser.error("experimental must be an executable file")
+    target = args.candidate_writer
     old = {int(version): Path(path).resolve(strict=True) for version, path in args.writer}
-    if len(old) != len(args.writer) or not set(old) <= {54, 55, 56, 57}:
-        parser.error("supply each old writer version from 54 through 57 at most once")
+    if len(old) != len(args.writer) or not set(old) <= set(range(54, target)) - {58}:
+        parser.error("supply each earlier released writer from 54 onward once at most, excluding experimental 58")
     for bins in [candidate, *old.values()]:
         for name in ("mpa", "agent-channel"):
             if not os.access(bins / name, os.X_OK):
@@ -353,7 +358,7 @@ def main():
         lab = Rehearsal(Path(tmp))
         with lab.daemon(candidate / "agent-channel"):
             lab.api("secretary", action="status")
-        assert writer(lab.mailbox) == 60
+        assert writer(lab.mailbox) == target
         fresh = schema(lab.mailbox)
     with tempfile.TemporaryDirectory(prefix="v25-") as tmp:
         lab = Rehearsal(Path(tmp))
@@ -361,9 +366,9 @@ def main():
             lab.api("secretary", action="status")
         assert writer(lab.mailbox) == 58
         refused(lab, candidate / "agent-channel")
-        print('{"writer":58,"rejected_by":60}', flush=True)
+        print(json.dumps(dict(writer=58, rejected_by=target)), flush=True)
     for version, bins in sorted(old.items()):
-        rehearse(version, bins, candidate, experiment, fresh)
+        rehearse(version, bins, candidate, experiment, fresh, target)
 
 
 if __name__ == "__main__":
