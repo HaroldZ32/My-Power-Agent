@@ -141,3 +141,67 @@ async fn personal_version_approval_rechecks_the_grant_after_preflight() {
     assert_eq!(after["project_version"], before["project_version"]);
     assert_eq!(after["orders"][0]["state"], "SUBMITTED");
 }
+
+#[test]
+fn report_matches_the_verified_candidate_to_the_run_output() {
+    let (p, board, _) = pending();
+    let mut store = Store::open(
+        &p.ws.state_dir().join("mailbox.sqlite3"),
+        256,
+        Default::default(),
+    )
+    .unwrap();
+    secretary(&mut store, json!({"action":"tick","reports":true}));
+    let order = &board["orders"][0];
+    let submission = |store: &mut Store| {
+        let page = secretary(store, json!({"action":"personal.list"}));
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| {
+                t["order_receipt"]["order_id"] == order["id"]
+                    && t["order_receipt"]["kind"] == "root_submitted"
+            })
+            .expect("current submission")["order_receipt"]["submission"]
+            .clone()
+    };
+    let first = submission(&mut store);
+    assert_eq!(first["snapshot"], order["snapshot_id"]);
+    let proof = &order["integration"]["verification"];
+    assert_ne!(proof["snapshot_id"], first["snapshot"]);
+    assert_eq!(
+        first["verified_candidate"],
+        json!({"snapshot":proof["snapshot_id"],
+        "root":proof["root"],"same_tree_as_output":true})
+    );
+
+    // Missing or inconsistent evidence must not suppress the underlying report.
+    let db = p.db();
+    let run = order["delivery_run"].as_str().unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE snapshot_runs SET seal=json_set(seal,'$.root',?1) WHERE run=?2",
+            rusqlite::params![mint_random_hex(32).unwrap(), run]
+        )
+        .unwrap(),
+        1
+    );
+    let stale = submission(&mut store);
+    assert_eq!(stale["snapshot"], first["snapshot"]);
+    assert!(stale.get("verified_candidate").is_none());
+    assert_eq!(
+        db.execute("UPDATE snapshot_runs SET seal=NULL WHERE run=?", [run])
+            .unwrap(),
+        1
+    );
+    let missing = submission(&mut store);
+    assert_eq!(missing["snapshot"], first["snapshot"]);
+    assert!(missing.get("verified_candidate").is_none());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshot_versions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

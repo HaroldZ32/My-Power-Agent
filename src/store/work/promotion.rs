@@ -205,12 +205,53 @@ pub(super) fn side(db: &Connection, uid: &str, plan: &Value) -> Result<Value> {
     )
 }
 
-fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value) -> Result<Value> {
-    let o = &b.orders[b.index(field(r, "id")?)?];
+// A frozen output records the Leader's run. The version selected for
+// promotion is the integration the verifier mounted. These have distinct
+// identities even when the output is an exact, read-only copy.
+pub(super) fn snapshot_link(
+    db: &Connection,
+    uid: &str,
+    p: &ProjectRecord,
+    b: &Board,
+    o: &Order,
+) -> Result<Option<Value>> {
+    let (Some(g), Some(output), Some(run)) = (&o.integration, &o.snapshot_id, &o.delivery_run)
+    else {
+        return Ok(None);
+    };
+    if g["state"] != "ready" || !g["verification"].is_object() {
+        return Ok(None);
+    }
+    let checked = || -> Result<Value> {
+        let proof = verified_delivery(db, uid, p, b, o)?;
+        let frozen = snapshots::record(db, uid, output)?;
+        let candidate = field(&proof, "snapshot_id")?;
+        if frozen.source.run.as_ref() != Some(run)
+            || frozen.parents != [candidate]
+            || proof["root"] != frozen.root
+        {
+            return conflict("integration_delivery_mismatch");
+        }
+        Ok(json!({"snapshot":candidate,"same_tree_as_output":true,"root":frozen.root}))
+    };
+    match checked() {
+        Ok(link) => Ok(Some(link)),
+        Err(e @ Error::Storage(_)) => Err(e),
+        // Unavailable, stale or unproved data must never turn into a match.
+        Err(_) => Ok(None),
+    }
+}
+
+fn verified_delivery(
+    db: &Connection,
+    uid: &str,
+    p: &ProjectRecord,
+    b: &Board,
+    o: &Order,
+) -> Result<Value> {
     if o.parent.is_some()
         || !b.leader(&o.owner)
         || o.state != "SUBMITTED"
-        || o.version != r["order_version"]
         || o.run.is_some()
         || !b.blockers(o, p).is_empty()
         || b.orders.iter().any(|c| {
@@ -231,14 +272,7 @@ fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value)
         .ok_or_else(|| Error::Conflict("missing_goal_run".into()))?;
     let delivery = runs::inspect(db, uid, run)?;
     let proof = verify(db, uid, b, o, &delivery, None)?;
-    if g["kind"] != "goal"
-        || g["submission_version"] != o.version
-        || g["id"] != field(r, "integration_id")?
-        || g["snapshot_id"] != field(r, "snapshot_id")?
-        || g["revision"] != r["revision"]
-        || g["verification"] != proof
-        || field(r, "verification_run")? != proof["run"]
-    {
+    if g["kind"] != "goal" || g["submission_version"] != o.version || g["verification"] != proof {
         return conflict("stale_integration_proof");
     }
     let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM work_runs
@@ -253,9 +287,29 @@ fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value)
     {
         return conflict("integration_delivery_mismatch");
     }
+    Ok(proof)
+}
+
+fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value) -> Result<Value> {
+    let o = &b.orders[b.index(field(r, "id")?)?];
+    if o.version != r["order_version"] {
+        return conflict("stale_goal_approval");
+    }
+    let proof = verified_delivery(db, uid, p, b, o)?;
+    let g = o
+        .integration
+        .as_ref()
+        .ok_or_else(|| Error::Conflict("requires_integration".into()))?;
+    if g["id"] != field(r, "integration_id")?
+        || g["snapshot_id"] != field(r, "snapshot_id")?
+        || g["revision"] != r["revision"]
+        || field(r, "verification_run")? != proof["run"]
+    {
+        return conflict("stale_integration_proof");
+    }
     Ok(
         json!({"order_id":o.id,"order_version":o.version,"outcome":o.outcome,"acceptance":o.acceptance,
-        "leader":o.owner,"delivery_run":run,"evidence":o.result,"integration_id":g["id"],"verification":proof}),
+        "leader":o.owner,"delivery_run":o.delivery_run,"evidence":o.result,"integration_id":g["id"],"verification":proof}),
     )
 }
 

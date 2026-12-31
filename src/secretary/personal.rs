@@ -532,7 +532,7 @@ impl ControlPlaneHandle {
             // Keep result summaries isolated from previous instructions,
             // chat history, private memory, business tools and native prompts.
             let instruction=match report["kind"].as_str() {
-                Some("root_submitted") => "Summarize the verified submission, evidence and unresolved risks. Human acceptance is pending.",
+                Some("root_submitted") => "Summarize the verified submission, evidence and unresolved risks. Human acceptance is pending. For snapshots, submission.snapshot records the run output. If submission.verified_candidate is present, identify its snapshot as the verified candidate for local approval and explain the recorded content match. Never infer a match from the evidence text.",
                 Some("root_question") => "Explain the unresolved question and its verified choices. Ask for the user's decision without deciding.",
                 Some("root_scope") => "Explain the requested scope change. Ask the user to review the affected paths in the permission request before deciding.",
                 Some("root_reconcile") => "An earlier run has an unknown outcome. Ask the user to check the original receipt. Never assume failure or repeat the request.",

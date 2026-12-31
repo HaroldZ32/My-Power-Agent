@@ -328,6 +328,9 @@ impl Event {
                     target.result.as_deref().unwrap_or_default()
                 ));
                 report["submission"] = json!({"run":target.delivery_run,"commit":target.commit,"snapshot":target.snapshot_id});
+                if let Some(link) = promotion::snapshot_link(db, &self.uid, &p, &board, target)? {
+                    report["submission"]["verified_candidate"] = link;
+                }
             }
             QUESTION => {
                 let q = target.reportable_question().unwrap_or_default();
