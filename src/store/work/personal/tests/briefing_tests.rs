@@ -51,14 +51,14 @@ fn approved_tracking_read_expires_when_only_the_reminder_changes() {
     )
     .unwrap();
     let turn = receipt(&s.db, key).unwrap();
-    requests::check_continuation(&s.db, &turn).unwrap();
+    requests::check_continuation(&s.db, &turn, TurnUse::Live).unwrap();
     s.secretary(
         &json!({"action":"cancel","project":"delta","request_id":"cancel-tracking",
         "matter_id":tracked["matter_id"],"revision":1}),
     )
     .unwrap();
     assert_eq!(
-        requests::check_continuation(&s.db, &turn)
+        requests::check_continuation(&s.db, &turn, TurnUse::Live)
             .unwrap_err()
             .code(),
         "project_facts_changed"

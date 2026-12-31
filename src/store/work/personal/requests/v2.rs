@@ -826,10 +826,16 @@ fn close_handoff(
 ) -> Result<()> {
     // Commit the local receipt in the same transaction as the handoff. A late
     // host exit, callback or restart must never replace it with an interruption.
-    let done = finish(
+    let purpose = if call.tool == "chat_goal" && call.turn["dispatch_role"] == "leader" {
+        TurnUse::LeaderReceipt
+    } else {
+        TurnUse::Live
+    };
+    let done = finish_for(
         tx,
         &json!({"action":"personal.finish","request_id":call.key(),
         "attempt":call.turn["starts"],"answer":answer}),
+        purpose,
     )?;
     if done["status"] != "done" {
         return conflict("personal_turn_inactive");

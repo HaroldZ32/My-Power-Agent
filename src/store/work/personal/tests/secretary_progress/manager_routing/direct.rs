@@ -903,3 +903,53 @@ fn bound_leader_batch_tracks_the_last_issued_board_term() {
         assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
     }
 }
+
+#[test]
+fn bound_leader_dispatch_after_authorized_lookup() {
+    for (permission, dispatch) in [
+        ("once", "execute"),
+        ("session", "execute"),
+        ("once", "hold"),
+        ("session", "hold"),
+    ] {
+        let mut s = officer(2);
+        let key = "leader-lookup-handoff";
+        let t = open_direct(&mut s, key, "leader", Some("delta"));
+        let read = invoke(
+            &mut s,
+            &t,
+            "chat_lookup",
+            json!({"view":"team_members","project":"delta"}),
+        )
+        .unwrap();
+        assert_eq!(read["state"], "waiting");
+        end_chat(&s.db, key);
+        requests::decide(
+            &s.db,
+            &json!({"id":read["request"],"revision":read["revision"],"decision":permission}),
+        )
+        .unwrap();
+        let live = launch(&s.db, key).unwrap();
+        let mut req = json!({"action":"personal.tool","request_id":key,"attempt":t["starts"],"actor":t["to"]["id"],
+            "tool":"chat_goal","args":{"action":"create","outcome":mint_random_hex(16).unwrap(),
+            "dispatch":dispatch,"work_kind":"read_only"},"monitor":true,"finish_handoff":true});
+        assert_eq!(
+            s.secretary(&req).unwrap_err().code(),
+            "personal_turn_inactive"
+        );
+        assert!(board(&s.db).orders.is_empty());
+        req["attempt"] = live["starts"].clone();
+        let result = s.secretary(&req).unwrap().value;
+        assert_eq!(result["handoff_finished"], true, "{result}");
+        let saved = receipt(&s.db, key).unwrap();
+        assert_eq!(saved["status"], "done");
+        assert_eq!(saved["continuation"], live["continuation"]);
+        assert_eq!(
+            current(&s.db, &saved).unwrap_err().code(),
+            "project_facts_changed"
+        );
+        assert_eq!(board(&s.db).orders.len(), 1);
+        assert!(s.secretary(&req).is_err());
+        assert_eq!(board(&s.db).orders.len(), 1);
+    }
+}

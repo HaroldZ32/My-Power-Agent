@@ -2270,7 +2270,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
 
 /// A decision can wait behind an active project run. Validate it again at
 /// launch and before giving an initialized host the reserved prompt.
-pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
+pub(super) fn check_continuation(db: &Connection, turn: &Value, purpose: TurnUse) -> Result<()> {
     let Some(id) = turn["decision_id"].as_str() else {
         return Ok(());
     };
@@ -2381,7 +2381,17 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         if let Some(name) = r["resource"]["project"].as_str() {
             let project = Store::query_project(db, name)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-            if turn["continuation"]["version"] != Board::load(db, &project)?.version {
+            // Only a server-generated receipt may close over the leader's
+            // own write. tool_tx checked the original read in this transaction,
+            // and turn_peer just checked the exact successor term (including
+            // the board version). Never refresh the read or reuse it for a call.
+            let own_receipt = matches!(purpose, TurnUse::LeaderReceipt)
+                && turn["dispatch_role"] == "leader"
+                && turn["issued_term"].is_string()
+                && turn["to"]["project"] == name
+                && turn["to"]["instance"] == r["resource"]["instance"];
+            if !own_receipt && turn["continuation"]["version"] != Board::load(db, &project)?.version
+            {
                 return conflict("project_facts_changed");
             }
         }

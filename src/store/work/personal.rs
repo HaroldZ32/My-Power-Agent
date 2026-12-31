@@ -556,13 +556,23 @@ fn turn_peer(db: &Connection, turn: &Value) -> Result<address::Contact> {
     peer(db, turn)
 }
 
+#[derive(Clone, Copy)]
+enum TurnUse {
+    Live,
+    LeaderReceipt,
+}
+
 fn current(db: &Connection, turn: &Value) -> Result<()> {
+    check_current(db, turn, TurnUse::Live)
+}
+
+fn check_current(db: &Connection, turn: &Value, purpose: TurnUse) -> Result<()> {
     let contact = turn_peer(db, turn)?;
     requests::check_session(db, turn)?;
     if turn["result_event"].is_number() {
         reports::validate(db, turn)?;
     }
-    requests::check_continuation(db, turn)?;
+    requests::check_continuation(db, turn, purpose)?;
     requests::items::staffing::current_project(db, turn)?;
     let office = director::appointment(db)?;
     if (office["agent"] == contact.address.id) != (turn["manager"] == true)
@@ -1118,6 +1128,10 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
 }
 
 fn finish(db: &Connection, req: &Value) -> Result<Value> {
+    finish_for(db, req, TurnUse::Live)
+}
+
+fn finish_for(db: &Connection, req: &Value, purpose: TurnUse) -> Result<Value> {
     let key = field(req, "request_id")?;
     let turn = receipt(db, key)?;
     if turn["runner"] == "platform"
@@ -1192,7 +1206,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     {
         reason = turn["loop_stop_reason"].clone();
     } else if reason.is_null() {
-        if let Err(e) = current(db, &turn) {
+        if let Err(e) = check_current(db, &turn, purpose) {
             reason = json!(e.code());
         } else if req["answer"].as_str().is_none_or(|s| s.trim().is_empty()) {
             reason = json!("empty_service_reply");
