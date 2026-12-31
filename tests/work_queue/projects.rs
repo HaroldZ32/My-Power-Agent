@@ -1501,3 +1501,72 @@ fn delivery_rejects_unapproved_baselines_and_legacy_work() {
         assert_eq!(deny(&mut s, project, r.clone()), reason);
     }
 }
+
+#[test]
+fn git_verifier_sees_the_bound_source_baseline_without_a_sibling_review() {
+    let (f, mut s) = queued_git_verification();
+    let job = next(&mut s, "3");
+    let proof = &job["order"]["git_check"];
+    let db = f.db();
+    let base = "b".repeat(40);
+    let record = |run: &Value, sha: &Value| {
+        assert_eq!(
+            db.execute(
+                "UPDATE run_environments SET host=json_object('workspace_commit',?) WHERE run=?",
+                params![sha.as_str(), run.as_str()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    record(&job["run"], &proof["commit"]);
+    record(&proof["run"], &json!(base));
+    let inspect = |s: &mut Store, order: Option<String>, opened: Option<Value>| {
+        s.execute_control(ControlCommand::Work(W::InspectCandidate {
+            run: job["run"].as_str().unwrap().into(),
+            actor: "3".into(),
+            order,
+            opened,
+        }))
+        .map(|r| r.value)
+    };
+    let view = inspect(&mut s, None, None).unwrap();
+    assert_eq!(view["order"], job["order_id"]);
+    assert_eq!(view["candidate"], proof["commit"]);
+    assert_eq!(view["baseline"], base);
+    assert_eq!(inspect(&mut s, None, Some(view.clone())).unwrap(), view);
+    for key in ["review_ref", "observed_ms", "delivery", "evidence"] {
+        assert!(view.get(key).is_none(), "{key}");
+    }
+    assert_eq!(
+        inspect(&mut s, Some(proof["target"].as_str().unwrap().into()), None)
+            .unwrap_err()
+            .code(),
+        "candidate_not_in_run"
+    );
+    record(&proof["run"], &Value::Null);
+    assert_eq!(
+        inspect(&mut s, None, None).unwrap_err().code(),
+        "missing_delivery_proof"
+    );
+    record(&proof["run"], &json!("c".repeat(40)));
+    assert_eq!(
+        inspect(&mut s, None, Some(view)).unwrap_err().code(),
+        "stale_child_review"
+    );
+    record(&job["run"], &json!("d".repeat(40)));
+    assert_eq!(
+        inspect(&mut s, None, None).unwrap_err().code(),
+        "invalid_verification_source"
+    );
+    record(&job["run"], &proof["commit"]);
+    db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.orders[1].version',99) WHERE project='a'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        inspect(&mut s, None, None).unwrap_err().code(),
+        "invalid_verification_source"
+    );
+}

@@ -40,6 +40,65 @@ pub(super) fn validate(
     Ok(())
 }
 
+fn delivery_baseline(
+    db: &Connection,
+    project: &str,
+    child: &Order,
+    snapshot: bool,
+) -> Result<Option<String>> {
+    let source = child
+        .delivery_run
+        .as_ref()
+        .ok_or_else(|| Error::Conflict("missing_delivery_proof".into()))?;
+    db.query_row(
+        "SELECT CASE WHEN s.uid IS NOT NULL THEN s.claim->>'base' ELSE e.host->>'workspace_commit' END
+         FROM work_runs w JOIN run_environments e ON e.run=w.id
+         JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+         JOIN person_profiles x ON x.agent=w.owner AND x.identity=e.claim->>'owner_identity'
+         LEFT JOIN snapshot_runs s ON s.run=w.id AND s.uid=i.uid
+         WHERE w.id=? AND w.project=? AND w.order_id=? AND w.owner=? AND w.ended_ms IS NOT NULL
+         AND w.result->>'action'='submit' AND ((? AND s.output=? AND s.phase IN ('finished','cleaned'))
+         OR (NOT ? AND w.result->>'commit' IS ?))",
+        params![source,project,child.id,child.owner,snapshot,child.snapshot_id,snapshot,child.commit],
+        |r| r.get(0)
+    ).optional()?.ok_or_else(|| Error::Conflict("missing_delivery_proof".into()))
+}
+
+// A verifier gets a clean copy of the pinned commit. Its own starting
+// commit is therefore the candidate, not the base of the authored change.
+// Only the bound source run supplies the latter. Never grant general
+// sibling inspection, the author's evidence or a Leader review receipt.
+fn verification_base(
+    db: &Connection,
+    project: &str,
+    b: &Board,
+    current: &Order,
+    proof: &Value,
+    head: Option<&str>,
+) -> Result<String> {
+    let spec = json!({"verify_order":proof["target"],"verify_run":proof["run"]});
+    let expected = b
+        .git_check(
+            &spec,
+            &current.owner,
+            current.parent.as_deref(),
+            &current.write_paths,
+        )?
+        .ok_or_else(|| Error::Conflict("invalid_verification_source".into()))?;
+    if head != Some(field(&expected, "commit")?)
+        || expected
+            .as_object()
+            .unwrap()
+            .iter()
+            .any(|(k, v)| proof[k] != *v)
+    {
+        return conflict("invalid_verification_source");
+    }
+    let source = &b.orders[b.index(field(&expected, "target")?)?];
+    delivery_baseline(db, project, source, false)?
+        .ok_or_else(|| Error::Conflict("missing_delivery_proof".into()))
+}
+
 pub(super) fn inspect(
     db: &mut Connection,
     run: &str,
@@ -87,6 +146,15 @@ pub(super) fn inspect(
             };
             view["baseline"] = if snapshot {
                 claim["baseline"].clone()
+            } else if let Some(proof) = &current.git_check {
+                json!(verification_base(
+                    &tx,
+                    &project,
+                    &b,
+                    current,
+                    proof,
+                    head.as_deref()
+                )?)
             } else {
                 json!(head)
             };
@@ -106,22 +174,7 @@ pub(super) fn inspect(
                         && c.owner_verified
                 })
                 .ok_or_else(|| Error::Request("candidate_not_in_run".into()))?;
-            let source = child
-                .delivery_run
-                .as_ref()
-                .ok_or_else(|| Error::Conflict("missing_delivery_proof".into()))?;
-            let baseline: Option<String> = tx.query_row(
-                "SELECT CASE WHEN s.uid IS NOT NULL THEN s.claim->>'base' ELSE e.host->>'workspace_commit' END
-                 FROM work_runs w JOIN run_environments e ON e.run=w.id
-                 JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
-                 JOIN person_profiles x ON x.agent=w.owner AND x.identity=e.claim->>'owner_identity'
-                 LEFT JOIN snapshot_runs s ON s.run=w.id AND s.uid=i.uid
-                 WHERE w.id=? AND w.project=? AND w.order_id=? AND w.owner=? AND w.ended_ms IS NOT NULL
-                 AND w.result->>'action'='submit' AND ((? AND s.output=? AND s.phase IN ('finished','cleaned'))
-                 OR (NOT ? AND w.result->>'commit' IS ?))",
-                params![source,project,id,child.owner,snapshot,child.snapshot_id,snapshot,child.commit],
-                |r| r.get(0)
-            ).optional()?.ok_or_else(||Error::Conflict("missing_delivery_proof".into()))?;
+            let baseline = delivery_baseline(&tx, &project, child, snapshot)?;
             view["order"] = json!(id);
             view["version"] = json!(child.version);
             view["delivery"] = composition::reviewed(child);

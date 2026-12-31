@@ -530,7 +530,7 @@ impl ControlPlaneHandle {
         let role = if leader {
             LEAD
         } else if verification.is_some() {
-            r#"Verify order.git_check.commit in this clean read-only copy without Git. Run the requested tests. Put temporary outputs under target/. Return {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false. Never edit source or submit a commit."#
+            r#"Verify order.git_check.commit in this clean read-only copy without Git. Use project_candidate without order_id to compare it to the bound author's starting commit (action diff, or tree/file with side baseline). Run the requested tests. Put temporary outputs under target/. Return {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false. Never edit source or submit a commit."#
         } else if snapshot && job["order"]["integration_check"].is_object() {
             r#"You are verifying order.integration_check.snapshot_id in a fresh read-only source tree. Check snapshot.input, run the requested acceptance tests here and report {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false with failures. If unable to run, use wait and explain the blocker. Never edit the source or report an untested success."#
         } else if snapshot && job["order"]["resolution"].is_object() {
