@@ -571,3 +571,39 @@ fn v12_compare_issue_handoff_verification_and_both_review_outcomes() {
         assert_eq!(done["round"], if passed { 1 } else { 2 });
     }
 }
+
+#[test]
+fn repair_goal_adds_reviewed_checks_only_to_the_provider_order() {
+    let mut s = fixture();
+    let grant = approve(&mut s, grant_args());
+    let report = report_args(&grant["object_id"]);
+    let issue = approve(&mut s, report.clone());
+    let extra = mint_random_hex(16).unwrap();
+    let args = json!({"action":"issue_authorize","project":"provider","id":issue["object_id"],
+        "round":1,"serial":1,"additional_acceptance":extra});
+    let r = pending(&s, args.clone());
+    assert_eq!(r["effect"]["input"]["additional_acceptance"], extra);
+    assert_eq!(r["effect"]["review"]["expected"], report["expected"]);
+    assert_eq!(decide(&mut s, &r, "deny")["state"], "denied");
+    let project = Store::query_project(&s.db, "provider").unwrap().unwrap();
+    let mut board = Board::load(&s.db, &project).unwrap();
+    assert!(board.orders.is_empty());
+    let mut input = r["effect"]["input"].clone();
+    let manager = issue::edit(&s.db, &project, &mut board, "manager:8", &input, None).unwrap_err();
+    assert_eq!(manager.code(), "requires_user");
+    input["additional_acceptance"] = json!("a".repeat(4096));
+    let oversized = issue::edit(&s.db, &project, &mut board, "0", &input, None).unwrap_err();
+    assert_eq!(oversized.code(), "invalid_acceptance");
+    assert!(board.orders.is_empty());
+    let result = approve(&mut s, args);
+    let b = Board::load(&s.db, &project).unwrap();
+    assert_eq!(b.orders.len(), 1);
+    assert_eq!(b.orders[0].id, result["repair_goal"]);
+    assert_eq!(b.orders[0].acceptance, format!("OK\n{extra}"));
+    let history = lookup(
+        &mut s,
+        json!({"view":"issue_history","project":"caller",
+        "object_id":issue["object_id"]}),
+    );
+    assert!(!history.to_string().contains(&extra));
+}

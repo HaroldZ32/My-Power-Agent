@@ -33,7 +33,16 @@ pub(in crate::store::work::personal) const ACTIONS: &[(&str, &[&str])] = &[
             "consume_wait",
         ],
     ),
-    ("issue_authorize", &["id", "round", "serial", "write_paths"]),
+    (
+        "issue_authorize",
+        &[
+            "id",
+            "round",
+            "serial",
+            "write_paths",
+            "additional_acceptance",
+        ],
+    ),
     ("issue_triage", &["id", "round", "serial", "note"]),
     ("issue_bind", &["id", "round", "serial", "goal"]),
     (
@@ -82,6 +91,7 @@ pub(super) fn tool() -> Value {
         "action":{"type":"string","enum":names},
         "project":{"type":"string","description":"Exact acting project. Caller grants and revokes. Provider publishes, triages and authorizes repairs."},
         "id":{"type":"string","description":"Exact R- link for revoke, I- issue for transitions, K- document for publish or review."},
+        "additional_acceptance":{"type":"string","description":"For issue_authorize, include any extra acceptance checks the user specified for this repair. The reported expectation is always retained. This adds no execution or write permissions."},
         "permissions":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","enum":["contract","issue","development","report","receipt"]}},
         "fields":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","enum":["title","content","tests"]}},
         "reference":{"type":"object","additionalProperties":false,"required":["id","revision"],"properties":{"id":{"type":"string"},"revision":{"type":"integer","minimum":1}}},
