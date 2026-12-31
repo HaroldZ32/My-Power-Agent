@@ -84,9 +84,58 @@ pub(super) fn correct(signal: &Value, result: &mut Value) -> bool {
     stage == Some("rebuild")
 }
 
+// Validation failures are structured. Never echo submitted fields or alter
+// a goal, grant or assignment to repair a request on the model's behalf.
+pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
+    if !matches!(
+        tool,
+        "assignment_create" | "assignment_revise" | "assignment_withdraw"
+    ) {
+        return None;
+    }
+    Some(match code {
+        "invalid_assignment_intent" if tool != "assignment_withdraw" => "Use intent=staff for manager staffing or team planning, create for project creation alone, record for a private reminder, execute for requested work. Keep the user's actual intent.",
+        "invalid_assignment_constraints" if tool != "assignment_withdraw" => "constraints is an object. Preserve staffing limits and other hard requirements in constraints.restrictions as a single string. Use only declared constraint fields. Omit optional fields with no value.",
+        "invalid_assignment_item" | "duplicate_assignment_item" => "Use a distinct positive integer item per independent goal. Keep the same item for the same goal across retries.",
+        "invalid_assignment_batch" if tool == "assignment_create" => "Batch form takes only items at the top level, plus optional finish_handoff. Supply 1 to 16 complete items, each with item, intent and goal.",
+        "invalid_assignment_fields" if tool=="assignment_create" => "Give each new goal item, intent and goal. Use project_ref for an existing project, new_project only for a new one. Optional fields are constraints, paused and source_indices. Keep planning details in goal and constraints.restrictions. Do not change scope or retry unchanged.",
+        "invalid_assignment_fields" if tool=="assignment_revise" => "Use item, assignment_ref, expected_revision and changes. Provide only changed fields inside changes. Preserve all other requirements.",
+        "invalid_assignment_fields" => "Withdrawal takes only item, assignment_ref and expected_revision.",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intake_hint_only_describes_correctable_fields_for_this_operation() {
+        for tool in [
+            "assignment_create",
+            "assignment_revise",
+            "assignment_withdraw",
+        ] {
+            assert!(intake_hint(tool, "invalid_assignment_item").is_some());
+            assert!(intake_hint(tool, "assignment_reference_required").is_none());
+            assert!(intake_hint(tool, "assignment_revision_changed").is_none());
+            assert!(intake_hint(tool, "assignment_project_unavailable").is_none());
+        }
+        assert!(intake_hint("assignment_revise", "invalid_assignment_batch").is_none());
+        assert!(intake_hint("assignment_withdraw", "invalid_assignment_intent").is_none());
+        assert!(intake_hint("assignment_read", "invalid_assignment_fields").is_none());
+        assert!(intake_hint("chat_order", "invalid_assignment_intent").is_none());
+        assert!(
+            intake_hint("assignment_create", "invalid_assignment_intent")
+                .unwrap()
+                .contains("intent=staff")
+        );
+        assert!(
+            intake_hint("assignment_revise", "invalid_assignment_constraints")
+                .unwrap()
+                .contains("constraints.restrictions")
+        );
+    }
 
     #[test]
     fn correction_withholds_duplicates_and_leaves_new_work_available() {

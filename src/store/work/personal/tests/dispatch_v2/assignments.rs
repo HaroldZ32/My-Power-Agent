@@ -678,3 +678,55 @@ fn assignments_active_reservation_wins_over_inactive_sibling_actions() {
         assert_eq!(count(&s.db, "assignment_revisions"), 1);
     }
 }
+
+#[test]
+fn assignment_field_errors_allow_the_same_item_to_be_corrected_without_reserving_it() {
+    let (mut s, t, spec) = setup();
+    let mut req = create(&t, &spec, 1);
+    let limit = mint_random_hex(13).unwrap();
+    req["args"]["intent"] = json!("staff");
+    req["args"]["constraints"] = json!({"restrictions":limit});
+    let calls = count(&s.db, "chat_calls");
+    for (key, value, code) in [
+        (
+            "intent",
+            json!(mint_random_hex(4).unwrap()),
+            "invalid_assignment_intent",
+        ),
+        ("intent", json!({"staff":null}), "invalid_assignment_intent"),
+        ("item", json!(0), "invalid_assignment_item"),
+        (
+            "constraints",
+            json!({"restrictions":[limit]}),
+            "invalid_assignment_constraints",
+        ),
+        (
+            "constraints",
+            json!({"unknown":1}),
+            "invalid_assignment_constraints",
+        ),
+        ("unknown", json!(1), "invalid_assignment_fields"),
+        ("items", json!([req["args"]]), "invalid_assignment_batch"),
+    ] {
+        let mut bad = req.clone();
+        bad["args"][key] = value;
+        assert_eq!(s.secretary(&bad).unwrap_err().code(), code);
+    }
+    let mut missing = req.clone();
+    missing["args"].as_object_mut().unwrap().remove("item");
+    assert_eq!(
+        s.secretary(&missing).unwrap_err().code(),
+        "invalid_assignment_item"
+    );
+    assert_eq!(count(&s.db, "chat_calls"), calls);
+    assert_eq!(count(&s.db, "assignments"), 0);
+    let row = s.secretary(&req).unwrap().value;
+    assert_eq!(
+        s.secretary(&req).unwrap().value["operation_id"],
+        row["operation_id"]
+    );
+    let detail = query(&mut s, &json!({"assignment_ref":row["assignment_ref"]})).unwrap();
+    assert_eq!(detail["assignment"]["constraints"]["restrictions"], limit);
+    assert_eq!(count(&s.db, "assignments"), 1);
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+}
