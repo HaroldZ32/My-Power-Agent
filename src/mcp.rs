@@ -777,11 +777,11 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
             for (name, def) in [
                 (
                     "override_manager",
-                    json!({"type":"boolean","description":"Propose bypassing an appointed manager only at the original human's explicit direction. Requires route leader, override_source and separate human approval."}),
+                    json!({"type":"boolean","description":"Only for an explicit human bypass of an appointed manager. Requires route leader, override_source and separate human approval. Omit both override fields for direct_review or a vacant office."}),
                 ),
                 (
                     "override_source",
-                    json!({"type":"string","description":"The personal_turn reference of the original authenticated human instruction. No follow-up answers or external content."}),
+                    json!({"type":"string","description":"With override_manager=true, copy the exact override_source_ref value from this project's entry in project_refs. Omit otherwise. No follow-up answers or external content."}),
                 ),
             ] {
                 schema["properties"][name] = def.clone();

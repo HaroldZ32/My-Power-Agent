@@ -13,6 +13,39 @@ fn fields(input: &Value, names: &[&str]) -> Value {
     object
 }
 
+// Project the applicable route with the same reference the store will
+// verify against the locally sealed source. This is not a grant.
+pub(super) fn project_ref(turn: &Value, r: &Value, secretary: bool) -> Value {
+    let mut entry = json!({"name":r["project"],"project_ref":r["project_ref"]});
+    if !secretary {
+        return entry;
+    }
+    entry["goal_only"] = json!(r["goal_only"] == true);
+    if r["ineligible_manager_epoch"].is_number() {
+        entry["goal_route"] = json!("manager_not_authorized");
+    } else if r["manager"].is_string() {
+        entry["goal_route"] = json!("manager");
+        if r["manager_epoch"].is_number()
+            && r["leader"].is_string()
+            && turn["assignment_capability"].is_null()
+            && turn["source"] == "local_human_composer"
+            && turn["request_id"].is_string()
+            && turn["to"]["role"] == "secretary"
+            && turn["resume_id"].is_null()
+            && turn["parent_turn"].is_null()
+            && turn["review_required"] != true
+            && ["review_sources", "local_sources"]
+                .iter()
+                .all(|k| turn[*k].as_array().is_none_or(Vec::is_empty))
+        {
+            entry["override_source_ref"] = turn["request_id"].clone();
+        }
+    } else {
+        entry["goal_route"] = json!("direct_review");
+    }
+    entry
+}
+
 pub(super) fn open_matters(summary: &Value) -> Value {
     let mut result = fields(
         summary,
@@ -321,6 +354,51 @@ pub(super) fn staffing(turn: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_direct_source_ref_is_scoped_to_the_original_turn_and_manager() {
+        let t = json!({"request_id":"k","to":{"role":"secretary"},"source":"local_human_composer"});
+        let r =
+            json!({"project":"a","project_ref":"u","manager":"m","manager_epoch":3,"leader":"l"});
+        let entry = project_ref(&t, &r, true);
+        assert_eq!(entry["goal_route"], "manager");
+        assert_eq!(entry["override_source_ref"], "k");
+        assert!(entry.get("manager").is_none());
+        assert!(project_ref(&t, &r, false)
+            .get("override_source_ref")
+            .is_none());
+        for (field, v) in [
+            ("source", json!("external")),
+            ("to", json!({"role":"manager"})),
+            ("resume_id", json!("r")),
+            ("parent_turn", json!("p")),
+            ("assignment_capability", json!(1)),
+            ("review_required", json!(true)),
+            ("local_sources", json!([0])),
+            ("review_sources", json!([0])),
+        ] {
+            let mut turn = t.clone();
+            turn[field] = v;
+            assert!(
+                project_ref(&turn, &r, true)
+                    .get("override_source_ref")
+                    .is_none(),
+                "{field}"
+            );
+        }
+        for (row, route) in [
+            (
+                json!({"ineligible_manager_epoch":2}),
+                "manager_not_authorized",
+            ),
+            (json!({}), "direct_review"),
+            (json!({"manager":"m","manager_epoch":1}), "manager"),
+        ] {
+            let entry = project_ref(&t, &row, true);
+            assert_eq!(entry["goal_route"], route);
+            assert!(entry.get("override_source_ref").is_none());
+        }
+    }
+
     #[test]
     fn staffing_resume_keeps_frozen_arrays_and_only_visible_clarifications() {
         let rows: Vec<_> = (0..32).map(|i| i.to_string()).collect();
