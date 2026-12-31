@@ -83,6 +83,9 @@ fn check_limits(limits: &Value) -> Result<()> {
             "require_independent",
             "no_reply",
             "assignee_ref",
+            "override_manager",
+            "override_source",
+            "after",
         ],
     )
     .map_err(|_| Error::Request("invalid_assignment_constraints".into()))?;
@@ -104,7 +107,7 @@ fn check_limits(limits: &Value) -> Result<()> {
         .unwrap()
         .entry("work_kind")
         .or_insert(json!("read_only"));
-    action::decode_create(&check, action::Entry::Directory, false)?;
+    action::assignment_item(check)?;
     Ok(())
 }
 
@@ -285,6 +288,12 @@ impl Input<'_> {
         };
         patch(&mut r, delta)?;
         self.project(db, delta, &mut r)?;
+        if self.turn["assignment_direct_format"] == crate::secretary::ASSIGNMENT_DIRECT_FORMAT
+            && self.turn["resume_id"].is_null()
+            && self.turn["parent_turn"].is_null()
+        {
+            r.authority["assignment_direct_format"] = self.turn["assignment_direct_format"].clone();
+        }
         if r.intent == Intent::Execute
             && r.needs_appointment
             && self.turn["appointment_consent_format"]
@@ -352,6 +361,11 @@ impl Input<'_> {
             )?;
             if delta.as_object().unwrap().is_empty() {
                 return Err(reject());
+            }
+            // A later turn must expressly request any manager bypass again.
+            // Keeping a leader preference alone cannot transfer the prior grant.
+            for k in ["override_manager", "override_source"] {
+                r.constraints.as_object_mut().ok_or_else(reject)?.remove(k);
             }
             patch(&mut r, delta)?;
             self.project(db, delta, &mut r)?;
@@ -436,6 +450,9 @@ impl Input<'_> {
                 json!({"state":"already_issued","assignment_ref":r.id,"revision":r.revision,
                 "operation_id":r.operation,"order_id":order,"item":item}),
             );
+        }
+        if kind != "withdraw" {
+            approval::check_input(self.turn, &r)?;
         }
         for source in self.turn["review_sources"].as_array().into_iter().flatten() {
             if !r.reviews.contains(source) {
@@ -568,8 +585,17 @@ pub(in crate::store::work) fn execute(
             }
             replies.push(input.command(tx, kind, entry)?);
         }
+        if batch.iter().any(|v| v["constraints"]["after"].is_array()) {
+            approval::graph(tx, &replies[0])?;
+        }
         Ok(json!({"state":"registered","items":replies}))
     } else {
-        input.command(tx, kind, args)
+        let reply = input.command(tx, kind, args)?;
+        if args["constraints"]["after"].is_array()
+            || args["changes"]["constraints"]["after"].is_array()
+        {
+            approval::graph(tx, &reply)?;
+        }
+        Ok(reply)
     }
 }

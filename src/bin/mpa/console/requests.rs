@@ -424,6 +424,61 @@ impl Panel {
         .then(|| json!([r["id"], r["revision"], r["review_id"], effect]))
     }
 
+    fn assignment_direct_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        let e = &r["effect"];
+        let spec = &e["input"];
+        let route = if e["bypassed_manager"].is_string() {
+            e["direct_format"] == DIRECT_REVIEW_FORMAT
+                && e["manager_epoch"].is_i64()
+                && e["vacancy_epoch"].is_null()
+                && spec["override_manager"] == true
+                && spec["override_source"] == r["turn"]
+                && r["turn"].is_string()
+        } else {
+            e["vacancy_epoch"].is_i64()
+                && e["bypassed_manager"].is_null()
+                && spec["override_manager"].is_null()
+                && spec["override_source"].is_null()
+        };
+        (route
+            && self.item_review()
+            && self.subject.is_none()
+            && r["native"] != true
+            && r["review_id"].is_string()
+            && r["assignment_ref"].is_string()
+            && r["assignment_revision"].is_i64()
+            && r["operation_id"].is_string()
+            && e["assignment_format"] == agent_channel::secretary::ASSIGNMENT_DIRECT_FORMAT
+            && e["assignment_ref"] == r["assignment_ref"]
+            && e["assignment_revision"] == r["assignment_revision"]
+            && e["kind"] == "goal"
+            && e["action"] == "create"
+            && e["secretary_direct"] == true
+            && e["target"]["instance"].is_string()
+            && e["target"]["project"].is_string()
+            && e["leader"].is_string()
+            && e["appointment"].is_string()
+            && e["inbound"].is_array()
+            && e["assignee"].is_string() == spec["assignee_ref"].is_string()
+            && spec["item"].is_i64()
+            && spec["outcome"].is_string()
+            && spec["dispatch"] == "execute"
+            && spec["work_kind"].is_string()
+            && spec["delivery"].is_string()
+            && spec["after"].is_array())
+        .then(|| {
+            json!([
+                r["id"],
+                r["revision"],
+                r["review_id"],
+                r["operation_id"],
+                r["original"],
+                e
+            ])
+        })
+    }
+
     fn direct_binding(&self) -> Option<Value> {
         let r = &self.request;
         let effect = &r["effect"];
@@ -433,6 +488,7 @@ impl Panel {
             && r["native"] != true
             && r["review_id"].is_string()
             && effect["secretary_direct"] == true
+            && r["assignment_ref"].is_null()
             && effect["direct_format"] == DIRECT_REVIEW_FORMAT
             && effect["manager_epoch"].is_i64()
             && effect["bypassed_manager"].is_string()
@@ -596,6 +652,12 @@ impl Panel {
             || (choice == "edit" && self.item_review())
         {
             req["review_id"] = self.request["review_id"].clone();
+        }
+        if choice == "approve"
+            && self.presented.is_some()
+            && self.presented == self.assignment_direct_binding()
+        {
+            req["presented_format"] = json!(agent_channel::secretary::ASSIGNMENT_DIRECT_FORMAT);
         }
         if choice == "approve"
             && self.presented.is_some()
@@ -981,6 +1043,7 @@ impl Panel {
         };
         let binding = self
             .seat_binding()
+            .or_else(|| self.assignment_direct_binding())
             .or_else(|| self.direct_binding())
             .or_else(|| self.supplement_binding())
             .or_else(|| self.assignment_binding())
@@ -1599,4 +1662,53 @@ fn assignment_supplement_requires_the_entire_displayed_effect() {
         .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
         .unwrap();
     assert!(sent(&panel)["presented_format"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_direct_requires_displayed_route_recipient_dependencies_and_revision() {
+    use agent_channel::secretary::ASSIGNMENT_DIRECT_FORMAT as FORMAT;
+    use ratatui::{backend::TestBackend, Terminal};
+    for occupied in [true, false] {
+        let mut terminal = Terminal::new(TestBackend::new(108, 42)).unwrap();
+        let mut q = json!({"kind":"plan","id":"q","turn":"human","dispatch_protocol":2,"revision":2,"review_id":"v",
+            "assignment_ref":"a","assignment_revision":2,"operation_id":"op",
+            "effect":{"kind":"goal","action":"create","secretary_direct":true,"leader":"8801","appointment":"seat",
+                "assignment_format":FORMAT,"assignment_ref":"a","assignment_revision":2,"assignee":"8802",
+                "inbound":["src"],"target":{"project":"sample","instance":"uid"},
+                "input":{"item":2,"outcome":"opaque","assignee_ref":"member","delivery":"local_only","dispatch":"execute",
+                    "work_kind":"read_only","after":[{"item":1,"receipt":"accepted"}]}}});
+        if occupied {
+            q["effect"]["manager_epoch"] = json!(13);
+            q["effect"]["bypassed_manager"] = json!("8911");
+            q["effect"]["direct_format"] = json!(DIRECT_REVIEW_FORMAT);
+            q["effect"]["input"]["override_manager"] = json!(true);
+            q["effect"]["input"]["override_source"] = q["turn"].clone();
+        } else {
+            q["effect"]["vacancy_epoch"] = json!(1)
+        }
+        let mut panel = Panel::new(q);
+        let sent = |p: &Panel| serde_json::from_str::<Value>(&p.send("approve").1).unwrap();
+        let view = plans::review(&panel.request);
+        let top = view.lines().next().unwrap();
+        assert!(
+            top.contains("8801") && top.contains("8802") && top.contains("8911") == occupied,
+            "{view}"
+        );
+        for fact in ["seat", "opaque", "local_only", "accepted", "uid", "src"] {
+            assert!(view.contains(fact), "{view}")
+        }
+        assert!(sent(&panel)["presented_format"].is_null());
+        terminal
+            .draw(|f| panel.draw(f, &pointer::Pointer::default()))
+            .unwrap();
+        assert_eq!(sent(&panel)["presented_format"], FORMAT);
+        panel.request["effect"]["leader"] = json!("8803");
+        assert!(sent(&panel)["presented_format"].is_null());
+        panel.request["effect"]["assignee"] = Value::Null;
+        terminal
+            .draw(|f| panel.draw(f, &pointer::Pointer::default()))
+            .unwrap();
+        assert!(sent(&panel)["presented_format"].is_null());
+    }
 }

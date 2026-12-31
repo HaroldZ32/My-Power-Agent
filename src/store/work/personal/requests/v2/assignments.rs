@@ -2,6 +2,7 @@
 //! An assignment is not a synthetic chat_goal call. Its own latest revision
 //! identifies both the submitting turn and the disclosure snapshot.
 use super::*;
+pub(in crate::store::work) mod direct;
 
 pub(in crate::store::work) fn assignment_limits(
     db: &Connection,
@@ -39,8 +40,9 @@ pub(in crate::store::work) fn assignment_limits(
     entry["manager_version"] = json!(secretary::Service::load(db)?.version());
     t["project_refs"] = json!([entry]);
     t["goal_refs"] = json!([]);
-    let mut limits = constraints(db, &t, spec)?;
-    if !limits["manager"].is_string()
+    let mut limits = scoped_constraints(db, &t, spec, Some((id, revision)))?;
+    if (!limits["manager"].is_string()
+        && limits["assignment_direct_format"] != crate::secretary::ASSIGNMENT_DIRECT_FORMAT)
         || !limits["appointment"].is_string()
         || (frozen["goal_only"] != true
             && !secretary::report_access(

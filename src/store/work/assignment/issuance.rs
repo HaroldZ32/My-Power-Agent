@@ -57,7 +57,7 @@ fn stale() -> Error {
     Error::Conflict("assignment_dispatch_changed".into())
 }
 
-fn binding(db: &Connection, r: &Record) -> Result<Binding> {
+pub(super) fn binding(db: &Connection, r: &Record) -> Result<Binding> {
     db.query_row("SELECT a.bound_uid,a.source_id,a.item-1 FROM assignments a
         JOIN dispatch_call_items m ON m.source_id=a.source_id AND m.assignment_ref=a.id
          AND m.item=a.item AND m.operation_id=a.operation_id
@@ -83,7 +83,7 @@ fn binding(db: &Connection, r: &Record) -> Result<Binding> {
         |row|Ok(Binding{uid:row.get(0)?,source:row.get(1)?,slot:row.get::<_,i64>(2)? as u64})).optional()?.ok_or_else(stale)
 }
 
-fn proposal(db: &Connection, r: &Record, f: &Facts, b: &Binding) -> Result<Value> {
+pub(super) fn proposal(db: &Connection, r: &Record, f: &Facts, b: &Binding) -> Result<Value> {
     let mut args = r.constraints.clone();
     args.as_object_mut()
         .ok_or_else(stale)?
@@ -95,9 +95,10 @@ fn proposal(db: &Connection, r: &Record, f: &Facts, b: &Binding) -> Result<Value
         Some(extra) => json!(format!("{}\n{}", r.goal, extra)),
         None => json!(r.goal),
     };
-    let spec = action::decode_create(&args, action::Entry::Directory, false)?
-        .pop()
-        .ok_or_else(stale)?;
+    let spec = action::assignment_item(args)?;
+    if !spec.after.is_empty() && !approval::intended(r) {
+        return Err(stale());
+    }
     // Do not edit the immutable intake. Intersect its project grant with
     // the exact reviewed scope and verified first appointment for this issue.
     let mut entry = r.authority["project"].clone();
@@ -244,6 +245,12 @@ pub(in crate::store::work) fn validate(
     saved: &Value,
     issuing: bool,
 ) -> Result<()> {
+    if saved["assignment_direct_format"] == crate::secretary::ASSIGNMENT_DIRECT_FORMAT {
+        if !issuing {
+            return Err(stale());
+        }
+        return approval::validate(db, op, saved);
+    }
     let r = facts::load(db, field(saved, "assignment_ref")?)?;
     let f = r.facts(db)?;
     if r.operation != op
@@ -327,6 +334,9 @@ pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -
         }
         out["assigned_to"] = json!(owner);
         return Ok(());
+    }
+    if approval::intended(r) {
+        return approval::project(db, r, f, out);
     }
     if !f.execution {
         return Ok(());

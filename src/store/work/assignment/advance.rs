@@ -14,6 +14,9 @@ fn advance(db: &Connection, id: &str) -> Result<Value> {
         facts = current.facts(db)?;
     }
     if current.ceiling["capability"] != "intake" {
+        if approval::advance(db, &current, &facts)? {
+            return Ok(json!({"revision":current.revision,"checked":true,"direct_review":true}));
+        }
         if dispatch_capable(&current.ceiling["capability"])
             && issuance::advance(db, &current, &facts)?
         {

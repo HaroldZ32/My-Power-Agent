@@ -245,6 +245,14 @@ pub(in crate::store::work::personal) fn constraints(
     origin: &Value,
     spec: &Create,
 ) -> Result<Value> {
+    scoped_constraints(db, origin, spec, None)
+}
+fn scoped_constraints(
+    db: &Connection,
+    origin: &Value,
+    spec: &Create,
+    assignment: Option<(&str, i64)>,
+) -> Result<Value> {
     let Some(uid) = &spec.project_ref else {
         return conflict("missing_project_instance");
     };
@@ -268,7 +276,7 @@ pub(in crate::store::work::personal) fn constraints(
     }
     let secretary = origin["model"]["origin"] == "secretary";
     if secretary && (limits["manager"].is_null() || spec.route == Route::Leader) {
-        direct_authority(db, origin, spec, &mut limits)?;
+        direct_authority(db, origin, spec, &mut limits, assignment)?;
     } else if spec.override_manager.is_some() || spec.override_source.is_some() {
         return conflict("invalid_dispatch_override");
     }
@@ -289,8 +297,13 @@ fn direct_authority(
     origin: &Value,
     spec: &Create,
     limits: &mut Value,
+    assignment: Option<(&str, i64)>,
 ) -> Result<()> {
     let office = director::appointment(db)?;
+    if let Some((id, revision)) = assignment {
+        assignments::direct::source(db, origin, id, revision, spec, &office)?;
+        limits["assignment_direct_format"] = json!(crate::secretary::ASSIGNMENT_DIRECT_FORMAT);
+    }
     if office["agent"].is_null() {
         if spec.override_manager.is_some()
             || spec.override_source.is_some()
@@ -308,7 +321,7 @@ fn direct_authority(
         || origin["to"]["role"]!="secretary" || !origin["resume_id"].is_null()
         || !origin["parent_turn"].is_null() || limits["manager"]!=office["agent"]
         || limits["manager_epoch"]!=office["epoch"] || !limits["leader"].is_string()
-        || !db.prepare("SELECT 1 FROM dispatch_sources s JOIN dispatch_call_items m ON m.source_id=s.id
+        || assignment.is_none() && !db.prepare("SELECT 1 FROM dispatch_sources s JOIN dispatch_call_items m ON m.source_id=s.id
             JOIN chat_calls c ON c.id=m.call_id AND c.turn=s.request AND c.session=s.session AND c.tool='chat_goal'
             JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience
             WHERE s.request=? AND s.session=? AND s.audience=? AND s.issuer='0' AND s.device='local' AND s.sealed=1
@@ -316,6 +329,13 @@ fn direct_authority(
             AND p.body->>'source'='local_human_composer' AND p.body->>'session'=s.session AND s.original=p.body->>'text'")?
             .exists(params![key,field(origin,"session")?,field(&origin["to"],"identity")?,spec.item])? {
         return conflict("manager_override_requires_human_source")
+    }
+    if assignment.is_some() {
+        limits["bypassed_identity"] = json!(
+            address::person(db, field(&office, "agent")?)?
+                .address
+                .identity
+        );
     }
     limits["bypassed_manager"] = office["agent"].clone();
     limits["manager"] = Value::Null;
@@ -1091,6 +1111,8 @@ pub(in crate::store::work) fn approve_tx(
         allowed.push("presented_format");
         let format = if q["effect"]["kind"] == "execution_review" {
             crate::secretary::SUPPLEMENT_REVIEW_FORMAT
+        } else if q["effect"]["secretary_direct"] == true {
+            crate::secretary::ASSIGNMENT_DIRECT_FORMAT
         } else {
             crate::secretary::ASSIGNMENT_REVIEW_FORMAT
         };
@@ -1126,6 +1148,9 @@ pub(in crate::store::work) fn approve_tx(
     if q["assignment_ref"].is_string() {
         if q["effect"]["kind"] == "execution_review" {
             return assignment::supplement::approve(tx, &q, req);
+        }
+        if q["effect"]["secretary_direct"] == true {
+            return assignments::direct::approve(tx, &q, req);
         }
         return assignments::approve(tx, &q, req);
     }

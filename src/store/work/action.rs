@@ -305,6 +305,16 @@ fn decode_item(mut input: Value, index: i64, entry: Entry<'_>, technical: bool) 
     Ok(item)
 }
 
+/// Assignment dependencies bind to the durable source. They can span multiple
+/// tool calls on the same turn, so the assignment intake checks that graph.
+pub(super) fn assignment_item(mut input: Value) -> Result<Create> {
+    input
+        .as_object_mut()
+        .ok_or_else(bad_fields)?
+        .remove("action");
+    decode_item(input, 1, Entry::Directory, false)
+}
+
 /// Preserve receipt order. Only item references in this batch are checked
 /// here. The transaction resolves registered operation IDs and their audience.
 pub fn decode_create(args: &Value, entry: Entry<'_>, technical: bool) -> Result<Vec<Create>> {
@@ -362,23 +372,31 @@ pub(super) fn decode_answer(
 }
 
 fn check_dependencies(items: &[Create]) -> Result<()> {
+    check_graph(
+        &items
+            .iter()
+            .map(|v| (v.item, v.after.as_slice()))
+            .collect::<Vec<_>>(),
+    )
+}
+pub(super) fn check_graph(items: &[(i64, &[After])]) -> Result<()> {
     let mut remaining = BTreeMap::new();
     let mut dependents = BTreeMap::<i64, Vec<i64>>::new();
-    for item in items {
-        if remaining.insert(item.item, 0usize).is_some() {
+    for &(number, _) in items {
+        if remaining.insert(number, 0usize).is_some() {
             return invalid("duplicate_dispatch_item");
         }
     }
-    for item in items {
-        for dep in &item.after {
+    for &(number, deps) in items {
+        for dep in deps {
             match dep {
                 After::Operation { operation_id, .. } => check_ref(operation_id)?,
                 After::Item { item: parent, .. } => {
                     if !remaining.contains_key(parent) {
                         return invalid("unknown_dispatch_item");
                     }
-                    *remaining.get_mut(&item.item).unwrap() += 1;
-                    dependents.entry(*parent).or_default().push(item.item);
+                    *remaining.get_mut(&number).unwrap() += 1;
+                    dependents.entry(*parent).or_default().push(number);
                 }
             }
         }
