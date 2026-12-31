@@ -4785,3 +4785,96 @@ async fn resident_preview_tracks_live_jobs_and_partial_restart_replays_without_n
         .is_err());
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn paused_appointments_start_only_on_resume_and_never_after_stop() {
+    let h = RuntimeTestHarness::start("sw-paused", WatchdogConfig::default(), true).await;
+    let ctrl = MockHostController::new();
+    ctrl.register_all(&h.hooks);
+    init_git_repo(&h.ws.repo_dir());
+    let project = "proj-paused";
+    h.cp.create_project(project, &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.set_project_status(project, "paused").await.unwrap();
+    for (id, name) in [("1", "Alpha"), ("2", "Beta"), ("3", "Gamma")] {
+        h.cp.spawn_agent(id, name).await.unwrap();
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: id.into(),
+            project_name: project.into(),
+            harness: HarnessKind::Codex,
+            is_leader: id == "1",
+            role: "role".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+        let appointment = h.cp.get_agent(id).await.unwrap();
+        assert_eq!(appointment.lifecycle_status, "paused");
+        assert!(ctrl.start_host_attempts.lock().unwrap().is_empty());
+        assert!(appointment.pid.is_none() && appointment.host_session_id.is_none());
+    }
+    h.cp.stop_agent("2").await.unwrap();
+    let still_stopped =
+        h.cp.switch_agent("2", Some(HarnessKind::Pi), None, None)
+            .await
+            .unwrap();
+    assert_eq!(still_stopped.harness.as_deref(), Some("pi"));
+    assert_eq!(still_stopped.lifecycle_status, "stopped");
+    assert!(still_stopped.recovery_snapshot_json.is_none());
+    h.cp.switch_agent("1", Some(HarnessKind::Pi), None, None)
+        .await
+        .unwrap();
+    let parked = h.cp.restart_agent("1").await.unwrap();
+    assert_eq!(parked.lifecycle_status, "paused");
+    assert!(parked.pid.is_none() && parked.host_session_id.is_none());
+    assert!(ctrl.start_host_attempts.lock().unwrap().is_empty());
+    // A marker copied from another resident cannot authorize a launch.
+    h.cp.update_agent_host_runtime(
+        "3",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(parked.recovery_snapshot_json.clone()),
+        None,
+    )
+    .await
+    .unwrap();
+    // The paused appointment must survive loss of the in-memory registry.
+    let (cap, sub) = h.hooks.registry().remove_slot("1");
+    assert!(cap.is_none() && sub.is_none());
+    h.cp.set_project_status(project, "active").await.unwrap();
+    assert_eq!(
+        ctrl.start_host_attempts.lock().unwrap().as_slice(),
+        &[(HarnessKind::Pi, HostRole::Captain)]
+    );
+    let started = h.cp.get_agent("1").await.unwrap();
+    assert!(started.host_session_id.is_some());
+    assert!(started.recovery_snapshot_json.is_none());
+    assert!(h.cp.get_agent("3").await.unwrap().host_session_id.is_none());
+    assert_eq!(
+        h.cp.get_agent("2").await.unwrap().lifecycle_status,
+        "stopped"
+    );
+    h.cp.set_project_status(project, "paused").await.unwrap();
+    h.cp.set_project_status(project, "active").await.unwrap();
+    assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 1);
+    // A runtime change is not a restart, even in an active project
+    // and with a registered harness override.
+    let switched =
+        h.cp.switch_agent("2", Some(HarnessKind::Codex), None, None)
+            .await
+            .unwrap();
+    assert_eq!(switched.harness.as_deref(), Some("codex"));
+    assert_eq!(switched.lifecycle_status, "stopped");
+    assert!(switched.host_session_id.is_none() && switched.pid.is_none());
+    assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 1);
+    let started = h.cp.restart_agent("2").await.unwrap();
+    assert!(started.host_session_id.is_some());
+    assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 2);
+    h.shutdown().await;
+}

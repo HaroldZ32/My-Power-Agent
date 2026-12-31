@@ -3845,7 +3845,10 @@ async fn watchdog_mark_degraded_clears_runtime_and_switch_rescues_without_overri
         h.cp.switch_agent("2", Some(HarnessKind::Dsh), None, None)
             .await
             .unwrap();
-    assert_eq!(switched_stopped.lifecycle_status, "idle");
+    assert_eq!(switched_stopped.lifecycle_status, "stopped");
+    assert_eq!(switched_stopped.harness.as_deref(), Some("dsh"));
+    assert!(switched_stopped.pid.is_none());
+    assert!(switched_stopped.host_session_id.is_none());
     assert!(
         !h.hooks.is_host_running("2"),
         "switch_agent must NOT auto-launch hosts for an intentionally stopped agent"

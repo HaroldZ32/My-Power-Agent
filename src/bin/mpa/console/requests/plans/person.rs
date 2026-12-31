@@ -223,10 +223,20 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 imp["active_exec_jobs"]
             ));
             lines.push(
-                tr(
-                    "  Rotates session credentials and restarts resident host with new runtime",
-                    "  轮换会话令牌并按新配置重启常驻宿主",
-                )
+                if imp["status"] == "stopped" {
+                    tr("  Changes configuration only · a manually stopped host needs an explicit restart",
+                       "  仅更新配置 · 保持手动停止，须明确重启宿主")
+                } else if e["target"]["status"] == "paused" {
+                    tr(
+                        "  Paused project · changes the runtime and defers startup until resume",
+                        "  项目暂停中 · 更新运行配置，恢复时再核对并启动宿主",
+                    )
+                } else {
+                    tr(
+                        "  Rotates session credentials and restarts resident host with new runtime",
+                        "  轮换会话令牌并按新配置重启常驻宿主",
+                    )
+                }
                 .into(),
             );
         }

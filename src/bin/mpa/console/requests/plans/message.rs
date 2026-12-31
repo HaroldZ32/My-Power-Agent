@@ -14,7 +14,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         lines.push(
             tr(
                 "Shared audience · visible to project mailbox and resident leader",
-                "共享受众 · 进入工程共享信箱并唤醒常驻负责人",
+                "共享受众 · 消息进入工程共享信箱，常驻负责人可见",
             )
             .into(),
         );

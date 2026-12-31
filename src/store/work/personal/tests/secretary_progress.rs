@@ -533,3 +533,49 @@ fn progress_separates_project_lifecycle_and_dispatch_on_an_empty_board() {
         }
     }
 }
+
+#[test]
+fn personnel_lookups_keep_project_mode_separate_from_pause() {
+    for enabled in [false, true] {
+        let mut s = store();
+        if enabled {
+            team(&mut s, "delta");
+        } else {
+            s.execute_control(ControlCommand::CreateProject {
+                name: "delta".into(),
+                location: "/unused".into(),
+                hub_git_path: "/unused".into(),
+            })
+            .unwrap();
+            s.execute_control(ControlCommand::SetProjectStatus {
+                project_name: "delta".into(),
+                status: "paused".into(),
+            })
+            .unwrap();
+        }
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let version = s.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+        s.secretary(&json!({"action":"access","version":version,"project":"delta","instance":uid,"enabled":true})).unwrap();
+        start(&s.db);
+        for topic in ["team_names", "team_leader", "candidates"] {
+            let read = || {
+                call(
+                    &s.db,
+                    "chat_lookup",
+                    json!({"view":topic,"project":"delta"}),
+                )
+            };
+            let current = read();
+            assert_eq!(current["state"], "verified", "{current}");
+            assert_eq!(current["project_kind"], "git_hub");
+            assert_eq!(current["board_enabled"], enabled);
+            assert_eq!(
+                current["project_status"],
+                if enabled { "active" } else { "paused" }
+            );
+            let again = read();
+            assert_eq!(again["board_enabled"], enabled);
+            assert_eq!(again["project_kind"], "git_hub");
+        }
+    }
+}

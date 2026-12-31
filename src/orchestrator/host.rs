@@ -3338,6 +3338,81 @@ impl LiveOrchestratorHooks {
         captain_cfg.validate().map_err(|e| e.to_string())?;
         subagent_cfg.validate().map_err(|e| e.to_string())?;
 
+        // Lifecycle operations hold the project lock. Resolve the status
+        // before launching either host or issuing the captain's first turn.
+        let paused = if let Some(cp) = self.cp() {
+            let project = cp
+                .get_project(&ctx.project_name)
+                .await
+                .map_err(|e| e.to_string())?;
+            match project.status.as_str() {
+                "paused" => Some((cp, project)),
+                "active" => None,
+                _ => return Err("inactive_project".into()),
+            }
+        } else {
+            None
+        };
+        let project_paused = paused.is_some();
+        let captain_session_id = format!("cap-{}-{}", ctx.agent_id, now_ms());
+        let slot_state = CaptainSlotState {
+            project_name: ctx.project_name.clone(),
+            harness: ctx.harness,
+            role_label: ctx.role.clone(),
+            is_leader: ctx.is_leader,
+            model: ctx.model.clone(),
+            sub_model: ctx.sub_model.clone(),
+            workspace_path: ctx.workspace_path.clone(),
+            branch_name: ctx.branch_name.clone(),
+            credentials_path: ctx.credentials_path.clone(),
+            memory_context_summary: ctx.memory_context_summary.clone(),
+            captain_session_id: (!project_paused).then(|| captain_session_id.clone()),
+            captain_external_session_id: None,
+            captain_turn_active: !project_paused,
+            captain_session_initializing: false,
+            paused: project_paused,
+            wakeup_queue: VecDeque::new(),
+        };
+        if let Some((cp, project)) = paused {
+            let agent = cp
+                .get_agent(&ctx.agent_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let marker = cp
+                .paused_start_marker(&project, &agent)
+                .await
+                .map_err(|e| e.to_string())?;
+            cp.revoke_session_nonces(&ctx.agent_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            cp.update_agent_host_runtime(
+                &ctx.agent_id,
+                Some("paused"),
+                Some(None),
+                Some(None),
+                Some(None),
+                Some(None),
+                Some(0),
+                Some(Some(marker)),
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            self.registry
+                .slots
+                .write()
+                .map_err(|_| "host_registry_unavailable")?
+                .insert(
+                    ctx.agent_id.clone(),
+                    AgentHostSlot {
+                        captain: None,
+                        subagent: None,
+                        state: slot_state,
+                    },
+                );
+            return Ok(false);
+        }
+
         let captain_info = captain_host.start_host(&captain_cfg).await.map_err(|e| {
             format!(
                 "failed to start captain host: {}",
@@ -3374,33 +3449,6 @@ impl LiveOrchestratorHooks {
             .with_guard(guard.clone())
             .with_memory(self.cp().map(|cp| cp.memory().clone())),
         );
-        let project_paused = if let Some(cp) = self.cp() {
-            cp.get_project(&ctx.project_name)
-                .await
-                .is_ok_and(|p| p.status == "paused")
-        } else {
-            false
-        };
-
-        let captain_session_id = format!("cap-{}-{}", ctx.agent_id, now_ms());
-        let slot_state = CaptainSlotState {
-            project_name: ctx.project_name.clone(),
-            harness: ctx.harness,
-            role_label: ctx.role.clone(),
-            is_leader: ctx.is_leader,
-            model: ctx.model.clone(),
-            sub_model: ctx.sub_model.clone(),
-            workspace_path: ctx.workspace_path.clone(),
-            branch_name: ctx.branch_name.clone(),
-            credentials_path: ctx.credentials_path.clone(),
-            memory_context_summary: ctx.memory_context_summary.clone(),
-            captain_session_id: Some(captain_session_id.clone()),
-            captain_external_session_id: None,
-            captain_turn_active: true,
-            captain_session_initializing: false,
-            paused: project_paused,
-            wakeup_queue: VecDeque::new(),
-        };
 
         self.registry.insert_slot(
             &ctx.agent_id,
@@ -3504,13 +3552,7 @@ impl LiveOrchestratorHooks {
                 .as_ref()
                 .and_then(|h| h.pid())
                 .map(i64::from);
-            let target_status = if project_paused {
-                "paused"
-            } else if turn_still_active {
-                "running"
-            } else {
-                "idle"
-            };
+            let target_status = if turn_still_active { "running" } else { "idle" };
             let _ = cp
                 .update_agent_host_runtime(
                     &ctx.agent_id,
@@ -3542,7 +3584,7 @@ impl LiveOrchestratorHooks {
                 .registry
                 .slot_state(&ctx.agent_id)
                 .is_some_and(|s| s.captain_turn_active);
-            if !project_paused && !post_turn_active && turn_still_active {
+            if !post_turn_active && turn_still_active {
                 mark_captain_idle_if_active(&self.registry, Some(&cp), &ctx.agent_id).await;
             }
         }
@@ -3711,6 +3753,9 @@ impl LiveOrchestratorHooks {
         if let Some(cp) = self.cp() {
             if let Ok(agent) = cp.get_agent(agent_id).await {
                 if let Some(project_name) = agent.project_name.clone() {
+                    if agent.lifecycle_status == "stopped" {
+                        return Ok(());
+                    }
                     let project_paused = cp
                         .get_project(&project_name)
                         .await
@@ -3719,6 +3764,7 @@ impl LiveOrchestratorHooks {
                     if !self.registry.is_host_mode_off()
                         && new_harness.capabilities().implemented
                         && (had_live
+                            || (project_paused && agent.lifecycle_status == "paused")
                             || was_degraded_or_failed
                             || self.registry.factory().has_override(harness))
                     {
@@ -3940,7 +3986,7 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                 self.logs.append_line(
                     &ctx.agent_id,
                     &format!(
-                        "parked agent {} in offline/stub mode (harness={})",
+                        "parked agent {} without a live host (harness={})",
                         ctx.agent_id,
                         ctx.harness.as_str()
                     ),
