@@ -96,6 +96,7 @@ def meetings(lane):
         manual = dict(args)
         chat = dict(action=op, project="a", **args)
         if op == "policy":
+            chat["meeting_scope"] = "all_new_and_reopened"
             manual = dict(policy=dict(policy, **args))
         elif op == "open":
             manual.update(goal=goal, kind="reserved")

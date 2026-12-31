@@ -550,7 +550,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_meeting",
-                "Manage meetings. Open with topic, question, impact, optional options and participants. The roster freezes at creation. Leaders handle implementation, tests, interfaces and schedules. Use reserve_decision only if the user explicitly wants to decide. Use amend to replace a question. Decide binds the selected option or custom answer to the current revision. Cancel keeps the goal on hold. Retry a verified failed attempt, resume after runtime restoration, or reopen with a fresh roster. Takeover records the user's own conclusion, basis and conditions. Speak adds a comment, clarification, deferral or next-round focus. Policy enables or disables new meetings. Never grant engineering access.",
+                "Manage meetings. Open with topic, question, impact, optional options and participants. The roster freezes at creation. Leaders handle implementation, tests, interfaces and schedules. Use reserve_decision only if the user explicitly wants to decide. Use amend to replace a question. Decide binds the selected option or custom answer to the current revision. Cancel keeps the goal on hold. Retry a verified failed attempt, resume after runtime restoration, or reopen with a fresh roster. Takeover records the user's own conclusion, basis and conditions. Speak adds a comment, clarification, deferral or next-round focus. Policy is one project-wide switch for ALL new and reopened meetings, including manual and automatic ones. It cannot change either mode alone. For narrower requests report the limitation without offering a broader change. Never grant engineering access.",
                 &["action"],
                 json!({
                     "action":{
@@ -586,7 +586,8 @@ pub fn personal_chat_tools(
                     "conditions":{"type":"string","maxLength":2048,"description":"Execution conditions or constraints for action=takeover."},
                     "text":{"type":"string","maxLength":2048,"description":"User contribution or next-round focus text for action=speak."},
                     "speak_kind":{"type":"string","enum":["comment","clarify","defer","round"],"description":"Optional contribution mode for action=speak (defaults to comment)."},
-                    "enabled":{"type":"boolean","description":"Enable or disable new requirement meetings on the project for action=policy."},
+                    "meeting_scope":{"type":"string","enum":["all_new_and_reopened","automatic_only","manual_only"],"description":"For policy only. Preserve the requested scope exactly. Use all_new_and_reopened only when the user wants the entire project-wide switch. The two narrower scopes are unsupported and never open a review."},
+                    "enabled":{"type":"boolean","description":"For policy only. Set the project switch for all new and reopened meetings."},
                     "no_effect":{"type":"boolean","description":"Retry only after the user verifies the earlier request did not take effect."},
                     "note":{"type":"string","maxLength":2048,"description":"User's verification evidence for a previously unconfirmed receipt."},
                     "reserve_decision":{"type":"boolean","description":"Only when the user explicitly wants to decide this question."},

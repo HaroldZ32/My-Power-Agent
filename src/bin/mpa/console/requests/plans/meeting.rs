@@ -191,6 +191,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             prior["enabled"],
             next["enabled"],
         ));
+        lines.push(tr("Applies to all new and reopened meetings, both manual and automatic. Existing decisions are unchanged.","涵盖所有手动和自动发起、重开的需求会。已有裁定保持不变。").into());
         lines.push(format!(
             "{}  {}",
             tr("Next responsible", "后续责任人"),
@@ -408,7 +409,10 @@ pub(super) fn receipt(v: &Value) -> String {
             "{} · {} · {} {}",
             action(v),
             label(&v["project"]),
-            tr("Allow new meetings", "允许新会议"),
+            tr(
+                "Allow all manual and automatic openings and reopenings",
+                "允许手动和自动新开、重开会议"
+            ),
             p["enabled"],
         );
     }
