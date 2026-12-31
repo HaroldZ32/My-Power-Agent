@@ -69,6 +69,19 @@ pub(super) fn propose(
     let input = args
         .as_object_mut()
         .ok_or_else(|| Error::Request("invalid_tool_arguments".into()))?;
+    // Preserve the native key in the signed plan and replay identity. Older
+    // clients already send it. Never choose between two supplied references.
+    if call.tool == "chat_order"
+        && action::ORDER_CONTROLS.iter().any(|(name, fields)| {
+            input.get("action").and_then(Value::as_str) == Some(*name) && fields.contains(&"order")
+        })
+    {
+        if let Some(id) = input.remove("order_id") {
+            if input.insert("order".to_owned(), id).is_some() {
+                return invalid("conflicting_order_references");
+            }
+        }
+    }
     let mut item = match input.remove("item") {
         None => 1,
         Some(v) => integer(Some(&v), 1, i64::MAX, "invalid_dispatch_item")?,

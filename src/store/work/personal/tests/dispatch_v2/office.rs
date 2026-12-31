@@ -160,6 +160,68 @@ fn do_review(s: &mut Store, card: &Value, platform: Value) {
 }
 
 #[test]
+fn dispatch_v2_reviewed_order_uses_the_progress_reference_and_replays_the_old_key() {
+    let (mut s, t, spec) = setup();
+    let order = reviewed_goal(&mut s, &tool(&t, &spec))["goal"].clone();
+    assert!(order.is_string());
+    let board = |s: &Store| {
+        Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let base = board(&s);
+    let mut req = tool(
+        &t,
+        &json!({"action":"cancel","project_ref":spec["project_ref"],
+       "order_id":order,"board_version":base.version}),
+    );
+    req["tool"] = json!("chat_order");
+    let before = count(&s.db, "chat_requests");
+    let mut bad = req.clone();
+    bad["args"]["order"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(
+        s.secretary(&bad).unwrap_err().code(),
+        "conflicting_order_references"
+    );
+    bad = req.clone();
+    bad["args"]["board_version"] = json!(base.version + 1);
+    assert_eq!(
+        s.secretary(&bad).unwrap_err().code(),
+        "board_version_changed"
+    );
+    bad = req.clone();
+    bad["args"]["order_id"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(s.secretary(&bad).unwrap_err().code(), "unknown_order");
+    assert_eq!(count(&s.db, "chat_requests"), before);
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let mut legacy = req.clone();
+    legacy["args"].as_object_mut().unwrap().remove("order_id");
+    legacy["args"]["order"] = order.clone();
+    assert_eq!(
+        s.secretary(&legacy).unwrap().value["request"],
+        card["request"]
+    );
+    assert_eq!(board(&s).version, base.version);
+    do_review(&mut s, &card, Value::Null);
+    let changed = board(&s);
+    assert_eq!(
+        changed.orders[changed.index(order.as_str().unwrap()).unwrap()].state,
+        "CANCELLED"
+    );
+    for r in [req, legacy] {
+        let done = s.secretary(&r).unwrap().value;
+        assert_eq!(done["request"], card["request"]);
+        assert_eq!(done["state"], "done");
+        assert_eq!(done["replay"], true);
+    }
+    assert_eq!(count(&s.db, "chat_requests"), before + 1);
+    assert_eq!(board(&s).version, changed.version);
+}
+
+#[test]
 fn dispatch_v2_native_board_control_requires_current_board_and_review() {
     let (mut s, t, spec) = setup();
     let board = |s: &Store| {
