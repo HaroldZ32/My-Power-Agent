@@ -19,7 +19,7 @@
 python3 -B tests/e2e/writer_rehearsal.py \
     --writer 54 "$BIN54" --writer 55 "$BIN55" \
     --writer 56 "$BIN56" --writer 57 "$BIN57" \
-    --experimental "$BIN58/agent-channel" --candidate "$BIN59"
+    --experimental "$BIN58/agent-channel" --candidate "$BIN59" --candidate-writer 59
 ```
 
 每次启动时均核对实际生成的邮箱 `min_writer`。各档只使用临时 HOME、一次性身份、独立的状态、数据、记忆和项目目录。旧守护进程通过本地 API 新建项目、任职、工单、订阅和授权。脚本对 SQLite 只读检查，无业务数据注入。禁止把现有用户库、备份、身份或凭据交给此脚本。
@@ -44,3 +44,25 @@ python3 -B tests/e2e/writer_rehearsal.py \
 | 57 | `b96845587d484efa3037c80f5b7888167a33ff3244a499aa211316771d5ede3b` | `bfde8de56c284932427f14e3cf8e9fe83229f479f7cb0ff42626821778733dc0` |
 | 58 | `91aab6ddcf46d91988ba62ff8762a727b8de0cf89db90234553c2bda3d883b58` | 未使用 |
 | 59 | `a0d6c9bee07662040fdc69d90a309bcac7ec26a825e9251d3d5154eacef13a1a` | `cfd13d6999d61028eeab72d16ae5b12b47b1e145115d666f57764ee821600098` |
+
+## M79 写入器 61 复验
+
+2026 年 12 月 31 日，用 P02 和 P03 的联合构建在本机 Linux 验证。每档旧库独立创建 4 个项目、10 张旧单。停写备份、升级、旧程序拒写、重复启动、旧备份原版和新版隔离还原全部通过。升级后再加 1 张挂起工单并还原新备份，逐项比对 11 张工单、实例、阻塞通知和订阅。升级没有给 60 张历史工单增加任何运行。实验写入器 58 与 61 双向拒写。写入器 57 的中断注入后可继续迁移。
+
+第一轮用时 9.92 秒。加入升级后的带业务数据备份还原检查后，整轮 21.88 秒。相邻版本脚本另外核对 59 到 60、60 到 61 两次启动与空库新旧备份还原，共 1.32 秒。使用一次性状态和身份，宿主关闭。本轮不含对话和真实跨机迁移。54 至 57 沿用上表二进制，58 从 `7a1ab9c7` 重编。联合构建含 `f4386b18` 与 `9dffb237` 的代码。
+
+| 写入器 | agent-channel SHA-256 | mpa SHA-256 |
+|---|---|---|
+| 58 | `1914ba2e81d230553b37fe122eea52823cbde6a1ea84a1f62cdd82c405eab6e9` | 未使用 |
+| 59 | `ad113d4508baa9b8f6c478aa022e302cfc0ea2ca88f1ba8cb2566958c5d0e840` | `c1a36d8836dfcaccb88e41cead7bb61855dc5b23873c0bf66acb9e22a276465b` |
+| 60 | `f5855b7cea43e8f7f0505eb8b85919536fc5a2bb2d4066b09e6915e705bfa8ec` | `2c10d499044b6b1b125fefe9559b7c1b41ced49b8e3dc1500c02a0bb89526c15` |
+| 61 | `b1c17793cb3f0de0eb5f307c12b5fcb738d6067a12dc88cb649ae76d47f21e81` | `d1fddfbf8d8ce26a3a5990a55503b67b305b511cacc5c8b61ac3452e8c0c8fb3` |
+
+```sh
+python3 -B tests/e2e/writer_rehearsal.py \
+    --writer 54 "$BIN54" --writer 55 "$BIN55" --writer 56 "$BIN56" \
+    --writer 57 "$BIN57" --writer 59 "$BIN59" --writer 60 "$BIN60" \
+    --experimental "$BIN58/agent-channel" --candidate "$BIN61" --candidate-writer 61
+python3 -B tests/e2e/staffing_writer.py --writer-59 "$BIN59" --candidate "$BIN60"
+python3 -B tests/e2e/staffing_writer.py --writer-60 "$BIN60" --candidate "$BIN61"
+```
