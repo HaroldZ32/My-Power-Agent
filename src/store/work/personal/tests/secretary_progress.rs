@@ -503,3 +503,33 @@ fn queued_and_backoff_recover_after_three_days_without_expiring() {
         );
     }
 }
+
+#[test]
+fn progress_separates_project_lifecycle_and_dispatch_on_an_empty_board() {
+    let mut s = store();
+    team(&mut s, "delta");
+    start(&s.db);
+    for on in [false, true] {
+        change_order(&mut s, json!({"action":"automatic","on":on}));
+        for topic in ["progress", "attention"] {
+            let read = || {
+                call(
+                    &s.db,
+                    "chat_lookup",
+                    json!({"view":topic,"project":"delta"}),
+                )
+            };
+            let current = read();
+            assert_eq!(current["state"], "verified", "{current}");
+            assert_eq!(current["project_status"], "active");
+            assert_eq!(current["board_total"], 0);
+            assert_eq!(current["board_enabled"], true);
+            assert_eq!(current["dispatch_paused"], !on);
+            assert_eq!(current["automatic"], on);
+            let again = read();
+            assert_eq!(again["reused"], true);
+            assert_eq!(again["dispatch_paused"], !on);
+            assert_eq!(again["version"], current["version"]);
+        }
+    }
+}

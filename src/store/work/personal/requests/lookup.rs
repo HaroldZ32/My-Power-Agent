@@ -2152,7 +2152,13 @@ impl Call<'_> {
             return Ok(result);
         }
         if matches!(topic, "progress" | "attention") {
-            return self.progress_orders(resource, topic, &p, &board);
+            let mut page = self.progress_orders(resource, topic, &p, &board)?;
+            // These share the authorized board snapshot and its version. An
+            // active project can still have an explicit dispatch pause.
+            page["board_enabled"] = json!(board.enabled);
+            page["automatic"] = json!(board.automatic);
+            page["dispatch_paused"] = json!(board.dispatch.paused());
+            return Ok(page);
         }
         if topic == "groups" {
             let uid = field(resource, "instance")?;
