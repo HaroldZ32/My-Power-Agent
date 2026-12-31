@@ -11,6 +11,10 @@ fn when(ms: &Value) -> String {
 fn status(code: &str) -> &str {
     match code {
         "verified" => tr("Verified", "已核实"),
+        "registered" => tr("Registered", "已登记"),
+        "revised" => tr("Revised", "已修订"),
+        "withdrawn" => tr("Withdrawn", "已撤回"),
+        "already_issued" => tr("Already issued", "已签发"),
         "waiting" => tr("Decision record", "请求记录"),
         "pending" => tr("Pending", "待处理"),
         "deferred" => tr("Deferred", "已暂缓"),

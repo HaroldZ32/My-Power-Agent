@@ -794,7 +794,7 @@ pub fn is_personal_plan_tool(name: &str) -> bool {
 }
 
 pub fn is_personal_chat_tool(name: &str) -> bool {
-    PersonalTool::parse(name).is_some()
+    PersonalTool::parse(name).is_some() || crate::store::is_assignment_tool(name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

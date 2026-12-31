@@ -687,6 +687,19 @@ fn register(
         if !chat { return conflict("assignment_item_reserved"); }
         return Ok(Err(replay(db,t,spec,&op)?))
     }
+    if db
+        .prepare(
+            "SELECT 1 FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND protocol=3",
+        )?
+        .exists([source])?
+    {
+        return conflict("assignment_item_reserved");
+    }
+    // Existing operations have already returned above. A freshly accepted
+    // secretary goal must use the private ledger even for its first call.
+    if !t["assignment_capability"].is_null() {
+        return conflict("assignment_intake_required");
+    }
     let operation = mint_random_hex(16)?;
     map_call(call, source, "root", spec.item, &operation)?;
     Ok(Ok(operation))
@@ -753,7 +766,9 @@ pub(super) fn tool_inner(
                 && action::ORDER_CONTROLS
                     .iter()
                     .any(|(name, _)| req["args"]["action"] == *name));
-    if !office_action
+    let assignment_action = assignment::is_assignment_tool(field(req, "tool")?);
+    if !assignment_action
+        && !office_action
         && !dismiss
         && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
         && !manager_action
@@ -789,7 +804,13 @@ pub(super) fn tool_inner(
     if args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
-    if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
+    if !assignment_action && assignment::consumed_answer(tx, t)? {
+        return conflict("resume_already_consumed");
+    }
+    if !assignment_action
+        && t["resume_id"].is_string()
+        && (args.get("items").is_some() || args.get("item").is_some())
+    {
         return conflict("resume_requires_bound_item");
     }
     let call = Call {
@@ -801,6 +822,39 @@ pub(super) fn tool_inner(
     };
     if !call.secretary() && !direct::allows_call(&origin, call.tool, args) {
         return conflict("office_dispatch_not_authorized");
+    }
+    if assignment_action {
+        if !call.secretary()
+            || t["to"]["role"] != "secretary"
+            || origin["assignment_capability"] != "intake"
+            || !assignment::can_intake(tx, t)?
+        {
+            return conflict("assignment_secretary_required");
+        }
+        let result = if call.tool == "assignment_read" {
+            assignment::page(tx, field(&t["to"], "identity")?, args)?
+        } else {
+            let source = (call.tool == "assignment_create")
+                .then(|| source(tx, &origin))
+                .transpose()?;
+            assignment::execute(
+                tx,
+                assignment::Input {
+                    turn: t,
+                    live: &goal_snapshot(tx, t)?,
+                    call: &call.id,
+                    source: source.as_deref(),
+                },
+                call.tool,
+                args,
+            )?
+        };
+        return call
+            .record(
+                &json!({"kind":"assignment","view":"private_assignments"}),
+                result,
+            )
+            .map(ControlOutcome::plain);
     }
     if dismiss {
         return follow::propose(tx, &call, &origin);

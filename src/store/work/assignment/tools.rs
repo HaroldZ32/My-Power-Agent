@@ -1,0 +1,61 @@
+//! The intake contract belongs only to the local secretary v2 surface.
+use super::*;
+
+pub fn is_assignment_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "assignment_create" | "assignment_revise" | "assignment_withdraw" | "assignment_read"
+    )
+}
+
+pub fn assignment_tools() -> Vec<Value> {
+    let reference = json!({"type":"string","minLength":1,"maxLength":256});
+    let number = json!({"type":"integer","minimum":1});
+    let mut limits = action::create_schema(action::Entry::Directory, false)["properties"].clone();
+    let fields = limits.as_object_mut().unwrap();
+    for key in [
+        "items",
+        "action",
+        "outcome",
+        "item",
+        "project_ref",
+        "pending",
+        "dispatch",
+        "after",
+    ] {
+        fields.remove(key);
+    }
+    limits["restrictions"] = json!({"type":"string","minLength":1,"description":"Other hard requirements in the user's brief."});
+    let mut delta = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
+        "project_ref":reference,"new_project":{"type":"string","minLength":1,"description":"Name requested for a project that does not yet exist."},
+        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"Only create a project, only staff a project, only register, or request actual work."},
+        "goal":{"type":"string","minLength":1},"constraints":{"type":"object","additionalProperties":false,"properties":limits},
+        "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
+    }});
+    let mut item = delta.clone();
+    item["properties"]["item"] = number.clone();
+    item["required"] = json!(["item", "goal", "intent"]);
+    let mut batch = item.clone();
+    batch.as_object_mut().unwrap().remove("required");
+    batch["properties"]["items"] = json!({"type":"array","minItems":1,"maxItems":16,"items":item});
+    batch["oneOf"] =
+        json!([{"required":["item","goal","intent"]},{"required":["items"],"maxProperties":1}]);
+    delta["properties"]["replace_sources"] = json!({"type":"boolean","description":"With explicit source_indices, replace the previous selection instead of appending. An empty selection detaches it."});
+    delta["description"]=json!("Only fields that changed. Use the complete updated goal if changing it. Constraints merge by field.");
+    let cancel = json!({"type":"object","additionalProperties":false,"properties":{
+        "item":number,"assignment_ref":reference,"expected_revision":number},
+        "required":["item","assignment_ref","expected_revision"]});
+    let mut edit = cancel.clone();
+    edit["properties"]["changes"] = delta;
+    edit["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("changes"));
+    vec![
+        json!({"name":"assignment_create","description":"Register each independent delegated goal with a stable positive item number per user turn. Use items for a batch. For attachments select ordered 1-based source_indices on each item. Keep the original number across retries. Registration alone never proves dispatch.","inputSchema":batch}),
+        json!({"name":"assignment_revise","description":"Revise or pause a verified assignment before issuance. Use a stable positive item number within this turn, the assignment reference and its current revision.","inputSchema":edit}),
+        json!({"name":"assignment_withdraw","description":"Withdraw a verified assignment before issuance. Keep the original operation and existing project or staff.","inputSchema":cancel}),
+        json!({"name":"assignment_read","description":"Read private assignments. Fetch one by assignment_ref, start a list (optionally prioritize a selected_ref or project_ref), or continue with cursor alone. An excerpt never authorizes a change.","inputSchema":{"type":"object","additionalProperties":false,"properties":{
+            "assignment_ref":reference,"selected_ref":reference,"project_ref":reference,"cursor":{"type":"string","minLength":1,"maxLength":2048}}}}),
+    ]
+}

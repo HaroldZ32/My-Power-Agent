@@ -13,7 +13,7 @@ use agent_channel::orchestrator::exec::{
 };
 use agent_channel::orchestrator::{GitSyncAction, OrchestratorState};
 use agent_channel::storage::{StorageGuard, FORMAT};
-use agent_channel::store::{sha256_bytes, Error, HomeViews, Store, Wake};
+use agent_channel::store::{sha256_bytes, ControlCommand, Error, HomeViews, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +66,10 @@ fn worker(
 ) {
     while let Some(job) = jobs.blocking_recv() {
         let home = matches!(&job.kind, WorkerOp::Control(cmd) if HomeViews::document(cmd));
+        let advancing = matches!(
+            &job.kind,
+            WorkerOp::Control(ControlCommand::AdvanceAssignment)
+        );
         let mut reply = match job.kind {
             WorkerOp::Channel { agent, request } => {
                 match store.execute_with_events(&agent, &request) {
@@ -113,6 +117,9 @@ fn worker(
             WorkerReply::Control(Ok(value)) if home => Some(value),
             _ => None,
         };
+        if views.take_assignment_wake() && !advancing {
+            event_bus.wake_assignments();
+        }
         if let Some(stamp) = views.finish(document) {
             event_bus.invalidate_home(stamp);
         }
@@ -657,6 +664,11 @@ async fn serve(
     let mut maintenance = memory.maintenance();
     let (background_tx, background_rx) = watch::channel(false);
     control_plane.start_runtime(background_rx.clone());
+    let assignment_watch = {
+        let cp = control_plane.clone();
+        let stop = background_rx.clone();
+        tokio::spawn(async move { cp.watch_assignments(stop).await })
+    };
     let manager_watch = {
         let cp = control_plane.clone();
         let stop = background_rx.clone();
@@ -786,6 +798,7 @@ async fn serve(
         let _ = work_task.await;
     }
     for task in [
+        assignment_watch,
         manager_watch,
         secretary_watch,
         scheduler_task,

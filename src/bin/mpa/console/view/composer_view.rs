@@ -459,6 +459,18 @@ impl App {
                         String::new()
                     };
                     let source = &call["source"];
+                    if source["kind"] == "assignment" {
+                        let state = match text(&call["state"]) {
+                            "registered" => tr("Assignment registered", "交办已登记"),
+                            "revised" => tr("Assignment revised", "交办已修订"),
+                            "withdrawn" => tr("Assignment withdrawn", "交办已撤回"),
+                            "already_issued" => tr("Order already issued", "已有工单"),
+                            "verified" => tr("Assignments checked", "已查询交办"),
+                            _ => tr("Assignment receipt", "交办回执"),
+                        };
+                        logs.push(format!("{state} · {}{count}", logs_at(call)));
+                        continue;
+                    }
                     let issuer = if call["state"] == "verified" {
                         tr("Verified", "已核实")
                     } else {

@@ -178,7 +178,16 @@ fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
             plans::delegation::Interruption::Cancelled,
         )?;
     }
-    db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
+    if let Some(key) = db
+        .query_row(
+            "DELETE FROM chat_sessions WHERE identity=? RETURNING session",
+            [identity],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        assignment::invalidate(db, assignment::Scope::Session(key))?;
+    }
     db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','item_pending','item_deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
     manager_queue::cancel_declined(db)?;
     release_empty_reservations(db)?;
@@ -870,6 +879,12 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
             params![call, key, session],
             |r| stored_json(r.get(0)?),
         )?;
+        if event["tool"]
+            .as_str()
+            .is_some_and(assignment::is_assignment_tool)
+        {
+            assignment::check_evidence(db, &recipient.address.identity, &result)?;
+        }
         output["call"] = event;
         if result["state"] != "waiting" {
             output["result"] = result;

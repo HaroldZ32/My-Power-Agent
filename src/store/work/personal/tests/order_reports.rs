@@ -106,7 +106,7 @@ fn dispatch(s: &mut Store, items: u64) -> Vec<String> {
     user["dispatch_protocol"] = json!(2);
     user["text"] = json!(mint_random_hex(16).unwrap());
     s.secretary(&user).unwrap();
-    let turn = launch(&s.db, "issue").unwrap();
+    let turn = dispatch_v2::legacy_launch(&s.db, "issue");
     let spec =
         json!({"project_ref":uid,"work_kind":"change","outcome":mint_random_hex(16).unwrap()});
     let mut args = json!({"action":"create"});

@@ -159,7 +159,7 @@ fn secretary_setup(op: &str) -> (Store, Value) {
     seed["text"] = json!(opaque());
     seed["dispatch_protocol"] = json!(2);
     s.secretary(&seed).unwrap();
-    let t = launch(&s.db, &key).unwrap();
+    let t = dispatch_v2::legacy_launch(&s.db, &key);
     assert_eq!(t["dispatch_protocol"], 2);
     assert_ne!(t["review_required"], true);
     (s, t)

@@ -1,0 +1,88 @@
+//! A single advance, its children, and its completion share one short
+//! transaction. No host, network, filesystem, or model work belongs here.
+use super::*;
+
+fn advance(db: &Connection, id: &str) -> Result<Value> {
+    let current = facts::load(db, id)?;
+    if current.ceiling["capability"] != "intake" {
+        return conflict("assignment_consumer_upgrade_required");
+    }
+    let facts = current.facts(db)?;
+    let step = decide::decide(&facts);
+    // Intake-only assignments have no signing or planning capability.
+    // Persist only the fact that we checked a revision. A later read
+    // recomputes status, so this receipt can never authorize an action.
+    let effect_unavailable = matches!(
+        step,
+        Step::BindProject | Step::Plan | Step::ReserveManager | Step::Issue
+    );
+    Ok(json!({"revision":current.revision,"checked":true,"intake_only":effect_unavailable}))
+}
+
+fn apply(tx: &Transaction<'_>, key: &str, version: i64) -> Result<()> {
+    let (id, target, after, upper) = tx.query_row(
+        "SELECT assignment_id,target,cursor,upper_bound FROM assignment_outbox
+        WHERE kind='advance' AND dedup=? AND version=? AND state='pending'",
+        params![key, version],
+        |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                stored_json(r.get(1)?)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        },
+    )?;
+    let receipt = if let Some(id) = id {
+        advance(tx, &id)?
+    } else {
+        if !outbox::expand(
+            tx,
+            key,
+            version,
+            &target,
+            after.ok_or_else(|| Error::Conflict("missing_assignment_cursor".into()))?,
+            upper.ok_or_else(|| Error::Conflict("missing_assignment_bound".into()))?,
+        )? {
+            return Ok(());
+        }
+        json!({"expanded":true})
+    };
+    tx.execute(
+        "UPDATE assignment_outbox SET state='done',receipt=?,failures=0,error=NULL
+        WHERE kind='advance' AND dedup=? AND version=? AND state='pending'",
+        params![receipt.to_string(), key, version],
+    )?;
+    Ok(())
+}
+
+pub(super) fn backoff(
+    db: &Connection,
+    key: &str,
+    version: i64,
+    time: i64,
+    code: &str,
+) -> Result<()> {
+    db.execute("UPDATE assignment_outbox SET failures=failures+1,error=?1,due_ms=?2+min(300000,500*(1<<min(failures,10)))
+        WHERE kind='advance' AND dedup=?3 AND version=?4 AND state='pending'",params![code,time,key,version])?;
+    Ok(())
+}
+
+pub(in crate::store) fn consume(db: &mut Connection, time: i64) -> Result<Value> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer'='intake' AND due_ms<=?
+        ORDER BY due_ms,dedup LIMIT 1",[time],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
+    if let Some((key, version)) = item {
+        match apply(&tx, &key, version).and_then(|()| Ok(tx.commit()?)) {
+            Ok(()) => {}
+            Err(error) => {
+                // Failed SQL or a failed commit rolls back only this consumer.
+                // Another fact can supersede this version before the retry.
+                backoff(db, &key, version, time, error.code())?;
+            }
+        }
+    } else {
+        tx.commit()?;
+    }
+    Ok(json!({"due_ms":outbox::next(db)?}))
+}

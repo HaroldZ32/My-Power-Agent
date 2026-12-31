@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 const DATA: u8 = 1;
 const SCOPE: u8 = 2;
+const ASSIGNMENT: u8 = 4;
 
 pub struct HomeViews {
     instance: String,
@@ -36,14 +37,18 @@ impl Store {
                 // A new chat session alone does not invalidate a first send.
                 // Replacement/revocation first deletes the old session.
                 let flag = match table {
+                    "assignment_outbox" => ASSIGNMENT,
                     "chat_sessions" if op == Action::SQLITE_INSERT => DATA,
                     "chat_sessions" | "chat_profiles" | "person_profiles" | "secretary_service"
                     | "model_profiles" | "model_defaults" | "director_manager"
                     | "director_devices" | "projects" | "project_instances" | "project_members"
                     | "work_boards" => SCOPE,
-                    "personal_turns" | "chat_requests" | "chat_calls" | "personal_host_slots" => {
-                        DATA
-                    }
+                    "personal_turns"
+                    | "chat_requests"
+                    | "chat_calls"
+                    | "personal_host_slots"
+                    | "assignments"
+                    | "assignment_revisions" => DATA,
                     _ => return,
                 };
                 changed.fetch_or(flag, Ordering::Relaxed);
@@ -54,6 +59,10 @@ impl Store {
 }
 
 impl HomeViews {
+    pub fn take_assignment_wake(&self) -> bool {
+        self.changed.fetch_and(!ASSIGNMENT, Ordering::Relaxed) & ASSIGNMENT != 0
+    }
+
     pub fn document(command: &ControlCommand) -> bool {
         let ControlCommand::Work(WorkCommand::Secretary { request }) = command else {
             return false;
@@ -62,6 +71,7 @@ impl HomeViews {
             request["action"].as_str(),
             Some(
                 "personal.list"
+                    | "personal.assignments"
                     | "personal.receipt"
                     | "personal.send"
                     | "personal.legacy_receipt"
@@ -85,7 +95,7 @@ impl HomeViews {
     /// A single authority change invalidates all contact-specific cursors
     /// belonging to this home, including cached summaries of other peers.
     pub fn finish(&mut self, document: Option<&mut Value>) -> Option<Value> {
-        let flags = self.changed.swap(0, Ordering::Relaxed);
+        let flags = self.changed.swap(0, Ordering::Relaxed) & !ASSIGNMENT;
         if flags == 0 && document.is_none() {
             return None;
         }

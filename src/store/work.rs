@@ -4,6 +4,7 @@ use super::*;
 pub mod action;
 pub(super) mod address;
 mod admission;
+pub(super) mod assignment;
 pub(super) mod availability;
 mod composition;
 pub(super) mod continuation;

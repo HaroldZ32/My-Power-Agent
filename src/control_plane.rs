@@ -106,6 +106,7 @@ pub struct EventBus {
     // The private home view is a single local human audience. Never mix
     // invalidation watermarks into a model's internal wakeup stream.
     home: watch::Sender<Value>,
+    assignments: watch::Sender<()>,
     briefings: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
@@ -121,8 +122,13 @@ impl EventBus {
             human_mail: tokio::sync::watch::channel(()).0,
             personal: broadcast::channel(256).0,
             home: watch::channel(Value::Null).0,
+            assignments: watch::channel(()).0,
             briefings: tokio::sync::watch::channel(()).0,
         }
+    }
+
+    pub fn wake_assignments(&self) {
+        self.assignments.send_replace(());
     }
 
     pub fn publish(
@@ -443,6 +449,32 @@ impl ControlPlaneHandle {
 
     pub(crate) fn roster(&self) -> &Roster {
         &self.roster
+    }
+
+    // Subscribe before the first indexed read. A writer racing with a read
+    // advances the watch version, including between the reply and select.
+    pub async fn watch_assignments(&self, mut stop: watch::Receiver<bool>) {
+        use std::time::Duration;
+        let mut wake = self.event_bus.assignments.subscribe();
+        while !*stop.borrow() {
+            wake.borrow_and_update();
+            let delay = match self.send_control(ControlCommand::AdvanceAssignment).await {
+                Ok(reply) => reply["due_ms"]
+                    .as_i64()
+                    .map(|due| due.saturating_sub(now_ms()).max(0) as u64),
+                Err(_) if self.jobs.is_closed() => break,
+                Err(_) => Some(1_000),
+            };
+            if delay == Some(0) {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            tokio::select! {
+                _=stop.changed()=>break,
+                res=wake.changed()=>if res.is_err(){wake=self.event_bus.assignments.subscribe()},
+                _=tokio::time::sleep(Duration::from_millis(delay.unwrap_or(0))),if delay.is_some()=>{},
+            }
+        }
     }
 
     pub fn event_bus(&self) -> &EventBus {

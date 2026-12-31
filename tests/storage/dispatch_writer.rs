@@ -632,6 +632,36 @@ fn writer_61_preserves_old_evidence_and_rolls_back_the_entire_rebuild() {
 }
 
 #[test]
+fn writer_61_keeps_legacy_v2_turns_and_questions_without_granting_intake() {
+    let f = writer_60_with_gaps();
+    let history = |db: &Connection| {
+        db.prepare("SELECT json_array('turn',request_id,identity,body) FROM personal_turns
+            UNION ALL SELECT json_array('question',id,turn,call_id,state,revision,body) FROM chat_requests
+            UNION ALL SELECT json_array('call',id,turn,tool,args,result) FROM chat_calls ORDER BY 1").unwrap()
+            .query_map([],|r|r.get::<_,String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let before = history(&Connection::open(&f.mailbox).unwrap());
+    assert_eq!(before.len(), 8);
+    assert_eq!(f.report("storage-check")["databases"][0]["min_writer"], 60);
+    let migrated = f.report("storage-migrate");
+    assert_eq!(migrated["databases"][0]["min_writer"], 61);
+    assert_eq!(migrated["counts"]["assignments"], 0);
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(history(&db), before);
+    assert!(!db
+        .prepare(
+            "SELECT 1 FROM personal_turns WHERE body->>'assignment_capability' IS NOT NULL
+           UNION ALL SELECT 1 FROM assignment_revisions UNION ALL SELECT 1 FROM assignment_outbox"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap());
+    drop(db);
+    assert_eq!(f.report("storage-check")["counts"]["assignments"], 0);
+}
+
+#[test]
 fn writer_61_refuses_partial_ledgers_and_mixed_dispatch_proofs() {
     let f = mapped();
     let db = Connection::open(&f.mailbox).unwrap();

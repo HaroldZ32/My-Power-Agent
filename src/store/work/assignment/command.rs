@@ -1,0 +1,496 @@
+//! The channel authenticates a local composer turn, never a proposed source.
+//! A transport retry may use another call id. An edit has its own human turn
+//! and immutable receipt, but keeps the original root operation forever.
+use super::*;
+use facts::Record;
+
+pub(in crate::store::work) struct Input<'a> {
+    pub turn: &'a Value,
+    pub live: &'a Value,
+    pub call: &'a str,
+    pub source: Option<&'a str>,
+}
+
+// Hydration already checks the decided leaf and the original authenticated
+// composer. Only a plain question can clarify intake. A plan edit, seat
+// selection or dispatch-specific question belongs to its existing operation.
+pub(in crate::store::work) fn can_intake(db: &Connection, t: &Value) -> Result<bool> {
+    if t["assignment_capability"] != "intake" || t["staffing_resume"].is_object() {
+        return Ok(false);
+    }
+    if t["resume_id"].is_null() {
+        return Ok(t["parent_turn"].is_null() && t["source"] == "local_human_composer");
+    }
+    if t["runner"] != "host" || t["trigger_kind"] != "leaf" || !t["operation_id"].is_null() {
+        return Ok(false);
+    }
+    Ok(db.prepare("SELECT 1 FROM chat_requests q
+        JOIN chat_requests root ON root.id=q.body->>'root_question_id' AND root.identity=q.identity
+            AND root.turn=q.turn AND root.session=q.session AND root.kind='question'
+            AND root.body->>'root_question_id'=root.id AND root.body->>'operation_id' IS NULL
+        JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
+        WHERE q.turn=?1 AND q.session=?2 AND q.identity=?3 AND root.id=?4 AND q.id=?5
+         AND q.receipt->>'resume_id'=?6 AND q.kind='question' AND c.tool='chat_question'
+         AND q.state='answered' AND q.decision->>'decision'='answer' AND q.body->>'operation_id' IS NULL
+         AND NOT EXISTS (SELECT 1 FROM dispatch_call_items WHERE question_id=root.id)
+         AND NOT EXISTS (SELECT 1 FROM chat_requests WHERE turn=q.turn AND body->>'call_turn'=?6)")?
+        .exists(params![field(t,"parent_turn")?,field(t,"session")?,field(&t["to"],"identity")?,
+            field(t,"root_question_id")?,field(t,"resume_decision_id")?,field(t,"request_id")?])?)
+}
+
+pub(in crate::store::work) fn consumed_answer(db: &Connection, t: &Value) -> Result<bool> {
+    if t["resume_id"].is_null() || t["assignment_capability"].is_null() {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM assignment_revisions WHERE turn=? AND authority->>'$.answer.root'=?",
+        )?
+        .exists(params![
+            field(t, "parent_turn")?,
+            field(t, "root_question_id")?
+        ])?)
+}
+
+fn reject() -> Error {
+    Error::Request("invalid_assignment_arguments".into())
+}
+fn fields(value: &Value, keys: &[&str]) -> Result<()> {
+    models::check_fields(value, keys).map_err(|_| reject())
+}
+
+fn check_limits(limits: &Value) -> Result<()> {
+    fields(
+        limits,
+        &[
+            "restrictions",
+            "work_kind",
+            "review",
+            "route",
+            "meeting_when",
+            "reserve_decision",
+            "delivery",
+            "write_scope",
+            "require_independent",
+            "no_reply",
+            "assignee_ref",
+        ],
+    )?;
+    let mut check = limits.clone();
+    if check
+        .as_object_mut()
+        .unwrap()
+        .remove("restrictions")
+        .is_some()
+    {
+        field(limits, "restrictions")?;
+    }
+    check["action"] = json!("create");
+    check["outcome"] = json!("_");
+    check["pending"] = json!("unbound");
+    check
+        .as_object_mut()
+        .unwrap()
+        .entry("work_kind")
+        .or_insert(json!("read_only"));
+    action::decode_create(&check, action::Entry::Directory, false)?;
+    Ok(())
+}
+
+fn patch(r: &mut Record, delta: &Value) -> Result<()> {
+    if delta.get("goal").is_some() {
+        r.goal = field(delta, "goal")?.to_owned();
+    }
+    if let Some(intent) = delta.get("intent") {
+        if !intent.is_string() {
+            return Err(reject());
+        }
+        r.intent = serde_json::from_value(intent.clone()).map_err(|_| reject())?;
+    }
+    if let Some(v) = delta.get("paused") {
+        r.paused = v.as_bool().ok_or_else(reject)?;
+    }
+    if let Some(limits) = delta.get("constraints") {
+        check_limits(limits)?;
+        for (k, v) in limits.as_object().unwrap() {
+            r.constraints[k] = v.clone();
+        }
+        check_limits(&r.constraints)?;
+    }
+    Ok(())
+}
+
+impl Input<'_> {
+    fn origin_turn(&self) -> Result<&str> {
+        field(
+            self.turn,
+            if self.turn["resume_id"].is_string() {
+                "parent_turn"
+            } else {
+                "request_id"
+            },
+        )
+    }
+
+    fn sources(&self, delta: &Value) -> Result<Vec<SourceRef>> {
+        let turn = self.origin_turn()?;
+        let node = field(self.turn, "origin_node")?;
+        let count = self.turn["local_sources"].as_array().map_or(0, Vec::len) as u32;
+        let indices = match delta.get("source_indices") {
+            Some(indices) => {
+                serde_json::from_value::<Vec<u32>>(indices.clone()).map_err(|_| reject())?
+            }
+            None if count > 0 => return invalid("select_assignment_sources"),
+            None => Vec::new(),
+        };
+        let mut used = BTreeSet::new();
+        indices
+            .into_iter()
+            .map(|index| {
+                if index == 0 || index > count || !used.insert(index) {
+                    return Err(reject());
+                }
+                Ok(SourceRef {
+                    origin_node: node.into(),
+                    kind: SourceKind::Local,
+                    locator: Locator {
+                        turn: turn.into(),
+                        version: 1,
+                        index,
+                    },
+                    digest: None,
+                })
+            })
+            .collect()
+    }
+
+    fn project(&self, db: &Connection, delta: &Value, r: &mut Record) -> Result<()> {
+        if delta.get("new_project").is_some() {
+            if delta.get("project_ref").is_some() || r.uid.is_some() || r.creation.is_some() {
+                return conflict("assignment_project_bound");
+            }
+            let name = field(delta, "new_project")?;
+            validate_project_name(name)?;
+            r.project = Some(name.to_owned());
+        }
+        if let Some(uid) = delta.get("project_ref") {
+            let id = uid.as_str().ok_or_else(reject)?;
+            if r.uid.as_deref().is_some_and(|old| old != id) || r.creation.is_some() {
+                return conflict("assignment_project_bound");
+            }
+            let frozen = self.turn["project_refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["project_ref"] == id)
+                .ok_or_else(|| Error::Conflict("assignment_project_unavailable".into()))?;
+            let name = field(frozen, "project")?;
+            if !self
+                .live
+                .as_array()
+                .is_some_and(|list| list.contains(frozen))
+                || !secretary::report_access(db, name, id)?
+            {
+                return conflict("assignment_project_unavailable");
+            }
+            if r.uid.is_none() {
+                // Freeze the very first binding. A later project selection can
+                // only use an existing team if it was already verified when
+                // the assignment was accepted. A new appointment never turns
+                // a staffing-dependent goal into an existing-team dispatch.
+                let prior = if r.revision == 1 && r.ceiling.is_null() {
+                    Some(frozen.clone())
+                } else {
+                    db.query_row(
+                        "SELECT p.value FROM assignments a
+                        JOIN personal_turns t ON t.request_id=a.origin_turn
+                        JOIN json_each(t.body,'$.project_refs') p
+                        WHERE a.id=? AND t.identity=a.audience AND p.value->>'project_ref'=?",
+                        params![r.id, id],
+                        |row| stored_json(row.get(0)?),
+                    )
+                    .optional()?
+                };
+                r.needs_appointment = prior
+                    .as_ref()
+                    .is_none_or(|p| !p["leader"].is_string() || !p["appointment"].is_string());
+                r.authority["project"] = prior.unwrap_or_else(|| frozen.clone());
+            }
+            r.uid = Some(id.to_owned());
+            r.project = Some(name.to_owned());
+        }
+        Ok(())
+    }
+
+    fn create(&self, db: &Connection, item: i64, delta: &Value) -> Result<Record> {
+        fields(
+            delta,
+            &[
+                "item",
+                "project_ref",
+                "new_project",
+                "goal",
+                "intent",
+                "paused",
+                "constraints",
+                "source_indices",
+            ],
+        )?;
+        let source = self.source.ok_or_else(reject)?;
+        if db.prepare("SELECT 1 FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND (item=? OR protocol!=3)")?
+            .exists(params![source,item])?{return conflict("assignment_item_reserved")}
+        let mut r = Record {
+            id: mint_random_hex(16)?,
+            revision: 1,
+            operation: mint_random_hex(16)?,
+            audience: field(&self.turn["to"], "identity")?.into(),
+            uid: None,
+            project: None,
+            creation: None,
+            goal: field(delta, "goal")?.into(),
+            intent: serde_json::from_value(delta["intent"].clone()).map_err(|_| reject())?,
+            constraints: json!({}),
+            sources: self.sources(delta)?,
+            reviews: vec![],
+            authority: json!({"session":self.turn["session"],"office":self.turn["assignment_office"],
+                "capability":self.turn["assignment_capability"]}),
+            ceiling: Value::Null,
+            needs_appointment: true,
+            withdrawn: false,
+            paused: false,
+            order: None,
+            dispatch: None,
+        };
+        patch(&mut r, delta)?;
+        self.project(db, delta, &mut r)?;
+        Ok(r)
+    }
+
+    fn store(&self, db: &Connection, r: &Record, item: i64) -> Result<()> {
+        let source = self.source.ok_or_else(reject)?;
+        db.execute("INSERT INTO assignments(id,source_id,item,operation_id,issuer,device,audience,origin_turn,
+            needs_appointment,authority,revision,bound_uid,created_ms) VALUES(?,?,?,?,'0','local',?,?,?,?,1,?,?)",
+            params![r.id,source,item,r.operation,r.audience,self.origin_turn()?,
+                r.needs_appointment,r.ceiling.to_string(),r.uid,now_ms()])?;
+        db.execute("INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,assignment_ref)
+            VALUES(?,3,'root',?,?,?)",params![source,item,r.operation,r.id])?;
+        Ok(())
+    }
+
+    fn edit(&self, db: &Connection, args: &Value, withdraw: bool) -> Result<Record> {
+        let id = field(args, "assignment_ref")?;
+        let rev = args["expected_revision"].as_i64().ok_or_else(reject)?;
+        let mut r = facts::load(db, id)?;
+        if !r.visible(db, field(&self.turn["to"], "identity")?)? {
+            return not_found("assignment_not_found");
+        }
+        if r.revision != rev || r.withdrawn {
+            return conflict("assignment_revision_changed");
+        }
+        if r.order.is_some() {
+            return Ok(r);
+        }
+        if r.dispatch
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "unsent" | "cancelled"))
+        {
+            return conflict("assignment_reconcile_required");
+        }
+        if !view::shown(db, self.turn, id, rev)? {
+            return conflict("assignment_reference_required");
+        }
+        if withdraw {
+            fields(args, &["item", "assignment_ref", "expected_revision"])?;
+        } else {
+            fields(
+                args,
+                &["item", "assignment_ref", "expected_revision", "changes"],
+            )?;
+            let delta = &args["changes"];
+            fields(
+                delta,
+                &[
+                    "project_ref",
+                    "new_project",
+                    "goal",
+                    "intent",
+                    "paused",
+                    "constraints",
+                    "source_indices",
+                    "replace_sources",
+                ],
+            )?;
+            if delta.as_object().unwrap().is_empty() {
+                return Err(reject());
+            }
+            patch(&mut r, delta)?;
+            self.project(db, delta, &mut r)?;
+            if let Some(mode) = delta.get("replace_sources") {
+                if mode.as_bool().ok_or_else(reject)? {
+                    if delta.get("source_indices").is_none() {
+                        return invalid("select_assignment_sources");
+                    }
+                    r.sources.clear();
+                }
+            }
+            // The same human turn may also carry material for other goals.
+            // An omitted field never changes this assignment's selection.
+            if delta.get("source_indices").is_some() {
+                for source in self.sources(delta)? {
+                    if !r.sources.iter().any(|old| {
+                        old.kind == source.kind
+                            && old.origin_node == source.origin_node
+                            && old.locator == source.locator
+                    }) {
+                        r.sources.push(source);
+                    }
+                }
+            }
+            r.authority["session"] = self.turn["session"].clone();
+            // Revisions cannot enable an effect on a historic intake.
+        }
+        r.withdrawn = withdraw;
+        r.revision += 1;
+        Ok(r)
+    }
+
+    fn command(&self, db: &Connection, kind: &str, args: &Value) -> Result<Value> {
+        let key = self.origin_turn()?;
+        let item = args["item"]
+            .as_i64()
+            .filter(|i| *i > 0)
+            .ok_or_else(reject)?;
+        let digest = sha256_hex(&args.to_string());
+        if let Some((id, op, revision, old, answer)) = db
+            .query_row(
+                "SELECT a.id,a.operation_id,r.revision,r.digest,r.authority->>'$.answer.resume' FROM assignment_revisions r
+             JOIN assignments a ON a.id=r.assignment_id WHERE r.turn=? AND r.kind=? AND r.item=?",
+                params![key, kind, item],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,row.get::<_,Option<String>>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            if answer.as_deref()!=self.turn["resume_id"].as_str(){return conflict("assignment_item_reserved")}
+            if old != digest {
+                return conflict("assignment_item_changed");
+            }
+            if !facts::load(db, &id)?.visible(db, field(&self.turn["to"], "identity")?)? {
+                return not_found("assignment_not_found");
+            }
+            return Ok(receipt(&id, &op, revision, item, kind));
+        }
+        if consumed_answer(db, self.turn)? {
+            return conflict("resume_already_consumed");
+        }
+        if self.turn["review_required"] == true {
+            return conflict("review_required");
+        }
+        let mut r = if kind == "create" {
+            self.create(db, item, args)?
+        } else {
+            self.edit(db, args, kind == "withdraw")?
+        };
+        if let Some(order) = &r.order {
+            return Ok(
+                json!({"state":"already_issued","assignment_ref":r.id,"revision":r.revision,
+                "operation_id":r.operation,"order_id":order,"item":item}),
+            );
+        }
+        for source in self.turn["review_sources"].as_array().into_iter().flatten() {
+            if !r.reviews.contains(source) {
+                r.reviews.push(source.clone());
+            }
+        }
+        if r.sources.len() > 64 || r.constraints.to_string().len() + r.goal.len() > 8192 {
+            return invalid("assignment_too_large");
+        }
+        // Keep the authenticated composer as the revision key. The actual
+        // continuation call belongs to a different turn in chat_calls.
+        let call_id = if let Some(resume) = self.turn["resume_id"].as_str() {
+            r.authority["answer"] = json!({"resume":resume,"root":self.turn["root_question_id"],
+                 "question":self.turn["resume_decision_id"],"call":self.call});
+            None
+        } else {
+            if let Some(obj) = r.authority.as_object_mut() {
+                obj.remove("answer");
+            }
+            Some(self.call)
+        };
+        if r.revision == 1 {
+            r.ceiling=r.authority.clone();
+            self.store(db, &r, item)?;
+        } else if db.execute("UPDATE assignments SET revision=revision+1,bound_uid=?,needs_appointment=?,withdrawn_ms=?
+            WHERE id=? AND revision=? AND withdrawn_ms IS NULL
+             AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=assignments.source_id AND o.slot=assignments.item-1)",
+            params![r.uid,r.needs_appointment,r.withdrawn.then(now_ms),r.id,r.revision-1])? != 1 {
+            return conflict("assignment_revision_changed");
+        }
+        db.execute("INSERT INTO assignment_revisions(assignment_id,revision,kind,turn,item,call_id,digest,
+            origin_node,intent,project,project_uid,goal,constraints_json,sources,review_refs,authority,manager_epoch,paused,created_ms)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![r.id,r.revision,kind,key,item,call_id,digest,field(self.turn,"origin_node")?,
+                json!(r.intent).as_str(),r.project,r.uid,r.goal,r.constraints.to_string(),json!(r.sources).to_string(),
+                json!(r.reviews).to_string(),r.authority.to_string(),r.authority["office"]["epoch"].as_i64(),r.paused,now_ms()])?;
+        if !outbox::register(db, &r.id)? {
+            return conflict("assignment_registration_failed");
+        }
+        Ok(receipt(&r.id, &r.operation, r.revision, item, kind))
+    }
+}
+
+fn receipt(id: &str, op: &str, revision: i64, item: i64, kind: &str) -> Value {
+    let state = match kind {
+        "withdraw" => "withdrawn",
+        "revise" => "revised",
+        _ => "registered",
+    };
+    json!({"state":state,"assignment_ref":id,"operation_id":op,"revision":revision,"item":item})
+}
+
+pub(in crate::store::work) fn execute(
+    tx: &Transaction<'_>,
+    input: Input<'_>,
+    tool: &str,
+    args: &Value,
+) -> Result<Value> {
+    if input.turn["origin_node"] != origin(tx)? {
+        return conflict("assignment_source_unavailable");
+    }
+    let kind = match tool {
+        "assignment_create" => "create",
+        "assignment_revise" => "revise",
+        "assignment_withdraw" => "withdraw",
+        _ => return invalid("invalid_assignment_action"),
+    };
+    tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,'',?,?,?)",
+        params![input.call,field(input.turn,"session")?,field(input.turn,"request_id")?,tool,
+            args.to_string(),json!({"state":"accepting"}).to_string(),now_ms()])?;
+    if kind == "create" && args.get("items").is_some() {
+        if !input.turn["resume_id"].is_null() {
+            return conflict("resume_requires_bound_item");
+        }
+        fields(args, &["items"])?;
+        let batch = args["items"]
+            .as_array()
+            .filter(|b| (1..=16).contains(&b.len()))
+            .ok_or_else(reject)?;
+        let mut seen = BTreeSet::new();
+        let mut replies = Vec::new();
+        for entry in batch {
+            if !seen.insert(entry["item"].as_i64()) {
+                return invalid("duplicate_assignment_item");
+            }
+            replies.push(input.command(tx, kind, entry)?);
+        }
+        Ok(json!({"state":"registered","items":replies}))
+    } else {
+        input.command(tx, kind, args)
+    }
+}
