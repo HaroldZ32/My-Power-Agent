@@ -518,7 +518,12 @@ pub(super) fn launch(
         if saved.is_object() && saved["model"] != json!(member.sub_model) {
             return conflict("sub_model_binding_mismatch");
         }
-        sub = Some((member.sub_model.clone(), saved["effort"].clone()));
+        sub = Some((
+            member.sub_model.clone(),
+            saved["effort"].clone(),
+            uid,
+            member.hired_ms,
+        ));
         runtime
     } else {
         let state = service_settings(db)?;
@@ -529,9 +534,12 @@ pub(super) fn launch(
     };
     seat.available(db)?;
     let mut result = json!(seat);
-    if let Some((model, effort)) = sub {
+    if let Some((model, effort, instance, hired_ms)) = sub {
         result["sub_model"] = json!(model);
         result["sub_effort"] = effort;
+        result["resident_binding"] = json!(sha256_hex(
+            &json!([instance, owner, hired_ms, result]).to_string()
+        ));
     } else {
         result["appointment"] = service_appointment(db, owner)?
             .ok_or_else(|| Error::Conflict("stale_role_session".into()))?;

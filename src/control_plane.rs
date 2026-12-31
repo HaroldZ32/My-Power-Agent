@@ -1163,6 +1163,60 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }
 
+    /// A deferred start is bound to the same project instance and appointment.
+    /// Missing process metadata alone must never authorize a launch.
+    pub(crate) async fn paused_start_marker(
+        &self,
+        project: &ProjectRecord,
+        agent: &AgentRecord,
+    ) -> Result<String, ControlError> {
+        if agent.project_name.as_deref() != Some(project.name.as_str()) {
+            return Err(ControlError::Conflict("agent_project_changed".into()));
+        }
+        let seat = self
+            .work(crate::store::WorkCommand::RoleLaunch {
+                project: Some(project.name.clone()),
+                owner: agent.id.clone(),
+                version: None,
+            })
+            .await?;
+        let binding = seat["resident_binding"]
+            .as_str()
+            .ok_or_else(|| ControlError::Conflict("resident_selection_changed".into()))?;
+        Ok(json!({"deferred_resident_start":binding,"identity":agent.identity}).to_string())
+    }
+
+    async fn start_deferred_residents(&self, project: &ProjectRecord) {
+        for member in &project.members {
+            let id = &member.agent_id;
+            if member.lifecycle_status != "idle" || self.orchestrator.hooks().is_host_running(id) {
+                continue;
+            }
+            let Ok(agent) = self.get_agent(id).await else {
+                continue;
+            };
+            let Some(marker) = agent.recovery_snapshot_json.as_deref() else {
+                continue;
+            };
+            if agent.pid.is_some()
+                || agent.subagent_pid.is_some()
+                || agent.host_session_id.is_some()
+                || agent.lifecycle_status != "idle"
+                || self
+                    .paused_start_marker(project, &agent)
+                    .await
+                    .ok()
+                    .as_deref()
+                    != Some(marker)
+            {
+                continue;
+            }
+            // The status transition already committed. Restart reports a failed
+            // launch against the affected seat, independently of its peers.
+            let _ = self.restart_agent_locked(id, None).await;
+        }
+    }
+
     pub async fn set_project_status(
         &self,
         project_name: &str,
@@ -1185,6 +1239,8 @@ impl ControlPlaneHandle {
         expected_active_runs: Option<usize>,
         chat_request_id: Option<&str>,
     ) -> Result<ProjectRecord, ControlError> {
+        let resuming =
+            status == "active" && self.get_project(project_name).await?.status == "paused";
         let val = self
             .send_control(ControlCommand::SetProjectStatusChecked {
                 project_name: project_name.to_owned(),
@@ -1197,6 +1253,8 @@ impl ControlPlaneHandle {
                 chat_request_id: chat_request_id.map(str::to_owned),
             })
             .await?;
+        let project: ProjectRecord = serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))?;
         match status {
             "paused" => {
                 self.orchestrator
@@ -1209,6 +1267,10 @@ impl ControlPlaneHandle {
                     .hooks()
                     .on_project_resumed(project_name)
                     .map_err(ControlError::Internal)?;
+                if resuming && !project.members.is_empty() {
+                    self.start_deferred_residents(&project).await;
+                    return self.get_project(project_name).await;
+                }
             }
             "aborted" => {
                 self.orchestrator
@@ -1218,8 +1280,7 @@ impl ControlPlaneHandle {
             }
             _ => {}
         }
-        serde_json::from_value(val)
-            .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
+        Ok(project)
     }
 
     pub async fn delete_project(
