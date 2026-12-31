@@ -371,6 +371,7 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
         "review_required",
         "review_sources",
         "project_refs",
+        "goal_refs",
         "project_set_ref",
     ] {
         if let Some(v) = parent.get(k) {

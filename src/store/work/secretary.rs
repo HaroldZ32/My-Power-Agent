@@ -125,13 +125,10 @@ pub(in crate::store::work) fn report_access(
 
 pub(super) fn dispatch_access(db: &Connection, project: &str, uid: &str) -> Result<Option<i64>> {
     let s = Service::load(db)?;
-    Ok((s.policy.allow.contains("create")
-        && s.policy.roots.contains_key(project)
-        && s.bindings["instances"][project] == uid)
-        .then_some(s.version))
+    Ok(s.can_create(project, uid).then_some(s.version))
 }
 
-struct Service {
+pub(super) struct Service {
     id: String,
     version: i64,
     policy: Policy,
@@ -139,7 +136,17 @@ struct Service {
 }
 
 impl Service {
-    fn load(db: &Connection) -> Result<Self> {
+    pub(super) fn can_create(&self, project: &str, uid: &str) -> bool {
+        self.policy.allow.contains("create")
+            && self.policy.roots.contains_key(project)
+            && self.bindings["instances"][project] == uid
+    }
+
+    pub(super) fn version(&self) -> i64 {
+        self.version
+    }
+
+    pub(super) fn load(db: &Connection) -> Result<Self> {
         let (id, version, policy, bindings) = db.query_row(
             "SELECT agent,version,policy,bindings FROM secretary_service WHERE slot=1",
             [],

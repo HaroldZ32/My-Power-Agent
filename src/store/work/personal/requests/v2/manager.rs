@@ -56,7 +56,9 @@ fn bound_review(
     limits["reviewed"] = json!(false);
     limits["review_sources"] = parent["review_sources"].clone();
     let mut effect = json!({"kind":"goal","action":"create","target":{"project":limits["project"],"instance":limits["project_ref"]},
-        "input":limits["create"],"dispatcher":limits["manager"],"leader":limits["leader"]});
+        "input":limits["create"],"dispatcher":limits["manager"],"leader":limits["leader"],
+        "secretary_direct":secretary_direct(&parent, &limits),
+        "assignee":limits["resolved_assignee"]["agent"]});
     if delegated {
         effect["manager_state"] = json!(state);
         effect["attempt"] = json!(attempt);

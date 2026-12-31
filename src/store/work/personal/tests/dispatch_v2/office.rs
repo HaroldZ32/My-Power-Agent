@@ -49,7 +49,7 @@ fn dispatch_v2_secretary_reviews_are_independent_and_idempotent() {
     let second = s.secretary(&sibling).unwrap().value;
     assert_eq!(second["state"], "needs_review", "{second}");
     assert_ne!(second["request"], first["request"]);
-    let issued = s.secretary(&tool(&t, &spec)).unwrap().value;
+    let issued = reviewed_goal(&mut s, &tool(&t, &spec));
     assert!(issued["goal"].is_string(), "{issued}");
     let key = field(&t, "request_id").unwrap();
     finish(

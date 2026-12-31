@@ -1,7 +1,7 @@
 //! Role decisions use real personal-turn receipts. A deliberately fabricated
 //! tool invocation is checked by the store even if the host never offered it.
 use super::*;
-mod direct;
+pub(in crate::store::work::personal::tests) mod direct;
 
 fn appoint(s: &Store, level: i64) {
     let current = director::appointment(&s.db).unwrap();
@@ -11,7 +11,7 @@ fn appoint(s: &Store, level: i64) {
     director::replace_appointment(&s.db, id.as_deref(), &policy).unwrap();
 }
 
-fn officer(level: i64) -> Store {
+pub(in crate::store::work::personal::tests) fn officer(level: i64) -> Store {
     let s = appointment_store();
     appoint(&s, level);
     bind_chat(&s.db);
@@ -38,7 +38,7 @@ fn end_chat(db: &Connection, key: &str) {
     assert_eq!(t["status"], "waiting", "{t}");
 }
 
-fn board(db: &Connection) -> Board {
+pub(super) fn board(db: &Connection) -> Board {
     Board::load(db, &Store::query_project(db, "delta").unwrap().unwrap()).unwrap()
 }
 

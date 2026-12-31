@@ -22,6 +22,32 @@ fn work(s: &mut Store, mut args: Value) -> Value {
 }
 
 fn setup(op: &str) -> (Store, Value) {
+    if matches!(
+        op,
+        "chat_goal.create" | "chat_order.create" | "chat_order.reassign"
+    ) {
+        use secretary_progress::manager_routing::{direct::open_direct, officer};
+        let mut s = officer(2);
+        if op == "chat_order.reassign" {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: "8383".into(),
+                name: "8383".into(),
+                token_hash: sha256_hex(&opaque()),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+            work(
+                &mut s,
+                json!({"action":"join","agent":"8383","harness":"codex"}),
+            );
+        }
+        let t = open_direct(&mut s, &opaque(), "manager", None);
+        return (s, t);
+    }
+    secretary_setup(op)
+}
+
+fn secretary_setup(op: &str) -> (Store, Value) {
     let mut s = store();
     if op == "chat_order.enable" {
         s.execute_control(ControlCommand::CreateProject {
@@ -185,6 +211,12 @@ fn goal(s: &mut Store, t: &Value, register: bool) -> Value {
         args["dispatch"] = json!("register");
     }
     let result = s.secretary(&call(t, "chat_goal", args)).unwrap().value;
+    let result = if t["model"]["origin"] == "secretary" {
+        assert_eq!(result["state"], "needs_review");
+        approve(s, &result).unwrap()
+    } else {
+        result
+    };
     assert!(result["goal"].is_string(), "{result}");
     result
 }
@@ -655,6 +687,32 @@ fn exercise(row: &Row) -> String {
     assert_eq!(saved["receipt"], done);
     assert_eq!(mapped(&s), items + 1);
     "review_replay".to_owned()
+}
+
+// The same operations stay direct for an authenticated manager above.
+// The secretary may only propose the exact effect for human approval.
+#[test]
+fn v26_secretary_assignments_require_approval_even_with_standing_access() {
+    for op in [
+        "chat_goal.create",
+        "chat_order.create",
+        "chat_order.reassign",
+    ] {
+        let row = rows().find(|r| r.operation == op).unwrap();
+        let (mut s, t) = secretary_setup(op);
+        let req = call(&t, row.selector().0, args(&mut s, &t, &row));
+        let before = board(&s).version;
+        let card = s.secretary(&req).unwrap().value;
+        assert_eq!(card["state"], "needs_review", "{op}: {card}");
+        assert_eq!(s.secretary(&req).unwrap().value["request"], card["request"]);
+        assert_eq!(board(&s).version, before);
+        let done = approve(&mut s, &card).unwrap();
+        assert!(
+            done["goal"].is_string() || done["order_id"].is_string(),
+            "{op}: {done}"
+        );
+        assert_eq!(board(&s).version, before + 1);
+    }
 }
 
 #[test]

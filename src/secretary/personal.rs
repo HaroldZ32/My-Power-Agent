@@ -578,20 +578,33 @@ impl ControlPlaneHandle {
         if turn["dispatch_protocol"] == 2 {
             input["dispatch_protocol"] = json!(2);
             let can_read = !secretary || turn["business_reads"] == true;
-            let refs = turn["project_refs"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let directory = || {
+                ["project_refs", "goal_refs"]
+                    .into_iter()
+                    .flat_map(|key| turn[key].as_array().into_iter().flatten())
+            };
+            let refs = directory()
                 .filter(|_| can_read)
                 .take(64)
-                .map(|r| json!({"name":r["project"],"project_ref":r["project_ref"]}))
+                .map(|r| {
+                    let mut entry = json!({"name":r["project"],"project_ref":r["project_ref"]});
+                    if secretary {
+                        entry["goal_route"] = json!(if r["manager"].is_string() {
+                            "manager"
+                        } else if r["ineligible_manager_epoch"].is_number() {
+                            "manager_not_authorized"
+                        } else {
+                            "direct_review"
+                        });
+                        entry["goal_only"] = json!(r["goal_only"] == true);
+                    }
+                    entry
+                })
                 .collect::<Vec<_>>();
             input["project_refs"] = json!(refs);
             if can_read {
                 input["project_set_ref"] = turn["project_set_ref"].clone();
-                input["project_list_truncated"] = json!(turn["project_refs"]
-                    .as_array()
-                    .is_some_and(|a| a.len() > 64));
+                input["project_list_truncated"] = json!(directory().nth(64).is_some());
             }
             if secretary || turn["dispatch_role"].is_string() {
                 input["planning_guidance"] = json!(prompts::dispatch_v2(if secretary {

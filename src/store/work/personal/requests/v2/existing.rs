@@ -153,6 +153,7 @@ pub(super) fn propose(
     // preview validates the original grant, live appointment, board and scope.
     // receipt() has inherited any disclosures from the parent turn.
     if call.tool == "chat_order"
+        && !(call.secretary() && matches!(name, "create" | "reassign"))
         && call.turn["review_required"] != true
         && spec["review"] != "before_dispatch"
     {

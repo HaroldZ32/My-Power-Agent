@@ -118,16 +118,17 @@ fn dispatch(s: &mut Store, items: u64) -> Vec<String> {
         args["items"] = json!(vec![spec; items as usize]);
     }
     let reply=s.secretary(&json!({"action":"personal.tool","request_id":"issue","tool":"chat_goal","actor":turn["to"]["id"],"attempt":turn["starts"],"args":args})).unwrap().value;
-    let roots = if items == 1 {
-        vec![field(&reply, "goal").unwrap().to_owned()]
-    } else {
-        reply["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| field(r, "goal").unwrap().to_owned())
-            .collect()
-    };
+    let proposals = reply["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(&reply));
+    let roots = proposals
+        .iter()
+        .map(|card| {
+            let issued = dispatch_v2::approve_dispatch(s, card);
+            field(&issued, "goal").unwrap().to_owned()
+        })
+        .collect();
     finish(&s.db,&json!({"action":"personal.finish","request_id":"issue","answer":mint_random_hex(8).unwrap()})).unwrap();
     roots
 }

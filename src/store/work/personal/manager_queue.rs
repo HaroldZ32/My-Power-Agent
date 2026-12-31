@@ -372,11 +372,17 @@ impl Job {
         {
             return conflict("stale_appointment");
         }
-        let version = secretary::dispatch_access(db, project, uid)?
-            .ok_or_else(|| Error::Conflict("manager_not_authorized".into()))?;
-        if self.call.is_some() && limits["manager_version"] != version {
-            return conflict("manager_service_changed");
-        }
+        // Personal handoffs were revalidated against the live office and
+        // service revision by constraints above. Only the project API needs
+        // the secretary's separate standing creation grant.
+        let version = if self.call.is_some() {
+            limits["manager_version"]
+                .as_i64()
+                .ok_or_else(|| Error::Conflict("manager_service_changed".into()))?
+        } else {
+            secretary::dispatch_access(db, project, uid)?
+                .ok_or_else(|| Error::Conflict("manager_not_authorized".into()))?
+        };
         // An API manager recommends one sealed creation. A new, unrelated
         // order does not change the recipient, policy or execution grant
         // rechecked above. Older persisted replies included the board
@@ -529,6 +535,9 @@ impl Job {
             .complete(tx, Manager, &self.attempt, reply)?;
         let result = match reply["submission"]["recommendation"].as_str() {
             Some("as_requested") => issuance::create(tx, &self.operation, &self.constraints),
+            Some("needs_review") if self.call.is_some() && self.constraints["reviewed"] == true => {
+                issuance::create(tx, &self.operation, &self.constraints)
+            }
             Some("needs_review") if self.call.is_none() => {
                 // A caller who already confirmed the same frozen effect
                 // does not have to confirm it a second time.

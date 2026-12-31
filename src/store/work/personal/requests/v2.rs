@@ -13,21 +13,46 @@ use action::{Create, Entry, Review, Route, WriteLimits};
 pub(in crate::store::work::personal) use manager::manager_review;
 
 pub(in crate::store::work::personal) fn snapshot(db: &Connection, turn: &Value) -> Result<Value> {
+    let mut refs = goal_snapshot(db, turn)?;
+    refs.as_array_mut()
+        .unwrap()
+        .retain(|r| r["goal_only"] != true);
+    Ok(refs)
+}
+
+// A local human can address a new goal to an appointed manager or review a
+// one-off direct dispatch. Neither gives the secretary standing project access.
+// Keep these extra references out of every other operation's project_refs.
+pub(in crate::store::work::personal) fn goal_snapshot(
+    db: &Connection,
+    turn: &Value,
+) -> Result<Value> {
     snapshot_with_office(db, turn, &director::appointment(db)?)
+}
+
+pub(in crate::store::work::personal) fn goal_projects(t: &Value) -> impl Iterator<Item = &Value> {
+    ["project_refs", "goal_refs"]
+        .into_iter()
+        .flat_map(|k| t[k].as_array().into_iter().flatten())
 }
 
 fn snapshot_with_office(db: &Connection, turn: &Value, office: &Value) -> Result<Value> {
     let mut refs = Vec::new();
+    let secretary = (turn["model"]["origin"] == "secretary")
+        .then(|| secretary::Service::load(db))
+        .transpose()?;
     let mut names=db.prepare("SELECT i.project,i.uid FROM project_instances i JOIN projects p ON p.name=i.project WHERE p.status='active' ORDER BY i.project")?;
     for pair in names.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (project, uid) = pair?;
         let manager = office["agent"].is_string()
             && director::authority::permits_dispatch(&office["policy"], &project, &uid, now_ms());
-        let service = if turn["model"]["origin"] == "secretary" {
-            let Some(version) = secretary::dispatch_access(db, &project, &uid)? else {
+        let mut goal_only = false;
+        let service = if let Some(service) = &secretary {
+            goal_only = !service.can_create(&project, &uid);
+            if goal_only && turn["business_reads"] != true {
                 continue;
-            };
-            Some(version)
+            }
+            Some(service.version())
         } else if (turn["dispatch_role"] == "leader"
             && turn["to"]["instance"] == uid
             && turn["to"]["project"] == project)
@@ -81,19 +106,23 @@ fn snapshot_with_office(db: &Connection, turn: &Value, office: &Value) -> Result
             continue;
         }
         let delegate = manager && service.is_some();
-        refs.push(json!({"project":project,"project_ref":uid,"inbound":board.dispatch.allowed.unwrap_or_else(||vec![".".into()]),
+        let mut entry = json!({"project":project,"project_ref":uid,"inbound":board.dispatch.allowed.unwrap_or_else(||vec![".".into()]),
             "leader":leader,"appointment":term,"manager_version":service,"candidates":candidates,
             "manager":if delegate{office["agent"].clone()}else{Value::Null},
-            "manager_epoch":if delegate{office["epoch"].clone()}else{Value::Null}}));
+            "manager_epoch":if delegate{office["epoch"].clone()}else{Value::Null}});
+        if goal_only {
+            entry["goal_only"] = json!(true);
+        }
+        if service.is_some() && !manager && office["agent"].is_string() {
+            entry["ineligible_manager_epoch"] = office["epoch"].clone();
+        }
+        refs.push(entry);
     }
     Ok(json!(refs))
 }
 
 pub(super) fn assignee_refs(t: &Value, resource: &Value, result: &mut Value) {
-    let Some(r) = t["project_refs"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let Some(r) = goal_projects(t)
         .find(|x| x["project_ref"] == resource["instance"] && x["project"] == resource["project"])
     else {
         return;
@@ -117,6 +146,21 @@ pub(super) fn assignee_refs(t: &Value, resource: &Value, result: &mut Value) {
     }
 }
 
+pub(super) fn check_goal_choice(db: &Connection, t: &Value, selected: &Value) -> Result<()> {
+    let matches =
+        |r: &Value| r["project_ref"] == selected["instance"] && r["project"] == selected["project"];
+    if !goal_projects(t).any(matches)
+        || !goal_snapshot(db, t)?
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(matches)
+    {
+        return conflict("stale_project_instance");
+    }
+    Ok(())
+}
+
 pub(super) fn check_choice(db: &Connection, t: &Value, selected: &Value) -> Result<()> {
     let live = snapshot(db, t)?;
     for list in [&t["project_refs"], &live] {
@@ -137,15 +181,29 @@ fn project_grant(
     uid: &str,
     reference: Option<&str>,
 ) -> Result<(Value, Value)> {
-    let refs = snapshot(db, origin)?;
-    let find = |arr: &Value| {
-        arr.as_array()
-            .and_then(|a| a.iter().find(|r| r["project_ref"] == uid))
-            .cloned()
-            .ok_or_else(|| Error::Conflict("outside_appointment".into()))
-    };
-    let mut limits = find(&origin["project_refs"])?;
-    let live = find(&refs)?;
+    let frozen = origin["project_refs"].as_array().into_iter().flatten();
+    resolve_project(db, origin, uid, reference, frozen)
+}
+
+fn resolve_project<'a>(
+    db: &Connection,
+    origin: &Value,
+    uid: &str,
+    reference: Option<&str>,
+    mut frozen: impl Iterator<Item = &'a Value>,
+) -> Result<(Value, Value)> {
+    let outside = || Error::Conflict("outside_appointment".into());
+    let mut limits = frozen
+        .find(|r| r["project_ref"] == uid)
+        .cloned()
+        .ok_or_else(outside)?;
+    let live = goal_snapshot(db, origin)?
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["project_ref"] == uid)
+        .cloned()
+        .ok_or_else(outside)?;
     for k in [
         "project",
         "leader",
@@ -153,6 +211,8 @@ fn project_grant(
         "manager",
         "manager_epoch",
         "manager_version",
+        "ineligible_manager_epoch",
+        "goal_only",
     ] {
         if live[k] != limits[k] {
             return conflict("appointment_changed");
@@ -187,7 +247,13 @@ pub(in crate::store::work::personal) fn constraints(
     let Some(uid) = &spec.project_ref else {
         return conflict("missing_project_instance");
     };
-    let (mut limits, live) = project_grant(db, origin, uid, spec.assignee_ref.as_deref())?;
+    let (mut limits, live) = resolve_project(
+        db,
+        origin,
+        uid,
+        spec.assignee_ref.as_deref(),
+        goal_projects(origin),
+    )?;
     let inbound: Vec<String> = decode(limits["inbound"].to_string())?;
     let current: Vec<String> = decode(live["inbound"].to_string())?;
     spec.effective_scope(WriteLimits {
@@ -198,6 +264,8 @@ pub(in crate::store::work::personal) fn constraints(
     })?;
     if spec.route == Route::Leader {
         limits["manager"] = Value::Null;
+    } else if limits["ineligible_manager_epoch"].is_number() {
+        return conflict("manager_not_authorized_for_project");
     }
     if let Some(id) = limits["manager"].as_str() {
         limits["manager_identity"] = json!(address::person(db, id)?.address.identity);
@@ -270,6 +338,10 @@ fn bind(
         ));
     }
     start(tx, &source, operation, limits, &spec)
+}
+
+fn secretary_direct(origin: &Value, limits: &Value) -> bool {
+    origin["model"]["origin"] == "secretary" && limits["manager"].is_null()
 }
 
 fn start(
@@ -368,7 +440,9 @@ fn card(call: &Call<'_>, spec: &Create, operation: &str, limits: Option<&Value>)
     };
     let mut result = if let Some(limits) = limits {
         let effect = json!({"kind":"goal","action":"create","target":{"project":limits["project"],"instance":limits["project_ref"]},
-            "input":spec,"dispatcher":limits["manager"],"leader":limits["leader"]});
+            "input":spec,"dispatcher":limits["manager"],"leader":limits["leader"],
+            "secretary_direct":secretary_direct(call.turn, limits),
+            "assignee":limits["resolved_assignee"]["agent"]});
         let review = sha256_hex(&json!([operation, effect, limits]).to_string());
         child.ask(
             "plan",
@@ -383,11 +457,8 @@ fn card(call: &Call<'_>, spec: &Create, operation: &str, limits: Option<&Value>)
             "operation_id":operation,"create":spec,"missing":"write_scope"
         }))?
     } else {
-        let live = snapshot(call.db, call.turn)?;
-        let candidates = call.turn["project_refs"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let live = goal_snapshot(call.db, call.turn)?;
+        let candidates = goal_projects(call.turn)
             .filter(|r| {
                 live.as_array()
                     .is_some_and(|a| a.iter().any(|p| p["project_ref"] == r["project_ref"]))
@@ -782,7 +853,8 @@ pub(super) fn tool_inner(
                     reply["reason"] = json!(e.code());
                 }
                 Ok(limits)
-                    if origin["review_required"] == true
+                    if secretary_direct(&origin, &limits)
+                        || origin["review_required"] == true
                         || spec.review == Review::BeforeDispatch =>
                 {
                     reply = card(&call, &spec, &operation, Some(&limits))?;

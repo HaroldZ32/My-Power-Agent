@@ -67,12 +67,17 @@ pub(super) const DISPATCH: &str = concat!(
 );
 
 pub(super) const SECRETARY: &str = concat!(
-    "Forward the human's own brief. The server chooses the authorized dispatcher. ",
+    "Forward the human's brief with chat_goal. The default route is the appointed manager. ",
+    "Use route=leader only on explicit human instruction to bypass the manager. Direct dispatch requires a human review. ",
+    "A goal_only reference permits proposing a new goal only. A message cannot dispatch work. ",
+    "Do not change appointments or message people as a fallback for a blocked handoff. ",
     "Do not survey profiles, residents, attention or delegations as a prerequisite. ",
     "Never make a second assignment when the manager is temporarily unavailable. ",
     "After a rejected appointment, honor that decision and continue only independent instructions ",
     "for existing members. Keep private memory with its owner. Never request a fresh user message ",
-    "to reset available tools."
+    "to reset available tools. ",
+    "For factual questions, stop looking up information once verified facts answer the question. ",
+    "Respect the requested level of detail and omit unrelated fields from the reply."
 );
 
 pub(super) fn office(manager: bool) -> String {

@@ -310,13 +310,30 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
             label(&e["target"]["instance"]),
             input["item"]
         ));
+        if e["secretary_direct"] == true {
+            lines.push(
+                tr(
+                    "Approve this one direct dispatch by the secretary without the manager?",
+                    "是否批准秘书本次直接派单，不经总经理？",
+                )
+                .into(),
+            );
+            if let Some(id) = e["assignee"].as_str() {
+                lines.push(format!("{} #{}", tr("Assigned member", "指定成员"), id));
+            }
+        }
         lines.push(format!(
-            "{} #{} · {} #{}",
+            "{} #{}",
             tr("Leader", "负责人"),
-            label(&e["leader"]),
-            tr("Manager", "经理"),
-            label(&e["dispatcher"])
+            label(&e["leader"])
         ));
+        if e["dispatcher"].is_string() {
+            lines.push(format!(
+                "{} #{}",
+                tr("Manager", "总经理"),
+                label(&e["dispatcher"])
+            ));
+        }
         for (key, en, zh) in [
             ("outcome", "Outcome", "成果"),
             ("scope", "Scope", "范围"),
@@ -856,4 +873,24 @@ fn v2_matter_dismiss_displays_the_local_effect_and_distinct_versions() {
     let done = receipt(&serde_json::json!({"id":"card","state":"done","revision":1,
         "matter_id":"CM-01","status":"cancelled","matter_revision":8}));
     assert!(done.contains("CM-01") && done.contains("v8"), "{done}");
+}
+
+#[test]
+fn v2_direct_review_names_the_route_and_recipient() {
+    let effect = serde_json::json!({"kind":"goal","action":"create","secretary_direct":true,
+      "leader":"8381","assignee":"8382","input":{"item":1,"outcome":"O-1"},
+      "target":{"project":"delta","instance":"uid-1"}});
+    let panel = review(
+        &serde_json::json!({"kind":"plan","revision":1,"review_id":"review-1","effect":effect}),
+    );
+    for field in [
+        "#8381",
+        "#8382",
+        "delta",
+        "uid-1",
+        "O-1",
+        tr("direct dispatch", "直接派单"),
+    ] {
+        assert!(panel.contains(field), "{panel}");
+    }
 }
