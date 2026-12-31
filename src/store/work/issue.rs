@@ -398,6 +398,16 @@ pub(super) fn edit(
                     return invalid("requires_user");
                 }
                 let mut task = json!({"scope":v["module"],"outcome":format!("Investigate {}: {}",id,field(&v,"actual")?),"acceptance":v["expected"]});
+                if r.get("additional_acceptance").is_some() {
+                    if actor != "0" {
+                        return invalid("requires_user");
+                    }
+                    // Provider-only instructions belong to the reviewed order.
+                    // Do not change the issue shared with the caller.
+                    let original = field(&v, "expected")?;
+                    let extra = field(r, "additional_acceptance")?;
+                    task["acceptance"] = json!(format!("{original}\n{extra}"));
+                }
                 if actor == "0" && p.snapshot_id.is_some() && r.get("write_paths").is_some() {
                     task["write_paths"] = r["write_paths"].clone();
                 }
