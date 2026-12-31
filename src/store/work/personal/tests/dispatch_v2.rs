@@ -52,8 +52,11 @@ pub(super) fn approve_dispatch(s: &mut Store, proposal: &Value) -> Value {
     assert_eq!(proposal["state"], "needs_review", "{proposal}");
     let q = requests::get(&s.db, field(proposal, "request").unwrap()).unwrap();
     assert_eq!(q["operation_id"], proposal["operation_id"]);
-    let req = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],
+    let mut req = json!({"action":"personal.decide","id":q["id"],"revision":q["revision"],
         "decision":"approve","review_id":q["review_id"]});
+    if let Some(format) = q["effect"].get("direct_format") {
+        req["presented_format"] = format.clone();
+    }
     s.secretary(&req).unwrap().value
 }
 

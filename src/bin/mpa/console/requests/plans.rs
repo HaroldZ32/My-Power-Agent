@@ -626,6 +626,27 @@ fn describe(r: &Value, actionable: bool) -> String {
         format!("{cat} · {uni}"),
         format!("{}  {}", tr("Request", "原话"), label(&r["original"])),
     ];
+    let effect = &r["effect"];
+    if effect["secretary_direct"] == true && effect["bypassed_manager"].is_string() {
+        lines.insert(
+            0,
+            format!(
+                "{} #{} · {} {} · {} · {} #{} · {}",
+                tr("Bypass manager", "绕过总经理"),
+                label(&effect["bypassed_manager"]),
+                tr("Term", "任期"),
+                effect["manager_epoch"],
+                label(&effect["target"]["project"]),
+                tr("Leader", "负责人"),
+                label(&effect["leader"]),
+                if effect["input"]["dispatch"] == "execute" {
+                    tr("May start work", "获批后可开工")
+                } else {
+                    tr("No start", "不开工")
+                }
+            ),
+        );
+    }
     if r["envelope"]["review"] == "before_dispatch" {
         lines.push(
             tr(

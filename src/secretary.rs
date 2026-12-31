@@ -3,6 +3,7 @@
 mod assistant;
 mod continuity;
 mod conversation;
+pub const DIRECT_REVIEW_FORMAT: &str = "secretary.direct.manager.v1";
 pub(crate) const MAX_DRAFT_BYTES: usize = 512 * 1024;
 mod drafts;
 mod manager_queue;
