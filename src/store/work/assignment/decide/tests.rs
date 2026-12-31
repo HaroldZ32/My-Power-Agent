@@ -77,6 +77,11 @@ case!(expired_vote, Wait(DecisionExpired), Issue, expired:true);
 case!(same_person_new_term, Wait(ManagerChanged), Issue, manager_changed:true, decision:true);
 case!(leader_drift, Wait(LeaderChanged), Issue, leader_changed:true, decision:true);
 
+// Additional independent guards outside the 30 named plan cases.
+case!(review_blocks_issue, Wait(ReviewRequired), Plan | ReserveManager | BindProject | Issue, review:true, decision:true);
+case!(unavailable_source, Wait(SourceUnavailable), Plan | ReserveManager | Issue, sources_ready:false);
+case!(staffing_already_done, Complete, Plan | ReserveManager | Issue, intent:Intent::Staff, staffing_done:true);
+
 #[test]
 fn five_invariants_over_every_flight_and_authority_combination() {
     let mut cases = 0;
@@ -116,6 +121,31 @@ fn five_invariants_over_every_flight_and_authority_combination() {
                     flight,
                     ..ready()
                 };
+                // Keep the plan's denominator. Check each guard independently
+                // against every original combination, without weakening it.
+                for blocked in [
+                    Facts {
+                        review: true,
+                        ..input.clone()
+                    },
+                    Facts {
+                        sources_ready: false,
+                        ..input.clone()
+                    },
+                    Facts {
+                        intent: Intent::Staff,
+                        staffing_done: true,
+                        ..input.clone()
+                    },
+                ] {
+                    assert!(
+                        !matches!(
+                            decide(&blocked),
+                            Plan | ReserveManager | BindProject | Issue
+                        ),
+                        "{blocked:?}"
+                    );
+                }
                 let step = decide(&input);
                 assert_eq!(step, decide(&input));
                 let writes = matches!(step, Plan | ReserveManager | BindProject | Issue);

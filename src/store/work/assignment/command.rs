@@ -193,7 +193,29 @@ impl Input<'_> {
             {
                 return conflict("assignment_project_unavailable");
             }
-            r.authority["project"] = frozen.clone();
+            if r.uid.is_none() {
+                // Freeze the very first binding. A later project selection can
+                // only use an existing team if it was already verified when
+                // the assignment was accepted. A new appointment never turns
+                // a staffing-dependent goal into an existing-team dispatch.
+                let prior = if r.revision == 1 && r.ceiling.is_null() {
+                    Some(frozen.clone())
+                } else {
+                    db.query_row(
+                        "SELECT p.value FROM assignments a
+                        JOIN personal_turns t ON t.request_id=a.origin_turn
+                        JOIN json_each(t.body,'$.project_refs') p
+                        WHERE a.id=? AND t.identity=a.audience AND p.value->>'project_ref'=?",
+                        params![r.id, id],
+                        |row| stored_json(row.get(0)?),
+                    )
+                    .optional()?
+                };
+                r.needs_appointment = prior
+                    .as_ref()
+                    .is_none_or(|p| !p["leader"].is_string() || !p["appointment"].is_string());
+                r.authority["project"] = prior.unwrap_or_else(|| frozen.clone());
+            }
             r.uid = Some(id.to_owned());
             r.project = Some(name.to_owned());
         }
@@ -241,9 +263,6 @@ impl Input<'_> {
         };
         patch(&mut r, delta)?;
         self.project(db, delta, &mut r)?;
-        if let Some(uid) = &r.uid {
-            r.needs_appointment = facts::leader(db, uid)?.is_none();
-        }
         Ok(r)
     }
 
@@ -407,10 +426,10 @@ impl Input<'_> {
         if r.revision == 1 {
             r.ceiling=r.authority.clone();
             self.store(db, &r, item)?;
-        } else if db.execute("UPDATE assignments SET revision=revision+1,bound_uid=?,withdrawn_ms=?
+        } else if db.execute("UPDATE assignments SET revision=revision+1,bound_uid=?,needs_appointment=?,withdrawn_ms=?
             WHERE id=? AND revision=? AND withdrawn_ms IS NULL
              AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=assignments.source_id AND o.slot=assignments.item-1)",
-            params![r.uid,r.withdrawn.then(now_ms),r.id,r.revision-1])? != 1 {
+            params![r.uid,r.needs_appointment,r.withdrawn.then(now_ms),r.id,r.revision-1])? != 1 {
             return conflict("assignment_revision_changed");
         }
         db.execute("INSERT INTO assignment_revisions(assignment_id,revision,kind,turn,item,call_id,digest,

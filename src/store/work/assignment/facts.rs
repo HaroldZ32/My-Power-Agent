@@ -31,7 +31,8 @@ pub(super) fn load(db: &Connection, id: &str) -> Result<Record> {
           a.needs_appointment,a.withdrawn_ms IS NOT NULL,r.paused,o.order_id,
           (SELECT t.state FROM dispatch_actions x JOIN dispatch_attempts t USING(action,operation,attempt)
              WHERE x.source=a.source_id AND x.slot=a.item-1
-             ORDER BY CASE t.state WHEN 'unknown' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END LIMIT 1)
+             ORDER BY CASE t.state WHEN 'unknown' THEN 0 WHEN 'sent' THEN 1
+                 WHEN 'reserved' THEN 2 WHEN 'completed' THEN 3 ELSE 4 END,x.action LIMIT 1)
          FROM assignments a JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision
          LEFT JOIN order_dispatch o ON o.source=a.source_id AND o.slot=a.item-1 WHERE a.id=?",
         [id],|r|Ok(Record{
@@ -54,10 +55,10 @@ fn json_error(e: serde_json::Error) -> rusqlite::Error {
 pub(super) fn leader(db: &Connection, uid: &str) -> Result<Option<(String, String)>> {
     Ok(db
         .query_row(
-            "SELECT m.agent_id,j.value FROM project_instances i
-        JOIN project_members m ON m.project_name=i.project AND m.is_leader=1
-        JOIN work_boards b ON b.project=i.project AND b.body->>'leader'=m.agent_id
-        JOIN json_each(b.body,'$.appointments') j ON j.key=m.agent_id
+            "SELECT seat.key,j.value FROM project_instances i
+        JOIN work_boards b ON b.project=i.project AND b.body->>'enabled'=1
+        JOIN json_each(b.body,'$.seats') seat ON seat.key=b.body->>'leader'
+        JOIN json_each(b.body,'$.appointments') j ON j.key=seat.key
         WHERE i.uid=? AND j.type='text' AND length(j.value)>0",
             [uid],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -149,7 +150,12 @@ impl Record {
         } else {
             InFlight::None
         };
-        let original = &self.ceiling["project"];
+        // A later binding records its first verified project on the revision.
+        // The immutable intake ceiling must still match revision one exactly.
+        let original = self
+            .ceiling
+            .get("project")
+            .unwrap_or(&self.authority["project"]);
         let changed = !self.needs_appointment
             && original["leader"].is_string()
             && appointed.as_ref().is_none_or(|(id, term)| {

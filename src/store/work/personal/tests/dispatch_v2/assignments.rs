@@ -191,6 +191,21 @@ fn assignments_page_is_read_only_has_a_stable_upper_bound_and_rechecks_access() 
         "assignment_cursor_expired"
     );
     assert!(query(&mut s, &target).is_err());
+    let writes = count(&s.db, "assignment_revisions");
+    let calls = count(&s.db, "chat_calls");
+    let mut edit = change.clone();
+    edit["args"]["item"] = json!(2);
+    edit["args"]["expected_revision"] = json!(2);
+    let cancel = invoke(
+        &t,
+        "assignment_withdraw",
+        &json!({"item":3,"assignment_ref":ids[0],"expected_revision":2}),
+    );
+    for req in [&change, &edit, &cancel] {
+        assert_eq!(s.secretary(req).unwrap_err().code(), "assignment_not_found");
+    }
+    assert_eq!(count(&s.db, "assignment_revisions"), writes);
+    assert_eq!(count(&s.db, "chat_calls"), calls);
     assert_eq!(
         s.secretary(&evidence).unwrap_err().code(),
         "assignment_not_found"
@@ -539,4 +554,126 @@ fn assignments_attachments_are_explicit_per_item_and_idempotent_on_edit() {
     assert_eq!(read(&mut s, &a), json!([]));
     assert_eq!(read(&mut s, &b).as_array().unwrap().len(), 1);
     database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+}
+
+#[test]
+fn assignments_legacy_turn_cannot_gain_intake_capabilities() {
+    let (mut s, t, spec) = super::setup();
+    assert!(t["assignments"].is_null());
+    let id = mint_random_hex(16).unwrap();
+    for request in [
+        create(&t, &spec, 1),
+        invoke(
+            &t,
+            "assignment_revise",
+            &json!({"item":2,"assignment_ref":id,"expected_revision":1,"changes":{"paused":true}}),
+        ),
+        invoke(
+            &t,
+            "assignment_withdraw",
+            &json!({"item":3,"assignment_ref":id,"expected_revision":1}),
+        ),
+        invoke(&t, "assignment_read", &json!({})),
+    ] {
+        assert_eq!(
+            s.secretary(&request).unwrap_err().code(),
+            "assignment_secretary_required"
+        );
+    }
+    for table in [
+        "assignments",
+        "assignment_revisions",
+        "assignment_outbox",
+        "chat_calls",
+        "dispatch_sources",
+        "dispatch_call_items",
+        "order_dispatch",
+    ] {
+        assert_eq!(count(&s.db, table), 0, "{table}");
+    }
+    database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+}
+
+#[test]
+fn assignments_late_binding_preserves_the_receiving_appointment_and_ceiling() {
+    let (mut s, t, spec) = setup();
+    let mut req = create(&t, &spec, 1);
+    req["args"].as_object_mut().unwrap().remove("project_ref");
+    let id = s.secretary(&req).unwrap().value["assignment_ref"].clone();
+    let turn = next(&mut s, &t, false);
+    let binding = invoke(
+        &turn,
+        "assignment_revise",
+        &json!({"item":1,"assignment_ref":id,"expected_revision":1,
+        "changes":{"project_ref":spec["project_ref"]}}),
+    );
+    s.secretary(&binding).unwrap();
+    let detail = json!({"assignment_ref":id});
+    assert_eq!(
+        query(&mut s, &detail).unwrap()["assignment"]["needs_appointment"],
+        false
+    );
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    let tx = s.db.transaction().unwrap();
+    let project = Store::query_project(&tx, "delta").unwrap().unwrap();
+    let board = Board::load(&tx, &project).unwrap();
+    Store::work_tx(
+        &tx,
+        "delta",
+        "0",
+        &json!({"action":"leader","agent":"8382","version":board.version,
+        "request_id":mint_random_hex(8).unwrap()}),
+        None,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let next_turn = next(&mut s, &turn, false);
+    let mut repeat = invoke(&next_turn, "assignment_revise", &binding["args"]);
+    repeat["args"]["expected_revision"] = json!(2);
+    s.secretary(&repeat).unwrap();
+    let current = query(&mut s, &detail).unwrap();
+    assert_eq!(current["assignment"]["blocked"], "leader_changed");
+    assert_eq!(current["assignment"]["leader"], "8382");
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    assert_eq!(count(&s.db, "dispatch_items"), 0);
+}
+
+#[test]
+fn assignments_active_reservation_wins_over_inactive_sibling_actions() {
+    for (manager, root) in [
+        ("cancelled", "reserved"),
+        ("reserved", "unsent"),
+        ("completed", "reserved"),
+    ] {
+        let (mut s, t, spec) = setup();
+        let id = s.secretary(&create(&t, &spec, 1)).unwrap().value["assignment_ref"].clone();
+        let tx = s.db.transaction().unwrap();
+        tx.execute("INSERT INTO dispatch_items SELECT source_id,item-1,bound_uid,operation_id,
+              json_object('assignment_ref',id,'assignment_revision',revision,'project_ref',bound_uid) FROM assignments",[]).unwrap();
+        for (action, state) in [("manager", manager), ("root", root)] {
+            tx.execute(
+                "INSERT INTO dispatch_actions SELECT uid,source,slot,?1,?1,?1 FROM dispatch_items",
+                [action],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO dispatch_attempts VALUES(?1,?1,?1,?2,NULL,1,1)",
+                params![action, state],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let view = query(&mut s, &json!({"assignment_ref":id})).unwrap();
+        assert_eq!(view["assignment"]["blocked"], "dispatch_reserved");
+        let request = invoke(
+            &t,
+            "assignment_withdraw",
+            &json!({"assignment_ref":id,"expected_revision":1,"item":2}),
+        );
+        assert_eq!(
+            s.secretary(&request).unwrap_err().code(),
+            "assignment_reconcile_required"
+        );
+        assert_eq!(count(&s.db, "assignment_revisions"), 1);
+    }
 }

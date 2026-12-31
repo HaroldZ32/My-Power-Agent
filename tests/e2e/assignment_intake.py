@@ -66,11 +66,14 @@ def check(previous, state, change):
 
 
 def run(args):
+    codex = shutil.which("codex")
+    if not codex:
+        raise SystemExit("Codex executable not found on PATH")
     with ExitStack() as stack:
         fd = os.open(args.report, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         log = stack.enter_context(os.fdopen(fd, "w", encoding="utf-8"))
         lab = sandbox(stack)
-        lab.env.update(MPA_CODEX_BIN=shutil.which("codex"),
+        lab.env.update(MPA_CODEX_BIN=codex,
                        MPA_CODEX_SOURCE_HOME=str(args.product_home.resolve()),
                        MPA_CODEX_HOOK_SCRIPT=str(REPO / "plugins/codex/hooks/mpa-hook.mjs"))
         stack.enter_context(lab.serve())
